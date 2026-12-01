@@ -67,6 +67,10 @@ export default defineConfig({
   sourceDir: "src",
   worker: {
     compatibility_date: "2026-09-01",
+    // Cello 0.3.3 follows workerd: `request.signal` fires on client
+    // disconnect only with this flag (default-on from 2026-11-17). The
+    // timeout middleware's disconnect leg and the SSE stream loops stop on it.
+    compatibility_flags: ["enable_request_signal"],
     vars: {
       BASE_DOMAIN: "noite.localhost",
       RUNNER_URL: "http://127.0.0.1:8080",
