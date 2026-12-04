@@ -19,7 +19,8 @@ load_env
 
 TOKEN="${RUNNER_TOKEN:-dev-runner-token}"
 # The host the edge answers on: the configured base, else the shipped dev
-# default. Both dev and the e2e lane serve the control UI on the bare base.
+# default. The bare base serves no UI (headless since 0.3); the API lives
+# on the api subdomain, bearer-grants only.
 BASE_HOST="${BASE_DOMAIN:-noite.localhost}"
 if [ "${E2E_RAW_PORTS:-}" = 1 ]; then
   EDGE="http://127.0.0.1:${E2E_HTTP_PORT:-8090}"
@@ -71,7 +72,7 @@ echo "ok   noite container running"
 ready="$("$ENGINE" exec "$CID" curl -s -m 10 http://127.0.0.1:8080/ready 2>/dev/null || true)"
 ready_ok=0
 if printf '%s' "$ready" | grep -q '"ok":true'; then
-  echo "ok   runner /ready (reconcile, bucket, isolation, control, caddy)"
+  echo "ok   runner /ready (reconcile, bucket, isolation, caddy)"
   ready_ok=1
 else
   echo "FAIL runner /ready: ${ready:-no answer}"
@@ -196,32 +197,12 @@ else
   echo "WARN update check: no answer from /v1/admin/update"
 fi
 
-# Ask for HTML like a browser: the control worker's page router answers a
-# bare `Accept: */*` with 404 (API routes and assets are unaffected).
-check "edge serves the control UI" sh -c "curl -fs -H 'Host: ${BASE_HOST}' -H 'Accept: text/html' '${EDGE}/' | grep -qi '<html'"
-check "control auth routes" sh -c "curl -fs -H 'Host: ${BASE_HOST}' '${EDGE}/api/auth/ok' | grep -q ok"
-
-# Cello's own view of the control fleet: leases, peers, advertised addresses.
-# Skipped in the dev image (vite dev serves the UI; there is no control node).
-if "$ENGINE" exec "$CID" test -d /opt/noite/control/dist 2>/dev/null; then
-  bucket="$("$ENGINE" exec "$CID" printenv NOITE_S3_BUCKET 2>/dev/null || echo noite)"
-  endpoint="$("$ENGINE" exec "$CID" printenv S3_ENDPOINT 2>/dev/null || echo http://rustfs:9000)"
-  region="$("$ENGINE" exec "$CID" printenv AWS_REGION 2>/dev/null || echo us-east-1)"
-  check "cello control node health" "$ENGINE" exec "$CID" curl -fs http://127.0.0.1:8090/.well-known/cello/health
-  # `diagnose` bind-checks a listener of its own; its default (:8080) is the
-  # runner's port in this container, so give it an ephemeral one. It is an
-  # in-tree internal client: the control node requires the operator token,
-  # which the runner publishes root-only at <work-dir>/control-operator-token
-  # on every spawn. Values cross as argv ($1..$4), never interpolated into the
-  # script, so an operator value with shell metacharacters cannot execute in
-  # the container; the token is read inside the container shell, so it never
-  # appears on this host's command line. The token is exported only when the
-  # file is non-empty — unset, diagnose sends no header and the peer probes
-  # fail closed with 401s.
-  workdir="$("$ENGINE" exec "$CID" printenv RUNNER_WORK_DIR 2>/dev/null || echo /data/runner)"
-  check "cello control fleet diagnose" "$ENGINE" exec "$CID" sh -c 'token="$(cat "$1/control-operator-token" 2>/dev/null)"; if [ -n "$token" ]; then export CELLO_OPERATOR_TOKEN="$token"; fi; exec cello diagnose --read-only --listen 127.0.0.1:0 --bucket "s3://$2/control" --endpoint "$3" --region "$4"' sh "$workdir" "$bucket" "$endpoint" "$region"
-else
-  echo "n/a  cello control node (dev image: vite dev serves the UI)"
-fi
+# Headless since 0.3: the bare base serves no UI (the control fleet is
+# gone), the API host routes to the runner (bearer grants only), and the
+# grant boundary holds at the edge (anonymous /v2 is refused, never routed
+# to a login page).
+check "edge serves no control UI on the bare base" sh -c "! curl -s -H 'Host: ${BASE_HOST}' -H 'Accept: text/html' '${EDGE}/' | grep -qi '<html>'"
+check "edge routes the API host" sh -c "curl -fs -H 'Host: api.${BASE_HOST}' -H 'Authorization: Bearer ${TOKEN}' '${EDGE}/v1/apps' >/dev/null"
+check "edge refuses anonymous /v2" sh -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: api.${BASE_HOST}' '${EDGE}/v2/openapi.json')\" = 401"
 
 exit "$fail"

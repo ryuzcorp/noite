@@ -1910,73 +1910,83 @@ async fn deploy_inner_stages(
         // this build). The staged migrate below can (re)start the fleet,
         // so the check runs before it.
         let environment = load_deploy_target(pool, procs, app, target).await?;
-        // Every deploy migrates against the staged generation before the one
-        // activate moves the pointer — a migrate failure fails the deploy
-        // here with nothing activated, so the old version keeps serving (a
-        // first deploy stays unrouted instead of going live). The fleet
-        // boots here when it is not running: a parked (scale-to-zero) fleet
-        // wakes, and a first deploy boots its first node, so the candidate
-        // is available to run migrations without public traffic on it — the
-        // edge still routes the old generation (or nothing) until the
-        // activate below. A fleet that cannot boot has no node for the
-        // staged invoke: with pending migration files the deploy fails here
-        // rather than serving the new code on the old schema, and with an
-        // empty tree the post-activation delivery below runs, as before.
-        match ensure_prior_fleet_healthy(pool, cfg, procs, logs, app, environment.as_ref()).await {
-            Ok(()) => {
-                let deploy_id = progress.id.clone().unwrap_or_else(|| commit_sha.clone());
-                snapshot_production_d1_before_migrate(
-                    &cello,
-                    SnapshotInputs {
+        // Staged migrations run against the previous generation — but only
+        // when one was ever deployed. A first deploy has no servable
+        // generation (a fleet cannot serve before the first activate writes
+        // its pointer, so a health gate here could never pass): it skips
+        // straight to the canary and activate below, and the post-activation
+        // delivery runs its migrations against the adopted fleet. A parked
+        // (scale-to-zero) fleet still wakes here on redeploys, so the
+        // candidate is available to run migrations without public traffic
+        // on it — the edge still routes the old generation until the
+        // activate below. A previously deployed fleet that cannot boot has
+        // no node for the staged invoke: with pending migration files the
+        // deploy fails here rather than serving the new code on the old
+        // schema, and with an empty tree the post-activation delivery below
+        // runs, as before.
+        let previously_deployed = match target.environment() {
+            Some(env) => env.is_deployed(),
+            None => app.is_deployed(),
+        };
+        if previously_deployed {
+            match ensure_prior_fleet_healthy(pool, cfg, procs, logs, app, environment.as_ref())
+                .await
+            {
+                Ok(()) => {
+                    let deploy_id = progress.id.clone().unwrap_or_else(|| commit_sha.clone());
+                    snapshot_production_d1_before_migrate(
+                        &cello,
+                        SnapshotInputs {
+                            cfg,
+                            scope_key: &scope_key,
+                            app,
+                            target,
+                            deploy_id: &deploy_id,
+                            deploy_root: &deploy_root,
+                            src_dir: &src_dir,
+                            progress: &mut *progress,
+                        },
+                    )
+                    .await?;
+                    migrate_void_app_staged(
+                        MigrateInputs {
+                            pool,
+                            cfg,
+                            app,
+                            target,
+                            src_dir: &src_dir,
+                            deploy_root: &deploy_root,
+                            commit_sha: &commit_sha,
+                            progress: &mut *progress,
+                        },
+                        &cello,
+                        &staged,
+                    )
+                    .await?;
+                    migrated_staged = true;
+                    // Preview auto-seed: the synthetic seed lands right after
+                    // the staged migrations, before any traffic can reach the
+                    // candidate. Production never seeds; a missing seed file is
+                    // a quiet skip.
+                    seed_preview_after_migrate(
                         cfg,
-                        scope_key: &scope_key,
-                        app,
+                        &cello,
+                        &scope_key,
+                        &deploy_root,
+                        &src_dir,
                         target,
-                        deploy_id: &deploy_id,
-                        deploy_root: &deploy_root,
-                        src_dir: &src_dir,
-                        progress: &mut *progress,
-                    },
-                )
-                .await?;
-                migrate_void_app_staged(
-                    MigrateInputs {
-                        pool,
-                        cfg,
-                        app,
-                        target,
-                        src_dir: &src_dir,
-                        deploy_root: &deploy_root,
-                        commit_sha: &commit_sha,
-                        progress: &mut *progress,
-                    },
-                    &cello,
-                    &staged,
-                )
-                .await?;
-                migrated_staged = true;
-                // Preview auto-seed: the synthetic seed lands right after
-                // the staged migrations, before any traffic can reach the
-                // candidate. Production never seeds; a missing seed file is
-                // a quiet skip.
-                seed_preview_after_migrate(
-                    cfg,
-                    &cello,
-                    &scope_key,
-                    &deploy_root,
-                    &src_dir,
-                    target,
-                    &mut *progress,
-                )
-                .await?;
-            }
-            Err(error) => {
-                refuse_staged_unavailable(
-                    &mut *progress,
-                    has_pending_void_migrations(&src_dir).await?,
-                    &error,
-                )
-                .await?;
+                        &mut *progress,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    refuse_staged_unavailable(
+                        &mut *progress,
+                        has_pending_void_migrations(&src_dir).await?,
+                        &error,
+                    )
+                    .await?;
+                }
             }
         }
         // Pre-activation canary: the staged generation proves it serves
@@ -1997,13 +2007,14 @@ async fn deploy_inner_stages(
         (stats, environment)
     } else {
         // Non-Void apps stage the same ordered generation and run the tenant
-        // D1 migrations between stage and activate — a failed migration
-        // fails the deploy with nothing activated, so the previous
-        // generation keeps serving (a first deploy stays unrouted instead
-        // of going live). The fleet boots here when it is not running — a
-        // parked fleet wakes, a first deploy boots its first node — so the
-        // candidate is available to migrate without public traffic on it.
-        // There is no proxy token on a non-Void fleet, so none rides along.
+        // D1 migrations between stage and activate — but only when a previous
+        // generation was ever deployed. A first deploy has no servable
+        // generation (a fleet cannot serve before the first activate writes
+        // its pointer, so a health gate here could never pass): it migrates
+        // after activation below, against the adopted fleet. A failed
+        // migration still fails the deploy with nothing activated on a
+        // redeploy, so the previous generation keeps serving. There is no
+        // proxy token on a non-Void fleet, so none rides along.
         let staged = void_cohost::stage_fleet_in_order(
             pool,
             &app.id,
@@ -2014,52 +2025,59 @@ async fn deploy_inner_stages(
         )
         .await?;
         let environment_before_activate = load_deploy_target(pool, procs, app, target).await?;
-        match ensure_prior_fleet_healthy(
-            pool,
-            cfg,
-            procs,
-            logs,
-            app,
-            environment_before_activate.as_ref(),
-        )
-        .await
-        {
-            Ok(()) => {
-                let deploy_id = progress.id.clone().unwrap_or_else(|| commit_sha.clone());
-                snapshot_production_d1_before_migrate(
-                    &cello,
-                    SnapshotInputs {
+        let previously_deployed = match target.environment() {
+            Some(env) => env.is_deployed(),
+            None => app.is_deployed(),
+        };
+        if previously_deployed {
+            match ensure_prior_fleet_healthy(
+                pool,
+                cfg,
+                procs,
+                logs,
+                app,
+                environment_before_activate.as_ref(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let deploy_id = progress.id.clone().unwrap_or_else(|| commit_sha.clone());
+                    snapshot_production_d1_before_migrate(
+                        &cello,
+                        SnapshotInputs {
+                            cfg,
+                            scope_key: &scope_key,
+                            app,
+                            target,
+                            deploy_id: &deploy_id,
+                            deploy_root: &deploy_root,
+                            src_dir: &src_dir,
+                            progress: &mut *progress,
+                        },
+                    )
+                    .await?;
+                    migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress)
+                        .await?;
+                    migrated_tenant_staged = true;
+                    seed_preview_after_migrate(
                         cfg,
-                        scope_key: &scope_key,
-                        app,
+                        &cello,
+                        &scope_key,
+                        &deploy_root,
+                        &src_dir,
                         target,
-                        deploy_id: &deploy_id,
-                        deploy_root: &deploy_root,
-                        src_dir: &src_dir,
-                        progress: &mut *progress,
-                    },
-                )
-                .await?;
-                migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress).await?;
-                migrated_tenant_staged = true;
-                seed_preview_after_migrate(
-                    cfg,
-                    &cello,
-                    &scope_key,
-                    &deploy_root,
-                    &src_dir,
-                    target,
-                    &mut *progress,
-                )
-                .await?;
-            }
-            Err(error) => {
-                refuse_staged_unavailable(
-                    &mut *progress,
-                    has_pending_tenant_migrations(&deploy_root).await?,
-                    &error,
-                )
-                .await?;
+                        &mut *progress,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    refuse_staged_unavailable(
+                        &mut *progress,
+                        has_pending_tenant_migrations(&deploy_root).await?,
+                        &error,
+                    )
+                    .await?;
+                }
             }
         }
         probe_staged_generation(cfg, &cello, &staged, None, &mut *progress).await?;

@@ -1,11 +1,12 @@
 #!/bin/sh
 # Local pre-release lane (`make e2e`): boots the production image (the one
 # `noite` container + bundled RustFS) under its own compose project, then
-# runs doctor and the Playwright suite (passkey signup, invites, lifecycle,
-# git push, deploy, tenant serve), then checks `noite-runner recover`.
+# runs doctor and the Playwright suite (grant ceremony, git push, deploy,
+# tenant serve over the runner API, CLI and MCP surfaces).
 #
-# Topology: the control UI through Caddy on :8090, the runner API and Git on
-# :8080, tenant fleets on their own ports (20000+). See docker/compose.e2e.yaml.
+# Topology: the headless runner through Caddy on :8090 (no control UI: the
+# bare base serves no HTML), the runner API and Git on :8080, tenant fleets
+# on their own ports (20000+). See docker/compose.e2e.yaml.
 #
 # Hermetic reruns: the lane's project (-p noite-e2e) owns its volumes and its
 # bucket (`noite-e2e`), both wiped at the start of every run.
@@ -23,7 +24,7 @@
 #                                  critical paths (@fast single, @isolation
 #                                  multi); `release` (the default) runs
 #                                  every spec
-#   E2E_SPECS="e2e/forge.spec.ts e2e/prs.spec.ts" make e2e
+#   E2E_SPECS="e2e/deploy.spec.ts e2e/mcp.spec.ts" make e2e
 #                                  run only those spec files (the setup project
 #                                  still runs first); quick to check one fix
 #   E2E_SLOT=<n> make e2e          parallel lane <n> (default 0): its own
@@ -157,10 +158,9 @@ else
   TEST_OUT_DIR="$PWD/apps/noite/test-results-${SLOT}"
 fi
 # The lane owns these values whatever .env says: its own `*.localhost` base
-# (the browser resolves it to loopback, so the control UI and every preview
-# host stay same-site) and the slot's ports. All slots share the
-# `noite.localhost` base: origins still differ by port, so cookies,
-# passkeys and storage never cross between concurrent lanes.
+# (the browser resolves it to loopback) and the slot's ports. All slots
+# share the `noite.localhost` base: origins still differ by port, so bearer
+# credentials and storage never cross between concurrent lanes.
 export BASE_DOMAIN=noite.localhost HTTP_PORT="$LANE_HTTP_PORT" HTTPS_PORT="$LANE_HTTPS_PORT"
 # The lane's own store port, so a dev stack on :9000 can keep running.
 export RUSTFS_API_PORT="${E2E_RUSTFS_PORT:-$STORE_PORT}"
@@ -174,8 +174,9 @@ export E2E_API_BASE="http://localhost:${API_PORT}"
 export E2E_GIT_BASE="http://localhost:${API_PORT}/v1/git"
 export E2E_RAW_PORTS=1
 # Slot-scoped Playwright state: two lanes in one checkout must not share a
-# cookie jar (cookies ignore ports, so one .auth dir would cross logins), a
-# report dir or a test-results dir. Slot 0 keeps today's paths.
+# report dir or a test-results dir (slot 0 keeps today's paths). No cookie
+# jar: specs carry the lane grant per request, never a stored session
+# (E2E_AUTH_DIR stays exported for the upgrade lane's seed state).
 export E2E_AUTH_DIR="${E2E_AUTH_DIR:-$AUTH_DIR}"
 export E2E_REPORT_DIR="${E2E_REPORT_DIR:-$REPORT_DIR}"
 export E2E_TEST_DIR="${E2E_TEST_DIR:-$TEST_OUT_DIR}"
@@ -277,6 +278,35 @@ while [ "$attempt" -lt 100 ]; do
       rm -f "$doctor_poll_log"
       exit 1
     fi
+    echo "==> lane grant (instance-scoped, via the runner admin socket)"
+    # No control UI, no API keys since 0.3: specs push and call `/v2/*`
+    # with one lane grant minted here through the runner's local admin
+    # socket — the same channel an operator uses (`noite-runner admin
+    # grant create` inside the container). The bearer travels in one shell
+    # variable into the Playwright env, never onto a command line.
+    lane_principal="$($CE2E exec -T noite noite-runner admin principal create --kind operator --display "e2e-lane" 2>&1)" || {
+      printf '%s\n' "$lane_principal"
+      echo "error: lane could not create its principal"
+      $CE2E down --remove-orphans >/dev/null 2>&1 || true
+      rm -f "$doctor_poll_log"
+      exit 1
+    }
+    lane_principal_id="$(printf '%s\n' "$lane_principal" | sed -n 's/.*"principal_id": "\([^"]*\)".*/\1/p')"
+    lane_grant="$($CE2E exec -T noite noite-runner admin grant create --principal "$lane_principal_id" --scope project:read --scope project:preview --scope project:replay --scope project:deploy --scope project:data:read --scope project:data:write --scope instance:admin --instance --label e2e-lane 2>&1)" || {
+      printf '%s\n' "$lane_grant"
+      echo "error: lane could not mint its grant"
+      $CE2E down --remove-orphans >/dev/null 2>&1 || true
+      rm -f "$doctor_poll_log"
+      exit 1
+    }
+    export E2E_GRANT_TOKEN="$(printf '%s\n' "$lane_grant" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')"
+    if [ -z "$E2E_GRANT_TOKEN" ]; then
+      printf '%s\n' "$lane_grant"
+      echo "error: lane grant mint printed no bearer"
+      $CE2E down --remove-orphans >/dev/null 2>&1 || true
+      rm -f "$doctor_poll_log"
+      exit 1
+    fi
     echo "==> playwright e2e"
     # `set -e` would abort on a failing suite and skip the teardown below,
     # leaving the stack holding the host ports; capture the status instead.
@@ -288,10 +318,9 @@ while [ "$attempt" -lt 100 ]; do
       rc=$?
     fi
     # A shard the plan stranded with zero tests exits 0 without a sound:
-    # fail loudly here instead of tripping the account-dependent
-    # post-checks below (or, worse, passing vacuously). The plan already
-    # collapses such shards to one unsharded cell, so this is the backstop,
-    # not the mechanism.
+    # fail loudly here instead of tripping the lane post-checks below (or,
+    # worse, passing vacuously). The plan already collapses such shards to
+    # one unsharded cell, so this is the backstop, not the mechanism.
     results="$E2E_REPORT_DIR/e2e-results.json"
     ran=""
     if [ -f "$results" ]; then
@@ -343,18 +372,11 @@ while [ "$attempt" -lt 100 ]; do
       $CLI inspect --format '{{.Name}} restarts={{.RestartCount}} oom_killed={{.State.OOMKilled}}' $id >> "$E2E_REPORT_DIR/lane-stats.txt" 2>&1 || true
     done
     if [ "$rc" -eq 0 ]; then
-      # The operator's way back in after a lost passkey, through the image's
-      # own binary (the Playwright suite covers the sign-in the code opens).
-      echo "==> noite-runner recover"
-      # shellcheck disable=SC2086
-      if out="$($CE2E exec -T noite noite-runner recover --email e2e@noite.local 2>&1)" &&
-        printf '%s\n' "$out" | grep -Eq 'Recovery code for e2e@noite\.local: [0-9]{6}$'; then
-        echo "ok"
-      else
-        printf '%s\n' "$out"
-        echo "error: noite-runner recover did not mint a code"
-        rc=1
-      fi
+      # The lane grant round-trips the admin channel end to end: minted
+      # above through `noite-runner admin`, proven by the grant ceremony
+      # (`grant.setup.ts`) and every spec's git push. No passkey recovery
+      # probe: there are no email accounts since 0.3.
+      echo "ok   lane grant minted and used by the suite"
 
     if [ "$rc" -eq 0 ] && [ "$E2E_TENANCY" = multi ]; then
       # The multi lane proves containment end to end, so doctor must name
