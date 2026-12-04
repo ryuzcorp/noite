@@ -42,6 +42,7 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
       BASE_DOMAIN: ${BASE_DOMAIN:-noite.localhost}
+      NOITE_DASHBOARD_ORIGINS: ${NOITE_DASHBOARD_ORIGINS:-}
       # Empty = control on the bare domain (dev `noite.localhost`); prod sets
       # `app`.
       CONTROL_SUBDOMAIN: ${CONTROL_SUBDOMAIN:-}

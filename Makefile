@@ -112,8 +112,8 @@ help:
 	@echo "      E2E_SLOT=<n> (parallel lane, default 0 = today's lane) or auto"
 	@echo "      (first free slot); E2E_SLOT=<n> make e2e-down stops that slot"
 	@echo "  make e2e-upgrade  refusal lane: old seed boots, tree refuses pre-reset data (PREV_TAG/E2E_IMAGE/E2E_SLOT)"
-	@echo "  make backup    consistent backup of both volumes (brief downtime)"
-	@echo "  make restore   restore a backup directory (FROM=<dir>; replaces volumes)"
+	@echo "  make backup    encrypted off-host archive (NOITE_BACKUP_RECIPIENT; stops stack briefly)"
+	@echo "  make restore   replace volumes (FROM=<dir>, NOITE_BACKUP_IDENTITY=<file>)"
 	@echo "  make down      stop (keeps volumes)"
 	@echo "  make nuke      stop + delete volumes + local D1/SQLite state"
 	@echo ""
@@ -168,7 +168,7 @@ backup:
 	sh docker/backup.sh "$(DEST)"
 
 restore:
-	@if [ -z "$(FROM)" ]; then echo "usage: make restore FROM=backups/<stamp>"; exit 1; fi
+	@if [ -z "$(FROM)" ]; then echo "usage: NOITE_BACKUP_IDENTITY=<file> make restore FROM=backups/<stamp>"; exit 1; fi
 	sh docker/restore.sh "$(FROM)"
 
 doctor:

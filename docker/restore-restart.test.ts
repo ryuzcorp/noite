@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -119,13 +120,24 @@ interface RunResult {
 }
 
 interface RestoreOpts {
+  badSums?: boolean;
   baseDomain?: string | null;
+  corruptAge?: boolean;
   depState?: string;
   edgeGone?: boolean;
   envFile?: string;
   from?: string | null;
-  noTars?: boolean;
+  identityEquals?: boolean;
+  identityViaEnv?: boolean;
+  masterKey?: string;
+  masterKeyEnv?: boolean;
+  memberStyle?: "clean" | "traversal" | "abslink" | "rellink";
+  noIdentity?: boolean;
   noManifest?: boolean;
+  noSums?: boolean;
+  noTars?: boolean;
+  oldFormat?: boolean;
+  onlyStore?: boolean;
   extraTars?: string[];
   tarSignal?: "INT" | "TERM";
   tenancy?: string;
@@ -136,6 +148,7 @@ interface RestoreOpts {
   upFail?: boolean;
   upWedge?: boolean;
   upPartial?: boolean;
+  withEnv?: boolean;
 }
 
 const scrubEnv = () => {
@@ -156,11 +169,47 @@ const scrubEnv = () => {
   return clean;
 };
 
+const RECIPIENT = "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqg0zl8ns";
+
+const AGE_STUB = String.raw`#!/bin/sh
+# Test double for age(1): passthrough copy honoring --output, so the
+# scripts' encrypt/decrypt wiring, file layout, and checksums run against
+# bytes. Mirrors the stable CLI surface the scripts use:
+#   age --encrypt --recipient R --output OUT IN
+#   age --decrypt --identity F --output OUT IN
+out=""
+in=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --output) out="$2"; shift 2 ;;
+  --recipient | --identity) shift 2 ;;
+  --encrypt | --decrypt) shift ;;
+  -*) shift ;;
+  *) in="$1"; shift ;;
+  esac
+done
+if [ -z "$in" ]; then exit 0; fi
+[ -n "$out" ] || exit 1
+cp "$in" "$out"
+`;
+
+const sha256File = (target: string): string => {
+  const summed = Bun.spawnSync(["sha256sum", target]);
+
+  if (summed.exitCode !== 0) {
+    throw new Error(`fixture sha256 failed for ${target}`);
+  }
+
+  return summed.stdout.toString().split(/\s+/u, 1)[0] ?? "";
+};
+
 const prepareFromDir = (
   from: string | null,
   noManifest: boolean | undefined,
   noTars: boolean | undefined,
-  extraTars: string[]
+  extraTars: string[],
+  ageStub: string,
+  fixture: RestoreOpts = {}
 ): string | undefined => {
   if (from === null) {
     return undefined;
@@ -171,33 +220,191 @@ const prepareFromDir = (
   }
 
   const bk = path.join(dir, "bk");
-
+  rmSync(bk, { force: true, recursive: true });
   mkdirSync(bk, { recursive: true });
 
-  if (!noManifest) {
-    writeFileSync(path.join(bk, "MANIFEST"), "noite backup\n");
+  // Plaintext fixtures; memberStyle crafts policy-violating archives.
+  const fix = path.join(dir, "fix");
+  rmSync(fix, { force: true, recursive: true });
+  mkdirSync(fix, { recursive: true });
+  writeFileSync(path.join(fix, "data.txt"), "fixture\n");
+
+  if (fixture.memberStyle === "abslink") {
+    symlinkSync("/etc/passwd", path.join(fix, "abs-link"));
   }
 
-  if (!noTars) {
-    writeFileSync(path.join(bk, "noite-data.tar"), "fake-tar\n");
+  if (fixture.memberStyle === "rellink") {
+    symlinkSync("data.txt", path.join(fix, "rel-link"));
+  }
+
+  const pt = path.join(dir, "pt");
+  rmSync(pt, { force: true, recursive: true });
+  mkdirSync(pt, { recursive: true });
+
+  const makePlainTar = (outPath: string, traversal: boolean): void => {
+    const args =
+      traversal === true
+        ? ["tar", "-cf", outPath, "--transform=s,^./,../,", "-C", fix, "."]
+        : ["tar", "-cf", outPath, "-C", fix, "."];
+
+    const made = Bun.spawnSync(args);
+
+    if (made.exitCode !== 0) {
+      throw new Error(`fixture tar failed for ${outPath}`);
+    }
+  };
+
+  const enc = (plain: string, ageName: string): void => {
+    const done = Bun.spawnSync([
+      "sh",
+      ageStub,
+      "--encrypt",
+      "--recipient",
+      RECIPIENT,
+      "--output",
+      path.join(bk, ageName),
+      plain,
+    ]);
+
+    if (done.exitCode !== 0) {
+      throw new Error(`fixture encrypt failed for ${ageName}`);
+    }
+  };
+
+  const sumFiles = (files: string[]): void => {
+    if (files.length === 0) {
+      return;
+    }
+
+    const summed = Bun.spawnSync(
+      [
+        "sh",
+        "-c",
+        'cd "$1" && shift && sha256sum -- "$@" | sort -k2 >SHA256SUMS',
+        "sh",
+        bk,
+        ...files,
+      ],
+      { stderr: "pipe", stdout: "pipe" }
+    );
+
+    if (summed.exitCode !== 0) {
+      throw new Error("fixture SHA256SUMS failed");
+    }
+  };
+
+  // The pre-encryption format: plaintext tars, refused outright by v3.
+  if (fixture.oldFormat === true) {
+    writeFileSync(path.join(bk, "MANIFEST"), "noite backup v2\n");
+    makePlainTar(path.join(bk, "noite-data.tar"), false);
+    sumFiles(["noite-data.tar", "MANIFEST"]);
+
+    return bk;
+  }
+
+  const vols: string[] = [];
+
+  if (noTars !== true && fixture.onlyStore !== true) {
+    makePlainTar(
+      path.join(pt, "noite-data.tar"),
+      fixture.memberStyle === "traversal"
+    );
+    vols.push("noite-data");
+  }
+
+  if (noTars !== true) {
+    makePlainTar(path.join(pt, "rustfs-data.tar"), false);
+    vols.push("rustfs-data");
+  }
+
+  const published = vols.map((vol) => `${vol}.tar.age`);
+
+  for (const vol of vols) {
+    enc(path.join(pt, `${vol}.tar`), `${vol}.tar.age`);
   }
 
   for (const name of extraTars) {
-    writeFileSync(path.join(bk, name), "fake-tar\n");
+    makePlainTar(path.join(pt, name), false);
+    enc(path.join(pt, name), `${name}.age`);
+    published.push(`${name}.age`);
+  }
+
+  if (fixture.withEnv === true) {
+    writeFileSync(path.join(bk, "env"), "ARCHIVED_OPERATOR_CONFIG=1\n");
+  }
+
+  if (noManifest !== true) {
+    const lines = [
+      "noite backup v3",
+      "created: 20261204T000000Z",
+      "project: rs-test",
+      "bucket: bundled",
+      "encrypted: age",
+      `recipient: ${RECIPIENT}`,
+      `master_key: ${fixture.masterKeyEnv === true ? "env" : "file-in-volume"}`,
+      "image: noite:local",
+      `volumes: ${vols.join(" ")}`,
+      "git: unknown",
+    ];
+
+    for (const vol of vols) {
+      lines.push(
+        `plaintext-sha256 ${vol}.tar=${sha256File(path.join(pt, `${vol}.tar`))}`
+      );
+    }
+
+    lines.push(
+      "restore: NOITE_BACKUP_IDENTITY=<age-key-file> make restore FROM=auto"
+    );
+    writeFileSync(path.join(bk, "MANIFEST"), `${lines.join("\n")}\n`);
+    published.push("MANIFEST");
+  }
+
+  if (fixture.noSums !== true) {
+    sumFiles(published);
+  }
+
+  if (fixture.corruptAge === true) {
+    // Garbage that still checksums: sums pass, decryption yields bytes
+    // tar cannot list, so the member gate refuses before the stop.
+    writeFileSync(path.join(bk, "noite-data.tar.age"), "not a tar archive\n");
+    sumFiles(published);
+  }
+
+  if (fixture.badSums === true) {
+    const sumsPath = path.join(bk, "SHA256SUMS");
+    const sums = readFileSync(sumsPath, "utf-8");
+    writeFileSync(
+      sumsPath,
+      sums.replace(/[0-9a-f]/u, (c) => (c === "0" ? "1" : "0"))
+    );
   }
 
   return bk;
 };
 
-const runRestore = (opts: RestoreOpts = {}): RunResult & { log: string } => {
+const runRestore = (
+  opts: RestoreOpts = {}
+): RunResult & { log: string; tree: string } => {
   const {
+    badSums,
     baseDomain = "noite.localhost",
+    corruptAge,
     depState,
     edgeGone,
     envFile,
     from = "auto",
+    identityEquals,
+    identityViaEnv,
+    masterKey,
+    masterKeyEnv,
+    memberStyle,
+    noIdentity,
     noManifest,
+    noSums,
     noTars,
+    oldFormat,
+    onlyStore,
     extraTars = [],
     tarSignal,
     tenancy,
@@ -208,10 +415,13 @@ const runRestore = (opts: RestoreOpts = {}): RunResult & { log: string } => {
     upFail,
     upWedge,
     upPartial,
+    withEnv,
   } = opts;
 
   mkdirSync(fakebin, { recursive: true });
   writeFileSync(path.join(fakebin, "docker"), DOCKER_STUB, { mode: 0o755 });
+  const ageStub = path.join(fakebin, "age");
+  writeFileSync(ageStub, AGE_STUB, { mode: 0o755 });
 
   const tree = path.join(dir, "tree");
   mkdirSync(path.join(tree, "docker"), { recursive: true });
@@ -228,8 +438,21 @@ const runRestore = (opts: RestoreOpts = {}): RunResult & { log: string } => {
   const stateFile = path.join(dir, "state");
   writeFileSync(logFile, "");
   writeFileSync(stateFile, "running");
+  // The stub age ignores key material; the file only proves the plumbing
+  // carries a real path to --identity.
+  const identityFile = path.join(dir, "backup-key.txt");
+  writeFileSync(identityFile, "test-identity\n");
 
-  const fromArg = prepareFromDir(from, noManifest, noTars, extraTars);
+  const fromArg = prepareFromDir(from, noManifest, noTars, extraTars, ageStub, {
+    badSums,
+    corruptAge,
+    masterKeyEnv,
+    memberStyle,
+    noSums,
+    oldFormat,
+    onlyStore,
+    withEnv,
+  });
 
   const clean = scrubEnv();
 
@@ -240,6 +463,10 @@ const runRestore = (opts: RestoreOpts = {}): RunResult & { log: string } => {
     // null: no caller BASE_DOMAIN, so the tree's `.env` decides.
     BASE_DOMAIN: baseDomain ?? undefined,
     NOITE_BACKUP_IMAGE: "stub-image",
+    // The master key is reissued from escrow, never from the archive:
+    // the script refuses a master_key: env archive without it.
+    NOITE_MASTER_KEY: masterKey,
+    NOITE_BACKUP_IDENTITY: identityViaEnv === true ? identityFile : undefined,
     RS_LOG: logFile,
     RS_STATE: stateFile,
     NOITE_TENANCY: tenancy,
@@ -257,12 +484,24 @@ const runRestore = (opts: RestoreOpts = {}): RunResult & { log: string } => {
     S3_ENDPOINT: s3Endpoint ?? undefined,
   };
 
+  const script = path.join(tree, "docker", "restore.sh");
+
+  let identityArgs: string[];
+
+  if (noIdentity === true || identityViaEnv === true) {
+    identityArgs = [];
+  } else if (identityEquals === true) {
+    identityArgs = [`--identity=${identityFile}`];
+  } else {
+    identityArgs = ["--identity", identityFile];
+  }
+
   const args =
     fromArg === undefined
-      ? [path.join(tree, "docker", "restore.sh")]
-      : [path.join(tree, "docker", "restore.sh"), fromArg];
+      ? ["sh", script, ...identityArgs]
+      : ["sh", script, fromArg, ...identityArgs];
 
-  const proc = Bun.spawnSync(["sh", ...args], {
+  const proc = Bun.spawnSync(args, {
     env,
     stderr: "pipe",
     stdin: new Uint8Array(),
@@ -274,6 +513,7 @@ const runRestore = (opts: RestoreOpts = {}): RunResult & { log: string } => {
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
     log: readFileSync(logFile, "utf-8"),
+    tree,
   };
 };
 
@@ -361,12 +601,12 @@ describe("make restore restart", () => {
     }
   });
 
-  test("a backup directory with no tars fails before the stop", () => {
+  test("a backup directory with no archives refuses a partial restore before the stop", () => {
     const r = runRestore({ noTars: true });
 
     expect(r.status).not.toBe(0);
     expect(r.stdout).not.toContain("restored.");
-    expect(r.stderr).toContain("no .tar files");
+    expect(r.stderr).toContain("noite-data.tar.age");
     expect(composeLines(r.log, "down")).toHaveLength(0);
     expect(composeLines(r.log, "up")).toHaveLength(0);
   });
@@ -419,29 +659,6 @@ describe("make restore restart", () => {
     expect(r.stderr).toContain("automatic restart failed");
   });
 
-  test("a missing store is fine when the bucket is external", () => {
-    const r = runRestore({
-      s3Endpoint: "https://s3.example.com",
-      storeGone: true,
-      upWedge: true,
-    });
-
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("every container is running");
-    expect(r.stdout).toContain("restored.");
-  });
-
-  test("an edge-only up succeeds when the bucket is external", () => {
-    const r = runRestore({
-      s3Endpoint: "https://s3.example.com",
-      upPartial: true,
-    });
-
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("every container is running");
-    expect(r.stdout).toContain("restored.");
-  });
-
   test("a direct run follows the .env base domain to the multi overlay", () => {
     const r = runRestore({
       baseDomain: null,
@@ -462,13 +679,155 @@ describe("make restore restart", () => {
     expect(composeLines(r.log, "up")[0]).not.toContain("multi");
   });
 
-  test("a tarball with an unsafe name fails loud instead of injecting the helper shell", () => {
+  test("a tarball with an unsafe name fails loud before the stop", () => {
     const r = runRestore({ extraTars: ["evil;touch pwned.tar"] });
 
     expect(r.status).not.toBe(0);
     expect(r.stdout).not.toContain("restored.");
     expect(r.stderr).toContain("refusing to restore");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("an archive without the database tar refuses a partial restore before the stop", () => {
+    const r = runRestore({ onlyStore: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("noite-data.tar.age");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("a pre-encryption archive is refused outright, checksums or not", () => {
+    const r = runRestore({ oldFormat: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("not a v3 encrypted backup");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("an archive without checksums is refused before the stop", () => {
+    const r = runRestore({ noSums: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("has no SHA256SUMS");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("a checksum mismatch refuses before the stop", () => {
+    const r = runRestore({ badSums: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("an archive that decrypts to unreadable bytes refuses before the stop", () => {
+    const r = runRestore({ corruptAge: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("not a readable tar");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("a dot-dot member refuses before the stop", () => {
+    const r = runRestore({ memberStyle: "traversal" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("dot-dot paths cannot unpack");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("a link escaping the volume refuses before the stop", () => {
+    const r = runRestore({ memberStyle: "abslink" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("must stay inside the volume");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("an in-volume relative link restores", () => {
+    const r = runRestore({ memberStyle: "rellink" });
+
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("restored.");
+    expect(composeLines(r.log, "down")).toHaveLength(1);
     expect(composeLines(r.log, "up")).toHaveLength(1);
+  });
+
+  test("a stray operator env file refuses a mixed archive before the stop", () => {
+    const r = runRestore({ withEnv: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("not part of the v3 format");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("a master_key: env archive refuses without the escrowed key", () => {
+    const r = runRestore({ masterKeyEnv: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("NOITE_MASTER_KEY");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("a master_key: env archive restores once the key is reissued", () => {
+    const r = runRestore({ masterKeyEnv: true, masterKey: "escrowed-value" });
+
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("restored.");
+    expect(composeLines(r.log, "down")).toHaveLength(1);
+    expect(composeLines(r.log, "up")).toHaveLength(1);
+  });
+
+  test("a missing identity refuses before the stop", () => {
+    const r = runRestore({ noIdentity: true });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("no age identity");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
+  });
+
+  test("the identity may arrive via the environment", () => {
+    const r = runRestore({ identityViaEnv: true });
+
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("restored.");
+  });
+
+  test("the identity may use the equals form", () => {
+    const r = runRestore({ identityEquals: true });
+
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("restored.");
+  });
+
+  test("a bundled archive refuses an external-bucket target before the stop", () => {
+    const r = runRestore({ s3Endpoint: "https://s3.example.com" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).not.toContain("restored.");
+    expect(r.stderr).toContain("Refusing the mix");
+    expect(composeLines(r.log, "down")).toHaveLength(0);
+    expect(composeLines(r.log, "up")).toHaveLength(0);
   });
 
   test("the Makefile quotes its FROM argument", () => {

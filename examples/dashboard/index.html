@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Noite third-party dashboard (example)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    body {
+      font-family: system-ui, sans-serif;
+      max-width: 56rem;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      line-height: 1.45;
+    }
+    section {
+      border: 1px solid currentColor;
+      border-radius: 0.5rem;
+      padding: 1rem;
+      margin: 1rem 0;
+    }
+    label {
+      display: block;
+      margin: 0.5rem 0;
+    }
+    input[type="text"],
+    input[type="number"] {
+      width: min(32rem, 100%);
+      padding: 0.35rem;
+      font: inherit;
+    }
+    button {
+      font: inherit;
+      padding: 0.35rem 0.8rem;
+      margin: 0.25rem 0.25rem 0.25rem 0;
+      cursor: pointer;
+    }
+    code,
+    pre {
+      font-family: ui-monospace, monospace;
+    }
+    pre {
+      overflow-x: auto;
+      background: rgba(127, 127, 127, 0.12);
+      padding: 0.75rem;
+      border-radius: 0.4rem;
+      white-space: pre-wrap;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+    }
+    th,
+    td {
+      border: 1px solid currentColor;
+      padding: 0.3rem 0.5rem;
+      text-align: left;
+    }
+    tbody tr[data-id] {
+      cursor: pointer;
+    }
+    .error {
+      color: #b3261e;
+    }
+    .ok {
+      color: #146c2e;
+    }
+    .muted {
+      opacity: 0.75;
+      font-size: 0.9em;
+    }
+  </style>
+  <h1>
+    Noite third-party dashboard <span class="muted">(example client)</span>
+  </h1>
+  <p class="muted">
+    Thin browser client talking <strong>directly</strong> to a runner
+    <code>/v2</code> API — same contract as <code>app.noite.now</code>, no proxy
+    server. Project reads only (<code>GET /v2/projects</code>, get one); not ops
+    parity: no deploys, env, D1/R2/DO, logs, or MCP here. The grant lives in a
+    JS variable only — never in storage, a URL, or a server log.
+  </p>
+
+  <section id="s-connect">
+    <h2>1. Runner API base</h2>
+    <label
+      >Runner API base URL
+      <input
+        id="api-base"
+        type="text"
+        placeholder="https://api.example.com"
+        autocomplete="off"
+        spellcheck="false"
+      />
+    </label>
+    <button id="btn-connect" type="button">Use this runner</button>
+    <p id="connect-status" class="muted" aria-live="polite"></p>
+    <p class="muted">
+      HTTPS required. Plain HTTP is accepted only for loopback
+      (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>).
+    </p>
+  </section>
+
+  <section id="s-pair">
+    <h2>2. Pair (OAuth 2.0 + S256 PKCE, redirectless)</h2>
+    <button id="btn-challenge" type="button">Generate challenge</button>
+    <div id="challenge-box" hidden>
+      <p>
+        Run this on the runner host (admin socket), then paste the one-use code
+        below:
+      </p>
+      <pre id="approve-cmd"></pre>
+      <p class="muted">
+        Scope is pinned server-side by that command — redemption cannot widen
+        it.
+      </p>
+    </div>
+    <label
+      >One-use pairing code (<code>ap_…</code>)
+      <input
+        id="pair-code"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+      />
+    </label>
+    <button id="btn-exchange" type="button">Exchange code for grant</button>
+    <p id="pair-status" class="muted" aria-live="polite"></p>
+  </section>
+
+  <section id="s-session" hidden>
+    <h2>3. Session</h2>
+    <pre id="session-info"></pre>
+    <label
+      >Page size (1–100)
+      <input id="page-limit" type="number" value="20" min="1" max="100" />
+    </label>
+    <button id="btn-list" type="button">List projects</button>
+    <button id="btn-revoke" type="button">Unpair (revoke grant)</button>
+  </section>
+
+  <section id="s-projects" hidden>
+    <h2>4. Projects</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Slug</th>
+          <th>Status</th>
+          <th>Desired</th>
+          <th>Serving SHA</th>
+        </tr>
+      </thead>
+      <tbody id="project-rows"></tbody>
+    </table>
+    <button id="btn-more" type="button" hidden>More (next cursor)</button>
+    <h3>Project detail</h3>
+    <pre id="project-detail" class="muted">Select a project row to GET it.</pre>
+  </section>
+
+  <section id="s-log">
+    <h2>Request log <span class="muted">(browser connection proof)</span></h2>
+    <p class="muted">
+      Every runner call made by this page, in order. A green
+      <code>GET /v2/projects → 200</code> entry with real project JSON is the
+      proof the browser reached the runner directly.
+    </p>
+    <pre id="req-log">— no requests yet —</pre>
+  </section>
+
+  <script type="module">
+    "use strict";
+
+    // ---- In-memory only. Nothing here ever touches localStorage, cookies, or a URL. ----
+    let apiBase = "";
+    let codeVerifier = "";
+    let accessToken = null;
+    let nextCursor = null;
+
+    const $ = (id) => document.getElementById(id);
+    const logEl = $("req-log");
+    let logLines = [];
+
+    function logRequest(method, url, status, ms, summary) {
+      logLines.push(`${method} ${url} → ${status} (${ms} ms) ${summary}`);
+      logEl.textContent = logLines.join("\n");
+    }
+
+    function fail(msg) {
+      return msg;
+    }
+
+    async function timedFetch(url, init) {
+      const start = performance.now();
+      let res;
+      try {
+        res = await fetch(url, {
+          ...init,
+          redirect: "error",
+          credentials: "omit",
+          cache: "no-store",
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch (e) {
+        const ms = Math.round(performance.now() - start);
+        logRequest(init?.method ?? "GET", url, "network-error", ms, String(e));
+        throw new Error(
+          `Network error reaching the runner: ${e.message}. Is the API URL right and is this page's origin in NOITE_DASHBOARD_ORIGINS?`
+        );
+      }
+      const ms = Math.round(performance.now() - start);
+      return { res, ms };
+    }
+
+    function normalizeApiBase(raw) {
+      let url;
+      try {
+        url = new URL(raw.trim());
+      } catch {
+        throw new Error("Runner URL is not a valid URL.");
+      }
+      if (
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        url.pathname !== "/"
+      ) {
+        throw new Error(
+          "Enter the runner origin only, without credentials or a path."
+        );
+      }
+      if (url.protocol === "https:") return url.origin;
+      const loopback = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+      if (url.protocol === "http:" && loopback.has(url.hostname))
+        return url.origin;
+      throw new Error(
+        "Refusing non-HTTPS runner URL (allowed only for loopback http://localhost|127.0.0.1|::1)."
+      );
+    }
+
+    function base64url(bytes) {
+      let s = "";
+      for (const b of bytes) s += String.fromCharCode(b);
+      return btoa(s)
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replaceAll("=", "");
+    }
+
+    async function newVerifier() {
+      // 64 random bytes → 86 base64url chars, inside the 43..128 RFC 7636 range.
+      return base64url(crypto.getRandomValues(new Uint8Array(64)));
+    }
+
+    async function s256Challenge(verifier) {
+      const digest = await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(verifier)
+      );
+      return base64url(new Uint8Array(digest)); // always 43 chars
+    }
+
+    $("btn-connect").addEventListener("click", () => {
+      const el = $("connect-status");
+      try {
+        apiBase = normalizeApiBase($("api-base").value);
+        // A grant belongs to one API origin. Switching runners requires reloading
+        // this page, so an in-flight exchange can never install a token for the
+        // old origin into a session pointed at the new origin.
+        $("api-base").disabled = true;
+        $("btn-connect").disabled = true;
+        el.textContent = `Runner: ${apiBase}`;
+        el.className = "ok";
+      } catch (e) {
+        el.textContent = fail(e.message);
+        el.className = "error";
+      }
+    });
+
+    $("btn-challenge").addEventListener("click", async () => {
+      const el = $("pair-status");
+      if (!apiBase || accessToken) {
+        el.textContent = !apiBase
+          ? "Select a runner first."
+          : "Unpair before generating a new challenge.";
+        el.className = "error";
+        return;
+      }
+      try {
+        codeVerifier = await newVerifier();
+        const challenge = await s256Challenge(codeVerifier);
+        $("approve-cmd").textContent =
+          `noite-runner admin approve create --principal <id> \\\n` +
+          `  --instance \\\n` +
+          `  --scope project:read \\\n` +
+          `  --challenge ${challenge}`;
+        $("challenge-box").hidden = false;
+        el.textContent =
+          "Challenge ready. Approve it on the runner host, then paste the ap_… code.";
+        el.className = "muted";
+      } catch (e) {
+        el.textContent = fail(
+          `This page needs WebCrypto (serve over https or http://localhost): ${e.message}`
+        );
+        el.className = "error";
+      }
+    });
+
+    $("btn-exchange").addEventListener("click", async () => {
+      const el = $("pair-status");
+      el.className = "muted";
+      if (accessToken) {
+        el.textContent = "Unpair before exchanging another code.";
+        return;
+      }
+      if (!apiBase) {
+        el.textContent = fail("Set the runner API base first (step 1).");
+        el.className = "error";
+        return;
+      }
+      if (!codeVerifier) {
+        el.textContent = fail("Generate a challenge first.");
+        el.className = "error";
+        return;
+      }
+      const code = $("pair-code").value.trim();
+      if (!code) {
+        el.textContent = fail("Paste the one-use pairing code.");
+        el.className = "error";
+        return;
+      }
+      el.textContent = "Exchanging…";
+      $("btn-exchange").disabled = true;
+      $("btn-challenge").disabled = true;
+      const url = `${apiBase}/v2/pairing/token`;
+      try {
+        const { res, ms } = await timedFetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            grant_type: "authorization_code",
+            code,
+            code_verifier: codeVerifier,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          logRequest("POST", url, res.status, ms, body.error ?? "oauth error");
+          el.textContent = fail(
+            `Exchange refused (${body.error ?? res.status}: ${body.error_description ?? "unknown"}). Codes are one-use — approve again for a fresh one.`
+          );
+          el.className = "error";
+          return;
+        }
+        if (typeof body.access_token !== "string" || !body.access_token) {
+          throw new Error("The runner returned no access token.");
+        }
+        accessToken = body.access_token; // memory only
+        codeVerifier = ""; // single use
+        $("pair-code").value = "";
+        logRequest("POST", url, res.status, ms, `grant ${body.grant_id}`);
+        $("session-info").textContent =
+          `principal: ${body.principal_id}\ngrant: ${body.grant_id}\nscope: ${body.scope}\nexpires: ${body.expires_at ?? "none"}`;
+        $("s-session").hidden = false;
+        $("s-projects").hidden = false;
+        el.textContent = "Paired. Grant is in memory only.";
+        el.className = "ok";
+      } catch (e) {
+        el.textContent = fail(e.message);
+        el.className = "error";
+      } finally {
+        $("btn-exchange").disabled = false;
+        $("btn-challenge").disabled = false;
+      }
+    });
+
+    function authHeaders() {
+      return { authorization: `Bearer ${accessToken}` };
+    }
+
+    async function listProjects(cursor) {
+      if (!accessToken) throw new Error("Pair first (step 2).");
+      const limit = Math.min(
+        100,
+        Math.max(1, Number($("page-limit").value) || 20)
+      );
+      const q = new URLSearchParams({ limit: String(limit) });
+      if (cursor) q.set("cursor", cursor);
+      const url = `${apiBase}/v2/projects?${q}`;
+      const { res, ms } = await timedFetch(url, { headers: authHeaders() });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        logRequest(
+          "GET",
+          url,
+          res.status,
+          ms,
+          body.message ?? body.code ?? "error"
+        );
+        throw new Error(
+          `List refused: HTTP ${res.status} (${body.code ?? body.message ?? "unknown"}). The grant may lack project:read or have been revoked.`
+        );
+      }
+      logRequest(
+        "GET",
+        url,
+        res.status,
+        ms,
+        `${body.projects?.length ?? 0} project(s)`
+      );
+      return body;
+    }
+
+    function renderProjects(page, append) {
+      const tbody = $("project-rows");
+      if (!append) tbody.textContent = "";
+      for (const p of page.projects ?? []) {
+        const tr = document.createElement("tr");
+        tr.dataset.id = p.id;
+        for (const key of ["slug", "status", "desiredState"]) {
+          const td = document.createElement("td");
+          td.textContent = p[key] ?? "—";
+          tr.appendChild(td);
+        }
+        const sha = document.createElement("td");
+        sha.textContent = p.servingSha
+          ? String(p.servingSha).slice(0, 12)
+          : "—";
+        tr.appendChild(sha);
+        tbody.appendChild(tr);
+      }
+      nextCursor = page.nextCursor ?? null;
+      $("btn-more").hidden = nextCursor === null;
+    }
+
+    $("btn-list").addEventListener("click", async () => {
+      try {
+        renderProjects(await listProjects(null), false);
+      } catch (e) {
+        $("project-detail").textContent = fail(e.message);
+      }
+    });
+
+    $("btn-more").addEventListener("click", async () => {
+      if (!nextCursor) return;
+      try {
+        renderProjects(await listProjects(nextCursor), true);
+      } catch (e) {
+        $("project-detail").textContent = fail(e.message);
+      }
+    });
+
+    $("project-rows").addEventListener("click", async (ev) => {
+      const tr = ev.target.closest("tr[data-id]");
+      if (!tr) return;
+      const url = `${apiBase}/v2/projects/${encodeURIComponent(tr.dataset.id)}`;
+      $("project-detail").textContent = "Loading…";
+      try {
+        const { res, ms } = await timedFetch(url, { headers: authHeaders() });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          logRequest("GET", url, res.status, ms, body.code ?? "error");
+          $("project-detail").textContent = fail(
+            `Get refused: HTTP ${res.status}.`
+          );
+          return;
+        }
+        logRequest("GET", url, res.status, ms, body.slug ?? "");
+        $("project-detail").textContent = JSON.stringify(body, null, 2);
+      } catch (e) {
+        $("project-detail").textContent = fail(e.message);
+      }
+    });
+
+    $("btn-revoke").addEventListener("click", async () => {
+      if (!accessToken) return;
+      const url = `${apiBase}/v2/pairing/revoke`;
+      $("btn-revoke").disabled = true;
+      try {
+        const { res, ms } = await timedFetch(url, {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!res.ok && res.status !== 401) {
+          logRequest("POST", url, res.status, ms, "revocation refused");
+          throw new Error(
+            `The runner refused revocation (HTTP ${res.status}). The grant is retained for retry.`
+          );
+        }
+        logRequest(
+          "POST",
+          url,
+          res.status,
+          ms,
+          res.ok ? "revoked" : "grant already invalid"
+        );
+        accessToken = null;
+        nextCursor = null;
+        $("s-session").hidden = true;
+        $("s-projects").hidden = true;
+        $("project-rows").textContent = "";
+        $("project-detail").textContent = "";
+        $("pair-status").textContent = "Unpaired. Grant cleared from memory.";
+      } catch (e) {
+        $("pair-status").textContent = e.message;
+        $("pair-status").className = "error";
+      } finally {
+        $("btn-revoke").disabled = false;
+      }
+    });
+  </script>
+</html>

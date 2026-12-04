@@ -1,21 +1,21 @@
 #!/bin/sh
-# Refusal lane (`make e2e-upgrade`): prove the tree refuses pre-reset data.
-# Seeds the last pre-reset release's published image (`v0.1.0-beta.6`)
+# Refusal lane (`make e2e-upgrade`): prove the tree refuses pre-0.3 data.
+# Seeds the last 0.2 release's published image (`v0.2.0-beta.2`)
 # through the public surface (app + env var, deploy, custom domain claim,
 # collaborator, worker-written D1/R2 state), stops it, restarts the tree
 # image on the SAME volumes and bucket, and asserts the tree REFUSES to
-# boot: the stack never becomes ready and the container logs carry the reset
-# message. A successful boot that serves the seed back is a lane FAILURE.
-# The old image then reboots on the untouched volumes and the seed is
-# verified against it, proving the refusal reshaped nothing.
+# boot: the stack never becomes ready and the container logs carry the
+# refusal message. A successful boot that serves the seed back is a lane
+# FAILURE. The old image then reboots on the untouched volumes and the seed
+# is verified against it, proving the refusal reshaped nothing.
 #
-# This is the one-cycle shape across the 0.2.0 beta reset (which has no
-# upgrade path: pre-reset installs reinstall, see
-# apps/website/docs/self-hosting/operations.mdx). After the first post-reset
-# release (`v0.2.0-beta.1`) ships, this lane returns to proving
-# previous-release -> tree upgrades in place (seed on the previous release,
-# restart on the tree, verify the seed reads back and the app still serves).
-# Keep the refusal assertion simple and robust: never-ready plus the reset
+# This is the standing shape across the 0.3.0 clean break (which has no
+# upgrade path: pre-0.3 installs reinstall, see
+# apps/website/docs/self-hosting/operations.mdx). The lane never returns to
+# proving previous-release -> tree upgrades in place: every pre-0.3 stamp
+# (200 and lower, including populated unstamped databases) must refuse, and
+# the old-image reboot must keep serving the seed.
+# Keep the refusal assertion simple and robust: never-ready plus the refusal
 # message in the logs, then the old-image reboot proving untouched data.
 #
 # The old side boots and is probed with the previous release's own lane
@@ -23,7 +23,7 @@
 # tree's: a rename between releases leaves the old stack failing the tree's
 # readiness probes for a healthy seed.
 #
-# Previous tag: the last pre-reset release (`v0.1.0-beta.6`). Override with
+# Previous tag: the last 0.2 release (`v0.2.0-beta.2`). Override with
 # PREV_TAG=<tag> (the image is `ghcr.io/ryuzcorp/noite:<tag without v>`)
 # or PREV_IMAGE=<ref> outright — a local image for proving a branch
 # (never pulled; the daemon must already hold the tag). The new side builds
@@ -53,8 +53,8 @@ resolve_prev_tag() {
     printf '%s\n' "$PREV_TAG"
     return 0
   fi
-  # The refusal cycle has exactly one old side: the last pre-reset release.
-  printf '%s\n' "v0.1.0-beta.6"
+  # The refusal cycle has exactly one old side: the last 0.2 release.
+  printf '%s\n' "v0.2.0-beta.2"
 }
 
 PREV_TAG_RESOLVED="$(resolve_prev_tag || true)"
@@ -230,22 +230,22 @@ wait_ready() {
   return 1
 }
 
-# wait_refusal: the tree must never become ready on pre-reset data. Poll up
-# to 5 min: a ready stack is an immediate failure (return 1); the reset
+# wait_refusal: the tree must never become ready on pre-0.3 data. Poll up
+# to 5 min: a ready stack is an immediate failure (return 1); the refusal
 # message in the container logs is the expected refusal (return 0). The
 # refusal wording is owned by apps/runner/src/schema_version.rs; match it
-# loosely ("refusing to start" plus "cannot be upgraded"/reset) so a reword
-# there degrades to a timeout failure, never to a false pass.
+# loosely ("refusing to start" plus "cannot be upgraded"/"before 0.3.0") so
+# a reword there degrades to a timeout failure, never to a false pass.
 wait_refusal() {
   _ref_attempt=0
   while [ "$_ref_attempt" -lt 60 ]; do
     if sh docker/doctor.sh >/dev/null 2>&1; then
-      echo "error: the tree image became ready on pre-reset data (expected a refusal)"
+      echo "error: the tree image became ready on pre-0.3 data (expected a refusal)"
       return 1
     fi
     # shellcheck disable=SC2086
     if $CE2E logs --tail=200 noite 2>&1 | grep -qi "refusing to start" && \
-      $CE2E logs --tail=2000 noite 2>&1 | grep -qi "cannot be upgraded\|reset\|0\.1\.0-beta"; then
+      $CE2E logs --tail=2000 noite 2>&1 | grep -qi "cannot be upgraded\|before 0\.3\.0"; then
       return 0
     fi
     _ref_attempt=$((_ref_attempt + 1))
@@ -311,9 +311,9 @@ else
   # shellcheck disable=SC2086
   $CE2E -f docker/compose.build.yaml up -d --build || fail_down "tree image failed to start"
 fi
-echo "==> assert the tree refuses the pre-reset data (5 min)"
+echo "==> assert the tree refuses the pre-0.3 data (5 min)"
 if ! wait_refusal; then
-  fail_down "tree image did not refuse the pre-reset data (it booted, or never printed the reset message)"
+  fail_down "tree image did not refuse the pre-0.3 data (it booted, or never printed the refusal message)"
 fi
 # shellcheck disable=SC2086
 $CE2E logs --tail=20 noite 2>&1 | grep -i "refusing to start" || true
@@ -328,7 +328,7 @@ wait_ready "$OLD_DOCTOR" || fail_down "old stack never became ready after the re
 echo "==> verify the seed still reads back on the old image"
 (
   cd apps/noite && UPGRADE_PHASE=verify npx playwright test -c upgrade.config.ts
-) || fail_down "verify phase failed (the tree reshaped pre-reset data it should have refused)"
+) || fail_down "verify phase failed (the tree reshaped pre-0.3 data it should have refused)"
 
 LANE_END="$(date +%s)"
 echo "==> upgrade lane green in $((LANE_END - LANE_START))s: ${PREV_TAG_RESOLVED} seed refused by the tree, old image still serves it back"

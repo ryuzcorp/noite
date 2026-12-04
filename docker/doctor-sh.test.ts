@@ -3,20 +3,20 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-//! doctor.sh's generation gate (the 0.2.0 beta reset): the runner refuses
-//! pre-reset data on stderr, so the boot-log capture must merge stderr, and
-//! the verdict must match the reset-specific marker — `Plan::TooNew` also
+//! doctor.sh's generation gate (the 0.3.0 clean break): the runner refuses
+//! pre-0.3 data on stderr, so the boot-log capture must merge stderr, and
+//! the verdict must match the break-specific marker — `Plan::TooNew` also
 //! says "refusing to start" + "cannot be upgraded", and misreading it as
-//! pre-reset tells the operator to delete volumes. The whole script runs
+//! pre-0.3 tells the operator to delete volumes. The whole script runs
 //! with a fake `docker` (ps/exec/logs) and a failing `curl`.
 const REPO = path.resolve(import.meta.dir, "..");
 const DOCTOR = path.join(REPO, "docker", "doctor.sh");
 
-const PRE_RESET_REFUSAL =
-  "refusing to start: this database was written by a Noite release before the 0.2.0 beta reset and cannot be upgraded. Back it up if you need it, wipe the data volume and the bucket prefix (or use an empty bucket), then install fresh.";
+const PRE_03_REFUSAL =
+  "refusing to start: this database was written by a Noite release before 0.3.0 and cannot be upgraded. Back it up if you need it, wipe the data volume and the bucket prefix (or use an empty bucket), then install fresh.";
 
 const TOO_NEW_REFUSAL =
-  "refusing to start: this database was written by a newer Noite release (schema version 201; this image only understands up to 200). Install the image matching that schema version, or restore a backup taken before the upgrade. Downgrading across a schema change is not supported.";
+  "refusing to start: this database was written by a newer Noite release (schema version 301; this image only understands up to 300). Install the image matching that schema version, or restore a backup taken before the upgrade. Downgrading across a schema change is not supported.";
 
 let dir: string;
 
@@ -84,22 +84,22 @@ esac
 };
 
 describe("doctor.sh generation gate", () => {
-  test("a pre-reset refusal on stderr is diagnosed", () => {
-    const result = runDoctor({ err: `boom\n${PRE_RESET_REFUSAL}\n` });
+  test("a pre-0.3 refusal on stderr is diagnosed", () => {
+    const result = runDoctor({ err: `boom\n${PRE_03_REFUSAL}\n` });
 
-    expect(result.stdout).toContain("FAIL pre-reset data");
+    expect(result.stdout).toContain("FAIL pre-0.3 data");
   });
 
-  test("a pre-reset refusal on stdout is diagnosed", () => {
-    const result = runDoctor({ out: PRE_RESET_REFUSAL });
+  test("a pre-0.3 refusal on stdout is diagnosed", () => {
+    const result = runDoctor({ out: PRE_03_REFUSAL });
 
-    expect(result.stdout).toContain("FAIL pre-reset data");
+    expect(result.stdout).toContain("FAIL pre-0.3 data");
   });
 
-  test("a newer-schema refusal is not a pre-reset verdict", () => {
+  test("a newer-schema refusal is not a pre-0.3 verdict", () => {
     const result = runDoctor({ err: TOO_NEW_REFUSAL, out: TOO_NEW_REFUSAL });
 
-    expect(result.stdout).not.toContain("FAIL pre-reset data");
+    expect(result.stdout).not.toContain("FAIL pre-0.3 data");
     expect(result.stdout).toContain("newer Noite release");
   });
 });

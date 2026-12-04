@@ -77,21 +77,19 @@ else
   echo "FAIL runner /ready: ${ready:-no answer}"
   fail=1
 fi
-# Generation gate (the 0.2.0 beta reset): pre-reset data (Noite <= 0.1.0-beta.6)
-# is refused, never migrated. When /ready is red because the runner refused to
-# start on it, name the reset and the reinstall steps instead of leaving a
-# bare "no answer". The refusal marker is the reset-specific
-# "before the 0.2.0 beta reset" shared by the runner
-# (apps/runner/src/schema_version.rs `PRE_RESET_REFUSAL`), the control guard
-# (`apps/noite/src/db/migrations/001_baseline.sql`) and the installer
-# (`docker/install.sh`, `apps/website/public/run.sh`): match it exactly. The
-# generic "refusing to start" + "cannot be upgraded" also matches a database
-# stamped by a *newer* release (`Plan::TooNew`), which must never read as
-# pre-reset — its fix is the matching image, never volume removal.
+# Generation gate (the 0.3.0 clean break): pre-0.3 data (any release before
+# 0.3.0, stamp 200 and lower) is refused, never migrated. When /ready is red
+# because the runner refused to start on it, name the break and the
+# reinstall steps instead of leaving a bare "no answer". The refusal marker
+# is the break-specific "before 0.3.0" from the runner
+# (apps/runner/src/schema_version.rs `PRE_03_REFUSAL`): match it exactly.
+# The generic "refusing to start" + "cannot be upgraded" also matches a
+# database stamped by a *newer* release (`Plan::TooNew`), which must never
+# read as pre-0.3 — its fix is the matching image, never volume removal.
 if [ "$ready_ok" -eq 0 ]; then
   reset_logs="$("$ENGINE" logs --tail=200 "$CID" 2>&1 || true)"
-  if printf '%s' "$reset_logs" | grep -qi "before the 0.2.0 beta reset"; then
-    echo "FAIL pre-reset data: the runner refused this database/volume set and it cannot be upgraded. Across the 0.2.0 beta reset: reinstall, no upgrade."
+  if printf '%s' "$reset_logs" | grep -qi "before 0\.3\.0"; then
+    echo "FAIL pre-0.3 data: the runner refused this database/volume set and it cannot be upgraded. Across the 0.3.0 clean break: reinstall, no upgrade."
     echo "     1. optionally back up first (https://noite.now/self-hosting/operations#backups)"
     echo "     2. down the stack and drop its volumes: docker compose down -v (multi installs add -f compose.yaml -f compose.multi.yaml)"
     echo "     3. move the old .env aside (the installer refuses a .env with CELLD_* or a 0.1.0 image pin)"
