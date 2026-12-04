@@ -40,9 +40,34 @@ sensitive:
   - "apps/runner/src/service/source.rs"
   # Branch create resolves the caller's `from` ref and publishes the branch.
   - "apps/runner/src/service/git.rs"
-  # PR create/merge/review resolve the head/base refs: a wrong resolution
-  # publishes or reviews a hidden snapshot as a branch.
-  - "apps/runner/src/service/prs.rs"
+  # GitHub owns pull requests and reviews now (Farol 0.3): the native forge
+  # was deleted, so there is no head/base resolution left to get wrong.
+  # Runner-native identity and scoped grants: the closed scope vocabulary,
+  # the typed resource restriction, digest-stored bearers and the
+  # synchronous expiry/revocation/disabled checks. A bug here forges or
+  # widens a grant.
+  - "apps/runner/src/authority.rs"
+  - "apps/runner/src/authority/**"
+  # The KEK every service credential is sealed with: loss or silent
+  # replacement strands or exposes every sealed secret.
+  - "apps/runner/src/host/master_key.rs"
+  # The /v2 boundary: grant middleware, project/MCP/SSE/pairing/ingest
+  # routes, the browser-origin check and the OAuth PKCE exchange — what
+  # decides who the caller is on the public API.
+  - "apps/runner/src/api/farol*"
+  - "apps/runner/src/api/github_webhook.rs"
+  # The schema stamp that refuses pre-0.3 lineages: weakening it upgrades
+  # (and reshapes) databases the clean break must refuse.
+  - "apps/runner/src/schema_version.rs"
+  # Generation-fenced activation: stale completions must never publish.
+  - "apps/runner/src/deployment_target.rs"
+  - "apps/runner/src/deployment_target/**"
+  - "apps/runner/src/host/target_fence.rs"
+  # Private previews and zero-inbound ingress: the preview gate, the tunnel
+  # supervisor and the flat-hostname resolution. A bug here exposes a
+  # private preview or binds the management plane publicly.
+  - "apps/runner/src/host/preview_auth.rs"
+  - "apps/runner/src/host/tunnel.rs"
   - "apps/runner/src/host/env_gate.rs"
   # The admin-role gate on per-app limits (#79).
   - "apps/runner/src/service/limits.rs"
