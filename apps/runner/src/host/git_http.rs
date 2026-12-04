@@ -1,7 +1,24 @@
 //! Git smart-HTTP adapter: stock `git push`/`fetch` → local bare → S3 tip bundles.
 //!
-//! Clients talk HTTP Basic (`git` / profile API key). The runner asks the UI to
-//! verify the key and collaborator role (`view` for fetch, `push` for receive).
+//! Clients talk HTTP Basic (`git` / opaque runner grant as password). The
+//! runner resolves the project from the URL slug first, then authenticates
+//! the grant locally against runner SQLite
+//! (`crate::authority::authenticate`) and checks one scope per operation:
+//! `ProjectRead` for fetch (`upload-pack`, including its `info/refs`
+//! advertisement) and `ProjectDeploy` for push (`receive-pack`, including
+//! its advertisement). There is no control-worker round-trip, no
+//! push-to-create, and no bearer or legacy-key fallback: an unknown slug is
+//! a plain 404, an unknown/revoked grant or a missing scope is a uniform
+//! 401, and a datastore failure fails closed (5xx, never served).
+//!
+//! Git ref implications of target grants: git authorizes at project level
+//! (`allows(scope, Some(app.id), None)`), so a grant scoped to a narrower
+//! target (e.g. a preview environment) does not confer fetch or push access.
+//! Only an untargeted project grant — or instance admin, which additionally
+//! restores the old `admin` push policy (force-push, delete, protected
+//! `main`) while plain `ProjectDeploy` keeps the `push` policy
+//! (create + fast-forward only) — satisfies the check.
+//!
 //! Object layout stays `git/{slug}/refs/heads/<branch>/<sha>.bundle` plus one
 //! `git/{slug}/MANIFEST.json` linearization point, so tip-poll and deploy keep
 //! working without git-remote-s3 on the client.
@@ -11,6 +28,17 @@
 //! rejects before mutation; pushes to one slug are serialized by an in-process
 //! mutex; all ref bundles land first and the manifest flips once, so readers
 //! never see a half-written push.
+//!
+//! Cross-app races close with the slug guard: reads hold the runner's
+//! per-slug lock from app-id revalidation through the git process itself, so
+//! a rename or purge cannot repoint the slug mid-read; the write path
+//! re-authenticates the bearer at the mutation boundary (after the upload and
+//! the guard), so a grant revoked mid-push refuses before any ref moves.
+//! Pushes audit who landed what (`git.receive-pack` rows keyed by the
+//! grant's principal/grant ids, one per landed tip plus refusals and errors,
+//! never secrets). Audit rows are observational: SQLite and S3 share no
+//! transaction, so nothing here claims cross-store atomicity — admission is
+//! recorded before mutation, the durable outcome after.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,8 +53,9 @@ use axum::{
 use base64::Engine;
 use http_body_util::BodyExt;
 use serde::Deserialize;
-use serde_json::json;
 
+use crate::authority::audit::{write_audit, AuditEntry};
+use crate::authority::{Access, Scope};
 use crate::config::Config;
 use crate::db;
 use crate::host::exec;
@@ -43,29 +72,141 @@ pub struct InfoRefsQuery {
     pub service: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct GitAuthOk {
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    role: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// What `authorize` resolved for one request.
+/// What `authorize` resolved for one request: the row the bearer was checked
+/// against. Callers re-resolve under the slug guard before touching any repo.
 struct Authed {
     app: App,
-    role: String,
 }
 
-/// What a refusal from the UI looks like to the git client. The create path
-/// (A5) surfaces the UI's own message — 403 over the account's app limit, 404
-/// for an invalid or reserved slug; every other need keeps the uniform 401.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    Uniform,
-    Detailed,
+/// The race a slug-keyed remote always carries: authorize, open, and read can
+/// straddle a rename or purge that repoints the slug at a different app (or
+/// nothing). Reads close it by holding the runner's per-slug lock from the
+/// app-id revalidation through the git process itself — rename/purge/create
+/// take the same guard, so the repo opened here cannot belong to a successor
+/// app. Uses the locked sync variant: the unlocked one would re-take this
+/// guard inside `rehydrate` and self-deadlock. The guard is returned held so
+/// the caller keeps it across the git invocation.
+#[allow(clippy::result_large_err)]
+async fn guarded_bare(
+    state: &AppState,
+    slug: &str,
+    app_id: &str,
+) -> Result<(App, PathBuf, tokio::sync::OwnedMutexGuard<()>), Response> {
+    let guard = state.wal.lock(slug).await;
+    let current = match db::get_app_by_slug(&state.pool, slug).await {
+        Ok(Some(current)) if current.id == app_id => current,
+        Ok(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "the app was deleted or renamed; fetch again",
+            )
+                .into_response());
+        }
+        Err(e) => {
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: project revalidation failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
+        }
+    };
+    let bare = match state.wal.ensure_synced_locked(slug).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: worktree sync failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
+        }
+    };
+    Ok((current, bare, guard))
+}
+
+/// The write grant re-checked at the mutation boundary: the bearer that
+/// passed `authorize` before a (possibly large) upload may have been revoked
+/// — or narrowed to another project — while the body streamed or the push
+/// waited on the slug lock. A grant that is gone or no longer covers this
+/// project refuses here, before git touches any ref. Datastore failures fail
+/// closed; the returned [`Access`] carries the principal/grant ids the push
+/// audits under.
+#[allow(clippy::result_large_err)]
+async fn revalidate_write(
+    state: &AppState,
+    headers: &HeaderMap,
+    app_id: &str,
+) -> Result<Access, Response> {
+    let Some(token) = decode_basic(headers).and_then(|(user, pass)| extract_grant(&user, &pass))
+    else {
+        return Err(unauthorized());
+    };
+    let access: Access = match crate::authority::authenticate(&state.pool, &token).await {
+        Ok(Some(access)) => access,
+        Ok(None) => return Err(unauthorized()),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "git receive: grant revalidation failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
+        }
+    };
+    if !access.allows(Scope::ProjectDeploy, Some(app_id), None) {
+        return Err(unauthorized());
+    }
+    Ok(access)
+}
+
+/// Record permission to start the external Git write at one SQLite commit
+/// point. The grant's scope and resource are immutable and already checked;
+/// a revocation or expiry before this statement refuses admission. Once
+/// admitted, an in-flight Git operation is not interrupted by revocation.
+async fn admit_push(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project_id: &str,
+) -> sqlx::Result<bool> {
+    let now = crate::models::now_iso();
+    sqlx::query(
+        "INSERT INTO audit_log (ts, actor_id, grant_id, action, project_id, outcome, scopes)
+         SELECT ?, g.principal_id, g.id, 'git.receive-pack', ?, 'admitted', g.scopes
+         FROM grant g JOIN principal p ON p.id = g.principal_id
+         WHERE g.id = ? AND g.principal_id = ? AND g.revoked_at IS NULL
+           AND (g.expires_at IS NULL OR g.expires_at > ?) AND p.disabled_at IS NULL",
+    )
+    .bind(&now)
+    .bind(project_id)
+    .bind(&access.grant_id)
+    .bind(&access.principal_id)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected() == 1)
+}
+
+/// Outcome audit. A failure to record the final outcome cannot roll back an
+/// already durable S3 write; the committed admission remains visible.
+async fn audit_push(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project_id: &str,
+    sha: Option<&str>,
+    outcome: &str,
+) {
+    let entry = AuditEntry {
+        actor_id: access.principal_id.clone(),
+        grant_id: access.grant_id.clone(),
+        action: "git.receive-pack".to_string(),
+        project_id: Some(project_id.to_string()),
+        target_id: None,
+        sha: sha.map(str::to_string),
+        outcome: outcome.to_string(),
+        scopes: access.scopes.clone(),
+    };
+    if let Err(e) = write_audit(pool, &entry).await {
+        tracing::warn!(error = %format!("{e:#}"), "git receive: audit write failed");
+    }
+}
+
+/// The scope each advertised service needs: fetching (clone/fetch) reads,
+/// pushing deploys. Unknown services are refused before any auth runs.
+fn scope_for_service(service: &str) -> Option<Scope> {
+    match service {
+        "git-upload-pack" => Some(Scope::ProjectRead),
+        "git-receive-pack" => Some(Scope::ProjectDeploy),
+        _ => None,
+    }
 }
 
 // The Err variant carries a full Response (over the lint's size budget),
@@ -77,111 +218,36 @@ async fn authorize(
     state: &AppState,
     slug: &str,
     headers: &HeaderMap,
-    need: &str,
+    scope: Scope,
 ) -> Result<Authed, Response> {
     let Some((user, pass)) = decode_basic(headers) else {
         return Err(unauthorized());
     };
-    let Some(key) = extract_api_key(&user, &pass) else {
+    let Some(token) = extract_grant(&user, &pass) else {
         return Err(unauthorized());
     };
-    match db::get_app_by_slug(&state.pool, slug).await {
-        Ok(Some(app)) => {
-            let role = ui_git_auth(state, slug, &key, need, Refusal::Uniform).await?;
-            return Ok(Authed { app, role });
-        }
-        Ok(None) => {}
+    let app = match db::get_app_by_slug(&state.pool, slug).await {
+        Ok(Some(app)) => app,
+        Ok(None) => return Err(unauthorized()),
         Err(e) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: project lookup failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
         }
-    }
-    // A5: a receive-pack for an unknown slug asks the UI to create the app —
-    // it re-checks the key, the slug rules and the account limit — and only
-    // then is the push served. Fetch keeps its plain 404.
-    if need != "push" {
-        return Err(repo_not_found("repository not found"));
-    }
-    let role = ui_git_auth(state, slug, &key, "create", Refusal::Detailed).await?;
-    match db::get_app_by_slug(&state.pool, slug).await {
-        Ok(Some(app)) => Ok(Authed { app, role }),
-        // The UI answered "created" but the row is not visible: never serve
-        // half a push.
-        Ok(None) => Err(repo_not_found("repository not found")),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
-    }
-}
-
-/// Ask the UI to verify the key — and, on `need = create`, to create the app.
-/// Returns the collaborator role; the body message of a `Detailed` refusal is
-/// handed to the git client so an over-limit or reserved-slug push reads.
-///
-/// The Err variant carries a full Response (see `authorize` above).
-#[allow(clippy::result_large_err)]
-async fn ui_git_auth(
-    state: &AppState,
-    slug: &str,
-    key: &str,
-    need: &str,
-    refusal: Refusal,
-) -> Result<String, Response> {
-    let url = format!("{}/internal/git-auth", crate::config::CONTROL_UPSTREAM_URL);
-    let res = match reqwest::Client::new()
-        .post(&url)
-        .bearer_auth(&state.config.runner_token)
-        .json(&json!({ "key": key, "slug": slug, "need": need }))
-        .send()
-        .await
-    {
-        Ok(r) => r,
+    };
+    let access: Access = match crate::authority::authenticate(&state.pool, &token).await {
+        Ok(Some(access)) => access,
+        Ok(None) => return Err(unauthorized()),
         Err(e) => {
-            tracing::warn!(error = %e, "git-auth: UI unreachable");
-            return Err((StatusCode::BAD_GATEWAY, "auth service unavailable").into_response());
+            tracing::warn!(slug = %slug, error = %format!("{e:#}"), "git-auth: grant lookup failed");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
         }
     };
-    let status = res.status();
-    let reply: GitAuthOk = res.json().await.unwrap_or(GitAuthOk {
-        ok: false,
-        role: None,
-        error: None,
-    });
-    if status == StatusCode::UNAUTHORIZED {
+    // Uniform 401 on a missing scope: a valid grant for another project reads
+    // exactly like no grant, so scope failures are not a project oracle.
+    if !access.allows(scope, Some(&app.id), None) {
         return Err(unauthorized());
     }
-    if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
-        if refusal == Refusal::Detailed {
-            let message = reply.error.unwrap_or_else(|| "unauthorized".to_string());
-            return Err((status, message).into_response());
-        }
-        return Err(if status == StatusCode::NOT_FOUND {
-            repo_not_found("repository not found")
-        } else {
-            unauthorized()
-        });
-    }
-    if !status.is_success() {
-        tracing::warn!(status = %status, "git-auth: unexpected status");
-        return Err(unauthorized());
-    }
-    if !reply.ok {
-        return Err(unauthorized());
-    }
-    // NOITE-GIT-002: this reply is an authorization decision, so an absent or
-    // unknown role denies instead of defaulting to a write-capable one.
-    let Some(role) = reply.role.as_deref().filter(|role| is_role(role)) else {
-        tracing::warn!(slug, role = ?reply.role, "git-auth: the UI answered without a known role");
-        return Err(unauthorized());
-    };
-    Ok(role.to_string())
-}
-
-/// The roles a git-auth reply may name: everything else (absent, empty, or a
-/// role this runner does not know) is treated as a refusal.
-fn is_role(role: &str) -> bool {
-    matches!(role, "view" | "push" | "admin")
-}
-
-fn repo_not_found(message: &str) -> Response {
-    (StatusCode::NOT_FOUND, message.to_string()).into_response()
+    Ok(Authed { app })
 }
 
 /// Test-only mirror locator: the canonical push-mirror path the WAL manages
@@ -227,14 +293,14 @@ fn decode_basic(headers: &HeaderMap) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
-fn extract_api_key(user: &str, pass: &str) -> Option<String> {
-    if !pass.is_empty() {
-        return Some(pass.to_string());
+/// The Basic convention: username `git`, opaque runner grant as password. The
+/// password is the whole credential — legacy fallbacks (the bare user as key,
+/// profile API keys, bearer tokens) are refused.
+fn extract_grant(user: &str, pass: &str) -> Option<String> {
+    if user != GIT_USER || pass.is_empty() {
+        return None;
     }
-    if !user.is_empty() && user != GIT_USER {
-        return Some(user.to_string());
-    }
-    None
+    Some(pass.to_string())
 }
 
 fn unauthorized() -> Response {
@@ -458,18 +524,6 @@ pub(crate) async fn after_receive(
     })
 }
 
-/// The push mirror, rebuilt from the manifest when missing or stale. A cold
-/// mirror is a hard error (nothing usable to serve); a hot mirror serves
-/// from what is local when the rebuild fails, same as before manifests
-/// existed.
-async fn synced_bare(state: &AppState, slug: &str) -> Result<PathBuf, String> {
-    match crate::host::forge::hydrate(&state.wal, slug).await {
-        crate::host::forge::MirrorPhase::Synced { bare }
-        | crate::host::forge::MirrorPhase::Degraded { bare, .. } => Ok(bare),
-        crate::host::forge::MirrorPhase::Refused(e) => Err(format!("{e:#}")),
-    }
-}
-
 pub async fn info_refs(
     State(state): State<AppState>,
     AxumPath(slug): AxumPath<String>,
@@ -479,21 +533,18 @@ pub async fn info_refs(
     let Some(service) = q.service.as_deref() else {
         return (StatusCode::FORBIDDEN, "service required").into_response();
     };
-    if service != "git-upload-pack" && service != "git-receive-pack" {
+    let Some(scope) = scope_for_service(service) else {
         return (StatusCode::FORBIDDEN, "unsupported service").into_response();
-    }
-    let need = if service == "git-receive-pack" {
-        "push"
-    } else {
-        "view"
     };
-    let Authed { app, .. } = match authorize(&state, &slug, &headers, need).await {
+    let Authed { app } = match authorize(&state, &slug, &headers, scope).await {
         Ok(t) => t,
         Err(r) => return r,
     };
-    let bare = match synced_bare(&state, &app.slug).await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    // The guard stays held across the git invocation below: a rename or purge
+    // cannot repoint the slug at another app's repo mid-read.
+    let (_, bare, _guard) = match guarded_bare(&state, &slug, &app.id).await {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let prog = if service == "git-upload-pack" {
         "upload-pack"
@@ -549,13 +600,15 @@ pub async fn upload_pack(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Authed { app, .. } = match authorize(&state, &slug, &headers, "view").await {
+    let Authed { app } = match authorize(&state, &slug, &headers, Scope::ProjectRead).await {
         Ok(t) => t,
         Err(r) => return r,
     };
-    let bare = match synced_bare(&state, &app.slug).await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    // Same guard as the advertisement: the fetch reads only the repo the
+    // bearer was authorized for, even across a concurrent rename or purge.
+    let (_, bare, _guard) = match guarded_bare(&state, &slug, &app.id).await {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let Some(bare_arg) = bare.to_str() else {
         return (
@@ -614,7 +667,7 @@ fn probe_response() -> Response {
         .into_response()
 }
 
-/// Bytes of push head the policy layer reads before key auth (A5 order
+/// Bytes of push head the policy layer reads before grant auth (order
 /// below): enough for any realistic command section (~5000 ref updates). The
 /// full body is never buffered pre-auth — in RAM (frames stream through) or
 /// on disk (the pump stops here until auth succeeds).
@@ -970,8 +1023,8 @@ pub async fn receive_pack(
     // NOITE-GIT-001: the parsed head IS the policy input, so a head the policy
     // layer cannot read is refused outright — it is never handed to git with
     // every check skipped. This runs before `authorize`, so a malformed push
-    // cannot even create an app on the push-to-create path (A5); only the
-    // bounded head above was consumed to decide that.
+    // is refused on the bounded head alone, before any project lookup or
+    // grant evaluation.
     let parsed = match policy_head(&pump.head) {
         Ok(cmds) => cmds,
         Err((status, message)) => {
@@ -979,7 +1032,7 @@ pub async fn receive_pack(
             return (status, message).into_response();
         }
     };
-    let Authed { app, role } = match authorize(&state, &slug, &headers, "push").await {
+    let Authed { app } = match authorize(&state, &slug, &headers, Scope::ProjectDeploy).await {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -992,25 +1045,6 @@ pub async fn receive_pack(
         Ok(spooled) => spooled,
         Err((status, message)) => return (status, message).into_response(),
     };
-    match git_policy::check_push_policy(&role, &parsed) {
-        PolicyDecision::Allow => {}
-        PolicyDecision::Deny(msg) => {
-            return (StatusCode::FORBIDDEN, msg).into_response();
-        }
-    }
-    // Branch protection (`require_pr`): with the rule on, only admin may
-    // move `main`; the push role must open a pull request instead.
-    let rules = match crate::db::prs::branch_rules(&state.pool, &app.id).await {
-        Ok(rules) => rules,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
-        }
-    };
-    if let PolicyDecision::Deny(msg) =
-        git_policy::check_branch_protection(&role, &parsed, rules.require_pr != 0)
-    {
-        return (StatusCode::FORBIDDEN, msg).into_response();
-    }
     // Serialize pushes per slug: policy + fast-forward checks stay valid
     // through git + S3 + manifest with no interleaving push. This is the
     // innermost lock (AppLock → the slug lock, see [`ryuz_git::GitSync`]):
@@ -1034,6 +1068,32 @@ pub async fn receive_pack(
         }
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
     }
+    // The bearer passed `authorize` before the upload and may have been
+    // revoked — or narrowed to another project — while the body streamed or
+    // the push waited on this guard. Re-authenticate at the mutation
+    // boundary: a grant that is gone or no longer covers this project refuses
+    // here, before git touches any ref. Everything below (policy role, audit
+    // identity) derives from this check, not the pre-upload one.
+    let access = match revalidate_write(&state, &headers, &app.id).await {
+        Ok(access) => access,
+        Err(r) => return r,
+    };
+    // The grant scope decided auth above; the push policy keeps its old shape:
+    // plain `ProjectDeploy` pushes like the old `push` role, instance admin
+    // like the old `admin` one. `git_policy` still speaks roles, so this is
+    // the only translation point.
+    let role = if access.allows(Scope::InstanceAdmin, None, None) {
+        "admin"
+    } else {
+        "push"
+    };
+    match git_policy::check_push_policy(role, &parsed) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny(msg) => {
+            audit_push(&state.pool, &access, &app.id, None, "refused").await;
+            return (StatusCode::FORBIDDEN, msg).into_response();
+        }
+    }
     let bare = match state.wal.ensure_synced_locked(&app.slug).await {
         Ok(b) => b,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
@@ -1041,6 +1101,7 @@ pub async fn receive_pack(
     if role != "admin" {
         for (refname, old, new) in git_policy::updates_needing_ff(&parsed) {
             if !is_fast_forward(&bare, old, new).await {
+                audit_push(&state.pool, &access, &app.id, None, "refused").await;
                 return (
                     StatusCode::FORBIDDEN,
                     format!("rule push-policy: 'push' may not force-push {refname} (admin only)"),
@@ -1055,12 +1116,27 @@ pub async fn receive_pack(
     };
     // A `main` that does not exist yet is the first push this repo ever sees.
     let first_main_push = !before.contains_key("refs/heads/main");
+    match admit_push(&state.pool, &access, &app.id).await {
+        Ok(true) => {}
+        Ok(false) => return unauthorized(),
+        Err(e) => {
+            tracing::error!(error = %e, "git receive: could not audit push admission");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "noite: push admission unavailable",
+            )
+                .into_response();
+        }
+    }
     // Defense in depth for the policy above: git itself refuses non-fast-forward
     // updates and ref deletions for anything below admin, so a parsing
     // divergence can never become a force-push or a delete (NOITE-GIT-001).
     let argv = match receive_argv(&bare, role != "admin") {
         Ok(argv) => argv,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        Err(e) => {
+            audit_push(&state.pool, &access, &app.id, None, "error").await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+        }
     };
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let out = match exec::run_cmd_file_stdin(
@@ -1074,13 +1150,32 @@ pub async fn receive_pack(
     .await
     {
         Ok(o) => o,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+        Err(e) => {
+            audit_push(&state.pool, &access, &app.id, None, "error").await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+        }
     };
     // Push-driven deploy (T2.2): notify the reconcile loop, which drains the
     // channel every tick and deploys. A crash here only delays the deploy to
     // the next fallback sweep — the bundle and manifest are already stored.
     match after_receive(&state, &app, &bare, &before).await {
         Ok(moved) => {
+            // The durable outcome, one row per landed tip (plus one per
+            // deleted ref, keyed by its removed pre-image): which commits
+            // this grant actually moved, under whose identity.
+            for tip in &moved.tips {
+                audit_push(&state.pool, &access, &app.id, Some(&tip.bundle.sha), "ok").await;
+            }
+            for refname in &moved.deleted {
+                audit_push(
+                    &state.pool,
+                    &access,
+                    &app.id,
+                    before.get(refname).map(String::as_str),
+                    "ok",
+                )
+                .await;
+            }
             // A deleted ref's environment is torn down on its own task, so the
             // push does not wait for a fleet drain; `moved.tips` below holds
             // the refs that still exist, so nothing deploys into a gone
@@ -1097,6 +1192,7 @@ pub async fn receive_pack(
             }
         }
         Err(e) => {
+            audit_push(&state.pool, &access, &app.id, None, "error").await;
             tracing::error!(slug = %app.slug, error = %format!("{e:#}"), "git receive sync to s3 failed");
             // The pusher gets a stable message; the cause stays in the log.
             return (
@@ -1106,19 +1202,11 @@ pub async fn receive_pack(
                 .into_response();
         }
     }
-    // Pull requests follow their head branch: the push moved `refs/heads/*`,
-    // so refresh head_sha and dismiss reviews recorded at an older sha.
-    // Best-effort — the push already landed and a PR-table hiccup must not
-    // turn it into a failed push.
-    if let Ok(post_refs) = list_refs(&bare).await {
-        if let Err(e) = crate::host::prs::on_refs_moved(&state, &app.id, &before, &post_refs).await
-        {
-            tracing::warn!(slug = %app.slug, error = %format!("{e:#}"), "pr head sync");
-        }
-    }
-    // A5: the push that created `main` was the first one (a push-to-create, or
-    // the first push to an app created blank) — print the app URL as a
-    // `remote:` line, where the client already looks for push feedback.
+    // Native forge PRs are deleted in Farol (SPEC-V2 §2): GitHub owns pull
+    // requests, so a push moves branch tips and nothing else follows them.
+    // The push that created `main` was the first one to this app — print the
+    // app URL as a `remote:` line, where the client already looks for push
+    // feedback.
     let mut out = out;
     if first_main_push && wants_sideband(&spooled.head) {
         let url = state.config.public_app_url(&app.subdomain);
@@ -1302,16 +1390,184 @@ mod tests {
         assert!(format!("{err:#}").contains("not valid UTF-8"), "{err:#}");
     }
 
-    /// NOITE-GIT-002: the UI's reply must name a known role — an absent one is
-    /// a refusal, never "push".
+    /// Only `git` + a non-empty grant password authenticates: legacy fallbacks
+    /// (the bare user as key, profile API keys under another name, an empty
+    /// password) never reach grant evaluation.
     #[test]
-    fn git_auth_requires_a_known_role() {
-        for role in ["view", "push", "admin"] {
-            assert!(is_role(role), "{role}");
+    fn git_basic_takes_only_git_user_with_grant_password() {
+        assert_eq!(
+            extract_grant("git", "opaque-grant"),
+            Some("opaque-grant".to_string())
+        );
+        for (user, pass) in [
+            ("git", ""),
+            ("", "opaque-grant"),
+            ("deploy-key-user", "opaque-grant"),
+            ("GIT", "opaque-grant"),
+            ("git ", "opaque-grant"),
+            ("", ""),
+        ] {
+            assert_eq!(extract_grant(user, pass), None, "{user:?}");
         }
-        for role in ["", "owner", "PUSH", "Admin", "create"] {
-            assert!(!is_role(role), "{role}");
+    }
+
+    /// Fetch advertises under `ProjectRead`, push under `ProjectDeploy`: a
+    /// read grant must never satisfy the receive-pack advertisement, and an
+    /// unknown service is refused before any auth runs.
+    #[test]
+    fn advertised_services_map_to_their_scopes() {
+        assert_eq!(
+            scope_for_service("git-upload-pack"),
+            Some(Scope::ProjectRead)
+        );
+        assert_eq!(
+            scope_for_service("git-receive-pack"),
+            Some(Scope::ProjectDeploy)
+        );
+        assert_eq!(scope_for_service("git-foo-pack"), None);
+        assert_eq!(scope_for_service(""), None);
+    }
+
+    /// The mutation boundary re-checks the bearer: a grant revoked (or
+    /// narrowed to another project, or read-only) after the pre-upload
+    /// `authorize` refuses here, before git touches any ref.
+    #[tokio::test]
+    async fn write_grant_lost_mid_push_is_refused_at_the_boundary() {
+        let guard = temp_dir("revalidate-revoked");
+        let (state, config, pool) = handler_state(guard.path()).await;
+        let app = seed_app(&pool, &config, "blog").await;
+        let project = |id: &str| crate::authority::Resource::Project {
+            project_id: id.to_string(),
+        };
+        let bearer = seed_grant(&pool, vec![Scope::ProjectDeploy], project(&app.id)).await;
+        // A live grant passes and attributes who pushed.
+        let access = revalidate_write(&state, &git_headers(&bearer), &app.id)
+            .await
+            .expect("live grant passes");
+        assert!(access.allows(Scope::ProjectDeploy, Some(app.id.as_str()), None));
+        assert!(!access.principal_id.is_empty() && !access.grant_id.is_empty());
+        // Revocation lands synchronously: the same bearer refuses on the very
+        // next check, with no new DB failure involved.
+        assert!(
+            crate::authority::grants::revoke_grant(&pool, &access.grant_id)
+                .await
+                .expect("revoke")
+        );
+        let refused = revalidate_write(&state, &git_headers(&bearer), &app.id)
+            .await
+            .expect_err("revoked grant refuses");
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        // A grant for another project, and a read-only grant for this one,
+        // both refuse at the same boundary with the same status.
+        let other = seed_app(&pool, &config, "other").await;
+        let foreign = seed_grant(&pool, vec![Scope::ProjectDeploy], project(&other.id)).await;
+        let refused = revalidate_write(&state, &git_headers(&foreign), &app.id)
+            .await
+            .expect_err("foreign grant refuses");
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let reader = seed_grant(&pool, vec![Scope::ProjectRead], project(&app.id)).await;
+        let refused = revalidate_write(&state, &git_headers(&reader), &app.id)
+            .await
+            .expect_err("read grant cannot push");
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(guard.path());
+    }
+
+    /// Reads open only the repo the bearer was authorized for: if the slug is
+    /// reassigned (or deleted) between `authorize` and the repo open, the
+    /// guard re-resolves the app id first and refuses instead of serving the
+    /// successor's refs. The refusal lands before any mirror sync, so this
+    /// holds even with the object store unreachable.
+    #[tokio::test]
+    async fn slug_reassigned_between_auth_and_read_is_refused() {
+        let guard = temp_dir("guarded-race");
+        let (state, config, pool) = handler_state(guard.path()).await;
+        let stale = seed_app(&pool, &config, "blog").await;
+        // The slug now belongs to a different app: same name, new row.
+        sqlx::query("DELETE FROM app WHERE id = ?")
+            .bind(&stale.id)
+            .execute(&pool)
+            .await
+            .expect("delete");
+        let _successor = seed_app(&pool, &config, "blog").await;
+        let refused = guarded_bare(&state, "blog", &stale.id)
+            .await
+            .expect_err("stale app id refuses");
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        // A deleted slug refuses the same way, never as another app's repo.
+        sqlx::query("DELETE FROM app WHERE slug = ?")
+            .bind("blog")
+            .execute(&pool)
+            .await
+            .expect("delete");
+        let refused = guarded_bare(&state, "blog", &stale.id)
+            .await
+            .expect_err("missing slug refuses");
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(guard.path());
+    }
+
+    /// Push audit rows record who landed what without secrets: actor and
+    /// grant ids, the fixed action word, project, tip sha, and outcome — and
+    /// no field anywhere containing the bearer itself.
+    #[tokio::test]
+    async fn push_audit_records_identity_and_outcome_without_secrets() {
+        let guard = temp_dir("audit-push");
+        let (state, config, pool) = handler_state(guard.path()).await;
+        let app = seed_app(&pool, &config, "blog").await;
+        let bearer = seed_grant(
+            &pool,
+            vec![Scope::ProjectDeploy],
+            crate::authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let access = revalidate_write(&state, &git_headers(&bearer), &app.id)
+            .await
+            .expect("live grant passes");
+        assert!(admit_push(&pool, &access, &app.id).await.unwrap());
+        crate::authority::grants::revoke_grant(&pool, &access.grant_id)
+            .await
+            .unwrap();
+        assert!(!admit_push(&pool, &access, &app.id).await.unwrap());
+        audit_push(&pool, &access, &app.id, Some("abc123"), "ok").await;
+        let row: (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT actor_id, grant_id, action, project_id, target_id, sha, outcome \
+                 FROM audit_log ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("audit row");
+        assert_eq!(row.0, access.principal_id);
+        assert_eq!(row.1, access.grant_id);
+        assert_eq!(row.2, "git.receive-pack");
+        assert_eq!(row.3.as_deref(), Some(app.id.as_str()));
+        assert_eq!(row.4, None);
+        assert_eq!(row.5.as_deref(), Some("abc123"));
+        assert_eq!(row.6, "ok");
+        for field in [
+            row.0.as_str(),
+            row.1.as_str(),
+            row.2.as_str(),
+            row.3.as_deref().unwrap_or(""),
+            row.5.as_deref().unwrap_or(""),
+            row.6.as_str(),
+        ] {
+            assert!(
+                !field.contains(&bearer),
+                "audit must never store the bearer"
+            );
         }
+        let _ = std::fs::remove_dir_all(guard.path());
     }
 
     /// NOITE-GIT-001: git itself refuses a delete for a role below admin, with
@@ -1606,7 +1862,7 @@ mod tests {
         (state, config, pool)
     }
 
-    async fn seed_app(pool: &sqlx::SqlitePool, cfg: &Config, slug: &str) {
+    async fn seed_app(pool: &sqlx::SqlitePool, cfg: &Config, slug: &str) -> App {
         crate::db::create_app(
             pool,
             cfg,
@@ -1620,7 +1876,46 @@ mod tests {
             },
         )
         .await
-        .expect("seed app");
+        .expect("seed app")
+    }
+
+    /// A real runner grant for one project: exercises `authenticate` +
+    /// `allows` against the same SQLite the handlers read, so revocation and
+    /// scope tests below observe the production path, not a stub.
+    async fn seed_grant(
+        pool: &sqlx::SqlitePool,
+        scopes: Vec<Scope>,
+        resource: crate::authority::Resource,
+    ) -> String {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let principal_id = format!("test-git-principal-{n}");
+        crate::authority::create_principal(pool, &principal_id, "operator", "git test")
+            .await
+            .expect("principal");
+        let (_, bearer) = crate::authority::grants::create_grant(
+            pool,
+            &crate::authority::grants::NewGrant {
+                principal_id,
+                label: "git test grant".to_string(),
+                scopes,
+                resource,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("grant");
+        bearer
+    }
+
+    fn git_headers(bearer: &str) -> HeaderMap {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(format!("git:{bearer}"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Basic {b64}").parse().expect("basic header"),
+        );
+        headers
     }
 
     fn spool_files(dir: &std::path::Path) -> Vec<String> {

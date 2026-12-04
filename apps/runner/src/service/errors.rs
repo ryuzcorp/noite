@@ -370,6 +370,29 @@ pub struct SdkIngestBatch {
     pub events: Vec<SdkEvent>,
 }
 
+/// Resolve a per-project ingress key to its app: an unknown number and a
+/// wrong key share one refusal, so the response never reveals which apps
+/// exist. Shared by the v1 envelope route and the Farol public ingest.
+pub async fn resolve_ingest_app(
+    pool: &sqlx::SqlitePool,
+    project_id: i64,
+    key: &str,
+) -> Result<String, ApiError> {
+    let row = db::app_for_project(pool, project_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let Some((app_id, live)) = row else {
+        return Err(ApiError::not_found("unknown project or key"));
+    };
+    // Constant time: the key is the only secret this route compares, and a
+    // timing oracle on it would be the one way to learn a prefix. An unknown
+    // project and a wrong key stay the same answer either way.
+    if !constant_time_eq::constant_time_eq(key.as_bytes(), live.as_bytes()) {
+        return Err(ApiError::not_found("unknown project or key"));
+    }
+    Ok(app_id)
+}
+
 /// `errors.ingest`: record one envelope's events under the app the project
 /// number resolves to. An unknown number and a wrong key share one refusal,
 /// so the response never reveals which apps exist. Returns the fingerprints
@@ -381,18 +404,7 @@ pub async fn ingest(state: &AppState, batch: SdkIngestBatch) -> Result<Vec<Strin
     if batch.events.len() > 1 {
         return Err(ApiError::bad("at most one event per envelope"));
     }
-    let row = db::app_for_project(&state.pool, batch.project_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let Some((app_id, live)) = row else {
-        return Err(ApiError::not_found("unknown project or key"));
-    };
-    // Constant time: the key is the only secret this route compares, and a
-    // timing oracle on it would be the one way to learn a prefix. An unknown
-    // project and a wrong key stay the same answer either way.
-    if !constant_time_eq::constant_time_eq(batch.key.as_bytes(), live.as_bytes()) {
-        return Err(ApiError::not_found("unknown project or key"));
-    }
+    let app_id = resolve_ingest_app(&state.pool, batch.project_id, &batch.key).await?;
     if batch.events.is_empty() {
         return Ok(Vec::new());
     }

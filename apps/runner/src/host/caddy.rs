@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use super::tunnel::TUNNEL_EDGE_BIND;
 use crate::config::{is_localhost_domain, Config};
 use crate::host::env_gate;
 
@@ -131,14 +132,15 @@ fn forward_auth_for(matcher: &str, uri: &str, cfg: &Config) -> Vec<String> {
 /// other cookie (and an app with no cookies at all) exactly as it was. Runs
 /// *after* `forward_auth` (the gate reads the cookie) and *before* the fleet.
 pub(crate) const COOKIE_STRIP_MAP: &[&str] = &[
-    "map {http.request.header.Cookie} {noite_env_cookie} {",
-    "\t~^__noite_env=[^;]*;?\\s*(.*)$ ${1}",
-    "\t~^(.*)__noite_env=[^;]*;\\s*(.*)$ ${1}${2}",
-    "\t~^(.*);\\s*__noite_env=[^;]*$ ${1}",
+    "map {http.request.header.Cookie} {noite_preview_cookie} {",
+    "\t~^__noite_preview=[^;]*;?\\s*(.*)$ ${1}",
+    "\t~^(.*)__noite_preview=[^;]*;\\s*(.*)$ ${1}${2}",
+    "\t~^(.*);\\s*__noite_preview=[^;]*$ ${1}",
     "\tdefault {http.request.header.Cookie}",
     "}",
 ];
-pub(crate) const COOKIE_STRIP_HEADER: &str = "request_header @is_gated Cookie {noite_env_cookie}";
+pub(crate) const COOKIE_STRIP_HEADER: &str =
+    "request_header @is_gated Cookie {noite_preview_cookie}";
 
 /// Per-response headers for environment sites: the Code mode page is
 /// cross-origin-isolated, so it can only frame a document that opted in.
@@ -506,6 +508,14 @@ fn static_caddyfile(cfg: &Config) -> String {
         lines.push(String::new());
         lines.extend(serving_site(":443", true, cfg));
     }
+    // Loopback-only edge for the Cloudflare Tunnel (and any loopback-bound
+    // sidecar such as `tailscale serve`): plain HTTP — the tunnel or tailnet
+    // terminates visitor TLS — serving the same route table as the public
+    // sites. Always present and always loopback: `cloudflared --url` points
+    // here, raw runner/RustFS/SSH sockets are never tunnel targets (see
+    // `host::tunnel::ingress_yaml`), and no inbound port is required.
+    lines.push(String::new());
+    lines.extend(serving_site(TUNNEL_EDGE_BIND, false, cfg));
     lines.join("\n")
 }
 
@@ -549,6 +559,9 @@ mod tests {
         assert!(!out.contains(":443 {"), "{out}");
         assert!(!out.contains("redir https://"), "{out}");
         assert!(!out.contains("\ttls {"), "{out}");
+        // Zero-inbound path: the loopback tunnel edge renders in every
+        // scheme mode, and is never a public listener.
+        assert!(out.contains("127.0.0.1:8091 {"), "{out}");
     }
 
     #[test]
@@ -729,7 +742,7 @@ mod tests {
             out.contains("request_header @preview_rewrite Sec-Fetch-Dest document"),
             "{out}"
         );
-        assert!(out.contains("__noite_env=[^;]*"), "{out}");
+        assert!(out.contains("__noite_preview=[^;]*"), "{out}");
         assert!(out.contains("rewrite @gitrewrite /v1/git{uri}"), "{out}");
         assert!(
             out.contains("rewrite @fallbackrewrite /v1/edge/fallback"),

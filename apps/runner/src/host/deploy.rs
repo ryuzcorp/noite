@@ -7,6 +7,7 @@ use anyhow::Context;
 
 use crate::config::{Config, Tenancy};
 use crate::db;
+use crate::deployment_target::TargetDeployStatus;
 use crate::host::build_output;
 use crate::host::cancel::CANCELLED;
 use crate::host::credentials;
@@ -129,11 +130,153 @@ fn deploying_remove(deploying: &Deploying, app_id: &str) {
         .remove(app_id);
 }
 
-/// One global slot per concurrent deploy (`RUNNER_BUILD_CONCURRENCY`). Sized
-/// once from the boot config; the slot covers the whole deploy.
-fn build_slots(cfg: &Config) -> &'static tokio::sync::Semaphore {
-    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(cfg.build_concurrency.max(1) as usize))
+/// Heavy-job priority (SPEC-V2 §9.2): production deploys preempt previews
+/// under load, operator control outranks automation, and background work
+/// yields to everything. Lower wins; FIFO within one level.
+// REMAINDER (Replay): the queued worker claims `Replay` (and control flows
+// claim `Control`/`Background`) once the worker spawn lands; `Production`
+// and `Preview` are live via `for_target`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeavyPriority {
+    Production = 0,
+    Control = 1,
+    Replay = 2,
+    Preview = 3,
+    Background = 4,
+}
+
+impl HeavyPriority {
+    /// The deploy pipeline's lane: production serves traffic, everything
+    /// else is a preview or an explicit one-off on a preview fleet.
+    pub fn for_target(target: &DeployTarget) -> Self {
+        match target {
+            DeployTarget::Production => Self::Production,
+            DeployTarget::Environment(_) => Self::Preview,
+        }
+    }
+}
+
+struct HeavyWaiter {
+    priority: HeavyPriority,
+    seq: u64,
+    tx: tokio::sync::oneshot::Sender<()>,
+}
+
+struct HeavyState {
+    permits: usize,
+    next_seq: u64,
+    queue: std::collections::VecDeque<HeavyWaiter>,
+}
+
+/// Priority semaphore for heavy jobs (SPEC-V2 §9.2): builds, CI jobs and
+/// dual-fleet Replay runs share one bounded pool so they cannot stack and
+/// OOM production. Unlike a plain semaphore, a queued production deploy
+/// jumps ahead of queued previews: under pressure the pool drains previews
+/// first and production never waits behind them. Cancellation is safe — a
+/// dropped waiter is skipped when its turn comes, and its permit passes on.
+pub struct HeavyGate {
+    state: std::sync::Mutex<HeavyState>,
+}
+
+impl HeavyGate {
+    pub fn new(permits: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(HeavyState {
+                permits: permits.max(1),
+                next_seq: 0,
+                queue: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Queue depth, for tests and `/ready`: how many heavy jobs are waiting.
+    // REMAINDER (Delivery): surfaced on `/ready` with the reconciler loop.
+    #[allow(dead_code)]
+    pub fn queued(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue
+            .len()
+    }
+
+    /// Free permits right now (a hint for log lines, not a reservation).
+    pub fn available(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permits
+    }
+    /// Hold one permit until the guard drops. Higher priority (lower value)
+    /// wins; equal priority is FIFO.
+    pub async fn acquire(&self, priority: HeavyPriority) -> HeavyPermit<'_> {
+        let rx = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.permits > 0 && state.queue.is_empty() {
+                state.permits -= 1;
+                None
+            } else {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let seq = state.next_seq;
+                state.next_seq += 1;
+                let pos = state
+                    .queue
+                    .iter()
+                    .position(|w| (w.priority, w.seq) > (priority, seq))
+                    .unwrap_or(state.queue.len());
+                state.queue.insert(pos, HeavyWaiter { priority, seq, tx });
+                Some(rx)
+            }
+        };
+        if let Some(rx) = rx {
+            // The gate never closes: the sender is only dropped with the
+            // gate itself, so a failure here is a bug, not a shutdown.
+            let _ = rx.await;
+        }
+        HeavyPermit { gate: self }
+    }
+
+    fn release(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.permits += 1;
+        while state.permits > 0 {
+            let Some(waiter) = state.queue.pop_front() else {
+                break;
+            };
+            // A cancelled waiter holds no permit (permits move only on a
+            // delivered wake): skip it and offer the permit onward.
+            if waiter.tx.send(()).is_ok() {
+                state.permits -= 1;
+            }
+        }
+    }
+}
+
+/// One held heavy-job permit; returns it on drop, including on cancel.
+pub struct HeavyPermit<'a> {
+    gate: &'a HeavyGate,
+}
+
+impl Drop for HeavyPermit<'_> {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+/// One global pool per process (`RUNNER_BUILD_CONCURRENCY`, default 1 per
+/// SPEC-V2 §9.2). Sized once from the boot config; the permit covers the
+/// whole deploy, so S3 upload and migrations never overlap with another
+/// app's build either.
+fn heavy_gate(cfg: &Config) -> &'static HeavyGate {
+    static GATE: std::sync::OnceLock<HeavyGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| HeavyGate::new(cfg.build_concurrency.max(1) as usize))
 }
 
 pub async fn claim_owned(deploying: &Deploying, app_id: &str) -> Option<AppClaim> {
@@ -167,12 +310,15 @@ pub async fn snapshot_claimed(deploying: &Deploying) -> HashSet<String> {
 
 /// Why a deploy runs. A tip deploy is deduped against the sha already live
 /// (the push fast-path and the reconcile poll can both fire for one push); an
-/// explicit one (rollback, redeploy) always builds, so redeploying the live
-/// sha rebuilds it.
+/// explicit one (redeploy, branch deploy) always builds, so redeploying the
+/// live sha rebuilds it. A rollback advances the target fence with the
+/// rollback intent so the operator pin on the rejected tip survives the
+/// rollback's own advance (see `host::target_fence`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeployTrigger {
     Tip,
     Explicit,
+    Rollback,
 }
 
 /// Where a deploy lands: production (the app itself), or one preview
@@ -660,7 +806,11 @@ fn convert_failure_detail(message: &str) -> String {
     format!("{CF_CONFIG}: {}", detail.trim())
 }
 
-#[allow(clippy::too_many_arguments)] // the deploy_app deps plus the trigger; same rationale as deploy_app
+/// Run one deploy under the generation fence: enter the target attempt,
+/// drive the stages, and flip the route only through the guarded activation.
+/// A stale completion never routes; a duplicate tip returns success without
+/// rebuilding; a pinned tip refuses with an operator-actionable error.
+#[allow(clippy::too_many_arguments)] // same shared deps as deploy_app; a context struct would only obscure this one call site
 async fn deploy_inner(
     pool: &SqlitePool,
     cfg: &Config,
@@ -672,19 +822,73 @@ async fn deploy_inner(
     progress: &mut Progress<'_>,
     trigger: DeployTrigger,
 ) -> anyhow::Result<()> {
-    // One tenant deploy at a time on a small box (`RUNNER_BUILD_CONCURRENCY`):
-    // install, build and release steps are the largest unbounded memory use
-    // after the fleets, and a cold boot of several apps must not stack them.
-    // The slot covers the whole deploy, so S3 upload and migrations never
-    // overlap with another app's build either.
-    let slots = build_slots(cfg);
-    if slots.available_permits() == 0 {
-        tracing::info!(app = %app.slug, "waiting for a build slot");
-    }
-    let _slot = slots
-        .acquire()
+    let commit_sha = progress
+        .sha
+        .clone()
+        .or_else(|| {
+            let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
+            re.captures(object_key)
+                .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
+        })
+        .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"))?;
+    progress.sha = Some(commit_sha.clone());
+    let entered = super::target_fence::enter(pool, app, target, &commit_sha, trigger)
         .await
-        .map_err(|_| anyhow::anyhow!("build slot gate closed"))?;
+        .map_err(|e| anyhow::anyhow!("target fence enter failed: {e:#}"))?;
+    let fence =
+        match entered {
+            super::target_fence::FenceEnter::Proceed(fence) => fence,
+            super::target_fence::FenceEnter::SkipSameSha => {
+                tracing::info!(
+                    slug = %fleet_label(app, target),
+                    sha = %&commit_sha[..12.min(commit_sha.len())],
+                    "deploy skip (same sha already in flight)",
+                );
+                return Ok(());
+            }
+            super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
+                anyhow::bail!(
+                "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
+                pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
+            );
+            }
+        };
+    let result = deploy_inner_stages(
+        pool, cfg, procs, logs, app, target, object_key, progress, trigger, &fence,
+    )
+    .await;
+    if let Err(e) = &result {
+        // Close the attempt row so it never wedges in-flight; a fence write
+        // must never mask the pipeline error it reports.
+        let cancelled = format!("{e:#}").contains(CANCELLED);
+        super::target_fence::fail(pool, &fence, cancelled, &format!("{e:#}")).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)] // the deploy_app deps plus the trigger; same rationale as deploy_app
+async fn deploy_inner_stages(
+    pool: &SqlitePool,
+    cfg: &Config,
+    procs: &ProcMap,
+    logs: &LogState,
+    app: &App,
+    target: &DeployTarget,
+    object_key: &str,
+    progress: &mut Progress<'_>,
+    trigger: DeployTrigger,
+    fence: &super::target_fence::TargetFence,
+) -> anyhow::Result<()> {
+    // Heavy jobs share one bounded pool (SPEC-V2 §9.2: builds, CI and Replay
+    // cannot stack and OOM production). The permit covers the whole deploy,
+    // so S3 upload and migrations never overlap with another app's build
+    // either — and a queued production deploy jumps ahead of queued
+    // previews instead of waiting behind them.
+    let gate = heavy_gate(cfg);
+    if gate.available() == 0 {
+        tracing::info!(app = %app.slug, "waiting for a heavy-job slot");
+    }
+    let _slot = gate.acquire(HeavyPriority::for_target(target)).await;
     let fleet = fleet_label(app, target);
     let commit_sha = progress
         .sha
@@ -1307,6 +1511,12 @@ async fn deploy_inner(
             )
             .await?;
     }
+    // Artifact built and checks passed: the candidate stages next. A newer
+    // generation that won the target while the build ran stops this run
+    // before it stages anything, instead of burning the heavy slot further.
+    if !super::target_fence::step(pool, fence, TargetDeployStatus::Checking).await? {
+        anyhow::bail!("deploy superseded: a newer generation won the target; not staging");
+    }
     progress
         .step(
             "deploy",
@@ -1653,49 +1863,59 @@ async fn deploy_inner(
         // this build). The staged migrate below can (re)start the fleet,
         // so the check runs before it.
         let environment = load_deploy_target(pool, procs, app, target).await?;
-        // A redeploy has a previous generation that could be serving: run
-        // the migrations against the staged generation now, before the
-        // activate moves traffic to it. A migrate failure fails the deploy
-        // here — the old version keeps serving, nothing activates. A
-        // first deploy (or a fleet with no servable generation — wiped
-        // bucket, fleet that cannot boot) has no old schema to protect, so
-        // the migrate step stays after activation there, as before.
-        let previously_deployed = match target.environment() {
-            Some(env) => env.is_deployed(),
-            None => app.is_deployed(),
-        };
-        if previously_deployed {
-            match ensure_prior_fleet_healthy(pool, cfg, procs, logs, app, environment.as_ref())
-                .await
-            {
-                Ok(()) => {
-                    migrate_void_app_staged(
-                        MigrateInputs {
-                            pool,
-                            cfg,
-                            app,
-                            target,
-                            src_dir: &src_dir,
-                            deploy_root: &deploy_root,
-                            commit_sha: &commit_sha,
-                            progress: &mut *progress,
-                        },
-                        &cello,
-                        &staged,
-                    )
-                    .await?;
-                    migrated_staged = true;
-                }
-                Err(error) => {
-                    progress
-                        .log(
-                            DeployStatus::Deploying,
-                            &format!(
-                                "migrate: staged invoke unavailable ({error:#}); migrating after activation\n"
-                            ),
-                        )
-                        .await?;
-                }
+        // Every deploy migrates against the staged generation before the one
+        // activate moves the pointer — a migrate failure fails the deploy
+        // here with nothing activated, so the old version keeps serving (a
+        // first deploy stays unrouted instead of going live). The fleet
+        // boots here when it is not running: a parked (scale-to-zero) fleet
+        // wakes, and a first deploy boots its first node, so the candidate
+        // is available to run migrations without public traffic on it — the
+        // edge still routes the old generation (or nothing) until the
+        // activate below. A fleet that cannot boot has no node for the
+        // staged invoke: with pending migration files the deploy fails here
+        // rather than serving the new code on the old schema, and with an
+        // empty tree the post-activation delivery below runs, as before.
+        match ensure_prior_fleet_healthy(pool, cfg, procs, logs, app, environment.as_ref()).await {
+            Ok(()) => {
+                let deploy_id = progress.id.clone().unwrap_or_else(|| commit_sha.clone());
+                snapshot_production_d1_before_migrate(
+                    &cello,
+                    SnapshotInputs {
+                        cfg,
+                        scope_key: &scope_key,
+                        app,
+                        target,
+                        deploy_id: &deploy_id,
+                        deploy_root: &deploy_root,
+                        src_dir: &src_dir,
+                        progress: &mut *progress,
+                    },
+                )
+                .await?;
+                migrate_void_app_staged(
+                    MigrateInputs {
+                        pool,
+                        cfg,
+                        app,
+                        target,
+                        src_dir: &src_dir,
+                        deploy_root: &deploy_root,
+                        commit_sha: &commit_sha,
+                        progress: &mut *progress,
+                    },
+                    &cello,
+                    &staged,
+                )
+                .await?;
+                migrated_staged = true;
+            }
+            Err(error) => {
+                refuse_staged_unavailable(
+                    &mut *progress,
+                    has_pending_void_migrations(&src_dir).await?,
+                    &error,
+                )
+                .await?;
             }
         }
         // Pre-activation canary: the staged generation proves it serves
@@ -1715,11 +1935,13 @@ async fn deploy_inner(
             activate_after_staged_migrate(pool, app, target, &cello, staged, progress).await?;
         (stats, environment)
     } else {
-        // Non-Void apps stage the same ordered generation. A redeploy runs
-        // the tenant D1 migrations between stage and activate — a failed
-        // migration fails the deploy with nothing activated, so the previous
-        // generation keeps serving. A first deploy has no previous
-        // generation to protect, so it migrates after activation below.
+        // Non-Void apps stage the same ordered generation and run the tenant
+        // D1 migrations between stage and activate — a failed migration
+        // fails the deploy with nothing activated, so the previous
+        // generation keeps serving (a first deploy stays unrouted instead
+        // of going live). The fleet boots here when it is not running — a
+        // parked fleet wakes, a first deploy boots its first node — so the
+        // candidate is available to migrate without public traffic on it.
         // There is no proxy token on a non-Void fleet, so none rides along.
         let staged = void_cohost::stage_fleet_in_order(
             pool,
@@ -1731,36 +1953,42 @@ async fn deploy_inner(
         )
         .await?;
         let environment_before_activate = load_deploy_target(pool, procs, app, target).await?;
-        let previously_deployed = match target.environment() {
-            Some(env) => env.is_deployed(),
-            None => app.is_deployed(),
-        };
-        if previously_deployed {
-            match ensure_prior_fleet_healthy(
-                pool,
-                cfg,
-                procs,
-                logs,
-                app,
-                environment_before_activate.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress)
-                        .await?;
-                    migrated_tenant_staged = true;
-                }
-                Err(error) => {
-                    progress
-                        .log(
-                            DeployStatus::Deploying,
-                            &format!(
-                                "migrate: staged fleet unavailable ({error:#}); migrating after activation\n"
-                            ),
-                        )
-                        .await?;
-                }
+        match ensure_prior_fleet_healthy(
+            pool,
+            cfg,
+            procs,
+            logs,
+            app,
+            environment_before_activate.as_ref(),
+        )
+        .await
+        {
+            Ok(()) => {
+                let deploy_id = progress.id.clone().unwrap_or_else(|| commit_sha.clone());
+                snapshot_production_d1_before_migrate(
+                    &cello,
+                    SnapshotInputs {
+                        cfg,
+                        scope_key: &scope_key,
+                        app,
+                        target,
+                        deploy_id: &deploy_id,
+                        deploy_root: &deploy_root,
+                        src_dir: &src_dir,
+                        progress: &mut *progress,
+                    },
+                )
+                .await?;
+                migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress).await?;
+                migrated_tenant_staged = true;
+            }
+            Err(error) => {
+                refuse_staged_unavailable(
+                    &mut *progress,
+                    has_pending_tenant_migrations(&deploy_root).await?,
+                    &error,
+                )
+                .await?;
             }
         }
         probe_staged_generation(cfg, &cello, &staged, None, &mut *progress).await?;
@@ -1854,6 +2082,19 @@ async fn deploy_inner(
             },
         }
     }
+    // Candidate fleet healthy (or adopted): it stages next. A newer
+    // generation that won meanwhile stops this run before any migration
+    // touches durable state.
+    if !super::target_fence::step(pool, fence, TargetDeployStatus::Staging).await? {
+        anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
+    }
+
+    // Migrations resolve here (applied against the staged candidate above,
+    // applied against the adopted fleet below, or verified current — a stop
+    // in the window defers them with a redeploy note in the deploy log).
+    if !super::target_fence::step(pool, fence, TargetDeployStatus::Migrating).await? {
+        anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
+    }
 
     // D1 migrations for Void apps (SPEC, Deploy pipeline): a redeploy
     // already ran them against the staged generation above, so only a
@@ -1907,6 +2148,13 @@ async fn deploy_inner(
     // A stop that landed while the fleet came up must not take traffic: the
     // row says failed and the previous generation keeps serving.
     progress.check_cancel()?;
+    // Generation-fenced activation: only the winning generation flips the
+    // serving pointer, in the same transaction that supersedes the previous
+    // serving row. A stale run (or one whose row closed) never reaches the
+    // edge push below — the previous generation keeps serving.
+    if !super::target_fence::activate_for_route(pool, fence).await? {
+        anyhow::bail!("deploy superseded: a newer generation won the target; not routing");
+    }
     route_live(pool, cfg, &app.id, target.environment_id(), &commit_sha).await?;
 
     // Per-deploy source maps for the Errors tab (symbolication at read
@@ -2601,12 +2849,400 @@ async fn tenant_d1_applied_names(
     Ok(names)
 }
 
-/// The fleet the staged migrations need: the previous generation must be
-/// serving (or bootable) for a staged invoke to have a node to run on.
-/// Spawning here is the same call the start step makes below — just earlier
-/// — so a stopped or asleep fleet wakes for the migrate and the activate
-/// below adopts the new generation into it. A fleet that cannot boot serves
-/// nothing, so the caller falls back to migrating after activation.
+/// How many `pre-<deploy_id>` snapshots one production fleet keeps under
+/// `fleets/<slug>/snapshots/`; older ones are deleted after the new upload.
+const PRE_MIGRATION_SNAPSHOT_KEEP: usize = 5;
+
+/// Whether the pushed tree carries Void migrations the staged protocol would
+/// apply (`db/migrations/*.sql` beside the source — `seed.sql` excluded, like
+/// the protocol's own collect). Blocking tree I/O runs off the async
+/// workers, like the other reads in this pipeline. An unreadable tree fails
+/// closed: the caller refuses to activate rather than migrate blind.
+async fn has_pending_void_migrations(src_dir: &Path) -> anyhow::Result<bool> {
+    let src = src_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let dir = void_migrate::resolve_migrations_dir(&src)?;
+        Ok(!void_migrate::collect_migrations(&dir)?.is_empty())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("migration collection failed: {}", e))?
+}
+
+/// Whether the pushed tree carries tenant D1 migrations Cello would apply:
+/// any declared binding whose `migrations_dir` holds at least one `*.sql`
+/// file. Same fail-closed contract as the Void detector above.
+async fn has_pending_tenant_migrations(deploy_root: &Path) -> anyhow::Result<bool> {
+    let root = deploy_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for binding in tenant_d1::collect_d1_bindings(&root)? {
+            let Some(dir) = tenant_d1::resolve_migrations_dir(&root, &binding)? else {
+                continue;
+            };
+            if !tenant_d1::collect_migration_files(&dir)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("migration collection failed: {}", e))?
+}
+
+/// The fail-before-activate gate for an unreachable staged migrate: pending
+/// files fail the deploy here with nothing activated — the previous
+/// generation keeps serving, a first deploy stays unrouted — instead of
+/// serving the new code on the old schema. With an empty tree there is
+/// nothing the staged endpoint would apply, so the deploy logs the fallback
+/// and the post-activation delivery below runs, as before.
+async fn refuse_staged_unavailable(
+    progress: &mut Progress<'_>,
+    pending: bool,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    if pending {
+        anyhow::bail!(
+            "migrate: staged invoke unavailable ({error:#}); refusing to activate with pending migrations (the previous generation keeps serving; redeploy to retry)"
+        );
+    }
+    progress
+        .log(
+            DeployStatus::Deploying,
+            &format!("migrate: staged fleet unavailable ({error:#}); migrating after activation\n"),
+        )
+        .await
+}
+
+/// The S3 key of one database's dump inside its deploy's snapshot dir
+/// (`fleets/<slug>/snapshots/pre-<deploy_id>/`, SPEC §3.2). The database
+/// name is tenant-controlled, so only identifier characters survive — a `/`
+/// or `..` flattens to `_` instead of escaping the snapshot dir.
+fn snapshot_object_key(slug: &str, deploy_id: &str, database_name: &str) -> String {
+    format!(
+        "fleets/{slug}/snapshots/pre-{deploy_id}/{}.sql",
+        sanitize_snapshot_name(database_name)
+    )
+}
+
+/// Identifier characters survive; everything else (including `/` and `..`)
+/// flattens to `_`. Never empty, so the key always names a file.
+fn sanitize_snapshot_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "_".to_string()
+    } else {
+        safe
+    }
+}
+
+/// The D1 bindings to snapshot: bindings with pending tenant migration
+/// files, or — when the tenant dirs are empty but `db/migrations` is
+/// pending — every declared binding, since those are the databases the
+/// worker's staged protocol mutates. Empty when nothing is pending (no
+/// snapshot) or when no D1 is declared at all (nothing to snapshot).
+fn plan_snapshot_bindings(
+    deploy_root: &Path,
+    src_dir: &Path,
+) -> anyhow::Result<Vec<tenant_d1::TenantD1Binding>> {
+    let bindings = tenant_d1::collect_d1_bindings(deploy_root)?;
+    let mut pending = Vec::new();
+    for binding in &bindings {
+        let Some(dir) = tenant_d1::resolve_migrations_dir(deploy_root, binding)? else {
+            continue;
+        };
+        if !tenant_d1::collect_migration_files(&dir)?.is_empty() {
+            pending.push(binding.clone());
+        }
+    }
+    if !pending.is_empty() {
+        return Ok(pending);
+    }
+    let void_dir = void_migrate::resolve_migrations_dir(src_dir)?;
+    if void_migrate::collect_migrations(&void_dir)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(bindings)
+}
+
+/// One `cello d1 export DATABASE --output PATH PROJECT` against this
+/// target's own fleet: the same bucket/endpoint/region invocation shape as
+/// the migrate apply, so the dump reads the tenant's own D1 only.
+async fn export_d1_database(
+    cello: &void_cohost::CelloDeploy<'_>,
+    env: &[(&str, &str)],
+    deploy_root: &Path,
+    binding: &tenant_d1::TenantD1Binding,
+    out: &Path,
+) -> anyhow::Result<()> {
+    let (Some(project), Some(output)) = (deploy_root.to_str(), out.to_str()) else {
+        anyhow::bail!("deploy root or snapshot path is not valid UTF-8");
+    };
+    let args = [
+        "d1",
+        "export",
+        binding.database_name.as_str(),
+        "--output",
+        output,
+        project,
+        "--bucket",
+        cello.bucket,
+        "--endpoint",
+        cello.endpoint,
+        "--region",
+        cello.region,
+    ];
+    crate::host::exec::run_cmd(
+        cello.cello_bin,
+        &args,
+        None,
+        env,
+        std::time::Duration::from_secs(300),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "D1 `{}` pre-migration snapshot export failed: {:#}",
+            binding.database_name,
+            e
+        )
+    })
+}
+
+/// Whether the binding's database exists yet: a `SELECT 1` through `cello
+/// d1 execute`, refused the same way the export would be. A first deploy
+/// has no database until the migrations apply, so an unreachable export
+/// against a missing database skips the snapshot instead of failing it.
+async fn d1_database_exists(
+    cello: &void_cohost::CelloDeploy<'_>,
+    env: &[(&str, &str)],
+    deploy_root: &Path,
+    binding: &tenant_d1::TenantD1Binding,
+) -> bool {
+    let Some(project) = deploy_root.to_str() else {
+        return false;
+    };
+    let sql = "SELECT 1";
+    let args = [
+        "d1",
+        "execute",
+        binding.database_name.as_str(),
+        "--command",
+        sql,
+        "--json",
+        project,
+        "--bucket",
+        cello.bucket,
+        "--endpoint",
+        cello.endpoint,
+        "--region",
+        cello.region,
+    ];
+    crate::host::exec::run_cmd(
+        cello.cello_bin,
+        &args,
+        None,
+        env,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .is_ok()
+}
+
+/// Everything the pre-migration snapshot borrows, grouped like
+/// [`MigrateInputs`] so the delivery stays a plain function.
+struct SnapshotInputs<'a, 'b, 'c> {
+    cfg: &'a Config,
+    scope_key: &'a str,
+    app: &'a App,
+    target: &'a DeployTarget,
+    deploy_id: &'a str,
+    deploy_root: &'a Path,
+    src_dir: &'a Path,
+    progress: &'b mut Progress<'c>,
+}
+
+/// Pre-migration D1 snapshots (SPEC §3.2, gate 2): whenever Migrating would
+/// apply pending files on a production target, export every affected D1
+/// database to `fleets/<slug>/snapshots/pre-<deploy_id>/` before applying
+/// anything, keeping the last [`PRE_MIGRATION_SNAPSHOT_KEEP`] snapshots.
+/// Previews migrate their own isolated D1 and never production's, so they
+/// take no snapshot. Export and upload failures fail the deploy with nothing
+/// activated — except a database that does not exist yet (a first deploy),
+/// which has nothing to snapshot and is skipped loudly. Retention pruning is
+/// best-effort hygiene after the snapshot lands: a store that will not list
+/// or delete never fails the deploy it just protected.
+async fn snapshot_production_d1_before_migrate(
+    cello: &void_cohost::CelloDeploy<'_>,
+    inputs: SnapshotInputs<'_, '_, '_>,
+) -> anyhow::Result<()> {
+    let SnapshotInputs {
+        cfg,
+        scope_key,
+        app,
+        target,
+        deploy_id,
+        deploy_root,
+        src_dir,
+        progress,
+    } = inputs;
+    if target.environment_id().is_some() {
+        return Ok(());
+    }
+    let root = deploy_root.to_path_buf();
+    let src = src_dir.to_path_buf();
+    let to_export = tokio::task::spawn_blocking(move || plan_snapshot_bindings(&root, &src))
+        .await
+        .map_err(|e| anyhow::anyhow!("snapshot planning failed: {}", e))??;
+    if to_export.is_empty() {
+        return Ok(());
+    }
+    // Fresh store env at snapshot time, like the migrate apply: the fleet's
+    // operator token is minted while the fleet boots (after the stage), and
+    // `cello d1` authenticates to the node with it. Extras the stage
+    // carries ride along; the fresh token wins over the stale one.
+    let env_owned = s3::cello_cli_env(cfg, scope_key);
+    let mut env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for (key, value) in cello.env {
+        if !env.iter().any(|(existing, _)| existing == key) {
+            env.push((key, value));
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("noite-snap-{deploy_id}"));
+    tokio::fs::create_dir_all(&tmp).await?;
+    let mut result: anyhow::Result<()> = Ok(());
+    for binding in &to_export {
+        if result.is_err() {
+            break;
+        }
+        let out = tmp.join(format!(
+            "{}.sql",
+            sanitize_snapshot_name(&binding.database_name)
+        ));
+        if let Err(error) = export_d1_database(cello, &env, deploy_root, binding, &out).await {
+            if d1_database_exists(cello, &env, deploy_root, binding).await {
+                result = Err(error);
+            } else {
+                progress
+                    .log(
+                        DeployStatus::Deploying,
+                        &format!(
+                            "snapshot: D1 `{}` has no database yet; nothing to snapshot\n",
+                            binding.database_name
+                        ),
+                    )
+                    .await?;
+            }
+            continue;
+        }
+        let key = snapshot_object_key(&app.slug, deploy_id, &binding.database_name);
+        if let Err(error) = s3::s3_cp_upload(cfg, &out, &key).await {
+            result = Err(error).with_context(|| {
+                format!(
+                    "upload pre-migration snapshot for D1 `{}`",
+                    binding.database_name
+                )
+            });
+            continue;
+        }
+        progress
+            .log(
+                DeployStatus::Deploying,
+                &format!("snapshot: D1 `{}` → {key}\n", binding.database_name),
+            )
+            .await?;
+    }
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+    result?;
+    prune_old_pre_migration_snapshots(cfg, &app.slug).await;
+    Ok(())
+}
+
+/// Drop snapshot dirs past the retention bound, newest first by latest
+/// object mtime. Best-effort: every failure is a warning, never a deploy
+/// failure — the snapshot it would prune already landed.
+async fn prune_old_pre_migration_snapshots(cfg: &Config, slug: &str) {
+    let prefix = format!("fleets/{slug}/snapshots/");
+    let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::warn!("snapshot retention list failed: {error:#}");
+            return;
+        }
+    };
+    for dir in pre_migration_snapshot_dirs_to_prune(&listing, &prefix, PRE_MIGRATION_SNAPSHOT_KEEP)
+    {
+        if let Err(error) = s3::s3_rm_prefix(cfg, &cfg.s3_bucket, &dir).await {
+            tracing::warn!("snapshot retention delete of {dir} failed: {error:#}");
+        }
+    }
+}
+
+/// The snapshot dirs to delete from an `s3_list_prefix` listing: groups of
+/// `pre-<deploy_id>/` under `prefix`, newest first by latest object mtime,
+/// everything past `keep`. Unparseable listings prune nothing (fail closed
+/// toward keeping snapshots, never toward deleting them).
+fn pre_migration_snapshot_dirs_to_prune(listing: &str, prefix: &str, keep: usize) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(listing) else {
+        return Vec::new();
+    };
+    let Some(contents) = value.get("Contents").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    // (dir, latest LastModified): S3 stamps RFC 3339 UTC, so lexicographic
+    // order is chronological order for one listing.
+    let mut latest: Vec<(String, String)> = Vec::new();
+    for item in contents {
+        let key = item.get("Key").and_then(|k| k.as_str()).unwrap_or("");
+        let Some(rest) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some((dir, _)) = rest.split_once('/') else {
+            continue;
+        };
+        if !dir.starts_with("pre-") {
+            continue;
+        }
+        let mtime = item
+            .get("LastModified")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
+        match latest.iter_mut().find(|(d, _)| d == dir) {
+            Some((_, max)) => {
+                if mtime > *max {
+                    *max = mtime;
+                }
+            }
+            None => latest.push((dir.to_string(), mtime)),
+        }
+    }
+    latest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    latest
+        .into_iter()
+        .skip(keep)
+        .map(|(dir, _)| format!("{prefix}{dir}/"))
+        .collect()
+}
+
+/// The fleet the staged work needs: a staged invoke (and the pre-migration
+/// snapshot export) needs a live node to run on. Spawning here is the same
+/// call the start step makes below — just earlier — so a stopped or asleep
+/// (scale-to-zero) fleet wakes for the migrate, and a first deploy boots its
+/// first node, before anything activates. The candidate is then available to
+/// migrate without public traffic on it: the edge still routes the old
+/// generation (or nothing on a first deploy) until the one activate. A fleet
+/// that cannot boot serves nothing, so the caller either fails closed (with
+/// pending migrations) or falls back to the post-activation delivery (with
+/// an empty tree).
 async fn ensure_prior_fleet_healthy(
     pool: &SqlitePool,
     cfg: &Config,
@@ -3178,10 +3814,13 @@ mod tests {
     use super::{
         activate_after_staged_migrate, ci_cache_volume, ci_cache_volume_install_prefix,
         ci_cache_volume_prefix, ci_container_budgets, contained_deploy_root,
-        convert_failure_detail, failure_summary, go_arch, has_build_script, log_migrate_warnings,
-        migrate_void_app, migrate_void_app_staged, parse_wrangler_build, probe_staged_generation,
-        quoted, route_live, translate_wrangler_config, wipe_worktree, DeployTarget, MigrateInputs,
-        Progress,
+        convert_failure_detail, export_d1_database, failure_summary, go_arch, has_build_script,
+        has_pending_tenant_migrations, has_pending_void_migrations, log_migrate_warnings,
+        migrate_void_app, migrate_void_app_staged, parse_wrangler_build,
+        pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted,
+        refuse_staged_unavailable, route_live, sanitize_snapshot_name, snapshot_object_key,
+        snapshot_production_d1_before_migrate, translate_wrangler_config, wipe_worktree,
+        DeployTarget, MigrateInputs, Progress, SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
     };
     use crate::models::DeployStatus;
     use serde_json::json;
@@ -4957,5 +5596,434 @@ mod tests {
             "the stop is the deploy row's error, not the app's last error"
         );
         crate::host::cancel::CANCELS.release(&row.id);
+    }
+
+    // --- live staging / migration safety (§3.2, gate 2) --------------------------
+
+    /// The pending detectors see the files the migrate steps would apply: a
+    /// Void `db/migrations` tree and a tenant `migrations_dir` each flip the
+    /// gate, while a missing or empty dir leaves it clear. The first-deploy
+    /// and parked fail-closed paths below key on exactly this.
+    #[tokio::test]
+    async fn pending_detectors_find_the_files_the_migrate_steps_would_apply() {
+        let src = crate::testutil::TempDir::new("noite-pending-void");
+        assert!(
+            !has_pending_void_migrations(src.path()).await.unwrap(),
+            "a tree without db/migrations has nothing pending"
+        );
+        std::fs::create_dir_all(src.path().join("db/migrations")).unwrap();
+        std::fs::write(
+            src.path().join("db/migrations/seed.sql"),
+            "INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        assert!(
+            !has_pending_void_migrations(src.path()).await.unwrap(),
+            "seed.sql is not a migration (Void collect rule)"
+        );
+        std::fs::write(
+            src.path().join("db/migrations/0001.sql"),
+            "CREATE TABLE users (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        assert!(has_pending_void_migrations(src.path()).await.unwrap());
+
+        let root = crate::testutil::TempDir::new("noite-pending-tenant");
+        std::fs::write(
+            root.path().join("wrangler.json"),
+            r#"{"d1_databases": [{"binding": "DB", "database_name": "demo"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            !has_pending_tenant_migrations(root.path()).await.unwrap(),
+            "a binding without a migrations dir has nothing pending"
+        );
+        std::fs::create_dir_all(root.path().join("migrations")).unwrap();
+        assert!(
+            !has_pending_tenant_migrations(root.path()).await.unwrap(),
+            "an empty migrations dir has nothing pending"
+        );
+        std::fs::write(
+            root.path().join("migrations/0001_init.sql"),
+            "CREATE TABLE t (id INTEGER);",
+        )
+        .unwrap();
+        assert!(has_pending_tenant_migrations(root.path()).await.unwrap());
+    }
+
+    /// The unreachable-staged gate fails closed with pending files and falls
+    /// back with an empty tree: a first deploy or a parked fleet that cannot
+    /// boot never activates the new code on the old schema, while a
+    /// migration-free tree still activates and migrates after, as before.
+    #[tokio::test]
+    async fn unreachable_staged_migrate_with_pending_files_refuses_activate() {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let cfg = crate::config::config_for_tests();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "staged-gate",
+                slug: "staged-gate",
+                user_id: "local",
+                subdomain: "staged-gate.localhost",
+                listen: 30400,
+                internal: 30401,
+            },
+        )
+        .await
+        .unwrap();
+        let mut progress = Progress {
+            pool: &pool,
+            app_id: &app.id,
+            cancel: None,
+            environment_id: None,
+            sha: Some("abc123".to_string()),
+            id: None,
+            step: "deploy",
+        };
+        let err = refuse_staged_unavailable(
+            &mut progress,
+            true,
+            &anyhow::anyhow!("no node leases in the bucket"),
+        )
+        .await
+        .expect_err("pending files refuse the activate");
+        assert!(
+            format!("{err:#}").contains("refusing to activate with pending migrations"),
+            "{err:#}"
+        );
+        refuse_staged_unavailable(
+            &mut progress,
+            false,
+            &anyhow::anyhow!("no node leases in the bucket"),
+        )
+        .await
+        .expect("an empty tree falls back to post-activation");
+        let log: String = sqlx::query_scalar("SELECT log FROM deploy WHERE id = ?")
+            .bind(progress.id.clone().unwrap_or_default())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(log.contains("migrating after activation"), "{log}");
+    }
+
+    /// Snapshot keys land under the deploy's snapshot dir with the database
+    /// name flattened into a file: tenant-controlled `/` and `..` cannot
+    /// escape the dir, and an empty name still names a file.
+    #[test]
+    fn snapshot_keys_are_scoped_and_safe() {
+        assert_eq!(
+            snapshot_object_key("blog", "dep1", "demo"),
+            "fleets/blog/snapshots/pre-dep1/demo.sql"
+        );
+        assert_eq!(
+            snapshot_object_key("blog", "dep1", "../../evil"),
+            "fleets/blog/snapshots/pre-dep1/.._.._evil.sql"
+        );
+        assert_eq!(sanitize_snapshot_name(""), "_");
+        assert_eq!(sanitize_snapshot_name("demo-2.0_x"), "demo-2.0_x");
+    }
+
+    /// Retention keeps the newest snapshots and prunes the rest: seven
+    /// `pre-<id>` dirs under the bound of five prune exactly the two oldest
+    /// by mtime, while foreign keys and unparseable listings prune nothing.
+    #[test]
+    fn snapshot_retention_prunes_oldest_beyond_keep() {
+        let mut contents = Vec::new();
+        for day in 1..=7 {
+            contents.push(serde_json::json!({
+                "Key": format!("fleets/blog/snapshots/pre-d{day}/demo.sql"),
+                "LastModified": format!("2026-12-{day:02}T00:00:00.000Z"),
+                "Size": 10,
+                "ETag": "\"x\"",
+            }));
+        }
+        contents.push(serde_json::json!({
+            "Key": "fleets/blog/snapshots/manual/demo.sql",
+            "LastModified": "2020-01-01T00:00:00.000Z",
+            "Size": 10,
+            "ETag": "\"x\"",
+        }));
+        let listing = serde_json::json!({ "Contents": contents }).to_string();
+        assert_eq!(
+            pre_migration_snapshot_dirs_to_prune(
+                &listing,
+                "fleets/blog/snapshots/",
+                PRE_MIGRATION_SNAPSHOT_KEEP
+            ),
+            vec![
+                "fleets/blog/snapshots/pre-d2/".to_string(),
+                "fleets/blog/snapshots/pre-d1/".to_string(),
+            ]
+        );
+        assert!(pre_migration_snapshot_dirs_to_prune(
+            "not json",
+            "fleets/blog/snapshots/",
+            PRE_MIGRATION_SNAPSHOT_KEEP
+        )
+        .is_empty());
+    }
+
+    /// The snapshot export reads the tenant's own D1 through the same
+    /// bucket/endpoint/region invocation shape as the migrate apply: the
+    /// fake's argv carries `d1 export`, the database, `--output` and the
+    /// fleet flags, and the dump lands at the output path.
+    #[tokio::test]
+    async fn d1_export_invocation_writes_the_dump_through_cello() {
+        let mut cfg = crate::config::config_for_tests();
+        let dir = crate::testutil::TempDir::new("noite-snap-export");
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fake-cello-tenant-d1.sh");
+        std::os::unix::fs::symlink(&fixture, dir.path().join("cello")).unwrap();
+        cfg.cello_bin = dir.path().join("cello").to_string_lossy().into_owned();
+        let base = std::env::temp_dir().join(format!("noite-snap-exp-{}", crate::models::new_id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("wrangler.json"), r#"{"name": "a"}"#).unwrap();
+        let log_path = dir.path().join("argv.log");
+        let _ = std::fs::write(&log_path, "");
+        let log_env = log_path.to_string_lossy().into_owned();
+        let dir_env = dir.path().to_string_lossy().into_owned();
+        let export_sql = dir.path().join("dump.sql");
+        std::fs::write(&export_sql, "CREATE TABLE t (id INTEGER);\n").unwrap();
+        let export_env = export_sql.to_string_lossy().into_owned();
+        let env: Vec<(&str, &str)> = vec![
+            ("FAKE_CELLO_LOG", log_env.as_str()),
+            ("FAKE_CELLO_DIR", dir_env.as_str()),
+            ("FAKE_CELLO_EXPORT_SQL", export_env.as_str()),
+        ];
+        let cello = crate::host::void_cohost::CelloDeploy {
+            cello_bin: cfg.cello_bin.as_str(),
+            env: &env,
+            bucket: "s3://noite/fleets/snap-export",
+            endpoint: "http://rustfs:9000",
+            region: "us-east-1",
+            timeout: std::time::Duration::from_secs(30),
+            sourcemap: None,
+        };
+        let binding = crate::host::tenant_d1::TenantD1Binding {
+            database_name: "demo".to_string(),
+            migrations_dir: "migrations".to_string(),
+            migrations_table: "d1_migrations".to_string(),
+        };
+        let out = base.join("demo.sql");
+        export_d1_database(&cello, &env, &root, &binding, &out)
+            .await
+            .expect("export writes the dump");
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "CREATE TABLE t (id INTEGER);\n"
+        );
+        let argv = std::fs::read_to_string(&log_path).unwrap_or_default();
+        for pinned in [
+            "d1 export demo",
+            "--output",
+            "--bucket s3://noite/fleets/snap-export",
+            "--endpoint",
+            "--region",
+        ] {
+            assert!(argv.contains(pinned), "{argv}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One production snapshot run against the fake Cello plus the shared
+    /// stateful S3 stub: PUTs land in the stub's object map, listings render
+    /// them back. Returns the outcome, the deploy log, the stub's PUT keys
+    /// and the fake's argv. `export_fail` breaks the dump, `execute_fail`
+    /// hides the database (a first deploy with nothing to snapshot yet).
+    async fn run_snapshot_once(
+        tag: &str,
+        export_fail: bool,
+        execute_fail: bool,
+        preview: bool,
+    ) -> (Result<(), String>, String, Vec<String>, String) {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let mut cfg = crate::config::config_for_tests();
+        let (endpoint, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        cfg.s3_endpoint = endpoint;
+        let dir = crate::testutil::TempDir::new(&format!("noite-snap-{tag}"));
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fake-cello-tenant-d1.sh");
+        std::os::unix::fs::symlink(&fixture, dir.path().join("cello")).unwrap();
+        cfg.cello_bin = dir.path().join("cello").to_string_lossy().into_owned();
+        if export_fail {
+            std::fs::write(dir.path().join("export.fail"), "export blew up").unwrap();
+        }
+        if execute_fail {
+            std::fs::write(dir.path().join("execute.fail"), "no such database").unwrap();
+        }
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "snaptest",
+                slug: "snaptest",
+                user_id: "local",
+                subdomain: "snaptest.localhost",
+                listen: 30420,
+                internal: 30421,
+            },
+        )
+        .await
+        .unwrap();
+        let target = if preview {
+            let env = crate::db::create_environment(
+                &pool,
+                &cfg,
+                crate::db::NewEnvironment {
+                    app_id: &app.id,
+                    slug: &app.slug,
+                    label: "preview",
+                    kind: crate::models::EnvironmentKind::Branch,
+                    git_ref: "refs/heads/feature",
+                    created_by: "local",
+                    listen: 30422,
+                    internal: 30423,
+                },
+            )
+            .await
+            .unwrap();
+            DeployTarget::Environment(Box::new(env))
+        } else {
+            DeployTarget::Production
+        };
+        let base =
+            std::env::temp_dir().join(format!("noite-snap-run-{tag}-{}", crate::models::new_id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("migrations")).unwrap();
+        std::fs::write(
+            root.join("wrangler.json"),
+            r#"{"d1_databases": [{"binding": "DB", "database_name": "demo"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("migrations/0001_init.sql"),
+            "CREATE TABLE t (id INTEGER);",
+        )
+        .unwrap();
+        let log_path = dir.path().join("argv.log");
+        let _ = std::fs::write(&log_path, "");
+        let log_env = log_path.to_string_lossy().into_owned();
+        let dir_env = dir.path().to_string_lossy().into_owned();
+        let env: Vec<(&str, &str)> = vec![
+            ("FAKE_CELLO_LOG", log_env.as_str()),
+            ("FAKE_CELLO_DIR", dir_env.as_str()),
+        ];
+        let cello = crate::host::void_cohost::CelloDeploy {
+            cello_bin: cfg.cello_bin.as_str(),
+            env: &env,
+            bucket: "s3://noite/fleets/snaptest",
+            endpoint: "http://rustfs:9000",
+            region: "us-east-1",
+            timeout: std::time::Duration::from_secs(30),
+            sourcemap: None,
+        };
+        let mut progress = Progress {
+            pool: &pool,
+            app_id: &app.id,
+            cancel: None,
+            environment_id: None,
+            sha: Some("abc123".to_string()),
+            id: None,
+            step: "deploy",
+        };
+        let scope_key = crate::host::credentials::Scope::app(&app).key();
+        // The tmp dir and the snapshot dir both derive from the deploy id,
+        // so it carries the test tag: parallel tests never share either.
+        let deploy_id = format!("dep-snap-{tag}");
+        let outcome = snapshot_production_d1_before_migrate(
+            &cello,
+            SnapshotInputs {
+                cfg: &cfg,
+                scope_key: &scope_key,
+                app: &app,
+                target: &target,
+                deploy_id: &deploy_id,
+                deploy_root: &root,
+                src_dir: &root,
+                progress: &mut progress,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string());
+        let log: String = sqlx::query_scalar("SELECT log FROM deploy WHERE id = ?")
+            .bind(progress.id.clone().unwrap_or_default())
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_default();
+        let argv = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let keys: Vec<String> = objects
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        (outcome, log, keys, argv)
+    }
+
+    /// Pending files on production upload the dump before any migrate would
+    /// apply: the stub S3 holds the snapshot key and the log names it, while
+    /// the fake's argv proves the dump read the tenant's own fleet.
+    #[tokio::test]
+    async fn production_snapshot_uploads_before_migrate_would_apply() {
+        let (outcome, log, keys, argv) = run_snapshot_once("prod", false, false, false).await;
+        outcome.expect("the snapshot lands");
+        assert_eq!(
+            keys,
+            vec!["fleets/snaptest/snapshots/pre-dep-snap-prod/demo.sql".to_string()],
+            "one PUT under the deploy's snapshot dir: {keys:?}"
+        );
+        assert!(
+            log.contains(
+                "snapshot: D1 `demo` → fleets/snaptest/snapshots/pre-dep-snap-prod/demo.sql"
+            ),
+            "{log}"
+        );
+        assert!(argv.contains("d1 export demo"), "{argv}");
+        assert!(!argv.contains("migrations apply"), "{argv}");
+    }
+
+    /// A preview migrates its own isolated D1 and never production's: no
+    /// export runs and nothing uploads, even with pending files.
+    #[tokio::test]
+    async fn preview_migration_takes_no_production_snapshot() {
+        let (outcome, _, keys, argv) = run_snapshot_once("preview", false, false, true).await;
+        outcome.expect("previews skip the snapshot");
+        assert!(
+            keys.is_empty(),
+            "no snapshot upload for a preview: {keys:?}"
+        );
+        assert!(!argv.contains("d1 export"), "{argv}");
+    }
+
+    /// A first deploy has no database until the migrations apply: an
+    /// unreachable export against a missing database skips the snapshot
+    /// loudly instead of failing the deploy — there is nothing to protect
+    /// yet, and the migrate still runs.
+    #[tokio::test]
+    async fn snapshot_skips_a_database_that_does_not_exist_yet() {
+        let (outcome, log, keys, _) = run_snapshot_once("missing", true, true, false).await;
+        outcome.expect("a missing database is not a snapshot failure");
+        assert!(keys.is_empty(), "nothing to upload: {keys:?}");
+        assert!(
+            log.contains("has no database yet; nothing to snapshot"),
+            "{log}"
+        );
+    }
+
+    /// A reachable database that refuses the export fails the deploy with
+    /// nothing activated: migrating without the safety net is not an option.
+    #[tokio::test]
+    async fn snapshot_export_failure_fails_the_deploy() {
+        let (outcome, _, keys, _) = run_snapshot_once("export-fail", true, false, false).await;
+        let err = outcome.expect_err("a failed export fails the deploy");
+        assert!(
+            err.contains("pre-migration snapshot export failed"),
+            "{err}"
+        );
+        assert!(keys.is_empty(), "no partial snapshot left behind: {keys:?}");
     }
 }

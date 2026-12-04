@@ -2,12 +2,9 @@
 -- every boot (`db::connect`) and idempotent: every statement is CREATE ... IF
 -- NOT EXISTS.
 --
--- The single post-reset baseline (stamped 200 in `schema_version.rs`): any
--- other stamp — or an unstamped database that already has tables — is
--- refused, never reshaped. A shape change needs all three steps, or old
--- installs boot without the new shape: edit the CREATE below for fresh
--- databases, append a `(version, sql)` step to `MIGRATIONS` for existing
--- ones, and bump `SCHEMA_VERSION` past them (see `schema_version.rs`).
+-- Farol 0.3.0's baseline is stamped 300 in schema_version.rs. The runner
+-- refuses earlier lineages and populated unstamped files without applying
+-- this schema to them. There is no migration from pre-Farol databases.
 -- Nothing in this file ALTERs or DROPs (a bare `DROP` would resolve
 -- into the ATTACHed metrics.sqlite).
 
@@ -259,82 +256,6 @@ CREATE TABLE IF NOT EXISTS app_limit (
   updated_at TEXT NOT NULL
 );
 
--- Pull requests (F4): same-repo branches only, squash-merged. `number` is
--- unique per app; at most one open PR exists per (app, base, head), which the
--- partial index enforces. `head_sha` is the head branch tip a merge would use;
--- it moves with the branch and dismisses reviews recorded at an older sha.
-CREATE TABLE IF NOT EXISTS pull_request (
-  id TEXT PRIMARY KEY NOT NULL,
-  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
-  number INTEGER NOT NULL,
-  title TEXT NOT NULL,
-  body TEXT NOT NULL DEFAULT '',
-  author_id TEXT NOT NULL,
-  -- How a machine (an API key's MCP tools) signs this row: '<user> via key
-  -- <name>'. NULL on anything a person wrote, which keeps the UI on the
-  -- account name it resolves from D1.
-  author_label TEXT,
-  base TEXT NOT NULL DEFAULT 'main',
-  head TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('open','closed','merged')),
-  head_sha TEXT NOT NULL,
-  merge_sha TEXT,
-  merged_by TEXT,
-  closed_by TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  closed_at TEXT,
-  merged_at TEXT,
-  UNIQUE (app_id, number)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pull_request_open
-  ON pull_request(app_id, base, head) WHERE state = 'open';
-CREATE INDEX IF NOT EXISTS idx_pull_request_app ON pull_request(app_id, number DESC);
-
--- PR conversation. A line comment carries path/line/side and the commit_sha it
--- was written against; once that line changed in the current diff the comment
--- is shown as outdated but stays in the conversation.
-CREATE TABLE IF NOT EXISTS pr_comment (
-  id TEXT PRIMARY KEY NOT NULL,
-  pr_id TEXT NOT NULL REFERENCES pull_request(id) ON DELETE CASCADE,
-  author_id TEXT NOT NULL,
-  author_label TEXT,
-  body TEXT NOT NULL,
-  path TEXT,
-  line INTEGER,
-  side TEXT CHECK (side IN ('old','new')),
-  commit_sha TEXT,
-  created_at TEXT NOT NULL,
-  edited_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_pr_comment_pr ON pr_comment(pr_id, created_at);
-
--- One review per submission; the latest per reviewer that is `approved`, not
--- dismissed and recorded at the current head counts toward the threshold.
-CREATE TABLE IF NOT EXISTS pr_review (
-  id TEXT PRIMARY KEY NOT NULL,
-  pr_id TEXT NOT NULL REFERENCES pull_request(id) ON DELETE CASCADE,
-  reviewer_id TEXT NOT NULL,
-  author_label TEXT,
-  state TEXT NOT NULL CHECK (state IN ('approved','changes_requested')),
-  commit_sha TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  dismissed_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_pr_review_pr ON pr_review(pr_id, created_at);
-
--- Per-app branch protection (off by default): with `require_pr` the push role
--- cannot move `main` directly, and a merge needs `required_approvals`.
-CREATE TABLE IF NOT EXISTS app_branch_rule (
-  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
-  require_pr INTEGER NOT NULL DEFAULT 0,
-  required_approvals INTEGER NOT NULL DEFAULT 0
-    CHECK (required_approvals BETWEEN 0 AND 2)
-);
-
 -- Pending app purges: one row per hard-deleted app whose `git/`, `fleets/`
 -- and `envs/` prefixes (and local dirs) still have to be emptied. Written in
 -- the same transaction as the app row's DELETE, so a crash, an S3 failure or a
@@ -416,4 +337,86 @@ CREATE TABLE IF NOT EXISTS telemetry_replay (
 CREATE TABLE IF NOT EXISTS instance_setting (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
+);
+
+-- Runner-native identity, grants & audit (SPEC-V2 §4.1–4.2). Owned by
+-- `authority`: opaque bearer grants authenticated synchronously against
+-- this database on every request, including offline. Only the SHA-256
+-- digest of a bearer is stored — the bearer itself is shown once at mint
+-- and never again. All statements are idempotent CREATEs, so existing
+-- installs gain the tables at boot with no migration step.
+
+-- Who a grant was issued to: a human operator, a CI key, or an agent.
+CREATE TABLE IF NOT EXISTS principal (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'operator' CHECK (kind IN ('operator', 'ci', 'agent')),
+  display TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  disabled_at TEXT
+);
+
+-- One row per issued bearer. `token_digest` is the lowercase hex SHA-256 of
+-- the bearer; `scopes` is a JSON array of scope names (`project:read`, …,
+-- `instance:admin`). `resource_type` is one of `instance`, `project`,
+-- `target`: a `project` grant carries `project_id`, a `target` grant carries
+-- both ids, and a `target` grant can never widen beyond its target. A grant
+-- authenticates only while `revoked_at IS NULL` and unexpired.
+CREATE TABLE IF NOT EXISTS grant (
+  id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  token_digest TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL,
+  resource_type TEXT NOT NULL CHECK (resource_type IN ('instance', 'project', 'target')),
+  project_id TEXT,
+  target_id TEXT,
+  expires_at TEXT,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_grant_principal ON grant(principal_id);
+CREATE INDEX IF NOT EXISTS idx_grant_digest ON grant(token_digest);
+
+-- Secret-free audit trail: every mutation writes who (`actor_id` /
+-- `grant_id`), what (`action`), where (`project_id` / `target_id`), which
+-- commit (`sha`, when the mutation pins one), the granted scopes (`scopes`,
+-- JSON over the same validated scope vocabulary as `grant.scopes` — never
+-- free text) and the `outcome` — never a bearer, key, application datum, or
+-- caller-supplied message. `outcome` is a fixed machine word chosen by the
+-- writer (`ok`, `refused`, …).
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+  ts TEXT NOT NULL,
+  actor_id TEXT NOT NULL DEFAULT '',
+  grant_id TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  project_id TEXT,
+  target_id TEXT,
+  sha TEXT,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  outcome TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_id, ts DESC);
+
+-- One-use local approval challenges for browser-direct pairing (SPEC-V2
+-- §4.3): the operator approves over the mode-0600 Unix admin socket, the
+-- browser redeems the code with its PKCE verifier, and redemption mints a
+-- user-scoped grant. Only the SHA-256 digest of a code is stored
+-- (`code_digest`); redemption always requires the S256 verifier, so a bare
+-- code never suffices. `consumed_at` makes the code single-use;
+-- `expires_at` bounds its lifetime.
+CREATE TABLE IF NOT EXISTS approval (
+  code_digest TEXT PRIMARY KEY NOT NULL,
+  code_challenge TEXT NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  scopes TEXT NOT NULL,
+  resource_type TEXT NOT NULL CHECK (resource_type IN ('instance', 'project', 'target')),
+  project_id TEXT,
+  target_id TEXT,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  created_at TEXT NOT NULL
 );

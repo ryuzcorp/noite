@@ -750,69 +750,6 @@ impl Environment {
     }
 }
 
-/// A PR's lifecycle (F4). Two terminal outcomes and one live state; every
-/// transition is a compare-and-swap in `db::prs` (`close_pr`, `reopen_pr`,
-/// `merge_pr`), so a write that raced another transition is refused instead
-/// of overwriting it.
-///
-/// ```text
-/// open -> closed -> open     (reopen needs a live head branch, no open rival)
-/// open -> merged             (terminal; merge_sha/merged_by/merged_at set)
-/// ```
-///
-/// `merged` and `closed` are both terminal for the merge box; only `merged`
-/// carries the commit fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
-#[serde(rename_all = "lowercase")]
-#[sqlx(rename_all = "lowercase")]
-#[ts(export)]
-pub enum PrState {
-    Open,
-    Closed,
-    Merged,
-}
-
-impl PrState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::Merged => "merged",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "open" => Some(Self::Open),
-            "closed" => Some(Self::Closed),
-            "merged" => Some(Self::Merged),
-            _ => None,
-        }
-    }
-}
-
-/// A reviewer's verdict, recorded at the head sha it was written against.
-/// `dismissed_at` marks a verdict that no longer counts (the head moved).
-/// Superseding a verdict is an insert of a newer one, not an update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
-#[serde(rename_all = "snake_case")]
-#[sqlx(rename_all = "snake_case")]
-#[ts(export)]
-pub enum ReviewState {
-    Approved,
-    ChangesRequested,
-}
-
-impl ReviewState {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "approved" => Some(Self::Approved),
-            "changes_requested" => Some(Self::ChangesRequested),
-            _ => None,
-        }
-    }
-}
-
 /// A custom-domain claim's verification state (SPEC, Custom domains):
 /// `pending` until its TXT proof resolves, `verified` once it does (or
 /// immediately in `single` tenancy, where one trusted operator owns the DNS).

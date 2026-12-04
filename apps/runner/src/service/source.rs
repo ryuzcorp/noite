@@ -174,18 +174,14 @@ pub async fn commit(
     body: &SourceCommitBody,
 ) -> Result<String, ApiError> {
     let app = app_or_404(state, id).await?;
-    // `require_pr` keeps the push role off `main`; a browser edit then has to
-    // go to a new branch (the UI offers exactly that).
+    // Native branch rules are deleted (SPEC-V2 §2: GitHub owns review
+    // policy). A browser edit to `main` outside that flow needs an admin:
+    // default-deny; anything else goes to a new branch (the UI offers that).
     let target = body.branch.as_deref().unwrap_or(forge::DEFAULT_BRANCH);
     if target == forge::DEFAULT_BRANCH && body.role.as_deref() != Some("admin") {
-        let rules = crate::db::prs::branch_rules(&state.pool, &app.id)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        if rules.require_pr != 0 {
-            return Err(ApiError::conflict(
-                "refs/heads/main is protected; commit to a new branch and open a pull request",
-            ));
-        }
+        return Err(ApiError::conflict(
+            "refs/heads/main is protected; commit to a new branch and open a pull request on GitHub",
+        ));
     }
     let actor = git_identity::noreply(&state.config, &body.actor.user_id, &body.actor.name);
     let mut files: Vec<web_commit::WebFile> = Vec::with_capacity(body.files.len());
@@ -221,10 +217,5 @@ pub async fn commit(
     )
     .await
     .map_err(commit_error)?;
-    // A browser commit is a head move like any other: keep open PRs pointing
-    // at the new sha (best-effort — the commit itself already landed).
-    if let Err(e) = crate::host::prs::on_branch_moved(state, &app.id, target, &sha).await {
-        tracing::warn!(error = %format!("{e:#}"), "pr head sync");
-    }
     Ok(sha)
 }

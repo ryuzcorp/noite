@@ -11,16 +11,15 @@ import { hasCollaborator } from "./lane";
  * app row, its env var, its successful deploy, its verified domain, the D1
  * rows the worker wrote, the R2 object, a live tenant response — and the
  * collaborator the control plane recorded. The lane boots the tree on the
- * seed's volumes first and asserts the refusal (never-ready plus the reset
+ * seed's volumes first and asserts the refusal (never-ready plus the refusal
  * message); then it reboots the old image and runs this file against it, so
  * every assertion below proves the refusal reshaped nothing. Reads the state
  * file the seed phase wrote (`UPGRADE_STATE`).
  *
- * This is the one-cycle shape across the 0.2.0 beta reset (no upgrade path).
- * After the first post-reset release ships, the lane returns to proving
- * previous-release -> tree upgrades, and this file returns to asserting
- * against the tree image — including the redeploy-twice D1 migration
- * coverage that was cut for the refusal cycle (nothing migrates now).
+ * This is the standing shape across the 0.3.0 clean break (no upgrade path):
+ * the lane stays a refusal lane, and this file keeps asserting against the
+ * old image — including the redeploy D1 coverage that stays cut while
+ * nothing migrates.
  * The collaborator read goes through the control API, so no UI locator can
  * skew between the release that seeded and the image that serves. */
 const STATE_PATH =

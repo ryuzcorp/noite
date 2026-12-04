@@ -43,6 +43,7 @@ pub struct EnvironmentRoute {
     pub app_id: String,
     pub app_slug: String,
     pub label: String,
+    pub git_ref: String,
     pub listen_port: Option<i64>,
     pub public: bool,
     pub desired_state: DesiredState,
@@ -50,7 +51,7 @@ pub struct EnvironmentRoute {
     pub last_deployed_at: Option<String>,
 }
 
-const ROUTE_COLS: &str = r#"e.id, e.app_id, a.slug AS app_slug, e.label, e.listen_port,
+const ROUTE_COLS: &str = r#"e.id, e.app_id, a.slug AS app_slug, e.label, e.git_ref, e.listen_port,
     e.public, e.desired_state, e.asleep_since, e.last_deployed_at"#;
 
 /// Everything a new environment row needs.

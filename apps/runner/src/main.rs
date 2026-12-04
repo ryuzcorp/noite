@@ -8,13 +8,16 @@
 mod api;
 mod api_error;
 mod auth;
+mod authority;
 mod config;
 mod db;
+mod deployment_target;
 mod dns;
 mod host;
 mod lifecycle;
 mod models;
 mod recover;
+mod replay_scenario;
 mod schema_version;
 mod service;
 mod setup_code;
@@ -179,6 +182,12 @@ async fn main() -> anyhow::Result<()> {
     // Operator subcommands run in the same container as the daemon and exit:
     // no boot, no logging setup, nothing started.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    let admin_dir = std::env::var_os("NOITE_ADMIN_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/data/run".into());
+    if argv.first().map(String::as_str) == Some("admin") {
+        return authority::run_admin(&admin_dir, &argv[1..]).await;
+    }
     if argv.first().map(String::as_str) == Some("recover") {
         let config = Config::from_env()?;
         return recover::run(&config, &argv[1..]).await;
@@ -209,6 +218,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let mut config = Arc::new(Config::from_env()?);
+    let _volume_lock = schema_version::lock_volume(&config.database_url)?;
+    schema_version::check_existing(&config.database_url).await?;
     tokio::fs::create_dir_all(&config.work_dir).await.ok();
     // A killed runner skips every spool `Drop`: clear the push-spool
     // leftovers before serving, so they cannot pile up across crashes.
@@ -230,6 +241,46 @@ async fn main() -> anyhow::Result<()> {
     // Before anything writes to /data: private by default (SPEC, Data directory).
     host::isolation::harden_data_dir(&config);
 
+    // Instance KEK root (SPEC-V2 §2, §4.2): `NOITE_MASTER_KEY` or a generated
+    // `<db-dir>/master.key` (0600). A populated database with no key (or a
+    // mismatched env key) refuses the boot instead of stranding sealed rows;
+    // a fresh layout generates once. Runs before any bucket mutation, next
+    // to the lineage refusal above.
+    let db_file = config
+        .database_url
+        .strip_prefix("sqlite:")
+        .and_then(|s| s.split('?').next())
+        .unwrap_or("");
+    let db_path = std::path::Path::new(db_file);
+    let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let data_dir = match data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::path::PathBuf::from(&config.work_dir),
+    };
+    if !data_dir.exists() {
+        tokio::fs::create_dir_all(&data_dir).await?;
+    }
+    let fresh_db = std::fs::metadata(db_path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true);
+    let prior = if fresh_db {
+        host::master_key::PriorState::Fresh
+    } else {
+        host::master_key::PriorState::HasEncryptedData
+    };
+    let loaded_key = host::master_key::load_or_init(&data_dir, prior)?;
+    tracing::info!(
+        created = loaded_key.created,
+        from_env = loaded_key.from_env,
+        "instance master key ready"
+    );
+    // Held until the credential stores take it (their migration owns the
+    // `AppState` field); the load above already gates the boot fail-closed.
+    // REMAINDER (Authority): `host::credentials` still derives its KEK from
+    // `RUNNER_TOKEN` — switching it to this master key means threading the
+    // key through `AppState` into every `operator_token`/credential mint
+    // path, which is not small; kept as-is until that migration lands.
+    let _master_key = loaded_key.key;
     // Wall clock for the boot-phase log lines below (fleet start vs control UI).
     let boot = std::time::Instant::now();
     // Process start, for the instance heartbeat's whole-hours uptime.
@@ -274,6 +325,17 @@ async fn main() -> anyhow::Result<()> {
     });
 
     host::s3::ensure_buckets(&config).await?;
+
+    // Validate the SQLite lineage before probing tenant credentials or
+    // claiming the bucket's snapshot writer. An old install must not lose
+    // ownership of its state just because a Farol runner attempted to boot.
+    host::state::restore_if_missing(&config).await?;
+    let pool = db::connect(&config.database_url).await?;
+    // Farol v2 tables (SPEC-V2 §3.1, §6.1), FK order: `schema.sql` (above, in
+    // `db::connect`) owns `app`; targets reference it, the delivery log is
+    // standalone. Idempotent CREATEs on every boot, like the metrics schema.
+    crate::deployment_target::store::apply_schema(&pool).await?;
+    crate::api::github_webhook::ensure_schema(&pool).await?;
     // Where tenant keys come from (SPEC, Scoped credentials): `auto` probes
     // an unknown store now that the bucket answers, before any fleet spawns.
     // A store that cannot answer fails the boot rather than guess, because
@@ -294,16 +356,15 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Boot: restore SQLite snapshot when the volume is empty (SPEC, Runner state). A
-    // failure other than "no snapshot" stops the boot: starting empty would
-    // upload the empty database over the good snapshot.
-    host::state::restore_if_missing(&config).await?;
     let state_sync = host::state::StateSync::new();
     if let Err(e) = state_sync.claim(&config).await {
         tracing::warn!(error = %e, "could not claim runner state in the bucket; snapshots keep trying");
     }
 
-    let pool = db::connect(&config.database_url).await?;
+    let admin_snapshot = state_sync.clone();
+    let admin = authority::launch_admin_socket(pool.clone(), &admin_dir, move || {
+        admin_snapshot.mark_dirty();
+    })?;
     // A dev install that changed its base domain (localhost → noite.localhost)
     // keeps links coherent: the stored subdomain is derived from the slug.
     match db::rebind_local_subdomains(&pool, &config.base_domain).await {
@@ -491,6 +552,17 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %format!("{e:#}"), "edge routes rebuild before Caddy boot");
     }
     let caddy_child = host::children::supervise_caddy(&config);
+    // Outbound Cloudflare Tunnel (SPEC-V2 §5.1): dumb pipe to the loopback
+    // edge Caddy just started; every routing/TLS/grant decision stays in
+    // Caddy and the runner. Off unless `NOITE_INGRESS=tunnel`; a bad tunnel
+    // config fails the boot closed rather than serving half an edge.
+    let tunnel_child = match host::tunnel::TunnelConfig::from_env() {
+        Err(e) => {
+            return Err(anyhow::anyhow!("tunnel ingress misconfigured: {e}"));
+        }
+        Ok(None) => None,
+        Ok(Some(cfg)) => Some(host::tunnel::supervise_tunnel(&cfg).await?),
+    };
 
     let procs = host::supervisor::new_procs();
     let logs = host::logs::new_state();
@@ -677,6 +749,16 @@ async fn main() -> anyhow::Result<()> {
         tip_rx,
         log_tx_loop,
     ));
+    // REMAINDER (Delivery): the GitHub reconciler loop is not spawned yet —
+    // no loop constructor exists (`claim_pending`/`mark_reconciled` in
+    // `api::github_webhook` are the batch protocol it will drive on a 60 s
+    // tick plus the waker parked in `api::router`). The durable pending set
+    // survives until it lands; nothing here runs a stub reconciler.
+    // REMAINDER (Replay): the queue worker
+    // (`replay_scenario::service::replay_worker`) is not spawned yet — no
+    // Cello-backed `SideProvisioner` exists, and a worker with no fenced
+    // provisioner would execute replays unfenced. Enqueue/status/diff paths
+    // are live; execution waits on the provisioner slice.
     // Tenant fleets boot from here (the loop's first tick spawns them all, in
     // this same millisecond). The control UI is deployed after them on purpose:
     // on an upgrade the baked UI bundle carries a new revision, so
@@ -827,6 +909,7 @@ async fn main() -> anyhow::Result<()> {
             }
         })
         .await?;
+    admin.abort();
     // Stop the sandbox refresh loop before removing the relay. The loop
     // shares the shutdown flag (already set: the server future above only
     // resolves through it), never starts a tick after the flag fires, and
@@ -856,7 +939,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Reconcile loop observes the flag and stops spawning. Tenant fleets and
     // the control fleet stop together under the one budget; Caddy goes last
-    // so requests already in flight drain through it.
+    // so requests already in flight drain through it. The tunnel child stops
+    // with Caddy: it is a dumb outbound pipe, so draining it needs no budget
+    // of its own beyond Caddy's.
     let control_stop = async {
         if let Some(control) = &control_child {
             control.stop(budget).await;
@@ -871,6 +956,9 @@ async fn main() -> anyhow::Result<()> {
         control_stop,
         relay_stop
     );
+    if let Some(tunnel) = &tunnel_child {
+        tunnel.stop(std::time::Duration::from_secs(5)).await;
+    }
     caddy_child.stop(std::time::Duration::from_secs(5)).await;
     host::state::final_snapshot(&state_sync, &pool, &config).await;
     Ok(())

@@ -1,0 +1,686 @@
+//! Cloudflare Tunnel ingress (SPEC-V2 §5.1).
+//!
+//! Outbound `cloudflared` supervised alongside the runner through the
+//! existing platform-child supervisor (`host::children::Supervised`, the
+//! same backoff/SIGTERM-then-SIGKILL lifecycle as Caddy). No public inbound
+//! ports are required at the origin: the tunnel is a dumb outbound pipe to
+//! a loopback-only edge listener, and every routing, TLS-ask and grant
+//! decision stays in Caddy and the runner exactly as in direct mode.
+//!
+//! Separation of the three planes (nothing here changes the other two):
+//! * Tunnel edge — plaintext HTTP on [`TUNNEL_EDGE_BIND`] (loopback only).
+//!   The tunnel forwards visitor traffic here; Caddy answers with the same
+//!   route table as direct mode (TLS is terminated by Cloudflare, so this
+//!   listener never does on-demand TLS itself).
+//! * Direct Caddy HTTPS — the existing `:80`/`:443` sites from
+//!   `host::caddy::static_caddyfile`. Untouched; used when
+//!   `NOITE_INGRESS` is not `tunnel`.
+//! * Tailscale — an independent tailnet listener, wired separately. The
+//!   [`PublicApiMode::TailscaleOnly`] default keeps `/v2/*`, `/v2/mcp` and
+//!   Git off the public tunnel even when the tunnel is up.
+//!
+//! Trust boundaries this module enforces (fail closed, never fail open):
+//! * No default secret: the tunnel runs only with operator-provided
+//!   credentials (a token file or a credentials file minted in the
+//!   operator's own Cloudflare account). Enabled-but-uncredentialed is a
+//!   boot error, never an unauthenticated run.
+//! * Secrets never enter argv or logs: the token travels in the child's
+//!   `TUNNEL_TOKEN` environment, never in `--token`; `Debug` redacts it.
+//! * No management surface is forwarded: the generated ingress file (and the
+//!   token-mode contract) maps every public hostname to the loopback edge
+//!   only. The admin socket, RustFS, the container engine socket and Caddy's
+//!   admin `:2019` are never tunnel targets.
+//! * Unknown `NOITE_TUNNEL_PUBLIC_API` is a boot error: the module refuses
+//!   to guess how much API to expose publicly.
+//! * DNS and Cloudflare-account management are explicitly out of scope: this
+//!   module never calls the Cloudflare API, never registers hostnames and
+//!   never provisions tunnels. Hostname registration stays the operator's
+//!   manual action in their own zone/dashboard; Caddy's Host allowlist and
+//!   the runner's grant checks still refuse anything unconfigured.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::host::children::Supervised;
+
+/// Loopback-only edge listener the tunnel forwards to. Plain HTTP on
+/// purpose: Cloudflare terminates visitor TLS, exactly like the
+/// behind-proxy `:80` site. Fixed (not derived from app rows) so the tunnel
+/// target can never be steered at a tenant-chosen address; an override must
+/// still be loopback (see [`is_loopback_authority`]).
+pub const TUNNEL_EDGE_BIND: &str = "127.0.0.1:8091";
+/// URL form of [`TUNNEL_EDGE_BIND`] for cloudflared `service` entries.
+pub const TUNNEL_EDGE_URL: &str = "http://127.0.0.1:8091";
+
+const TUNNEL_BIN_DEFAULT: &str = "cloudflared";
+
+/// How much of the runner API the public tunnel may carry. Fail closed: an
+/// unknown value is an error, and the default (unset) is the least
+/// exposure, not the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicApiMode {
+    /// `/v2/*`, `/v2/mcp` and Git stay off the tunnel; API/MCP/Git are
+    /// reached over Tailscale (or not at all). The tunnel carries tenant
+    /// sites and the signed GitHub webhook receiver only. Default.
+    TailscaleOnly,
+    /// Authenticated API/MCP/Git routes are reachable through the tunnel;
+    /// every route still enforces its own runner grant (anonymous hits get
+    /// 401 and the preview-auth redirect, never data).
+    GrantsViaTunnel,
+}
+
+impl PublicApiMode {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_lowercase().as_str() {
+            "tailscale-only" | "tailscale" | "private" => Ok(Self::TailscaleOnly),
+            "grants" | "tunnel" | "authenticated" => Ok(Self::GrantsViaTunnel),
+            other => Err(format!(
+                "NOITE_TUNNEL_PUBLIC_API={other:?}: expected `tailscale-only` or `grants`"
+            )),
+        }
+    }
+}
+
+/// Operator-provided tunnel credentials. Both shapes are minted in the
+/// operator's own Cloudflare account; this module never creates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelCredentials {
+    /// Contents of `NOITE_TUNNEL_TOKEN_FILE`: a file holding the tunnel
+    /// token. The token travels to `cloudflared` in `TUNNEL_TOKEN`, never
+    /// in argv.
+    TokenFile(PathBuf),
+    /// `NOITE_TUNNEL_ID` plus `NOITE_TUNNEL_CREDENTIALS_FILE` (the
+    /// `<tunnel-id>.json` from `cloudflared tunnel create`). Paths appear
+    /// in argv; file contents never do.
+    CredentialsFile {
+        tunnel_id: String,
+        credentials_file: PathBuf,
+    },
+}
+
+/// Validated tunnel configuration. Build with [`TunnelConfig::from_env`];
+/// `Ok(None)` means the tunnel is not enabled (any `NOITE_INGRESS` other
+/// than `tunnel`, or unset), so existing installs are unaffected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelConfig {
+    /// Loopback authority `cloudflared` forwards to. Always loopback;
+    /// defaults to [`TUNNEL_EDGE_BIND`].
+    pub edge_upstream: String,
+    pub credentials: TunnelCredentials,
+    pub cloudflared_bin: String,
+    /// Directory for the generated ingress file (credentials-file mode).
+    /// Token mode needs none (hostnames attach in the operator's
+    /// dashboard); the field is then unused.
+    pub config_dir: PathBuf,
+    /// off. Never a public listener.
+    pub metrics_bind: Option<String>,
+    pub public_api: PublicApiMode,
+}
+
+/// Whether `NOITE_INGRESS` enables the tunnel. Anything unrecognised is an
+/// error (fail closed); unset or anything else leaves direct mode alone.
+fn ingress_enabled(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        None => Ok(false),
+        Some(v) if v.trim().is_empty() => Ok(false),
+        Some(v) => match v.trim().to_lowercase().as_str() {
+            "tunnel" | "cloudflare" | "cloudflared" => Ok(true),
+            "direct" | "caddy" | "off" | "none" => Ok(false),
+            other => Err(format!(
+                "NOITE_INGRESS={other:?}: expected `tunnel`, `direct` or `off`"
+            )),
+        },
+    }
+}
+
+/// Loopback authorities only: `127/8`, `::1`, or `localhost` (with optional
+/// port). Everything else — including other RFC 1918 hosts — is refused so
+/// the edge target and the metrics bind can never be steered off-box.
+fn is_loopback_authority(raw: &str) -> bool {
+    let host = raw
+        .trim()
+        .rsplit_once("://")
+        .map_or(raw.trim(), |(_, rest)| rest);
+    let host = host.split('/').next().unwrap_or(host);
+    // Strip one bracket pair for v6 literals; reject a port on bare v6
+    // (ambiguous) rather than guessing.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.rsplit_once("]:"))
+        .map_or_else(|| host.split(':').next().unwrap_or(host), |(h, _)| h);
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    // `127.0.0.1:8091` lost its port above only for single-colon hosts; a
+    // dotted host that still carries `:port` falls here — strip and recheck.
+    if let Some((h, _)) = host.rsplit_once(':') {
+        if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+            return ip.is_loopback();
+        }
+    }
+    false
+}
+
+fn read_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
+    env.get(key).and_then(|v| {
+        if v.trim().is_empty() {
+            None
+        } else {
+            Some(v.trim().to_string())
+        }
+    })
+}
+
+impl TunnelConfig {
+    /// Read tunnel intent from the environment. Pure over the given map so
+    /// tests (and the parent's staged precommit) exercise it without
+    /// touching the process env; the parent passes the real env at boot.
+    pub fn from_map(env: &HashMap<String, String>) -> Result<Option<Self>, String> {
+        if !ingress_enabled(env.get("NOITE_INGRESS").map(String::as_str))? {
+            return Ok(None);
+        }
+        let token_file = read_env(env, "NOITE_TUNNEL_TOKEN_FILE");
+        let tunnel_id = read_env(env, "NOITE_TUNNEL_ID");
+        let credentials_file = read_env(env, "NOITE_TUNNEL_CREDENTIALS_FILE");
+        let credentials = match (token_file, tunnel_id, credentials_file) {
+            (Some(token), None, None) => TunnelCredentials::TokenFile(PathBuf::from(token)),
+            (None, Some(id), Some(cf)) => TunnelCredentials::CredentialsFile {
+                tunnel_id: id,
+                credentials_file: PathBuf::from(cf),
+            },
+            (Some(_), _, _) => {
+                return Err(
+                    "NOITE_TUNNEL_TOKEN_FILE is exclusive with NOITE_TUNNEL_ID/NOITE_TUNNEL_CREDENTIALS_FILE: set exactly one credential shape".to_string(),
+                );
+            }
+            _ => {
+                return Err(
+                    "NOITE_INGRESS=tunnel needs credentials: NOITE_TUNNEL_TOKEN_FILE or (NOITE_TUNNEL_ID + NOITE_TUNNEL_CREDENTIALS_FILE)".to_string(),
+                );
+            }
+        };
+        let edge_upstream = read_env(env, "NOITE_TUNNEL_EDGE_UPSTREAM")
+            .unwrap_or_else(|| TUNNEL_EDGE_BIND.to_string());
+        if !is_loopback_authority(&edge_upstream) {
+            return Err(format!(
+                "NOITE_TUNNEL_EDGE_UPSTREAM={edge_upstream:?} must stay loopback (e.g. {TUNNEL_EDGE_BIND})"
+            ));
+        }
+        let metrics_bind = read_env(env, "NOITE_TUNNEL_METRICS");
+        if let Some(bind) = &metrics_bind {
+            if !is_loopback_authority(bind) {
+                return Err(format!(
+                    "NOITE_TUNNEL_METRICS={bind:?} must stay loopback or be unset (metrics off)"
+                ));
+            }
+        }
+        let public_api = match read_env(env, "NOITE_TUNNEL_PUBLIC_API") {
+            None => PublicApiMode::TailscaleOnly,
+            Some(raw) => PublicApiMode::parse(&raw)?,
+        };
+        Ok(Some(Self {
+            edge_upstream,
+            credentials,
+            cloudflared_bin: read_env(env, "NOITE_TUNNEL_BIN")
+                .unwrap_or_else(|| TUNNEL_BIN_DEFAULT.to_string()),
+            config_dir: read_env(env, "NOITE_TUNNEL_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/data/run/cloudflared")),
+            metrics_bind,
+            public_api,
+        }))
+    }
+
+    /// [`from_map`](Self::from_map) over the live process environment.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        Self::from_map(&std::env::vars().collect())
+    }
+
+    /// Redacted one-liner for boot logs and `/ready`-style status: tunnel
+    /// id (non-secret routing handle), edge target, exposure — never token
+    /// or file contents.
+    pub fn describe(&self) -> String {
+        let cred = match &self.credentials {
+            TunnelCredentials::TokenFile(_) => "token-file".to_string(),
+            TunnelCredentials::CredentialsFile { tunnel_id, .. } => {
+                format!("tunnel {}", tunnel_id)
+            }
+        };
+        format!(
+            "tunnel {cred} -> {} ({:?})",
+            self.edge_upstream, self.public_api
+        )
+    }
+}
+
+/// Render the credentials-file-mode ingress: every public hostname goes to
+/// the loopback edge, and the required final catch-all 404s anything
+/// unmatched instead of reaching an internal service. Hostname registration
+/// itself stays the operator's dashboard action — this file only pins where
+/// admitted traffic may go.
+///
+/// Token mode needs no file (hostnames attach in the operator's dashboard
+/// and land on the same loopback edge); Caddy's Host allowlist plus runner
+/// grants still refuse anything unconfigured.
+pub fn ingress_yaml(edge_url: &str) -> String {
+    format!(
+        "# Managed by the noite runner (NOITE_INGRESS=tunnel). Do not edit:\n\
+         # every hostname below forwards to the loopback edge only.\n\
+         ingress:\n\
+         - service: {edge_url}\n\
+         - service: http_status:404\n"
+    )
+}
+
+/// Write the generated ingress file for credentials-file mode. Returns the
+/// file path for `--config`.
+pub async fn write_ingress_file(dir: &Path, edge_upstream: &str) -> anyhow::Result<PathBuf> {
+    let edge_url = if edge_upstream.contains("://") {
+        edge_upstream.to_string()
+    } else {
+        format!("http://{edge_upstream}")
+    };
+    tokio::fs::create_dir_all(dir).await?;
+    let path = dir.join("noite-tunnel.yaml");
+    let body = ingress_yaml(&edge_url);
+    // `cloudflared` rewrites nothing here; skip the write when unchanged so
+    // a restart does not flap the child.
+    let same = tokio::fs::read_to_string(&path)
+        .await
+        .is_ok_and(|prev| prev == body);
+    if !same {
+        tokio::fs::write(&path, body).await?;
+    }
+    Ok(path)
+}
+
+/// Read the token file into memory. Called once at spawn (not baked into a
+/// default), so a missing/unreadable file fails the boot loudly instead of
+/// starting an unauthenticated child.
+fn read_token_file(path: &Path) -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        anyhow::bail!("tunnel token file {} is empty", path.display());
+    }
+    Ok(token)
+}
+
+/// Resolved spawn plan: every fallible step (token file read, ingress path
+/// presence) is settled before the supervisor owns the child, so respawns
+/// after a crash never re-read secrets and never fail halfway.
+struct SpawnPlan {
+    bin: String,
+    metrics_bind: Option<String>,
+    credentials: TunnelCredentials,
+    ingress_path: Option<PathBuf>,
+    token: Option<String>,
+}
+
+fn plan(cfg: &TunnelConfig, ingress_path: Option<&Path>) -> anyhow::Result<SpawnPlan> {
+    let token = match &cfg.credentials {
+        TunnelCredentials::TokenFile(path) => Some(read_token_file(path)?),
+        TunnelCredentials::CredentialsFile { .. } => None,
+    };
+    if matches!(cfg.credentials, TunnelCredentials::CredentialsFile { .. })
+        && ingress_path.is_none()
+    {
+        anyhow::bail!(
+            "credentials-file mode needs a generated ingress --config (see write_ingress_file)"
+        );
+    }
+    Ok(SpawnPlan {
+        bin: cfg.cloudflared_bin.clone(),
+        metrics_bind: cfg.metrics_bind.clone(),
+        credentials: cfg.credentials.clone(),
+        ingress_path: ingress_path.map(Path::to_path_buf),
+        token,
+    })
+}
+
+/// Render the child command from a resolved plan. Infallible by
+/// construction: secrets are already in hand, paths already validated.
+fn command_of(plan: &SpawnPlan) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&plan.bin);
+    cmd.args(["tunnel", "--no-autoupdate"]);
+    if let Some(bind) = &plan.metrics_bind {
+        cmd.args(["--metrics", bind]);
+    }
+    match &plan.credentials {
+        TunnelCredentials::TokenFile(_) => {
+            // Env, not argv: `--token <secret>` would expose the token in
+            // the process table. `cloudflared` honours `TUNNEL_TOKEN`.
+            if let Some(token) = &plan.token {
+                cmd.env("TUNNEL_TOKEN", token);
+            }
+            cmd.arg("run");
+        }
+        TunnelCredentials::CredentialsFile {
+            tunnel_id,
+            credentials_file,
+        } => {
+            // Presence checked in `plan`; the path is the operator's file,
+            // never secret contents.
+            let ingress = plan
+                .ingress_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let credentials_file = credentials_file.to_string_lossy().into_owned();
+            cmd.args([
+                "--config",
+                &ingress,
+                "--credentials-file",
+                &credentials_file,
+                "run",
+                tunnel_id,
+            ]);
+        }
+    }
+    // The child inherits no management sockets: it only dials Cloudflare
+    // outbound and forwards to the loopback edge. stdio stays inherited so
+    // its log lines reach the container log like Caddy's.
+    cmd.env("TUNNEL_EDGE", TUNNEL_EDGE_URL);
+    cmd
+}
+
+/// Build the `cloudflared` command for a validated config. Secrets travel
+/// in the child's environment (`TUNNEL_TOKEN`), never in argv: `ps` and
+/// the runner log only ever see file paths and the tunnel id.
+///
+/// `ingress_path` is required for [`TunnelCredentials::CredentialsFile`]
+/// (the file [`write_ingress_file`] returned) and ignored for token mode.
+// Covered by unit tests; the supervised spawn path uses `command_of`
+// directly. Kept as the inspectable constructor for the tunnel child.
+#[allow(dead_code)]
+pub fn build_command(
+    cfg: &TunnelConfig,
+    ingress_path: Option<&Path>,
+) -> anyhow::Result<tokio::process::Command> {
+    Ok(command_of(&plan(cfg, ingress_path)?))
+}
+
+/// Start `cloudflared` under the platform-child supervisor. Async only
+/// because credentials-file mode writes the ingress file first; the
+/// supervision itself (restart with backoff, SIGTERM-then-SIGKILL stop) is
+/// the shared [`Supervised`] lifecycle Caddy uses.
+pub async fn supervise_tunnel(cfg: &TunnelConfig) -> anyhow::Result<Supervised> {
+    let ingress_path = match &cfg.credentials {
+        TunnelCredentials::TokenFile(_) => None,
+        TunnelCredentials::CredentialsFile { .. } => {
+            Some(write_ingress_file(&cfg.config_dir, &cfg.edge_upstream).await?)
+        }
+    };
+    let resolved = plan(cfg, ingress_path.as_deref())?;
+    debug_assert!(
+        resolved.token.as_deref().is_some_and(|t| !t.is_empty())
+            || !matches!(resolved.credentials, TunnelCredentials::TokenFile(_)),
+        "token mode must carry TUNNEL_TOKEN env"
+    );
+    tracing::info!(detail = %cfg.describe(), "starting cloudflared");
+    Ok(Supervised::start("cloudflared", move || {
+        command_of(&resolved)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serialise tests that mutate the shared fake-env maps (threads share
+    /// one process env; these take maps, so the lock only orders map
+    /// builders that reuse fixture files).
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    fn token_file(dir: &std::path::Path, token: &str) -> PathBuf {
+        let path = dir.join("token");
+        std::fs::write(&path, token).unwrap();
+        path
+    }
+
+    #[test]
+    fn tunnel_off_by_default() {
+        let _g = LOCK.lock().unwrap();
+        // Unset and non-tunnel modes all leave direct mode alone.
+        for pairs in [
+            vec![],
+            vec![("NOITE_INGRESS", "direct")],
+            vec![("NOITE_INGRESS", "off")],
+            vec![("NOITE_INGRESS", "")],
+        ] {
+            assert_eq!(
+                TunnelConfig::from_map(&env(&pairs)).unwrap(),
+                None,
+                "pairs: {pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_ingress_fails_closed() {
+        let _g = LOCK.lock().unwrap();
+        let err = TunnelConfig::from_map(&env(&[("NOITE_INGRESS", "magic-mesh")])).unwrap_err();
+        assert!(err.contains("NOITE_INGRESS"), "{err}");
+    }
+
+    #[test]
+    fn enabled_without_credentials_is_a_boot_error() {
+        let _g = LOCK.lock().unwrap();
+        let err = TunnelConfig::from_map(&env(&[("NOITE_INGRESS", "tunnel")])).unwrap_err();
+        assert!(err.contains("credentials"), "{err}");
+    }
+
+    #[test]
+    fn credential_shapes_are_exclusive() {
+        let _g = LOCK.lock().unwrap();
+        let err = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", "/data/run/token"),
+            ("NOITE_TUNNEL_ID", "abc"),
+            ("NOITE_TUNNEL_CREDENTIALS_FILE", "/data/run/abc.json"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("exclusive"), "{err}");
+    }
+
+    #[test]
+    fn public_api_defaults_to_tailscale_only_and_unknown_fails_closed() {
+        let _g = LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = token_file(&dir, "tok");
+        let cfg = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", token.to_str().unwrap()),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.public_api, PublicApiMode::TailscaleOnly);
+
+        let err = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", token.to_str().unwrap()),
+            ("NOITE_TUNNEL_PUBLIC_API", "world-readable"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("NOITE_TUNNEL_PUBLIC_API"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn token_never_reaches_argv_and_debug_redacts() {
+        let _g = LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-argv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "cf-token-SUPER-SECRET-xyz";
+        let token = token_file(&dir, secret);
+        let cfg = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", token.to_str().unwrap()),
+        ]))
+        .unwrap()
+        .unwrap();
+        let cmd = build_command(&cfg, None).unwrap();
+        let std_cmd = cmd.as_std();
+        let argv: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !argv.iter().any(|a| a.contains(secret)),
+            "token in argv: {argv:?}"
+        );
+        // …but the child does receive it, via env only.
+        let envs: HashMap<String, String> = std_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().to_string(),
+                    v?.to_string_lossy().to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs.get("TUNNEL_TOKEN").map(String::as_str), Some(secret));
+
+        let debug = format!("{cfg:?}");
+        let describe = cfg.describe();
+        assert!(!debug.contains(secret), "token in Debug: {debug}");
+        assert!(!describe.contains(secret), "token in describe: {describe}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn credentials_file_mode_argv_carries_paths_not_secrets() {
+        let _g = LOCK.lock().unwrap();
+        let cfg = TunnelConfig {
+            edge_upstream: TUNNEL_EDGE_BIND.to_string(),
+            credentials: TunnelCredentials::CredentialsFile {
+                tunnel_id: "11111111-2222-3333-4444-555555555555".to_string(),
+                credentials_file: PathBuf::from("/data/run/11111111.json"),
+            },
+            cloudflared_bin: TUNNEL_BIN_DEFAULT.to_string(),
+            config_dir: PathBuf::from("/tmp/noite-tunnel-test"),
+            metrics_bind: None,
+            public_api: PublicApiMode::TailscaleOnly,
+        };
+        let ingress = PathBuf::from("/tmp/noite-tunnel-test/noite-tunnel.yaml");
+        let cmd = build_command(&cfg, Some(&ingress)).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(argv.contains(&"run".to_string()), "{argv:?}");
+        assert!(
+            argv.iter()
+                .any(|a| a.contains("11111111-2222-3333-4444-555555555555")),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a == "--token"), "{argv:?}");
+        // Credentials-file mode without a generated ingress file is a loud
+        // error, not a tunnel with cloudflared's default route.
+        build_command(&cfg, None).unwrap_err();
+    }
+
+    #[test]
+    fn management_binds_cannot_leave_loopback() {
+        let _g = LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-mgmt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = token_file(&dir, "tok");
+        let token = token.to_str().unwrap().to_string();
+        for bad in ["0.0.0.0:20241", "10.0.0.8:20241", "192.168.1.2:20241"] {
+            let err = TunnelConfig::from_map(&env(&[
+                ("NOITE_INGRESS", "tunnel"),
+                ("NOITE_TUNNEL_TOKEN_FILE", token.as_str()),
+                ("NOITE_TUNNEL_METRICS", bad),
+            ]))
+            .unwrap_err();
+            assert!(err.contains("NOITE_TUNNEL_METRICS"), "{bad}: {err}");
+        }
+        let err = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", token.as_str()),
+            ("NOITE_TUNNEL_EDGE_UPSTREAM", "10.0.0.8:8091"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("NOITE_TUNNEL_EDGE_UPSTREAM"), "{err}");
+        // Loopback stays allowed (v4, v6, localhost, URL form).
+        for good in [
+            "127.0.0.1:8091",
+            "127.0.0.1:20241",
+            "[::1]:20241",
+            "localhost:20241",
+            "http://127.0.0.1:8091",
+        ] {
+            let cfg = TunnelConfig::from_map(&env(&[
+                ("NOITE_INGRESS", "tunnel"),
+                ("NOITE_TUNNEL_TOKEN_FILE", token.as_str()),
+                ("NOITE_TUNNEL_METRICS", good),
+            ]))
+            .unwrap()
+            .unwrap();
+            assert_eq!(cfg.metrics_bind.as_deref(), Some(good), "{good}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_token_file_fails_loudly() {
+        let _g = LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = token_file(&dir, "   \n");
+        let cfg = TunnelConfig {
+            edge_upstream: TUNNEL_EDGE_BIND.to_string(),
+            credentials: TunnelCredentials::TokenFile(token),
+            cloudflared_bin: TUNNEL_BIN_DEFAULT.to_string(),
+            config_dir: dir.clone(),
+            metrics_bind: None,
+            public_api: PublicApiMode::TailscaleOnly,
+        };
+        build_command(&cfg, None).unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ingress_file_only_targets_the_loopback_edge() {
+        // No LOCK: the ingress dir below is unique to this test, and nothing
+        // here touches the shared fake-env maps the lock serializes.
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-ingress-{}", std::process::id()));
+        let path = write_ingress_file(&dir, TUNNEL_EDGE_BIND).await.unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains(TUNNEL_EDGE_URL), "{body}");
+        assert!(body.contains("http_status:404"), "{body}");
+        for forbidden in [
+            "2019",
+            "8080",
+            "8090",
+            "admin.sock",
+            "rustfs",
+            "docker.sock",
+        ] {
+            assert!(!body.contains(forbidden), "{forbidden} in {body}");
+        }
+        // Second write is a no-op for mtime-sensitive watchers.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let again = write_ingress_file(&dir, TUNNEL_EDGE_BIND).await.unwrap();
+        assert_eq!(again, path);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

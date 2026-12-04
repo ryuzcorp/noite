@@ -116,10 +116,57 @@ pub struct PreparedRollback {
     deploying: deploy::Deploying,
 }
 
+/// Pin the rejected tip on the target's fence row so GitHub reconciliation
+/// cannot redeploy it while the rollback runs. A rollback to the
+/// already-live SHA pins nothing: there is no rejected tip, and a self-pin
+/// would refuse the rollback's own advance. Never fails the rollback: the
+/// fence is advisory next to the pipeline, and a missed pin only means
+/// reconcile may race one redundant deploy.
+async fn pin_rejected_tip(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    target: &deploy::DeployTarget,
+    rollback_sha: &str,
+) -> anyhow::Result<()> {
+    let (target_id, tip) = match target {
+        deploy::DeployTarget::Production => {
+            let row = crate::deployment_target::ensure_production_target(pool, app_id).await?;
+            let full = crate::deployment_target::get_target(pool, &row.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("production target vanished"))?;
+            (row.id, full.serving_sha.or(full.desired_sha))
+        }
+        deploy::DeployTarget::Environment(env) => {
+            let row =
+                crate::deployment_target::ensure_preview_target(pool, app_id, &env.git_ref).await?;
+            let full = crate::deployment_target::get_target(pool, &row.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("preview target vanished"))?;
+            (row.id, full.serving_sha.or(full.desired_sha))
+        }
+    };
+    match tip {
+        Some(tip) if tip != rollback_sha => {
+            crate::deployment_target::record_pin(
+                pool,
+                &target_id,
+                crate::deployment_target::PinReason::Rollback,
+                &tip,
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl PreparedRollback {
     /// Re-run the pipeline at the old sha. Queued behind the app's in-flight
     /// deploy (`claim_wait`) instead of skipping like an unrowed tip deploy.
-    /// Explicit: rolling back to the live sha rebuilds it (a redeploy).
+    /// Rollback intent keeps the operator pin (recorded by
+    /// `prepare_rollback`) across the rollback's own advance, so reconcile
+    /// cannot redeploy the rejected tip mid-rollback; rolling back to the
+    /// live sha rebuilds it (a redeploy).
     pub async fn run(self) {
         let Self {
             deploy_id,
@@ -143,7 +190,7 @@ impl PreparedRollback {
             target,
             &key,
             Some(&sha),
-            deploy::DeployTrigger::Explicit,
+            deploy::DeployTrigger::Rollback,
             Some(&deploy_id),
         )
         .await;
@@ -210,6 +257,13 @@ pub async fn prepare_rollback(
         Some(env) => deploy::DeployTarget::Environment(Box::new(env)),
         None => deploy::DeployTarget::Production,
     };
+    // Operator authority (SPEC-V2 §3.2): pin the rejected tip on the target
+    // so GitHub reconciliation cannot redeploy it while the rollback runs.
+    // A rollback to the already-live SHA pins nothing (there is no rejected
+    // tip — and a self-pin would refuse the rollback's own advance).
+    if let Err(e) = pin_rejected_tip(&state.pool, &app.id, &target, &sha).await {
+        tracing::warn!(app = %app.slug, error = %format!("{e:#}"), "rollback pin failed; continuing");
+    }
     // A caller watches this deploy (the UI stream, the e2e `waitForDeploy`):
     // without its own row a rollback issued while the previous deploy still
     // holds the app's lock silently skips (`claim` fails) after answering
@@ -302,16 +356,12 @@ pub async fn prepare_branch_deploy(
     // carries the same push gate.
     super::environments::require_push(role)?;
     let app = app_or_404(state, id).await?;
-    // Branch protection is the admin's word on how code reaches production:
-    // with a PR rule on, a push member must open a pull request instead of
-    // deploying a branch around it (the same stance as a `main` push and the
-    // web-commit path). Admins keep the override.
-    let rules = crate::db::prs::branch_rules(&state.pool, &app.id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if (rules.require_pr != 0 || rules.required_approvals > 0) && role != Some("admin") {
+    // Native branch rules are deleted (SPEC-V2 §2: GitHub owns pull requests
+    // and review policy). A branch deploy outside that flow needs an admin:
+    // default-deny, never the old permissive default.
+    if role != Some("admin") {
         return Err(ApiError::forbidden(
-            "branch protection is on: open a pull request, or ask an admin to deploy a branch",
+            "branch deploys need an admin: open a pull request on GitHub, or ask an admin to deploy a branch",
         ));
     }
     let branch = branch_ref(reference)?;

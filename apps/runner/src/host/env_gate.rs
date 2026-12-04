@@ -6,13 +6,13 @@
 //!
 //! 1. Caddy holds the request and calls `GET /v1/edge/env-gate`
 //!    (`forward_auth` on every members-only environment site). No valid
-//!    `__noite_env` cookie → 302 to
+//!    `__noite_preview` cookie → 302 to
 //!    `<control>/api/env-auth?env=&app=&return=<absolute env url>`.
 //! 2. The control UI checks its session and the app's `view` role, mints a
 //!    token with the environment grant and redirects the browser to
 //!    `<env host>/__noite/auth?token=&return=<path>`.
 //! 3. `/v1/edge/env-auth` verifies the token, sets the host-only
-//!    `__noite_env` cookie and 302s to the return path.
+//!    `__noite_preview` cookie and 302s to the return path.
 //!
 //! Both token and cookie are HMAC-SHA256 over the runner token (domain
 //! separated), so the gate adds no secret to configure or leak: the runner
@@ -45,7 +45,7 @@ use super::edge::{control_url, page, parse_env_host};
 
 /// The gate's cookie: host-only on the environment host, so it never travels
 /// to the control UI, to production, or to another environment.
-pub const COOKIE_NAME: &str = "__noite_env";
+pub const COOKIE_NAME: &str = "__noite_preview";
 
 /// How long a hand-back token stays valid (`environments.grant` → the control
 /// UI's 302 → `/__noite/auth`): one browser redirect, so seconds.
@@ -549,11 +549,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            "other=1; __noite_env=env-1.5.mac".parse().unwrap(),
+            "other=1; __noite_preview=env-1.5.mac".parse().unwrap(),
         );
         assert_eq!(cookie_value(&headers), Some("env-1.5.mac"));
         let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, "__noite_env_extra=1".parse().unwrap());
+        headers.insert(header::COOKIE, "__noite_preview_extra=1".parse().unwrap());
         assert_eq!(cookie_value(&headers), None);
         assert_eq!(cookie_value(&HeaderMap::new()), None);
     }
@@ -599,7 +599,7 @@ mod tests {
         let mut cfg = cfg();
         let value = mint_cookie(&cfg, "env-1");
         let line = cookie_header(&cfg, &value);
-        assert!(line.starts_with("__noite_env=env-1."), "{line}");
+        assert!(line.starts_with("__noite_preview=env-1."), "{line}");
         assert!(line.contains("; Path=/"), "{line}");
         assert!(line.contains("; HttpOnly"), "{line}");
         assert!(line.contains("; SameSite=Lax"), "{line}");

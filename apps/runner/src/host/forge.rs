@@ -3559,6 +3559,7 @@ mod tests {
             &format!("{app_path}/source/commit"),
             Some(json!({
                 "actor": { "userId": "user_test", "name": "Test User" },
+                "role": "admin",
                 "message": "onto main",
                 "files": [{ "path": "new.txt", "content": "there\n" }],
                 "deletes": ["f.txt"],
@@ -3589,6 +3590,7 @@ mod tests {
             &format!("{app_path}/source/commit"),
             Some(json!({
                 "actor": { "userId": "user_test", "name": "Test User" },
+                "role": "admin",
                 "message": "upload",
                 "files": [{ "path": "logo.png", "content": encoded, "encoding": "base64" }],
             })),
@@ -3621,6 +3623,7 @@ mod tests {
             &format!("{app_path}/source/commit"),
             Some(json!({
                 "actor": { "userId": "user_test", "name": "Test User" },
+                "role": "admin",
                 "message": "bad upload",
                 "files": [{ "path": "bad.bin", "content": "not base64!", "encoding": "base64" }],
             })),
@@ -3632,7 +3635,8 @@ mod tests {
         // A body above axum's 2 MiB default reaches the commit route.
         let big = json!({
             "actor": { "userId": "user_test", "name": "Test User" },
-            "message": "big upload",
+            "role": "admin",
+                "message": "big upload",
             "files": [{
                 "path": "big.bin",
                 "content": "A".repeat(3 * 1024 * 1024),

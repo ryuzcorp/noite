@@ -25,7 +25,6 @@ mod events;
 mod ingest_keys;
 mod instance_setting;
 mod metrics;
-pub mod prs;
 mod void_cohost;
 
 #[cfg(test)]
@@ -113,6 +112,7 @@ pub(super) const ISSUE_COLS: &str = "fingerprint, kind, message, culprit, handle
      CASE WHEN status = 'open' THEN regressed ELSE 0 END AS regressed, status_at_us";
 
 pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
+    schema_version::check_existing(database_url).await?;
     if let Some(path) = database_url
         .strip_prefix("sqlite:")
         .map(|s| s.split('?').next().unwrap_or(s))
@@ -150,14 +150,13 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
         .execute(&pool)
         .await?;
     // One idempotent file (embedded at compile time) is the whole schema.
-    // Pre-reset releases are refused; a database at this baseline takes
-    // any future `MIGRATIONS` step first.
+    // Pre-0.3 releases are refused before any mutating statement: 0.3.0 is
+    // a clean break with no upgrade path, so there are no migration steps.
     let mut tx = pool.begin().await?;
     schema_version::apply(
         &mut tx,
         include_str!("../../schema.sql"),
         schema_version::SCHEMA_VERSION,
-        schema_version::MIGRATIONS,
     )
     .await?;
     tx.commit().await?;

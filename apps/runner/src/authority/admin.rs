@@ -1,0 +1,1331 @@
+//! Local Unix admin channel (SPEC-V2 §4.2).
+//!
+//! The runner serves setup and break-glass recovery on a mode-0600 Unix
+//! socket (`<work_dir>/admin.sock`): whoever can speak to it already owns
+//! the host user — every connection's peer credential must match our own
+//! euid, or the connection is refused. Two entry points share one op
+//! parser and one executor:
+//!
+//! - [`run_admin`] — the socket *client* (`noite-runner admin …`). It never
+//!   opens the database; with no daemon listening it fails instead.
+//! - [`launch_admin_socket`] — the daemon side. Creates the work dir
+//!   (0700, owned by us, never a symlink), refuses a live socket, removes
+//!   only a stale one, binds and chmods 0600 synchronously so a bad setup
+//!   fails the boot instead of a background task, then spawns the accept
+//!   loop. `on_mutation` fires after every successful state-changing op so
+//!   the parent can mark state sync dirty.
+//!
+//! Every mutating op runs under the in-process [`ADMIN_MUTATE`] fence in
+//! one `BEGIN IMMEDIATE` transaction — principal, grant, and audit rows
+//! commit together, so concurrent inits cannot double-bootstrap and a
+//! crash cannot leave a grant without its audit row.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{bail, Context};
+use sqlx::SqlitePool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+
+use super::approve::{create_approval_in, ConsumeError, NewApproval};
+use super::{
+    begin_immediate, consume_approval, create_grant, create_principal, list_grants, revoke_grant,
+    write_audit, AuditEntry, GrantMeta, NewGrant, Resource, Scope, ADMIN_MUTATE,
+};
+use crate::models::new_id;
+
+const USAGE: &str = "usage:
+  admin init [--display <name>]
+  admin principal create [--kind operator|ci|agent] [--display <name>]
+  admin grant create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] [--label <text>]
+  admin grant list [--principal <id>]
+  admin grant revoke <grant-id>
+  admin recover [--principal <id>] [--display <name>]
+  admin approve create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] --challenge <pkce-s256>";
+
+/// `<work_dir>/admin.sock` (SPEC-V2 §4.2 names `/data/run/admin.sock`,
+/// which is `work_dir = /data/run` on a standard install).
+pub fn admin_socket_path(work_dir: &Path) -> PathBuf {
+    work_dir.join("admin.sock")
+}
+
+/// Ensure the socket directory exists, private and ours: created 0700 when
+/// missing, never a symlink, never owned by another uid, never group/other
+/// accessible (tightened when we own it, refused otherwise).
+fn ensure_admin_dir(work_dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(work_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(work_dir)
+                .with_context(|| format!("create admin dir {}", work_dir.display()))?;
+            std::fs::set_permissions(work_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("stat {}", work_dir.display())),
+        Ok(_) => {}
+    }
+    let meta = std::fs::symlink_metadata(work_dir)
+        .with_context(|| format!("stat {}", work_dir.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlinked admin dir {}", work_dir.display());
+    }
+    if !meta.file_type().is_dir() {
+        bail!("admin path {} is not a directory", work_dir.display());
+    }
+    if meta.uid() != unsafe { libc::geteuid() } {
+        bail!(
+            "refusing admin dir {} owned by uid {}",
+            work_dir.display(),
+            meta.uid()
+        );
+    }
+    if meta.mode() & 0o777 & 0o077 != 0 {
+        std::fs::set_permissions(
+            work_dir,
+            std::fs::Permissions::from_mode(meta.mode() & 0o777 & !0o077),
+        )?;
+    }
+    Ok(())
+}
+
+/// Remove a stale socket, refuse anything else. A connect that succeeds
+/// means a live listener owns the path (never unlink it); a refused
+/// connection on a socket file is the only removable case. Non-sockets and
+/// symlinks are refused, never touched.
+fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlinked admin socket {}", path.display());
+    }
+    if !meta.file_type().is_socket() {
+        bail!("admin socket path {} is not a socket", path.display());
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => bail!("admin socket {} is already live", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path)
+                .with_context(|| format!("remove stale admin socket {}", path.display()))?;
+            Ok(())
+        }
+        Err(e) => bail!("probe admin socket {}: {e}", path.display()),
+    }
+}
+
+fn bind_admin_socket(path: &Path) -> anyhow::Result<UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    remove_stale_socket(path)?;
+    let listener = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if !meta.file_type().is_socket()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o777 != 0o600
+    {
+        bail!(
+            "admin socket {} failed ownership validation",
+            path.display()
+        );
+    }
+    Ok(listener)
+}
+
+/// Create the dir, bind, chmod 0600 and validate ownership synchronously —
+/// a bad `work_dir` fails the boot — then spawn the accept loop.
+/// `on_mutation` fires after every successful state-changing op.
+pub fn launch_admin_socket(
+    pool: SqlitePool,
+    work_dir: &Path,
+    on_mutation: impl Fn() + Send + Sync + 'static,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    ensure_admin_dir(work_dir)?;
+    let path = admin_socket_path(work_dir);
+    let listener = bind_admin_socket(&path)?;
+    let on_mutation: Arc<dyn Fn() + Send + Sync> = Arc::new(on_mutation);
+    Ok(tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::error!(%error, "local admin socket stopped accepting connections");
+                    break;
+                }
+            };
+            let pool = pool.clone();
+            let on_mutation = on_mutation.clone();
+            tokio::spawn(async move {
+                if let Err(e) = handle_admin_conn(&pool, stream, &on_mutation).await {
+                    tracing::warn!(error = format!("{e:#}"), "admin socket request failed");
+                }
+            });
+        }
+    }))
+}
+
+/// One local-CLI invocation over the socket. Never opens the database.
+pub async fn run_admin(work_dir: &Path, args: &[String]) -> anyhow::Result<()> {
+    let op = parse_op(args)?;
+    let mut stream = UnixStream::connect(admin_socket_path(work_dir))
+        .await
+        .with_context(|| "connect admin socket (is the runner running?)")?;
+    stream
+        .write_all(&serde_json::to_vec(&op.to_json())?)
+        .await?;
+    stream.shutdown().await?;
+    let mut out = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream.read_to_end(&mut out),
+    )
+    .await
+    .context("admin socket timed out")?
+    .context("read admin response")?;
+    let response: serde_json::Value = serde_json::from_slice(&out).context("admin response")?;
+    if response.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let detail = response
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        bail!("{detail}");
+    }
+    let result = response.get("result").cloned().unwrap_or_default();
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+async fn handle_admin_conn(
+    pool: &SqlitePool,
+    stream: UnixStream,
+    on_mutation: &Arc<dyn Fn() + Send + Sync>,
+) -> anyhow::Result<()> {
+    // The 0600 socket plus the private dir are the authentication: only our
+    // own uid may hold a connected fd. Anything else is refused outright.
+    let cred = stream.peer_cred().context("admin peer credentials")?;
+    if cred.uid() != unsafe { libc::geteuid() } {
+        bail!("admin socket refused uid {}", cred.uid());
+    }
+    let (reader, mut writer) = stream.into_split();
+    let mut buf = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        reader.take(65537).read_to_end(&mut buf),
+    )
+    .await
+    .context("admin request timed out")?
+    .context("read admin request")?;
+    if buf.len() > 65536 {
+        bail!("admin request exceeds 64 KiB");
+    }
+    let request: serde_json::Value = serde_json::from_slice(&buf).context("admin request")?;
+    let reply = match Op::from_json(&request) {
+        Ok(op) => match exec_op(pool, &op, "admin:socket").await {
+            Ok((result, mutated)) => {
+                if mutated {
+                    on_mutation();
+                }
+                serde_json::json!({ "ok": true, "result": result })
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+        },
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+    };
+    writer.write_all(&serde_json::to_vec(&reply)?).await?;
+    Ok(())
+}
+
+/// Pairing-route entry for the OAuth follow-up: audited approval redemption.
+/// Takes `Option<&str>` so route extractors pass their verifier straight
+/// through — but S256 is mandatory at redemption, so a missing verifier is
+/// refused outright, never a bare-code bypass.
+pub async fn redeem_approval(
+    pool: &SqlitePool,
+    actor: &str,
+    code: &str,
+    verifier: Option<&str>,
+) -> Result<(GrantMeta, String), ConsumeError> {
+    match verifier {
+        Some(verifier) => consume_approval(pool, actor, code, verifier).await,
+        None => {
+            super::approve::refused_audit(pool, actor).await;
+            Err(ConsumeError::InvalidVerifier)
+        }
+    }
+}
+
+/// One admin verb with its arguments, shared by the local executor and the
+/// socket client/server so the two can never drift apart.
+enum Op {
+    Init {
+        display: String,
+    },
+    PrincipalCreate {
+        kind: String,
+        display: String,
+    },
+    GrantCreate(Box<NewGrantOp>),
+    GrantList {
+        principal: Option<String>,
+    },
+    GrantRevoke {
+        id: String,
+    },
+    Recover {
+        principal: Option<String>,
+        display: String,
+    },
+    ApproveCreate(Box<NewApprovalOp>),
+}
+
+struct NewGrantOp {
+    principal: String,
+    scopes: Vec<Scope>,
+    resource: Resource,
+    ttl_secs: Option<i64>,
+    label: String,
+}
+
+struct NewApprovalOp {
+    principal: String,
+    scopes: Vec<Scope>,
+    resource: Resource,
+    ttl_secs: i64,
+    challenge: String,
+}
+
+/// Parsed CLI words: valued flags, valueless flags, and positionals.
+struct CliArgs {
+    values: std::collections::HashMap<String, Vec<String>>,
+    present: std::collections::HashSet<String>,
+    positional: Vec<String>,
+}
+
+/// Split one op's words strictly. Unknown `--flags` are refused outright —
+/// a typo must never silently widen a grant — valued singletons reject
+/// duplicates, and ops that take no positionals refuse them.
+fn split_args(
+    rest: &[String],
+    valued: &[&str],
+    valueless: &[&str],
+    repeatable: &[&str],
+    allow_positional: bool,
+) -> anyhow::Result<CliArgs> {
+    let mut values = std::collections::HashMap::new();
+    let mut present = std::collections::HashSet::new();
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let token = &rest[i];
+        if let Some(name) = token.strip_prefix("--") {
+            if valueless.contains(&name) {
+                if !present.insert(name.to_string()) {
+                    bail!("duplicate flag --{name}");
+                }
+                i += 1;
+                continue;
+            }
+            if !valued.contains(&name) {
+                bail!("unknown flag --{name}");
+            }
+            i += 1;
+            let value = rest
+                .get(i)
+                .with_context(|| format!("--{name} needs a value"))?
+                .clone();
+            let entry: &mut Vec<String> = values.entry(name.to_string()).or_default();
+            if !entry.is_empty() && !repeatable.contains(&name) {
+                bail!("duplicate flag --{name}");
+            }
+            entry.push(value);
+            i += 1;
+            continue;
+        }
+        if !allow_positional {
+            bail!("unexpected argument `{token}`");
+        }
+        positional.push(token.clone());
+        i += 1;
+    }
+    Ok(CliArgs {
+        values,
+        present,
+        positional,
+    })
+}
+
+fn one(args: &CliArgs, name: &str) -> Option<String> {
+    args.values.get(name).and_then(|v| v.first()).cloned()
+}
+
+fn many(args: &CliArgs, name: &str) -> Vec<String> {
+    args.values.get(name).cloned().unwrap_or_default()
+}
+
+fn has(args: &CliArgs, name: &str) -> bool {
+    args.present.contains(name)
+}
+
+fn parse_scopes(values: &[String]) -> anyhow::Result<Vec<Scope>> {
+    let mut scopes = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            scopes.push(Scope::parse(part).with_context(|| {
+                format!("unknown scope `{part}` (one of: {})", Scope::ALL.join(", "))
+            })?);
+        }
+    }
+    if scopes.is_empty() {
+        bail!(
+            "at least one --scope is required (one of: {})",
+            Scope::ALL.join(", ")
+        );
+    }
+    Ok(scopes)
+}
+
+/// The granted resource, always explicit: `--instance` for the whole
+/// instance, or `--project <id>` (plus optional `--target <id>`). There is
+/// no default — a missing selector fails instead of silently widening a
+/// project grant into an instance one.
+fn parse_resource(args: &CliArgs) -> anyhow::Result<Resource> {
+    let instance = has(args, "instance");
+    let project = one(args, "project");
+    let target = one(args, "target");
+    match (instance, project, target) {
+        (true, None, None) => Ok(Resource::Instance),
+        (false, Some(project_id), None) => Ok(Resource::Project { project_id }),
+        (false, Some(project_id), Some(target_id)) => Ok(Resource::Target {
+            project_id,
+            target_id,
+        }),
+        (false, None, Some(_)) => bail!("--target needs --project"),
+        (false, None, None) => {
+            bail!("grant scope is required: --instance or --project <id> [--target <id>]")
+        }
+        (true, _, _) => bail!("--instance conflicts with --project/--target"),
+    }
+}
+
+fn parse_ttl(args: &CliArgs, default: Option<i64>) -> anyhow::Result<Option<i64>> {
+    match one(args, "ttl-secs") {
+        None => Ok(default),
+        Some(raw) => {
+            let secs: i64 = raw.parse().with_context(|| "--ttl-secs needs an integer")?;
+            if secs <= 0 {
+                bail!("--ttl-secs must be positive");
+            }
+            Ok(Some(secs))
+        }
+    }
+}
+
+fn expires_at(ttl_secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn parse_op(args: &[String]) -> anyhow::Result<Op> {
+    let (head, rest) = args.split_first().context(USAGE)?;
+    match head.as_str() {
+        "init" => {
+            // Bootstrap is operator-only: anything else is created after
+            // bootstrap with `principal create`. `--kind` is gone entirely —
+            // the strict parser rejects it as unknown.
+            let parsed = split_args(rest, &["display"], &[], &[], false)?;
+            Ok(Op::Init {
+                display: one(&parsed, "display").unwrap_or_else(|| "operator".to_string()),
+            })
+        }
+        "principal" => {
+            let (sub, rest) = rest.split_first().context(USAGE)?;
+            match sub.as_str() {
+                "create" => {
+                    let parsed = split_args(rest, &["kind", "display"], &[], &[], false)?;
+                    let kind = one(&parsed, "kind").unwrap_or_else(|| "operator".to_string());
+                    let display = one(&parsed, "display").unwrap_or(kind.clone());
+                    Ok(Op::PrincipalCreate { kind, display })
+                }
+                _ => bail!("{USAGE}"),
+            }
+        }
+        "grant" => {
+            let (sub, rest) = rest.split_first().context(USAGE)?;
+            match sub.as_str() {
+                "create" => {
+                    let parsed = split_args(
+                        rest,
+                        &[
+                            "principal",
+                            "scope",
+                            "project",
+                            "target",
+                            "ttl-secs",
+                            "label",
+                        ],
+                        &["instance"],
+                        &["scope"],
+                        false,
+                    )?;
+                    Ok(Op::GrantCreate(Box::new(NewGrantOp {
+                        principal: one(&parsed, "principal")
+                            .context("grant create needs --principal")?,
+                        scopes: parse_scopes(&many(&parsed, "scope"))?,
+                        resource: parse_resource(&parsed)?,
+                        ttl_secs: parse_ttl(&parsed, None)?,
+                        label: one(&parsed, "label").unwrap_or_default(),
+                    })))
+                }
+                "list" => {
+                    let parsed = split_args(rest, &["principal"], &[], &[], false)?;
+                    Ok(Op::GrantList {
+                        principal: one(&parsed, "principal"),
+                    })
+                }
+                "revoke" => {
+                    let parsed = split_args(rest, &["id"], &[], &[], true)?;
+                    let from_flag = one(&parsed, "id");
+                    let id = parsed
+                        .positional
+                        .first()
+                        .or(from_flag.as_ref())
+                        .context("grant revoke needs a grant id")?
+                        .clone();
+                    Ok(Op::GrantRevoke { id })
+                }
+                _ => bail!("{USAGE}"),
+            }
+        }
+        "recover" => {
+            let parsed = split_args(rest, &["principal", "display"], &[], &[], false)?;
+            Ok(Op::Recover {
+                principal: one(&parsed, "principal"),
+                display: one(&parsed, "display")
+                    .unwrap_or_else(|| "recovered-operator".to_string()),
+            })
+        }
+        "approve" => {
+            let (sub, rest) = rest.split_first().context(USAGE)?;
+            match sub.as_str() {
+                "create" => {
+                    let parsed = split_args(
+                        rest,
+                        &[
+                            "principal",
+                            "scope",
+                            "project",
+                            "target",
+                            "ttl-secs",
+                            "challenge",
+                        ],
+                        &["instance"],
+                        &["scope"],
+                        false,
+                    )?;
+                    Ok(Op::ApproveCreate(Box::new(NewApprovalOp {
+                        principal: one(&parsed, "principal")
+                            .context("approve create needs --principal")?,
+                        scopes: parse_scopes(&many(&parsed, "scope"))?,
+                        resource: parse_resource(&parsed)?,
+                        ttl_secs: parse_ttl(&parsed, Some(600))?.unwrap_or(600),
+                        challenge: one(&parsed, "challenge")
+                            .context("approve create needs --challenge (S256 PKCE challenge)")?,
+                    })))
+                }
+                _ => bail!("{USAGE}"),
+            }
+        }
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn scopes_wire(scopes: &[Scope]) -> Vec<&str> {
+    scopes.iter().map(|scope| scope.as_str()).collect()
+}
+
+fn resource_wire(resource: &Resource) -> serde_json::Value {
+    let (resource_type, project_id, target_id) = resource.parts();
+    serde_json::json!({
+        "type": resource_type,
+        "project_id": project_id,
+        "target_id": target_id,
+    })
+}
+
+fn resource_from_json(value: &serde_json::Value) -> anyhow::Result<Resource> {
+    let resource_type = value
+        .get("type")
+        .and_then(|v| v.as_str())
+        .context("resource type")?;
+    let project = value
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let target = value
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Resource::read(resource_type, project, target).context("resource")
+}
+
+fn scopes_from_json(value: &serde_json::Value) -> anyhow::Result<Vec<Scope>> {
+    let names = value
+        .as_array()
+        .context("scopes")?
+        .iter()
+        .map(|v| v.as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>();
+    parse_scopes(&names)
+}
+
+impl Op {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Init { .. } => "init",
+            Self::PrincipalCreate { .. } => "principal-create",
+            Self::GrantCreate(_) => "grant-create",
+            Self::GrantList { .. } => "grant-list",
+            Self::GrantRevoke { .. } => "grant-revoke",
+            Self::Recover { .. } => "recover",
+            Self::ApproveCreate(_) => "approve-create",
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Init { display } => {
+                serde_json::json!({ "op": self.name(), "display": display })
+            }
+            Self::PrincipalCreate { kind, display } => {
+                serde_json::json!({ "op": self.name(), "kind": kind, "display": display })
+            }
+            Self::GrantCreate(g) => serde_json::json!({
+                "op": self.name(),
+                "principal": g.principal,
+                "scopes": scopes_wire(&g.scopes),
+                "resource": resource_wire(&g.resource),
+                "ttl_secs": g.ttl_secs,
+                "label": g.label,
+            }),
+            Self::GrantList { principal } => {
+                serde_json::json!({ "op": self.name(), "principal": principal })
+            }
+            Self::GrantRevoke { id } => serde_json::json!({ "op": self.name(), "id": id }),
+            Self::Recover { principal, display } => {
+                serde_json::json!({ "op": self.name(), "principal": principal, "display": display })
+            }
+            Self::ApproveCreate(a) => serde_json::json!({
+                "op": self.name(),
+                "principal": a.principal,
+                "scopes": scopes_wire(&a.scopes),
+                "resource": resource_wire(&a.resource),
+                "ttl_secs": a.ttl_secs,
+                "challenge": a.challenge,
+            }),
+        }
+    }
+
+    fn from_json(value: &serde_json::Value) -> anyhow::Result<Self> {
+        let op = value.get("op").and_then(|v| v.as_str()).context(USAGE)?;
+        let str_field = |name: &str| -> anyhow::Result<String> {
+            value
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .context(USAGE)
+        };
+        let opt_str = |name: &str| -> Option<String> {
+            value.get(name).and_then(|v| v.as_str()).map(str::to_string)
+        };
+        match op {
+            "init" => Ok(Self::Init {
+                display: opt_str("display").unwrap_or_else(|| "operator".to_string()),
+            }),
+            "principal-create" => Ok(Self::PrincipalCreate {
+                kind: opt_str("kind").unwrap_or_else(|| "operator".to_string()),
+                display: opt_str("display").unwrap_or_else(|| "operator".to_string()),
+            }),
+            "grant-create" => Ok(Self::GrantCreate(Box::new(NewGrantOp {
+                principal: str_field("principal")?,
+                scopes: scopes_from_json(value.get("scopes").context(USAGE)?)?,
+                resource: resource_from_json(value.get("resource").context(USAGE)?)?,
+                ttl_secs: value.get("ttl_secs").and_then(|v| v.as_i64()),
+                label: opt_str("label").unwrap_or_default(),
+            }))),
+            "grant-list" => Ok(Self::GrantList {
+                principal: opt_str("principal"),
+            }),
+            "grant-revoke" => Ok(Self::GrantRevoke {
+                id: str_field("id")?,
+            }),
+            "recover" => Ok(Self::Recover {
+                principal: opt_str("principal"),
+                display: opt_str("display").unwrap_or_else(|| "recovered-operator".to_string()),
+            }),
+            "approve-create" => Ok(Self::ApproveCreate(Box::new(NewApprovalOp {
+                principal: str_field("principal")?,
+                scopes: scopes_from_json(value.get("scopes").context(USAGE)?)?,
+                resource: resource_from_json(value.get("resource").context(USAGE)?)?,
+                ttl_secs: value
+                    .get("ttl_secs")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(600),
+                challenge: str_field("challenge")?,
+            }))),
+            _ => bail!("{USAGE}"),
+        }
+    }
+}
+
+fn grant_wire(meta: &GrantMeta) -> serde_json::Value {
+    let (resource_type, project_id, target_id) = meta.resource.parts();
+    serde_json::json!({
+        "id": meta.id,
+        "principal_id": meta.principal_id,
+        "label": meta.label,
+        "scopes": scopes_wire(&meta.scopes),
+        "resource_type": resource_type,
+        "project_id": project_id,
+        "target_id": target_id,
+        "expires_at": meta.expires_at,
+        "created_at": meta.created_at,
+    })
+}
+
+/// Execute one op. Reads run on the pool; every mutation runs under the
+/// [`ADMIN_MUTATE`] fence in one `BEGIN IMMEDIATE` transaction, so the
+/// check and its writes are atomic. Returns the response payload plus
+/// whether state mutated (the socket server fires `on_mutation` on `true`).
+async fn exec_op(
+    pool: &SqlitePool,
+    op: &Op,
+    actor: &str,
+) -> anyhow::Result<(serde_json::Value, bool)> {
+    if let Op::GrantList { principal } = op {
+        let grants = list_grants(pool, principal.as_deref()).await?;
+        return Ok((
+            serde_json::json!({ "grants": grants.iter().map(grant_wire).collect::<Vec<_>>() }),
+            false,
+        ));
+    }
+    let _guard = ADMIN_MUTATE.lock().await;
+    let mut tx = begin_immediate(pool).await.context("admin db")?;
+    // The guard drops on every path below: success commits explicitly,
+    // anything else rolls back when the transaction drops — a cancelled
+    // task can never hand an open transaction back to the pool.
+    let value = mutate_in(&mut tx, op, actor).await?;
+    tx.commit().await.context("admin db")?;
+    Ok((value, true))
+}
+
+/// One mutating op inside the caller's `BEGIN IMMEDIATE` transaction:
+/// principal, grant, and audit rows commit together or not at all.
+async fn mutate_in(
+    conn: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    op: &Op,
+    actor: &str,
+) -> anyhow::Result<serde_json::Value> {
+    match op {
+        Op::Init { display } => {
+            // Bootstrap is operator-only by construction: other kinds are
+            // created after bootstrap with `principal create`.
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal")
+                .fetch_one(&mut **conn)
+                .await?;
+            if count > 0 {
+                bail!("already initialized: principals exist; use `grant create` or `recover`");
+            }
+            let principal_id = new_id();
+            create_principal(&mut **conn, &principal_id, "operator", display).await?;
+            let (meta, bearer) = create_grant(
+                &mut **conn,
+                &NewGrant {
+                    principal_id: principal_id.clone(),
+                    label: "bootstrap".to_string(),
+                    scopes: vec![Scope::InstanceAdmin],
+                    resource: Resource::Instance,
+                    expires_at: None,
+                },
+            )
+            .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: meta.id.clone(),
+                    action: "auth.init".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: vec![Scope::InstanceAdmin],
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(
+                serde_json::json!({ "principal_id": principal_id, "grant_id": meta.id, "bearer": bearer }),
+            )
+        }
+        Op::PrincipalCreate { kind, display } => {
+            if !matches!(kind.as_str(), "operator" | "ci" | "agent") {
+                bail!("--kind is one of operator|ci|agent");
+            }
+            let principal_id = new_id();
+            create_principal(&mut **conn, &principal_id, kind, display).await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: String::new(),
+                    action: "principal.create".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: Vec::new(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({ "principal_id": principal_id }))
+        }
+        Op::GrantCreate(g) => {
+            let kind: Option<String> = sqlx::query_scalar(
+                "SELECT kind FROM principal WHERE id = ? AND disabled_at IS NULL",
+            )
+            .bind(&g.principal)
+            .fetch_optional(&mut **conn)
+            .await?;
+            let kind = match kind.as_deref() {
+                Some(kind) => kind,
+                None => bail!("unknown or disabled principal `{}`", g.principal),
+            };
+            // `instance:admin` is the operator's break-glass scope: CI/agent
+            // keys can hold project/target grants, never instance admin.
+            if g.scopes.contains(&Scope::InstanceAdmin) && kind != "operator" {
+                bail!("instance:admin requires an operator principal");
+            }
+            let (meta, bearer) = create_grant(
+                &mut **conn,
+                &NewGrant {
+                    principal_id: g.principal.clone(),
+                    label: g.label.clone(),
+                    scopes: g.scopes.clone(),
+                    resource: g.resource.clone(),
+                    expires_at: g.ttl_secs.map(expires_at),
+                },
+            )
+            .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: meta.id.clone(),
+                    action: "grant.create".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: g.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({ "grant_id": meta.id, "bearer": bearer }))
+        }
+        Op::GrantList { .. } => {
+            // Handled in exec_op without a transaction; unreachable here.
+            bail!("grant list is not a mutation")
+        }
+        Op::GrantRevoke { id } => {
+            if !revoke_grant(&mut **conn, id).await? {
+                bail!("unknown grant `{id}`");
+            }
+            // Capture the revoked grant's scopes while still in-tx: the audit
+            // row names what was taken away, not just that something was.
+            let scopes: Option<String> =
+                sqlx::query_scalar("SELECT scopes FROM grant WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: id.clone(),
+                    action: "grant.revoke".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: scopes.map(|s| super::parse_scopes(&s)).unwrap_or_default(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({ "revoked": id }))
+        }
+        Op::Recover { principal, display } => {
+            let principal_id = match principal {
+                Some(id) => {
+                    let kind: Option<String> = sqlx::query_scalar(
+                        "SELECT kind FROM principal WHERE id = ? AND disabled_at IS NULL",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+                    match kind.as_deref() {
+                        Some("operator") => id.clone(),
+                        Some(_) => bail!("principal `{id}` is not an operator"),
+                        None => bail!("unknown or disabled principal `{id}`"),
+                    }
+                }
+                None => {
+                    let oldest: Option<String> = sqlx::query_scalar(
+                        "SELECT id FROM principal WHERE kind = 'operator' AND disabled_at IS NULL \
+                         ORDER BY created_at ASC LIMIT 1",
+                    )
+                    .fetch_optional(&mut **conn)
+                    .await?;
+                    match oldest {
+                        Some(id) => id,
+                        None => {
+                            let id = new_id();
+                            create_principal(&mut **conn, &id, "operator", display).await?;
+                            id
+                        }
+                    }
+                }
+            };
+            let (meta, bearer) = create_grant(
+                &mut **conn,
+                &NewGrant {
+                    principal_id: principal_id.clone(),
+                    label: "recovery".to_string(),
+                    scopes: vec![Scope::InstanceAdmin],
+                    resource: Resource::Instance,
+                    expires_at: None,
+                },
+            )
+            .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: meta.id.clone(),
+                    action: "auth.recover".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: vec![Scope::InstanceAdmin],
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(
+                serde_json::json!({ "principal_id": principal_id, "grant_id": meta.id, "bearer": bearer }),
+            )
+        }
+        Op::ApproveCreate(a) => {
+            let code = create_approval_in(
+                conn,
+                &NewApproval {
+                    principal_id: a.principal.clone(),
+                    scopes: a.scopes.clone(),
+                    resource: a.resource.clone(),
+                    ttl_secs: a.ttl_secs,
+                },
+                &a.challenge,
+            )
+            .await?;
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: String::new(),
+                    action: "approval.create".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: a.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({ "code": code }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::authority::authenticate;
+    use crate::db::connect;
+
+    async fn pool() -> (SqlitePool, crate::testutil::TempDir) {
+        let guard = crate::testutil::TempDir::new("noite-authority-admin");
+        let url = format!("sqlite:{}/noite.sqlite?mode=rwc", guard.path().display());
+        (connect(&url).await.expect("connect"), guard)
+    }
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    async fn seed_principal(pool: &SqlitePool, id: &str, kind: &str) {
+        create_principal(pool, id, kind, id)
+            .await
+            .expect("seed principal");
+    }
+
+    #[tokio::test]
+    async fn init_is_one_time_and_recover_mints_working_admin() {
+        let (pool, _guard) = pool().await;
+        let op = parse_op(&args(&["init"])).expect("parse");
+        let (first, mutated) = exec_op(&pool, &op, "t").await.expect("init");
+        assert!(mutated);
+        assert!(first.get("bearer").and_then(|v| v.as_str()).is_some());
+        assert!(exec_op(&pool, &op, "t").await.is_err());
+        let (rec, _) = exec_op(&pool, &parse_op(&args(&["recover"])).expect("parse"), "t")
+            .await
+            .expect("recover");
+        let bearer = rec.get("bearer").and_then(|v| v.as_str()).expect("bearer");
+        let access = authenticate(&pool, bearer)
+            .await
+            .expect("db")
+            .expect("grant");
+        assert!(access.allows(Scope::InstanceAdmin, None, None));
+        assert!(access.allows(Scope::ProjectDataWrite, Some("p"), Some("t")));
+    }
+
+    #[tokio::test]
+    async fn concurrent_init_wins_exactly_once() {
+        let (pool, _guard) = pool().await;
+        let op = parse_op(&args(&["init"])).expect("parse");
+        let (a, b) = tokio::join!(exec_op(&pool, &op, "t"), exec_op(&pool, &op, "t"));
+        assert!(a.is_ok() ^ b.is_ok(), "exactly one init wins");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn grant_create_needs_a_live_principal() {
+        let (pool, _guard) = pool().await;
+        let op = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "ghost",
+            "--scope",
+            "project:read",
+            "--instance",
+        ]))
+        .expect("parse");
+        assert!(exec_op(&pool, &op, "t").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn grant_create_rejects_unknown_and_duplicate_flags() {
+        // A typo must never silently widen a grant: unknown flags fail.
+        assert!(parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+            "--instance",
+            "--bogus",
+            "x",
+        ]))
+        .is_err());
+        // Singleton flags repeat-reject; only --scope repeats.
+        assert!(parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--principal",
+            "p2",
+            "--scope",
+            "project:read",
+            "--instance",
+        ]))
+        .is_err());
+        assert!(parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+            "--scope",
+            "project:preview",
+            "--instance",
+        ]))
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn grant_create_requires_an_explicit_scope() {
+        // No default: a missing selector fails instead of minting an
+        // instance-wide grant by accident.
+        assert!(parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+        ]))
+        .is_err());
+        // --instance and --project conflict.
+        assert!(parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+            "--instance",
+            "--project",
+            "proj-a",
+        ]))
+        .is_err());
+        // A typo'd project flag is unknown, not an instance grant.
+        assert!(parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+            "--projct",
+            "proj-a",
+        ]))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_instance_grant_authorizes_everywhere() {
+        let (pool, _guard) = pool().await;
+        seed_principal(&pool, "op-1", "operator").await;
+        let op = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "op-1",
+            "--scope",
+            "project:read",
+            "--instance",
+        ]))
+        .expect("parse");
+        let (grant, _) = exec_op(&pool, &op, "t").await.expect("grant");
+        let bearer = grant
+            .get("bearer")
+            .and_then(|v| v.as_str())
+            .expect("bearer");
+        let access = authenticate(&pool, bearer)
+            .await
+            .expect("db")
+            .expect("grant");
+        assert!(access.allows(Scope::ProjectRead, Some("proj-a"), None));
+        assert!(access.allows(Scope::ProjectRead, Some("proj-b"), None));
+    }
+
+    #[tokio::test]
+    async fn recover_refuses_non_operator_principals() {
+        let (pool, _guard) = pool().await;
+        seed_principal(&pool, "ci-1", "ci").await;
+        let op = parse_op(&args(&["recover", "--principal", "ci-1"])).expect("parse");
+        assert!(exec_op(&pool, &op, "t").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ci_principal_gets_scoped_grants_but_never_instance_admin() {
+        let (pool, _guard) = pool().await;
+        let (created, mutated) = exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "principal",
+                "create",
+                "--kind",
+                "ci",
+                "--display",
+                "ci-1",
+            ]))
+            .expect("parse"),
+            "t",
+        )
+        .await
+        .expect("principal create");
+        assert!(mutated);
+        let principal_id = created
+            .get("principal_id")
+            .and_then(|v| v.as_str())
+            .expect("principal id");
+        let kind: String = sqlx::query_scalar("SELECT kind FROM principal WHERE id = ?")
+            .bind(principal_id)
+            .fetch_one(&pool)
+            .await
+            .expect("kind");
+        assert_eq!(kind, "ci");
+        // Principal creation is audited in the same transaction.
+        let audit: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'principal.create'")
+                .fetch_one(&pool)
+                .await
+                .expect("audit");
+        assert_eq!(audit, 1);
+        // A scoped read grant works and authorizes inside its project.
+        let scoped = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "project:read",
+            "--project",
+            "proj-a",
+        ]))
+        .expect("parse");
+        let (grant, _) = exec_op(&pool, &scoped, "t").await.expect("scoped grant");
+        let bearer = grant
+            .get("bearer")
+            .and_then(|v| v.as_str())
+            .expect("bearer");
+        let access = authenticate(&pool, bearer)
+            .await
+            .expect("db")
+            .expect("grant");
+        assert!(access.allows(Scope::ProjectRead, Some("proj-a"), Some("t")));
+        assert!(!access.allows(Scope::ProjectRead, Some("proj-b"), Some("t")));
+        // Instance admin for a CI principal is refused, not minted.
+        let admin = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "instance:admin",
+            "--instance",
+        ]))
+        .expect("parse");
+        assert!(exec_op(&pool, &admin, "t").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn approve_create_needs_a_challenge() {
+        assert!(parse_op(&args(&[
+            "approve",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+            "--instance",
+        ]))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn socket_file_is_owner_only() {
+        let guard = crate::testutil::TempDir::new("noite-admin-sock");
+        let dir = guard.path().join("run");
+        ensure_admin_dir(&dir).expect("dir");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let path = admin_socket_path(&dir);
+        let _listener = bind_admin_socket(&path).expect("bind");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn live_socket_is_never_unlinked() {
+        let guard = crate::testutil::TempDir::new("noite-admin-live");
+        let dir = guard.path().join("run");
+        ensure_admin_dir(&dir).expect("dir");
+        let path = admin_socket_path(&dir);
+        let _live = bind_admin_socket(&path).expect("first bind");
+        assert!(bind_admin_socket(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn socket_round_trip_mints_grant_and_fires_mutation() {
+        let (pool, _guard) = pool().await;
+        seed_principal(&pool, "p1", "operator").await;
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = fired.clone();
+        let on_mutation: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            fired_clone.store(true, Ordering::SeqCst);
+        });
+        let (client, server) = UnixStream::pair().expect("pair");
+        let task_pool = pool.clone();
+        let serve = tokio::spawn(async move {
+            handle_admin_conn(&task_pool, server, &on_mutation)
+                .await
+                .expect("handle");
+        });
+        let op = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            "p1",
+            "--scope",
+            "project:read",
+            "--project",
+            "proj-a",
+        ]))
+        .expect("parse");
+        let mut client = client;
+        client
+            .write_all(&serde_json::to_vec(&op.to_json()).expect("json"))
+            .await
+            .expect("write");
+        client.shutdown().await.expect("shutdown");
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.expect("read");
+        serve.await.expect("serve");
+        let reply: serde_json::Value = serde_json::from_slice(&out).expect("reply");
+        assert_eq!(reply.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let bearer = reply
+            .get("result")
+            .and_then(|r| r.get("bearer"))
+            .and_then(|v| v.as_str())
+            .expect("bearer");
+        let access = authenticate(&pool, bearer)
+            .await
+            .expect("db")
+            .expect("grant");
+        assert!(access.allows(Scope::ProjectRead, Some("proj-a"), Some("t1")));
+        assert!(fired.load(Ordering::SeqCst), "mutation callback fired");
+    }
+
+    #[tokio::test]
+    async fn socket_client_never_opens_the_database() {
+        // No daemon, no database: the client must fail on connect, not by
+        // creating or touching any SQLite file.
+        let guard = crate::testutil::TempDir::new("noite-admin-nodaemon");
+        let before: Vec<_> = std::fs::read_dir(guard.path()).expect("ls").collect();
+        assert!(before.is_empty());
+        let err = run_admin(guard.path(), &args(&["grant", "list"]))
+            .await
+            .expect_err("no daemon");
+        assert!(format!("{err:#}").contains("is the runner running?"));
+        let after: Vec<_> = std::fs::read_dir(guard.path()).expect("ls").collect();
+        assert!(after.is_empty(), "client opened no database file");
+    }
+}

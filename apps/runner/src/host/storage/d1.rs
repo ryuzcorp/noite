@@ -1044,6 +1044,43 @@ pub async fn d1_schema(
     load_schema(&d1, table).await
 }
 
+/// Applied migration names for `noite fixture dump-schema` and the
+/// error→replay bridge: the `d1_migrations` bookkeeping the dashboard path
+/// deliberately hides behind [`visible_table`]. Returns an empty list when
+/// the database was never migrated or its cell was never opened, so schema
+/// dumps work on fresh databases too. Tenant SQL never reaches this
+/// statement: both the table and the column are fixed.
+pub async fn d1_migration_names(
+    cfg: &Config,
+    app: &App,
+    database_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let d1 = D1::connect(cfg, app, database_id).await?;
+    let out = match d1
+        .exec("SELECT name FROM d1_migrations ORDER BY name", true)
+        .await
+    {
+        Ok(out) => out,
+        Err(error) if unopened_database(&error) => return Ok(Vec::new()),
+        Err(error) if missing_table(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for row in parse_json_rows(&out) {
+        if let Some(name) = json_str(&row, "name") {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// A `d1_migrations` read against a database that was never migrated:
+/// Cello reports the missing table instead of an empty set.
+fn missing_table(error: &anyhow::Error) -> bool {
+    error.to_string().contains("no such table")
+}
+
 /// One server-side page of rows plus the total under the same filters/search.
 pub async fn d1_rows(
     cfg: &Config,

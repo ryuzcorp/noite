@@ -1,6 +1,6 @@
 [package]
 name = "noite-runner"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -9,6 +9,7 @@ axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sqlx = { version = "0.9", features = [
   "runtime-tokio",
   "sqlite",
@@ -58,6 +59,7 @@ rusty-s3 = "0.11.0"
 # getsentry's parser/composer (BSD-3-Clause, like the repo's other permissive
 # deps). Pinned by the lockfile; `cargo build --locked` enforces it.
 sourcemap = "9"
+utoipa = "5"
 # Generates the TypeScript bindings the UI consumes (apps/noite/src/lib/runner-types)
 # from the structs that cross the JSON boundary. `no-serde-warnings` silences
 # warnings for serde attrs ts-rs does not model (e.g. `alias`).

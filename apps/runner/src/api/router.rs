@@ -18,6 +18,14 @@ use crate::host;
 use crate::AppState;
 
 pub fn router(state: AppState) -> Router {
+    // GitHub delivery signal (SPEC-V2 §6.1): the waker's receiver belongs to
+    // the reconciler loop (Delivery remainder, not yet landed); until then
+    // the durable `reconciled_at IS NULL` set in SQLite is the signal and a
+    // wake is best-effort only, so the receiver parks here.
+    let (reconcile_waker, _reconcile_rx) = api::github_webhook::ReconcileWaker::new();
+    // Unconfigured until GitHub App setup lands (SPEC-V2 §6.1): an empty
+    // secret refuses every delivery fail-closed (the module warns once).
+    let webhook_secret = api::github_webhook::WebhookSecret::new(Vec::new());
     Router::new()
         .route("/health", get(api::health))
         .route("/ready", get(api::ready))
@@ -161,34 +169,6 @@ pub fn router(state: AppState) -> Router {
                 crate::host::web_commit::MAX_COMMIT_BODY_BYTES,
             )),
         )
-        .route(
-            "/v1/apps/{id}/pull_requests",
-            get(api::list_prs).post(api::create_pr),
-        )
-        .route(
-            "/v1/apps/{id}/pull_requests/{number}",
-            get(api::get_pr).patch(api::update_pr),
-        )
-        .route(
-            "/v1/apps/{id}/pull_requests/{number}/comments",
-            post(api::add_comment),
-        )
-        .route(
-            "/v1/apps/{id}/comments/{comment_id}",
-            axum::routing::patch(api::edit_comment).delete(api::delete_comment),
-        )
-        .route(
-            "/v1/apps/{id}/pull_requests/{number}/reviews",
-            post(api::add_review),
-        )
-        .route(
-            "/v1/apps/{id}/pull_requests/{number}/merge",
-            post(api::merge_pr),
-        )
-        .route(
-            "/v1/apps/{id}/branch_rules",
-            get(api::get_branch_rules).put(api::set_branch_rules),
-        )
         .route("/v1/apps/{id}/storage/do/{class_name}", get(api::app_do))
         .route("/v1/apps/{id}/storage/r2/{bucket}", get(api::app_r2))
         .route(
@@ -267,5 +247,15 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
+        .merge(api::farol::router(
+            &state,
+            state.config.dashboard_origins.clone(),
+        ))
+        .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
+        // Signed GitHub deliveries (own HMAC auth) and the public preview-auth
+        // grant exchange: both mount outside the v1 bearer middleware, same
+        // posture as the ingest routes above.
+        .merge(api::github_webhook::router(webhook_secret, reconcile_waker))
+        .merge(crate::host::preview_auth::router())
         .with_state(state)
 }

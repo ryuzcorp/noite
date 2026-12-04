@@ -1,0 +1,367 @@
+//! Public control-plane boundary. Runner grants never pass through the
+//! previous control worker, and the runner master key is not a bearer token.
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Serialize;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use utoipa::{
+    openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme},
+    OpenApi, ToSchema,
+};
+
+use crate::{authority, AppState};
+
+use super::{farol_mcp, farol_pairing, farol_projects, farol_replay, farol_streams};
+
+#[derive(Serialize, ToSchema)]
+struct ErrorBody {
+    code: &'static str,
+    message: &'static str,
+}
+
+fn error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    (status, Json(ErrorBody { code, message })).into_response()
+}
+
+fn unauthorized() -> Response {
+    let mut res = error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Valid runner grant required",
+    );
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"noite\""),
+    );
+    res
+}
+
+pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(token) = bearer(req.headers()) else {
+        return unauthorized();
+    };
+    match authority::authenticate(&state.pool, token).await {
+        Ok(Some(access)) => {
+            req.extensions_mut().insert(access);
+            next.run(req).await
+        }
+        Ok(None) => unauthorized(),
+        Err(err) => {
+            tracing::error!(error = %err, "runner grant lookup failed");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "authority_unavailable",
+                "Runner authority unavailable",
+            )
+        }
+    }
+}
+
+// Translate legacy service/extractor errors at the transport edge. Do not
+// return arbitrary SQL, object-store, build, or filesystem error chains.
+async fn response_policy(req: Request, next: Next) -> Response {
+    let mut res = match tokio::time::timeout(Duration::from_secs(15), next.run(req)).await {
+        Ok(res) if !res.status().is_client_error() && !res.status().is_server_error() => res,
+        Ok(res)
+            if res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v == "application/json") =>
+        {
+            res
+        }
+        Ok(res) => {
+            let status = res.status();
+            let (code, message) = match status {
+                StatusCode::NOT_FOUND => ("not_found", "Resource not found"),
+                StatusCode::FORBIDDEN => ("forbidden", "Grant does not allow this operation"),
+                StatusCode::CONFLICT => ("conflict", "Operation conflicts with current state"),
+                StatusCode::METHOD_NOT_ALLOWED => ("method_not_allowed", "Method not allowed"),
+                StatusCode::PAYLOAD_TOO_LARGE => ("body_too_large", "Request body exceeds limit"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                    ("unsupported_media_type", "Content type is not supported")
+                }
+                status if status.is_client_error() => ("invalid_request", "Invalid request"),
+                _ => ("runner_error", "Runner could not complete the request"),
+            };
+            let mut mapped = error(status, code, message);
+            if let Some(allow) = res.headers().get(header::ALLOW) {
+                mapped.headers_mut().insert(header::ALLOW, allow.clone());
+            }
+            mapped
+        }
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "deadline_exceeded",
+            "Request deadline exceeded",
+        ),
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DashboardOrigins(Arc<[HeaderValue]>);
+
+impl Default for DashboardOrigins {
+    fn default() -> Self {
+        Self(Arc::new([HeaderValue::from_static(
+            "https://app.noite.now",
+        )]))
+    }
+}
+
+impl DashboardOrigins {
+    pub(crate) fn parse(extra: Option<&str>) -> anyhow::Result<Self> {
+        let mut allowed = vec![HeaderValue::from_static("https://app.noite.now")];
+        for origin in extra
+            .into_iter()
+            .flat_map(|list| list.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let url = reqwest::Url::parse(origin)?;
+            anyhow::ensure!(
+                (url.scheme() == "https"
+                    || (url.scheme() == "http"
+                        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+                    && url.origin().ascii_serialization() == origin,
+                "dashboard origins must be canonical HTTPS origins or HTTP loopback origins"
+            );
+            allowed.push(HeaderValue::from_str(origin)?);
+        }
+        Ok(Self(allowed.into()))
+    }
+
+    fn includes(&self, origin: &HeaderValue) -> bool {
+        self.0.contains(origin)
+    }
+}
+
+async fn check_origin(
+    State(origins): State<DashboardOrigins>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut origins_header = req.headers().get_all(header::ORIGIN).iter();
+    if origins_header
+        .next()
+        .is_some_and(|origin| !origins.includes(origin) || origins_header.next().is_some())
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Browser origin is not allowed",
+        );
+    }
+    next.run(req).await
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Noite Runner API", version = "2"),
+    components(schemas(ErrorBody))
+)]
+struct RunnerApi;
+
+async fn openapi() -> Json<utoipa::openapi::OpenApi> {
+    let mut api = RunnerApi::openapi();
+    api.merge(farol_projects::ProjectApi::openapi());
+    api.merge(farol_pairing::PairingApi::openapi());
+    api.merge(farol_replay::ReplayApi::openapi());
+    api.components
+        .get_or_insert_with(Default::default)
+        .add_security_scheme(
+            "grant",
+            SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+        );
+    Json(api)
+}
+
+pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
+    Router::new()
+        .merge(farol_projects::router())
+        .merge(farol_replay::router())
+        .merge(farol_streams::router())
+        .merge(farol_pairing::authenticated_router())
+        .route("/v2/mcp", post(farol_mcp::handle))
+        .route("/v2/openapi.json", get(openapi))
+        .route_layer(middleware::from_fn_with_state(state.clone(), grant))
+        .merge(farol_pairing::router())
+        .merge(farol_replay::public_router())
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(response_policy))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate({
+                    let origins = origins.clone();
+                    move |origin, _| origins.includes(origin)
+                }))
+                .allow_methods([
+                    Method::GET,
+                    Method::HEAD,
+                    Method::POST,
+                    Method::PATCH,
+                    Method::PUT,
+                    Method::DELETE,
+                ])
+                .allow_headers([
+                    header::AUTHORIZATION,
+                    header::CONTENT_TYPE,
+                    HeaderName::from_static("mcp-protocol-version"),
+                    HeaderName::from_static("idempotency-key"),
+                ]),
+        )
+        .layer(middleware::from_fn_with_state(origins, check_origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    async fn project_reader(h: &Harness, project: &str) -> String {
+        let token = authority::mint_bearer();
+        let now = crate::models::now_iso();
+        sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES ('agent', 'agent', ?)")
+            .bind(&now)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO grant (id, principal_id, token_digest, scopes, resource_type, project_id, created_at) VALUES ('reader', 'agent', ?, '[\"project:read\"]', 'project', ?, ?)")
+            .bind(authority::bearer_digest(&token))
+            .bind(project)
+            .bind(now)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        token
+    }
+
+    async fn request(h: &Harness, req: Request) -> (StatusCode, Value) {
+        let res = h.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn rpc(tool: &str, args: Value, token: &str) -> Request {
+        Request::post("/v2/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                    "params": {"name": tool, "arguments": args}
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rest_and_mcp_share_resource_and_revocation_checks() {
+        let h = Harness::new().await;
+        let allowed = h.seed_app("allowed").await;
+        let unrelated = h.seed_app("unrelated").await;
+        let token = project_reader(&h, &allowed.id).await;
+        let rest = |id: &str, token: &str| {
+            Request::get(format!("/v2/projects/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, body) = request(&h, rest(&allowed.id, &token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], allowed.id);
+        let (status, body) = request(&h, rpc("list_projects", json!({}), &token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["result"]["structuredContent"]["projects"],
+            json!([request(&h, rest(&allowed.id, &token)).await.1])
+        );
+        let denied = request(&h, rest(&unrelated.id, &token)).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        let (_, body) = request(
+            &h,
+            rpc("get_project", json!({"projectId": unrelated.id}), &token),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], true);
+        assert_eq!(
+            request(&h, rest(&allowed.id, &h.state.config.runner_token))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        sqlx::query("UPDATE grant SET revoked_at = ? WHERE id = 'reader'")
+            .bind(crate::models::now_iso())
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            request(&h, rest(&allowed.id, &token)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(&h, rpc("list_projects", json!({}), &token)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn exact_browser_origins_are_checked_before_mcp_dispatch() {
+        let h = Harness::with_config(|config| {
+            config.dashboard_origins =
+                DashboardOrigins::parse(Some("https://dashboard.example")).unwrap();
+        })
+        .await;
+        let app = h.seed_app("web").await;
+        let token = project_reader(&h, &app.id).await;
+        for (origin, expected) in [
+            ("https://dashboard.example.evil", StatusCode::FORBIDDEN),
+            ("null", StatusCode::FORBIDDEN),
+            ("https://dashboard.example", StatusCode::OK),
+            ("https://app.noite.now", StatusCode::OK),
+        ] {
+            let mut req = rpc("list_projects", json!({}), &token);
+            req.headers_mut()
+                .insert(header::ORIGIN, HeaderValue::from_static(origin));
+            let res = h.router.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            } else {
+                assert!(!res
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+            }
+        }
+        h.finish().await;
+    }
+}

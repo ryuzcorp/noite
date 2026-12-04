@@ -164,7 +164,6 @@ jobs:
           sqlite3 /tmp/schema.db "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name" > /tmp/tables.txt
           diff /tmp/tables.txt - <<'EOF'
           app
-          app_branch_rule
           app_domain
           app_env
           app_event
@@ -173,14 +172,15 @@ jobs:
           app_limit
           app_purge
           app_user_prop
+          approval
+          audit_log
           deploy
           environment
           environment_env
           fleet_operator_token
+          grant
           instance_setting
-          pr_comment
-          pr_review
-          pull_request
+          principal
           scoped_credential
           telemetry_replay
           void_cohost_hash

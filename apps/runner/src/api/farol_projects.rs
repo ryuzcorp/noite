@@ -1,0 +1,941 @@
+//! Typed v2 project and deployment reads (Farol SPEC-V2 §4, §10).
+//!
+//! Four read-only routes over the projects already stored in runner SQLite:
+//! `GET /v2/projects`, `GET /v2/projects/{project_id}`,
+//! `GET /v2/projects/{project_id}/deployments/{deployment_id}` and the same
+//! deployment's `/log`. Every read needs `Scope::ProjectRead` on the project;
+//! the deployment reads additionally pin the row to the production target
+//! (`deploy.environment_id IS NULL` — production currently has no
+//! `target_id`, and preview deployments are never widened into this
+//! surface).
+//!
+//! The same typed reads back the MCP tools (`list_projects`, `get_project`,
+//! `deploy_status`, `deploy_log`): the REST handlers below are thin adapters
+//! over the shared callbacks, so HTTP and MCP cannot disagree. Payloads are
+//! dedicated DTOs, never raw [`crate::models::App`]: the list query projects
+//! only DTO columns (no fleet buckets, git prefixes, keys, import sources,
+//! or deployed configs), and nothing invents a desired SHA. Status fields
+//! report the actual persisted lifecycle (`AppStatus` / `DeployStatus`).
+//!
+//! Scope is verified before any existence lookup: a grant that cannot read
+//! a project gets 403 whether or not the row exists, so scope failures are
+//! never a project oracle. Listing branches on [`Resource`]: an
+//! instance-scoped grant pages the whole table through a bounded keyset
+//! (`WHERE slug > ? ORDER BY slug LIMIT limit+1`), a project-scoped grant
+//! narrows to its single project row, and a target-scoped grant sees an
+//! empty list (a target grant never confers project-level reads).
+
+use axum::{
+    extract::{Path, Query, State},
+    routing::get,
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::api_error::ApiError;
+use crate::authority::{Access, Resource, Scope};
+use crate::db;
+use crate::models::{AppStatus, Deploy, DesiredState};
+use crate::AppState;
+
+/// Default page size for `GET /v2/projects`.
+const DEFAULT_LIMIT: u16 = 50;
+/// Hard cap: one page never carries more than this many projects.
+const MAX_LIMIT: u16 = 100;
+
+/// The DTO columns of one project row: identity, lifecycle, serving SHA,
+/// timestamps. No buckets, prefixes, ports, keys, configs, or secrets.
+const PROJECT_COLS: &str = "id, slug, name, status, desired_state, \
+     last_deploy_sha AS serving_sha, created_at, updated_at";
+
+/// One app row projected to exactly the columns the v2 DTOs serve.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ProjectRow {
+    id: String,
+    slug: String,
+    name: String,
+    status: String,
+    desired_state: String,
+    serving_sha: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+/// A project as the v2 API serves it: identity plus the actual persisted
+/// lifecycle. `serving_sha` is the SHA the production target serves; it is
+/// `None` before the first successful deploy and whenever the app is
+/// stopped (desired or observed) — a stopped app's last SHA is history, not
+/// what serves.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    /// Stable project id (`app.id`).
+    pub id: String,
+    /// DNS-safe handle (`app.slug`); the keyset pagination cursor.
+    pub slug: String,
+    /// Display name.
+    pub name: String,
+    /// Observed lifecycle (`AppStatus`: `pending`, `provisioned`,
+    /// `importing`, `error`, `building`, `deploying`, `running`,
+    /// `sleeping`, `stopped`, `failed`).
+    pub status: String,
+    /// Operator intent (`DesiredState`: `running` or `stopped`).
+    pub desired_state: String,
+    /// SHA the production target currently serves; `None` before the first
+    /// successful deploy and while the app is stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_sha: Option<String>,
+    /// Row creation time (ISO-8601 UTC).
+    pub created_at: String,
+    /// Last row update (ISO-8601 UTC).
+    pub updated_at: String,
+}
+
+/// One production deployment attempt: the actual persisted row, without its
+/// build log (served by the `/log` read).
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Deployment {
+    /// Deploy row id.
+    pub id: String,
+    /// Owning project id.
+    pub project_id: String,
+    /// Built commit SHA, if the row recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    /// Persisted lifecycle (`DeployStatus`: `queued`, `building`,
+    /// `deploying`, `success`, `failed`, `cancelled`, `stalled`).
+    pub status: String,
+    /// Why the run exists (`DeployIntent`: `deploy`, `rollback`,
+    /// `redeploy`, `branch`).
+    pub intent: String,
+    /// Who asked for the run, when a caller could say (a profile key's
+    /// label, or the branch ref for a branch deploy); `None` is the
+    /// automatic push/tip pipeline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// One-line close reason of a terminal run (the row's own `ERROR:`
+    /// line); `None` on success and while in flight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Row creation time (ISO-8601 UTC); with `updated_at`, the run's
+    /// duration once terminal (terminal rows are never rewritten).
+    pub created_at: String,
+    /// Last row update (ISO-8601 UTC).
+    pub updated_at: String,
+}
+
+/// A production deployment's full build log. Finished deploys never change,
+/// so callers may cache this by deployment id.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentLog {
+    /// Owning project id.
+    pub project_id: String,
+    /// Deploy row id.
+    pub deployment_id: String,
+    /// Persisted lifecycle at read time (same vocabulary as
+    /// [`Deployment::status`]).
+    pub status: String,
+    /// Complete stored build log text.
+    pub log: String,
+}
+
+/// Keyset page of [`Project`]: `next_cursor` carries the next page's
+/// `cursor`, and is `None` when this page is the last one.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPage {
+    /// Projects in slug order, at most the requested limit.
+    pub projects: Vec<Project>,
+    /// Cursor for the next page, if more visible projects remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Query shape of `GET /v2/projects`.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct PageRequest {
+    /// Last slug of the previous page; absent/empty starts from the first
+    /// visible project.
+    #[serde(default)]
+    #[param(required = false)]
+    pub cursor: Option<String>,
+    /// Max projects to return; defaults to 50, clamps to 1–100.
+    #[serde(default)]
+    #[param(required = false, minimum = 1, maximum = 100)]
+    pub limit: Option<u16>,
+}
+
+impl PageRequest {
+    fn effective_limit(&self) -> usize {
+        self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
+    }
+
+    fn effective_cursor(&self) -> Option<&str> {
+        self.cursor.as_deref().filter(|cursor| !cursor.is_empty())
+    }
+}
+
+/// v2 route table for this module. The parent merges it into the combined
+/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// middleware places [`Access`] in `Extension` before these run.
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/v2/projects", get(list_projects_handler))
+        .route("/v2/projects/{project_id}", get(get_project_handler))
+        .route(
+            "/v2/projects/{project_id}/deployments/{deployment_id}",
+            get(deployment_status_handler),
+        )
+        .route(
+            "/v2/projects/{project_id}/deployments/{deployment_id}/log",
+            get(deployment_log_handler),
+        )
+}
+
+/// OpenAPI surface of this module: REST paths plus the schemas they serve.
+/// The parent merges it into the combined v2 document and supplies the
+/// shared security scheme and error responses. (`PageRequest` is query
+/// params only, so it stays out of the schema components.)
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(
+        list_projects_handler,
+        get_project_handler,
+        deployment_status_handler,
+        deployment_log_handler
+    ),
+    components(schemas(Project, ProjectPage, Deployment, DeploymentLog))
+)]
+pub(super) struct ProjectApi;
+
+/// MCP/HTTP shared read: the projects this grant may see, keyset-paginated.
+/// An instance grant pages the whole table; a project grant narrows to its
+/// single row; a target grant sees an empty list.
+pub async fn list_projects(
+    state: &AppState,
+    access: &Access,
+    page: PageRequest,
+) -> Result<ProjectPage, ApiError> {
+    let limit = page.effective_limit();
+    match &access.resource {
+        Resource::Instance => {
+            require_instance_read(access)?;
+            keyset_page(&state.pool, page.effective_cursor(), limit).await
+        }
+        Resource::Project { project_id } => {
+            require_project_read(access, project_id)?;
+            match project_lookup(&state.pool, project_id).await {
+                Ok(row) => Ok(paginate(
+                    vec![project_from_row(&row)],
+                    page.effective_cursor(),
+                    limit,
+                )),
+                Err(ApiError::NotFound(_)) => Ok(ProjectPage {
+                    projects: Vec::new(),
+                    next_cursor: None,
+                }),
+                Err(e) => Err(e),
+            }
+        }
+        Resource::Target { .. } => Ok(ProjectPage {
+            projects: Vec::new(),
+            next_cursor: None,
+        }),
+    }
+}
+
+/// MCP/HTTP shared read: one project by id. Scope first (403), then
+/// existence (404).
+pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<Project, ApiError> {
+    let id = id.trim();
+    require_project_read(access, id)?;
+    Ok(project_from_row(&project_lookup(&state.pool, id).await?))
+}
+
+/// MCP/HTTP shared read: one production deployment's persisted status.
+/// Preview deployments 404 here — this surface never widens past the
+/// production target.
+pub async fn deployment_status(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    deployment: &str,
+) -> Result<Deployment, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let row = production_deployment_lookup(&state.pool, &app.id, deployment).await?;
+    Ok(deployment_from_row(&row))
+}
+
+/// MCP/HTTP shared read: one production deployment's stored build log.
+pub async fn deployment_log(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    deployment: &str,
+) -> Result<DeploymentLog, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let row = production_deployment_lookup(&state.pool, &app.id, deployment).await?;
+    Ok(DeploymentLog {
+        project_id: row.app_id.clone(),
+        deployment_id: row.id.clone(),
+        status: row.status.as_str().to_string(),
+        log: row.log.clone(),
+    })
+}
+
+/// One keyset page over the whole project table, DTO columns only:
+/// `WHERE slug > cursor ORDER BY slug LIMIT limit+1`. Slugs are unique, so
+/// the cursor is a stable resume point; a cursor naming a vanished project
+/// still positions lexicographically.
+async fn keyset_page(
+    pool: &sqlx::SqlitePool,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<ProjectPage, ApiError> {
+    let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE slug > ? ORDER BY slug LIMIT ?");
+    let rows: Vec<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(cursor.unwrap_or(""))
+        .bind((limit + 1) as i64)
+        .fetch_all(pool)
+        .await
+        .map_err(internal)?;
+    let has_more = rows.len() > limit;
+    let page: Vec<Project> = rows.iter().take(limit).map(project_from_row).collect();
+    let next_cursor = has_more
+        .then(|| page.last().map(|project| project.slug.clone()))
+        .flatten();
+    Ok(ProjectPage {
+        projects: page,
+        next_cursor,
+    })
+}
+
+/// Load one project row (DTO columns only) or answer 404. Trims the id, so
+/// padded path/query input resolves like the v1 reads. Datastore failures
+/// fail closed with a generic message; the detail goes to the runner log,
+/// never the client.
+async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<ProjectRow, ApiError> {
+    let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE id = ? LIMIT 1");
+    let row: Option<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id.trim())
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+    row.ok_or_else(|| ApiError::not_found("project not found"))
+}
+
+/// Load one deployment of a project, pinned to the production target: a
+/// missing row, a row owned by another project, and a preview-environment
+/// row all read as not found.
+async fn production_deployment_lookup(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    deployment_id: &str,
+) -> Result<Deploy, ApiError> {
+    match db::get_deploy(pool, project_id, deployment_id.trim()).await {
+        Ok(Some(row)) if row.environment_id.is_none() => Ok(row),
+        Ok(_) => Err(ApiError::not_found("deployment not found")),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+fn require_instance_read(access: &Access) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectRead, None, None) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
+    }
+}
+
+fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectRead, Some(project_id), None) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
+    }
+}
+
+/// Slice an access-filtered list into a keyset page. Sorts by `(slug, id)`
+/// first, so callers may hand over rows in any order; the cursor positions
+/// lexicographically, so a cursor naming a project that has since vanished
+/// (or lost visibility) still pages forward correctly.
+fn paginate(mut projects: Vec<Project>, cursor: Option<&str>, limit: usize) -> ProjectPage {
+    projects.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.id.cmp(&b.id)));
+    let start = match cursor {
+        Some(cursor) => projects
+            .iter()
+            .position(|project| project.slug.as_str() > cursor)
+            .unwrap_or(projects.len()),
+        None => 0,
+    };
+    let window = &projects[start..];
+    let end = window.len().min(limit);
+    let page: Vec<Project> = window[..end].to_vec();
+    let next_cursor = (window.len() > limit)
+        .then(|| page.last().map(|project| project.slug.clone()))
+        .flatten();
+    ProjectPage {
+        projects: page,
+        next_cursor,
+    }
+}
+
+fn project_from_row(row: &ProjectRow) -> Project {
+    // A stopped app serves nothing: its last SHA is history, not the
+    // current route. Gate on both the operator intent and the observed
+    // status, so a stop racing a deploy cannot leak a stale SHA as serving.
+    let parked = row.desired_state == DesiredState::Stopped.as_str()
+        || row.status == AppStatus::Stopped.as_str();
+    Project {
+        id: row.id.clone(),
+        slug: row.slug.clone(),
+        name: row.name.clone(),
+        status: row.status.clone(),
+        desired_state: row.desired_state.clone(),
+        serving_sha: if parked {
+            None
+        } else {
+            row.serving_sha.clone()
+        },
+        created_at: row.created_at.clone(),
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+fn deployment_from_row(row: &Deploy) -> Deployment {
+    Deployment {
+        id: row.id.clone(),
+        project_id: row.app_id.clone(),
+        sha: row.sha.clone(),
+        status: row.status.as_str().to_string(),
+        intent: row.intent.as_str().to_string(),
+        actor: row.actor.clone(),
+        error: row.error.clone(),
+        created_at: row.created_at.clone(),
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+/// Datastore failure mapped for the client: the chain stays in the runner
+/// log (with the query context), the body stays a generic 500.
+fn internal(e: sqlx::Error) -> ApiError {
+    tracing::warn!(error = %format!("{e:#}"), "farol_projects: datastore read failed");
+    ApiError::internal("internal error")
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects",
+    params(PageRequest),
+    responses((status = 200, description = "Visible projects, keyset-paginated", body = ProjectPage)),
+    security(("grant" = []))
+)]
+async fn list_projects_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Query(page): Query<PageRequest>,
+) -> Result<Json<ProjectPage>, ApiError> {
+    list_projects(&state, &access, page).await.map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}",
+    params(("project_id" = String, Path, description = "Project id")),
+    responses((status = 200, description = "The project", body = Project)),
+    security(("grant" = []))
+)]
+async fn get_project_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Project>, ApiError> {
+    get_project(&state, &access, &project_id).await.map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/deployments/{deployment_id}",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("deployment_id" = String, Path, description = "Production deployment id")
+    ),
+    responses((status = 200, description = "The production deployment", body = Deployment)),
+    security(("grant" = []))
+)]
+async fn deployment_status_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((project_id, deployment_id)): Path<(String, String)>,
+) -> Result<Json<Deployment>, ApiError> {
+    deployment_status(&state, &access, &project_id, &deployment_id)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/deployments/{deployment_id}/log",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("deployment_id" = String, Path, description = "Production deployment id")
+    ),
+    responses((status = 200, description = "The production deployment's build log", body = DeploymentLog)),
+    security(("grant" = []))
+)]
+async fn deployment_log_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((project_id, deployment_id)): Path<(String, String)>,
+) -> Result<Json<DeploymentLog>, ApiError> {
+    deployment_log(&state, &access, &project_id, &deployment_id)
+        .await
+        .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+    use crate::authority::grants::{self, NewGrant};
+    use crate::authority::{self};
+    use crate::models::{new_id, DeployIntent, DeployStatus};
+
+    /// A real grant minted in runner SQLite, authenticated back to an
+    /// [`Access`] exactly as the bearer middleware resolves it.
+    async fn grant_access(pool: &sqlx::SqlitePool, scopes: &[Scope], resource: Resource) -> Access {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "operator", "test")
+            .await
+            .expect("seed principal");
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: scopes.to_vec(),
+                resource,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        authority::authenticate(pool, &bearer)
+            .await
+            .expect("authenticate")
+            .expect("grant authenticates")
+    }
+
+    async fn seed_app(pool: &sqlx::SqlitePool, slug: &str, port: i64) -> ProjectRow {
+        let cfg = crate::config::config_for_tests();
+        let app = db::create_app(
+            pool,
+            &cfg,
+            db::NewApp {
+                name: slug,
+                slug,
+                user_id: "local",
+                subdomain: &format!("{slug}.localhost"),
+                listen: port,
+                internal: port + 1,
+            },
+        )
+        .await
+        .expect("seed app");
+        project_lookup(pool, &app.id)
+            .await
+            .expect("seeded row reads back")
+    }
+
+    fn slugs(page: &ProjectPage) -> Vec<&str> {
+        page.projects.iter().map(|p| p.slug.as_str()).collect()
+    }
+
+    #[test]
+    fn page_request_defaults_and_clamps() {
+        let defaulted = PageRequest {
+            cursor: None,
+            limit: None,
+        };
+        assert_eq!(defaulted.effective_limit(), 50);
+        assert_eq!(defaulted.effective_cursor(), None);
+        let clamped = PageRequest {
+            cursor: Some(String::new()),
+            limit: Some(500),
+        };
+        assert_eq!(clamped.effective_limit(), 100);
+        assert_eq!(clamped.effective_cursor(), None);
+        let floored = PageRequest {
+            cursor: Some("b".into()),
+            limit: Some(0),
+        };
+        assert_eq!(floored.effective_limit(), 1);
+        assert_eq!(floored.effective_cursor(), Some("b"));
+    }
+
+    #[test]
+    fn paginate_slices_by_slug_keyset() {
+        let projects = ["c", "a", "b"]
+            .iter()
+            .map(|slug| Project {
+                id: format!("id-{slug}"),
+                slug: slug.to_string(),
+                name: slug.to_string(),
+                status: "running".into(),
+                desired_state: "running".into(),
+                serving_sha: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .collect::<Vec<_>>();
+        // Unordered input still pages in (slug, id) order, one per page.
+        let first = paginate(projects.clone(), None, 1);
+        assert_eq!(first.projects.len(), 1);
+        assert_eq!(first.projects[0].slug, "a");
+        let cursor = first.next_cursor.clone().expect("more remain");
+        let second = paginate(projects.clone(), Some(&cursor), 10);
+        assert_eq!(
+            second
+                .projects
+                .iter()
+                .map(|p| p.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        assert_eq!(second.next_cursor, None);
+        // A cursor past every slug pages to an empty, terminal page.
+        let past_end = paginate(projects, Some("zzz"), 10);
+        assert!(past_end.projects.is_empty());
+        assert_eq!(past_end.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn project_lookup_trims_ids() {
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        let app = seed_app(&pool, "trimmed", 30010).await;
+        let found = project_lookup(&pool, &format!("  {}  ", app.id))
+            .await
+            .expect("trims like the v1 reads");
+        assert_eq!(found.id, app.id);
+        let missing = project_lookup(&pool, "no-such-project").await;
+        assert!(matches!(missing, Err(ApiError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn list_paginates_through_real_db_keyset() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        // Seeded out of slug order; the SQL keyset must still page a, b, c.
+        seed_app(pool, "c", 30020).await;
+        seed_app(pool, "a", 30022).await;
+        seed_app(pool, "b", 30024).await;
+        let access = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let first = list_projects(
+            &harness.state,
+            &access,
+            PageRequest {
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .expect("first page");
+        assert_eq!(slugs(&first), ["a"]);
+        let cursor = first.next_cursor.clone().expect("more remain");
+        let second = list_projects(
+            &harness.state,
+            &access,
+            PageRequest {
+                cursor: Some(cursor),
+                limit: Some(1),
+            },
+        )
+        .await
+        .expect("second page");
+        assert_eq!(slugs(&second), ["b"]);
+        let cursor = second.next_cursor.clone().expect("more remain");
+        let third = list_projects(
+            &harness.state,
+            &access,
+            PageRequest {
+                cursor: Some(cursor),
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("last page");
+        assert_eq!(slugs(&third), ["c"]);
+        assert_eq!(third.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn list_branches_on_grant_resource() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let one = seed_app(pool, "one", 30030).await;
+        seed_app(pool, "two", 30032).await;
+        // A project-scoped grant narrows to its single row …
+        let scoped = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: one.id.clone(),
+            },
+        )
+        .await;
+        let page = list_projects(&harness.state, &scoped, PageRequest::default())
+            .await
+            .expect("scoped list");
+        assert_eq!(slugs(&page), ["one"]);
+        assert_eq!(page.next_cursor, None);
+        // … and a cursor past its slug pages to an empty, terminal page.
+        let past = list_projects(
+            &harness.state,
+            &scoped,
+            PageRequest {
+                cursor: Some("one".into()),
+                limit: None,
+            },
+        )
+        .await
+        .expect("scoped list past cursor");
+        assert!(past.projects.is_empty());
+        // A target-scoped grant sees an empty list, never a widening.
+        let targeted = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Target {
+                project_id: one.id.clone(),
+                target_id: "preview".into(),
+            },
+        )
+        .await;
+        let page = list_projects(&harness.state, &targeted, PageRequest::default())
+            .await
+            .expect("target list");
+        assert!(page.projects.is_empty());
+        assert_eq!(page.next_cursor, None);
+        // A grant without the read scope is refused before any row is touched.
+        let deploy_only = grant_access(pool, &[Scope::ProjectDeploy], Resource::Instance).await;
+        let denied = list_projects(&harness.state, &deploy_only, PageRequest::default()).await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+    }
+
+    #[tokio::test]
+    async fn scope_is_verified_before_existence() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let one = seed_app(pool, "alpha", 30040).await;
+        let other = seed_app(pool, "beta", 30042).await;
+        let scoped = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: one.id.clone(),
+            },
+        )
+        .await;
+        // The sibling project exists, but this grant cannot name it: 403.
+        let sibling = get_project(&harness.state, &scoped, &other.id).await;
+        assert!(matches!(sibling, Err(ApiError::Forbidden(_))));
+        // … and a row that does not exist reads the same 403, never a 404
+        // oracle.
+        let missing = get_project(&harness.state, &scoped, "no-such-project").await;
+        assert!(matches!(missing, Err(ApiError::Forbidden(_))));
+        // An instance grant passes scope, so a missing row is a 404.
+        let instance = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let gone = get_project(&harness.state, &instance, "no-such-project").await;
+        assert!(matches!(gone, Err(ApiError::NotFound(_))));
+        let found = get_project(&harness.state, &instance, &other.id)
+            .await
+            .expect("instance grant reads");
+        assert_eq!(found.slug, "beta");
+    }
+
+    #[tokio::test]
+    async fn stopped_hides_serving_sha() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let running = seed_app(pool, "live", 30050).await;
+        let parked = seed_app(pool, "parked", 30052).await;
+        for app in [&running, &parked] {
+            db::upsert_deploy(
+                pool,
+                None,
+                &app.id,
+                None,
+                DeployStatus::Success,
+                Some("abc1234"),
+                "live\n",
+            )
+            .await
+            .expect("seed success deploy");
+        }
+        db::patch_app_desired(pool, &parked.id, DesiredState::Stopped)
+            .await
+            .expect("stop parked");
+        let access = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let live = get_project(&harness.state, &access, &running.id)
+            .await
+            .expect("running reads");
+        assert_eq!(live.serving_sha.as_deref(), Some("abc1234"));
+        let stopped = get_project(&harness.state, &access, &parked.id)
+            .await
+            .expect("stopped reads");
+        assert_eq!(stopped.status, "running");
+        assert_eq!(stopped.desired_state, "stopped");
+        assert_eq!(stopped.serving_sha, None);
+    }
+
+    #[tokio::test]
+    async fn project_dto_hides_internal_columns() {
+        let row = ProjectRow {
+            id: "p".into(),
+            slug: "s".into(),
+            name: "n".into(),
+            status: AppStatus::Running.as_str().into(),
+            desired_state: DesiredState::Running.as_str().into(),
+            serving_sha: Some("abc1234".into()),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let value = serde_json::to_value(project_from_row(&row)).expect("serializes");
+        for present in [
+            "id",
+            "slug",
+            "name",
+            "status",
+            "desiredState",
+            "servingSha",
+            "createdAt",
+            "updatedAt",
+        ] {
+            assert!(value.get(present).is_some(), "{present} is served");
+        }
+        for hidden in [
+            "fleetBucket",
+            "gitPrefix",
+            "userId",
+            "listenPort",
+            "internalPort",
+            "lastDeploySha",
+            "lastError",
+            "deployedConfig",
+            "importSource",
+            "lastSyncSha",
+            "asleepSince",
+            "wokeAt",
+            "fleetHold",
+            "autoDeploy",
+        ] {
+            assert!(
+                value.get(hidden).is_none(),
+                "{hidden} must not cross the boundary"
+            );
+        }
+        // A stopped row drops the SHA from the wire entirely.
+        let parked = ProjectRow {
+            desired_state: DesiredState::Stopped.as_str().into(),
+            ..row
+        };
+        let parked_value = serde_json::to_value(project_from_row(&parked)).expect("serializes");
+        assert!(parked_value.get("servingSha").is_none());
+        let deployment_value = serde_json::to_value(deployment_from_row(&Deploy {
+            id: "d".into(),
+            app_id: "p".into(),
+            environment_id: None,
+            sha: Some("abc1234".into()),
+            status: DeployStatus::Success,
+            intent: DeployIntent::Deploy,
+            actor: None,
+            log: "full log stays on the /log read".into(),
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }))
+        .expect("serializes");
+        assert!(
+            deployment_value.get("log").is_none(),
+            "log stays on the /log read"
+        );
+        assert_eq!(
+            deployment_value.get("status").and_then(|v| v.as_str()),
+            Some("success")
+        );
+    }
+
+    #[tokio::test]
+    async fn deployment_reads_stay_production_scoped() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = seed_app(pool, "scoped", 30060).await;
+        let other = seed_app(pool, "other", 30062).await;
+        let upsert = db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Building,
+            Some("abc1234"),
+            "building app\n",
+        )
+        .await
+        .expect("seed production deploy");
+        let access = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        // Visible under its own project, with the stored log on the /log shape.
+        let status = deployment_status(&harness.state, &access, &app.id, &upsert.id)
+            .await
+            .expect("own production deploy");
+        assert_eq!(status.sha.as_deref(), Some("abc1234"));
+        assert_eq!(status.status, "building");
+        let log = deployment_log(&harness.state, &access, &app.id, &upsert.id)
+            .await
+            .expect("own production log");
+        assert!(log.log.contains("building app"));
+        // Another project's id does not resolve it (ownership binds app_id).
+        let cross = deployment_status(&harness.state, &access, &other.id, &upsert.id).await;
+        assert!(matches!(cross, Err(ApiError::NotFound(_))));
+        // Unknown ids 404.
+        let missing = deployment_status(&harness.state, &access, &app.id, "no-such-deploy").await;
+        assert!(matches!(missing, Err(ApiError::NotFound(_))));
+        // A preview deployment never widens into the production surface.
+        let env = db::create_environment(
+            pool,
+            &harness.state.config,
+            db::NewEnvironment {
+                app_id: &app.id,
+                slug: &app.slug,
+                label: "preview",
+                kind: crate::models::EnvironmentKind::Branch,
+                git_ref: "refs/heads/feat",
+                created_by: "test",
+                listen: 30064,
+                internal: 30065,
+            },
+        )
+        .await
+        .expect("seed environment");
+        let env_deploy = db::queue_deploy(
+            pool,
+            &app.id,
+            Some(&env.id),
+            DeployIntent::Redeploy,
+            "abc1234",
+            None,
+        )
+        .await
+        .expect("seed preview deploy");
+        let widened = deployment_status(&harness.state, &access, &app.id, &env_deploy).await;
+        assert!(matches!(widened, Err(ApiError::NotFound(_))));
+    }
+}

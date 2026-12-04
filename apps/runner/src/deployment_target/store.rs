@@ -1,0 +1,1490 @@
+//! Guarded SQLite writers for unified targets (SPEC-V2 §3.1–§3.2, §9.2).
+//!
+//! Every mutation reports `Applied` / `Refused` (or `Coalesced` for a
+//! same-SHA no-op); nothing here sets a status unconditionally. Two fences
+//! compose on every write:
+//!
+//! 1. **Generation fence.** `advance_desired` bumps `current_generation`.
+//!    Every async completion (`transition`, `try_activate`) carries the
+//!    generation it started under and is refused stale when the target moved
+//!    on. A stale writer therefore cannot flip the serving pointer, rewrite
+//!    history, or resurrect a superseded row.
+//! 2. **Transition table.** The status write carries
+//!    [`TargetDeployStatus::predecessors`](super::status::TargetDeployStatus)
+//!    as `status IN (…)`, so a row closed by one path refuses a late write
+//!    from another.
+//!
+//! `desired_sha` (what the target wants) and `serving_sha` (what serves
+//! traffic) are distinct columns: advancing the desired SHA never moves the
+//! serving pointer; only [`try_activate`] — generation matches, row in
+//! `Activating` — moves both, atomically, in one IMMEDIATE transaction.
+//!
+//! Route publication lives outside this module on purpose. Activation
+//! persists the desired edge state in SQL; the existing single publisher
+//! (owning `host/edge_table`) reads the committed [`routable_state`] and
+//! enforces the generation at push time (or serializes its push with target
+//! transitions). This module never accepts a deployment-captured publish
+//! closure: a closure committed at generation N could otherwise push its
+//! route after generation N+1 already activated.
+//!
+//! Operator authority (§3.2): [`record_pin`] stores `pinned_reason` /
+//! `pinned_sha`; [`advance_desired`] refuses the pinned SHA until
+//! [`resume_target`] clears it or a genuinely new upstream SHA supersedes it.
+
+use sqlx::SqlitePool;
+
+use super::status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};
+
+/// DDL for these tables (`schema.targets.sql`), applied idempotently. The
+/// parent boot applies it after `schema.sql`; tests apply it directly so the
+/// suite stays green before and after the boot wiring lands.
+pub static SCHEMA_TARGETS: &str = include_str!("../../schema.targets.sql");
+
+pub async fn apply_schema(pool: &SqlitePool) -> sqlx::Result<()> {
+    sqlx::raw_sql(SCHEMA_TARGETS).execute(pool).await?;
+    Ok(())
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// One `BEGIN IMMEDIATE` transaction: the RESERVED lock is taken up front,
+/// so concurrent read-then-write transactions serialize instead of racing
+/// the lock upgrade under WAL. (`pool.begin()` starts DEFERRED, which lets
+/// two writers both read and then collide on the first write.) This uses
+/// the same managed transaction as every other writer in the tree
+/// (`pool.begin_with("BEGIN IMMEDIATE")`, cf. `authority`), so the
+/// executor impls and the commit/rollback contract are sqlx's own. Every
+/// path commits (a no-op when read-only) or rolls back; `finish` is the
+/// only exit so a `?` inside a body can never leak the lock.
+struct ImmediateTx<'p> {
+    tx: Option<Conn<'p>>,
+}
+
+/// A managed immediate transaction. `&mut *tx` dereferences to the live
+/// transaction, exactly like the `Transaction` in the existing writers.
+type Conn<'p> = sqlx::Transaction<'p, sqlx::Sqlite>;
+
+impl<'p> ImmediateTx<'p> {
+    async fn begin(pool: &'p SqlitePool) -> sqlx::Result<Self> {
+        let tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        Ok(Self { tx: Some(tx) })
+    }
+
+    fn conn(&mut self) -> &mut Conn<'p> {
+        self.tx.as_mut().expect("open immediate transaction")
+    }
+
+    async fn commit(mut self) -> sqlx::Result<()> {
+        let tx = self.tx.take().expect("open immediate transaction");
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> sqlx::Result<()> {
+        let tx = self.tx.take().expect("open immediate transaction");
+        tx.rollback().await?;
+        Ok(())
+    }
+}
+
+/// The single exit for every guarded writer below: commit the (possibly
+/// read-only) transaction on success, roll it back on error.
+async fn finish<T>(tx: ImmediateTx<'_>, outcome: sqlx::Result<T>) -> sqlx::Result<T> {
+    match outcome {
+        Ok(done) => {
+            tx.commit().await?;
+            Ok(done)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+/// One routable target: the app's production row or one preview row per
+/// source ref. `desired_sha` is what the target wants; `serving_sha` is what
+/// serves traffic (NULL = never routed).
+// REMAINDER (Delivery): the writer-owned columns are live; these read-only
+// projections are consumed by the activation publisher + reconciler loop.
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DeploymentTarget {
+    pub id: String,
+    pub app_id: String,
+    pub kind: TargetKind,
+    pub source_ref: String,
+    pub desired_sha: Option<String>,
+    pub current_generation: i64,
+    pub serving_sha: Option<String>,
+    pub serving_deployment_id: Option<String>,
+    pub pinned_sha: Option<String>,
+    pub pinned_reason: Option<PinReason>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One immutable attempt to move a target toward `desired_sha`.
+// REMAINDER (Delivery): read-only projections for the activation publisher
+// + reconciler loop.
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct TargetDeployment {
+    pub id: String,
+    pub target_id: String,
+    pub generation: i64,
+    pub sha: String,
+    pub intent: TargetIntent,
+    pub status: TargetDeployStatus,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const TARGET_COLS: &str = "id, app_id, kind, source_ref, desired_sha, current_generation, \
+     serving_sha, serving_deployment_id, pinned_sha, pinned_reason, created_at, updated_at";
+
+const DEPLOYMENT_COLS: &str =
+    "id, target_id, generation, sha, intent, status, error, created_at, updated_at";
+
+/// Get-or-create the app's single production target
+/// (`source_ref = 'production'`). Concurrent callers converge on one row via
+/// the `(app_id, source_ref)` unique constraint.
+pub async fn ensure_production_target(
+    pool: &SqlitePool,
+    app_id: &str,
+) -> sqlx::Result<DeploymentTarget> {
+    ensure_target(pool, app_id, TargetKind::Production, "production").await
+}
+
+/// Get-or-create one preview target for `(app_id, source_ref)`.
+pub async fn ensure_preview_target(
+    pool: &SqlitePool,
+    app_id: &str,
+    source_ref: &str,
+) -> sqlx::Result<DeploymentTarget> {
+    ensure_target(pool, app_id, TargetKind::Preview, source_ref).await
+}
+
+async fn ensure_target(
+    pool: &SqlitePool,
+    app_id: &str,
+    kind: TargetKind,
+    source_ref: &str,
+) -> sqlx::Result<DeploymentTarget> {
+    let now = now_iso();
+    sqlx::query(
+        "INSERT INTO deployment_target (id, app_id, kind, source_ref, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(app_id, source_ref) DO NOTHING",
+    )
+    .bind(new_id())
+    .bind(app_id)
+    .bind(kind)
+    .bind(source_ref)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {TARGET_COLS} FROM deployment_target WHERE app_id = ? AND source_ref = ?"
+    )))
+    .bind(app_id)
+    .bind(source_ref)
+    .fetch_one(pool)
+    .await
+}
+
+/// Read one target by id.
+pub async fn get_target(
+    pool: &SqlitePool,
+    target_id: &str,
+) -> sqlx::Result<Option<DeploymentTarget>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
+    )))
+    .bind(target_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Read one attempt by id.
+pub async fn get_deployment(
+    pool: &SqlitePool,
+    deployment_id: &str,
+) -> sqlx::Result<Option<TargetDeployment>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment WHERE id = ?"
+    )))
+    .bind(deployment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Read the live attempt for one generation: the newest in-flight row
+/// (`queued`…`activating`) at exactly that generation. The pipeline adopts
+/// this row when [`advance_desired`] coalesces (same SHA already running)
+/// so two serialized runs never drive two rows for one SHA.
+pub async fn open_deployment(
+    pool: &SqlitePool,
+    target_id: &str,
+    generation: i64,
+) -> sqlx::Result<Option<TargetDeployment>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment \
+         WHERE target_id = ? AND generation = ? \
+         AND status IN ('queued','building','checking','staging','migrating','activating') \
+         ORDER BY rowid DESC LIMIT 1"
+    )))
+    .bind(target_id)
+    .bind(generation)
+    .fetch_optional(pool)
+    .await
+}
+
+/// What one [`advance_desired`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// New generation allocated, older queued rows superseded, fresh `Queued`
+    /// attempt inserted — all in one transaction.
+    Advanced {
+        generation: i64,
+        deployment_id: String,
+    },
+    /// The SHA already has an in-flight attempt: no bump, no new row.
+    CoalescedSameSha { generation: i64 },
+    /// The SHA is the pinned (stopped/rolled-back) tip: resume first, or
+    /// observe a newer upstream SHA.
+    RefusedPinned { pinned_sha: Option<String> },
+}
+
+impl AdvanceOutcome {
+    // REMAINDER (Delivery): outcome predicate for the reconciler loop.
+    #[allow(dead_code)]
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Advanced { .. })
+    }
+}
+
+/// Observe an upstream SHA on a target: bump the generation, coalesce older
+/// queued attempts to `Superseded`, and queue one fresh attempt — atomically.
+/// A repeated observation of an already in-flight SHA coalesces to a no-op
+pub async fn advance_desired(
+    pool: &SqlitePool,
+    target_id: &str,
+    sha: &str,
+    intent: TargetIntent,
+) -> sqlx::Result<AdvanceOutcome> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent).await;
+    finish(tx, outcome).await
+}
+
+async fn advance_desired_inner(
+    conn: &mut Conn<'_>,
+    target_id: &str,
+    sha: &str,
+    intent: TargetIntent,
+) -> sqlx::Result<AdvanceOutcome> {
+    let target: Option<DeploymentTarget> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
+    )))
+    .bind(target_id)
+    .fetch_optional(&mut **conn)
+    .await?;
+    let target = target.ok_or(sqlx::Error::RowNotFound)?;
+    if target.pinned_sha.as_deref() == Some(sha) {
+        return Ok(AdvanceOutcome::RefusedPinned {
+            pinned_sha: target.pinned_sha,
+        });
+    }
+    let in_flight: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM target_deployment \
+         WHERE target_id = ? AND sha = ? \
+         AND status IN ('queued','building','checking','staging','migrating','activating') \
+         LIMIT 1",
+    )
+    .bind(target_id)
+    .bind(sha)
+    .fetch_optional(&mut **conn)
+    .await?;
+    if in_flight.is_some() {
+        return Ok(AdvanceOutcome::CoalescedSameSha {
+            generation: target.current_generation,
+        });
+    }
+    // A pin names the rejected tip (the SHA reconciliation must not
+    // redeploy). A newly observed upstream SHA (`Deploy`) or an explicit
+    // operator resume (`Resume`) supersedes the hold, so the pin clears as
+    // the desired SHA moves. An operator rollback advances to an older SHA
+    // while the rejected tip is still upstream: it must NOT clear the pin,
+    // or the next reconcile pass would redeploy the rejected tip.
+    let clear_pin = intent != TargetIntent::Rollback;
+    let new_generation = target.current_generation + 1;
+    let now = now_iso();
+    if clear_pin {
+        sqlx::query(
+            "UPDATE deployment_target SET desired_sha = ?, current_generation = ?, \
+             pinned_sha = NULL, pinned_reason = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(sha)
+        .bind(new_generation)
+        .bind(&now)
+        .bind(target_id)
+        .execute(&mut **conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE deployment_target SET desired_sha = ?, current_generation = ?, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(sha)
+        .bind(new_generation)
+        .bind(&now)
+        .bind(target_id)
+        .execute(&mut **conn)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE target_deployment SET status = 'superseded', updated_at = ? \
+         WHERE target_id = ? AND status = 'queued' AND generation < ?",
+    )
+    .bind(&now)
+    .bind(target_id)
+    .bind(new_generation)
+    .execute(&mut **conn)
+    .await?;
+    let deployment_id = new_id();
+    sqlx::query(
+        "INSERT INTO target_deployment \
+         (id, target_id, generation, sha, intent, status, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
+    )
+    .bind(&deployment_id)
+    .bind(target_id)
+    .bind(new_generation)
+    .bind(sha)
+    .bind(intent)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut **conn)
+    .await?;
+    Ok(AdvanceOutcome::Advanced {
+        generation: new_generation,
+        deployment_id,
+    })
+}
+
+/// What one guarded step write did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionOutcome {
+    Applied,
+    /// The target moved on (or the caller never held this generation): the
+    /// row is untouched. The caller drops its result; nothing it computed
+    /// reaches the publisher, which reads only committed state.
+    RefusedStale {
+        current_generation: i64,
+    },
+    /// The row already left every predecessor of `next`: history stays.
+    RefusedState {
+        current: TargetDeployStatus,
+    },
+}
+
+impl TransitionOutcome {
+    // REMAINDER (Delivery): outcome predicate for the activation publisher.
+    #[allow(dead_code)]
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied)
+    }
+}
+
+/// Record one pipeline step's completion. The caller passes the generation it
+/// started under; anything behind the target's `current_generation` is
+/// refused before the transition table is even consulted. A migration failure
+/// lands here with `next = Failed`: the deployment row closes while the
+/// target's `serving_sha` stays exactly where it was (old route, or NULL on
+/// a first deploy — never the failed SHA).
+pub async fn transition(
+    pool: &SqlitePool,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+    next: TargetDeployStatus,
+    error: Option<&str>,
+) -> sqlx::Result<TransitionOutcome> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = transition_inner(
+        tx.conn(),
+        target_id,
+        deployment_id,
+        expected_generation,
+        next,
+        error,
+    )
+    .await;
+    finish(tx, outcome).await
+}
+
+async fn transition_inner(
+    conn: &mut Conn<'_>,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+    next: TargetDeployStatus,
+    error: Option<&str>,
+) -> sqlx::Result<TransitionOutcome> {
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT current_generation FROM deployment_target WHERE id = ?")
+            .bind(target_id)
+            .fetch_optional(&mut **conn)
+            .await?;
+    let current = current.ok_or(sqlx::Error::RowNotFound)?;
+    if expected_generation != current {
+        return Ok(TransitionOutcome::RefusedStale {
+            current_generation: current,
+        });
+    }
+    let deployment: Option<TargetDeployment> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment WHERE id = ? AND target_id = ?"
+    )))
+    .bind(deployment_id)
+    .bind(target_id)
+    .fetch_optional(&mut **conn)
+    .await?;
+    let deployment = deployment.ok_or(sqlx::Error::RowNotFound)?;
+    if deployment.generation != expected_generation {
+        return Ok(TransitionOutcome::RefusedStale {
+            current_generation: current,
+        });
+    }
+    if !next.predecessors().contains(&deployment.status) {
+        return Ok(TransitionOutcome::RefusedState {
+            current: deployment.status,
+        });
+    }
+    let predecessors: Vec<&str> = next.predecessors().iter().map(|s| s.as_str()).collect();
+    let placeholders = predecessors
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut writer = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE target_deployment SET status = ?, error = ?, updated_at = ? \
+         WHERE id = ? AND status IN ({placeholders})"
+    )))
+    .bind(next)
+    .bind(error)
+    .bind(now_iso())
+    .bind(deployment_id);
+    for predecessor in predecessors {
+        writer = writer.bind(predecessor);
+    }
+    let updated = writer.execute(&mut **conn).await?.rows_affected();
+    if updated != 1 {
+        // Lost a race with another writer between the read and the update:
+        // report the row as found, never overwrite the winner.
+        let current_row: TargetDeployment = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DEPLOYMENT_COLS} FROM target_deployment WHERE id = ?"
+        )))
+        .bind(deployment_id)
+        .fetch_one(&mut **conn)
+        .await?;
+        return Ok(TransitionOutcome::RefusedState {
+            current: current_row.status,
+        });
+    }
+    Ok(TransitionOutcome::Applied)
+}
+
+/// What one route-flip attempt did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationOutcome {
+    /// `serving_sha` / `serving_deployment_id` now name `sha`, and the
+    /// previously serving row (if any) is `Superseded` — one transaction.
+    /// The single publisher picks this up from [`routable_state`].
+    Applied {
+        sha: String,
+    },
+    /// Stale generation or a row that already left `Activating`: no row
+    /// changed, so the publisher's next [`routable_state`] read is
+    /// unaffected.
+    RefusedStale {
+        current_generation: i64,
+    },
+    RefusedState {
+        current: TargetDeployStatus,
+    },
+}
+
+impl ActivationOutcome {
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied { .. })
+    }
+}
+
+/// Flip the route to a deployment that finished `Migrating`. Generation and
+/// row state are re-checked inside the transaction, and the previous serving
+/// row is superseded in the same commit, so two racing activations cannot
+/// both read "current".
+pub async fn try_activate(
+    pool: &SqlitePool,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+) -> sqlx::Result<ActivationOutcome> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome =
+        try_activate_inner(tx.conn(), target_id, deployment_id, expected_generation).await;
+    finish(tx, outcome).await
+}
+
+/// Flip the route to a deployment that finished `Migrating`. Generation and
+/// row state are re-checked inside the transaction, and the previous serving
+/// row is superseded in the same commit, so two racing activations cannot
+/// both read "current". The serving pointer persisted here is the desired
+/// edge state: the single publisher reads [`routable_state`] and enforces
+/// the generation at push time — a `Refused` outcome changes no committed
+/// state, so there is nothing for the publisher to pick up.
+async fn try_activate_inner(
+    conn: &mut Conn<'_>,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+) -> sqlx::Result<ActivationOutcome> {
+    let target: Option<DeploymentTarget> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
+    )))
+    .bind(target_id)
+    .fetch_optional(&mut **conn)
+    .await?;
+    let target = target.ok_or(sqlx::Error::RowNotFound)?;
+    if expected_generation != target.current_generation {
+        return Ok(ActivationOutcome::RefusedStale {
+            current_generation: target.current_generation,
+        });
+    }
+    let deployment: Option<TargetDeployment> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment WHERE id = ? AND target_id = ?"
+    )))
+    .bind(deployment_id)
+    .bind(target_id)
+    .fetch_optional(&mut **conn)
+    .await?;
+    let deployment = deployment.ok_or(sqlx::Error::RowNotFound)?;
+    if deployment.generation != expected_generation {
+        return Ok(ActivationOutcome::RefusedStale {
+            current_generation: target.current_generation,
+        });
+    }
+    if deployment.status == TargetDeployStatus::Serving
+        && target.serving_deployment_id.as_deref() == Some(deployment_id)
+    {
+        // Retry after a publish crash: the pointer already names this row.
+        return Ok(ActivationOutcome::Applied {
+            sha: deployment.sha,
+        });
+    }
+    if deployment.status != TargetDeployStatus::Activating {
+        return Ok(ActivationOutcome::RefusedState {
+            current: deployment.status,
+        });
+    }
+    let now = now_iso();
+    sqlx::query(
+        "UPDATE target_deployment SET status = 'superseded', updated_at = ? \
+         WHERE target_id = ? AND status = 'serving' AND id != ?",
+    )
+    .bind(&now)
+    .bind(target_id)
+    .bind(deployment_id)
+    .execute(&mut **conn)
+    .await?;
+    let flipped = sqlx::query(
+        "UPDATE target_deployment SET status = 'serving', updated_at = ? \
+         WHERE id = ? AND status = 'activating'",
+    )
+    .bind(&now)
+    .bind(deployment_id)
+    .execute(&mut **conn)
+    .await?
+    .rows_affected();
+    if flipped != 1 {
+        let current_row: TargetDeployment = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DEPLOYMENT_COLS} FROM target_deployment WHERE id = ?"
+        )))
+        .bind(deployment_id)
+        .fetch_one(&mut **conn)
+        .await?;
+        return Ok(ActivationOutcome::RefusedState {
+            current: current_row.status,
+        });
+    }
+    sqlx::query(
+        "UPDATE deployment_target SET serving_sha = ?, serving_deployment_id = ?, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(&deployment.sha)
+    .bind(deployment_id)
+    .bind(&now)
+    .bind(target_id)
+    .execute(&mut **conn)
+    .await?;
+    Ok(ActivationOutcome::Applied {
+        sha: deployment.sha,
+    })
+}
+
+/// The committed serving state the single edge publisher reads. `serving_sha`
+/// names the SHA to route; `serving_generation` is the generation that put
+/// it there, so the publisher can refuse to push anything behind what the
+/// edge already serves — the generation is enforced at push time, never by a
+/// deployment-captured closure (a closure committed at generation N could
+/// otherwise push after generation N+1 already activated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+// REMAINDER (Delivery): the edge publisher's read handoff; owned by the
+// activation-publisher wiring.
+#[allow(dead_code)]
+pub struct RoutableState {
+    pub target_id: String,
+    pub current_generation: i64,
+    pub serving_sha: Option<String>,
+    pub serving_deployment_id: Option<String>,
+    pub serving_generation: Option<i64>,
+}
+
+/// Read the target's committed serving pointer plus the generation that
+/// produced it, in one query. This is the only handoff to route
+/// publication: the existing single publisher (owning `host/edge_table`)
+/// polls or subscribes to this and pushes exactly what it names — or
+/// serializes its push with these target transitions. A `Refused`
+/// activation or transition changes no row here, so there is nothing for
+/// the publisher to pick up.
+// REMAINDER (Delivery): the edge publisher's read handoff; owned by the
+// activation-publisher wiring.
+#[allow(dead_code)]
+pub async fn routable_state(
+    pool: &SqlitePool,
+    target_id: &str,
+) -> sqlx::Result<Option<RoutableState>> {
+    type RoutableRow = (i64, Option<String>, Option<String>, Option<i64>);
+    let row: Option<RoutableRow> = sqlx::query_as(
+        "SELECT t.current_generation, t.serving_sha, t.serving_deployment_id, d.generation \
+         FROM deployment_target t LEFT JOIN target_deployment d \
+         ON d.id = t.serving_deployment_id \
+         WHERE t.id = ?",
+    )
+    .bind(target_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(current_generation, serving_sha, serving_deployment_id, serving_generation)| {
+            RoutableState {
+                target_id: target_id.to_string(),
+                current_generation,
+                serving_sha,
+                serving_deployment_id,
+                serving_generation,
+            }
+        },
+    ))
+}
+
+/// What one operator pin did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinRecord {
+    /// A live serving row was closed to `Stopped` alongside the pin (the
+    /// host adapter must unroute on this signal; this module flips no edge
+    /// itself).
+    pub stopped_serving: bool,
+}
+
+/// Record an operator stop or rollback: pin the rejected tip and close the
+/// serving row, atomically. Reconciliation must not redeploy `sha` until
+/// [`resume_target`] or a newer upstream SHA.
+pub async fn record_pin(
+    pool: &SqlitePool,
+    target_id: &str,
+    reason: PinReason,
+    sha: &str,
+) -> sqlx::Result<PinRecord> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = record_pin_inner(tx.conn(), target_id, reason, sha).await;
+    finish(tx, outcome).await
+}
+
+async fn record_pin_inner(
+    conn: &mut Conn<'_>,
+    target_id: &str,
+    reason: PinReason,
+    sha: &str,
+) -> sqlx::Result<PinRecord> {
+    let now = now_iso();
+    let pinned = sqlx::query(
+        "UPDATE deployment_target SET pinned_sha = ?, pinned_reason = ?, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(sha)
+    .bind(reason)
+    .bind(&now)
+    .bind(target_id)
+    .execute(&mut **conn)
+    .await?
+    .rows_affected();
+    if pinned != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    let stopped = sqlx::query(
+        "UPDATE target_deployment SET status = 'stopped', updated_at = ? \
+         WHERE target_id = ? AND status = 'serving'",
+    )
+    .bind(&now)
+    .bind(target_id)
+    .execute(&mut **conn)
+    .await?
+    .rows_affected();
+    Ok(PinRecord {
+        stopped_serving: stopped > 0,
+    })
+}
+
+/// the pinned SHA again; without this (and without a newer upstream SHA) the
+/// pinned tip stays refused.
+// REMAINDER (Delivery): operator-resume path; owned by the reconciler-loop
+// wiring (resume clears the pin the loop otherwise enforces).
+#[allow(dead_code)]
+pub async fn resume_target(pool: &SqlitePool, target_id: &str) -> sqlx::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE deployment_target SET pinned_sha = NULL, pinned_reason = NULL, updated_at = ? \
+         WHERE id = ? AND pinned_sha IS NOT NULL",
+    )
+    .bind(now_iso())
+    .bind(target_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::status::TargetDeployStatus;
+    use super::*;
+
+    async fn memory_pool() -> SqlitePool {
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("connect");
+        apply_schema(&pool).await.expect("targets schema");
+        pool
+    }
+
+    async fn seed_app(pool: &SqlitePool, id: &str) {
+        let cfg = crate::config::config_for_tests();
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, user_id, status, subdomain, git_prefix, fleet_bucket, \
+             listen_port, internal_port, desired_state, created_at, updated_at) \
+             VALUES (?, ?, ?, 'local', 'running', ?, ?, ?, 30000, 30001, 'running', \
+             '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .bind(format!("{id}.{}", cfg.base_domain))
+        .bind(format!("git/{id}/"))
+        .bind(format!("s3://{}/fleets/{id}", cfg.s3_bucket))
+        .execute(pool)
+        .await
+        .expect("seed app");
+    }
+
+    async fn drive_to_activating(
+        pool: &SqlitePool,
+        target_id: &str,
+        deployment_id: &str,
+        generation: i64,
+    ) {
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            let outcome = transition(pool, target_id, deployment_id, generation, next, None)
+                .await
+                .expect("step");
+            assert_eq!(outcome, TransitionOutcome::Applied, "{next:?} must apply");
+        }
+    }
+
+    /// One production target per app, one row per preview ref: concurrent
+    /// ensures converge, and a production row can never share its ref.
+    #[tokio::test]
+    async fn targets_are_unique_per_scope() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "scope").await;
+        let first = ensure_production_target(&pool, "scope")
+            .await
+            .expect("prod");
+        let second = ensure_production_target(&pool, "scope")
+            .await
+            .expect("prod again");
+        assert_eq!(
+            first.id, second.id,
+            "production ensure converges on one row"
+        );
+        let preview = ensure_preview_target(&pool, "scope", "refs/heads/feature")
+            .await
+            .expect("preview");
+        assert_ne!(preview.id, first.id);
+        let preview_again = ensure_preview_target(&pool, "scope", "refs/heads/feature")
+            .await
+            .expect("preview again");
+        assert_eq!(preview.id, preview_again.id);
+        let other = ensure_preview_target(&pool, "scope", "refs/heads/other")
+            .await
+            .expect("other ref");
+        assert_ne!(other.id, preview.id);
+    }
+
+    /// `desired_sha` moves on advance; `serving_sha` moves only on guarded
+    /// activation. Between the two the columns name different SHAs.
+    #[tokio::test]
+    async fn desired_and_serving_stay_distinct_until_activation() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "distinct").await;
+        let target = ensure_production_target(&pool, "distinct")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance")
+        else {
+            panic!("first advance must allocate a generation");
+        };
+        let mid = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(mid.desired_sha.as_deref(), Some("aaa"));
+        assert_eq!(mid.serving_sha, None, "nothing serves before activation");
+        drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
+        let outcome = try_activate(&pool, &target.id, &deployment_id, generation)
+            .await
+            .expect("activate");
+        assert_eq!(
+            outcome,
+            ActivationOutcome::Applied {
+                sha: "aaa".to_string()
+            }
+        );
+        let AdvanceOutcome::Advanced {
+            generation: next_generation,
+            ..
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("newer SHA must allocate a generation");
+        };
+        assert_eq!(next_generation, generation + 1);
+        let held = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(held.desired_sha.as_deref(), Some("bbb"));
+        assert_eq!(
+            held.serving_sha.as_deref(),
+            Some("aaa"),
+            "the old route serves until the new SHA activates"
+        );
+    }
+
+    /// A stale generation cannot complete a step or flip the route: the
+    /// refusal changes no committed state, so the single publisher reading
+    /// [`routable_state`] still sees the previous generation — and only a
+    /// fresh activation moves it.
+    #[tokio::test]
+    async fn stale_generation_leaves_committed_state_untouched() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "stale").await;
+        let target = ensure_production_target(&pool, "stale")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation: old_generation,
+            deployment_id: old_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        let AdvanceOutcome::Advanced {
+            generation: new_generation,
+            deployment_id: new_id,
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("newer SHA must allocate");
+        };
+        assert_eq!(new_generation, old_generation + 1);
+        let stale_step = transition(
+            &pool,
+            &target.id,
+            &old_id,
+            old_generation,
+            TargetDeployStatus::Building,
+            None,
+        )
+        .await
+        .expect("stale step");
+        assert_eq!(
+            stale_step,
+            TransitionOutcome::RefusedStale {
+                current_generation: new_generation
+            }
+        );
+        let stale_row = get_deployment(&pool, &old_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            stale_row.status,
+            TargetDeployStatus::Superseded,
+            "the newer advance already coalesced the old queued row"
+        );
+        // The stale activation is refused and persists nothing: the
+        // publisher's read still names no serving SHA at generation 2.
+        let outcome = try_activate(&pool, &target.id, &old_id, old_generation)
+            .await
+            .expect("stale activate");
+        assert!(matches!(outcome, ActivationOutcome::RefusedStale { .. }));
+        let before = routable_state(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(before.serving_sha, None);
+        assert_eq!(before.current_generation, new_generation);
+        // The current generation activates, and the committed state — the
+        // only thing the publisher reads — moves exactly once, to it.
+        drive_to_activating(&pool, &target.id, &new_id, new_generation).await;
+        assert!(try_activate(&pool, &target.id, &new_id, new_generation)
+            .await
+            .expect("activate")
+            .is_applied());
+        let after = routable_state(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(after.serving_sha.as_deref(), Some("bbb"));
+        assert_eq!(after.serving_generation, Some(new_generation));
+        assert_eq!(
+            after.serving_deployment_id.as_deref(),
+            Some(new_id.as_str())
+        );
+    }
+
+    /// A failed migration closes the attempt row while the serving pointer
+    /// stays exactly where it was: old route on a redeploy, NULL (unrouted,
+    /// never live) on a first deploy.
+    #[tokio::test]
+    async fn failed_migration_leaves_serving_state_unresolved() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "migfail").await;
+        let target = ensure_production_target(&pool, "migfail")
+            .await
+            .expect("prod");
+        // First deploy fails in Migrating: the target stays unrouted.
+        let AdvanceOutcome::Advanced {
+            generation: first_generation,
+            deployment_id: first_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+        ] {
+            assert_eq!(
+                transition(&pool, &target.id, &first_id, first_generation, next, None)
+                    .await
+                    .expect("step"),
+                TransitionOutcome::Applied
+            );
+        }
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &first_id,
+                first_generation,
+                TargetDeployStatus::Failed,
+                Some("migration boom")
+            )
+            .await
+            .expect("fail"),
+            TransitionOutcome::Applied
+        );
+        let unrouted = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            unrouted.serving_sha, None,
+            "a failed first deploy is never live"
+        );
+        assert_eq!(unrouted.desired_sha.as_deref(), Some("aaa"));
+        // A later SHA serves; the next attempt's failed migration keeps the
+        // old route instead of clearing it.
+        let AdvanceOutcome::Advanced {
+            generation: second_generation,
+            deployment_id: second_id,
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("newer SHA must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &second_id, second_generation).await;
+        assert!(
+            try_activate(&pool, &target.id, &second_id, second_generation)
+                .await
+                .expect("activate bbb")
+                .is_applied()
+        );
+        let AdvanceOutcome::Advanced {
+            generation: third_generation,
+            deployment_id: third_id,
+        } = advance_desired(&pool, &target.id, "ccc", TargetIntent::Deploy)
+            .await
+            .expect("advance ccc")
+        else {
+            panic!("newer SHA must allocate");
+        };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+        ] {
+            assert_eq!(
+                transition(&pool, &target.id, &third_id, third_generation, next, None)
+                    .await
+                    .expect("step"),
+                TransitionOutcome::Applied
+            );
+        }
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &third_id,
+                third_generation,
+                TargetDeployStatus::Failed,
+                Some("migration boom")
+            )
+            .await
+            .expect("fail ccc"),
+            TransitionOutcome::Applied
+        );
+        let kept = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            kept.serving_sha.as_deref(),
+            Some("bbb"),
+            "a failed migration never moves the serving pointer"
+        );
+    }
+
+    /// The pinned tip stays refused across repeated observations; only an
+    /// explicit resume or a genuinely new SHA advances the target again.
+    #[tokio::test]
+    async fn pinned_tip_blocks_same_sha_until_resume_or_new_sha() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "pin").await;
+        let target = ensure_production_target(&pool, "pin").await.expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
+        assert!(try_activate(&pool, &target.id, &deployment_id, generation)
+            .await
+            .expect("activate")
+            .is_applied());
+        let pin = record_pin(&pool, &target.id, PinReason::Stop, "aaa")
+            .await
+            .expect("pin");
+        assert!(pin.stopped_serving, "pinning closes the live serving row");
+        // The reconciler re-observes the same tip: refused, no new row.
+        assert_eq!(
+            advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+                .await
+                .expect("repeat tip"),
+            AdvanceOutcome::RefusedPinned {
+                pinned_sha: Some("aaa".to_string())
+            }
+        );
+        // A genuinely new SHA supersedes the pin and advances.
+        let AdvanceOutcome::Advanced {
+            generation: bbb_generation,
+            deployment_id: bbb_id,
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("new sha")
+        else {
+            panic!("new upstream SHA advances past the pin");
+        };
+        let unpinned = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(unpinned.pinned_sha, None);
+        // Same story the other way: pin again, resume explicitly, then the
+        // still-queued attempt for that SHA proceeds instead of duplicating.
+        record_pin(&pool, &target.id, PinReason::Rollback, "bbb")
+            .await
+            .expect("re-pin");
+        assert_eq!(
+            advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+                .await
+                .expect("repeat pinned"),
+            AdvanceOutcome::RefusedPinned {
+                pinned_sha: Some("bbb".to_string())
+            }
+        );
+        assert!(resume_target(&pool, &target.id).await.expect("resume"));
+        assert!(
+            !resume_target(&pool, &target.id)
+                .await
+                .expect("resume again"),
+            "resume with no pin is a no-op"
+        );
+        assert_eq!(
+            advance_desired(&pool, &target.id, "bbb", TargetIntent::Resume)
+                .await
+                .expect("after resume"),
+            AdvanceOutcome::CoalescedSameSha {
+                generation: bbb_generation
+            },
+            "resume unblocks the queued attempt instead of forking a second one"
+        );
+        drive_to_activating(&pool, &target.id, &bbb_id, bbb_generation).await;
+        assert!(try_activate(&pool, &target.id, &bbb_id, bbb_generation)
+            .await
+            .expect("activate bbb")
+            .is_applied());
+    }
+
+    /// A rollback advances to an older SHA while the rejected tip is still
+    /// upstream: the pin must survive the rollback's own advance, or the
+    /// next reconcile pass would redeploy the rejected tip.
+    #[tokio::test]
+    async fn rollback_advance_keeps_the_pin() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "rbpin").await;
+        let target = ensure_production_target(&pool, "rbpin")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced { generation: g1, .. } =
+            advance_desired(&pool, &target.id, "bad", TargetIntent::Deploy)
+                .await
+                .expect("deploy bad")
+        else {
+            panic!("first advance must allocate");
+        };
+        record_pin(&pool, &target.id, PinReason::Rollback, "bad")
+            .await
+            .expect("pin bad");
+        // The rollback's own advance to the older SHA keeps the pin.
+        let AdvanceOutcome::Advanced {
+            generation: g2,
+            deployment_id: rb_id,
+        } = advance_desired(&pool, &target.id, "good", TargetIntent::Rollback)
+            .await
+            .expect("rollback advance")
+        else {
+            panic!("rollback advance must allocate");
+        };
+        assert!(g2 > g1, "rollback moves the generation forward");
+        let target = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(target.pinned_sha.as_deref(), Some("bad"));
+        // The rejected tip stays refused.
+        assert!(matches!(
+            advance_desired(&pool, &target.id, "bad", TargetIntent::Deploy)
+                .await
+                .expect("repeat bad"),
+            AdvanceOutcome::RefusedPinned { .. }
+        ));
+        // The coalesce helper finds the rollback's live row for its owner
+        // while nothing newer superseded it.
+        let open = open_deployment(&pool, &target.id, g2)
+            .await
+            .expect("open")
+            .expect("row");
+        assert_eq!(open.id, rb_id);
+        // A genuinely new SHA clears the pin and supersedes the rollback's
+        // queued row, like every older queued attempt.
+        assert!(matches!(
+            advance_desired(&pool, &target.id, "new", TargetIntent::Deploy)
+                .await
+                .expect("new sha"),
+            AdvanceOutcome::Advanced { .. }
+        ));
+        let target = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(target.pinned_sha, None);
+        assert!(open_deployment(&pool, &target.id, g2)
+            .await
+            .expect("superseded")
+            .is_none());
+        assert!(open_deployment(&pool, &target.id, g2 + 99)
+            .await
+            .expect("missing")
+            .is_none());
+    }
+
+    /// Queued rows coalesce forward: only the newest SHA keeps a live queue
+    /// entry; in-flight rows are fenced by generation instead of rewritten.
+    #[tokio::test]
+    async fn newer_queued_coalesces_older_queued() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "coalesce").await;
+        let target = ensure_production_target(&pool, "coalesce")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            deployment_id: first_id,
+            ..
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        // Same SHA re-observed while queued: no new generation, no new row.
+        assert!(matches!(
+            advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+                .await
+                .expect("repeat"),
+            AdvanceOutcome::CoalescedSameSha { .. }
+        ));
+        let AdvanceOutcome::Advanced {
+            generation: second_generation,
+            deployment_id: second_id,
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("newer SHA must allocate");
+        };
+        let first = get_deployment(&pool, &first_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(first.status, TargetDeployStatus::Superseded);
+        let second = get_deployment(&pool, &second_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(second.status, TargetDeployStatus::Queued);
+        assert_eq!(second.generation, second_generation);
+    }
+
+    /// Parallel advances serialize under `BEGIN IMMEDIATE`: every distinct
+    /// SHA allocates exactly one generation, with no gaps, dupes, or
+    /// `database is locked` errors. (DEFERRED transactions let concurrent
+    /// read-then-write transactions collide on the lock upgrade under WAL.)
+    #[tokio::test]
+    async fn concurrent_advances_serialize_without_busy_errors() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "parallel").await;
+        let target = ensure_production_target(&pool, "parallel")
+            .await
+            .expect("prod");
+        let base = target.current_generation;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..4 {
+            let pool = pool.clone();
+            let target_id = target.id.clone();
+            let barrier = barrier.clone();
+            set.spawn(async move {
+                barrier.wait().await;
+                advance_desired(
+                    &pool,
+                    &target_id,
+                    &format!("sha{}", i),
+                    TargetIntent::Deploy,
+                )
+                .await
+            });
+        }
+        let mut generations = Vec::new();
+        while let Some(outcome) = set.join_next().await {
+            match outcome.expect("task").expect("advance") {
+                AdvanceOutcome::Advanced { generation, .. } => generations.push(generation),
+                other => panic!("distinct SHAs must all advance, got {other:?}"),
+            }
+        }
+        generations.sort_unstable();
+        assert_eq!(
+            generations,
+            vec![base + 1, base + 2, base + 3, base + 4],
+            "concurrent advances allocate contiguous generations"
+        );
+    }
+
+    /// An advance racing a pin stays consistent either way: both writers
+    /// serialize (no lock errors), the generation bumps exactly once, and
+    /// the final row is one of the two legal orders — never a torn mix.
+    #[tokio::test]
+    async fn concurrent_advance_and_pin_stay_consistent() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "race-pin").await;
+        let target = ensure_production_target(&pool, "race-pin")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
+        assert!(try_activate(&pool, &target.id, &deployment_id, generation)
+            .await
+            .expect("activate")
+            .is_applied());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let adv_pool = pool.clone();
+        let adv_id = target.id.clone();
+        let adv_barrier = barrier.clone();
+        let advancing = tokio::spawn(async move {
+            adv_barrier.wait().await;
+            advance_desired(&adv_pool, &adv_id, "bbb", TargetIntent::Deploy).await
+        });
+        let pin_pool = pool.clone();
+        let pin_id = target.id.clone();
+        let pin_barrier = barrier.clone();
+        let pinning = tokio::spawn(async move {
+            pin_barrier.wait().await;
+            record_pin(&pin_pool, &pin_id, PinReason::Stop, "aaa").await
+        });
+        let advanced = advancing.await.expect("task").expect("advance");
+        assert!(advanced.is_applied(), "bbb differs from the pinned tip");
+        let pin = pinning.await.expect("task").expect("pin");
+        assert!(
+            pin.stopped_serving,
+            "the serving row was live in both orders"
+        );
+        let settled = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(settled.current_generation, generation + 1);
+        assert_eq!(settled.desired_sha.as_deref(), Some("bbb"));
+        assert_eq!(settled.serving_sha.as_deref(), Some("aaa"));
+        assert!(
+            matches!(settled.pinned_sha.as_deref(), None | Some("aaa")),
+            "the pin either landed after the advance or was superseded by it"
+        );
+        let serving = get_deployment(&pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(serving.status, TargetDeployStatus::Stopped);
+    }
+
+    /// Cancelling out of `Activating` is refused: the route flip may already
+    /// be committed, so the race resolves through activation, not cancel.
+    /// Terminal rows never move again.
+    #[tokio::test]
+    async fn activation_race_and_terminal_rows_hold() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "race").await;
+        let target = ensure_production_target(&pool, "race").await.expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance")
+        else {
+            panic!("first advance must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &deployment_id,
+                generation,
+                TargetDeployStatus::Cancelled,
+                Some("operator cancel")
+            )
+            .await
+            .expect("cancel activating"),
+            TransitionOutcome::RefusedState {
+                current: TargetDeployStatus::Activating
+            }
+        );
+        assert!(try_activate(&pool, &target.id, &deployment_id, generation)
+            .await
+            .expect("activate")
+            .is_applied());
+        // A terminal row refuses every later write, including its own story.
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &deployment_id,
+                generation,
+                TargetDeployStatus::Failed,
+                Some("late error")
+            )
+            .await
+            .expect("late failed write"),
+            TransitionOutcome::RefusedState {
+                current: TargetDeployStatus::Serving
+            }
+        );
+        let row = get_deployment(&pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.status, TargetDeployStatus::Serving);
+    }
+}

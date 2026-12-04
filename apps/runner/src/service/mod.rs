@@ -18,7 +18,6 @@ pub mod git;
 pub mod github_sync;
 pub mod limits;
 pub mod observe;
-pub mod prs;
 pub mod source;
 pub mod storage;
 pub mod telemetry;

@@ -137,9 +137,6 @@ pub async fn branch_create(
     forge::publish_ref(state, &app, name, None, Some(&sha))
         .await
         .map_err(forge_error)?;
-    if let Err(e) = crate::host::prs::on_branch_moved(state, &app.id, name, &sha).await {
-        tracing::warn!(error = %format!("{e:#}"), "pr head sync");
-    }
     forge::refs(&bare, app.last_deploy_sha.as_deref())
         .await
         .map_err(forge_error)?
@@ -455,7 +452,7 @@ mod tests {
             &h.state,
             &h.app.id,
             "refs/heads/refs/previews/x",
-            Some("push"),
+            Some("admin"),
         )
         .await
         .err()

@@ -1208,30 +1208,7 @@ async fn caller_refs_refuse_hidden_preview_refs() {
     // the accepted forms are covered by the forge tests, whose S3 stub can
     // store the manifest the publish writes).
 
-    // PR head/base: only a branch name, never a raw ref (or the bare spelling
-    // git DWIMs into the hidden namespace).
     let actor = json!({ "userId": "user_1", "name": "Ada" });
-    for head in [preview, bare_preview] {
-        let (status, body) = h
-            .rest(
-                "POST",
-                &format!("/v1/apps/{}/pull_requests", app.id),
-                Some(json!({ "actor": actor, "title": "t", "base": "main", "head": head })),
-            )
-            .await;
-        assert!(status.is_client_error(), "pr create: {status} {body}");
-        assert!(body.to_string().contains("invalid branch name"), "{body}");
-    }
-    // A plain branch still gets past the name check (it has nothing to review).
-    let (status, body) = h
-        .rest(
-            "POST",
-            &format!("/v1/apps/{}/pull_requests", app.id),
-            Some(json!({ "actor": actor, "title": "t", "base": "main", "head": "feature" })),
-        )
-        .await;
-    assert!(status.is_client_error(), "pr create: {status} {body}");
-    assert!(body.to_string().contains("no commits"), "{body}");
 
     // Web commit: `fromSha` and `expectedTip` are caller refs too.
     let files = json!([{ "path": "src/new.ts", "content": "export {};\n" }]);
@@ -1338,7 +1315,7 @@ async fn branch_deploy_resolves_that_branchs_tip() {
     assert_ne!(main_sha, feature_sha);
 
     let prepared =
-        crate::service::deploys::prepare_branch_deploy(&h.state, &app.id, "feature", Some("push"))
+        crate::service::deploys::prepare_branch_deploy(&h.state, &app.id, "feature", Some("admin"))
             .await
             .expect("prepare branch deploy");
     assert_eq!(prepared.sha, feature_sha, "the branch tip, not main's");
@@ -1367,10 +1344,14 @@ async fn branch_deploy_resolves_that_branchs_tip() {
         ],
     )
     .await;
-    let dated =
-        crate::service::deploys::prepare_branch_deploy(&h.state, &app.id, "20240101", Some("push"))
-            .await
-            .expect("a hex-looking branch name deploys");
+    let dated = crate::service::deploys::prepare_branch_deploy(
+        &h.state,
+        &app.id,
+        "20240101",
+        Some("admin"),
+    )
+    .await
+    .expect("a hex-looking branch name deploys");
     assert_eq!(dated.sha, feature_sha);
 
     // The branch deploy lands: a rollback to its sha must read the branch's own
@@ -1455,25 +1436,19 @@ async fn branch_deploy_resolves_that_branchs_tip() {
             .await;
     assert!(forbidden.is_err(), "deploying a branch needs push");
 
-    // Branch protection is the admin's policy, so a push member cannot deploy
-    // a branch around it; an admin keeps the override.
-    crate::db::prs::set_branch_rules(&h.state.pool, &app.id, true, 0)
-        .await
-        .expect("branch rules");
+    // Native branch rules are deleted: a push member cannot deploy a branch
+    // around GitHub review (default-deny); an admin keeps the override.
     let protected =
         crate::service::deploys::prepare_branch_deploy(&h.state, &app.id, "feature", Some("push"))
             .await;
     assert!(
         protected.is_err(),
-        "a push member must open a pull request under branch protection"
+        "a push member must open a pull request instead of deploying a branch"
     );
     let admin =
         crate::service::deploys::prepare_branch_deploy(&h.state, &app.id, "feature", Some("admin"))
             .await;
-    assert!(
-        admin.is_ok(),
-        "an admin may deploy a branch under protection"
-    );
+    assert!(admin.is_ok(), "an admin may deploy a branch");
 
     h.finish().await;
 }

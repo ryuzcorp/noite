@@ -395,17 +395,13 @@ pub(crate) async fn sync_with(
     if let Some(path) = &source.path {
         import::import_path(path).map_err(ApiError::bad)?;
     }
-    // `require_pr` keeps the push role off `main`, exactly like a browser
-    // commit: a sync writes a commit there, so it needs the same admin gate.
+    // Native branch rules are deleted (SPEC-V2 §2: GitHub owns review
+    // policy). A sync writes a commit to `main`, exactly like a browser
+    // commit, so it keeps the admin gate unconditionally: default-deny.
     if body.role.as_deref() != Some("admin") {
-        let rules = crate::db::prs::branch_rules(&state.pool, &app.id)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        if rules.require_pr != 0 {
-            return Err(ApiError::conflict(
-                "refs/heads/main is protected; a sync needs an admin while pull requests are required",
-            ));
-        }
+        return Err(ApiError::conflict(
+            "refs/heads/main is protected; a sync needs an admin (open a pull request on GitHub for review)",
+        ));
     }
     // Short locked phase: make sure the mirrors exist, read the tip the
     // commit and the CAS below build on, and fail a stale confirmation fast
@@ -564,13 +560,6 @@ async fn sync_into(
     // Noite-commit count is measured from, so a sync never counts itself.
     if let Err(e) = crate::db::set_last_sync_sha(&state.pool, &app.id, &new_sha).await {
         tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "sync last-sync record");
-    }
-    // A sync is a head move like any other: keep open PRs pointing at the
-    // new sha (best-effort — the commit itself already landed).
-    if let Err(e) =
-        crate::host::prs::on_branch_moved(state, &app.id, forge::DEFAULT_BRANCH, &new_sha).await
-    {
-        tracing::warn!(error = %format!("{e:#}"), "pr head sync");
     }
     note(
         state,
@@ -818,7 +807,7 @@ mod tests {
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-changed", &upstream).await;
 
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         let GithubSyncOutcome::Synced(first) = first else {
@@ -833,7 +822,7 @@ mod tests {
 
         commit_all(&upstream, "v2", "two").await;
         let origin_v2 = git(&upstream, &["rev-parse", "HEAD"]).await;
-        let second = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let second = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("second sync");
         let GithubSyncOutcome::Synced(second) = second else {
@@ -889,14 +878,14 @@ mod tests {
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-clean", &upstream).await;
 
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         let GithubSyncOutcome::Synced(first) = first else {
             panic!("a fresh app always syncs, got {first:?}");
         };
         let mirror = mirror_of(&h.state, &app).await;
-        let again = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let again = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("second sync");
         let GithubSyncOutcome::UpToDate(again) = again else {
@@ -913,7 +902,7 @@ mod tests {
     async fn sync_refuses_an_app_that_was_not_imported() {
         let h = SyncHarness::new().await;
         let app = h.seed_app("sync-blank").await;
-        let err = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let err = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect_err("a blank app has no origin");
         assert!(matches!(err, ApiError::BadRequest(_)), "{err:?}");
@@ -941,7 +930,7 @@ mod tests {
         let h = SyncHarness::new().await;
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-race", &upstream).await;
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         let GithubSyncOutcome::Synced(first) = first else {
@@ -975,7 +964,7 @@ mod tests {
         let body = GithubSyncBody {
             expected_tip: Some(first.sha.clone()),
             confirm: true,
-            role: None,
+            role: Some("admin".to_string()),
         };
         let err = sync_with(&h.state, &app.id, &body, file_protocols())
             .await
@@ -999,7 +988,7 @@ mod tests {
         let h = SyncHarness::new().await;
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-confirm", &upstream).await;
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         assert!(matches!(first, GithubSyncOutcome::Synced(_)));
@@ -1028,7 +1017,7 @@ mod tests {
         let body = GithubSyncBody {
             expected_tip: None,
             confirm: false,
-            role: None,
+            role: Some("admin".to_string()),
         };
         let err = sync_with(&h.state, &app.id, &body, file_protocols())
             .await
@@ -1043,7 +1032,7 @@ mod tests {
         let mirror = mirror_of(&h.state, &app).await;
         assert_eq!(rev_list_count(&mirror, "refs/heads/main").await, 2);
 
-        let landed = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let landed = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("confirmed sync");
         let GithubSyncOutcome::Synced(landed) = landed else {
@@ -1060,10 +1049,8 @@ mod tests {
         let h = SyncHarness::new().await;
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-protected", &upstream).await;
-        crate::db::prs::set_branch_rules(&h.state.pool, &app.id, true, 1)
-            .await
-            .expect("protect main");
-
+        // Native branch rules are deleted: `main` is protected by default
+        // (GitHub owns review policy), so a push sync is refused outright.
         let err = sync_with(&h.state, &app.id, &confirm(Some("push")), file_protocols())
             .await
             .expect_err("push cannot sync a protected branch");
@@ -1100,7 +1087,7 @@ mod tests {
 
         // Sync, then move the origin without syncing: the local tip stays
         // behind while the reported origin tip follows the move.
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         let GithubSyncOutcome::Synced(first) = first else {
@@ -1128,7 +1115,7 @@ mod tests {
         let h = SyncHarness::new().await;
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-status-count", &upstream).await;
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         let GithubSyncOutcome::Synced(first) = first else {
@@ -1179,7 +1166,7 @@ mod tests {
         let h = SyncHarness::new().await;
         let upstream = fixture(&h.dir, "upstream", "v1").await;
         let app = seed_imported(&h, "sync-status-fresh", &upstream).await;
-        let first = sync_with(&h.state, &app.id, &confirm(None), file_protocols())
+        let first = sync_with(&h.state, &app.id, &confirm(Some("admin")), file_protocols())
             .await
             .expect("first sync");
         let GithubSyncOutcome::Synced(first) = first else {
@@ -1200,7 +1187,7 @@ mod tests {
             &GithubSyncBody {
                 expected_tip: None,
                 confirm: false,
-                role: None,
+                role: Some("admin".to_string()),
             },
             file_protocols(),
         )

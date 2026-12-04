@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::db::{self, EnvironmentRoute};
 use crate::host::edge;
+use crate::host::preview_auth;
 use crate::models::{App, AppDomain, AppLimit};
 
 fn is_zero(v: &u32) -> bool {
@@ -382,6 +383,13 @@ pub fn build_table(
                 continue;
             };
             let host = format!("{}.{}.{base}", env.label, app.slug).to_lowercase();
+            // Flat single-label preview hostname (SPEC-V2 §5.3), canonical
+            // for new previews: resolved by exact lookup, so a hyphenated
+            // slug can never collide with another target's hash. Carries the
+            // same route (including the members-only gate) as the legacy
+            // two-level host beside it.
+            let flat =
+                preview_auth::flat_preview_hostname(&app.slug, &env.app_id, &env.git_ref, &base);
             if edge::env_live(env) {
                 // A gate that admits an asleep environment wakes it, so a
                 // gated site needs no separate wake hop (and an
@@ -400,13 +408,9 @@ pub fn build_table(
                     ),
                 };
                 let ctx = AppRoutes { cfg, app, limits };
-                insert_app_route(
-                    &mut exact,
-                    &platform,
-                    host,
-                    fleet_route(&ctx, kind, up, rewrite, asleep, gated),
-                    "environment",
-                );
+                let route = fleet_route(&ctx, kind, up, rewrite, asleep, gated);
+                insert_app_route(&mut exact, &platform, host, route.clone(), "environment");
+                insert_app_route(&mut exact, &platform, flat, route, "environment-flat");
             } else {
                 let ctx = AppRoutes { cfg, app, limits };
                 insert_app_route(
@@ -700,6 +704,7 @@ mod tests {
             app_id: app.id.clone(),
             app_slug: app.slug.clone(),
             label: label.into(),
+            git_ref: format!("refs/heads/{label}"),
             listen_port: Some(20021),
             public: false,
             desired_state: DesiredState::Running,

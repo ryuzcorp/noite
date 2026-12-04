@@ -1,0 +1,283 @@
+//! Stateless MCP Streamable HTTP. Every call goes through the same grant and
+//! project reads as REST; initialization never establishes an authority.
+use axum::{
+    extract::{Extension, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{api_error::ApiError, authority::Access, replay_scenario::service as replay, AppState};
+
+use super::farol_projects::{self, PageRequest};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayArgs {
+    replay_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorInspectArgs {
+    project_id: String,
+    fingerprint: String,
+    #[serde(default)]
+    environment: Option<String>,
+    #[serde(default)]
+    replay_id: Option<String>,
+    #[serde(default)]
+    database: Option<String>,
+}
+
+const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeployArgs {
+    project_id: String,
+    deployment_id: String,
+}
+
+fn tools() -> Value {
+    let project = json!({
+        "type": "object", "required": ["projectId"],
+        "properties": {"projectId": {"type": "string"}}, "additionalProperties": false,
+    });
+    let deployment = json!({
+        "type": "object", "required": ["projectId", "deploymentId"],
+        "properties": {"projectId": {"type": "string"}, "deploymentId": {"type": "string"}},
+        "additionalProperties": false,
+    });
+    let replay_id = json!({
+        "type": "object", "required": ["replayId"],
+        "properties": {"replayId": {"type": "string"}}, "additionalProperties": false,
+    });
+    json!([
+        { "name": "list_projects", "description": "List projects visible to this grant.",
+          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "cursor": {"type": "string"}}, "additionalProperties": false},
+          "annotations": {"readOnlyHint": true} },
+        { "name": "get_project", "description": "Read a project's current serving status.",
+          "inputSchema": project, "annotations": {"readOnlyHint": true} },
+        { "name": "deploy_status", "description": "Read the result of a specific deployment attempt.",
+          "inputSchema": deployment, "annotations": {"readOnlyHint": true} },
+        { "name": "deploy_log", "description": "Read a specific deployment attempt's build log.",
+          "inputSchema": deployment, "annotations": {"readOnlyHint": true} },
+        { "name": "replay_run", "description": "Queue a Replay comparison of two pinned SHAs under one scenario.",
+          "inputSchema": {"type": "object", "required": ["projectId", "baseSha", "headSha", "scenario"],
+            "properties": {"projectId": {"type": "string"}, "baseSha": {"type": "string"}, "headSha": {"type": "string"},
+              "scenario": {"type": "string"}, "fixtures": {"type": "object"}, "env": {"type": "object"}},
+            "additionalProperties": false} },
+        { "name": "replay_status", "description": "Read one Replay run's lifecycle and pins.",
+          "inputSchema": replay_id.clone(), "annotations": {"readOnlyHint": true} },
+        { "name": "replay_diff", "description": "Read one Replay run's redacted semantic diff.",
+          "inputSchema": replay_id, "annotations": {"readOnlyHint": true} },
+        { "name": "error_inspect_for_replay", "description": "Bundle a captured error (trace, route, serving SHA, D1 schema) for Replay scenario authoring. Never carries PII or auth headers.",
+          "inputSchema": {"type": "object", "required": ["projectId", "fingerprint"],
+            "properties": {"projectId": {"type": "string"}, "fingerprint": {"type": "string"},
+              "environment": {"type": "string"}, "replayId": {"type": "string"}, "database": {"type": "string"}},
+            "additionalProperties": false},
+          "annotations": {"readOnlyHint": true} },
+    ])
+}
+
+fn rpc_error(id: Value, code: i32, message: &'static str) -> Response {
+    Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }))
+        .into_response()
+}
+
+fn rpc_result(id: Value, result: Value) -> Response {
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+fn call_result<T: serde::Serialize>(result: Result<T, ApiError>) -> Result<Value, ApiError> {
+    let structured =
+        serde_json::to_value(result?).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({
+        "content": [{"type": "text", "text": structured.to_string()}],
+        "structuredContent": structured,
+    }))
+}
+
+fn call_error(error: ApiError) -> Value {
+    let message = match error {
+        ApiError::BadRequest(_) => "Invalid tool arguments",
+        ApiError::Forbidden(_) => "Grant does not allow this operation",
+        ApiError::NotFound(_) => "Resource not found",
+        ApiError::Conflict(_) => "Operation conflicts with current state",
+        ApiError::Internal(_) => "Runner could not read the resource",
+    };
+    json!({ "isError": true, "content": [{"type": "text", "text": message}] })
+}
+
+#[derive(Deserialize)]
+struct ToolCall {
+    name: String,
+    #[serde(default = "empty_object")]
+    arguments: Value,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Response {
+    let Ok(ToolCall { name, arguments }) = serde_json::from_value(params) else {
+        return rpc_error(id, -32602, "Invalid tool call");
+    };
+    let result = match name.as_str() {
+        "list_projects" => {
+            let Ok(page) = serde_json::from_value::<PageRequest>(arguments) else {
+                return rpc_error(id, -32602, "Invalid pagination parameters");
+            };
+            call_result(farol_projects::list_projects(state, access, page).await)
+        }
+        "get_project" => {
+            let Ok(args) = serde_json::from_value::<ProjectArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId");
+            };
+            call_result(farol_projects::get_project(state, access, &args.project_id).await)
+        }
+        "deploy_status" | "deploy_log" => {
+            let Ok(args) = serde_json::from_value::<DeployArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and deploymentId");
+            };
+            if name == "deploy_status" {
+                call_result(
+                    farol_projects::deployment_status(
+                        state,
+                        access,
+                        &args.project_id,
+                        &args.deployment_id,
+                    )
+                    .await,
+                )
+            } else {
+                call_result(
+                    farol_projects::deployment_log(
+                        state,
+                        access,
+                        &args.project_id,
+                        &args.deployment_id,
+                    )
+                    .await,
+                )
+            }
+        }
+        "replay_run" => {
+            let Ok(body) = serde_json::from_value::<replay::StartRunBody>(arguments) else {
+                return rpc_error(
+                    id,
+                    -32602,
+                    "Expected projectId, baseSha, headSha and scenario",
+                );
+            };
+            call_result(replay::start_run(state, access, body).await)
+        }
+        "replay_status" | "replay_diff" => {
+            let Ok(args) = serde_json::from_value::<ReplayArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected replayId");
+            };
+            if name == "replay_status" {
+                call_result(replay::run_status(state, access, &args.replay_id).await)
+            } else {
+                call_result(replay::run_diff(state, access, &args.replay_id).await)
+            }
+        }
+        "error_inspect_for_replay" => {
+            let Ok(args) = serde_json::from_value::<ErrorInspectArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and fingerprint");
+            };
+            call_result(
+                replay::inspect_error(
+                    state,
+                    access,
+                    &args.project_id,
+                    &args.fingerprint,
+                    args.environment,
+                    args.replay_id,
+                    args.database,
+                )
+                .await,
+            )
+        }
+        _ => return rpc_error(id, -32602, "Unknown tool"),
+    };
+    rpc_result(id, result.unwrap_or_else(call_error))
+}
+
+pub(super) async fn handle(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if headers.get("mcp-protocol-version").is_some_and(|version| {
+        !version
+            .to_str()
+            .is_ok_and(|version| PROTOCOLS.contains(&version))
+    }) {
+        return (
+            StatusCode::BAD_REQUEST,
+            rpc_error(Value::Null, -32600, "Unsupported MCP protocol version"),
+        )
+            .into_response();
+    }
+    let mut body = match body {
+        Ok(Json(value)) => value,
+        Err(error) if error.status() == StatusCode::BAD_REQUEST => {
+            return rpc_error(Value::Null, -32700, "Invalid JSON");
+        }
+        Err(error) => return error.into_response(),
+    };
+    let Some(fields) = body.as_object_mut() else {
+        return rpc_error(Value::Null, -32600, "Expected one JSON-RPC request");
+    };
+    let id = fields.remove("id");
+    if fields.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || id
+            .as_ref()
+            .is_some_and(|id| !id.is_string() && !id.is_number())
+    {
+        return rpc_error(Value::Null, -32600, "Invalid JSON-RPC request");
+    }
+    let Some(method) = fields.remove("method").filter(Value::is_string) else {
+        return rpc_error(Value::Null, -32600, "Expected a request method");
+    };
+    let Some(id) = id else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let params = fields.remove("params").unwrap_or_else(empty_object);
+    match method.as_str() {
+        Some("initialize") => {
+            let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) else {
+                return rpc_error(id, -32602, "Expected protocolVersion");
+            };
+            let protocol = if PROTOCOLS.contains(&requested) {
+                requested
+            } else {
+                PROTOCOLS[0]
+            };
+            rpc_result(
+                id,
+                json!({
+                    "protocolVersion": protocol,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "noite", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            )
+        }
+        Some("ping") => rpc_result(id, json!({})),
+        Some("tools/list") => rpc_result(id, json!({"tools": tools()})),
+        Some("tools/call") => call(&state, &access, id, params).await,
+        _ => rpc_error(id, -32601, "Method not found"),
+    }
+}

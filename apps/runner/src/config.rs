@@ -1071,6 +1071,7 @@ fn parse_fleet_ports(problems: &mut Vec<String>) -> (u16, u16) {
 pub struct Config {
     pub bind: String,
     pub runner_token: String,
+    pub(crate) dashboard_origins: crate::api::farol::DashboardOrigins,
     pub database_url: String,
     pub s3_endpoint: String,
     /// `S3_ENDPOINT` exactly as configured, userinfo included. Only the
@@ -1466,6 +1467,9 @@ impl Config {
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
+            dashboard_origins: crate::api::farol::DashboardOrigins::parse(
+                env::var("NOITE_DASHBOARD_ORIGINS").ok().as_deref(),
+            )?,
             database_url,
             s3_endpoint: s3_endpoint.clone(),
             s3_endpoint_as_configured: s3_endpoint_as_configured.clone(),
@@ -2127,6 +2131,7 @@ pub(crate) fn config_for_tests() -> Config {
     Config {
         bind: "127.0.0.1:0".into(),
         runner_token: "test-token".into(),
+        dashboard_origins: crate::api::farol::DashboardOrigins::default(),
         database_url: "sqlite::memory:".into(),
         s3_endpoint: "http://rustfs:9000".into(),
         s3_endpoint_as_configured: "http://rustfs:9000".into(),

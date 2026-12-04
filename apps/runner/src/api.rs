@@ -15,10 +15,17 @@ pub mod env_gate;
 pub mod environments;
 pub mod errors;
 pub mod events;
+pub(crate) mod farol;
+mod farol_ingest;
+mod farol_mcp;
+mod farol_pairing;
+mod farol_projects;
+mod farol_replay;
+mod farol_streams;
 pub mod git;
+pub mod github_webhook;
 pub mod limits;
 pub mod observe;
-pub mod prs;
 pub mod router;
 pub mod source;
 pub mod sse;
@@ -63,10 +70,6 @@ pub use git::{
 };
 pub use limits::{get_limits, set_limits};
 pub use observe::{app_breakdown, app_logs, app_logs_stream, app_metrics, app_metrics_version};
-pub use prs::{
-    add_comment, add_review, create_pr, delete_comment, edit_comment, get_branch_rules, get_pr,
-    list_prs, merge_pr, set_branch_rules, update_pr,
-};
 pub use source::{app_source_commit, source_blob, source_tree};
 pub use storage::{
     app_d1_delete_rows, app_d1_rows, app_d1_schema, app_d1_tables, app_d1_write, app_do, app_r2,
