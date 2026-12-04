@@ -1,4 +1,4 @@
-# Noite: one image, one service (`noite`: runner + Caddy + control UI +
+# Noite: one image, one service (`noite`: headless runner + Caddy +
 # tenant fleets) plus the bundled RustFS store. Dev runs the same service from
 # the Dockerfile's `dev` target with the sources bind-mounted.
 
@@ -82,26 +82,16 @@ COMPOSE_BUILD := $(COMPOSE) -f docker/compose.build.yaml
 COMPOSE_DEV := $(COMPOSE) -f docker/compose.dev.yaml
 ENGINE ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || echo podman)
 # The host the dev stack answers on: `BASE_DOMAIN` from .env, else the shipped
-# dev default. Never bare `localhost` — the control UI and every app/preview
+# dev default. Never bare `localhost` — the API and every app/preview
 # host must share one registrable domain to be same-site.
 DEV_BASE ?= $(or $(BASE_DOMAIN),noite.localhost)
 HOST_IP ?= $(shell ip route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($$i == "src") {print $$(i+1); exit}}')
-# `make dev-host` adds the LAN IP to the control hosts, plus BETTER_AUTH_URL's
-# host when it is neither the dev base nor already listed: the runner refuses
-# to boot unless the passkey origin is a served control host, so the README's
-# phone setup (`BETTER_AUTH_URL=https://noite.local`) needs no
-# `CONTROL_EXTRA_HOSTS` prefix.
-comma := ,
-empty :=
-space := $(empty) $(empty)
-AUTH_HOST = $(shell printf '%s' '$(BETTER_AUTH_URL)' | sed -E 's#^[A-Za-z]+://##; s#[:/].*##')
-DEV_HOST_EXTRA = $(subst $(space),$(comma),$(strip $(HOST_IP) $(filter-out $(DEV_BASE) $(subst $(comma),$(space),$(CONTROL_EXTRA_HOSTS)),$(AUTH_HOST))))
 
 help:
 	@echo "  make up        build the image from the tree and start"
 	@echo "  make up-prod   start from the GHCR release image (no build)"
-	@echo "  make dev       dev: cargo watch runner + vite dev control UI, same service"
-	@echo "  make dev-host  dev + control UI reachable from LAN (Host: <lan-ip>)"
+	@echo "  make dev       dev: cargo watch runner, same service"
+	@echo "  make dev-host  dev + API reachable from LAN at http://<lan-ip>:<port>"
 	@echo "  make logs      follow the noite service + rustfs"
 	@echo "  make usage     cost harness: stats delta over WINDOW s (default 600)"
 	@echo "  make e2e       pre-release lane: image + doctor + Playwright (TAG=<sha> pulls GHCR)"
@@ -117,7 +107,7 @@ help:
 	@echo "  make down      stop (keeps volumes)"
 	@echo "  make nuke      stop + delete volumes + local D1/SQLite state"
 	@echo ""
-	@echo "UI: http://$(DEV_BASE):$${HTTP_PORT:-9080}  API: http://api.$(DEV_BASE):$${HTTP_PORT:-9080}"
+	@echo "API: http://api.$(DEV_BASE):$${HTTP_PORT:-9080}"
 	@echo "apps: http://<slug>.$(DEV_BASE):$${HTTP_PORT:-9080}"
 
 # `--force-recreate`: podman-compose does not recreate a container whose image
@@ -152,14 +142,14 @@ e2e-upgrade-down:
 dev:
 	@echo "project $(PROJECT)"
 	$(COMPOSE_DEV) up -d --build --force-recreate
-	@echo "dev — runner: cargo watch · control: vite dev (first boot compiles: minutes)"
-	@echo "open http://$(DEV_BASE):$${HTTP_PORT:-9080}  (make logs)"
+	@echo "dev — runner: cargo watch (first boot compiles: minutes)"
+	@echo "open http://api.$(DEV_BASE):$${HTTP_PORT:-9080}  (make logs)"
 
 dev-host:
 	@if [ -z "$(HOST_IP)" ]; then echo "error: could not detect LAN IP; retry as \`make dev-host HOST_IP=192.168.x.x\`"; exit 1; fi
 	@echo "project $(PROJECT)"
-	CONTROL_EXTRA_HOSTS="$${CONTROL_EXTRA_HOSTS:+$$CONTROL_EXTRA_HOSTS,}$(DEV_HOST_EXTRA)" $(COMPOSE_DEV) up -d --build --force-recreate
-	@echo "dev-host — control UI on LAN at http://$(HOST_IP):$${HTTP_PORT:-9080}"
+	$(COMPOSE_DEV) up -d --build --force-recreate
+	@echo "dev-host — API on LAN at http://$(HOST_IP):$${HTTP_PORT:-9080}"
 
 logs:
 	$(COMPOSE) logs -f noite rustfs

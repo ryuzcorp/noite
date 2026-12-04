@@ -305,99 +305,6 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     env
 }
 
-/// Inputs for the control fleet's environment: the platform config (whose
-/// store credentials the control node uses), its ensured operator token,
-/// and the [`runner_inherited`] values.
-pub struct ControlFleetEnv<'a> {
-    pub cfg: &'a Config,
-    pub operator_token: &'a str,
-    /// This install's tag (`host::fleet_orphans::install_tag_for`): the boot
-    /// sweep's identity for this fleet.
-    pub install_tag: &'a str,
-    pub inherited: &'a [(String, String)],
-    /// Whether this spawn runs in its own cgroup leaf (`host::control` creates
-    /// one when the install has cgroups): `CELLO_MEMORY_SCOPE=self` then sheds
-    /// against the control fleet's own cap instead of the container root.
-    pub has_cgroup_leaf: bool,
-}
-
-/// Full environment for the control fleet spawn. Like a tenant fleet but
-/// with no tenant vars, no egress policy, and a dead engine socket: the
-/// control UI declares no container classes, and only the runner holds the
-/// engine socket. Its memory caches and shed threshold are bounded the same
-/// way a tenant fleet's are. The store credentials and
-/// `RUST_LOG` below used to arrive by inheritance; they are explicit now.
-pub fn control_fleet_env(input: &ControlFleetEnv<'_>) -> Vec<(String, String)> {
-    let cfg = input.cfg;
-    let mut env = base_env("/root", input.inherited);
-    env.extend(store_env(
-        &cfg.aws_access_key_id,
-        &cfg.aws_secret_access_key,
-        &cfg.aws_region,
-        &cfg.s3_endpoint,
-    ));
-    let mut put = |key: &str, value: String| env.push((key.to_string(), value));
-    put("CELLO_TRUST_FORWARDED_HEADERS", "1".to_string());
-    put("CELLO_WATCH", "/data/control".to_string());
-    put("CELLO_READY_FLEET_GATE_MS", "15000".to_string());
-    put("CELLO_DURABILITY", "bucket".to_string());
-    // Verbatim, like a tenant fleet's: an empty token makes Cello refuse
-    // to start, while an omitted one would boot the internal listener
-    // open. `main` already refuses to supervise without a token; this
-    // keeps any other caller fail-closed too.
-    put(
-        crate::host::credentials::OPERATOR_TOKEN_ENV,
-        input.operator_token.to_string(),
-    );
-    put(
-        "CELLO_SHUTDOWN_TOTAL_MS",
-        cfg.fleet_shutdown_ms().to_string(),
-    );
-    // The same lease as tenant fleets (`Config::fleet_lease_ttl_ms`), and
-    // the same log filter: the runner's own filter must never suppress the
-    // control node's logs either.
-    put("CELLO_TTL_MS", cfg.fleet_lease_ttl_ms.to_string());
-    put("RUST_LOG", cfg.fleet_log.clone());
-    // The control UI's outbound fetch budget, when the operator set one: it
-    // bounds a fetch's connect and response head, never a live response
-    // body, so the control plane's own SSE feeds (all proxied through a
-    // Worker fetch to the runner) outlive it. Unset leaves Cello's default.
-    if let Some(seconds) = cfg.control_fetch_timeout_s {
-        put("CELLO_FETCH_TIMEOUT_S", seconds.to_string());
-    }
-    // Fleet #0 is a resident like any tenant fleet: bound its asset and
-    // local caches, and shed against its own leaf when it has one. Without
-    // a leaf, share the container-wide threshold so the control UI answers
-    // 503 under pressure instead of the kernel killing the box.
-    put(
-        "CELLO_ASSET_CACHE_BYTES",
-        (cfg.fleet_asset_cache_mb * 1024 * 1024).to_string(),
-    );
-    put(
-        "CELLO_ASSET_CACHE_DIR",
-        "/data/control/asset-cache".to_string(),
-    );
-    put(
-        "CELLO_LOCAL_CACHE_MAX_BYTES",
-        (cfg.fleet_local_cache_mb * 1024 * 1024).to_string(),
-    );
-    if input.has_cgroup_leaf {
-        put("CELLO_MEMORY_SCOPE", "self".to_string());
-    } else if cfg.container_shed_mb > 0 {
-        put("CELLO_MAX_RSS_MB", cfg.container_shed_mb.to_string());
-    }
-    for (key, value) in crate::host::metrics::otel_env(cfg) {
-        put(key, value);
-    }
-    // The control UI declares no container classes: a dead socket, never an
-    // unset `DOCKER_HOST` that would probe well-known daemon paths.
-    put("DOCKER_HOST", DEAD_ENGINE_SOCKET.to_string());
-    // Install identity for the boot sweep (`host::fleet_orphans`), like a
-    // tenant fleet's.
-    put(FLEET_INSTALL_ENV, input.install_tag.to_string());
-    env
-}
-
 /// Apply a built fleet env to a spawn: nothing is inherited, so the child
 /// sees exactly `env` (later entries win on duplicate keys, which is how
 /// the platform knobs override tenant vars).
@@ -618,8 +525,8 @@ mod tests {
     #[test]
     fn tenant_fleet_env_holds_no_runner_secrets() {
         let mut cfg = test_cfg(Tenancy::Single);
-        // The knob is the CONTROL fleet's, even when configured: a tenant
-        // fleet must never inherit it.
+        // The knob belonged to the removed control fleet: even when
+        // configured, a tenant fleet must never inherit it.
         cfg.control_fetch_timeout_s = Some(5);
         let tenant_env = vec![
             ("DATABASE_URL".to_string(), "postgres://app/db".to_string()),
@@ -668,7 +575,7 @@ mod tests {
         assert!(!flat.contains_key("CELLO_MAX_RSS_MB"));
         assert!(
             !flat.contains_key("CELLO_FETCH_TIMEOUT_S"),
-            "the configured control fetch budget never reaches a tenant fleet"
+            "the configured fetch budget never reaches a tenant fleet"
         );
         assert_eq!(
             flat["DOCKER_HOST"], DEAD_ENGINE_SOCKET,
@@ -739,142 +646,22 @@ mod tests {
         assert!(!flat.contains_key("RUNNER_TOKEN"));
     }
 
-    /// The token passes verbatim for both fleet kinds — including empty,
-    /// which Cello refuses to boot on (fail-closed). Omitting the key
-    /// instead would boot the node with an open internal listener, which
-    /// must never be the fallback.
+    /// The token passes verbatim — including empty, which Cello refuses to
+    /// boot on (fail-closed). Omitting the key instead would boot the node
+    /// with an open internal listener, which must never be the fallback.
     #[test]
-    fn empty_operator_token_stays_present_for_every_fleet() {
+    fn empty_operator_token_stays_present() {
         let cfg = test_cfg(Tenancy::Single);
         let tenant_env = vec![];
         let inherited = vec![];
         let mut input = tenant_input(&cfg, &tenant_env, &inherited);
         input.operator_token = "";
-        let tenant = flattened(&tenant_fleet_env(&input));
-        let control = flattened(&control_fleet_env(&ControlFleetEnv {
-            cfg: &cfg,
-            operator_token: "",
-            install_tag: "a1b2c3d4",
-            inherited: &inherited,
-            has_cgroup_leaf: false,
-        }));
-        for flat in [tenant, control] {
-            assert_eq!(
-                flat.get("CELLO_OPERATOR_TOKEN").map(String::as_str),
-                Some(""),
-                "empty stays present-but-empty, never omitted"
-            );
-        }
-    }
-
-    /// The control fleet's env: the platform's own store credentials passed
-    /// explicitly (they used to arrive by inheritance), the platform log
-    /// filter, the operator's proxy, no egress or engine of its own — and
-    /// no runner secrets.
-    #[test]
-    fn control_fleet_env_is_explicit_and_secret_free() {
-        let mut cfg = test_cfg(Tenancy::Single);
-        cfg.aws_access_key_id = "platform-access".into();
-        cfg.aws_secret_access_key = "platform-secret".into();
-        let inherited = inherited(hostile_lookup(&[]));
-        let flat = flattened(&control_fleet_env(&ControlFleetEnv {
-            cfg: &cfg,
-            operator_token: "control-op",
-            install_tag: "a1b2c3d4",
-            inherited: &inherited,
-            has_cgroup_leaf: false,
-        }));
-        assert!(!flat.contains_key("RUNNER_TOKEN"));
-        assert_eq!(flat["AWS_ACCESS_KEY_ID"], "platform-access");
-        assert_eq!(flat["AWS_SECRET_ACCESS_KEY"], "platform-secret");
-        assert_eq!(flat["S3_ENDPOINT"], "http://rustfs:9000");
-        assert_eq!(flat["RUST_LOG"], "error,cello=warn");
-        assert_eq!(flat["HOME"], "/root");
-        assert_eq!(flat["CELLO_WATCH"], "/data/control");
-        assert_eq!(flat["CELLO_OPERATOR_TOKEN"], "control-op");
-        assert_eq!(flat["NOITE_FLEET_INSTALL"], "a1b2c3d4");
-        assert_eq!(flat["no_proxy"], "http://proxy.op:3128/no_proxy");
-        assert!(!flat.contains_key("CELLO_EGRESS"));
-        assert!(
-            !flat.contains_key("CELLO_FETCH_TIMEOUT_S"),
-            "unset leaves Cello's own fetch budget"
-        );
-        assert!(!flat.contains_key("CELLO_MEMORY_SCOPE"));
-        assert!(!flat.contains_key("CELLO_CACHE_SCOPE"));
+        let flat = flattened(&tenant_fleet_env(&input));
         assert_eq!(
-            flat["DOCKER_HOST"], DEAD_ENGINE_SOCKET,
-            "control declares no container classes"
+            flat.get("CELLO_OPERATOR_TOKEN").map(String::as_str),
+            Some(""),
+            "empty stays present-but-empty, never omitted"
         );
-        for key in HOSTILE {
-            if let Some(value) = flat.get(*key) {
-                assert!(
-                    !value.starts_with("hostile-"),
-                    "{key} kept its hostile value: {value}"
-                );
-            }
-        }
-    }
-
-    /// Fleet #0 gets the same cache and shed bounds as a tenant fleet: a
-    /// leaf makes it shed against its own cap, no leaf gets the derived
-    /// container-wide threshold, and the operator's explicit fleet cap never
-    /// leaks into the control fleet.
-    #[test]
-    fn control_fleet_env_bounds_its_memory() {
-        let mut cfg = test_cfg(Tenancy::Single);
-        cfg.fleet_max_rss_mb = 384;
-        cfg.container_shed_mb = 1536;
-        cfg.fleet_local_cache_mb = 96;
-        cfg.fleet_asset_cache_mb = 48;
-        let inherited = vec![];
-        let no_leaf = flattened(&control_fleet_env(&ControlFleetEnv {
-            cfg: &cfg,
-            operator_token: "control-op",
-            install_tag: "a1b2c3d4",
-            inherited: &inherited,
-            has_cgroup_leaf: false,
-        }));
-        assert_eq!(no_leaf["CELLO_MAX_RSS_MB"], "1536");
-        assert!(!no_leaf.contains_key("CELLO_MEMORY_SCOPE"));
-        assert_eq!(
-            no_leaf["CELLO_LOCAL_CACHE_MAX_BYTES"],
-            (96 * 1024 * 1024).to_string()
-        );
-        assert_eq!(
-            no_leaf["CELLO_ASSET_CACHE_BYTES"],
-            (48 * 1024 * 1024).to_string()
-        );
-        assert_eq!(
-            no_leaf["CELLO_ASSET_CACHE_DIR"],
-            "/data/control/asset-cache"
-        );
-        let leaf = flattened(&control_fleet_env(&ControlFleetEnv {
-            cfg: &cfg,
-            operator_token: "control-op",
-            install_tag: "a1b2c3d4",
-            inherited: &inherited,
-            has_cgroup_leaf: true,
-        }));
-        assert_eq!(leaf["CELLO_MEMORY_SCOPE"], "self");
-        assert!(!leaf.contains_key("CELLO_MAX_RSS_MB"));
-    }
-
-    /// The control fleet's outbound fetch budget is forwarded verbatim when
-    /// the operator set one: the control UI proxies every live feed through a
-    /// Worker fetch to the runner, and the budget bounds that fetch's head,
-    /// not a live body.
-    #[test]
-    fn control_fleet_env_carries_the_fetch_budget() {
-        let mut cfg = test_cfg(Tenancy::Single);
-        cfg.control_fetch_timeout_s = Some(5);
-        let flat = flattened(&control_fleet_env(&ControlFleetEnv {
-            cfg: &cfg,
-            operator_token: "control-op",
-            install_tag: "a1b2c3d4",
-            inherited: &[],
-            has_cgroup_leaf: false,
-        }));
-        assert_eq!(flat["CELLO_FETCH_TIMEOUT_S"], "5");
     }
 
     /// Without a cgroup leaf a tenant fleet shares the container cgroup, so

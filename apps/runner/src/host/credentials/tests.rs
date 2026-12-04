@@ -2362,14 +2362,9 @@ async fn boot_reconcile_marks_key_and_token_rows_whose_app_is_gone() {
     operator_token(&pool, test_master(&cfg), "env:gone-env", &gone.id)
         .await
         .expect("orphan env token");
-    operator_token(
-        &pool,
-        test_master(&cfg),
-        super::CONTROL_OPERATOR_SCOPE,
-        "_control",
-    )
-    .await
-    .expect("control token");
+    operator_token(&pool, test_master(&cfg), "control", "_control")
+        .await
+        .expect("control token");
 
     let report = super::reconcile_orphans(&pool).await.expect("reconcile");
     assert_eq!(
@@ -2399,11 +2394,11 @@ async fn boot_reconcile_marks_key_and_token_rows_whose_app_is_gone() {
         "the orphaned token row is gone"
     );
     assert!(
-        db::get_operator_token(&pool, super::CONTROL_OPERATOR_SCOPE)
+        db::get_operator_token(&pool, "control")
             .await
             .expect("read")
             .is_some(),
-        "the control fleet's token row has no app row and is kept"
+        "a scope with no app row is kept"
     );
     assert_eq!(cached_operator_token("app:gone"), None, "cache evicted");
     assert_eq!(

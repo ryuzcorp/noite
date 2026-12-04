@@ -76,11 +76,10 @@ pub(super) fn otel_flush_ms(cfg: &Config) -> u64 {
     cfg.otel_flush_ms.max(1000)
 }
 
-/// The Cello telemetry environment every node runs with — tenant fleets
-/// (`host::supervisor::ensure_fleet`) and the control fleet
-/// (`host::control::supervise`) alike, so the bucket sink, the flush the ingest
-/// cadence assumes and the retention the prune uses can never drift between
-/// them. Cello writes under `telemetry/` relative to its `--bucket`, so a
+/// The Cello telemetry environment every tenant fleet runs with
+/// (`host::supervisor::ensure_fleet`), so the bucket sink, the flush cadence
+/// the ingest assumes and the retention the prune uses can never drift.
+/// Cello writes under `telemetry/` relative to its `--bucket`, so a
 /// fleet's files land at `<bucket>/telemetry/...` (see
 /// [`telemetry_prefix`] for what that prefix is per source).
 pub fn otel_env(cfg: &Config) -> [(&'static str, String); 3] {

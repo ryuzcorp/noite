@@ -535,7 +535,6 @@ mod tests {
             ))),
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
-            control_boot: Default::default(),
         };
         let app = db::create_app(
             &pool,
@@ -657,7 +656,6 @@ mod tests {
             ))),
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
-            control_boot: Default::default(),
         };
         let app = db::create_app(
             &pool,
@@ -1241,7 +1239,6 @@ mod tests {
             ))),
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
-            control_boot: Default::default(),
         };
         for (slug, listen) in [("orphan", 30300i64), ("healthy", 30310i64)] {
             db::create_app(
@@ -1317,7 +1314,6 @@ mod tests {
             ))),
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
-            control_boot: Default::default(),
         };
         let app = db::create_app(
             &pool,

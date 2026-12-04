@@ -3,15 +3,16 @@
 # install in one container. The runner is PID 1 (under tini) and owns every
 # other process:
 #
-#   ├── cello             control UI, fleet #0 (127.0.0.1:8090)
-#   ├── cello × N         tenant fleets (uid 10020)
+#   ├── cello             tenant fleets (uid 10020)
 #
 # Targets:
 #   noite (default)  the published image
 #   dev              `make dev`: same runtime plus the Rust toolchain,
-#                    cargo-watch; sources are bind-mounted and
-#                    docker/dev.sh runs the runner (cargo watch) and the
-#                    control UI (vite dev) side by side.
+#                    cargo-watch; sources are bind-mounted.
+#
+# Farol runs no local control UI: no UI bake, no fleet #0. The optional
+# dashboard is an external browser-direct client; first-boot admin bootstrap
+# lives on the runner's local admin socket.
 #
 # One Cello, one Caddy, one Node, one jup, one npm, one pnpm, one bun and one
 # docker CLI pin; docker/check-versions.ts asserts they appear exactly once.
@@ -91,13 +92,9 @@ FROM --platform=$BUILDPLATFORM docker.io/library/caddy:${CADDY_VERSION}-builder@
  COPY edge /edge
  RUN apk add --no-cache gcc musl-dev \
      && cd /edge && go vet ./... && test -z "$(gofmt -l .)" && CGO_ENABLED=1 go test -race ./...
- RUN GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" CGO_ENABLED=0 xcaddy build \
-       --with "github.com/ryuzcorp/noite/edge=/edge" \
-       --output /out/caddy
-
-# The pinned Node's binary, for the ui-build stage below (`COPY --from` cannot
-# expand variables, so the pin lives in a stage of its own).
-FROM docker.io/library/node:${NODE_VERSION}-slim@${NODE_DIGEST} AS node
+RUN GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" CGO_ENABLED=0 xcaddy build \
+      --with "github.com/ryuzcorp/noite/edge=/edge" \
+      --output /out/caddy
 
 # --- runner binary ----------------------------------------------------------
 FROM docker.io/library/rust:${RUST_VERSION}-bookworm@${RUST_DIGEST} AS runner-build
@@ -124,26 +121,6 @@ RUN --mount=type=cache,id=noite-cargo-registry,target=/usr/local/cargo/registry,
     cargo build --release --locked \
   && install -D -m 0755 target/release/noite-runner /out/noite-runner \
   && strip /out/noite-runner
-
-# --- control UI bundle ------------------------------------------------------
-# bun install runs inside the image, so the lockfile is the only input that
-# pins UI deps. The ignore file keeps .dev.vars out of the context: a
-# build-time secret would otherwise be baked into the deployed worker vars.
-# vite runs under real Node (bun run honours the `node` shebang when a node is
-# on PATH): vite.config.ts loads cloudflare.config.ts through @cloudflare/config,
-# which refuses Bun. Only the binary is copied, from the pinned Node version.
-FROM docker.io/oven/bun:${BUN_VERSION}-debian@${BUN_DEBIAN_DIGEST} AS ui-build
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-WORKDIR /app
-COPY apps/noite/package.json apps/noite/bun.lock ./
-# The package cache only saves downloads; `--frozen-lockfile` still checks
-# every package against the lockfile's integrity hashes.
-RUN --mount=type=cache,id=noite-bun-cache,target=/root/.bun/install/cache,sharing=locked \
-    bun install --frozen-lockfile
-COPY apps/noite/ ./
-RUN bun run build \
-  && rm -f dist/.dev.vars dist/.dev.vars.* dist/ssr/.dev.vars dist/ssr/.dev.vars.* \
-  && find dist -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1 >dist/REVISION
 
 # --- Void sandbox controller bundle -----------------------------------------
 # Fixed bundle for the `noite-void-sandbox` script (SPEC, Void sandbox
@@ -263,7 +240,7 @@ RUN useradd -u 10020 -m -s /bin/sh fleet \
        echo "noite-build-${uid}:x:${uid}:${uid}::/data/runner:/bin/sh" >> /etc/passwd; \
        echo "noite-build-${uid}:x:${uid}:" >> /etc/group; \
      done \
-  && mkdir -p /data /opt/noite/control
+  && mkdir -p /data
 COPY --from=cello /usr/local/bin/cello /usr/local/bin/cello
 COPY --from=caddy-build /out/caddy /usr/local/bin/caddy
 RUN caddy version && caddy list-modules | grep -qx 'http.handlers.edge_routes'
@@ -271,9 +248,9 @@ RUN caddy version && caddy list-modules | grep -qx 'http.handlers.edge_routes'
 # §4(d) its NOTICE (third-party attributions, e.g. the bundled editor).
 COPY LICENSE NOTICE /licenses/
 WORKDIR /data
-# Everything the edge proxies to lives in this container (tenant fleets,
-# control on 127.0.0.1:8090, the runner API on 127.0.0.1:8080); the runner
-# hardcodes those upstreams. These are the paths it reads and writes.
+# Everything the edge proxies to lives in this container (tenant fleets
+# and the runner API on 127.0.0.1:8080); the runner hardcodes those
+# upstreams. These are the paths it reads and writes.
 ENV RUNNER_BIND=0.0.0.0:8080 \
     PATH="/usr/local/bin:${PATH}" \
     CELLO_ESBUILD=/usr/local/bin/esbuild \
@@ -281,7 +258,6 @@ ENV RUNNER_BIND=0.0.0.0:8080 \
     CELLO_VERSION="${CELLO_VERSION}" \
     NOITE_DB=/data/noite.sqlite \
     RUNNER_WORK_DIR=/data/runner \
-    CONTROL_BUNDLE_DIR=/opt/noite/control/dist \
     CADDYFILE_PATH=/data/caddy/Caddyfile \
     CADDY_ROUTES_PATH=/data/caddy/routes.json \
     CADDY_ACCESS_LOG=/data/caddy/access.log \
@@ -321,19 +297,14 @@ RUN set -eu; \
     /tmp/rustup-init -y --profile minimal --no-modify-path; \
     rm /tmp/rustup-init; \
     cargo install cargo-watch --locked
-# No control bundle in dev: the runner skips fleet #0 and vite dev serves the
-# UI on the same 127.0.0.1:8090.
-ENV CONTROL_BUNDLE_DIR=/nonexistent
+# Farol runs no local control UI: the runner serves the public API
+# directly, so no bundle directory is configured at all.
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/bin/sh", "/opt/noite/dev.sh"]
 
 # --- the published image (default target: last stage) ----------------------
 FROM base AS noite
 COPY --from=runner-build /out/noite-runner /usr/local/bin/noite-runner
-COPY --from=ui-build /app/dist /opt/noite/control/dist
-# The control app's D1 migrations, so the runner can verify the worker's
-# advertised migration list and drive Void's in-worker migration endpoint.
-COPY --from=ui-build /app/src/db/migrations /opt/noite/control/db/migrations
 # Fixed Void sandbox controller bundle + meta (SPEC, Void sandbox
 # controller), deployed by the runner as `noite-void-sandbox`.
 COPY --from=void-sandbox-build /app/dist /opt/noite/void-sandbox

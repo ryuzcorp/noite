@@ -46,9 +46,8 @@ pub fn sha_same(a: &str, b: &str) -> bool {
 /// Slug rules for create, rename and import: lowercase letters, digits and
 /// hyphens, and never a label the edge routes as a platform host. The
 /// reserved labels are derived from the edge table's own
-/// [`crate::host::edge_table::platform_routes`], so a non-default
-/// `CONTROL_SUBDOMAIN` (or an extra control host sitting under a tenant base)
-/// reserves exactly what the edge serves — the two cannot drift.
+/// [`crate::host::edge_table::platform_routes`], so they reserve exactly
+/// what the edge serves — the two cannot drift.
 pub fn slug_ok(cfg: &Config, slug: &str) -> bool {
     // `_control` is the control plane's telemetry/cgroup key, not a host:
     // no app may take it even if a future slug grammar would allow it.
@@ -201,8 +200,8 @@ mod tests {
         // The API and Git hosts exist under every tenant base.
         assert!(!slug_ok(&cfg, "api"));
         assert!(!slug_ok(&cfg, "git"));
-        // A default install serves control on the bare base, so `app` is a
-        // free tenant label there (prod sets CONTROL_SUBDOMAIN=app).
+        // No control host is served (prod subdomains like `app` were never
+        // platform hosts), so `app` is a free tenant label.
         assert!(slug_ok(&cfg, "app"));
         assert!(!slug_ok(&cfg, "-bad"));
         assert!(!slug_ok(&cfg, "bad-"));
@@ -211,26 +210,29 @@ mod tests {
         assert!(!slug_ok(&cfg, ""));
     }
 
-    /// The slug gate reads the live config, so a custom control subdomain is
-    /// reserved exactly as the edge table serves it.
+    /// The slug gate reads the live config: API/Git hosts stay reserved under
+    /// every tenant base, while retired control-subdomain labels are free —
+    /// Farol serves no local control UI, so the edge table reserves no
+    /// control host for them to collide with.
     #[test]
-    fn control_host_labels_are_reserved() {
+    fn retired_control_labels_are_free_for_tenants() {
         let mut cfg = config_for_tests();
         assert!(slug_ok(&cfg, "console"));
         cfg.control_subdomain = "console".into();
-        assert!(!slug_ok(&cfg, "console"));
+        assert!(slug_ok(&cfg, "console"));
         assert!(slug_ok(&cfg, "console2"));
-        // An extra control host under a tenant base reserves its own label,
-        // even when the operator wrote it dotted or uppercase.
+        // An extra host under a tenant base adds API/Git bases but reserves
+        // no control label, even when the operator wrote it dotted or
+        // uppercase.
         cfg.control_extra_hosts = vec!["Panel.Localhost.".into()];
-        assert!(!slug_ok(&cfg, "panel"));
-        // Tenant bases gain API and Git hosts too.
+        assert!(slug_ok(&cfg, "panel"));
+        // Tenant bases still carry API and Git hosts.
         assert!(!slug_ok(&cfg, "git"));
         assert!(!slug_ok(&cfg, "api"));
         // A dotted base domain is canonicalized before both sides compare.
         let mut dotted = config_for_tests();
         dotted.base_domain = "example.com.".into();
         dotted.control_subdomain = "console".into();
-        assert!(!slug_ok(&dotted, "console"));
+        assert!(slug_ok(&dotted, "console"));
     }
 }

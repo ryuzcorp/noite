@@ -59,10 +59,7 @@ pub async fn snapshot(State(state): State<AppState>) -> impl IntoResponse {
 /// Process-wide cost counters (spec T0.1): subprocess spawns by program, S3
 /// operations by verb with bytes, snapshot uploads,
 /// live SSE loops, plus RSS and CPU time. `make usage` diffs this over a
-/// window for the before/after harness. Also carries `control_fleet`: whether
-/// this image supervises the control fleet at all (the dev image does not —
-/// `vite dev` serves the UI — so the control app has no telemetry and says so
-/// instead of showing empty charts, see `host::control::bundle_present`).
+/// window for the before/after harness.
 pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
     let mut value = crate::host::stats::snapshot();
     let fleet_memory: serde_json::Map<String, serde_json::Value> = {
@@ -75,10 +72,6 @@ pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
             .collect()
     };
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "control_fleet".to_string(),
-            serde_json::Value::Bool(crate::host::control::bundle_present(&state.config)),
-        );
         // Container charge vs its limit (the host when unbounded), plus each
         // resident fleet's cgroup charge where the install has leaves. This is
         // what tells an operator whether the box is near the OOM line and

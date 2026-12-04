@@ -75,7 +75,6 @@ impl Harness {
             ))),
             started_at: chrono::Utc::now(),
             source_maps: Default::default(),
-            control_boot: Default::default(),
         };
         let router = crate::api::router::router_for_tests(state.clone());
         Self { router, state, dir }
@@ -799,31 +798,37 @@ async fn validation_statuses() {
     h.finish().await;
 }
 
-/// A custom `CONTROL_SUBDOMAIN` is a platform host: no app may take it as a
-/// slug (create or rename), and no custom domain may claim it.
+/// A custom `CONTROL_SUBDOMAIN` reserves nothing in Farol: no control host
+/// is served, so a tenant may take the slug (create or rename). In-base
+/// custom claims stay refused (tenant sites serve there); API/Git slugs
+/// stay reserved.
 #[tokio::test]
-async fn custom_control_subdomain_is_never_a_tenant_host() {
+async fn retired_control_subdomain_is_a_free_tenant_label() {
     let h = Harness::with_config(|cfg| cfg.control_subdomain = "console".into()).await;
 
-    let (status, _) = h
+    let (status, created) = h
         .rest(
             "POST",
             "/v1/apps",
             Some(json!({ "name": "Console", "slug": "console" })),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["slug"], "console");
 
     let app = h.seed_app("keep").await;
     let (status, _) = h
         .rest(
             "POST",
             &format!("/v1/apps/{}/rename", app.id),
-            Some(json!({ "slug": "console" })),
+            Some(json!({ "slug": "console2" })),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(status.is_success(), "rename to a free label: {status}");
 
+    // Claims under the base domain stay platform-reserved: tenant sites
+    // serve there, so any in-base claim would collide — independent of
+    // the retired control hostname.
     let (status, _) = h
         .rest(
             "POST",
@@ -833,17 +838,15 @@ async fn custom_control_subdomain_is_never_a_tenant_host() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // The gate is the derived host, not a blanket ban: a near miss still
-    // creates.
-    let (status, created) = h
+    // API/Git hosts stay platform-reserved.
+    let (status, _) = h
         .rest(
             "POST",
             "/v1/apps",
-            Some(json!({ "name": "Console Two", "slug": "console2" })),
+            Some(json!({ "name": "Api", "slug": "api" })),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(created["slug"], "console2");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     h.finish().await;
 }
 

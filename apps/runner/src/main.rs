@@ -1,4 +1,4 @@
-//! Noite runner — the control UI talks bearer REST; this process owns fleets, Caddy, and S3.
+//! Noite runner (Farol) — headless PID 1; this process owns fleets, Caddy, and S3.
 //!
 //! Lifecycle invariants (see also `lifecycle`):
 //! 1. Deploy and purge share `AppLock` — never overlapping S3 writers for a slug.
@@ -16,11 +16,9 @@ mod dns;
 mod host;
 mod lifecycle;
 mod models;
-mod recover;
 mod replay_scenario;
 mod schema_version;
 mod service;
-mod setup_code;
 mod telemetry;
 #[cfg(test)]
 mod testutil;
@@ -66,7 +64,6 @@ pub enum ReadyFailure {
     Bucket(String),
     Isolation(String),
     Cgroups(String),
-    Control(String),
     Caddy(String),
 }
 
@@ -77,7 +74,6 @@ impl ReadyFailure {
             Self::Bucket(detail) => format!("bucket: {detail}"),
             Self::Isolation(detail) => format!("isolation: {detail}"),
             Self::Cgroups(detail) => format!("cgroups: {detail}"),
-            Self::Control(detail) => format!("control: {detail}"),
             Self::Caddy(detail) => format!("caddy: {detail}"),
         }
     }
@@ -152,12 +148,6 @@ pub struct AppState {
     /// Parsed per-deploy source maps for error symbolication, bounded
     /// (`host::sourcemaps::SourceMapCache`).
     pub source_maps: host::sourcemaps::SourceMapCache,
-    /// Why the control fleet failed to come up (deploy or migrations), or
-    /// `None`: /ready reports it whenever set — even when the fleet answers
-    /// its health probe, which it does through a migration outage — so a red
-    /// lane names its cause instead of only failing, and never reads green
-    /// while the UI serves its 503 "migrating" page.
-    pub control_boot: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Sleep `duration`, waking early when `shutdown` fires: true when the full
@@ -188,14 +178,9 @@ async fn main() -> anyhow::Result<()> {
     if argv.first().map(String::as_str) == Some("admin") {
         return authority::run_admin(&admin_dir, &argv[1..]).await;
     }
-    if argv.first().map(String::as_str) == Some("recover") {
-        let config = Config::from_env()?;
-        return recover::run(&config, &argv[1..]).await;
-    }
-    if argv.first().map(String::as_str) == Some("setup-code") {
-        let config = Config::from_env()?;
-        return setup_code::run(&config, &argv[1..]).await;
-    }
+    // First-boot bootstrap and break-glass recovery are `admin` subcommands
+    // over the local admin socket (`authority::admin`); the worker-backed
+    // `recover`/`setup-code` CLIs are gone with the control worker.
     if argv.first().map(String::as_str) == Some("telemetry") {
         let config = Config::from_env()?;
         return telemetry::run(&config, &argv[1..]).await;
@@ -280,13 +265,13 @@ async fn main() -> anyhow::Result<()> {
     Arc::get_mut(&mut config)
         .expect("config uniquely owned at boot")
         .master_key = Some(loaded_key.key);
-    // Wall clock for the boot-phase log lines below (fleet start vs control UI).
+    // Wall clock for the boot-phase log lines below (tenant fleet start).
     let boot = std::time::Instant::now();
     // Process start, for the instance heartbeat's whole-hours uptime.
     let started_at = chrono::Utc::now();
 
-    // Signal handling before anything is spawned or uploaded: Caddy, the
-    // control fleet and every tenant fleet below are children of this process,
+    // Signal handling before anything is spawned or uploaded: Caddy and every
+    // tenant fleet below are children of this process,
     // and a SIGTERM that lands while they are starting must run the whole stop
     // contract (SIGTERM to each child, the stop budget, the final bucket
     // snapshot) instead of the default hard exit, which would SIGKILL them with
@@ -537,9 +522,9 @@ async fn main() -> anyhow::Result<()> {
 
     // The edge first: Caddy as a supervised child, on the Caddyfile the volume
     // already has (or a placeholder until the first reconcile writes the real
-    // one). It starts before the control deploy and before the fleets, so the
-    // route a visitor hits is live — or answering the starting page — for the
-    // whole boot, and nothing below it can hold the tenants up.
+    // one). It starts before the fleets, so the route a visitor hits is live
+    // — or answering the starting page — for the whole boot, and nothing
+    // below it can hold the tenants up.
     host::children::ensure_bootstrap_caddyfile(&config.caddyfile_path).await?;
     // The edge config is static after boot: write it from platform config
     // (never from app rows), then start Caddy from it. App events push the
@@ -570,9 +555,9 @@ async fn main() -> anyhow::Result<()> {
 
     let procs = host::supervisor::new_procs();
     let logs = host::logs::new_state();
-    // Before the first fleet spawns (the loop's first tick spawns them all,
-    // the control fleet is supervised below): reap the previous run's fleet
-    // processes. A runner restart without a container restart — dev's
+    // Before the first fleet spawns (the loop's first tick spawns them all):
+    // reap the previous run's fleet processes. A runner restart without a
+    // container restart — dev's
     // cargo-watch, and any in-container relaunch — orphans the old run's
     // fleets in their own process groups, and the new ProcMap knows nothing
     // about them; every new spawn on their ports would then crash-loop on
@@ -596,10 +581,10 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => tracing::warn!(error = %e, "compaction restore"),
     }
     let ready = Arc::new(AtomicBool::new(false));
-    // Pid of the running control node (0 when none). The reconcile loop's
-    // metrics ingest samples its CPU and treats it as a live telemetry source,
-    // exactly like a tenant fleet — the control fleet has no app row, so this
-    // slot is how it reaches the loop.
+    // REMAINDER (Farol): no control fleet is supervised, so the loop's
+    // control-pid slot stays zero and the metrics ingest treats the
+    // reserved `_control` key as absent. The parameter itself belongs to
+    // the reconcile/metrics slice.
     let control_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
     // Push-driven tips (T2.2): the Git adapter notifies, the loop drains.
     let (tip_tx, tip_rx) = host::tips::channel();
@@ -607,7 +592,6 @@ async fn main() -> anyhow::Result<()> {
     let (log_tx, _log_rx) = tokio::sync::watch::channel(0u64);
     let log_tx_loop = log_tx.clone();
     host::state::spawn_sync_task(state_sync.clone(), pool.clone(), (*config).clone());
-    let control_boot = Arc::new(std::sync::Mutex::new(None::<String>));
     let state = AppState {
         pool: pool.clone(),
         config: config.clone(),
@@ -628,7 +612,6 @@ async fn main() -> anyhow::Result<()> {
         ))),
         started_at,
         source_maps: host::sourcemaps::SourceMapCache::new(),
-        control_boot: control_boot.clone(),
     };
 
     // Retired workspace previews (`source.preview`, removed): an upgraded
@@ -775,22 +758,36 @@ async fn main() -> anyhow::Result<()> {
         let _sandbox_sweep =
             host::sandbox_mgr::spawn_maintenance(sandbox_mgr, std::time::Duration::from_secs(60));
     }
-    // REMAINDER (Replay): the queue worker
-    // (`replay_scenario::service::replay_worker`) is not spawned yet — no
-    // Cello-backed `SideProvisioner` exists, and a worker with no fenced
-    // provisioner would execute replays unfenced. Enqueue/status/diff paths
-    // are live; execution waits on the provisioner slice.
+    // Noite Replay queue worker (SPEC-V2 §7.2): claims queued runs through
+    // the store's atomic Queued -> Preparing transition (a second worker
+    // could never execute the same replay), pins the recorded fixture pack
+    // digests before any fleet work, executes both sides on ephemeral
+    // Cello namespaces, and tears every side down. One heavy-job permit
+    // covers the whole dual-fleet run, sized like the build pool so replays
+    // cannot OOM production; the worker exits with the process (shutdown
+    // flag) and requeues orphaned Preparing rows on its next boot.
+    {
+        let pool = pool.clone();
+        let provisioner =
+            host::side_provisioner::CelloSideProvisioner::new(pool.clone(), config.clone());
+        let admission = Arc::new(tokio::sync::Semaphore::new(
+            config.build_concurrency.max(1) as usize
+        ));
+        let shutdown = shutdown.clone();
+        tokio::spawn(replay_scenario::service::replay_worker(
+            pool,
+            provisioner,
+            replay_scenario::run::ReqwestSender::default(),
+            admission,
+            shutdown,
+        ));
+    }
     // Tenant fleets boot from here (the loop's first tick spawns them all, in
-    // this same millisecond). The control UI is deployed after them on purpose:
-    // on an upgrade the baked UI bundle carries a new revision, so
-    // `ensure_deployed` uploads it — measured 0.66 s against a local store and
-    // more against a remote one — and that upload must not delay a tenant.
-    tracing::info!(
-        ms = boot.elapsed().as_millis(),
-        "tenant fleets booting; control UI deploys next"
-    );
+    // this same millisecond). Farol runs no local control UI: the runner
+    // boots straight to reconcile and serves the public API directly.
+    tracing::info!(ms = boot.elapsed().as_millis(), "tenant fleets booting");
 
-    // The socket is listening while the control deploy below runs (a proxied
+    // The socket is listening before the first reconcile tick lands (a proxied
     // request waits in the backlog instead of failing to connect); signal
     // handling is already installed above, before any child was spawned.
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
@@ -812,116 +809,10 @@ async fn main() -> anyhow::Result<()> {
         config.clone(),
     ));
 
-    // Control fleet #0: deploy the bundle baked into the image, then run it.
-    // The dev image has no bundle: `vite dev` serves the UI on the same port
-    // (docker/dev.sh), so there is nothing to deploy or supervise.
-    let control_child = if host::control::bundle_present(&config) {
-        // The control node's operator token: minted once and snapshotted
-        // with the database, so an overlapping redeploy's new node agrees
-        // with the old one on peer traffic. Retried like the control
-        // deploy below; still missing, the control fleet does not run at
-        // all — failing closed, never an open internal listener on :8091 —
-        // and the stale published token (if any) is deleted so `make
-        // doctor` fails loudly instead of probing with a dead token.
-        let mut control_token = String::new();
-        let control_master = config.require_master_key();
-        for attempt in 1..=3 {
-            let attempt_result = match &control_master {
-                Ok(master) => {
-                    host::credentials::operator_token(
-                        &pool,
-                        master,
-                        host::credentials::CONTROL_OPERATOR_SCOPE,
-                        "_control",
-                    )
-                    .await
-                }
-                Err(e) => Err(anyhow::anyhow!("{e:#}")),
-            };
-            match attempt_result {
-                Ok(token) => {
-                    control_token = token;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(attempt, error = %format!("{e:#}"), "control operator token unavailable; retrying");
-                    if attempt < 3 {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
-                }
-            }
-        }
-        if control_token.is_empty() {
-            tracing::error!(
-                "control operator token unavailable; not supervising the control fleet"
-            );
-            host::control::remove_operator_token_file(&config.work_dir);
-            None
-        } else {
-            if let Err(e) = host::control::ensure_deployed(&config).await {
-                let reason = format!("{e:#}");
-                tracing::warn!(error = %reason, "control fleet deploy failed; continuing");
-                *control_boot.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(format!("deploy failed: {reason}"));
-            }
-            let child =
-                host::control::supervise(&config, control_pid.clone(), logs.clone(), control_token);
-            // The migration endpoints are served by the control worker, so
-            // the first attempt waits for the fleet to adopt the pointer. A
-            // failure retries in the background with capped backoff (a slow
-            // Cello start or a briefly unreachable store needs no operator
-            // restart); while it fails the control UI answers 503 and
-            // /ready names the cause.
-            match host::control::migrate(&config).await {
-                Ok(()) => {
-                    tracing::info!("control migrations applied");
-                }
-                Err(e) => {
-                    let reason = format!("{e:#}");
-                    tracing::warn!(error = %reason, "control migrations failed; retrying in the background");
-                    *control_boot.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some(format!("migrations failed: {reason}"));
-                    host::control::spawn_migration_retries(&config, control_boot.clone());
-                }
-            }
-            tracing::info!(ms = boot.elapsed().as_millis(), "control bundle ready");
-            // First-run proof (audit N-3): on a public base with no admin
-            // yet, make sure the one-time setup code exists and print it —
-            // the operator's only copy until they register. Never rotates
-            // (a restart must not kill a printed code), never fails the
-            // boot: the lazy issue on the signup-policy route covers a miss.
-            // Localhost keeps today's behaviour (no code at all).
-            if !crate::config::is_localhost_domain(&config.base_domain) {
-                match setup_code::ensure_at_boot(&config).await {
-                    setup_code::SetupStatus::Generated(code) => {
-                        tracing::warn!("{}", setup_code::generated_banner(&code));
-                    }
-                    setup_code::SetupStatus::Pending => {
-                        tracing::info!(
-                            "first admin pending: the setup code is in the control log; `noite-runner setup-code` prints a fresh one"
-                        );
-                    }
-                    setup_code::SetupStatus::Claimed => {}
-                    setup_code::SetupStatus::Unreachable(reason) => {
-                        tracing::warn!(error = %reason, "setup code not ensured at boot; the signup page issues it lazily");
-                    }
-                }
-            }
-            Some(child)
-        }
-    } else {
-        if std::path::Path::new(&config.control_bundle_dir).exists() {
-            // The directory is there, the config is not: a build layout the
-            // deploy cannot read. /ready would only say "fleet not healthy",
-            // so record it.
-            let reason = format!("no wrangler config under {}", config.control_bundle_dir);
-            tracing::error!(%reason, "control bundle unreadable; not deploying it");
-            *control_boot.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
-        } else {
-            tracing::info!("no control bundle (dev image): the UI is served by vite dev");
-        }
-        None
-    };
+    // Farol runs no local control UI: nothing to deploy, supervise, or
+    // migrate. First-boot admin bootstrap is the local admin socket
+    // (`authority::admin`: `admin init`, `admin grant`, `admin recover`)
+    // plus the browser-direct pairing flow — no setup code, no signup page.
 
     // Webhook HMAC secret from the sealed GitHub App config (owner-provisioned
     // via the setup flow). Absent until then: the receiver refuses every
@@ -973,25 +864,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Reconcile loop observes the flag and stops spawning. Tenant fleets and
-    // the control fleet stop together under the one budget; Caddy goes last
-    // so requests already in flight drain through it. The tunnel child stops
-    // with Caddy: it is a dumb outbound pipe, so draining it needs no budget
-    // of its own beyond Caddy's.
-    let control_stop = async {
-        if let Some(control) = &control_child {
-            control.stop(budget).await;
-        }
-    };
+    // Reconcile loop observes the flag and stops spawning. Tenant fleets stop
+    // together under the one budget; Caddy goes last so requests already in
+    // flight drain through it. The tunnel child stops with Caddy: it is a
+    // dumb outbound pipe, so draining it needs no budget of its own beyond
+    // Caddy's.
     // The sandbox relay belongs to this container: remove it under the same
     // budget (a leftover is replaced on the next boot, but a clean shutdown
     // leaves no orphan for the next install to sweep).
     let relay_stop = host::sandbox::relay::remove_ours();
-    tokio::join!(
-        host::supervisor::stop_all(&procs, budget),
-        control_stop,
-        relay_stop
-    );
+    tokio::join!(host::supervisor::stop_all(&procs, budget), relay_stop);
     if let Some(tunnel) = &tunnel_child {
         tunnel.stop(std::time::Duration::from_secs(5)).await;
     }

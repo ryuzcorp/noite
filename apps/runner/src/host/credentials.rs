@@ -952,10 +952,6 @@ pub async fn reconcile_orphans(pool: &sqlx::SqlitePool) -> anyhow::Result<Orphan
     Ok(report)
 }
 
-/// Scope key of the reserved control fleet's operator token row. Tenant
-/// fleets key on [`Scope::key`] (`app:<app_id>`, `env:<env_id>`).
-pub const CONTROL_OPERATOR_SCOPE: &str = "control";
-
 /// Cello's operator-token variable: set on every fleet node, and sent back
 /// on every runner-to-Cello internal call — the Bearer header for HTTP, the
 /// env for the in-tree CLIs that read it themselves. Probes use the public

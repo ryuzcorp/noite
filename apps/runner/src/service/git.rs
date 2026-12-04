@@ -238,7 +238,6 @@ mod tests {
                 ))),
                 started_at: chrono::Utc::now(),
                 source_maps: Default::default(),
-                control_boot: Default::default(),
             };
             let app = crate::db::create_app(
                 &state.pool,

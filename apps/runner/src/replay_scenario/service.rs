@@ -9,12 +9,13 @@
 //! sha, outcome)` with no secrets.
 //!
 //! The worker half ([`drive_once`], [`replay_worker`]) claims queued runs
-//! and executes them through [`run_claimed`](super::run::run_claimed). Main
-//! wiring (delivery wave): spawn `replay_worker` next to the reconcile
-//! loop with the runner's heavy-job semaphore and the Cello-backed
-//! [`SideProvisioner`](super::run::SideProvisioner) once it lands. Until
-//! then `start_run` queues validated, fingerprinted runs that `run_status`
-//! reports and the worker picks up — no fleet work is faked in between.
+//! and executes them through [`run_claimed`](super::run::run_claimed).
+//! `main` spawns `replay_worker` next to the reconcile loop with the
+//! runner's heavy-job semaphore and the Cello-backed
+//! [`SideProvisioner`](super::run::SideProvisioner)
+//! ([`crate::host::side_provisioner`]); `start_run` queues validated,
+//! fingerprinted runs that `run_status` reports and the worker picks up —
+//! no fleet work is faked in between.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
+use crate::host::side_provisioner::verify_claim_pins;
 use crate::models;
 use crate::AppState;
 
@@ -32,7 +34,8 @@ use super::diff::{StepDiff, TableDiff};
 use super::fixtures::render_schema_dump;
 use super::materialize::materialize;
 use super::run::{
-    is_pinned_sha, run_claimed, run_fingerprint_hex, ReplayStatus, SideProvisioner, StepSender,
+    is_pinned_sha, run_claimed, run_fingerprint_hex, ReplayStatus, SideError, SideProvisioner,
+    StepSender,
 };
 use super::store::{ReplayReportRow, ReplayRunRow, ReplayStore};
 
@@ -259,7 +262,11 @@ pub async fn start_run(
     let store = ReplayStore::new(state.pool.clone());
     store.ensure_schema().await.map_err(internal)?;
     let replay_id = models::new_id();
-    let scenario_text = String::from_utf8_lossy(&scenario.canonical_json()).into_owned();
+    // Store the validated original document, not the canonical digest
+    // bytes: the worker re-parses this text with the scenario loader, which
+    // only accepts the loader shape (the canonical flat step rows do not
+    // parse). Pins still travel as digests; spelling never affects them.
+    let scenario_text = body.scenario.clone();
     let fixtures_text = super::run::fixtures_json(&fixture_bytes);
     let env_text = serde_json::to_string(&body.env).unwrap_or_else(|_| "{}".to_string());
     // Cello pins resolve at execution time; the worker rewrites the final
@@ -585,8 +592,13 @@ pub async fn inspect_error(
     })
 }
 
-/// Claim the oldest queued run and execute it. Errors are already recorded
-/// on the row by the shared finalizer; the worker just moves on.
+/// Claim the oldest queued run and execute it. The claim itself is the
+/// generation fence: one atomic `Queued -> Preparing` transition, so a
+/// second worker can never execute the same replay, and a run cancelled
+/// before its claim is never picked up at all. A claim whose queued bytes
+/// no longer digest to the recorded pack pins fails closed here, before
+/// the heavy permit or any fleet work. Errors are already recorded on the
+/// row by the shared finalizer; the worker just moves on.
 pub async fn drive_once<P, S>(
     store: &ReplayStore,
     provisioner: &P,
@@ -605,15 +617,29 @@ where
         }
     };
     let replay_id = claim.replay_id.clone();
+    // Pin fence, before the heavy permit and before any fleet work: the
+    // queued scenario/fixture/env bytes must still digest to the pins the
+    // enqueue call recorded. A mismatch (a row edited under a queued run)
+    // fails the run closed with no side ever provisioned.
+    if let Err(reason) = verify_claim_pins(store, &claim).await {
+        tracing::warn!(replay = %replay_id, reason = %reason, "replay pin fence refused the claimed run");
+        if let Err(e) = store
+            .fail_run(&replay_id, &SideError::new(None, "prepare", reason))
+            .await
+        {
+            tracing::warn!(replay = %replay_id, error = %e, "replay pin-fence failure not recorded");
+        }
+        return Some(replay_id);
+    }
     if let Err(e) = run_claimed(store, provisioner, sender, admission.clone(), &claim).await {
         tracing::warn!(replay = %replay_id, error = %e, "replay execution failed");
     }
     Some(replay_id)
 }
 
-/// The queue worker. Main wiring (delivery wave): spawn beside the
-/// reconcile loop with the runner's heavy-job semaphore and the
-/// Cello-backed provisioner. Exits when `shutdown` flips.
+/// The queue worker, spawned from `main` beside the reconcile loop with
+/// the runner's heavy-job semaphore and the Cello-backed provisioner.
+/// Exits when `shutdown` flips.
 pub async fn replay_worker<P, S>(
     pool: sqlx::SqlitePool,
     provisioner: P,
@@ -953,5 +979,429 @@ mod tests {
         let (text, cut) = cap_chars("héllo wörld", 5);
         assert!(cut);
         assert_eq!(text.chars().count(), 5 + "…[truncated]".chars().count());
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::super::egress::{FenceKind, FenceReceipt};
+    use super::super::materialize::{materialize, RenderedStep};
+    use super::super::run::{
+        fixtures_json, is_readonly_query, run_claimed, run_fingerprint_hex, D1Read, D1Write,
+        ProvisionedSide, ReplayStatus, RunError, SentStep, Side, SideError, SideProvisioner,
+        StepSender,
+    };
+    use super::super::scenario::Scenario;
+    use super::super::store::ReplayStore;
+    use super::drive_once;
+
+    const SCENARIO_YAML: &str = "version: 1\ntimeout_seconds: 30\nfixture:\n  d1:\n    DB: fixtures/seed.sql\nenv:\n  APP_MODE: replay\negress: block\nsteps:\n  - name: ping\n    request:\n      method: GET\n      path: /ping\n    expect_status: [200]\nassertions:\n  d1:\n    - binding: DB\n      name: seeded\n      sql: \"SELECT n FROM t\"\n";
+
+    fn seed_fixtures() -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([(
+            "DB".to_string(),
+            b"CREATE TABLE t (n INTEGER);\nINSERT INTO t VALUES (1);\n".to_vec(),
+        )])
+    }
+
+    fn fence_available() -> bool {
+        super::super::egress::check_host_capability().is_ok()
+    }
+
+    struct MemoryD1 {
+        pool: sqlx::SqlitePool,
+    }
+
+    #[async_trait::async_trait]
+    impl D1Read for MemoryD1 {
+        async fn query(
+            &self,
+            sql: &str,
+        ) -> Result<Vec<BTreeMap<String, serde_json::Value>>, RunError> {
+            use sqlx::{Column as _, Row as _};
+            if !is_readonly_query(sql) {
+                return Err(RunError::Side(SideError::new(
+                    None,
+                    "assert",
+                    "assertion is not read-only; replay assertions are SELECT-only",
+                )));
+            }
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&self.pool)
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut map = BTreeMap::new();
+                for index in 0..row.len() {
+                    let name = row.column(index).name().to_string();
+                    let value = row
+                        .try_get::<Option<i64>, _>(index)
+                        .ok()
+                        .flatten()
+                        .map(serde_json::Value::from)
+                        .or_else(|| {
+                            row.try_get::<Option<f64>, _>(index)
+                                .ok()
+                                .flatten()
+                                .and_then(serde_json::Number::from_f64)
+                                .map(serde_json::Value::Number)
+                        })
+                        .or_else(|| {
+                            row.try_get::<Option<String>, _>(index)
+                                .ok()
+                                .flatten()
+                                .map(serde_json::Value::String)
+                        })
+                        .unwrap_or(serde_json::Value::Null);
+                    map.insert(name, value);
+                }
+                out.push(map);
+            }
+            Ok(out)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl D1Write for MemoryD1 {
+        async fn exec_batch(&self, statements: &[String]) -> Result<(), RunError> {
+            let mut tx = self.pool.begin().await?;
+            for statement in statements {
+                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+    }
+
+    struct FakeSender {
+        responses: BTreeMap<String, (u16, Vec<String>, serde_json::Value)>,
+    }
+
+    impl FakeSender {
+        fn ok() -> Self {
+            Self {
+                responses: BTreeMap::from([(
+                    "/ping".to_string(),
+                    (200, Vec::new(), serde_json::json!({"ok": true})),
+                )]),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StepSender for FakeSender {
+        async fn send(
+            &self,
+            _origin: &str,
+            rendered: &RenderedStep,
+            _cookie: Option<String>,
+            _timeout: Duration,
+        ) -> Result<SentStep, RunError> {
+            let (status, set_cookies, body) = self
+                .responses
+                .get(&rendered.path)
+                .cloned()
+                .unwrap_or((404, Vec::new(), serde_json::json!({"error": "not found"})));
+            Ok(SentStep {
+                status,
+                set_cookies,
+                body,
+            })
+        }
+    }
+
+    struct FakeProvisioner {
+        provisions: Mutex<Vec<(Side, String)>>,
+        teardowns: Mutex<Vec<String>>,
+        fail: Option<Side>,
+    }
+
+    impl FakeProvisioner {
+        fn new(fail: Option<Side>) -> Self {
+            Self {
+                provisions: Mutex::new(Vec::new()),
+                teardowns: Mutex::new(Vec::new()),
+                fail,
+            }
+        }
+
+        fn provisioned(&self) -> Vec<(Side, String)> {
+            self.provisions.lock().expect("provisions lock").clone()
+        }
+
+        fn torn_down(&self) -> Vec<String> {
+            self.teardowns.lock().expect("teardowns lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SideProvisioner for FakeProvisioner {
+        async fn cello_version(&self) -> String {
+            "test-cello".to_string()
+        }
+
+        async fn provision(
+            &self,
+            side: Side,
+            sha: &str,
+            _env: &BTreeMap<String, String>,
+            _bucket_prefix: &str,
+        ) -> Result<ProvisionedSide, RunError> {
+            self.provisions
+                .lock()
+                .expect("provisions lock")
+                .push((side, sha.to_string()));
+            if self.fail == Some(side) {
+                return Err(RunError::Side(SideError::new(
+                    Some(side),
+                    "boot",
+                    "injected boot failure",
+                )));
+            }
+            let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+                .await
+                .expect("memory pool");
+            Ok(ProvisionedSide {
+                base_url: format!("http://{}:1", side.as_str()),
+                fence: FenceReceipt {
+                    kind: FenceKind::Netns,
+                    detail: "test".to_string(),
+                },
+                read: Arc::new(MemoryD1 { pool: pool.clone() }),
+                write: Arc::new(MemoryD1 { pool }),
+                artifact_id: format!("artifact-{}", side.as_str()),
+                migrations: Vec::new(),
+            })
+        }
+
+        async fn teardown(&self, side: Side, provisioned: ProvisionedSide) {
+            self.teardowns.lock().expect("teardowns lock").push(format!(
+                "{}:{}",
+                side.as_str(),
+                provisioned.artifact_id
+            ));
+        }
+    }
+
+    async fn empty_store() -> ReplayStore {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("pool");
+        let store = ReplayStore::new(pool);
+        store.ensure_schema().await.expect("schema");
+        store
+    }
+
+    async fn enqueue(store: &ReplayStore, replay_id: &str) {
+        let scenario = Scenario::parse_yaml(SCENARIO_YAML).expect("scenario parses");
+        let fixtures = seed_fixtures();
+        let materialized = materialize(&scenario, &fixtures).expect("materializes");
+        let fingerprint = run_fingerprint_hex(
+            &materialized,
+            &"a".repeat(40),
+            &"b".repeat(40),
+            "test-runner",
+            "test-cello",
+        );
+        store
+            .create_run(
+                replay_id,
+                "proj",
+                &"a".repeat(40),
+                &"b".repeat(40),
+                &materialized,
+                &fingerprint,
+                "test-cello",
+                SCENARIO_YAML,
+                &fixtures_json(&fixtures),
+                "{}",
+            )
+            .await
+            .expect("create run");
+    }
+
+    fn admission() -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(1))
+    }
+
+    /// Enqueue → worker claim → pass recorded → both sides torn down. The
+    /// fake proves the executor contract; no live Cello is involved.
+    #[tokio::test]
+    async fn worker_records_pass_and_tears_down() {
+        if !fence_available() {
+            return;
+        }
+        let store = empty_store().await;
+        enqueue(&store, "run-pass").await;
+        let provisioner = FakeProvisioner::new(None);
+        let sender = FakeSender::ok();
+        let got = drive_once(&store, &provisioner, &sender, &admission()).await;
+        assert_eq!(got.as_deref(), Some("run-pass"));
+        let row = store
+            .get_run("run-pass")
+            .await
+            .expect("row read")
+            .expect("row exists");
+        assert_eq!(row.status, ReplayStatus::Matched.as_str());
+        assert!(row.report_id.is_some(), "verdict carries its report");
+        let report = store
+            .get_report("run-pass")
+            .await
+            .expect("report read")
+            .expect("report exists");
+        assert_eq!(report.verdict, ReplayStatus::Matched.as_str());
+        assert_eq!(
+            provisioner.provisioned(),
+            vec![(Side::Base, "a".repeat(40)), (Side::Head, "b".repeat(40))],
+            "base provisions before head, pinned SHAs in"
+        );
+        assert_eq!(provisioner.torn_down().len(), 2, "every side tears down");
+    }
+
+    /// A side that fails to boot records `Errored` naming the side and
+    /// stage — never a verdict — and the healthy side still tears down.
+    #[tokio::test]
+    async fn worker_records_side_failure_and_still_tears_down() {
+        if !fence_available() {
+            return;
+        }
+        let store = empty_store().await;
+        enqueue(&store, "run-fail").await;
+        let provisioner = FakeProvisioner::new(Some(Side::Head));
+        let sender = FakeSender::ok();
+        let got = drive_once(&store, &provisioner, &sender, &admission()).await;
+        assert_eq!(got.as_deref(), Some("run-fail"));
+        let row = store
+            .get_run("run-fail")
+            .await
+            .expect("row read")
+            .expect("row exists");
+        assert_eq!(row.status, ReplayStatus::Errored.as_str());
+        let side_error = row.side_error.expect("failure names its cause");
+        assert!(side_error.contains("head"), "names the side: {side_error}");
+        assert!(side_error.contains("boot"), "names the stage: {side_error}");
+        assert!(
+            store
+                .get_report("run-fail")
+                .await
+                .expect("report read")
+                .is_none(),
+            "no verdict without a comparison"
+        );
+        assert_eq!(
+            provisioner.provisioned().len(),
+            2,
+            "both sides are attempted in order"
+        );
+        assert_eq!(
+            provisioner.torn_down().len(),
+            1,
+            "the healthy side tears down"
+        );
+    }
+
+    /// A run cancelled while queued is never claimed, and a run cancelled
+    /// after its atomic claim never executes: the worker provisions nothing
+    /// for superseded work.
+    #[tokio::test]
+    async fn superseded_run_never_provisions() {
+        if !fence_available() {
+            return;
+        }
+        let store = empty_store().await;
+        enqueue(&store, "run-cancelled").await;
+        assert!(store.cancel_run("run-cancelled").await.expect("cancel"));
+        let provisioner = FakeProvisioner::new(None);
+        let sender = FakeSender::ok();
+        assert_eq!(
+            drive_once(&store, &provisioner, &sender, &admission()).await,
+            None,
+            "cancelled queued runs are never claimed"
+        );
+        // The race window: claimed, then cancelled before execution.
+        enqueue(&store, "run-race").await;
+        let claim = store
+            .claim_queued()
+            .await
+            .expect("claim read")
+            .expect("claim exists");
+        assert!(store.cancel_run("run-race").await.expect("cancel"));
+        let outcome = run_claimed(&store, &provisioner, &sender, admission(), &claim).await;
+        assert!(
+            matches!(outcome, Err(RunError::Cancelled)),
+            "cancelled claim aborts before provisioning"
+        );
+        assert!(
+            provisioner.provisioned().is_empty(),
+            "a superseded run never provisions"
+        );
+    }
+
+    /// A row edited under a queued run (fixture bytes no longer digest to
+    /// the recorded pack pin) fails closed: `Errored`, no side provisioned.
+    #[tokio::test]
+    async fn fixture_digest_mismatch_fails_closed() {
+        if !fence_available() {
+            return;
+        }
+        let store = empty_store().await;
+        enqueue(&store, "run-tampered").await;
+        sqlx::query("UPDATE replay_run SET fixtures_text = ? WHERE id = ?")
+            .bind("{\"DB\":\"CREATE TABLE t (n INTEGER);\\nINSERT INTO t VALUES (2);\\n\"}")
+            .bind("run-tampered")
+            .execute(store.pool())
+            .await
+            .expect("tamper");
+        let provisioner = FakeProvisioner::new(None);
+        let sender = FakeSender::ok();
+        let got = drive_once(&store, &provisioner, &sender, &admission()).await;
+        assert_eq!(got.as_deref(), Some("run-tampered"));
+        let row = store
+            .get_run("run-tampered")
+            .await
+            .expect("row read")
+            .expect("row exists");
+        assert_eq!(row.status, ReplayStatus::Errored.as_str());
+        let side_error = row.side_error.expect("failure names its cause");
+        assert!(
+            side_error.contains("fixture"),
+            "names the pin that moved: {side_error}"
+        );
+        assert!(
+            provisioner.provisioned().is_empty(),
+            "a digest mismatch never provisions"
+        );
+        assert!(provisioner.torn_down().is_empty(), "nothing to tear down");
+    }
+
+    /// Without a host fence primitive the worker refuses before
+    /// provisioning: no fleet work runs unfenced.
+    #[tokio::test]
+    async fn unfenced_host_refuses_before_provisioning() {
+        if fence_available() {
+            return;
+        }
+        let store = empty_store().await;
+        enqueue(&store, "run-unfenced").await;
+        let provisioner = FakeProvisioner::new(None);
+        let sender = FakeSender::ok();
+        let got = drive_once(&store, &provisioner, &sender, &admission()).await;
+        assert_eq!(got.as_deref(), Some("run-unfenced"));
+        let row = store
+            .get_run("run-unfenced")
+            .await
+            .expect("row read")
+            .expect("row exists");
+        assert_eq!(row.status, ReplayStatus::Errored.as_str());
+        assert!(
+            provisioner.provisioned().is_empty(),
+            "unfenced hosts never provision"
+        );
     }
 }

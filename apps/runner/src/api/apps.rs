@@ -25,19 +25,19 @@ fn cgroup_readiness(tenancy: &Tenancy, active: bool, detail: &str) -> Option<Rea
 }
 
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    // Busy when a deploy holds the runner: the control DO extends its idle
-    // window on this flag so long builds never sleep mid-flight.
+    // Busy when a deploy holds the runner: informational for operators
+    // (in-process gates read the deploy map directly, not this endpoint).
     let busy = !crate::host::deploy::snapshot_claimed(&state.deploying)
         .await
         .is_empty();
     Json(json!({ "busy": busy, "ok": true, "service": "noite-runner" }))
 }
 
-/// Readiness for the edge (SPEC, Readiness): 200 only when all hold —
-/// first reconcile pass, bucket reachable (head-bucket cached 5 s),
-/// multi-tenancy isolation checks passed, the control fleet healthy, Caddy's
-/// last config load accepted. Body names the failing ones so one healthcheck
-/// fits Compose, Railway, Coolify and Fly.
+/// Readiness for the edge (SPEC, Readiness; Farol: no control fleet): 200
+/// only when all hold — first reconcile pass, bucket reachable (head-bucket
+/// cached 5 s), multi-tenancy isolation checks passed, Caddy's last config
+/// load accepted. Body names the failing ones so one healthcheck fits
+/// Compose, Railway, Coolify and Fly.
 pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     let reconciled = state.ready.load(std::sync::atomic::Ordering::Relaxed);
     let mut failures: Vec<ReadyFailure> = Vec::new();
@@ -79,43 +79,6 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(failure) = cgroup_readiness(&state.config.tenancy, cgroups_active, &cgroups_detail)
     {
         failures.push(failure);
-    }
-    // Control fleet #0 (absent in the dev image, where vite dev serves it).
-    if std::path::Path::new(&state.config.control_bundle_dir).exists() {
-        // One client for every probe: Docker calls this every 10 s, and a
-        // fresh pool per call was pure allocation.
-        static CONTROL_HEALTH: std::sync::LazyLock<reqwest::Client> =
-            std::sync::LazyLock::new(|| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(2))
-                    .build()
-                    .unwrap_or_default()
-            });
-        let healthy = CONTROL_HEALTH
-            .get("http://127.0.0.1:8090/.well-known/cello/health")
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        // A boot failure (deploy or migrations) is reported even when the
-        // fleet answers its probe: during a migration outage the worker is
-        // up serving the 503 "migrating" page, so gating the cause on the
-        // probe would drop a real failure and /ready would read green.
-        let cause = state
-            .control_boot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        match cause {
-            Some(reason) => {
-                failures.push(ReadyFailure::Control(format!(
-                    "fleet not healthy yet ({reason})"
-                )));
-            }
-            None if !healthy => {
-                failures.push(ReadyFailure::Control("fleet not healthy yet".into()));
-            }
-            None => {}
-        }
     }
     {
         let (ok, detail) = crate::host::caddy::admin_status();
@@ -422,61 +385,5 @@ mod tests {
             crate::Readiness::resolve(true, vec![crate::ReadyFailure::Reconcile]),
             crate::Readiness::Degraded { .. }
         ));
-    }
-
-    /// A migration outage fails /ready even while the control fleet answers
-    /// its health probe: the worker is up (serving the 503 "migrating"
-    /// page), so gating the recorded boot cause on the probe would read
-    /// green while the UI 503s.
-    #[tokio::test]
-    async fn ready_names_a_boot_cause_beside_a_healthy_probe() {
-        // Stub the fleet health gate: 200 on the probe, so the recorded
-        // cause below is what fails the gate, not the probe.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:8090")
-            .await
-            .expect("probe stub binds");
-        let probe = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut request = vec![0u8; 4096];
-                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
-                let _ = tokio::io::AsyncWriteExt::write_all(
-                    &mut socket,
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                )
-                .await;
-            }
-        });
-        let harness = crate::api::tests::Harness::with_config(|config| {
-            let bundle = std::env::temp_dir()
-                .join(format!("noite-ready-control-{}", crate::models::new_id()));
-            std::fs::create_dir_all(&bundle).expect("bundle dir");
-            config.control_bundle_dir = bundle.to_string_lossy().into_owned();
-        })
-        .await;
-        *harness
-            .state
-            .control_boot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some("migrations failed: control migrate failed: migration m failed: boom".to_string());
-        let (status, body) = harness.rest("GET", "/ready", None).await;
-        probe.abort();
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        let failing = body["failing"]
-            .as_array()
-            .expect("failing array")
-            .iter()
-            .filter_map(|entry| entry.as_str())
-            .collect::<Vec<_>>();
-        assert!(
-            failing
-                .iter()
-                .any(|entry| entry.contains("migrations failed: control migrate failed")),
-            "the boot cause fails the gate: {failing:?}"
-        );
-        harness.finish().await;
     }
 }

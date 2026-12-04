@@ -218,16 +218,6 @@ fn matchers() -> Vec<String> {
         "@fleetish {".into(),
         "\texpression {http.vars.edge_route} == 'tenant' || {http.vars.edge_route} == 'custom' || {http.vars.edge_route} == 'env'".into(),
         "}".into(),
-        "@controish {".into(),
-        "\texpression {http.vars.edge_route} == 'control'".into(),
-        "}".into(),
-        // The control generation from before the pod was removed still serves
-        // these files until `ensure_deployed` swaps it; a 404 here keeps them
-        // from being fetchable under the control origin in that window.
-        "@retired_pod_assets {".into(),
-        "\tpath /noite-pod-host.html /noite-pod-host.js /__sw__.js /__worker__.js /__nodepod_bridge__*".into(),
-        "\texpression {http.vars.edge_route} == 'control'".into(),
-        "}".into(),
         "@tenant_framed {".into(),
         "\theader Sec-Fetch-Dest iframe".into(),
         "\texpression {http.vars.edge_route} == 'tenant'".into(),
@@ -285,9 +275,6 @@ fn route_block(cfg: &Config) -> Vec<String> {
         "\thandle @deny {".into(),
         "\t\trespond 404".into(),
         "\t}".into(),
-        "\thandle @retired_pod_assets {".into(),
-        "\t\trespond 404".into(),
-        "\t}".into(),
     ];
     out.extend([
         "\thandle @auth {".into(),
@@ -331,31 +318,11 @@ fn route_block(cfg: &Config) -> Vec<String> {
         out.push(format!("\t\t{line}"));
     }
     out.push("\t}".into());
-    if cfg.edge.trusted_proxies.is_empty() {
-        out.push("\thandle {".into());
-        for line in proxy_block("{http.vars.edge_upstream}", &[]) {
-            out.push(format!("\t\t{line}"));
-        }
-        out.push("\t}".into());
-    } else {
-        // The control worker keys its own auth limits on the right-most
-        // X-Forwarded-For entry. Behind a trusted proxy Caddy appends the
-        // proxy's address there, so hand the worker the resolved visitor
-        // instead (fleets keep Caddy's default X-Forwarded-For).
-        out.push("\thandle @controish {".into());
-        for line in proxy_block(
-            "{http.vars.edge_upstream}",
-            &["header_up X-Forwarded-For {client_ip}"],
-        ) {
-            out.push(format!("\t\t{line}"));
-        }
-        out.push("\t}".into());
-        out.push("\thandle {".into());
-        for line in proxy_block("{http.vars.edge_upstream}", &[]) {
-            out.push(format!("\t\t{line}"));
-        }
-        out.push("\t}".into());
+    out.push("\thandle {".into());
+    for line in proxy_block("{http.vars.edge_upstream}", &[]) {
+        out.push(format!("\t{line}"));
     }
+    out.push("\t}".into());
     out.push("}".into());
     out
 }
@@ -363,7 +330,7 @@ fn route_block(cfg: &Config) -> Vec<String> {
 /// `handle_errors`, not `handle_response`: this catches only Caddy-generated
 /// errors (refused dial, no available upstream), while Cello's own 503
 /// responses (load shedding) pass through unchanged. Fleet/env routes get
-/// the starting page; control/api keep Caddy's default 502.
+/// the starting page; every other route keeps Caddy's default 502.
 fn errors_block() -> Vec<String> {
     let mut out = vec![
         "handle_errors {".into(),
@@ -647,25 +614,15 @@ mod tests {
     }
 
     #[test]
-    fn retired_pod_assets_are_a_permanent_control_404() {
+    fn deny_runs_before_the_auth_path() {
         let cfg = prod_config();
         let out = static_caddyfile(&cfg);
-        // A stale control generation still serves these until it is swapped;
-        // the control origin must 404 them regardless.
-        assert!(out.contains("handle @retired_pod_assets {"), "{out}");
-        assert!(out.contains("/noite-pod-host.html"), "{out}");
-        assert!(out.contains("/__sw__.js"), "{out}");
-        assert!(out.contains("/__nodepod_bridge__*"), "{out}");
-        let at = out.find("@retired_pod_assets {").expect("deny matcher");
-        let block = &out[at..(at + 300).min(out.len())];
-        assert!(block.contains("/noite-pod-host.html"), "{block}");
-        assert!(block.contains("/__nodepod_bridge__*"), "{block}");
-        assert!(
-            block.contains("{http.vars.edge_route} == 'control'"),
-            "the 404 is scoped to the control host: {block}"
-        );
-        // It runs before the auth path and every proxy branch.
-        let deny = out.find("handle @retired_pod_assets").expect("deny");
+        // The deny branch stays first in the route block: denied route
+        // kinds 404 before the auth path or any proxy branch runs.
+        assert!(out.contains("handle @deny {"), "{out}");
+        assert!(!out.contains("@retired_pod_assets"), "{out}");
+        assert!(!out.contains("@controish"), "{out}");
+        let deny = out.find("handle @deny").expect("deny");
         let auth = out.find("handle @auth {").expect("auth");
         assert!(deny < auth, "{out}");
     }
@@ -777,37 +734,11 @@ mod tests {
             out.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
             "{out}"
         );
-        assert!(
-            out.contains("header_up X-Forwarded-For {client_ip}"),
-            "{out}"
-        );
+        // Farol serves no local control UI, so no branch rewrites the
+        // visitor header anymore: every upstream keeps Caddy's default.
+        assert!(!out.contains("header_up X-Forwarded-For"), "{out}");
     }
 
-    #[test]
-    fn the_control_host_permanently_404s_the_retired_pod_assets() {
-        let cfg = prod_config();
-        let out = static_caddyfile(&cfg);
-        // The six retired pod files stay a permanent 404 on the control
-        // origin: the previous control generation serves them until
-        // `ensure_deployed` swaps it, and none of them is a real asset.
-        let at = out.find("@retired_pod_assets {").expect("deny matcher");
-        let block = &out[at..(at + 300).min(out.len())];
-        for path in [
-            "/noite-pod-host.html",
-            "/noite-pod-host.js",
-            "/__sw__.js",
-            "/__worker__.js",
-            "/__nodepod_bridge__*",
-        ] {
-            assert!(block.contains(path), "{path} is denied\n{block}");
-        }
-        assert!(out.contains("handle @retired_pod_assets {"), "{out}");
-        // The old pod proxy/allowlist plumbing is gone.
-        assert!(!out.contains("@podblocked"), "{out}");
-        assert!(!out.contains("@controlblocked"), "{out}");
-        assert!(!out.contains("@hostframe"), "{out}");
-        assert!(!out.contains("@sw {"), "{out}");
-    }
     #[test]
     fn every_site_answers_with_server_noite() {
         // Data-driven over the generated blocks, not one hardcoded string:

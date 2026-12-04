@@ -113,8 +113,7 @@ struct AppRoutes<'a> {
 
 /// The per-visitor zone name of a platform host. Platform zones live under
 /// `platform:` and app zones under `app:<slug>:`, so no slug can name a
-/// platform zone: a tenant slug `control` used to get `client_control`, the
-/// control host's own zone, and the two shared one per-visitor budget.
+/// platform zone and share its per-visitor budget.
 fn platform_client_zone(kind: &str) -> String {
     format!("platform:client:{kind}")
 }
@@ -153,20 +152,6 @@ fn fleet_route(
         },
         asleep,
         gated,
-    }
-}
-
-fn unzoned(kind: EdgeKind, upstream: String) -> EdgeRoute {
-    EdgeRoute {
-        kind,
-        upstream,
-        rewrite: None,
-        client_rpm: 0,
-        client_zone: String::new(),
-        app_rpm: 0,
-        app_zone: String::new(),
-        asleep: false,
-        gated: false,
     }
 }
 
@@ -209,34 +194,14 @@ fn upstream(cfg: &Config, port: i64) -> String {
     format!("{}:{port}", cfg.caddy_upstream_host)
 }
 
-/// Every hostname the platform itself routes, with its route: the control
-/// hosts, the loopback healthcheck, then the API and Git hosts under every
-/// tenant base. The route table inserts this list before any app route, and
+/// Every hostname the platform itself routes, with its route: the API and
+/// Git hosts under every tenant base (Farol serves no local control UI, so
+/// the bare base and any extra host fall through to the fallback page).
+/// The route table inserts this list before any app route, and
 /// `lifecycle::slug_ok` refuses a slug whose tenant host lands on one — so
-/// the reservation and the table share one set and cannot drift when
-/// `CONTROL_SUBDOMAIN` or `CONTROL_EXTRA_HOSTS` changes.
+/// the reservation and the table share one set and cannot drift.
 pub fn platform_routes(cfg: &Config) -> Vec<(String, EdgeRoute)> {
-    let mut out: Vec<(String, EdgeRoute)> = cfg
-        .control_hosts()
-        .into_iter()
-        .map(|host| {
-            (
-                host.to_lowercase(),
-                client_zoned(
-                    cfg,
-                    EdgeKind::Control,
-                    cfg.caddy_control_upstream.clone(),
-                    &platform_client_zone("control"),
-                    cfg.edge.client_rpm,
-                ),
-            )
-        })
-        .collect();
-    // The loopback healthcheck carries no zones (it never had a guard).
-    out.push((
-        "127.0.0.1".into(),
-        unzoned(EdgeKind::Control, cfg.caddy_control_upstream.clone()),
-    ));
+    let mut out: Vec<(String, EdgeRoute)> = Vec::new();
     for base in cfg.tenant_bases() {
         out.push((
             format!("api.{base}").to_lowercase(),
@@ -309,16 +274,16 @@ pub fn build_table(
     limits: &[AppLimit],
     envs: &[EnvironmentRoute],
 ) -> EdgeTable {
-    // First-wins: the control hosts come first in `platform_routes`, so even
-    // a misconfigured `CONTROL_SUBDOMAIN=api` leaves the control route in
-    // place instead of letting the api/git route shadow it.
+    // First-wins: `platform_routes` are inserted before any app route, so a
+    // tenant slug or custom claim that spells one is dropped below instead
+    // of shadowing the API/Git backend.
     let mut exact: HashMap<String, EdgeRoute> = HashMap::new();
     for (host, route) in platform_routes(cfg) {
         exact.entry(host).or_insert(route);
     }
     // Platform routes win every host collision below: a tenant slug or a
     // custom claim that spells one of these hosts is dropped (warned), never
-    // allowed to overwrite the control/API/Git backend.
+    // allowed to overwrite the API/Git backend.
     let platform = exact.clone();
     let mut wildcards = Vec::new();
     // Tenants serve under every DNS base; custom domains when verified.
@@ -797,9 +762,10 @@ mod tests {
         assert_eq!(tenant.client_rpm, cfg.edge.client_rpm);
         assert!(!tenant.asleep && !tenant.gated);
 
-        let control = t.exact.get("localhost").expect("control route");
-        assert_eq!(control.kind, EdgeKind::Control);
-        assert_eq!(control.upstream, cfg.caddy_control_upstream);
+        // Farol serves no local control UI: the bare base has no exact
+        // route and falls through to the wildcard fallback, like any
+        // unknown host.
+        assert!(!t.exact.contains_key("localhost"), "no control route");
 
         let api = t.exact.get("api.localhost").expect("api route");
         assert_eq!(api.kind, EdgeKind::Api);
@@ -825,13 +791,12 @@ mod tests {
         assert_eq!(unknown.route.kind, EdgeKind::Fallback);
     }
 
-    /// Zone names are namespaced by owner, so a slug that spells a platform
-    /// name (`control`, `fallback`) cannot share that host's per-visitor
-    /// budget.
+    /// Zone names are namespaced by owner, so a tenant never shares a
+    /// platform host's per-visitor budget.
     #[test]
     fn platform_hosts_and_tenants_keep_separate_zones() {
         let cfg = config_for_tests();
-        let apps: Vec<App> = ["control", "preview", "fallback"]
+        let apps: Vec<App> = ["preview", "fallback", "console"]
             .iter()
             .map(|slug| test_app(slug))
             .collect();
@@ -841,13 +806,13 @@ mod tests {
         for route in t.exact.values().chain(wildcard_routes) {
             let platform_route = matches!(
                 route.kind,
-                EdgeKind::Control | EdgeKind::Api | EdgeKind::Git | EdgeKind::Fallback
+                EdgeKind::Api | EdgeKind::Git | EdgeKind::Fallback
             );
             if platform_route && !route.client_zone.is_empty() {
                 platform.insert(route.client_zone.clone());
             }
         }
-        for kind in ["control", "api", "git", "fallback"] {
+        for kind in ["api", "git", "fallback"] {
             assert!(
                 platform.contains(&format!("platform:client:{kind}")),
                 "platform zone {kind} missing from {platform:?}"
@@ -868,32 +833,27 @@ mod tests {
         }
     }
 
-    /// A tenant slug that spells a custom `CONTROL_SUBDOMAIN` must never take
-    /// the control host: the platform route is inserted first and the tenant
-    /// route is dropped (the app row survives, only its route is lost).
+    /// A tenant slug that spells a custom `CONTROL_SUBDOMAIN` now takes the
+    /// host: Farol serves no local control UI, so the platform reserves no
+    /// control route (slug validation derives from the same table).
     #[test]
-    fn platform_host_wins_a_tenant_slug_collision() {
+    fn tenant_slug_wins_a_retired_control_subdomain() {
         let mut cfg = config_for_tests();
         cfg.control_subdomain = "console".into();
         let app = test_app("console");
         let t = build_table(&cfg, std::slice::from_ref(&app), &[], &[], &[]);
-        let control = t.exact.get("console.localhost").expect("control host");
-        assert_eq!(control.kind, EdgeKind::Control);
-        assert_eq!(control.upstream, cfg.caddy_control_upstream);
-        assert!(
-            !t.exact.values().any(|r| r.kind == EdgeKind::Tenant),
-            "the colliding tenant route must be dropped"
-        );
+        let route = t.exact.get("console.localhost").expect("tenant route");
+        assert_eq!(route.kind, EdgeKind::Tenant);
     }
 
-    /// First-wins platform insertion: even a hand-written table config where
-    /// the control subdomain is `api` keeps the control route.
+    /// A `CONTROL_SUBDOMAIN=api` no longer shadows the API route: the
+    /// platform keeps exactly one route per API/Git host.
     #[test]
-    fn control_host_wins_an_api_name_collision() {
+    fn api_subdomain_stays_the_api_route() {
         let mut cfg = config_for_tests();
         cfg.control_subdomain = "api".into();
         let t = build_table(&cfg, &[], &[], &[], &[]);
-        assert_eq!(t.exact["api.localhost"].kind, EdgeKind::Control);
+        assert_eq!(t.exact["api.localhost"].kind, EdgeKind::Api);
     }
 
     /// The reconcile tick rebuilds the table every few seconds; a colliding
@@ -905,23 +865,29 @@ mod tests {
         assert!(!first_drop_warning(host), "later passes stay quiet");
     }
 
-    /// A dotted/uppercase extra control host canonicalizes to the host the
-    /// edge actually matches, so a tenant cannot take the reachable form.
+    /// A dotted/uppercase extra host canonicalizes to the host the edge
+    /// actually matches; it adds an API/Git tenant base but reserves no
+    /// control host, so a tenant takes the bare form.
     #[test]
-    fn dotted_control_extra_hosts_still_win() {
+    fn dotted_extra_hosts_add_a_base_but_no_control_host() {
         let mut cfg = config_for_tests();
         cfg.control_extra_hosts = vec!["Console.Localhost.".into()];
         let app = test_app("console");
         let t = build_table(&cfg, std::slice::from_ref(&app), &[], &[], &[]);
-        let control = t.exact.get("console.localhost").expect("control host");
-        assert_eq!(control.kind, EdgeKind::Control);
+        let route = t.exact.get("console.localhost").expect("tenant route");
+        assert_eq!(route.kind, EdgeKind::Tenant);
         assert!(!t.exact.contains_key("console.localhost."));
+        assert_eq!(
+            t.exact.get("api.console.localhost").map(|r| &r.kind),
+            Some(&EdgeKind::Api),
+            "extras still add an API tenant base"
+        );
     }
 
-    /// Defense in depth: even a verified custom claim (which `domains.add`
-    /// refuses) cannot overwrite a platform host in the table.
+    /// A verified custom claim on a retired control hostname is served: the
+    /// platform reserves API/Git hosts only.
     #[test]
-    fn platform_host_wins_a_custom_domain_collision() {
+    fn custom_domain_wins_a_retired_control_hostname() {
         let mut cfg = config_for_tests();
         cfg.control_subdomain = "console".into();
         let app = test_app("shop");
@@ -934,9 +900,8 @@ mod tests {
             created_at: "t".into(),
         };
         let t = build_table(&cfg, &[app], &[domain], &[], &[]);
-        let control = t.exact.get("console.localhost").expect("control host");
-        assert_eq!(control.kind, EdgeKind::Control);
-        assert!(!t.exact.values().any(|r| r.kind == EdgeKind::Custom));
+        let route = t.exact.get("console.localhost").expect("custom route");
+        assert_eq!(route.kind, EdgeKind::Custom);
     }
 
     /// The platform routes cover every tenant base, so slug validation and
@@ -947,7 +912,6 @@ mod tests {
         cfg.control_extra_hosts = vec!["noite.local".into()];
         let hosts: Vec<String> = platform_routes(&cfg).into_iter().map(|(h, _)| h).collect();
         for host in [
-            "127.0.0.1",
             "api.localhost",
             "git.localhost",
             "api.noite.local",

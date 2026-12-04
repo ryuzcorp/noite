@@ -1430,7 +1430,6 @@ mod tests {
                 ))),
                 started_at: chrono::Utc::now(),
                 source_maps: Default::default(),
-                control_boot: Default::default(),
             };
             let app = test_app(slug);
             // The publish guard reads the row (a publish is only ever for an

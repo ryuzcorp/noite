@@ -39,8 +39,8 @@ pub fn valid_cidr(s: &str) -> bool {
     u32::from(addr) & !mask == 0
 }
 
-/// This container's short id: Docker sets the hostname to it (same read as
-/// `host::control::control_advertise`).
+/// This container's short id: Docker sets the hostname to it (read from
+/// `/etc/hostname`, trimmed; empty when unreadable).
 fn own_container_id() -> Option<String> {
     std::fs::read_to_string("/etc/hostname")
         .ok()

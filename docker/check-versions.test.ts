@@ -44,14 +44,14 @@ describe("checkIntegrityPins", () => {
     const report = checkIntegrityPins({
       ...files,
       dockerfile: files.dockerfile.replace(
-        `@\${NODE_DIGEST} AS node`,
-        " AS node"
+        `@\${CADDY_DIGEST} AS caddy-build`,
+        " AS caddy-build"
       ),
     });
 
     expect(report.failures).toContainEqual(
       expect.stringContaining(
-        `FROM docker.io/library/node:\${NODE_VERSION}-slim must be image:tag@\${DIGEST}`
+        `FROM docker.io/library/caddy:\${CADDY_VERSION}-builder must be image:tag@\${DIGEST}`
       )
     );
   });
@@ -62,14 +62,14 @@ describe("checkIntegrityPins", () => {
     const report = checkIntegrityPins({
       ...files,
       dockerfile: files.dockerfile.replace(
-        /ARG NODE_DIGEST=sha256:[0-9a-f]{64}/u,
-        "ARG NODE_DIGEST=sha256:not-a-digest"
+        /ARG CADDY_DIGEST=sha256:[0-9a-f]{64}/u,
+        "ARG CADDY_DIGEST=sha256:not-a-digest"
       ),
     });
 
     expect(report.failures).toContainEqual(
       expect.stringContaining(
-        "must pin ARG NODE_DIGEST=sha256:<64 hex> exactly once"
+        "must pin ARG CADDY_DIGEST=sha256:<64 hex> exactly once"
       )
     );
   });
@@ -253,14 +253,14 @@ describe("checkIntegrityPins", () => {
     const report = checkIntegrityPins({
       ...files,
       dockerfile: files.dockerfile.replace(
-        `FROM docker.io/library/node:\${NODE_VERSION}-slim@\${NODE_DIGEST} AS node`,
-        `  from docker.io/library/node:\${NODE_VERSION}-slim AS node`
+        `FROM --platform=$BUILDPLATFORM docker.io/library/caddy:\${CADDY_VERSION}-builder@\${CADDY_DIGEST} AS caddy-build`,
+        `  from --platform=$BUILDPLATFORM docker.io/library/caddy:\${CADDY_VERSION}-builder AS caddy-build`
       ),
     });
 
     expect(report.failures).toContainEqual(
       expect.stringContaining(
-        `FROM docker.io/library/node:\${NODE_VERSION}-slim must be image:tag@\${DIGEST}`
+        `FROM docker.io/library/caddy:\${CADDY_VERSION}-builder must be image:tag@\${DIGEST}`
       )
     );
   });
