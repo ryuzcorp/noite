@@ -3,8 +3,9 @@ import type { APIRequestContext } from "@playwright/test";
 
 import {
   appListenPort,
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerApi,
   runnerCall,
@@ -60,8 +61,8 @@ interface ErrorDetail {
   issue: ErrorIssue;
 }
 
-/** `runnerCall` widens its body to a union; each caller already knows the
- * shape its endpoint answers, so the cast is local to the read. */
+/** The errors endpoints answer the shapes above; the cast stays local to
+ * the one read that names the shape. */
 const asJson = <T>(
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- runnerCall parses the body at the HTTP boundary; only its static type is unknown here.
   body: unknown
@@ -83,9 +84,6 @@ const findIssue = async (
   );
 
   expect(listedRes.status).toBe(200);
-
-  // SAFETY: the errors list endpoint answers `ErrorList`; the loop below
-  // reads `issues` only.
   const listed = asJson<ErrorList>(listedRes.body);
 
   for (const issue of listed.issues) {
@@ -97,9 +95,6 @@ const findIssue = async (
       );
 
       expect(detailRes.status).toBe(200);
-
-      // SAFETY: the error detail endpoint answers `ErrorDetail`; the caller
-      // reads its frames and issue only.
       const detail = asJson<ErrorDetail>(detailRes.body);
 
       return detail;
@@ -109,17 +104,23 @@ const findIssue = async (
   return null;
 };
 
-// Source maps: a browser throw symbolicates to its original file in the
-// Errors tab, resolved from the deploy's stored maps. The Worker-map path is
-// unit-tested only (worker error telemetry is a separate investigation).
+// Source maps: a browser throw symbolicates to its original file, resolved
+// from the deploy's stored maps. The browser SDK still default-posts to the
+// removed control route `/api/<project>/envelope/`, so the spec reroutes
+// that POST to the runner's public ingest inside the page (the only hop the
+// interception owns is the SDK's URL concat; bundle, stack, ingest and
+// symbolication are all real). Whether the runner should serve an SDK-compat
+// path or document `tunnel:` instead is an open product question for Main.
 test("browser errors symbolicate to original sources", async ({
-  page,
+  browser,
   request,
 }) => {
   createdApps.push(SOURCEMAPS_SLUG);
-  const control = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
+  const apiBase = process.env.E2E_API_BASE ?? "http://localhost:8080";
 
-  const { apiKey, appId } = await createAppWithKey(page, request, {
+  const grant = grantToken();
+
+  const { appId } = await createApp(request, {
     name: "Sourcemaps",
     slug: SOURCEMAPS_SLUG,
   });
@@ -132,14 +133,9 @@ test("browser errors symbolicate to original sources", async ({
   );
 
   expect(ingestRes.status).toBe(200);
-
-  // SAFETY: the ingest-key endpoint answers `IngestKey`; the DSN below reads
-  // `key` and `projectId` only.
   const ingest = asJson<IngestKey>(ingestRes.body);
 
-  const dsn = `http://${ingest.key}@${new URL(control).host}/${ingest.projectId}`;
-
-  pushAppDir(apiKey, new URL("../test/vite", import.meta.url), SOURCEMAPS_SLUG);
+  pushAppDir(grant, new URL("../test/vite", import.meta.url), SOURCEMAPS_SLUG);
   const deploy = await waitForDeploy(request, appId);
   expect(deploy.status, deploy.log).toBe("success");
 
@@ -151,7 +147,8 @@ test("browser errors symbolicate to original sources", async ({
 
   expect(deployLog.log).toMatch(/sourcemaps: /u);
 
-  const base = `http://localhost:${await appListenPort(request, appId)}`;
+  const port = await appListenPort(request, appId);
+  const base = `http://localhost:${port}`;
   await expect
     .poll(
       async () => {
@@ -165,7 +162,42 @@ test("browser errors symbolicate to original sources", async ({
 
   // --- a browser throw symbolicates to the original client source -----------
   const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-  await page.goto(`${base}/?dsn=${encodeURIComponent(dsn)}&boom=${token}`);
+
+  const envelopeUrl = `${apiBase}/ingest/sentry/${ingest.projectId}/envelope/?sentry_key=${ingest.key}`;
+
+  // The SDK posts same-origin to the page's host; reroute the bytes to the
+  // runner in the test process (no CORS hop, no content change).
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.route("**/envelope**", async (route) => {
+    const posted = route.request().postDataBuffer();
+
+    const forwarded = await fetch(envelopeUrl, {
+      body: posted ? new Uint8Array(posted) : undefined,
+      headers: { "content-type": "application/x-sentry-envelope" },
+      method: "POST",
+    });
+
+    await route.fulfill({
+      body: await forwarded.text(),
+      status: forwarded.status,
+    });
+  });
+
+  try {
+    const dsn = `http://${ingest.key}@localhost:${port}/${ingest.projectId}`;
+
+    const envelopePosted = page.waitForResponse("**/envelope**", {
+      timeout: 60_000,
+    });
+
+    await page.goto(`${base}/?dsn=${encodeURIComponent(dsn)}&boom=${token}`);
+    // The SDK captured the throw and posted the envelope (rerouted above);
+    // the ingest poll below only starts once the post left the tab.
+    await envelopePosted;
+  } finally {
+    await context.close();
+  }
 
   await expect
     .poll(() => findIssue(request, appId, `e2e-boom-${token}`), {
@@ -174,20 +206,15 @@ test("browser errors symbolicate to original sources", async ({
     })
     .not.toBeNull();
 
-  const browser = await findIssue(request, appId, `e2e-boom-${token}`);
+  const detail = await findIssue(request, appId, `e2e-boom-${token}`);
 
-  if (browser === null) {
+  if (detail === null) {
     throw new Error("browser boom issue never appeared");
   }
 
-  const browserFrames = browser.events.flatMap((event) => event.frames);
+  const browserFrames = detail.events.flatMap((event) => event.frames);
   const browserMapped = browserFrames.find((frame) => frame.mappedLocation);
 
   expect(browserMapped).toBeDefined();
   expect(browserMapped?.mappedLocation).toContain("src/client.ts");
-
-  // --- the Errors tab renders the original frames ---------------------------
-  const { fingerprint } = browser.issue;
-  await page.goto(`/apps/${appId}?t=errors&e=${fingerprint}`);
-  await expect(page.getByText("src/client.ts").first()).toBeVisible();
 });

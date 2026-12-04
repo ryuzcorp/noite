@@ -1,22 +1,18 @@
 import { expect, test } from "@playwright/test";
 
-import { deleteApp, findAppId, runnerCall, waitForCreatedApp } from "./helpers";
+import { createApp, deleteApp, findAppId, runnerCall } from "./helpers";
 
-// Custom domains, tenant env vars and app lifecycle, driven through the runner
-// API the control UI uses. The lane pins the behaviour at the API layer and
-// the edge fallback here.
-test("custom domains, env vars and deletion behave", async ({
-  page,
-  request,
-}) => {
-  await page.goto("/apps/new");
-  await page.locator("#create-name").fill("Lifecycle");
-  await page.locator("#create-slug").fill("lifecycle");
-  await page.getByRole("button", { name: "Create app" }).click();
-  await waitForCreatedApp(page);
-  const appId = await findAppId(request, "lifecycle");
-  expect(appId).not.toBeNull();
-  const id = appId ?? "";
+// Custom domains, tenant env vars and app lifecycle, driven through the
+// runner API. The lane pins the behaviour at the API layer and the edge
+// fallback here.
+test("custom domains, env vars and deletion behave", async ({ request }) => {
+  const { appId: created } = await createApp(request, {
+    name: "Lifecycle",
+    slug: "lifecycle",
+  });
+
+  expect(created).not.toBeNull();
+  const id = created ?? "";
 
   // --- custom domains -----------------------------------------------------
   // Shape is validated, and a platform hostname is refused before insert. The

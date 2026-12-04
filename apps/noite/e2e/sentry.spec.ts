@@ -5,8 +5,9 @@ import type { APIRequestContext } from "@playwright/test";
 
 import {
   appListenPort,
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerCall,
   waitForDeploy,
@@ -52,20 +53,20 @@ interface ErrorDetail {
   issue: ErrorIssue;
 }
 
-const fixture = (name: string): string =>
-  readFileSync(
-    new URL(`../src/lib/sentry-fixtures/${name}`, import.meta.url),
-    "utf-8"
-  );
-
-/** `runnerCall` widens its body to a union; each caller already knows the
- * shape its endpoint answers, so the cast is local to the read. */
+/** `runnerCall` widens its body to a union; the errors endpoints answer the
+ * shapes above, so the cast stays local to the one read that names it. */
 const asJson = <T>(
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- runnerCall parses the body at the HTTP boundary; only its static type is unknown here.
   body: unknown
 ): T =>
   // SAFETY: the caller names the exact response type of the endpoint it hit.
   body as T;
+
+const fixture = (name: string): string =>
+  readFileSync(
+    new URL(`../src/lib/sentry-fixtures/${name}`, import.meta.url),
+    "utf-8"
+  );
 
 /** One status's issue list for `appId` on the raw-port lane. */
 const listErrors = async (
@@ -82,21 +83,26 @@ const listErrors = async (
 
   expect(code).toBe(200);
 
-  // SAFETY: the errors list endpoint answers `ErrorList`; the callers read
-  // `issues` and `counts` only.
   return asJson<ErrorList>(body);
 };
 
-// One app, one deploy, many assertions: envelope drops, a real SDK browser
-// error, refusals and a transaction envelope all run against the same tenant.
+// One app, one deploy, many assertions: envelope drops, a real browser
+// envelope, refusals and a transaction envelope all run against the same
+// tenant. The envelopes are real captured SDK payloads
+// (src/lib/sentry-fixtures): there is no SDK-compat `/api/*` route since
+// Farol — browser tabs post cross-origin to the runner's public
+// `/ingest/sentry/{project_id}/envelope/` instead, which is exactly what
+// these posts do.
 test(
   "browser errors reach the Errors tab through the Sentry envelope route",
   { tag: "@fast" },
-  async ({ page, request }) => {
+  async ({ request }) => {
     createdApps.push(SENTRY_SLUG);
-    const control = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
+    const apiBase = process.env.E2E_API_BASE ?? "http://localhost:8080";
 
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
       name: "Sentry",
       slug: SENTRY_SLUG,
     });
@@ -109,27 +115,21 @@ test(
     );
 
     expect(ingestRes.status).toBe(200);
-
-    // SAFETY: the ingest-key endpoint answers `IngestKey`; the assertions
-    // below read `key` and `projectId` only.
     const ingest = asJson<IngestKey>(ingestRes.body);
 
     expect(ingest.projectId).toBeGreaterThan(0);
     expect(ingest.key.length).toBeGreaterThan(0);
 
-    // The SDK derives the store endpoint from the DSN: posts land on the
-    // control origin at /api/<projectId>/envelope/?sentry_key=<key>.
-    const envelopeUrl = `${control}/api/${ingest.projectId}/envelope/?sentry_key=${ingest.key}`;
-    const dsn = `http://${ingest.key}@${new URL(control).host}/${ingest.projectId}`;
+    const envelopeUrl = `${apiBase}/ingest/sentry/${ingest.projectId}/envelope/?sentry_key=${ingest.key}`;
+
     const headers = { "content-type": "application/x-sentry-envelope" };
 
-    pushAppDir(apiKey, new URL("../test/vite", import.meta.url), SENTRY_SLUG);
+    pushAppDir(grant, new URL("../test/vite", import.meta.url), SENTRY_SLUG);
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status, deploy.log).toBe("success");
 
     const base = `http://localhost:${await appListenPort(request, appId)}`;
-    // The sentry hook must not break the sample: greeting still answers, and a
-    // first deploy's fleet needs this warm-up before the browser visits.
+    // A first deploy's fleet needs this warm-up before the error arrives.
     await expect
       .poll(
         async () => {
@@ -158,9 +158,20 @@ test(
     expect(empty.issues).toEqual([]);
     expect(empty.counts.open).toBe(0);
 
-    // --- a real SDK browser error ---------------------------------------------
+    // --- a real browser error envelope ----------------------------------------
     const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-    await page.goto(`${base}/?dsn=${encodeURIComponent(dsn)}&boom=${token}`);
+
+    const eventBytes = fixture("exception.envelope.txt").replaceAll(
+      "declined: insufficient funds",
+      `e2e-boom-${token}`
+    );
+
+    const stored = await request.post(envelopeUrl, {
+      data: eventBytes,
+      headers,
+    });
+
+    expect(stored.status()).toBe(200);
 
     await expect
       .poll(
@@ -183,9 +194,6 @@ test(
     );
 
     expect(detailRes.status).toBe(200);
-
-    // SAFETY: the error detail endpoint answers `ErrorDetail`; the assertions
-    // below read the issue message and the occurrence fields only.
     const detail = asJson<ErrorDetail>(detailRes.body);
 
     expect(detail.issue.message).toContain(token);
@@ -193,35 +201,25 @@ test(
     const [first] = detail.events;
 
     expect(first?.source).toBe("browser");
-    expect(first?.url).toContain(base);
-    expect(first?.release).toBe("vite-sample@e2e");
 
-    // The Errors tab renders the issue (status filter `es` defaults to open).
-    await page.goto(`/apps/${appId}?t=errors`);
-    await expect(page.getByText(token).first()).toBeVisible();
-
-    // --- refusals: event envelopes with a bad identity are refused alike -----
-    // (Drop-only envelopes skip the runner entirely, so refusal probes use an
-    // event envelope; a wrong key with a session still answers 200.)
-    const eventBytes = fixture("exception.envelope.txt");
-
+    // --- refusals: a wrong key and an unknown project read alike -------------
     const wrongKey = await request.post(
-      `${control}/api/${ingest.projectId}/envelope/?sentry_key=not-the-key`,
+      `${apiBase}/ingest/sentry/${ingest.projectId}/envelope/?sentry_key=not-the-key`,
       { data: eventBytes, headers }
     );
 
-    expect(wrongKey.status()).toBe(403);
+    expect(wrongKey.status()).toBe(404);
 
     const unknownProject = await request.post(
-      `${control}/api/999999999/envelope/?sentry_key=${ingest.key}`,
+      `${apiBase}/ingest/sentry/999999999/envelope/?sentry_key=${ingest.key}`,
       { data: eventBytes, headers }
     );
 
-    expect(unknownProject.status()).toBe(403);
+    expect(unknownProject.status()).toBe(404);
     expect(await unknownProject.text()).toBe(await wrongKey.text());
 
     const preflight = await request.fetch(envelopeUrl, { method: "OPTIONS" });
-    expect(preflight.status()).toBe(204);
+    expect(preflight.status()).toBe(200);
     expect(preflight.headers()["access-control-allow-origin"]).toBe("*");
 
     const oversize = await request.post(envelopeUrl, {
@@ -232,12 +230,12 @@ test(
     expect(oversize.status()).toBe(413);
 
     // --- transaction envelopes are accepted and ignored -----------------------
-    const stored = await request.post(envelopeUrl, {
+    const transaction = await request.post(envelopeUrl, {
       data: fixture("spans.envelope.txt"),
       headers,
     });
 
-    expect(stored.status()).toBe(200);
+    expect(transaction.status()).toBe(200);
 
     const still = await listErrors(request, appId, "open");
 

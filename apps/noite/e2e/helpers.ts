@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import nodePath from "node:path";
 
 import { expect } from "@playwright/test";
-import type {
-  APIRequestContext,
-  Browser,
-  BrowserContext,
-  Locator,
-  Page,
-} from "@playwright/test";
+import type { APIRequestContext } from "@playwright/test";
+
+// Headless suite (Farol, 0.3.0): there is no control UI, no passkey account
+// and no API keys. Specs authenticate two ways — the lane's operator runner
+// token (`E2E_RUNNER_TOKEN`, raw-port `/v1/*` on `:8080`) and the lane's
+// scoped grant (`E2E_GRANT_TOKEN`, minted after boot by `docker/e2e-local.sh`
+// through the runner's local admin socket: git smart-HTTP and `/v2/*`).
 
 export const E2E_EMAIL = "e2e@noite.local";
 export const E2E_NAME = "E2E";
@@ -44,15 +44,15 @@ export const execGit = (
   });
 
 /** Redact embedded git credentials from text before it reaches logs or
- * errors: lane remotes carry the API key as userinfo
- * (`http://git:KEY@host/slug`), and a failing command quotes the full argv.
+ * errors: lane remotes carry the grant as userinfo
+ * (`http://git:GRANT@host/slug`), and a failing command quotes the full argv.
  * Redacts every `scheme://userinfo@` occurrence; clean URLs pass through.
  */
 export const redactGitSecrets = (text: string): string =>
   text.replaceAll(/:\/\/[^/\s@]+@/gu, "://***@");
 
 /** `execGit` with embedded credentials redacted from failures: the remote
- * URL carries the API key, and the thrown error quotes the full argv, which
+ * URL carries the grant, and the thrown error quotes the full argv, which
  * the lane prints and uploads. The redacted error keeps the command and
  * stderr, only the userinfo is masked.
  */
@@ -66,14 +66,13 @@ export const execGitRedacted = (
     // SAFETY: execFileSync only ever throws Error (message, status, output).
     const original = error as Error;
 
-    // The remote URL carries the API key and the message quotes the full
+    // The remote URL carries the grant and the message quotes the full
     // argv: mask it in place and rethrow, keeping the type and stack.
     original.message = redactGitSecrets(original.message);
     throw original;
   }
 };
 
-const uiBaseURL = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
 const apiBase = process.env.E2E_API_BASE ?? "http://localhost:8080";
 const gitBase = process.env.E2E_GIT_BASE ?? "http://localhost:8080/v1/git";
 const tenantBase = (port: number): string => `http://localhost:${port}`;
@@ -83,6 +82,20 @@ const runnerToken = (): string => {
 
   if (!token) {
     throw new Error("E2E_RUNNER_TOKEN is not set");
+  }
+
+  return token;
+};
+
+/** The lane's scoped grant (see the header): git push credential and the
+ * `/v2/*` bearer. Minted once per lane boot, shared by every spec the way
+ * the old suite shared the registered session.
+ */
+export const grantToken = (): string => {
+  const token = process.env.E2E_GRANT_TOKEN ?? "";
+
+  if (!token) {
+    throw new Error("E2E_GRANT_TOKEN is not set");
   }
 
   return token;
@@ -107,24 +120,6 @@ interface RunnerDeploy {
   status: string;
   log: string;
 }
-
-/** Attach a virtual WebAuthn authenticator (USB, resident key, verified)
- * so passkey registration works headless. Standard CDP practice — no app
- * changes, no extra services. */
-export const addVirtualAuthenticator = async (page: Page): Promise<void> => {
-  const session = await page.context().newCDPSession(page);
-  await session.send("WebAuthn.enable");
-  await session.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      automaticPresenceSimulation: true,
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      protocol: "ctap2",
-      transport: "usb",
-    },
-  });
-};
 
 /** Authenticated runner call (raw-port lane: direct on :8080). The runner is
  * the platform's API, so feature checks that do not need a browser belong
@@ -189,22 +184,91 @@ export const runnerApi = async <T>(
   return (await res.json()) as T;
 };
 
-/** The authed shell's page column — everything beside the sidebar, which
- * lists every app by name plus the open app's "App", "Code", "Pull requests"
- * and "Settings" rows (`$lib/apps/sidebar`). A page locator left unscoped can
- * therefore land on the sidebar instead: with an app named "Worker Errors"
- * open, `getByRole("link", { name: "Errors" })` matched both that app and the
- * environment card's link. Query page content inside this scope. */
-export const pageColumn = (page: Page): Locator =>
-  page.locator(".drawer-content");
+/** Authenticated versioned-API call with the lane grant bearer (`/v2/*` and
+ * `/v2/mcp`). The runner is the platform's API here the same way `/v1/*`
+ * is under the operator token above — except this credential is the scoped
+ * grant, so these reads prove what a headless operator or agent may do. */
+export const grantCall = async (
+  request: APIRequestContext,
+  path: string,
+  init: {
+    body?: unknown;
+    method?: "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
+  } = {}
+): Promise<{
+  body: Record<never, never> | unknown[] | string | number | boolean | null;
+  status: number;
+}> => {
+  const res = await request.fetch(`${apiBase}${path}`, {
+    data: init.body,
+    headers: { authorization: `Bearer ${grantToken()}` },
+    method: init.method ?? "GET",
+  });
 
-/** After the create form submits: it opens the new app's page
- * (`/apps/<id>`, plus `?t=deployments` for an import or template). */
-export const waitForCreatedApp = async (page: Page): Promise<void> => {
-  await page.waitForURL(
-    (url) => /^\/apps\/(?!new$)[^/]+$/u.test(url.pathname),
-    { timeout: 30_000 }
+  const text = await res.text();
+  let parsed: unknown = text;
+
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Plain-text body: keep it as-is.
+  }
+
+  // SAFETY: same contract as `runnerCall` — JSON on success, text otherwise.
+  return {
+    body: parsed as
+      | Record<never, never>
+      | unknown[]
+      | string
+      | number
+      | boolean
+      | null,
+    status: res.status(),
+  };
+};
+
+/** Grant-authenticated JSON read: throws with the runner's words when the
+ * status is not 200, so a scope or auth regression names itself. */
+export const grantJson = async <T>(
+  request: APIRequestContext,
+  path: string
+): Promise<T> => {
+  const res = await request.get(`${apiBase}${path}`, {
+    headers: { authorization: `Bearer ${grantToken()}` },
+  });
+
+  if (!res.ok) {
+    throw new Error(`grant ${path}: ${res.status()} ${await res.text()}`);
+  }
+
+  // SAFETY: `/v2/*` answers raw JSON objects (OpenAPI DTOs, never an envelope).
+  return (await res.json()) as T;
+};
+
+/** Create an app through the runner API under the lane's operator token. The
+ * git push credential is the lane grant (`grantToken()`), not a minted key:
+ * there are no account API keys since 0.3.
+ */
+export const createApp = async (
+  request: APIRequestContext,
+  app: { name: string; slug: string }
+): Promise<{ appId: string }> => {
+  const created = await runnerCall(request, "/v1/apps", {
+    body: app,
+    method: "POST",
+  });
+
+  expect([200, 201], `create ${app.slug}: ${String(created.body)}`).toContain(
+    created.status
   );
+
+  const appId = await findAppId(request, app.slug);
+
+  if (appId === null) {
+    throw new Error(`app ${app.slug} was not created`);
+  }
+
+  return { appId };
 };
 
 export const findAppId = async (
@@ -314,280 +378,17 @@ export const waitForDeploy = async (
   return latest;
 };
 
-/** What a minted key is narrowed to: leave a field out for the account-wide,
- * uncapped, never-expiring key every earlier spec mints. */
-export interface KeyScopeOptions {
-  /** Only these app ids; omit for account-wide. */
-  onlyApps?: readonly string[];
-  /** Highest app role the key may reach. */
-  ceiling?: "view" | "push" | "admin";
-  /** The preset label the form offers (`1h`, `1d`, `7d`, `30d`, `never`). */
-  expiry?: "1h" | "1d" | "7d" | "30d" | "never";
-}
-
-/** Mint an API key on the signed-in account's Account page. The raw key is
- * shown exactly once, so it is read from that one screen. */
-export const mintApiKey = async (
-  page: Page,
-  label: string,
-  options: KeyScopeOptions = {}
-): Promise<string> => {
-  await page.goto("/account");
-  await page
-    .locator('button[type="button"]', { hasText: "Create key" })
-    .click();
-  await page.locator("#key-name").fill(label);
-
-  if (options.onlyApps) {
-    const only = options.onlyApps;
-    // The app picker is fed by the shared app-list live feed: wait for its
-    // rows before unchecking, or the unchecks land on an empty list. A row
-    // that arrives mid-pass is checked again, so uncheck in passes until none
-    // is left (bounded: the feed does not keep producing rows).
-    await expect(page.locator('input[id^="key-app-"]').first()).toBeVisible({
-      timeout: 30_000,
-    });
-
-    for (let pass = 0; pass < 3; pass += 1) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- one DOM snapshot per pass; the passes converge on the feed's own state
-      const rows = await page
-        .locator('input[id^="key-app-"]')
-        .evaluateAll((nodes) =>
-          nodes.map((node) => {
-            // SAFETY: the selector only matches the picker's checkboxes.
-            const box = node as HTMLInputElement;
-
-            return { checked: box.checked, id: box.id.replace("key-app-", "") };
-          })
-        );
-
-      const unwanted = rows.filter(
-        (row) => row.checked && !only.includes(row.id)
-      );
-
-      if (unwanted.length === 0) {
-        break;
-      }
-
-      // Real clicks, one at a time: each writes the dialog's draft state and
-      // re-renders, so parallel clicks would race the patch.
-      // oxlint-disable-next-line eslint/no-await-in-loop -- see above; the pass loop retries stragglers
-      for (const row of unwanted) {
-        // oxlint-disable-next-line eslint/no-await-in-loop -- see above
-        await page.locator(`#key-app-${row.id}`).uncheck();
-      }
-    }
-
-    // The key must cover exactly the named apps: a row left checked would
-    // make the key wider than this spec claims.
-    await expect(page.locator('input[id^="key-app-"]:checked')).toHaveCount(
-      only.length
-    );
-  }
-
-  if (options.ceiling) {
-    await page.locator("#key-ceiling").selectOption(options.ceiling);
-  }
-
-  if (options.expiry) {
-    await page.locator("#key-expiry").selectOption(options.expiry);
-  }
-
-  await page
-    .locator('button[type="submit"]', { hasText: "Create key" })
-    .click();
-  await page.locator("text=Copy now — shown once").waitFor({ timeout: 30_000 });
-  const raw = await page.locator("code.break-all").first().textContent();
-  const apiKey = raw?.trim() ?? "";
-
-  if (apiKey.length === 0) {
-    throw new Error("no API key shown after Create key");
-  }
-
-  return apiKey;
-};
-
-/** Finish the onboarding tour's last step and prove the write landed. The
- * caller walks to the last step first. The Finish click fires the
- * onboarding write, so the reload below must wait for it — navigation
- * aborts the in-flight POST, the account stays un-onboarded, and the tour
- * pops over every later page (prs.spec's mintApiKey click starved behind
- * it for the full 30 s). */
-export const finishOnboarding = async (page: Page): Promise<void> => {
-  const completed = page.waitForResponse(
-    (response) => response.url().includes("/api/account/completeOnboarding"),
-    { timeout: 30_000 }
-  );
-
-  await page.locator("#onboarding-finish").click();
-  const completedResponse = await completed;
-
-  if (!completedResponse.ok()) {
-    throw new Error(
-      `completeOnboarding failed with ${completedResponse.status()}`
-    );
-  }
-
-  await expect(page.getByRole("dialog")).toBeHidden();
-  await page.reload();
-  // The dialog hides optimistically on click, so hidden-before-session
-  // proves nothing: wait until the reloaded session carries the marker.
-  await expect(async () => {
-    const res = await page.request.get("/api/auth/get-session");
-
-    // SAFETY: better-auth answers the session object or null; only the onboarded marker is read.
-    const session = (await res.json()) as {
-      user?: { onboardedAt?: unknown };
-    };
-
-    expect(session.user?.onboardedAt ?? null).not.toBeNull();
-  }).toPass({ timeout: 30_000 });
-  await expect(page.getByRole("dialog")).toBeHidden();
-};
-
-/** Create an email invite for `email` through the admin API and return the
- * one-time link. Each address gets its own single-use invite, so parallel
- * workers never contend: the old shared code pool is gone, and with it the
- * cross-worker lock. */
-export const createEmailInviteLink = async (
-  request: APIRequestContext,
-  email: string
-): Promise<string> => {
-  const res = await request.post("/api/admin/adminCreateEmailInvite", {
-    data: { email },
-  });
-
-  if (!res.ok()) {
-    throw new Error(`adminCreateEmailInvite failed with ${res.status()}`);
-  }
-
-  // SAFETY: adminCreateEmailInvite answers the created invite (id, link,
-  // emailed, expiresAt); only the one-time link is read.
-  const created = (await res.json()) as { link?: string };
-  const link = created.link ?? "";
-
-  if (!link) {
-    throw new Error("adminCreateEmailInvite answered no link");
-  }
-
-  return link;
-};
-
-/** The token riding an invite link (`/login?invite=`): the registration
- * redeems exactly this. */
-export const inviteTokenOf = (link: string): string => {
-  const token = new URL(link).searchParams.get("invite") ?? "";
-
-  if (!token) {
-    throw new Error("the invite link carried no token");
-  }
-
-  return token;
-};
-
-/** Register a second account in a browser context of its own (virtual
- * authenticator), through an invite link when `token` is set. Without a
- * token the account queues on the waitlist: it sees the pending page, never
- * the app or the onboarding tour. The caller owns the context and closes
- * it. */
-export const registerInviteeAccount = async (
-  browser: Browser,
-  token: string | null,
-  email: string,
-  name: string
-): Promise<{ context: BrowserContext; page: Page }> => {
-  // Signed out: inside a test, newContext() inherits the project's
-  // storageState, which would open this context as the e2e admin.
-  const context = await browser.newContext({
-    baseURL: uiBaseURL,
-    storageState: { cookies: [], origins: [] },
-  });
-
-  const page = await context.newPage();
-  await addVirtualAuthenticator(page);
-  await page.goto(token ? `/login?invite=${token}` : "/login");
-  await page.getByRole("tab", { name: "Create account" }).click();
-  await page.locator("#register-name").fill(name);
-  await page.locator("#register-email").fill(email);
-
-  if (token) {
-    // The link pre-attaches the invitation; the field stays for pasting one.
-    await expect(
-      page.getByText("Your invitation from the link is attached")
-    ).toBeVisible();
-    // The token is captured into component state and stripped from the URL
-    // on load (replaceState): it must never linger for history, logs or
-    // copy-paste.
-    await expect.poll(() => page.url()).not.toContain("invite=");
-  }
-
-  await page.getByRole("button", { name: "Create passkey" }).click();
-  await expect(async () => {
-    const res = await page.request.get("/api/auth/get-session");
-    // SAFETY: better-auth answers the session object or null; only the email is read.
-    const session = (await res.json()) as { user?: { email?: string } };
-    expect(session.user?.email).toBe(email);
-  }).toPass({ timeout: 30_000 });
-
-  if (!token) {
-    return { context, page };
-  }
-
-  await page.goto("/apps");
-  await page.locator("#onboarding-next").click();
-  await page.locator("#onboarding-next").click();
-  await finishOnboarding(page);
-
-  return { context, page };
-};
-
-/** Register a second account on a freshly-minted email invite for its
- * address. */
-export const registerInviteeWithFreshInvite = async (
-  browser: Browser,
-  request: APIRequestContext,
-  account: { email: string; name: string }
-): Promise<{ context: BrowserContext; page: Page }> =>
-  registerInviteeAccount(
-    browser,
-    inviteTokenOf(await createEmailInviteLink(request, account.email)),
-    account.email,
-    account.name
-  );
-
-/** Create an app through the UI and mint an API key for pushing to it,
- * under the registered session. */
-export const createAppWithKey = async (
-  page: Page,
-  request: APIRequestContext,
-  app: { name: string; slug: string }
-): Promise<{ apiKey: string; appId: string }> => {
-  await page.goto("/apps/new");
-  await page.locator("#create-name").fill(app.name);
-  await page.locator("#create-slug").fill(app.slug);
-  await page.getByRole("button", { name: "Create app" }).click();
-  await waitForCreatedApp(page);
-  const appId = await findAppId(request, app.slug);
-
-  if (appId === null) {
-    throw new Error(`app ${app.slug} was not created`);
-  }
-
-  const apiKey = await mintApiKey(page, `${app.slug}-ci`);
-
-  return { apiKey, appId };
-};
-
 /** Push a sample directory as a fresh one-commit repo to `slug` via stock
- * git CLI. Copies to a temp dir so the checkout's nested sample repo stays
- * clean; the sample's own .gitignore keeps node_modules and build output out.
+ * git CLI, authenticating with the lane grant (`user git`, grant password).
+ * Copies to a temp dir so the checkout's nested sample repo stays clean;
+ * the sample's own .gitignore keeps node_modules and build output out.
  * `mutate` edits the copy before the commit, so a spec can push a second
  * revision of the same app. Every call answers a new SHA: the commit message
  * carries a nonce, because an orphan commit of the same tree, author and
  * second would otherwise hash identically and name the previous push's
  * deploy row (stop.spec's third push found its stopped second one). */
 export const pushAppDir = (
-  apiKey: string,
+  grant: string,
   source: URL,
   slug: string,
   mutate?: (dir: string) => void
@@ -611,7 +412,7 @@ export const pushAppDir = (
       "remote",
       "add",
       "origin",
-      `http://git:${apiKey}@${gitBase.replace(/^https?:\/\//u, "")}/${slug}`,
+      `http://git:${grant}@${gitBase.replace(/^https?:\/\//u, "")}/${slug}`,
     ]);
     git(["add", "-A"]);
     git(["commit", "-m", `${slug} deploy ${randomUUID()}`], {
@@ -629,18 +430,18 @@ export const pushAppDir = (
 };
 
 /** Push the sample app (apps/noite/test) to the e2e slug. */
-export const pushSampleApp = (apiKey: string): string =>
-  pushAppDir(apiKey, new URL("../test", import.meta.url), E2E_SLUG);
+export const pushSampleApp = (grant: string): string =>
+  pushAppDir(grant, new URL("../test", import.meta.url), E2E_SLUG);
 
 /** The refs a git credential can still read: a pre-upgrade API key proves
  * the credential store and the git mirror survived when it lists the seed
  * push's commit after the restart. Read-only; `ls-remote` writes nothing.
  * Failures are redacted: the remote URL carries the key.
  */
-export const gitRefs = (apiKey: string, slug: string): string =>
+export const gitRefs = (grant: string, slug: string): string =>
   execGitRedacted([
     "ls-remote",
-    `http://git:${apiKey}@${gitBase.replace(/^https?:\/\//u, "")}/${slug}`,
+    `http://git:${grant}@${gitBase.replace(/^https?:\/\//u, "")}/${slug}`,
   ]);
 
 /** Read-only probe of the deployed sample (counter `?read=1` never advances). */

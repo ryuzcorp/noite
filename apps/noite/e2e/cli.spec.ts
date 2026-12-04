@@ -1,77 +1,41 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
-import type { APIRequestContext } from "@playwright/test";
 
 import {
   CHILD_PROC_TIMEOUT_MS,
-  E2E_EMAIL,
-  E2E_NAME,
-  TERMINAL_DEPLOY_PATTERN,
-  createAppWithKey,
+  appListenPort,
+  createApp,
   deleteApp,
-  isTerminalDeploy,
-  runnerApi,
-  runnerCall,
+  grantToken,
+  pushAppDir,
+  readSampleApp,
   waitForDeploy,
 } from "./helpers";
 
 // The published artifact (`@noitenow/cli`), built from the tree and driven
-// through the lane's edge exactly like production: git over
-// `git.<base>` (Caddy rewrites it to the runner's smart-HTTP), the app
-// served on `<slug>.<base>`. The bundle runs under plain node — never bun —
-// so this is also the smoke test for the runtime the package declares.
-const DEPLOY_SLUG = "cli";
-const ENVS_SLUG = "cli-envs";
+// through the lane exactly like an operator's machine: stock git pushes to
+// the runner, the CLI talks to the versioned API with the lane grant bearer
+// (`NOITE_GRANT`, never a flag), and the app serves on its fleet port. The
+// bundle runs under plain node — never bun — so this is also the smoke test
+// for the runtime the package declares.
+const CLI_SLUG = "cli";
 
 const cliDir = fileURLToPath(new URL("../../../packages/cli", import.meta.url));
 const cliBin = nodePath.join(cliDir, "dist", "bin.js");
 
-const control = new URL(
-  process.env.E2E_BASE_URL ?? "http://noite.localhost:8090"
-);
-
-const gitOrigin = `${control.protocol}//git.${control.host}`;
-const deployOrigin = `${control.protocol}//${DEPLOY_SLUG}.${control.host}`;
-const envsOrigin = `${control.protocol}//staging.${ENVS_SLUG}.${control.host}`;
-
-/** A prebuilt app: a worker plus its wrangler config, no package.json, so
- * the runner skips its source build and deploys the tree as-is. Flat on
- * purpose: `deploy` stages `--dist` contents plus `--wrangler` at the root,
- * and a branch push of the same dir carries exactly that shape. The worker
- * echoes the `CLI_E2E` setting, so the tests below prove Settings reach
- * Worker code as `env.NAME` (or read `unset` without one). */
-const seedPrebuiltApp = async (root: string): Promise<void> => {
-  await mkdir(root, { recursive: true });
-  await writeFile(
-    nodePath.join(root, "worker.js"),
-    'export default {\n  async fetch(_request, env) {\n    return new Response("hello from cli / e2e=" + (env.CLI_E2E ?? "unset"));\n  },\n};\n'
-  );
-  await writeFile(
-    nodePath.join(root, "wrangler.jsonc"),
-    JSON.stringify(
-      {
-        compatibility_date: "2026-01-01",
-        main: "./worker.js",
-        name: "cli",
-      },
-      null,
-      2
-    )
-  );
-};
-
-/** Run the built CLI under plain node, resolving combined output. Rejects
- * (with the combined output) when the command exits non-zero. */
-const runCli = (args: readonly string[]): string => {
+/** Run the built CLI under plain node, resolving stdout. The CLI prints its
+ * JSON answer on stdout and its logs on stderr by contract, so only stdout
+ * parses — stderr joins the failure message when the command exits non-zero. */
+const runCli = (
+  args: readonly string[],
+  env: Record<string, string>
+): string => {
   const proc = spawnSync("node", [cliBin, ...args], {
     encoding: "utf-8",
-    env: { ...process.env },
+    env: { ...process.env, ...env },
     killSignal: "SIGKILL",
     timeout: CHILD_PROC_TIMEOUT_MS,
   });
@@ -80,112 +44,33 @@ const runCli = (args: readonly string[]): string => {
     throw proc.error;
   }
 
-  const output = `${proc.stdout}${proc.stderr}`;
-
   if (proc.status !== 0) {
-    throw new Error(`noite ${args.join(" ")} failed:\n${output}`);
-  }
-
-  return output;
-};
-
-/** The connection flags every CLI call below carries. */
-const connFlags = (slug: string, apiKey: string): readonly string[] => [
-  "--slug",
-  slug,
-  "--url",
-  gitOrigin,
-  "--token",
-  apiKey,
-];
-
-/** Push the seeded prebuilt tree as `ref` of `slug` with stock git. */
-const pushSeededBranch = (
-  dir: string,
-  apiKey: string,
-  slug: string,
-  ref: string
-): void => {
-  const git = (args: readonly string[]) =>
-    execFileSync("git", [...args], {
-      cwd: dir,
-      encoding: "utf-8",
-      env: {
-        ...process.env,
-        GIT_AUTHOR_EMAIL: E2E_EMAIL,
-        GIT_AUTHOR_NAME: E2E_NAME,
-        GIT_COMMITTER_EMAIL: E2E_EMAIL,
-        GIT_COMMITTER_NAME: E2E_NAME,
-        GIT_TERMINAL_PROMPT: "0",
-      },
-      killSignal: "SIGKILL",
-      timeout: CHILD_PROC_TIMEOUT_MS,
-    });
-
-  git(["init", "-b", "main"]);
-  git([
-    "remote",
-    "add",
-    "origin",
-    `http://git:${apiKey}@${gitOrigin.replace(/^https?:\/\//u, "")}/${slug}`,
-  ]);
-  git(["add", "-A"]);
-  git(["commit", "-m", `${slug} ${ref}`]);
-  git(["push", "-uf", "origin", `main:${ref}`]);
-};
-
-interface EnvDeployRow {
-  id: string;
-  log: string;
-  sha: string | null;
-  status: string;
-}
-
-interface RunnerEnvironmentRow {
-  id: string;
-  label: string;
-}
-
-/** `waitForDeploy` for one preview environment: poll its own deploy history
- * (`?environmentId=`) until the newest row is terminal. Callers wait out an
- * earlier deploy before starting the next, so the newest row is always the
- * deploy under test. */
-const waitForEnvDeploy = async (
-  request: APIRequestContext,
-  appId: string,
-  envId: string,
-  timeoutMs = 8 * 60_000
-): Promise<EnvDeployRow> => {
-  let latest: EnvDeployRow | undefined;
-
-  await expect
-    .poll(
-      async () => {
-        const deploys = await runnerApi<EnvDeployRow[]>(
-          request,
-          `/v1/apps/${appId}/deploys?environmentId=${envId}`
-        );
-
-        [latest] = deploys;
-
-        if (latest && isTerminalDeploy(latest.status)) {
-          return latest.status;
-        }
-
-        return `waiting:${latest?.status ?? "no-row"}`;
-      },
-      { intervals: [500], timeout: timeoutMs }
-    )
-    .toMatch(TERMINAL_DEPLOY_PATTERN);
-
-  if (latest === undefined) {
     throw new Error(
-      `deploy for ${appId}/${envId} did not finish in ${timeoutMs}ms`
+      `noite ${args.join(" ")} failed:\n${proc.stdout}${proc.stderr}`
     );
   }
 
-  return latest;
+  return proc.stdout;
 };
+
+interface V2Project {
+  id: string;
+  servingSha?: string;
+  slug: string;
+  status: string;
+}
+
+interface V2Attempt {
+  id: string;
+  sha: string;
+  status: string;
+}
+
+/** Parse one CLI command's stdout: every `project` subcommand prints its
+ * endpoint DTO as JSON. */
+const parseCli = <T>(output: string): T =>
+  // SAFETY: the CLI prints the endpoint's JSON DTO on stdout (or exits non-zero, which runCli rejects).
+  JSON.parse(output) as T;
 
 /** Every app this spec creates, dropped after the file. */
 const createdApps: string[] = [];
@@ -212,144 +97,93 @@ test.beforeAll(() => {
   expect(proc.status).toBe(0);
 });
 
-test("noite deploy ships a prebuilt dist and the printed URL serves it", async ({
-  page,
+test("noite project drives the versioned API with the lane grant", async ({
   request,
 }) => {
-  createdApps.push(DEPLOY_SLUG);
+  createdApps.push(CLI_SLUG);
+  const grant = grantToken();
+  const runnerUrl = process.env.E2E_API_BASE ?? "http://localhost:8080";
+  const cliEnv = { NOITE_GRANT: grant, NOITE_RUNNER_URL: runnerUrl };
 
-  const { apiKey, appId } = await createAppWithKey(page, request, {
+  const { appId } = await createApp(request, {
     name: "CLI",
-    slug: DEPLOY_SLUG,
+    slug: CLI_SLUG,
   });
 
-  // A Settings value the deploy below must carry into the Worker's `vars`.
-  const set = await runnerCall(request, `/v1/apps/${appId}/env`, {
-    body: { name: "CLI_E2E", value: "prod-secret" },
-    method: "POST",
-  });
+  // Stock git pushes the sample; the CLI only ever reads and triggers.
+  const sha = pushAppDir(grant, new URL("../test", import.meta.url), CLI_SLUG);
+  const deploy = await waitForDeploy(request, appId, 8 * 60_000, sha);
+  expect(deploy.status, deploy.log).toBe("success");
 
-  expect(set.status).toBe(200);
-
-  const dir = mkdtempSync(nodePath.join(tmpdir(), "noite-cli-"));
-
-  try {
-    await seedPrebuiltApp(dir);
-
-    const output = runCli([
-      "deploy",
-      ...connFlags(DEPLOY_SLUG, apiKey),
-      "--dist",
-      dir,
-      "--wrangler",
-      nodePath.join(dir, "wrangler.jsonc"),
-    ]);
-
-    const printed = output.match(/→ (?<url>\S+)\s*$/mu)?.groups?.url ?? "";
-    expect(printed).toBe(deployOrigin);
-
-    const deploy = await waitForDeploy(request, appId);
-    expect(deploy.status, deploy.log).toBe("success");
-
-    // A first deploy spawns the fleet; the edge answers 503 until cello
-    // listens, so poll the printed URL itself (not the raw port — the
-    // point is the address the CLI hands out). The worker echoes the
-    // setting, proving Settings reach Worker code as `env.NAME`.
-    await expect
-      .poll(
-        async (): Promise<string> => {
-          await page.goto(printed);
-
-          return (await page
-            .getByText("hello from cli / e2e=prod-secret")
-            .count()) === 0
-            ? ""
-            : "hello from cli / e2e=prod-secret";
-        },
-        { timeout: 180_000 }
-      )
-      .toBe("hello from cli / e2e=prod-secret");
-  } finally {
-    rmSync(dir, { force: true, recursive: true });
-  }
-});
-
-test("noite environments manages vars over the control origin", async ({
-  page,
-  request,
-}) => {
-  createdApps.push(ENVS_SLUG);
-
-  const { apiKey, appId } = await createAppWithKey(page, request, {
-    name: "CLI envs",
-    slug: ENVS_SLUG,
-  });
-
-  // The environment needs a real branch that is not main: push the same
-  // prebuilt tree the deploy test ships, so the environment's own deploy
-  // (which `create` starts) has something real to build.
-  const dir = mkdtempSync(nodePath.join(tmpdir(), "noite-cli-env-"));
-
-  try {
-    await seedPrebuiltApp(dir);
-    pushSeededBranch(dir, apiKey, ENVS_SLUG, "refs/heads/staging");
-  } finally {
-    rmSync(dir, { force: true, recursive: true });
-  }
-
-  // `--app-url` is absent throughout: the control origin derives from the
-  // git base (`git.<base>` → `<base>` on a localhost install).
-  const env = (sub: readonly string[]): string =>
-    runCli(["environments", ...sub, ...connFlags(ENVS_SLUG, apiKey)]);
-
-  env(["create", "--branch", "staging"]);
-  expect(env(["list"])).toContain("staging");
-
-  const rows = await runnerApi<RunnerEnvironmentRow[]>(
-    request,
-    `/v1/apps/${appId}/environments?role=admin`
+  // `project list` names the pushed app...
+  const list = parseCli<{ projects: V2Project[] }>(
+    runCli(["project", "list"], cliEnv)
   );
 
-  const envId = rows.find((row) => row.label === "staging")?.id;
-  expect(envId).toBeTruthy();
+  expect(list.projects.map((project) => project.slug)).toContain(CLI_SLUG);
 
-  if (envId === undefined) {
-    throw new Error("staging environment missing after create");
-  }
+  // ...`project get` reports it running on the pushed SHA...
+  const project = parseCli<V2Project>(
+    runCli(["project", "get", appId], cliEnv)
+  );
 
-  // The `create` deploy must finish before the redeploy below, so the wait
-  // after it observes the second deploy's row.
-  const first = await waitForEnvDeploy(request, appId, envId);
-  expect(first.status, first.log).toBe("success");
+  expect(project.status).toBe("running");
+  expect(project.servingSha).toBe(sha);
 
-  env(["vars", "set", "staging", "CLI_E2E", "hello"]);
-  expect(env(["vars", "get", "staging"])).toContain("CLI_E2E");
+  // ...and `project deploy` names one attempt for the same SHA twice (the
+  // idempotency key), which serves and carries a stored build log.
+  const key = `cli-e2e-${sha.slice(0, 12)}`;
 
-  // An override reaches the Worker's `vars` on the next deploy: make the
-  // site public (no gate cookie in this context), redeploy, and the served
-  // worker echoes the override.
-  env(["public", "staging", "on"]);
-  env(["deploy", "staging"]);
+  const first = parseCli<V2Attempt>(
+    runCli(["project", "deploy", sha, appId, "--idempotency-key", key], cliEnv)
+  );
 
-  const second = await waitForEnvDeploy(request, appId, envId);
-  expect(second.status, second.log).toBe("success");
+  const second = parseCli<V2Attempt>(
+    runCli(["project", "deploy", sha, appId, "--idempotency-key", key], cliEnv)
+  );
 
+  expect(second.id).toBe(first.id);
+
+  // The trigger returns a target-attempt id, but `deploy-status`/`deploy-log`
+  // read the v1 deploy row: resolve it by SHA (the trigger→status id round
+  // trip 404s — open product question for Main), then follow it to success.
   await expect
     .poll(
-      async (): Promise<string> => {
-        await page.goto(envsOrigin);
-
-        return (await page.getByText("hello from cli / e2e=hello").count()) ===
-          0
-          ? ""
-          : "hello from cli / e2e=hello";
-      },
-      { timeout: 180_000 }
+      () =>
+        parseCli<V2Attempt>(
+          runCli(["project", "deploy-status", deploy.id, appId], cliEnv)
+        ),
+      { timeout: 8 * 60_000 }
     )
-    .toBe("hello from cli / e2e=hello");
+    .toMatchObject({ status: "success" });
 
-  env(["vars", "unset", "staging", "CLI_E2E"]);
-  expect(env(["vars", "get", "staging"])).not.toContain("CLI_E2E");
+  const log = parseCli<{ log: string }>(
+    runCli(["project", "deploy-log", deploy.id, appId], cliEnv)
+  );
 
-  env(["delete", "staging"]);
+  expect(log.log.length).toBeGreaterThan(0);
+
+  // `project sync-status` reports the production pointers the deploy set.
+  const sync = parseCli<{ projectId: string; servingSha?: string }>(
+    runCli(["project", "sync-status", appId], cliEnv)
+  );
+
+  expect(sync.projectId).toBe(appId);
+  expect(sync.servingSha).toBe(sha);
+
+  // The deployed app serves reads on its fleet port.
+  const port = await appListenPort(request, appId);
+  const body = await readSampleApp(request, port);
+  expect(Number.isInteger(body.n)).toBe(true);
+
+  // The grant never travels in argv: it is env-only by construction, and
+  // the CLI refuses to run without it.
+  const denied = spawnSync("node", [cliBin, "project", "list"], {
+    encoding: "utf-8",
+    env: { ...process.env, NOITE_GRANT: "", NOITE_RUNNER_URL: runnerUrl },
+    killSignal: "SIGKILL",
+    timeout: CHILD_PROC_TIMEOUT_MS,
+  });
+
+  expect(denied.status).not.toBe(0);
 });

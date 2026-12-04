@@ -3,102 +3,120 @@ import { expect, test } from "@playwright/test";
 import {
   E2E_SLUG,
   appListenPort,
-  createAppWithKey,
+  createApp,
+  deleteApp,
+  grantJson,
+  grantToken,
   pushSampleApp,
   readSampleApp,
+  runnerApi,
+  runnerCall,
   waitForDeploy,
 } from "./helpers";
 
-// Full loop: create app → mint API key → git push → deploy → serve.
-// Runs under the registered session (storageState from auth.setup).
+// Full loop, headless: create app → stock-git push with the lane grant →
+// deploy → serve on the raw fleet port → the versioned API agrees. Then the
+// operator lever parks the fleet and brings it back, and the app serves
+// again. No control UI anywhere: the runner API, git smart-HTTP and the
+// fleet port are the whole surface.
+
+interface V2Project {
+  id: string;
+  slug: string;
+  status: string;
+  desiredState: string;
+  servingSha?: string;
+}
+
+const createdApps: string[] = [];
+
+test.afterAll(async ({ request }) => {
+  await deleteApp(request, E2E_SLUG);
+  createdApps.splice(0);
+});
+
 test(
   "push to deploy serves traffic",
   { tag: ["@fast", "@isolation"] },
-  async ({ page, request }) => {
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+  async ({ request }) => {
+    createdApps.push(E2E_SLUG);
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
       name: "E2E App",
       slug: E2E_SLUG,
     });
 
-    // The Deployments tab is open before the push, so everything below must
-    // arrive live, without a reload. The serving deploy opens on its
-    // Deployment logs and the fleet's output streams in (the route once never
-    // shipped, so the pane said "disconnected" forever); the page streams every
-    // feed over one connection (`/api/streams`).
-    const pageStream = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/streams?") &&
-        res.url().includes(encodeURIComponent(`/api/apps/${appId}/logs/stream`))
-    );
+    const sha = pushSampleApp(grant);
 
-    await page.goto(`/apps/${appId}?t=deployments`);
-
-    pushSampleApp(apiKey);
-
-    const deploy = await waitForDeploy(request, appId);
-    expect(deploy.status).toBe("success");
+    const deploy = await waitForDeploy(request, appId, 8 * 60_000, sha);
+    expect(deploy.status, deploy.log).toBe("success");
 
     const port = await appListenPort(request, appId);
     const body = await readSampleApp(request, port);
     expect(Number.isInteger(body.n)).toBe(true);
 
-    // Every status badge on the page follows the deploy: the header and the
-    // Production dot once stayed on "deploying" while the sidebar moved on.
-    await expect(page.getByText("Running", { exact: true })).toBeVisible({
-      timeout: 15_000,
-    });
-
-    const production = page
-      .locator("div")
-      .filter({ has: page.getByText("Production", { exact: true }) })
-      .last();
-
-    await expect(production.locator(".status")).toHaveAttribute(
-      "title",
-      "running",
-      { timeout: 15_000 }
+    // The versioned API reports the same reality: running, serving this SHA.
+    const project = await grantJson<V2Project>(
+      request,
+      `/v2/projects/${appId}`
     );
-    await expect(
-      page
-        .getByRole("link", { exact: true, name: "E2E App" })
-        .locator(".status")
-    ).toHaveAttribute("title", "running", { timeout: 15_000 });
 
-    const streamed = await pageStream;
-    expect(streamed.status()).toBe(200);
-    await expect(page.getByText("cello listening")).toBeVisible({
-      timeout: 60_000,
-    });
-    await expect(page.getByText("Log stream disconnected")).toBeHidden();
+    expect(project.slug).toBe(E2E_SLUG);
+    expect(project.status).toBe("running");
+    expect(project.servingSha).toBe(sha);
 
-    // The header's Stop/Start button reaches the runner: the desired state flips
-    // and the status converges (Stop was once a silent no-op).
-    await page.goto(`/apps/${appId}`);
-    await page.getByRole("button", { name: "Stop" }).click();
-    await expect(page.getByRole("button", { name: "Start" })).toBeVisible({
-      timeout: 60_000,
+    // The operator lever parks the fleet...
+    const stopped = await runnerCall(request, `/v1/apps/${appId}`, {
+      body: { desiredState: "stopped" },
+      method: "PATCH",
     });
-    await expect(page.getByText("Stopped", { exact: true })).toBeVisible({
-      timeout: 60_000,
+
+    expect(stopped.status).toBe(200);
+
+    await expect
+      .poll(async () => {
+        const app = await runnerApi<{ status: string }>(
+          request,
+          `/v1/apps/${appId}`
+        );
+
+        return app.status;
+      })
+      .toBe("stopped");
+
+    // ...and brings it back: the app is running again and serves reads.
+    const started = await runnerCall(request, `/v1/apps/${appId}`, {
+      body: { desiredState: "running" },
+      method: "PATCH",
     });
-    await page.getByRole("button", { name: "Start" }).click();
-    await expect(page.getByText("Running", { exact: true })).toBeVisible({
-      timeout: 60_000,
-    });
-    // "Running" means the fleet is spawned, not yet listening: a read in that
-    // gap is reset on the raw port, so give cello its boot before failing.
+
+    expect(started.status).toBe(200);
+
+    await expect
+      .poll(async () => {
+        const app = await runnerApi<{ status: string }>(
+          request,
+          `/v1/apps/${appId}`
+        );
+
+        return app.status;
+      })
+      .toBe("running");
+
+    // A parked fleet wakes on edge traffic, not on a raw-port dial: one
+    // request through the edge wakes it ("Running" then means spawned, not
+    // yet listening — a read in that gap is reset, so keep polling raw).
+    const edgeBase = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
+    await request
+      .get(`${edgeBase}/?read=1`, {
+        headers: { host: `${E2E_SLUG}.noite.localhost` },
+        timeout: 120_000,
+      })
+      .catch(() => null);
     await expect(async () => {
       const restarted = await readSampleApp(request, port);
       expect(Number.isInteger(restarted.n)).toBe(true);
-    }).toPass({ timeout: 30_000 });
-
-    // A dropdown closes once one of its items is clicked: SPA navigation used to
-    // leave focus (and so the open menu) on the clicked item.
-    await page.getByRole("button", { name: "Account menu" }).click();
-    await page.getByRole("link", { exact: true, name: "Account" }).click();
-    await expect(page).toHaveURL(/\/account$/u);
-    await expect(
-      page.getByRole("link", { exact: true, name: "Account" })
-    ).toBeHidden();
+    }).toPass({ timeout: 60_000 });
   }
 );

@@ -6,8 +6,9 @@ import type { APIRequestContext } from "@playwright/test";
 
 import {
   appListenPort,
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   readSampleApp,
   runnerCall,
@@ -37,8 +38,8 @@ test.afterAll(async ({ request }) => {
 /** Push the sample app with its R2 probe text replaced, so the live revision
  * is observable: `/upload-test-txt` writes the text, `/files/test.txt` reads
  * it back. */
-const pushMarkerRevision = (apiKey: string, marker: string): string =>
-  pushAppDir(apiKey, new URL("../test", import.meta.url), SLUG, (dir) => {
+const pushMarkerRevision = (grant: string, marker: string): string =>
+  pushAppDir(grant, new URL("../test", import.meta.url), SLUG, (dir) => {
     const file = nodePath.join(dir, "index.ts");
     const before = readFileSync(file, "utf-8");
 
@@ -77,22 +78,24 @@ const readMarker = async (
 test(
   "rollback restores the earlier deploy",
   { tag: "@fast" },
-  async ({ page, request }) => {
+  async ({ request }) => {
     createdApps.push(SLUG);
 
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
       name: "Rollback",
       slug: SLUG,
     });
 
-    const sha1 = pushMarkerRevision(apiKey, V1_MARKER);
+    const sha1 = pushMarkerRevision(grant, V1_MARKER);
     const first = await waitForDeploy(request, appId, 8 * 60_000, sha1);
     expect(first.status, first.log).toBe("success");
 
     const port = await appListenPort(request, appId);
     expect(await readMarker(request, port)).toBe(V1_MARKER);
 
-    const sha2 = pushMarkerRevision(apiKey, V2_MARKER);
+    const sha2 = pushMarkerRevision(grant, V2_MARKER);
     expect(sha2).not.toBe(sha1);
     const second = await waitForDeploy(request, appId, 8 * 60_000, sha2);
     expect(second.status, second.log).toBe("success");
@@ -110,35 +113,17 @@ test(
     expect(live.status, live.log).toBe("success");
     expect(live.sha).toBe(sha1);
 
-    // The history says why the row exists: a rollback names the release it
-    // re-ran instead of reading like a plain push.
-    await page.goto(`/apps/${appId}?t=deployments`);
-    await expect(
-      page.getByText(`Rollback to ${sha1.slice(0, 12)}`, { exact: true })
-    ).toBeVisible();
-
     // The earlier revision serves traffic again, not just a matching row.
     expect(await readMarker(request, port)).toBe(V1_MARKER);
     const sample = await readSampleApp(request, port);
     expect(Number.isInteger(sample.n)).toBe(true);
-
-    // The header's Deploy menu offers the rollback the history holds: the
-    // previous successful production release (sha2) is one click from any tab,
-    // not only the per-row button on the Deployments tab.
-    await page.goto(`/apps/${appId}`);
-    await page.getByRole("button", { exact: true, name: "Deploy" }).focus();
-    await expect(
-      page.getByRole("button", {
-        name: `Roll back to ${sha2.slice(0, 12)}`,
-      })
-    ).toBeVisible();
 
     // Visible, not invisible: a rollback issued while another deploy holds
     // the app exists in the history as its own row the moment the API
     // answers (it then waits its turn or runs). The row's queued state is
     // pinned by the runner's queue tests; this asserts it is listed at once
     // rather than appearing only when its build starts.
-    const inFlight = pushMarkerRevision(apiKey, V1_MARKER);
+    const inFlight = pushMarkerRevision(grant, V1_MARKER);
     expect(inFlight).not.toBe(sha1);
 
     // The push's own row must exist before the rollback is asked for, so the

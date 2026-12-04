@@ -1,68 +1,95 @@
 import { expect, test } from "@playwright/test";
+import type { APIRequestContext } from "@playwright/test";
 
-import { createAppWithKey, deleteApp } from "./helpers";
+import { createApp, deleteApp, runnerCall } from "./helpers";
 
 // Custom-domain ownership: the lane has no controllable DNS, so this covers
-// the UI flow that needs no real record — claim a hostname, see its status
-// and TXT instructions, watch Verify fail readably (no record), and remove
-// it. The runner logic behind Verify (token match, first-to-verify-wins,
-// pending-mints-nothing) is covered by the runner's fake-resolver tests.
-// The lane's tenancy decides the shape: `make e2e` runs `single`
-// (claims verify at once), `make e2e-isolation` runs `multi` (pending +
-// TXT proof + Verify).
+// the claim lifecycle that needs no real record — claim a hostname, see its
+// status, watch Verify fail readably (no record), and remove it. The token
+// match, first-to-verify-wins and rival-drop rules are covered by the
+// runner's fake-resolver tests. The lane's tenancy decides the shape:
+// `single` claims verify at once, `multi` stays pending until TXT proof.
+// All through the runner API with the operator role, no control UI.
 const SLUG = `domains-${Date.now()}`;
 const HOST = `${SLUG}.example.com`;
 const MULTI = process.env.E2E_TENANCY === "multi";
 
+interface DomainClaim {
+  appId: string;
+  hostname: string;
+  status: "pending" | "verified";
+  token: string;
+}
+
+const listDomains = async (
+  request: APIRequestContext,
+  appId: string
+): Promise<DomainClaim[]> => {
+  const res = await runnerCall(request, `/v1/apps/${appId}/domains?role=view`);
+  expect(res.status).toBe(200);
+
+  // SAFETY: the domains endpoint answers the claim list.
+  return res.body as DomainClaim[];
+};
+
 test(
   "custom domain claim shows its status and verifies or fails readably",
   { tag: "@isolation" },
-  async ({ page, request }) => {
-    const { appId } = await createAppWithKey(page, request, {
+  async ({ request }) => {
+    const { appId } = await createApp(request, {
       name: "Domains",
       slug: SLUG,
     });
 
     try {
-      await page.goto(`/apps/${appId}/settings?section=domains`);
-      await page.locator("#custom-domain-hostname").fill(HOST);
-      await page.getByRole("button", { name: "Add domain" }).click();
+      const added = await runnerCall(
+        request,
+        `/v1/apps/${appId}/domains?role=admin`,
+        { body: { hostname: HOST }, method: "POST" }
+      );
 
-      const row = page.locator("li", { hasText: HOST });
+      expect(added.status).toBe(200);
+
+      let claims = await listDomains(request, appId);
+      const claim = claims.find((row) => row.hostname === HOST);
+      expect(claim).toBeDefined();
 
       if (MULTI) {
-        await expect(row.getByText("Pending")).toBeVisible();
-        await expect(row.getByText(`_noite-challenge.${HOST}`)).toBeVisible();
-        await row.getByRole("button", { name: "Verify" }).click();
-        // No record exists for this name: the lookup fails, and the panel
-        // shows the runner's reason instead of a generic error.
-        await expect(
-          page.getByText(/no TXT record|DNS lookup failed/u)
-        ).toBeVisible();
+        expect(claim?.status).toBe("pending");
+        // The challenge the owner must publish as TXT.
+        expect(claim?.token.length).toBeGreaterThan(0);
+
+        const verify = await runnerCall(
+          request,
+          `/v1/apps/${appId}/domains/verify?role=admin`,
+          { body: { hostname: HOST }, method: "POST" }
+        );
+
+        // No record exists for this name: the lookup fails, and the runner
+        // names the missing TXT record instead of a generic error.
+        expect(verify.status).toBe(400);
+        expect(JSON.stringify(verify.body)).toMatch(/no TXT record/u);
+
+        // The failed verify leaves the claim pending, not verified.
+        claims = await listDomains(request, appId);
+        expect(claims.find((row) => row.hostname === HOST)?.status).toBe(
+          "pending"
+        );
       } else {
-        await expect(row.getByText("Verified")).toBeVisible();
+        expect(claim?.status).toBe("verified");
       }
 
-      // Removal is destructive: the dialog names the hostname and the
-      // consequence, and Esc or Cancel leaves the claim in place.
-      const remove = row.getByRole("button", { name: "Remove" });
-      const prompt = page.getByRole("alertdialog");
+      // Removal drops the claim: the list no longer names the hostname.
+      const removed = await runnerCall(
+        request,
+        `/v1/apps/${appId}/domains/${encodeURIComponent(HOST)}?role=admin`,
+        { method: "DELETE" }
+      );
 
-      await remove.click();
-      await expect(prompt).toContainText(HOST);
-      await expect(prompt).toContainText("stops serving this app");
-      await page.keyboard.press("Escape");
-      await expect(prompt).toBeHidden();
-      await expect(row).toBeVisible();
+      expect(removed.status).toBe(200);
 
-      await remove.click();
-      await prompt.getByRole("button", { exact: true, name: "Cancel" }).click();
-      await expect(prompt).toBeHidden();
-      await expect(row).toBeVisible();
-
-      await remove.click();
-      await prompt.getByRole("button", { exact: true, name: "Remove" }).click();
-      await expect(page.getByText("No custom hostnames yet.")).toBeVisible();
+      claims = await listDomains(request, appId);
+      expect(claims.some((row) => row.hostname === HOST)).toBe(false);
     } finally {
       await deleteApp(request, SLUG);
     }

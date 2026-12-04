@@ -3,44 +3,51 @@ import { tmpdir } from "node:os";
 import nodePath from "node:path";
 
 import { expect, test } from "@playwright/test";
+import type { APIRequestContext } from "@playwright/test";
 
 import {
   E2E_EMAIL,
   E2E_NAME,
-  createAppWithKey,
+  createApp,
   deleteApp,
   execGit,
+  grantToken,
   pushAppDir,
   runnerCall,
   waitForDeploy,
 } from "./helpers";
 
-// Preview environments: creating one from a branch lists its URL as its group
-// on the app's Deployments tab, and Code mode's Preview panel frames each
-// branch's own deployment.
+// Preview environments, headless: create one from a branch, watch its own
+// deploy history converge, set a variable on it, flip it public and serve
+// its branch on its own host (`<label>.<slug>.<base>` through the edge).
+// Then roll the environment back to its own earlier release and prove
+// production's history never gained that row. No control UI anywhere.
 
 const SLUG = "envs";
 
-/** The sample app: both branches must really deploy, since the panel frames
- * production only once it has deployed, and a failed environment shows its
- * status instead of a frame. */
+/** The sample app: both branches must really deploy, so the environment's
+ * own deploy has something real to build. */
 const SAMPLE = new URL("../test", import.meta.url);
 
-const gitBase = process.env.E2E_GIT_BASE ?? "http://localhost:8080/v1/git";
+const edgeBase = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
 
-/** Every app this spec creates, dropped after the file. */
-const createdApps: string[] = [];
+interface EnvironmentRow {
+  id: string;
+  label: string;
+  listenPort: number | null;
+  public: boolean;
+}
 
-test.afterAll(async ({ request }) => {
-  for (const slug of createdApps.splice(0)) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- one delete at a time; each purges a fleet on the runner
-    await deleteApp(request, slug);
-  }
-});
+interface DeployRow {
+  environmentId: string | null;
+  id: string;
+  sha: string | null;
+  status: string;
+}
 
-/** Push `source` as a second branch of `slug` (main is pushed by `pushAppDir`),
- * so the app has a real ref that is not the default branch. */
-const pushBranch = (apiKey: string, source: URL, slug: string): void => {
+/** Push `source` as a second branch of `slug` (main is pushed by
+ * `pushAppDir`), so the app has a real ref that is not the default branch. */
+const pushBranch = (grant: string, source: URL, slug: string): void => {
   const dir = mkdtempSync(nodePath.join(tmpdir(), `noite-${slug}-branch-`));
 
   try {
@@ -63,140 +70,180 @@ const pushBranch = (apiKey: string, source: URL, slug: string): void => {
       "remote",
       "add",
       "origin",
-      `http://git:${apiKey}@${gitBase.replace(/^https?:\/\//u, "")}/${slug}`,
+      `http://git:${grant}@${(process.env.E2E_GIT_BASE ?? "http://localhost:8080/v1/git").replace(/^https?:\/\//u, "")}/${slug}`,
     ]);
     git(["add", "-A"]);
     git(["commit", "-m", `${slug} feature`]);
-    git(["push", "-uf", "origin", "main:refs/heads/feature"]);
+    git(["push", "origin", "main:refs/heads/feature"]);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
 };
 
+const envDeploys = async (
+  request: APIRequestContext,
+  appId: string,
+  envId: string
+): Promise<DeployRow[]> => {
+  const res = await runnerCall(
+    request,
+    `/v1/apps/${appId}/deploys?environmentId=${envId}`
+  );
+
+  expect(res.status).toBe(200);
+
+  // SAFETY: the deploys endpoint answers a JSON array of deploy rows.
+  return res.body as DeployRow[];
+};
+
 test(
   "a branch becomes an environment and serves its own host",
   { tag: "@fast" },
-  async ({ page, request }) => {
-    createdApps.push(SLUG);
+  async ({ request }) => {
+    const grant = grantToken();
 
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+    const { appId } = await createApp(request, {
       name: "Environments",
       slug: SLUG,
     });
 
-    pushAppDir(apiKey, SAMPLE, SLUG);
-    pushBranch(apiKey, SAMPLE, SLUG);
+    try {
+      pushAppDir(grant, SAMPLE, SLUG);
+      pushBranch(grant, SAMPLE, SLUG);
 
-    // --- create an environment from the branch ------------------------------
-    await page.goto(`/apps/${appId}?t=deployments`);
-    await page.getByRole("button", { name: "Create environment" }).click();
-    await page.locator("#env-branch").selectOption("feature");
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { exact: true, name: "Create environment" })
-      .click();
-    // The group lists the environment's own URL (`<label>.<slug>.<base>`).
-    await expect(
-      page.getByRole("link", { name: /feature\.envs\./u })
-    ).toBeVisible({ timeout: 30_000 });
-    // A group for the branch exists (scoped to the group card: the header's
-    // Deploy branch picker also carries a "feature" option, which is hidden).
-    await expect(
-      page.locator('section[id^="environment-"]').filter({ hasText: "feature" })
-    ).toBeVisible();
+      // --- create an environment from the branch --------------------------
+      const created = await runnerCall(
+        request,
+        `/v1/apps/${appId}/environments`,
+        { body: { branch: "feature", role: "push" }, method: "POST" }
+      );
 
-    // The environment serves the branch's deploy on its own host. (Code mode no
-    // longer frames it: the Preview panel went with the light editor, and an
-    // environment is reached by its own URL.)
-    const deploy = await waitForDeploy(request, appId);
-    expect(deploy.status).toBe("success");
+      expect(created.status, JSON.stringify(created.body)).toBe(200);
 
-    // --- the environment rolls back to its own earlier release ---------------
-    // The environment's history is its own; a sha that succeeded there is a
-    // valid target, and the rebuild stays in that environment (production's
-    // history never gains this row).
-    const envs = await runnerCall(
-      request,
-      `/v1/apps/${appId}/environments?role=admin`
-    );
+      const listed = await runnerCall(
+        request,
+        `/v1/apps/${appId}/environments?role=view`
+      );
 
-    expect(envs.status, JSON.stringify(envs.body)).toBe(200);
+      expect(listed.status).toBe(200);
 
-    // SAFETY: the environments endpoint answers a JSON array of rows.
-    const env = (envs.body as { id: string; label: string }[]).find(
-      (e) => e.label === "feature"
-    );
+      // SAFETY: the environments endpoint answers a JSON array of rows.
+      const env = (listed.body as EnvironmentRow[]).find(
+        (row) => row.label === "feature"
+      );
 
-    expect(env).toBeDefined();
+      expect(env).toBeDefined();
+      const envId = env?.id ?? "";
+      expect(envId).not.toBe("");
 
-    let firstSuccess: { id: string; sha: string | null } | undefined;
+      // The create starts the environment's own deploy: wait for success.
+      const first = await waitForDeploy(request, appId, 8 * 60_000);
+      expect(first.status, first.log).toBe("success");
 
-    await expect
-      .poll(
-        async () => {
-          const rows = await runnerCall(
-            request,
-            `/v1/apps/${appId}/deploys?environmentId=${env?.id ?? ""}`
-          );
+      const firstRows = await envDeploys(request, appId, envId);
+      expect(
+        firstRows.some((row) => row.status === "success" && !!row.sha)
+      ).toBe(true);
 
-          // SAFETY: the deploys endpoint answers a JSON array of rows.
-          firstSuccess = (
-            rows.body as { id: string; sha: string | null }[]
-          ).find(
-            (r) => (r as { status?: string }).status === "success" && !!r.sha
-          );
+      // --- variables round-trip on the environment -------------------------
+      const setVar = await runnerCall(
+        request,
+        `/v1/apps/${appId}/environments/${envId}/env`,
+        {
+          body: { name: "ENV_E2E", role: "push", value: "hello" },
+          method: "POST",
+        }
+      );
 
-          return firstSuccess?.sha ?? "";
+      expect(setVar.status).toBe(200);
+
+      const vars = await runnerCall(
+        request,
+        `/v1/apps/${appId}/environments/${envId}/env?role=view`
+      );
+
+      expect(vars.status).toBe(200);
+      expect(JSON.stringify(vars.body)).toContain("ENV_E2E");
+
+      // --- the environment serves its branch on its own host ---------------
+      // Members-only by default, so flip it public (operator role) and read
+      // it through the edge like any tenant hostname.
+      const pubbed = await runnerCall(
+        request,
+        `/v1/apps/${appId}/environments/${envId}`,
+        { body: { public: true, role: "admin" }, method: "PATCH" }
+      );
+
+      expect(pubbed.status).toBe(200);
+
+      await expect
+        .poll(
+          async () => {
+            const res = await request
+              .get(`${edgeBase}/?read=1`, {
+                headers: { host: `feature.${SLUG}.noite.localhost` },
+                timeout: 60_000,
+              })
+              .catch(() => null);
+
+            if (!res?.ok()) {
+              return "";
+            }
+
+            // SAFETY: the sample counter answers { n } on ?read=1.
+            const body = (await res.json()) as { n?: unknown };
+
+            return Number.isInteger(body.n) ? "serving" : "";
+          },
+          { timeout: 180_000 }
+        )
+        .toBe("serving");
+
+      // --- the environment rolls back to its own earlier release ------------
+      // The environment's history is its own; a sha that succeeded there is
+      // a valid target, and the rebuild stays in that environment
+      // (production's history never gains this row).
+      const successSha = firstRows.find(
+        (row) => row.status === "success" && !!row.sha
+      )?.sha;
+
+      expect(successSha).toBeTruthy();
+
+      const rolled = await runnerCall(request, `/v1/apps/${appId}/rollback`, {
+        body: {
+          environmentId: envId,
+          role: "push",
+          sha: successSha ?? "",
         },
-        { timeout: 3 * 60_000 }
-      )
-      .not.toBe("");
+        method: "POST",
+      });
 
-    const rolled = await runnerCall(request, `/v1/apps/${appId}/rollback`, {
-      body: {
-        environmentId: env?.id ?? "",
-        role: "admin",
-        sha: firstSuccess?.sha ?? "",
-      },
-      method: "POST",
-    });
+      expect(rolled.status).toBe(200);
 
-    expect(rolled.status).toBe(200);
+      // SAFETY: the rollback endpoint answers `{ deployId }`.
+      const rollbackId = (rolled.body as { deployId?: string }).deployId ?? "";
+      expect(rollbackId).not.toBe("");
 
-    // SAFETY: the rollback endpoint answers `{ deployId }` (its own contract).
-    const rollbackId = (rolled.body as { deployId?: string }).deployId ?? "";
+      await expect
+        .poll(
+          async () => {
+            const rows = await envDeploys(request, appId, envId);
 
-    await expect
-      .poll(
-        async () => {
-          const rows = await runnerCall(
-            request,
-            `/v1/apps/${appId}/deploys?environmentId=${env?.id ?? ""}`
-          );
+            return rows.find((row) => row.id === rollbackId)?.status ?? "";
+          },
+          { timeout: 8 * 60_000 }
+        )
+        .toBe("success");
 
-          // SAFETY: the deploys endpoint answers a JSON array of rows.
-          const row = (
-            rows.body as {
-              environmentId: string | null;
-              id: string;
-              status: string;
-            }[]
-          ).find((r) => r.id === rollbackId);
-
-          return row?.status ?? "";
-        },
-        { timeout: 8 * 60_000 }
-      )
-      .toBe("success");
-
-    // Production never saw this row: the rollback rebuilt the preview only.
-    const prodRows = await runnerCall(request, `/v1/apps/${appId}/deploys`);
-
-    // SAFETY: the deploys endpoint answers a JSON array of rows.
-    const inProd = (prodRows.body as { id: string }[]).some(
-      (r) => r.id === rollbackId
-    );
-
-    expect(inProd).toBe(false);
+      // Production never saw this row: the rollback rebuilt the preview only.
+      const prodRows = await runnerCall(request, `/v1/apps/${appId}/deploys`);
+      expect(prodRows.status).toBe(200);
+      // SAFETY: the deploys endpoint answers a JSON array of deploy rows.
+      expect(
+        (prodRows.body as { id: string }[]).some((row) => row.id === rollbackId)
+      ).toBe(false);
+    } finally {
+      await deleteApp(request, SLUG);
+    }
   }
 );

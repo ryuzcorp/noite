@@ -1,8 +1,9 @@
 import { expect, test } from "@playwright/test";
 
 import {
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerCall,
   waitForDeploy,
@@ -22,13 +23,15 @@ test.afterAll(async ({ request }) => {
 test(
   "sleep wakes on request through the edge",
   { tag: "@fast" },
-  async ({ page, request }) => {
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+  async ({ request }) => {
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
       name: "E2E Sleep",
       slug: SLEEP_SLUG,
     });
 
-    pushAppDir(apiKey, new URL("../test", import.meta.url), SLEEP_SLUG);
+    pushAppDir(grant, new URL("../test", import.meta.url), SLEEP_SLUG);
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status).toBe("success");
 

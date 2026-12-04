@@ -2,8 +2,9 @@ import { expect, test } from "@playwright/test";
 
 import {
   appListenPort,
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   waitForDeploy,
 } from "./helpers";
@@ -26,15 +27,17 @@ test.afterAll(async ({ request }) => {
 // project with no pin: the runner builds it with pnpm and deploys the build output through Wrangler's deploy redirect,
 // not the source wrangler.jsonc. The Worker's `?raw` import only resolves in
 // the built bundle, so serving it proves which one shipped.
-test("vite build output is what deploys", async ({ page, request }) => {
+test("vite build output is what deploys", async ({ request }) => {
   createdApps.push(VITE_SLUG);
 
-  const { apiKey, appId } = await createAppWithKey(page, request, {
+  const grant = grantToken();
+
+  const { appId } = await createApp(request, {
     name: "Vite",
     slug: VITE_SLUG,
   });
 
-  pushAppDir(apiKey, new URL("../test/vite", import.meta.url), VITE_SLUG);
+  pushAppDir(grant, new URL("../test/vite", import.meta.url), VITE_SLUG);
   const deploy = await waitForDeploy(request, appId);
   expect(deploy.status, deploy.log).toBe("success");
   // Unpinned, with a pnpm-lock.yaml: pnpm through jup (package_manager.rs).

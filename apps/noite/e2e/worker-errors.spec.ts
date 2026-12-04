@@ -5,8 +5,9 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerApi,
   runnerCall,
@@ -64,8 +65,8 @@ interface ErrorDetail {
   issue: ErrorIssue;
 }
 
-/** `runnerCall` widens its body to a union; each caller already knows the
- * shape its endpoint answers, so the cast is local to the read. */
+/** The errors endpoints answer the shapes above; the cast stays local to
+ * the one read that names the shape. */
 const asJson = <T>(
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- runnerCall parses the body at the HTTP boundary; only its static type is unknown here.
   body: unknown
@@ -87,9 +88,6 @@ const findIssue = async (
   );
 
   expect(listedRes.status).toBe(200);
-
-  // SAFETY: the errors list endpoint answers `ErrorList`; the loop below
-  // reads `issues` only.
   const listed = asJson<ErrorList>(listedRes.body);
 
   for (const issue of listed.issues) {
@@ -101,9 +99,6 @@ const findIssue = async (
       );
 
       expect(detailRes.status).toBe(200);
-
-      // SAFETY: the error detail endpoint answers `ErrorDetail`; the caller
-      // reads its frames and issue only.
       const detail = asJson<ErrorDetail>(detailRes.body);
 
       return detail;
@@ -123,9 +118,9 @@ const findIssue = async (
  * a sync hook could never reach the ingest no matter what the runner does.
  * The sync-throw gap is reported upstream; this spec pins the runner side
  * of the path with the shape Cello exports. */
-const pushBoomRevision = (apiKey: string, token: string): string =>
+const pushBoomRevision = (grant: string, token: string): string =>
   pushAppDir(
-    apiKey,
+    grant,
     new URL("../test/vite", import.meta.url),
     WORKER_ERRORS_SLUG,
     (dir) => {
@@ -139,8 +134,8 @@ const pushBoomRevision = (apiKey: string, token: string): string =>
       }
 
       const hook = `if (pathname === "/api/phase1-boom") {
-      // E2E hook (worker-errors.spec.ts): throws inside the Worker so the
-      // Errors tab records an uncaught Worker issue carrying the token.
+      // E2E hook (worker-errors.spec.ts): throws inside the Worker so a
+      // tenant request records an uncaught Worker issue carrying the token.
       throw new Error("phase1-boom-${token}");
     }
 
@@ -158,22 +153,23 @@ const pushBoomRevision = (apiKey: string, token: string): string =>
     }
   );
 
-// Phase 1: a Worker throw travels Cello OTel flush → bucket parquet →
-// runner ingest → Errors tab as an `uncaught` issue with its request.
-test("a worker throw becomes an errors-tab issue", async ({
-  page,
-  request,
-}) => {
+// A Worker throw travels Cello OTel flush → bucket parquet → runner ingest
+// → the errors API as an `uncaught` issue with its request. The trigger is
+// a plain tenant request; the assertions below read the runner's errors
+// endpoints, never a control UI.
+test("a worker throw becomes an errors-api issue", async ({ request }) => {
   createdApps.push(WORKER_ERRORS_SLUG);
 
   const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
-  const { apiKey, appId } = await createAppWithKey(page, request, {
+  const grant = grantToken();
+
+  const { appId } = await createApp(request, {
     name: "Worker Errors",
     slug: WORKER_ERRORS_SLUG,
   });
 
-  pushBoomRevision(apiKey, token);
+  pushBoomRevision(grant, token);
   const deploy = await waitForDeploy(request, appId);
   expect(deploy.status, deploy.log).toBe("success");
 
@@ -191,21 +187,24 @@ test("a worker throw becomes an errors-tab issue", async ({
   // from "read failed".
   expect(deployLog.log).toMatch(/worker\.js\.map \(/u);
 
-  // Through the lane Caddy, not the raw fleet port: the tenant site sets a
+  // Through the lane edge, not the raw fleet port: the tenant site sets a
   // sampled `traceparent` and logs the same `traceID` in the access log, so
-  // the ingest joins the exception to its method, path and status
-  // (host/errors.rs `RequestIndex`) — the join this spec's assertions pin.
-  const edgeHost = new URL(
-    process.env.E2E_BASE_URL ?? "http://noite.localhost:8090"
-  ).host;
+  // the ingest joins the exception to its method, path and status — the
+  // join this spec's assertions pin.
+  const edgeBase = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
+  const base = `${edgeBase}/api/phase1-boom`;
 
-  const base = `http://${WORKER_ERRORS_SLUG}.${edgeHost}`;
-  // A first deploy spawns the fleet; the site answers 502/503 until cello
+  // A first deploy spawns the fleet: the site answers 502/503 until cello
   // listens.
   await expect
     .poll(
       async () => {
-        const res = await request.get(`${base}/api/greeting`).catch(() => null);
+        const res = await request
+          .get(`${edgeBase}/api/greeting`, {
+            headers: { host: `${WORKER_ERRORS_SLUG}.noite.localhost` },
+            timeout: 60_000,
+          })
+          .catch(() => null);
 
         return res?.ok() ? await res.json() : null;
       },
@@ -215,7 +214,11 @@ test("a worker throw becomes an errors-tab issue", async ({
 
   // The 500 proves the Worker ran the new bundle and threw there, not at
   // the edge: only a Worker throw carries a span `error` for the ingest.
-  const boom = await request.get(`${base}/api/phase1-boom`);
+  const boom = await request.get(base, {
+    headers: { host: `${WORKER_ERRORS_SLUG}.noite.localhost` },
+    timeout: 60_000,
+  });
+
   expect(boom.status()).toBe(500);
 
   // End-to-end latency bound, derived from the lane's telemetry config:
@@ -257,17 +260,8 @@ test("a worker throw becomes an errors-tab issue", async ({
 
   // Source maps: the occurrence resolves against its deploy's worker map,
   // chained through the build's own map to the original worker source.
-
   const mapped = first?.frames.find((frame) => frame.mappedLocation);
 
   expect(mapped).toBeDefined();
   expect(mapped?.mappedLocation).toContain("src/index.ts");
-
-  // The Errors tab renders the issue (status filter `es` defaults to open).
-  await page.goto(`/apps/${appId}?t=errors`);
-  await expect(page.getByText(token).first()).toBeVisible();
-
-  // ...and the detail view renders the symbolicated frame.
-  await page.goto(`/apps/${appId}?t=errors&e=${detail.issue.fingerprint}`);
-  await expect(page.getByText("src/index.ts").first()).toBeVisible();
 });

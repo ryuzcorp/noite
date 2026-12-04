@@ -4,8 +4,9 @@ import { writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 import {
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   waitForDeploy,
 } from "./helpers";
@@ -22,16 +23,17 @@ test.afterAll(async ({ request }) => {
 });
 
 test("a push larger than git postBuffer lands and deploys", async ({
-  page,
   request,
 }) => {
-  const { apiKey, appId } = await createAppWithKey(page, request, {
+  const grant = grantToken();
+
+  const { appId } = await createApp(request, {
     name: "Large Push",
     slug: SLUG,
   });
 
   const sha = pushAppDir(
-    apiKey,
+    grant,
     new URL("../test", import.meta.url),
     SLUG,
     (dir) => {

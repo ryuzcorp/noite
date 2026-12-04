@@ -2,8 +2,9 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerCall,
   waitForDeploy,
@@ -54,23 +55,21 @@ const deployFor = async (
 test(
   "stopping a deploy closes its row and the app keeps deploying",
   { tag: "@fast" },
-  async ({ page, request }) => {
+  async ({ request }) => {
     createdApps.push(SLUG);
 
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
       name: "Stop",
       slug: SLUG,
     });
 
-    const sha = pushAppDir(apiKey, new URL("../test", import.meta.url), SLUG);
+    const sha = pushAppDir(grant, new URL("../test", import.meta.url), SLUG);
     const first = await waitForDeploy(request, appId, 8 * 60_000, sha);
     expect(first.status, first.log).toBe("success");
 
-    const second = pushAppDir(
-      apiKey,
-      new URL("../test", import.meta.url),
-      SLUG
-    );
+    const second = pushAppDir(grant, new URL("../test", import.meta.url), SLUG);
 
     expect(second).not.toBe(sha);
 
@@ -116,7 +115,7 @@ test(
     expect(again.status).toBe(409);
 
     // The stopped run released the app: the next push deploys normally.
-    const third = pushAppDir(apiKey, new URL("../test", import.meta.url), SLUG);
+    const third = pushAppDir(grant, new URL("../test", import.meta.url), SLUG);
     const live = await waitForDeploy(request, appId, 8 * 60_000, third);
     expect(live.status, live.log).toBe("success");
   }

@@ -3,8 +3,9 @@ import type { APIRequestContext } from "@playwright/test";
 
 import {
   appListenPort,
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerApi,
   waitForDeploy,
@@ -32,8 +33,8 @@ interface ProbeReport {
   secrets: Record<string, string>;
 }
 
-const pushHostileApp = (apiKey: string): string =>
-  pushAppDir(apiKey, new URL("../test/hostile", import.meta.url), HOSTILE_SLUG);
+const pushHostileApp = (grant: string): string =>
+  pushAppDir(grant, new URL("../test/hostile", import.meta.url), HOSTILE_SLUG);
 
 // Scoped bucket keys (SPEC, Scoped credentials): the release ran with a key,
 // the key reaches its own prefix, and every cross-prefix attempt was refused.
@@ -141,7 +142,7 @@ const expectTamperProbes = (report: ProbeReport): void => {
 test(
   "hostile tenant is contained",
   { tag: "@isolation" },
-  async ({ page, request }) => {
+  async ({ request }) => {
     test.skip(
       process.env.E2E_HOSTILE !== "1",
       "needs the isolation lane (E2E_HOSTILE=1, single image, NOITE_TENANCY=multi)"
@@ -152,25 +153,23 @@ test(
     // checks it still serves afterwards, and its build cache is what the
     // cross-build probe aims at. Self-deployed so files may run in parallel in
     // any order — borrowing deploy.spec.ts's app serialized the lanes.
-    const neighbourApp = await createAppWithKey(page, request, {
+    const grant = grantToken();
+
+    const neighbourApp = await createApp(request, {
       name: "Hostile Neighbour",
       slug: NEIGHBOUR_SLUG,
     });
 
-    pushAppDir(
-      neighbourApp.apiKey,
-      new URL("../test", import.meta.url),
-      NEIGHBOUR_SLUG
-    );
+    pushAppDir(grant, new URL("../test", import.meta.url), NEIGHBOUR_SLUG);
     const neighbourDeploy = await waitForDeploy(request, neighbourApp.appId);
     expect(neighbourDeploy.status).toBe("success");
 
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+    const { appId } = await createApp(request, {
       name: "Hostile",
       slug: HOSTILE_SLUG,
     });
 
-    pushHostileApp(apiKey);
+    pushHostileApp(grant);
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status).toBe("success");
 

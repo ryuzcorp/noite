@@ -2,8 +2,9 @@ import { expect, test } from "@playwright/test";
 
 import {
   appListenPort,
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerCall,
   waitForDeploy,
@@ -40,13 +41,15 @@ interface AppEvent {
 test(
   "a fleet that outgrows its cap restarts with a tenant-visible event",
   { tag: "@isolation" },
-  async ({ page, request }) => {
+  async ({ request }) => {
     test.skip(
       process.env.E2E_HOSTILE !== "1",
       "needs the isolation lane (E2E_HOSTILE=1, single image, NOITE_TENANCY=multi)"
     );
 
-    const { apiKey, appId } = await createAppWithKey(page, request, {
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
       name: "OOM Fleet",
       slug: OOM_SLUG,
     });
@@ -77,7 +80,7 @@ test(
 
     expect(limits.memoryMb, "per-app memory override stored").toBe(OOM_CAP_MB);
 
-    pushAppDir(apiKey, new URL("../test/oom-fleet", import.meta.url), OOM_SLUG);
+    pushAppDir(grant, new URL("../test/oom-fleet", import.meta.url), OOM_SLUG);
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status).toBe("success");
 

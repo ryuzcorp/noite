@@ -4,8 +4,9 @@ import nodePath from "node:path";
 import { expect, test } from "@playwright/test";
 
 import {
-  createAppWithKey,
+  createApp,
   deleteApp,
+  grantToken,
   pushAppDir,
   runnerApi,
   waitForDeploy,
@@ -60,18 +61,19 @@ const breakBuild = (dir: string): void => {
  * the fallback tip sweep (the push itself only fires once), the app row
  * reports the pause, the Deployments tab says why, and a new push deploys. */
 test("two failed deploys of one sha pause automatic retries", async ({
-  page,
   request,
 }) => {
   createdApps.push(SLUG);
 
-  const { apiKey, appId } = await createAppWithKey(page, request, {
+  const grant = grantToken();
+
+  const { appId } = await createApp(request, {
     name: "Paused",
     slug: SLUG,
   });
 
   const broken = pushAppDir(
-    apiKey,
+    grant,
     new URL("../test", import.meta.url),
     SLUG,
     breakBuild
@@ -107,17 +109,8 @@ test("two failed deploys of one sha pause automatic retries", async ({
     rows.filter((row) => row.sha === broken).map((row) => row.status)
   ).toEqual(["failed", "failed"]);
 
-  // The Deployments tab states the pause and names the sha, so the history
-  // that stopped growing is never read as "still trying".
-  await page.goto(`/apps/${appId}?t=deployments`);
-  await expect(
-    page.getByText(
-      `Automatic deploys paused after 2 failed attempts of ${broken.slice(0, 12)}`
-    )
-  ).toBeVisible({ timeout: 30_000 });
-
   // A new sha is a new budget: the fixed push deploys normally.
-  const fixed = pushAppDir(apiKey, new URL("../test", import.meta.url), SLUG);
+  const fixed = pushAppDir(grant, new URL("../test", import.meta.url), SLUG);
   const live = await waitForDeploy(request, appId, 8 * 60_000, fixed);
   expect(live.status, live.log).toBe("success");
 });
