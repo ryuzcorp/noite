@@ -27,7 +27,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    routing::get,
+    routing::{get, post},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -141,6 +141,105 @@ pub struct DeploymentLog {
     pub log: String,
 }
 
+/// One unified-target deployment attempt: the immutable
+/// `target_deployment` row `(target, generation, sha, intent)` the
+/// pipeline drives to activation. `desired_sha` (what the target wants)
+/// and the serving pointer move only through guarded writers.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetAttempt {
+    /// Attempt row id.
+    pub id: String,
+    /// Owning project id (`app.id`).
+    pub project_id: String,
+    /// Owning target row id.
+    pub target_id: String,
+    /// Target ref: `production`, or `refs/heads/<branch>` for a preview.
+    pub source_ref: String,
+    /// The target's generation this attempt runs under; a stale
+    /// completion (behind `current_generation`) is refused, never routed.
+    pub generation: i64,
+    /// Commit SHA this attempt drives.
+    pub sha: String,
+    /// Why the attempt exists (`deploy` | `rollback` | `resume`).
+    pub intent: String,
+    /// Persisted lifecycle (`queued`, `building`, `checking`, `staging`,
+    /// `migrating`, `activating`, `serving`, `superseded`, `failed`,
+    /// `cancelled`, `stopped`).
+    pub status: String,
+    /// One-line close reason of a terminal attempt; `None` while in flight
+    /// and on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Row creation time (ISO-8601 UTC).
+    pub created_at: String,
+    /// Last row update (ISO-8601 UTC).
+    pub updated_at: String,
+}
+
+/// `POST /v2/projects/{id}/deployments` body: which commit to drive on
+/// the production target, why, and the key that makes a retry safe.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDeploymentBody {
+    /// Full 40-char lowercase hex commit SHA.
+    pub sha: String,
+    /// `deploy` (default) or `resume`; `rollback` lives on its own
+    /// endpoint so the rejected tip is always pinned first.
+    #[serde(default)]
+    pub intent: Option<String>,
+    /// Idempotency key: retrying with the same key returns the same
+    /// attempt instead of queueing a second one.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// `POST /v2/projects/{id}/rollback` body: the SHA to restore. The
+/// currently serving SHA is pinned as the rejected tip first, so
+/// reconciliation cannot redeploy it while the rollback runs.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerRollbackBody {
+    /// Full 40-char lowercase hex commit SHA to serve again.
+    pub sha: String,
+}
+
+/// `GET /v2/projects/{id}/sync-status`: the GitHub observe loop's own
+/// read surface — when the tip was last observed through the API, how far
+/// behind the mirror is while deliveries wait, the blocking error when
+/// the loop is parked, and the production target's committed pointers.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSyncStatus {
+    /// Project id.
+    pub project_id: String,
+    /// When the tip was last observed through the API; `None` while the
+    /// loop is parked or nothing was ever observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_observed_at: Option<String>,
+    /// Last observed tip SHA, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tip_sha: Option<String>,
+    /// Seconds between now and the oldest unreconciled delivery; 0 when
+    /// nothing waits.
+    pub mirror_lag_s: i64,
+    /// Why the loop is parked (missing App credentials, unreachable API),
+    /// if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_error: Option<String>,
+    /// Deliveries still owed reconciliation.
+    pub pending_deliveries: i64,
+    /// SHA the production target wants, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desired_sha: Option<String>,
+    /// SHA the production target serves; `None` before the first
+    /// activation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_sha: Option<String>,
+    /// The target's generation fence.
+    pub current_generation: i64,
+}
+
 /// Keyset page of [`Project`]: `next_cursor` carries the next page's
 /// `cursor`, and is `None` when this page is the last one.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -194,6 +293,18 @@ pub fn router() -> Router<AppState> {
             "/v2/projects/{project_id}/deployments/{deployment_id}/log",
             get(deployment_log_handler),
         )
+        .route(
+            "/v2/projects/{project_id}/deployments",
+            post(trigger_deployment_handler),
+        )
+        .route(
+            "/v2/projects/{project_id}/rollback",
+            post(rollback_target_handler),
+        )
+        .route(
+            "/v2/projects/{project_id}/sync-status",
+            get(project_sync_status_handler),
+        )
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
@@ -206,9 +317,21 @@ pub fn router() -> Router<AppState> {
         list_projects_handler,
         get_project_handler,
         deployment_status_handler,
-        deployment_log_handler
+        deployment_log_handler,
+        trigger_deployment_handler,
+        rollback_target_handler,
+        project_sync_status_handler
     ),
-    components(schemas(Project, ProjectPage, Deployment, DeploymentLog))
+    components(schemas(
+        Project,
+        ProjectPage,
+        Deployment,
+        DeploymentLog,
+        TargetAttempt,
+        TriggerDeploymentBody,
+        TriggerRollbackBody,
+        ProjectSyncStatus
+    ))
 )]
 pub(super) struct ProjectApi;
 
@@ -288,6 +411,345 @@ pub async fn deployment_log(
         deployment_id: row.id.clone(),
         status: row.status.as_str().to_string(),
         log: row.log.clone(),
+    })
+}
+
+/// DDL for the deploy idempotency keys (`POST /v2/projects/{id}/deployments`
+/// retry safety): one row per `(project_id, key)` naming the attempt the
+/// first request queued. Applied idempotently by the trigger path, so the
+/// route never depends on boot ordering.
+pub static IDEMPOTENCY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS deployment_idempotency ( \
+     project_id TEXT NOT NULL, \
+     idem_key TEXT NOT NULL, \
+     deployment_id TEXT NOT NULL, \
+     created_at TEXT NOT NULL, \
+     PRIMARY KEY (project_id, idem_key) \
+ );";
+
+/// Apply the targets and idempotency tables for the trigger paths.
+/// Idempotent; safe to run per request next to the guarded writers.
+async fn ensure_trigger_schema(pool: &sqlx::SqlitePool) -> Result<(), ApiError> {
+    crate::deployment_target::store::apply_schema(pool)
+        .await
+        .map_err(internal)?;
+    sqlx::query(IDEMPOTENCY_SCHEMA)
+        .execute(pool)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectDeploy, Some(project_id), None) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("grant cannot deploy this project"))
+    }
+}
+
+/// A deployable commit SHA: 40 lowercase hex, like the reconciler's tip
+/// validation. Reused for the trigger and rollback bodies so a short or
+/// malformed SHA fails here instead of queueing an attempt that can never
+/// resolve to a commit.
+fn valid_trigger_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn attempt_from_row(
+    project_id: &str,
+    source_ref: &str,
+    row: &crate::deployment_target::TargetDeployment,
+) -> TargetAttempt {
+    TargetAttempt {
+        id: row.id.clone(),
+        project_id: project_id.to_string(),
+        target_id: row.target_id.clone(),
+        source_ref: source_ref.to_string(),
+        generation: row.generation,
+        sha: row.sha.clone(),
+        intent: row.intent.as_str().to_string(),
+        status: row.status.as_str().to_string(),
+        error: row.error.clone(),
+        created_at: row.created_at.clone(),
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+/// Best-effort mutation audit: a failure to append never fails the trigger
+/// itself (the guarded writers already committed), it only logs.
+async fn audit_mutation(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project_id: &str,
+    target_id: Option<&str>,
+    sha: Option<&str>,
+    outcome: &str,
+) {
+    use crate::authority::audit::{write_audit, AuditEntry};
+    let entry = AuditEntry {
+        actor_id: access.principal_id.clone(),
+        grant_id: access.grant_id.clone(),
+        action: action.to_string(),
+        project_id: Some(project_id.to_string()),
+        target_id: target_id.map(str::to_string),
+        sha: sha.map(str::to_string),
+        scopes: access.scopes.clone(),
+        outcome: outcome.to_string(),
+    };
+    if let Err(e) = write_audit(pool, &entry).await {
+        tracing::warn!(%e, action, "deploy mutation audit write failed");
+    }
+}
+
+/// MCP/HTTP shared mutation: queue one production deployment attempt
+/// (`intent` + `sha`, idempotent on the key). Needs `project:deploy` on
+/// the project. A repeated idempotency key returns the first attempt; a
+/// repeated SHA coalesces onto the in-flight attempt at its generation.
+pub async fn trigger_deployment(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: TriggerDeploymentBody,
+) -> Result<TargetAttempt, ApiError> {
+    use crate::deployment_target::{
+        advance_desired, ensure_production_target, get_deployment, open_deployment, AdvanceOutcome,
+        TargetIntent,
+    };
+    let project = project.trim();
+    require_project_deploy(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let sha = body.sha.trim().to_lowercase();
+    if !valid_trigger_sha(&sha) {
+        return Err(ApiError::bad("sha must be a 40-char hex commit SHA"));
+    }
+    let intent = match body.intent.as_deref().map(str::trim) {
+        None | Some("") | Some("deploy") => TargetIntent::Deploy,
+        Some("resume") => TargetIntent::Resume,
+        Some("rollback") => {
+            return Err(ApiError::bad(
+                "rollback needs its own endpoint (the tip is pinned first)",
+            ));
+        }
+        Some(other) => return Err(ApiError::bad(format!("unknown intent {other:?}"))),
+    };
+    ensure_trigger_schema(&state.pool).await?;
+    if let Some(key) = body
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        let hit: Option<(String,)> = sqlx::query_as(
+            "SELECT deployment_id FROM deployment_idempotency WHERE project_id = ? AND idem_key = ?",
+        )
+        .bind(&app.id)
+        .bind(key)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?;
+        if let Some((deployment_id,)) = hit {
+            if let Some(row) = get_deployment(&state.pool, &deployment_id)
+                .await
+                .map_err(internal)?
+            {
+                return Ok(attempt_from_row(&app.id, "production", &row));
+            }
+        }
+    }
+    let target = ensure_production_target(&state.pool, &app.id)
+        .await
+        .map_err(internal)?;
+    let outcome = advance_desired(&state.pool, &target.id, &sha, intent)
+        .await
+        .map_err(internal)?;
+    let (row, outcome_word) =
+        match outcome {
+            AdvanceOutcome::Advanced {
+                deployment_id,
+                generation: _,
+            } => (
+                get_deployment(&state.pool, &deployment_id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| ApiError::internal("queued attempt vanished"))?,
+                "ok",
+            ),
+            AdvanceOutcome::CoalescedSameSha { generation } => (
+                open_deployment(&state.pool, &target.id, generation)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| ApiError::internal("coalesced attempt vanished"))?,
+                "coalesced",
+            ),
+            AdvanceOutcome::RefusedPinned { pinned_sha } => {
+                audit_mutation(
+                    &state.pool,
+                    access,
+                    "deploy.trigger",
+                    &app.id,
+                    Some(&target.id),
+                    Some(&sha),
+                    "refused",
+                )
+                .await;
+                return Err(ApiError::conflict(format!(
+                "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
+                pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
+            )));
+            }
+        };
+    if let Some(key) = body
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO deployment_idempotency \
+             (project_id, idem_key, deployment_id, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&app.id)
+        .bind(key)
+        .bind(&row.id)
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+    }
+    audit_mutation(
+        &state.pool,
+        access,
+        "deploy.trigger",
+        &app.id,
+        Some(&target.id),
+        Some(&sha),
+        outcome_word,
+    )
+    .await;
+    Ok(attempt_from_row(&app.id, "production", &row))
+}
+
+/// MCP/HTTP shared mutation: roll the production target back to `sha`.
+/// Pins the currently serving SHA as the rejected tip first, so
+/// reconciliation cannot redeploy it while the rollback runs; only a newly
+/// observed upstream SHA or an explicit resume clears the pin. Needs
+/// `project:deploy` on the project.
+pub async fn rollback_target(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: TriggerRollbackBody,
+) -> Result<TargetAttempt, ApiError> {
+    use crate::deployment_target::{
+        advance_desired, ensure_production_target, get_deployment, open_deployment, record_pin,
+        AdvanceOutcome, PinReason, TargetIntent,
+    };
+    let project = project.trim();
+    require_project_deploy(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let sha = body.sha.trim().to_lowercase();
+    if !valid_trigger_sha(&sha) {
+        return Err(ApiError::bad("sha must be a 40-char hex commit SHA"));
+    }
+    ensure_trigger_schema(&state.pool).await?;
+    let target = ensure_production_target(&state.pool, &app.id)
+        .await
+        .map_err(internal)?;
+    let Some(serving) = target.serving_sha.clone() else {
+        return Err(ApiError::conflict("nothing serving to roll back from"));
+    };
+    if sha == serving {
+        return Err(ApiError::conflict(
+            "sha already serves; nothing to roll back",
+        ));
+    }
+    record_pin(&state.pool, &target.id, PinReason::Rollback, &serving)
+        .await
+        .map_err(internal)?;
+    let outcome = advance_desired(&state.pool, &target.id, &sha, TargetIntent::Rollback)
+        .await
+        .map_err(internal)?;
+    let (row, outcome_word) =
+        match outcome {
+            AdvanceOutcome::Advanced { deployment_id, .. } => (
+                get_deployment(&state.pool, &deployment_id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| ApiError::internal("queued attempt vanished"))?,
+                "ok",
+            ),
+            AdvanceOutcome::CoalescedSameSha { generation } => (
+                open_deployment(&state.pool, &target.id, generation)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| ApiError::internal("coalesced attempt vanished"))?,
+                "coalesced",
+            ),
+            AdvanceOutcome::RefusedPinned { pinned_sha } => {
+                audit_mutation(
+                    &state.pool,
+                    access,
+                    "deploy.rollback",
+                    &app.id,
+                    Some(&target.id),
+                    Some(&sha),
+                    "refused",
+                )
+                .await;
+                return Err(ApiError::conflict(format!(
+                "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
+                pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
+            )));
+            }
+        };
+    audit_mutation(
+        &state.pool,
+        access,
+        "deploy.rollback",
+        &app.id,
+        Some(&target.id),
+        Some(&sha),
+        outcome_word,
+    )
+    .await;
+    Ok(attempt_from_row(&app.id, "production", &row))
+}
+
+/// MCP/HTTP shared read: the observe loop's status for one project plus
+/// the production target's committed pointers. Needs `project:read`.
+pub async fn project_sync_status(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<ProjectSyncStatus, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let status = crate::host::reconcile::sync_status(&state.pool, &app.id)
+        .await
+        .map_err(internal)?;
+    // Read-only: an unobserved project simply reports no pointers, it
+    // never creates its production target row here.
+    let pointers: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
+        "SELECT desired_sha, serving_sha, current_generation FROM deployment_target \
+         WHERE app_id = ? AND source_ref = 'production'",
+    )
+    .bind(&app.id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+    let (desired_sha, serving_sha, current_generation) = pointers.unwrap_or((None, None, 0));
+    Ok(ProjectSyncStatus {
+        project_id: app.id,
+        last_observed_at: status.last_observed_at,
+        last_tip_sha: status.last_tip_sha,
+        mirror_lag_s: status.mirror_lag_s,
+        blocking_error: status.blocking_error,
+        pending_deliveries: status.pending_deliveries,
+        desired_sha,
+        serving_sha,
+        current_generation,
     })
 }
 
@@ -497,6 +959,61 @@ async fn deployment_log_handler(
     Path((project_id, deployment_id)): Path<(String, String)>,
 ) -> Result<Json<DeploymentLog>, ApiError> {
     deployment_log(&state, &access, &project_id, &deployment_id)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/deployments",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = TriggerDeploymentBody,
+    responses((status = 200, description = "The queued deployment attempt", body = TargetAttempt)),
+    security(("grant" = []))
+)]
+async fn trigger_deployment_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<TriggerDeploymentBody>,
+) -> Result<Json<TargetAttempt>, ApiError> {
+    trigger_deployment(&state, &access, &project_id, body)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/rollback",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = TriggerRollbackBody,
+    responses((status = 200, description = "The queued rollback attempt", body = TargetAttempt)),
+    security(("grant" = []))
+)]
+async fn rollback_target_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<TriggerRollbackBody>,
+) -> Result<Json<TargetAttempt>, ApiError> {
+    rollback_target(&state, &access, &project_id, body)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/sync-status",
+    params(("project_id" = String, Path, description = "Project id")),
+    responses((status = 200, description = "Observe-loop status and committed target pointers", body = ProjectSyncStatus)),
+    security(("grant" = []))
+)]
+async fn project_sync_status_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+) -> Result<Json<ProjectSyncStatus>, ApiError> {
+    project_sync_status(&state, &access, &project_id)
         .await
         .map(Json)
 }
@@ -937,5 +1454,216 @@ mod tests {
         .expect("seed preview deploy");
         let widened = deployment_status(&harness.state, &access, &app.id, &env_deploy).await;
         assert!(matches!(widened, Err(ApiError::NotFound(_))));
+    }
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn trigger_body(sha: &str) -> TriggerDeploymentBody {
+        TriggerDeploymentBody {
+            sha: sha.to_string(),
+            intent: None,
+            idempotency_key: None,
+        }
+    }
+
+    async fn deploy_access(pool: &sqlx::SqlitePool) -> Access {
+        grant_access(pool, &[Scope::ProjectDeploy], Resource::Instance).await
+    }
+
+    /// Trigger queues a production attempt; a repeated SHA coalesces onto
+    /// it and a repeated idempotency key returns the same row — a retried
+    /// request never multiplies a deploy.
+    #[tokio::test]
+    async fn trigger_queues_coalesces_and_dedups_by_key() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = seed_app(pool, "trigger", 30110).await;
+        let access = deploy_access(pool).await;
+        let first = trigger_deployment(&harness.state, &access, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("trigger");
+        assert_eq!(first.sha, SHA_A);
+        assert_eq!(first.status, "queued");
+        assert_eq!(first.source_ref, "production");
+        // Same SHA while in flight: no new generation, same attempt.
+        let second = trigger_deployment(&harness.state, &access, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("coalesce");
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.generation, first.generation);
+        // New SHA under a key, then the same key again: the same row.
+        let keyed = TriggerDeploymentBody {
+            sha: SHA_B.to_string(),
+            intent: None,
+            idempotency_key: Some("key-1".to_string()),
+        };
+        let third = trigger_deployment(&harness.state, &access, &app.id, keyed.clone())
+            .await
+            .expect("keyed trigger");
+        assert_ne!(third.id, first.id);
+        let retried = trigger_deployment(&harness.state, &access, &app.id, keyed)
+            .await
+            .expect("idempotent retry");
+        assert_eq!(retried.id, third.id);
+        // Malformed SHAs and intents fail before anything queues.
+        assert!(matches!(
+            trigger_deployment(&harness.state, &access, &app.id, trigger_body("short")).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            trigger_deployment(
+                &harness.state,
+                &access,
+                &app.id,
+                TriggerDeploymentBody {
+                    sha: SHA_A.to_string(),
+                    intent: Some("rollback".to_string()),
+                    idempotency_key: None,
+                },
+            )
+            .await,
+            Err(ApiError::BadRequest(_))
+        ));
+        // A read-only grant cannot trigger.
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        assert!(matches!(
+            trigger_deployment(&harness.state, &reader, &app.id, trigger_body(SHA_A)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // Unknown projects 404 (after the scope check, like the reads).
+        assert!(matches!(
+            trigger_deployment(
+                &harness.state,
+                &access,
+                "no-such-project",
+                trigger_body(SHA_A)
+            )
+            .await,
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    /// Rollback pins the serving tip, then queues the restore: the pin
+    /// survives reconciliation, so the rejected tip is never redeployed
+    /// while the rollback runs.
+    #[tokio::test]
+    async fn rollback_pins_the_rejected_tip() {
+        use crate::deployment_target::{
+            advance_desired, ensure_production_target, get_target, transition, try_activate,
+            AdvanceOutcome, TargetDeployStatus, TargetIntent,
+        };
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = seed_app(pool, "rollback", 30112).await;
+        let access = deploy_access(pool).await;
+        // Serve SHA_A through the guarded writers first.
+        let target = ensure_production_target(pool, &app.id)
+            .await
+            .expect("target");
+        let (generation, deployment_id) =
+            match advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                .await
+                .expect("advance")
+            {
+                AdvanceOutcome::Advanced {
+                    generation,
+                    deployment_id,
+                } => (generation, deployment_id),
+                other => panic!("must allocate, got {other:?}"),
+            };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            transition(pool, &target.id, &deployment_id, generation, next, None)
+                .await
+                .expect("step");
+        }
+        assert!(try_activate(pool, &target.id, &deployment_id, generation)
+            .await
+            .expect("activate")
+            .is_applied());
+        // Roll back to SHA_B: the serving tip pins, the restore queues.
+        let rolled = rollback_target(
+            &harness.state,
+            &access,
+            &app.id,
+            TriggerRollbackBody {
+                sha: SHA_B.to_string(),
+            },
+        )
+        .await
+        .expect("rollback");
+        assert_eq!(rolled.sha, SHA_B);
+        assert_eq!(rolled.intent, "rollback");
+        let pinned = get_target(pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(pinned.pinned_sha.as_deref(), Some(SHA_A));
+        // Reconciliation must not redeploy the pinned tip now.
+        assert!(matches!(
+            trigger_deployment(&harness.state, &access, &app.id, trigger_body(SHA_A)).await,
+            Err(ApiError::Conflict(_))
+        ));
+        // Rolling back to the serving SHA itself is a no-op conflict.
+        assert!(matches!(
+            rollback_target(
+                &harness.state,
+                &access,
+                &app.id,
+                TriggerRollbackBody {
+                    sha: SHA_A.to_string()
+                },
+            )
+            .await,
+            Err(ApiError::Conflict(_))
+        ));
+    }
+
+    /// Sync status reports the loop's observation plus the committed
+    /// production pointers; unobserved projects report empty, never 404.
+    #[tokio::test]
+    async fn sync_status_reports_observation_and_pointers() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        // `project_sync_status` also reads the reconciler's observation row
+        // and the delivery pending set: same idempotent ensures boot runs.
+        crate::host::reconcile::ensure_schema(pool)
+            .await
+            .expect("reconcile schema");
+        crate::api::github_webhook::ensure_schema(pool)
+            .await
+            .expect("delivery schema");
+        let app = seed_app(pool, "syncstat", 30114).await;
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let status = project_sync_status(&harness.state, &reader, &app.id)
+            .await
+            .expect("status");
+        assert_eq!(status.project_id, app.id);
+        assert_eq!(status.last_observed_at, None);
+        assert_eq!(status.pending_deliveries, 0);
+        assert_eq!(status.serving_sha, None);
+        assert_eq!(status.current_generation, 0);
+        // After a trigger the pointers move with the target.
+        let deployer = deploy_access(pool).await;
+        trigger_deployment(&harness.state, &deployer, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("trigger");
+        let moved = project_sync_status(&harness.state, &reader, &app.id)
+            .await
+            .expect("status again");
+        assert_eq!(moved.desired_sha.as_deref(), Some(SHA_A));
+        assert_eq!(moved.current_generation, 1);
     }
 }

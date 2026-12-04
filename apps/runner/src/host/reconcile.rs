@@ -42,11 +42,14 @@
 //! - REMAINDER (Setup): the customer-owned GitHub App provisioning
 //!   (manifest handshake, PEM + webhook secret capture) writes through
 //!   [`save_app`]; no stub setup runs here.
-//! - REMAINDER (Triggers): PR open/synchronize → branch preview target
-//!   creation, PR-close detach, sticky PR comments, and preview auto-seeding
-//!   consume the reconciled tip; target creation never happens in this loop.
+//! - PR triggers: `pull_request` open/synchronize/close events arrive via
+//!   the webhook dispatch (`api::github_webhook` → `service::github_sync`),
+//!   which advances the branch target to the API-resolved tip (never the
+//!   body SHA), records/detaches the PR metadata, and refreshes the sticky
+//!   comment. The loop still never creates targets from deliveries.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,6 +234,7 @@ pub struct ProjectBinding {
 /// REMAINDER (Setup): written by `project attach-github` (owner step), which
 /// also owns the production-ref/branch mapping verses. Read by the loop;
 /// nothing else writes bindings.
+// REMAINDER (Setup): written by the `project attach-github` owner flow.
 #[allow(dead_code)]
 pub async fn bind_project(
     pool: &SqlitePool,
@@ -255,7 +259,9 @@ pub async fn bind_project(
     Ok(())
 }
 
-async fn binding_for_repo(
+/// Read one project's binding by its GitHub coordinates: the webhook PR
+/// dispatch locates the project from delivery hints through this.
+pub async fn binding_for_repo(
     pool: &SqlitePool,
     installation_id: i64,
     repository_id: i64,
@@ -529,6 +535,99 @@ impl GithubApi {
             tips,
         })
     }
+
+    /// Post (or patch) the sticky PR comment. Resolves the repository by
+    /// id, lists the PR's issue comments for [`STICKY_MARKER`], and patches
+    /// the match — creating the comment when absent, so re-runs converge
+    /// on one comment. Returns the comment id when GitHub names one.
+    pub async fn post_pr_comment(
+        &self,
+        installation_id: i64,
+        repository_id: i64,
+        pr_number: i64,
+        body: &str,
+    ) -> anyhow::Result<PostedComment> {
+        let jwt = app_jwt(self.app_id, &self.pem)?;
+        let token = installation_token(&self.client, &self.api_base, &jwt, installation_id).await?;
+        let repo: RepoResponse = check_response(
+            api_get(
+                &self.client,
+                &format!("{}/repositories/{repository_id}", self.api_base),
+                &token,
+            )
+            .await?,
+            "repository lookup",
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("github repository lookup decoded nothing usable: {e:#}"))?;
+        let comments: Vec<serde_json::Value> = check_response(
+            api_get(
+                &self.client,
+                &format!(
+                    "{}/repos/{}/issues/{pr_number}/comments",
+                    self.api_base, repo.full_name
+                ),
+                &token,
+            )
+            .await?,
+            "issue comment listing",
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("github comment listing decoded nothing usable: {e:#}"))?;
+        let payload = serde_json::json!({ "body": body });
+        if let Some(existing_id) = find_sticky_comment_id(&comments) {
+            let patched: PrComment = check_response(
+                self.client
+                    .patch(format!(
+                        "{}/repos/{}/issues/comments/{}",
+                        self.api_base, repo.full_name, existing_id
+                    ))
+                    .bearer_auth(&token)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-30")
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("github comment patch failed: {e:#}"))?,
+                "sticky comment patch",
+            )
+            .await?
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("github comment patch decoded nothing usable: {e:#}"))?;
+            return Ok(PostedComment {
+                comment_id: Some(patched.id),
+                updated: true,
+            });
+        }
+        let created: PrComment = check_response(
+            self.client
+                .post(format!(
+                    "{}/repos/{}/issues/{pr_number}/comments",
+                    self.api_base, repo.full_name
+                ))
+                .bearer_auth(&token)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-30")
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("github comment post failed: {e:#}"))?,
+            "sticky comment post",
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("github comment post decoded nothing usable: {e:#}"))?;
+        Ok(PostedComment {
+            comment_id: Some(created.id),
+            updated: false,
+        })
+    }
 }
 
 #[async_trait]
@@ -542,6 +641,14 @@ impl TipResolver for GithubApi {
 struct RepoResponse {
     default_branch: String,
     full_name: String,
+}
+
+/// One GitHub issue comment as the patch/post endpoints return it: only
+/// the id is ever read (the listing itself is scanned as raw JSON by
+/// [`find_sticky_comment_id`]).
+#[derive(Deserialize)]
+struct PrComment {
+    id: i64,
 }
 
 #[derive(Deserialize)]
@@ -954,6 +1061,407 @@ async fn preview_targets(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Vec<Pr
     .await
 }
 
+// PR triggers and the sticky status comment (SPEC-V2 §6.1).
+//
+// A pull request attaches to its branch's preview target — it never
+// allocates a second environment. `ensure_branch_target` creates that
+// target on PR open/synchronize (explicit event-driven entry, never from
+// webhook data alone: callers advance only to the API-resolved tip), and
+// `detach_pr_on_close` drops the PR metadata while keeping the target row
+// (an explicitly configured or pinned branch preview survives its PR).
+//
+// Posting the sticky comment (and attach-github provisioning) needs the
+// customer-owned App credentials. Without them every PR path returns
+// `PrCommentOutcome::Parked` with the owner step as its pointer — the
+// reconcile loop already parks the same way, so nothing here fabricates
+// work while setup is pending.
+//
+// The PR-metadata table lives in `schema.reconcile.sql` next to
+// `SCHEMA_RECONCILE` (single DDL source; boot applies it once, the entry
+// points below re-apply it idempotently through `ensure_schema`).
+
+/// The `(installation_id, repository_id)` binding for one project, when the
+/// project is attached to a GitHub repository.
+pub async fn binding_for_app(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Option<(i64, i64)>> {
+    binding_ids(pool, app_id).await
+}
+
+/// The canonical preview ref for a branch, or `None` when the branch name
+/// can never be a ref. Branches may nest (`feat/x`); they may not escape,
+/// blank out, or spell the production ref.
+pub fn branch_source_ref(branch: &str) -> Option<String> {
+    if branch.is_empty()
+        || branch == "production"
+        || branch
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || branch.starts_with(['/', '-', '.'])
+        || branch.ends_with('/')
+        || branch.contains("..")
+        || branch.contains("//")
+    {
+        return None;
+    }
+    Some(format!("refs/heads/{branch}"))
+}
+
+/// Get-or-create the preview target for a branch (PR open/synchronize
+/// entry). Refuses an unusable branch name loudly instead of creating a
+/// target no ref can ever resolve to.
+pub async fn ensure_branch_target(
+    pool: &SqlitePool,
+    app_id: &str,
+    branch: &str,
+) -> anyhow::Result<crate::deployment_target::DeploymentTarget> {
+    use crate::deployment_target::ensure_preview_target;
+    let Some(source_ref) = branch_source_ref(branch) else {
+        anyhow::bail!("refusing unusable branch name {branch:?}");
+    };
+    crate::deployment_target::store::apply_schema(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("targets schema unavailable: {e:#}"))?;
+    ensure_schema(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("pr schema unavailable: {e:#}"))?;
+    ensure_preview_target(pool, app_id, &source_ref)
+        .await
+        .map_err(|e| anyhow::anyhow!("preview target for branch {branch:?} unavailable: {e:#}"))
+}
+
+/// Record a PR open/synchronize on a branch: which PR, at what head. The
+/// `head_sha` is the API-resolved tip (never the webhook body's claim).
+pub async fn record_pr_open(
+    pool: &SqlitePool,
+    app_id: &str,
+    branch: &str,
+    pr_number: i64,
+    head_sha: &str,
+) -> sqlx::Result<()> {
+    ensure_schema(pool).await?;
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query(
+        "INSERT INTO github_pr (app_id, branch, pr_number, head_sha, updated_at) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(app_id, branch) DO UPDATE SET pr_number = excluded.pr_number, \
+         head_sha = excluded.head_sha, updated_at = excluded.updated_at",
+    )
+    .bind(app_id)
+    .bind(branch)
+    .bind(pr_number)
+    .bind(head_sha)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Detach PR metadata on PR close. Deletes only the metadata row: a pinned
+/// or explicitly configured branch target (and its serving route) survives
+/// its PR. Returns whether a row was attached.
+pub async fn detach_pr_on_close(
+    pool: &SqlitePool,
+    app_id: &str,
+    branch: &str,
+) -> sqlx::Result<bool> {
+    ensure_schema(pool).await?;
+    let done = sqlx::query("DELETE FROM github_pr WHERE app_id = ? AND branch = ?")
+        .bind(app_id)
+        .bind(branch)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Read one branch's attached PR metadata, if any.
+pub async fn pr_for_branch(
+    pool: &SqlitePool,
+    app_id: &str,
+    branch: &str,
+) -> sqlx::Result<Option<PrMeta>> {
+    ensure_schema(pool).await?;
+    sqlx::query_as(
+        "SELECT app_id, branch, pr_number, head_sha, comment_id FROM github_pr \
+         WHERE app_id = ? AND branch = ?",
+    )
+    .bind(app_id)
+    .bind(branch)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One attached-PR row: the metadata [`detach_pr_on_close`] removes.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PrMeta {
+    pub app_id: String,
+    pub branch: String,
+    pub pr_number: i64,
+    pub head_sha: Option<String>,
+    pub comment_id: Option<i64>,
+}
+
+/// The owner step a parked PR path waits on. The loop already parks without
+/// App credentials; these pointers name the exact pending work so a parked
+/// comment or attach is visible instead of silently skipped.
+pub fn parked_pointer(action: &str) -> String {
+    format!(
+        "github app is not configured (owner step: `noite github setup`); {action} parked until then"
+    )
+}
+
+/// Marker naming the one sticky comment per PR. The poster updates the
+/// comment carrying it and creates it when absent, so re-deliveries and
+/// re-runs converge on one comment.
+pub const STICKY_MARKER: &str = "<!-- noite-farol-status -->";
+
+/// Replay state as the sticky comment reports it: matched/diff/errored plus
+/// the revocable link to the redacted diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySummary {
+    pub state: String,
+    pub url: String,
+}
+
+/// The sticky PR comment body (SPEC-V2 §6.1): preview URL, exact serving
+/// SHA, D1 migration status, and the Replay summary with its link. Pure so
+/// tests pin the shape without the network.
+pub fn sticky_comment_body(
+    preview_url: &str,
+    serving_sha: Option<&str>,
+    d1_status: &str,
+    replay: Option<&ReplaySummary>,
+) -> String {
+    let serving = serving_sha.unwrap_or("not yet serving");
+    let replay_line = match replay {
+        Some(summary) => format!("Replay: {} ({})", summary.state, summary.url),
+        None => "Replay: not run for this SHA".to_string(),
+    };
+    format!(
+        "{STICKY_MARKER}\n**Noite preview** — {preview_url}\n- Serving: `{serving}`\n- D1: {d1_status}\n- {replay_line}\n"
+    )
+}
+
+/// Scan listed issue comments for the sticky one. Pure: the poster updates
+/// the match and creates the comment when nothing matches.
+pub fn find_sticky_comment_id(comments: &[serde_json::Value]) -> Option<i64> {
+    comments.iter().find_map(|comment| {
+        let body = comment.get("body")?.as_str()?;
+        body.contains(STICKY_MARKER)
+            .then(|| comment.get("id")?.as_i64())?
+    })
+}
+
+/// What one sticky-comment sync did. `Parked` carries the owner step the
+/// install waits on — posting and attach provisioning stay parked (never
+/// fabricated) while App credentials are absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrCommentOutcome {
+    Posted { comment_id: i64, updated: bool },
+    Parked { pointer: String },
+}
+
+/// Refresh the sticky comment for a branch's PR: preview URL, serving SHA,
+/// D1 status. Idempotent via [`STICKY_MARKER`]: re-runs update the one
+/// comment instead of multiplying them. Parked (never fabricated) without
+/// App credentials or without an attached repository.
+pub async fn sync_pr_comment(
+    pool: &SqlitePool,
+    cfg: &Config,
+    master: &MasterKey,
+    app_id: &str,
+    branch: &str,
+    pr_number: i64,
+) -> anyhow::Result<PrCommentOutcome> {
+    let Some(app) = load_app(pool, master)
+        .await
+        .map_err(|e| anyhow::anyhow!("github app credentials do not open: {e:#}"))?
+    else {
+        return Ok(PrCommentOutcome::Parked {
+            pointer: parked_pointer("sticky PR comment + attach-github provisioning"),
+        });
+    };
+    let Some((installation_id, repository_id)) = binding_ids(pool, app_id).await? else {
+        return Ok(PrCommentOutcome::Parked {
+            pointer: "project is not attached to a GitHub repository \
+                 (owner step: attach-github provisioning); sticky PR comment parked until then"
+                .to_string(),
+        });
+    };
+    let Some(source_ref) = branch_source_ref(branch) else {
+        anyhow::bail!("refusing unusable branch name {branch:?}");
+    };
+    // The comment reports the committed preview state, never a
+    // deployment-local guess: serving SHA comes from the target row.
+    let target: Option<crate::deployment_target::DeploymentTarget> = sqlx::query_as(
+        "SELECT id, app_id, kind, source_ref, desired_sha, current_generation, \
+         serving_sha, serving_deployment_id, pinned_sha, pinned_reason, created_at, updated_at \
+         FROM deployment_target WHERE app_id = ? AND source_ref = ?",
+    )
+    .bind(app_id)
+    .bind(&source_ref)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("preview target read failed: {e:#}"))?;
+    let Some(target) = target else {
+        return Ok(PrCommentOutcome::Parked {
+            pointer: format!(
+                "no preview target for branch {branch:?} yet; sticky PR comment parked until it exists"
+            ),
+        });
+    };
+    let app_row = crate::db::get_app(pool, app_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("project read failed: {e:#}"))?;
+    let Some(app_row) = app_row else {
+        anyhow::bail!("project {app_id} is gone");
+    };
+    let host = crate::host::preview_auth::flat_preview_hostname(
+        &app_row.slug,
+        app_id,
+        &source_ref,
+        &cfg.base_domain,
+    );
+    let d1_status = match target.serving_sha.as_deref() {
+        Some(_) => "migrations applied",
+        None => "not yet migrated",
+    };
+    let body = sticky_comment_body(
+        &format!("https://{host}"),
+        target.serving_sha.as_deref(),
+        d1_status,
+        None,
+    );
+    let api = GithubApi::new(&cfg.github_api_base, app.app_id, app.pem)?;
+    let posted = api
+        .post_pr_comment(installation_id, repository_id, pr_number, &body)
+        .await?;
+    if let Some(comment_id) = posted.comment_id {
+        sqlx::query("UPDATE github_pr SET comment_id = ? WHERE app_id = ? AND branch = ?")
+            .bind(comment_id)
+            .bind(app_id)
+            .bind(branch)
+            .execute(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("comment id store failed: {e:#}"))?;
+    }
+    Ok(PrCommentOutcome::Posted {
+        comment_id: posted.comment_id.unwrap_or(0),
+        updated: posted.updated,
+    })
+}
+
+/// One posted (or patched) sticky comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedComment {
+    pub comment_id: Option<i64>,
+    pub updated: bool,
+}
+
+/// Preview auto-seed discovery (SPEC-V2 §6.1): the repo-level synthetic seed
+/// applied on preview creation after migrations, so reviewers never land on
+/// an empty database. `configured` is the project's `seed_sql` path when
+/// set, resolved under the source root like every other repo-relative
+/// path; otherwise `noite.seed.sql` at the root. Returns the file only when
+/// it exists, is a regular file, and stays under the root — anything else
+/// is `None` (no seed, no failure: previews without a seed file simply
+/// deploy empty).
+pub fn preview_seed_sql(src_dir: &Path, configured: Option<&str>) -> Option<PathBuf> {
+    let root = src_dir.canonicalize().ok()?;
+    let rel = configured.unwrap_or("noite.seed.sql");
+    if rel.is_empty() {
+        return None;
+    }
+    let joined = root.join(rel);
+    // `symlink_metadata` follows nothing: a symlinked seed reports as one
+    // here even when its target is a regular file.
+    let meta = std::fs::symlink_metadata(&joined).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical = joined.canonicalize().ok()?;
+    if !canonical.starts_with(&root) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// What one PR open/synchronize did. `Parked` carries the owner step the
+/// install waits on; a refused pin names the held tip so the operator —
+/// not the loop — decides the next move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrTriggerOutcome {
+    Advanced {
+        generation: i64,
+        deployment_id: String,
+    },
+    Coalesced {
+        generation: i64,
+    },
+    RefusedPinned {
+        pinned_sha: Option<String>,
+    },
+    Parked {
+        pointer: String,
+    },
+}
+
+/// Advance a branch preview target on PR open/synchronize. The wire SHA is
+/// never authority: the branch tip comes only from the API resolver, and
+/// the target advances only to that tip. PR metadata records the PR (so PR
+/// close can detach it); the comment refresh stays an explicit follow-up
+/// ([`sync_pr_comment`]) so a comment outage never fails the trigger.
+pub async fn pr_opened_with(
+    pool: &SqlitePool,
+    resolver: &dyn TipResolver,
+    installation_id: i64,
+    repository_id: i64,
+    app_id: &str,
+    branch: &str,
+    pr_number: i64,
+) -> anyhow::Result<PrTriggerOutcome> {
+    let tips = resolver
+        .resolve(installation_id, repository_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("tip resolve failed: {e:#}"))?;
+    let Some(tip) = tips.tips.get(branch) else {
+        anyhow::bail!("branch {branch:?} has no API-resolved tip; refusing the trigger");
+    };
+    if !valid_sha(tip) {
+        anyhow::bail!(
+            "github resolved an unusable tip for branch {branch:?}; refusing the trigger"
+        );
+    }
+    let target = ensure_branch_target(pool, app_id, branch).await?;
+    let outcome = advance_desired(pool, &target.id, tip, TargetIntent::Deploy)
+        .await
+        .map_err(|e| anyhow::anyhow!("desired advance failed: {e:#}"))?;
+    // Record the PR on every non-refused path: the metadata is what PR
+    // close detaches, and a coalesced re-delivery still names its PR.
+    match &outcome {
+        AdvanceOutcome::Advanced { .. } | AdvanceOutcome::CoalescedSameSha { .. } => {
+            record_pr_open(pool, app_id, branch, pr_number, tip)
+                .await
+                .map_err(|e| anyhow::anyhow!("pr metadata record failed: {e:#}"))?;
+        }
+        AdvanceOutcome::RefusedPinned { .. } => {}
+    }
+    Ok(match outcome {
+        AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } => PrTriggerOutcome::Advanced {
+            generation,
+            deployment_id,
+        },
+        AdvanceOutcome::CoalescedSameSha { generation } => {
+            PrTriggerOutcome::Coalesced { generation }
+        }
+        AdvanceOutcome::RefusedPinned { pinned_sha } => {
+            tracing::info!(app_id = %app_id, branch = %branch, "PR trigger hit the operator pin; holding");
+            PrTriggerOutcome::RefusedPinned { pinned_sha }
+        }
+    })
+}
+
 /// Park every bound project with one blocking-sync error. Runs when the App
 /// config is absent (or does not open): claims are never taken, so nothing
 /// needs requeueing — the pending set waits for setup.
@@ -1335,6 +1843,262 @@ mod tests {
         assert_eq!(status.last_observed_at, None);
         assert_eq!(status.pending_deliveries, 1);
         pool.close().await;
+    }
+
+    /// Branch names map to one preview ref each; unusable names never
+    /// become targets. Nested branches are fine, escapes are not.
+    #[test]
+    fn branch_names_map_to_single_preview_refs() {
+        assert_eq!(
+            branch_source_ref("feat"),
+            Some("refs/heads/feat".to_string())
+        );
+        assert_eq!(
+            branch_source_ref("feat/x"),
+            Some("refs/heads/feat/x".to_string())
+        );
+        for bad in [
+            "",
+            "production",
+            "-feat",
+            "/feat",
+            ".feat",
+            "feat/",
+            "fe at",
+            "feat\nx",
+            "../main",
+            "feat//x",
+        ] {
+            assert_eq!(branch_source_ref(bad), None, "{bad:?} must not map");
+        }
+    }
+
+    /// Async half of the branch-name test: an unusable name fails loudly
+    /// instead of creating a target no ref can resolve to. (Split out so
+    /// the table above stays a plain `#[test]`.)
+    #[tokio::test]
+    async fn unusable_branch_names_fail_loudly() {
+        let pool = memory_db().await;
+        assert!(ensure_branch_target(&pool, APP_ID, "../main")
+            .await
+            .is_err());
+        assert!(ensure_branch_target(&pool, APP_ID, "").await.is_err());
+        let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM deployment_target")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0, "no target is ever created for a bad name");
+        pool.close().await;
+    }
+
+    /// PR open records metadata on the branch target; PR close detaches
+    /// only the metadata — a pinned branch target (and its route) survives
+    /// its PR, so close can never delete an explicitly configured preview.
+    #[tokio::test]
+    async fn pr_close_detaches_metadata_but_keeps_the_target() {
+        use crate::deployment_target::PinReason;
+        let pool = memory_db().await;
+        let target = ensure_branch_target(&pool, APP_ID, "feat")
+            .await
+            .expect("branch target");
+        record_pr_open(&pool, APP_ID, "feat", 7, SHA_A)
+            .await
+            .expect("record open");
+        let meta = pr_for_branch(&pool, APP_ID, "feat")
+            .await
+            .expect("read")
+            .expect("attached");
+        assert_eq!((meta.pr_number, meta.head_sha.as_deref()), (7, Some(SHA_A)));
+        // Pin the branch target the way an operator stop/rollback does.
+        crate::deployment_target::record_pin(&pool, &target.id, PinReason::Stop, SHA_A)
+            .await
+            .expect("pin");
+        assert!(detach_pr_on_close(&pool, APP_ID, "feat")
+            .await
+            .expect("detach"));
+        assert!(pr_for_branch(&pool, APP_ID, "feat")
+            .await
+            .expect("read")
+            .is_none());
+        assert!(!detach_pr_on_close(&pool, APP_ID, "feat")
+            .await
+            .expect("detach again"));
+        let kept = crate::deployment_target::get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("the pinned target survives its PR");
+        assert_eq!(kept.pinned_sha.as_deref(), Some(SHA_A));
+        pool.close().await;
+    }
+
+    /// The sticky body names the preview URL, the exact serving SHA, the
+    /// D1 status, and the Replay summary — one marker, one comment.
+    #[test]
+    fn sticky_body_reports_preview_serving_d1_and_replay() {
+        let body = sticky_comment_body(
+            "https://shop-p-abcdef12.example.com",
+            Some(SHA_A),
+            "migrations applied",
+            Some(&ReplaySummary {
+                state: "DiffFound".to_string(),
+                url: "https://runner/v2/replay/r-1".to_string(),
+            }),
+        );
+        assert!(body.starts_with(STICKY_MARKER));
+        assert_eq!(body.matches(STICKY_MARKER).count(), 1);
+        for needle in [
+            "https://shop-p-abcdef12.example.com",
+            SHA_A,
+            "migrations applied",
+            "DiffFound",
+            "https://runner/v2/replay/r-1",
+        ] {
+            assert!(body.contains(needle), "body names {needle}");
+        }
+        let unserved = sticky_comment_body("https://x/", None, "not yet migrated", None);
+        assert!(unserved.contains("not yet serving"));
+        assert!(unserved.contains("not run for this SHA"));
+        // The poster finds the marked comment and nothing else.
+        let comments = vec![
+            serde_json::json!({ "id": 1, "body": "looks good" }),
+            serde_json::json!({ "id": 2, "body": format!("{STICKY_MARKER}\nold") }),
+        ];
+        assert_eq!(find_sticky_comment_id(&comments), Some(2));
+        assert_eq!(find_sticky_comment_id(&comments[..1]), None);
+    }
+
+    /// Without App credentials the comment sync parks with the owner step
+    /// as its pointer — never fabricated, never attempted.
+    #[tokio::test]
+    async fn sticky_comment_parks_without_app_config() {
+        let pool = memory_db().await;
+        let cfg = crate::config::config_for_tests();
+        let master = master_key::test_key();
+        match sync_pr_comment(&pool, &cfg, &master, APP_ID, "feat", 7)
+            .await
+            .expect("park, not fail")
+        {
+            PrCommentOutcome::Parked { pointer } => {
+                assert!(pointer.contains("noite github setup"), "got {pointer}");
+            }
+            other => panic!("must park without App credentials, got {other:?}"),
+        }
+        pool.close().await;
+    }
+
+    /// Attached but App-less projects park the comment with the attach
+    /// pointer: provisioning (not the loop) owns the next step.
+    #[tokio::test]
+    async fn sticky_comment_parks_without_a_binding() {
+        let pool = memory_db().await;
+        save_app(&pool, &master_key::test_key(), 42, b"pem", b"secret")
+            .await
+            .expect("owner setup");
+        let cfg = crate::config::config_for_tests();
+        let master = master_key::test_key();
+        match sync_pr_comment(&pool, &cfg, &master, APP_ID, "feat", 7)
+            .await
+            .expect("park, not fail")
+        {
+            PrCommentOutcome::Parked { pointer } => {
+                assert!(pointer.contains("attach-github"), "got {pointer}");
+            }
+            other => panic!("must park without a binding, got {other:?}"),
+        }
+        pool.close().await;
+    }
+
+    /// PR open advances the branch target to the API-resolved tip (never
+    /// the wire's claim) and records the PR; a redelivery of the same tip
+    /// coalesces onto the in-flight attempt.
+    #[tokio::test]
+    async fn pr_open_advances_to_the_api_tip_only() {
+        let pool = memory_db().await;
+        bind(&pool).await;
+        let tips = FakeResolver::with_tips(INST, REPO, "main", &[("feat", SHA_F)]);
+        let first = pr_opened_with(&pool, &tips, INST, REPO, APP_ID, "feat", 7)
+            .await
+            .expect("open");
+        let generation = match first {
+            PrTriggerOutcome::Advanced {
+                generation,
+                deployment_id,
+            } => {
+                assert!(!deployment_id.is_empty());
+                generation
+            }
+            other => panic!("open must advance, got {other:?}"),
+        };
+        let target =
+            crate::deployment_target::ensure_preview_target(&pool, APP_ID, "refs/heads/feat")
+                .await
+                .expect("branch target");
+        assert_eq!(target.desired_sha.as_deref(), Some(SHA_F));
+        assert_eq!(target.current_generation, generation);
+        let meta = pr_for_branch(&pool, APP_ID, "feat")
+            .await
+            .expect("read")
+            .expect("PR recorded");
+        assert_eq!((meta.pr_number, meta.head_sha.as_deref()), (7, Some(SHA_F)));
+        // Redelivery: same tip coalesces, metadata still names its PR.
+        let second = pr_opened_with(&pool, &tips, INST, REPO, APP_ID, "feat", 7)
+            .await
+            .expect("redelivery");
+        assert_eq!(second, PrTriggerOutcome::Coalesced { generation });
+        pool.close().await;
+    }
+
+    /// A PR for a branch the API does not resolve fails loudly instead of
+    /// advancing to a wire claim — and an operator pin holds the trigger.
+    #[tokio::test]
+    async fn pr_open_refuses_unknown_branches_and_holds_pins() {
+        use crate::deployment_target::PinReason;
+        let pool = memory_db().await;
+        bind(&pool).await;
+        let tips = FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_A)]);
+        assert!(pr_opened_with(&pool, &tips, INST, REPO, APP_ID, "ghost", 9)
+            .await
+            .is_err());
+        let target = ensure_branch_target(&pool, APP_ID, "feat")
+            .await
+            .expect("target");
+        crate::deployment_target::record_pin(&pool, &target.id, PinReason::Stop, SHA_F)
+            .await
+            .expect("pin");
+        let pinned = FakeResolver::with_tips(INST, REPO, "main", &[("feat", SHA_F)]);
+        match pr_opened_with(&pool, &pinned, INST, REPO, APP_ID, "feat", 9)
+            .await
+            .expect("pin holds")
+        {
+            PrTriggerOutcome::RefusedPinned { pinned_sha } => {
+                assert_eq!(pinned_sha.as_deref(), Some(SHA_F));
+            }
+            other => panic!("a pinned tip must hold, got {other:?}"),
+        }
+        pool.close().await;
+    }
+
+    /// Seed discovery: `noite.seed.sql` at the root, or the configured
+    /// path under it. Missing, escaping, and symlinked seeds are no seed —
+    /// previews without one simply deploy empty.
+    #[test]
+    fn preview_seed_discovery_stays_in_the_root() {
+        let dir = crate::testutil::TempDir::new("noite-pr-seed");
+        assert_eq!(preview_seed_sql(dir.path(), None), None);
+        std::fs::write(
+            dir.path().join("noite.seed.sql"),
+            "INSERT INTO t VALUES (1);\n",
+        )
+        .expect("seed");
+        let found = preview_seed_sql(dir.path(), None).expect("default seed");
+        assert!(found.starts_with(dir.path().canonicalize().expect("root")));
+        assert_eq!(
+            preview_seed_sql(dir.path(), Some("noite.seed.sql")),
+            preview_seed_sql(dir.path(), None)
+        );
+        assert_eq!(preview_seed_sql(dir.path(), Some("missing.sql")), None);
+        assert_eq!(preview_seed_sql(dir.path(), Some("../escape.sql")), None);
+        assert_eq!(preview_seed_sql(dir.path(), Some("")), None);
     }
 
     /// A sealed App row that does not open under the loaded key fails

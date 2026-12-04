@@ -534,7 +534,8 @@ fn record_full_push(cfg: &Config) {
 
 /// Push the table to Caddy's admin API (loopback-only). Lifecycle callers
 /// and the reconcile tick only warn on a refusal (the next tick re-pushes);
-/// a deploy must not report success on one (see `deploy::route_live`).
+/// a deploy must not report success on one (see
+/// `deploy::publish_guarded_route`).
 async fn push_live(cfg: &Config, table: &EdgeTable) -> Pushed {
     match ADMIN_CLIENT
         .post(admin_url(cfg))
@@ -610,6 +611,72 @@ fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bo
 
 pub async fn push_routes(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<Pushed> {
     let _held = PUSH_LOCK.lock().await;
+    push_routes_inner(pool, cfg).await
+}
+
+/// What one generation-guarded publish did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommittedPublish {
+    /// The committed serving state was still current: the legacy mark ran
+    /// and the table was pushed (or the edge was unreachable and loads the
+    /// written file when it comes up).
+    Published(Pushed),
+    /// The target moved on before the push: nothing was marked or pushed,
+    /// so the newer generation's route cannot be clobbered.
+    RefusedStale { expected: i64, current: i64 },
+    /// The target holds no committed serving state: nothing to publish.
+    Unrouted,
+}
+
+/// Publish exactly the committed serving state: re-read
+/// [`crate::deployment_target::store::routable_state`] under the push
+/// lock, refuse a generation that already moved on, apply the legacy
+/// liveness mark (which is what the pushed table is built from), then
+/// push. Guard, mark, and push are one critical section, so a back-to-back
+/// activation cannot land its route underneath a newer one. A refusal
+/// changes no committed state and pushes nothing.
+pub async fn publish_committed_target(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    target_id: &str,
+    expected_generation: i64,
+    mark: MarkLive,
+) -> anyhow::Result<CommittedPublish> {
+    let _held = PUSH_LOCK.lock().await;
+    let state = crate::deployment_target::store::routable_state(pool, target_id).await?;
+    let Some(state) = state else {
+        return Ok(CommittedPublish::Unrouted);
+    };
+    if state.current_generation != expected_generation {
+        return Ok(CommittedPublish::RefusedStale {
+            expected: expected_generation,
+            current: state.current_generation,
+        });
+    }
+    db::mark_deploy_live(
+        pool,
+        &mark.app_id,
+        mark.environment_id.as_deref(),
+        &mark.sha,
+    )
+    .await?;
+    Ok(CommittedPublish::Published(
+        push_routes_inner(pool, cfg).await?,
+    ))
+}
+
+/// The legacy liveness mark the guarded publish applies between its
+/// generation check and its push: the pushed table is built from these
+/// rows, so the mark must land in the same critical section. Owned
+/// (rather than a callback) so the future carries no borrowed state.
+#[derive(Debug, Clone)]
+pub struct MarkLive {
+    pub app_id: String,
+    pub environment_id: Option<String>,
+    pub sha: String,
+}
+
+async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<Pushed> {
     // Every read propagates: a transient DB error (SQLITE_BUSY) must keep
     // the previous table serving, never push a table with silently
     // dropped domains, limits or environments.
@@ -1319,6 +1386,181 @@ mod tests {
         assert_eq!(admin.posts(), 2, "the safety push must go out");
         push_routes(&pool, &cfg).await.unwrap();
         assert_eq!(admin.posts(), 2, "the safety push restarts the interval");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Seed one app row plus its production target, for the committed
+    /// publish tests (the legacy mark the guard runs reads this row).
+    async fn committed_env(pool: &sqlx::SqlitePool) -> String {
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app-1', 'shop', 'seed', 'shop.localhost', 'git/shop/', 's3://noite/fleets/shop', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed app row");
+        crate::deployment_target::ensure_production_target(pool, "app-1")
+            .await
+            .expect("production target")
+            .id
+    }
+
+    /// A stale generation is refused before any mark or push: a loser that
+    /// still runs cannot clobber the newer generation's route, and the
+    /// committed state it left behind stays untouched.
+    #[tokio::test]
+    async fn a_stale_generation_is_refused_before_any_mark_or_push() {
+        use crate::deployment_target::{
+            advance_desired, get_target, transition, try_activate, TargetDeployStatus, TargetIntent,
+        };
+        let (pool, mut cfg, dir) = push_env().await;
+        let target_id = committed_env(&pool).await;
+        let (url, admin) = admin_server().await;
+        cfg.caddy_admin_url = url;
+
+        let old = match advance_desired(&pool, &target_id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        {
+            crate::deployment_target::AdvanceOutcome::Advanced {
+                generation,
+                deployment_id,
+            } => (generation, deployment_id),
+            other => panic!("first advance must allocate, got {other:?}"),
+        };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            transition(&pool, &target_id, &old.1, old.0, next, None)
+                .await
+                .expect("step");
+        }
+        assert!(try_activate(&pool, &target_id, &old.1, old.0)
+            .await
+            .expect("activate")
+            .is_applied());
+        // A newer generation wins before the loser publishes.
+        let new = match advance_desired(&pool, &target_id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        {
+            crate::deployment_target::AdvanceOutcome::Advanced {
+                generation,
+                deployment_id,
+            } => (generation, deployment_id),
+            other => panic!("newer SHA must allocate, got {other:?}"),
+        };
+        assert_eq!(
+            publish_committed_target(
+                &pool,
+                &cfg,
+                &target_id,
+                old.0,
+                MarkLive {
+                    app_id: "app-1".to_string(),
+                    environment_id: None,
+                    sha: "aaa".to_string(),
+                },
+            )
+            .await
+            .expect("publish"),
+            CommittedPublish::RefusedStale {
+                expected: old.0,
+                current: new.0,
+            }
+        );
+        assert_eq!(admin.posts(), 0, "a refused generation pushes nothing");
+        let target = get_target(&pool, &target_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(target.serving_sha.as_deref(), Some("aaa"));
+        assert_eq!(target.current_generation, new.0);
+        let _ = new;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The current generation marks the legacy row and pushes exactly once:
+    /// the edge serves what the committed state names.
+    #[tokio::test]
+    async fn the_current_generation_marks_and_pushes() {
+        use crate::deployment_target::{
+            advance_desired, transition, try_activate, TargetDeployStatus, TargetIntent,
+        };
+        let (pool, mut cfg, dir) = push_env().await;
+        let target_id = committed_env(&pool).await;
+        // The pushed table builds from the legacy app row: a deployed app
+        // with a fleet port is routable.
+        sqlx::query(
+            "UPDATE app SET status = 'running', listen_port = 20011, \
+             last_deploy_sha = 'aaa' WHERE id = 'app-1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("routable app row");
+        let (url, admin) = admin_server().await;
+        cfg.caddy_admin_url = url;
+
+        let (generation, deployment_id) =
+            match advance_desired(&pool, &target_id, "aaa", TargetIntent::Deploy)
+                .await
+                .expect("advance")
+            {
+                crate::deployment_target::AdvanceOutcome::Advanced {
+                    generation,
+                    deployment_id,
+                } => (generation, deployment_id),
+                other => panic!("advance must allocate, got {other:?}"),
+            };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            transition(&pool, &target_id, &deployment_id, generation, next, None)
+                .await
+                .expect("step");
+        }
+        assert!(try_activate(&pool, &target_id, &deployment_id, generation)
+            .await
+            .expect("activate")
+            .is_applied());
+        assert_eq!(
+            publish_committed_target(
+                &pool,
+                &cfg,
+                &target_id,
+                generation,
+                MarkLive {
+                    app_id: "app-1".to_string(),
+                    environment_id: None,
+                    sha: "aaa".to_string(),
+                },
+            )
+            .await
+            .expect("publish"),
+            CommittedPublish::Published(Pushed::Accepted)
+        );
+        assert_eq!(admin.posts(), 1);
+        let (sha,): (Option<String>,) =
+            sqlx::query_as("SELECT last_deploy_sha FROM app WHERE id = 'app-1'")
+                .fetch_one(&pool)
+                .await
+                .expect("read mark");
+        assert_eq!(
+            sha.as_deref(),
+            Some("aaa"),
+            "the legacy mark ran in the guard"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -575,6 +575,68 @@ async fn sync_into(
     }))
 }
 
+/// PR triggers (SPEC-V2 §6.1; Farol delivery slice).
+///
+/// A pull request attaches to its branch's preview target — it never
+/// allocates a second environment. `pr_opened` advances the branch target
+/// to the API-resolved tip (the webhook body's SHA is never authority) and
+/// records the PR metadata; `pr_closed` detaches the metadata without
+/// deleting the target, so a pinned or explicitly configured branch preview
+/// survives its PR. Without App credentials (or without an attached
+/// repository) the open path parks with the owner step as its pointer —
+/// the reconcile loop parks the same way — and the close path still
+/// detaches local metadata it can reach.
+pub async fn pr_opened(
+    state: &AppState,
+    app_id: &str,
+    branch: &str,
+    pr_number: i64,
+) -> anyhow::Result<crate::host::reconcile::PrTriggerOutcome> {
+    use crate::host::reconcile as trigger;
+    let master = state
+        .config
+        .require_master_key()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    let app = trigger::load_app(&state.pool, master)
+        .await
+        .map_err(|e| anyhow::anyhow!("github app credentials do not open: {e:#}"))?;
+    let Some(app) = app else {
+        return Ok(trigger::PrTriggerOutcome::Parked {
+            pointer: trigger::parked_pointer("PR trigger + sticky PR comment"),
+        });
+    };
+    let binding = trigger::binding_for_app(&state.pool, app_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("project binding read failed: {e:#}"))?;
+    let Some((installation_id, repository_id)) = binding else {
+        return Ok(trigger::PrTriggerOutcome::Parked {
+            pointer: "project is not attached to a GitHub repository \
+                 (owner step: attach-github provisioning); PR trigger parked until then"
+                .to_string(),
+        });
+    };
+    let api = trigger::GithubApi::new(&state.config.github_api_base, app.app_id, app.pem)
+        .map_err(|e| anyhow::anyhow!("github api client failed: {e:#}"))?;
+    trigger::pr_opened_with(
+        &state.pool,
+        &api,
+        installation_id,
+        repository_id,
+        app_id,
+        branch,
+        pr_number,
+    )
+    .await
+}
+
+/// Detach PR metadata on PR close. Local-only: needs no App credentials
+/// and deletes only the metadata row, never the branch target itself.
+pub async fn pr_closed(state: &AppState, app_id: &str, branch: &str) -> anyhow::Result<bool> {
+    crate::host::reconcile::detach_pr_on_close(&state.pool, app_id, branch)
+        .await
+        .map_err(|e| anyhow::anyhow!("pr metadata detach failed: {e:#}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

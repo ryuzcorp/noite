@@ -5,9 +5,12 @@ import { Effect } from "effect";
 import {
   deploymentLogPath,
   deploymentPath,
+  deployTriggerPath,
   projectPath,
   projectsPath,
   resolveGrant,
+  rollbackPath,
+  syncStatusPath,
   resolveRunnerUrl,
   runnerUrlError,
   v2Connection,
@@ -206,6 +209,13 @@ describe("paths", () => {
     expect(deploymentLogPath("p", "d")).toBe(
       "/v2/projects/p/deployments/d/log"
     );
+  });
+
+  test("deploy, rollback and sync-status name the project route", () => {
+    expect(deployTriggerPath("p1")).toBe("/v2/projects/p1/deployments");
+    expect(deployTriggerPath("a/b")).toBe("/v2/projects/a%2Fb/deployments");
+    expect(rollbackPath("p1")).toBe("/v2/projects/p1/rollback");
+    expect(syncStatusPath("p1")).toBe("/v2/projects/p1/sync-status");
   });
 });
 

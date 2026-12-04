@@ -44,6 +44,8 @@ use sha2::Sha256;
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
+use crate::host::reconcile;
+use crate::service::github_sync;
 use crate::AppState;
 
 /// Largest webhook body the runner buffers: push events carry up to 20
@@ -421,6 +423,170 @@ pub async fn requeue_claims(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     Ok(done.rows_affected())
 }
 
+/// A `pull_request` event worth acting on: routing only, never authority.
+/// `branch` + `pr_number` locate the branch target and its PR metadata; the
+/// tip itself always comes from the GitHub API at trigger time, never from
+/// the body. `None` for anything else (pushes, unknown actions, fork-shaped
+/// payloads that fail branch validation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrDispatch {
+    close: bool,
+    branch: String,
+    pr_number: i64,
+}
+
+/// Parse the routing fields of a `pull_request` webhook body. Pure, so tests
+/// pin the mapping without a pool: `opened`/`reopened`/`synchronize`
+/// trigger the branch target, `closed` detaches the PR metadata, and
+/// anything else (including an unusable branch name) dispatches nowhere.
+fn parse_pr_dispatch(body: &serde_json::Value) -> Option<PrDispatch> {
+    let action = body.get("action")?.as_str()?;
+    let close = match action {
+        "opened" | "reopened" | "synchronize" => false,
+        "closed" => true,
+        _ => return None,
+    };
+    let pr = body.get("pull_request")?;
+    let pr_number = pr.get("number")?.as_i64()?;
+    if pr_number <= 0 {
+        return None;
+    }
+    let branch = pr.get("head")?.get("ref")?.as_str()?;
+    reconcile::branch_source_ref(branch)?;
+    Some(PrDispatch {
+        close,
+        branch: branch.to_string(),
+        pr_number,
+    })
+}
+
+/// Run one parsed PR dispatch: locate the project from the delivery hints,
+/// then trigger or detach through `service::github_sync`. Fire-and-forget
+/// from the request path (the delivery is already durable, and the 60 s
+/// poll converges tips anyway): every outcome — advanced, coalesced, held
+/// pin, parked pointer, or a failed trigger — is a log line, never a
+/// panic and never a second HTTP response.
+async fn run_pr_dispatch(
+    state: AppState,
+    dispatch: PrDispatch,
+    installation_id: Option<i64>,
+    repository_id: Option<i64>,
+) {
+    let (Some(installation_id), Some(repository_id)) = (installation_id, repository_id) else {
+        tracing::info!(
+            branch = %dispatch.branch,
+            pr_number = dispatch.pr_number,
+            "pull_request event without repository hints; nothing to trigger"
+        );
+        return;
+    };
+    let binding = match reconcile::binding_for_repo(&state.pool, installation_id, repository_id)
+        .await
+    {
+        Ok(binding) => binding,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "project binding read failed; PR trigger dropped");
+            return;
+        }
+    };
+    let Some(binding) = binding else {
+        tracing::info!(
+            installation_id,
+            repository_id,
+            "pull_request event for an unbound repository; marking reconciled without a trigger"
+        );
+        return;
+    };
+    let app_id = binding.app_id;
+    if dispatch.close {
+        let before = reconcile::pr_for_branch(&state.pool, &app_id, &dispatch.branch)
+            .await
+            .ok()
+            .flatten()
+            .map(|meta| meta.pr_number);
+        match github_sync::pr_closed(&state, &app_id, &dispatch.branch).await {
+            Ok(detached) => tracing::info!(
+                app_id = %app_id,
+                branch = %dispatch.branch,
+                pr_number = before.unwrap_or(dispatch.pr_number),
+                detached,
+                "PR closed; metadata detached, branch target kept"
+            ),
+            Err(e) => tracing::warn!(
+                app_id = %app_id,
+                branch = %dispatch.branch,
+                error = %format!("{e:#}"),
+                "PR-close detach failed; next delivery retries"
+            ),
+        }
+        return;
+    }
+    match github_sync::pr_opened(&state, &app_id, &dispatch.branch, dispatch.pr_number).await {
+        Ok(outcome) => {
+            tracing::info!(
+                app_id = %app_id,
+                branch = %dispatch.branch,
+                pr_number = dispatch.pr_number,
+                outcome = ?outcome,
+                "PR trigger outcome"
+            );
+            if matches!(
+                outcome,
+                reconcile::PrTriggerOutcome::Advanced { .. }
+                    | reconcile::PrTriggerOutcome::Coalesced { .. }
+            ) {
+                refresh_sticky_comment(&state, &app_id, &dispatch.branch, dispatch.pr_number).await;
+            }
+        }
+        Err(e) => tracing::warn!(
+            app_id = %app_id,
+            branch = %dispatch.branch,
+            error = %format!("{e:#}"),
+            "PR trigger failed; the reconcile poll converges the tip, next delivery retries the metadata"
+        ),
+    }
+}
+
+/// Follow-up to a successful PR trigger: refresh the one sticky comment to
+/// the committed preview state. A comment outage never fails the trigger —
+/// it is a warning, and the next event re-converges the comment.
+async fn refresh_sticky_comment(state: &AppState, app_id: &str, branch: &str, pr_number: i64) {
+    let master = match state.config.require_master_key() {
+        Ok(master) => master,
+        Err(e) => {
+            tracing::info!(
+                app_id = %app_id,
+                pointer = %format!("{e:#}"),
+                "sticky PR comment parked; trigger already advanced the target"
+            );
+            return;
+        }
+    };
+    match reconcile::sync_pr_comment(
+        &state.pool,
+        &state.config,
+        master,
+        app_id,
+        branch,
+        pr_number,
+    )
+    .await
+    {
+        Ok(outcome) => tracing::info!(
+            app_id = %app_id,
+            branch = %branch,
+            outcome = ?outcome,
+            "sticky PR comment outcome"
+        ),
+        Err(e) => tracing::warn!(
+            app_id = %app_id,
+            branch = %branch,
+            error = %format!("{e:#}"),
+            "sticky PR comment refresh failed; next event retries"
+        ),
+    }
+}
+
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -432,6 +598,7 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let is_pull_request = header_str(&headers, "x-github-event") == Some("pull_request");
     let outcome = accept(
         &state.pool,
         &secret.0,
@@ -447,6 +614,24 @@ async fn handle(
             // loop: the wake is coalesced and the pending set is the durable
             // truth, so a redundant wake is a cheap no-op poll.
             waker.wake();
+            // PR triggers run beside the loop, never in it: the loop only
+            // advances existing targets to API tips, while open/synchronize
+            // creates the branch target (to the API-resolved tip, never the
+            // body SHA) and close detaches the PR metadata. Spawned, so a
+            // slow GitHub API call never holds the webhook 200.
+            if is_pull_request {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Some(dispatch) = parse_pr_dispatch(&json) {
+                        let (installation_id, repository_id) = extract_hints(&json);
+                        tokio::spawn(run_pr_dispatch(
+                            state.clone(),
+                            dispatch,
+                            installation_id,
+                            repository_id,
+                        ));
+                    }
+                }
+            }
             (
                 StatusCode::OK,
                 Json(Accepted {
@@ -805,5 +990,82 @@ mod tests {
         waker.wake();
         waker.wake();
         assert_eq!(*rx.borrow(), 2);
+    }
+
+    fn pr_body(action: &str, branch: &str, pr_number: i64) -> serde_json::Value {
+        serde_json::json!({
+            "action": action,
+            "installation": { "id": 4242 },
+            "repository": { "id": 9001, "full_name": "acme/app" },
+            "pull_request": {
+                "number": pr_number,
+                "head": { "ref": branch, "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+            },
+        })
+    }
+
+    #[test]
+    fn pr_open_actions_route_to_the_branch_target() {
+        for action in ["opened", "reopened", "synchronize"] {
+            assert_eq!(
+                parse_pr_dispatch(&pr_body(action, "feat", 7)),
+                Some(PrDispatch {
+                    close: false,
+                    branch: "feat".to_string(),
+                    pr_number: 7,
+                }),
+                "action {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_closed_detaches() {
+        assert_eq!(
+            parse_pr_dispatch(&pr_body("closed", "feat", 7)),
+            Some(PrDispatch {
+                close: true,
+                branch: "feat".to_string(),
+                pr_number: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn pr_dispatch_ignores_non_triggers_and_bad_branches() {
+        // Non-trigger actions dispatch nowhere.
+        assert_eq!(parse_pr_dispatch(&pr_body("labeled", "feat", 7)), None);
+        assert_eq!(
+            parse_pr_dispatch(&pr_body("review_requested", "feat", 7)),
+            None
+        );
+        // The body SHA is never authority, but the branch still has to be a
+        // usable ref: production, escapes, and blanks dispatch nowhere.
+        for branch in ["production", "../evil", "", "feat//x", "-x"] {
+            assert_eq!(
+                parse_pr_dispatch(&pr_body("opened", branch, 7)),
+                None,
+                "branch {branch:?}"
+            );
+        }
+        // A missing or non-positive PR number dispatches nowhere.
+        let mut no_number = pr_body("opened", "feat", 7);
+        no_number
+            .get_mut("pull_request")
+            .expect("pr")
+            .as_object_mut()
+            .expect("object")
+            .remove("number");
+        assert_eq!(parse_pr_dispatch(&no_number), None);
+        assert_eq!(parse_pr_dispatch(&pr_body("opened", "feat", 0)), None);
+        // Nested branches are fine.
+        assert_eq!(
+            parse_pr_dispatch(&pr_body("synchronize", "feat/x", 9)),
+            Some(PrDispatch {
+                close: false,
+                branch: "feat/x".to_string(),
+                pr_number: 9,
+            })
+        );
     }
 }

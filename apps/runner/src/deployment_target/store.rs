@@ -248,6 +248,31 @@ pub async fn open_deployment(
     .await
 }
 
+/// The driver's next unit of work on one target: the oldest `queued`
+/// attempt at exactly the target's `current_generation`, FIFO. Older
+/// generations were superseded when the target advanced, so they are
+/// never driven — a stale row can neither activate nor publish.
+// REMAINDER (SideProvisioner): the pipeline driver claims queued work
+// through this so the generation fence refuses superseded rows; the
+// trigger read-back keeps `open_deployment` (it adopts the in-flight
+// row at any stage, which this queued-only query must not replace).
+#[allow(dead_code)]
+pub async fn next_queued(
+    pool: &SqlitePool,
+    target_id: &str,
+) -> sqlx::Result<Option<TargetDeployment>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment \
+         WHERE target_id = ? AND status = 'queued' \
+         AND generation = (SELECT current_generation FROM deployment_target WHERE id = ?) \
+         ORDER BY created_at ASC, rowid ASC LIMIT 1"
+    )))
+    .bind(target_id)
+    .bind(target_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// What one [`advance_desired`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvanceOutcome {
@@ -774,7 +799,7 @@ pub async fn resume_target(pool: &SqlitePool, target_id: &str) -> sqlx::Result<b
 
 #[cfg(test)]
 mod tests {
-    use super::super::status::TargetDeployStatus;
+    use super::super::status::{TargetDeployStatus, TargetIntent};
     use super::*;
 
     async fn memory_pool() -> SqlitePool {
@@ -994,6 +1019,68 @@ mod tests {
             after.serving_deployment_id.as_deref(),
             Some(new_id.as_str())
         );
+    }
+
+    /// The driver picks up only the current generation's oldest queued
+    /// attempt: superseded rows are never driven, so a stale row can
+    /// neither activate nor publish.
+    #[tokio::test]
+    async fn next_queued_skips_superseded_rows() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "driver").await;
+        let target = ensure_production_target(&pool, "driver")
+            .await
+            .expect("prod");
+        assert!(next_queued(&pool, &target.id)
+            .await
+            .expect("read")
+            .is_none());
+        let AdvanceOutcome::Advanced {
+            deployment_id: old_id,
+            ..
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        let AdvanceOutcome::Advanced {
+            deployment_id: new_id,
+            ..
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("newer SHA must allocate");
+        };
+        let next = next_queued(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("current queued row");
+        assert_eq!(next.id, new_id);
+        assert_eq!(next.sha, "bbb");
+        // Driving it past queued removes it from the driver's view.
+        let outcome = transition(
+            &pool,
+            &target.id,
+            &new_id,
+            next.generation,
+            TargetDeployStatus::Building,
+            None,
+        )
+        .await
+        .expect("step");
+        assert_eq!(outcome, TransitionOutcome::Applied);
+        assert!(next_queued(&pool, &target.id)
+            .await
+            .expect("read")
+            .is_none());
+        // The superseded row stays closed, whatever the driver does.
+        let old = get_deployment(&pool, &old_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(old.status, TargetDeployStatus::Superseded);
     }
 
     /// A failed migration closes the attempt row while the serving pointer

@@ -33,3 +33,18 @@ CREATE TABLE IF NOT EXISTS github_sync_state (
 
 CREATE INDEX IF NOT EXISTS idx_github_binding_repo
   ON github_project_binding(installation_id, repository_id);
+
+-- PR metadata attached to one branch target: which PR last touched the
+-- branch, at what head, and which comment carries the sticky status.
+-- Written on PR open/synchronize (API-resolved tip only), detached on PR
+-- close; the target row itself is never deleted here, so a pinned or
+-- explicitly configured branch preview survives its PR.
+CREATE TABLE IF NOT EXISTS github_pr (
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  branch TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  head_sha TEXT,
+  comment_id INTEGER,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (app_id, branch)
+);

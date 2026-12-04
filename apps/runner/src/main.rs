@@ -336,6 +336,10 @@ async fn main() -> anyhow::Result<()> {
     crate::deployment_target::store::apply_schema(&pool).await?;
     crate::api::github_webhook::ensure_schema(&pool).await?;
     host::reconcile::ensure_schema(&pool).await?;
+    // Farol project sandboxes (SPEC-V2 §8.2): the two tables `sandbox_mgr`
+    // owns. Idempotent CREATEs, like the schemas above; entry points also
+    // re-apply it so no request depends on boot order.
+    host::sandbox_mgr::ensure_schema(&pool).await?;
     // Where tenant keys come from (SPEC, Scoped credentials): `auto` probes
     // an unknown store now that the bucket answers, before any fleet spawns.
     // A store that cannot answer fails the boot rather than guess, because
@@ -762,6 +766,14 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             host::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
         });
+    }
+    {
+        // Runner-managed opt-in workspaces (SPEC Farol v2.2): the sweep is a
+        // no-op while the instance policy disables sandboxes. The handle is
+        // owned here and aborted with the process; in-flight execs die with it.
+        let sandbox_mgr = host::sandbox_mgr::SandboxManager::new(pool.clone(), config.clone());
+        let _sandbox_sweep =
+            host::sandbox_mgr::spawn_maintenance(sandbox_mgr, std::time::Duration::from_secs(60));
     }
     // REMAINDER (Replay): the queue worker
     // (`replay_scenario::service::replay_worker`) is not spawned yet — no

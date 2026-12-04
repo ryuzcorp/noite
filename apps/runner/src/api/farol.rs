@@ -20,7 +20,7 @@ use utoipa::{
 
 use crate::{authority, AppState};
 
-use super::{farol_mcp, farol_pairing, farol_projects, farol_replay, farol_streams};
+use super::{farol_mcp, farol_pairing, farol_projects, farol_replay, farol_sandbox, farol_streams};
 
 #[derive(Serialize, ToSchema)]
 struct ErrorBody {
@@ -189,6 +189,7 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
     api.merge(farol_projects::ProjectApi::openapi());
     api.merge(farol_pairing::PairingApi::openapi());
     api.merge(farol_replay::ReplayApi::openapi());
+    api.merge(farol_sandbox::SandboxApi::openapi());
     api.components
         .get_or_insert_with(Default::default)
         .add_security_scheme(
@@ -202,6 +203,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
     Router::new()
         .merge(farol_projects::router())
         .merge(farol_replay::router())
+        .merge(farol_sandbox::router())
         .merge(farol_streams::router())
         .merge(farol_pairing::authenticated_router())
         .route("/v2/mcp", post(farol_mcp::handle))

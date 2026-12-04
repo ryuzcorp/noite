@@ -1068,6 +1068,114 @@ fn parse_fleet_ports(problems: &mut Vec<String>) -> (u16, u16) {
     }
 }
 
+/// Instance policy for Farol project sandboxes (SPEC-V2 §8.2): quotas and
+/// reclamation for the opt-in container workspaces in `host::sandbox_mgr`.
+/// Disabled by default (`NOITE_FAROL_SANDBOX_ENABLE`): opening a workspace
+/// additionally needs the project's opt-in row and an explicit
+/// `project:sandbox` grant. Unrelated to the Void in-fleet `getSandbox()`
+/// plane (`void_sandbox_*` on [`Config`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FarolSandboxPolicy {
+    /// Instance kill-switch. `false` (the default) refuses every open, exec,
+    /// port grant, and file operation even for opted-in projects.
+    pub enabled: bool,
+    /// Live sandboxes one project may hold at once.
+    pub max_per_project: u32,
+    /// Live sandboxes the whole install may hold at once.
+    pub max_total: u32,
+    /// Seconds without exec/port/file activity before a live sandbox is
+    /// reclaimed.
+    pub idle_timeout_s: u64,
+    /// Default lifetime of one sandbox since open; the open call may ask
+    /// for less, never more than `max_lifetime_s`.
+    pub ttl_s: u64,
+    /// Absolute ceiling for any sandbox lifetime since open.
+    pub max_lifetime_s: u64,
+    /// Digest-pinned images a sandbox may start from
+    /// (`name@sha256:<64 hex>`). Empty allows nothing: fail-closed.
+    pub allowed_images: Vec<String>,
+}
+
+impl Default for FarolSandboxPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_per_project: 2,
+            max_total: 4,
+            idle_timeout_s: 1800,
+            ttl_s: 86_400,
+            max_lifetime_s: 604_800,
+            allowed_images: Vec::new(),
+        }
+    }
+}
+
+impl FarolSandboxPolicy {
+    /// `true` when `image` is digest-pinned (`name@sha256:<64 hex>`) and on
+    /// the allowlist. An empty allowlist allows nothing.
+    pub fn image_allowed(&self, image: &str) -> bool {
+        let image = image.trim();
+        match image.split_once("@sha256:") {
+            Some((_, digest)) => {
+                digest.len() == 64
+                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                    && self.allowed_images.iter().any(|a| a.trim() == image)
+            }
+            None => false,
+        }
+    }
+
+    fn from_env(problems: &mut Vec<String>) -> Self {
+        let mut policy = Self::default();
+        policy.enabled = env_flag("NOITE_FAROL_SANDBOX_ENABLE", problems);
+        policy.max_per_project = env_num(
+            "NOITE_FAROL_SANDBOX_MAX_PER_PROJECT",
+            policy.max_per_project,
+            "a non-negative integer",
+            problems,
+        );
+        policy.max_total = env_num(
+            "NOITE_FAROL_SANDBOX_MAX_TOTAL",
+            policy.max_total,
+            "a non-negative integer",
+            problems,
+        );
+        policy.idle_timeout_s = env_num(
+            "NOITE_FAROL_SANDBOX_IDLE_S",
+            policy.idle_timeout_s,
+            "a non-negative integer",
+            problems,
+        );
+        policy.ttl_s = env_num(
+            "NOITE_FAROL_SANDBOX_TTL_S",
+            policy.ttl_s,
+            "a non-negative integer",
+            problems,
+        );
+        policy.max_lifetime_s = env_num(
+            "NOITE_FAROL_SANDBOX_MAX_LIFETIME_S",
+            policy.max_lifetime_s,
+            "a non-negative integer",
+            problems,
+        );
+        let raw = env::var("NOITE_FAROL_SANDBOX_IMAGES").unwrap_or_default();
+        for image in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match image.split_once("@sha256:") {
+                Some((_, digest))
+                    if digest.len() == 64
+                        && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    policy.allowed_images.push(image.to_string());
+                }
+                _ => problems.push(format!(
+                    "NOITE_FAROL_SANDBOX_IMAGES entries must be `name@sha256:<64 hex>`, got {image:?}"
+                )),
+            }
+        }
+        policy
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
@@ -1351,6 +1459,12 @@ pub struct Config {
     /// Sandbox containers off for the install (`NOITE_SANDBOX=off`): see
     /// `parse_sandbox_disabled` and `host::sandbox`.
     pub sandbox_disabled: bool,
+    /// Farol project sandboxes (SPEC-V2 §8.2): instance policy for the
+    /// opt-in container workspaces in `host::sandbox_mgr`. Disabled by
+    /// default; opening one additionally needs the project's opt-in row and
+    /// an explicit `project:sandbox` grant. This is unrelated to the Void
+    /// in-fleet `getSandbox()` plane (`void_sandbox_*` above).
+    pub farol_sandbox: FarolSandboxPolicy,
     /// Pre-activation canary probe path (`RUNNER_DEPLOY_PROBE_PATH`, `/`):
     /// after staging, the deploy asks the staged generation for
     /// `HEAD <path>` through `cello invoke` before the one activate serves
@@ -1754,6 +1868,7 @@ impl Config {
                 env::var("NOITE_UPDATE_CHECK").ok().as_deref(),
             ),
             sandbox_disabled: parse_sandbox_disabled(env::var("NOITE_SANDBOX").ok().as_deref()),
+            farol_sandbox: FarolSandboxPolicy::from_env(&mut env_problems),
             // Unset means the default probe path; an explicit empty disables
             // the canary (`env_or` would swallow that empty as unset).
             deploy_probe_path: env::var("RUNNER_DEPLOY_PROBE_PATH").unwrap_or_else(|_| "/".into()),
@@ -1884,6 +1999,30 @@ impl Config {
         }
         if self.otel_flush_ms < 1000 {
             problems.push("RUNNER_OTEL_FLUSH_MS must be >= 1000".into());
+        }
+        // Farol project sandboxes (SPEC-V2 §8.2): the bounds are checked
+        // even when disabled (a typo'd ceiling must fail loudly, never arm
+        // a wider policy on a later enable), and enabling without an image
+        // allowlist or with zero quotas refuses: an empty allowlist opens
+        // nothing, so `enabled` with nothing openable is a misconfig.
+        if self.farol_sandbox.ttl_s > self.farol_sandbox.max_lifetime_s {
+            problems.push(format!(
+                "NOITE_FAROL_SANDBOX_TTL_S ({}) must not exceed NOITE_FAROL_SANDBOX_MAX_LIFETIME_S ({})",
+                self.farol_sandbox.ttl_s, self.farol_sandbox.max_lifetime_s
+            ));
+        }
+        if self.farol_sandbox.enabled {
+            if self.farol_sandbox.allowed_images.is_empty() {
+                problems.push(
+                    "NOITE_FAROL_SANDBOX_ENABLE needs NOITE_FAROL_SANDBOX_IMAGES (empty allows nothing)".into(),
+                );
+            }
+            if self.farol_sandbox.max_per_project == 0 || self.farol_sandbox.max_total == 0 {
+                problems.push(
+                    "NOITE_FAROL_SANDBOX_MAX_PER_PROJECT and NOITE_FAROL_SANDBOX_MAX_TOTAL must be >= 1 when enabled"
+                        .into(),
+                );
+            }
         }
         // Every edge-facing domain must be what a Host header can carry: a
         // bare DNS name or IP literal. A scheme/port/path value would key a
@@ -2241,6 +2380,7 @@ pub(crate) fn config_for_tests() -> Config {
         do_not_track: false,
         update_check_disabled: false,
         sandbox_disabled: false,
+        farol_sandbox: FarolSandboxPolicy::default(),
         deploy_probe_path: "/".into(),
         deploy_probe_timeout_s: 30,
         env_problems: Vec::new(),

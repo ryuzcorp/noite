@@ -21,6 +21,7 @@ mod farol_mcp;
 mod farol_pairing;
 mod farol_projects;
 mod farol_replay;
+mod farol_sandbox;
 mod farol_streams;
 pub mod git;
 pub mod github_webhook;

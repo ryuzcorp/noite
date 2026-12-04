@@ -42,6 +42,10 @@ pub enum Scope {
     ProjectDeploy,
     ProjectDataRead,
     ProjectDataWrite,
+    /// Opt-in interactive workspace access (SPEC-V2 §8.2). Never implied by
+    /// `preview`, `replay`, `deploy`, or any other scope: `allows` matches
+    /// exactly, so a grant carries this only when minted with it.
+    ProjectSandbox,
     InstanceAdmin,
 }
 
@@ -55,6 +59,7 @@ impl Scope {
             Self::ProjectDeploy => "project:deploy",
             Self::ProjectDataRead => "project:data:read",
             Self::ProjectDataWrite => "project:data:write",
+            Self::ProjectSandbox => "project:sandbox",
             Self::InstanceAdmin => "instance:admin",
         }
     }
@@ -68,6 +73,7 @@ impl Scope {
             "project:deploy" => Some(Self::ProjectDeploy),
             "project:data:read" => Some(Self::ProjectDataRead),
             "project:data:write" => Some(Self::ProjectDataWrite),
+            "project:sandbox" => Some(Self::ProjectSandbox),
             "instance:admin" => Some(Self::InstanceAdmin),
             _ => None,
         }
@@ -81,6 +87,7 @@ impl Scope {
         "project:deploy",
         "project:data:read",
         "project:data:write",
+        "project:sandbox",
         "instance:admin",
     ];
 }

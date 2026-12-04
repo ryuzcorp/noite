@@ -131,6 +131,11 @@ export const recoverOpArgs = (flags: {
   return args;
 };
 
+/** `admin reissue` argv after the binary. Takes no flags: it revokes sealed
+ * rows that no longer open under the instance master key and reports what
+ * it revoked. Fails closed without the key. */
+export const reissueOpArgs = (): string[] => ["reissue"];
+
 /** `admin grant create` argv after the binary. The scope selector is
  * explicit: exactly one of `--instance` or `--project` (mutually exclusive),
  * so an omitted selector can never mint an instance-wide grant by accident.
@@ -323,6 +328,18 @@ const recover = Command.make(
   )
 );
 
+const reissue = Command.make(
+  "reissue",
+  {
+    ...localFlags,
+  },
+  runLocal(() => reissueOpArgs())
+).pipe(
+  Command.withDescription(
+    "Revoke sealed rows that no longer open under the instance master key (fail-closed without it)"
+  )
+);
+
 const principalCreate = Command.make(
   "create",
   {
@@ -369,7 +386,7 @@ export const admin = Command.make("admin").pipe(
   Command.withDescription(
     "Local runner administration over the Unix admin socket (no HTTP, no bearer)"
   ),
-  Command.withSubcommands([recover, principal])
+  Command.withSubcommands([recover, principal, reissue])
 );
 
 const grantCreate = Command.make(

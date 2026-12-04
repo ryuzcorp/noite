@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 
 use crate::{api_error::ApiError, authority::Access, replay_scenario::service as replay, AppState};
 
-use super::farol_projects::{self, PageRequest};
+use super::farol_projects::PageRequest;
+use super::{farol_projects, farol_sandbox};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +48,28 @@ struct DeployArgs {
     deployment_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeployTargetArgs {
+    project_id: String,
+    sha: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RollbackTargetArgs {
+    project_id: String,
+    sha: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncStatusArgs {
+    project_id: String,
+}
+
 fn tools() -> Value {
     let project = json!({
         "type": "object", "required": ["projectId"],
@@ -71,6 +94,16 @@ fn tools() -> Value {
           "inputSchema": deployment, "annotations": {"readOnlyHint": true} },
         { "name": "deploy_log", "description": "Read a specific deployment attempt's build log.",
           "inputSchema": deployment, "annotations": {"readOnlyHint": true} },
+        { "name": "deploy_target", "description": "Queue one production deployment attempt for a pinned SHA (idempotent on the key). Needs project:deploy.",
+          "inputSchema": {"type": "object", "required": ["projectId", "sha"],
+            "properties": {"projectId": {"type": "string"}, "sha": {"type": "string"}, "idempotencyKey": {"type": "string"}},
+            "additionalProperties": false} },
+        { "name": "rollback_target", "description": "Roll the production target back to a SHA, pinning the rejected tip first. Needs project:deploy.",
+          "inputSchema": {"type": "object", "required": ["projectId", "sha"],
+            "properties": {"projectId": {"type": "string"}, "sha": {"type": "string"}},
+            "additionalProperties": false} },
+        { "name": "project_sync_status", "description": "Read the GitHub observe loop status and the production target pointers.",
+          "inputSchema": project, "annotations": {"readOnlyHint": true} },
         { "name": "replay_run", "description": "Queue a Replay comparison of two pinned SHAs under one scenario.",
           "inputSchema": {"type": "object", "required": ["projectId", "baseSha", "headSha", "scenario"],
             "properties": {"projectId": {"type": "string"}, "baseSha": {"type": "string"}, "headSha": {"type": "string"},
@@ -86,6 +119,21 @@ fn tools() -> Value {
               "environment": {"type": "string"}, "replayId": {"type": "string"}, "database": {"type": "string"}},
             "additionalProperties": false},
           "annotations": {"readOnlyHint": true} },
+        { "name": "sandbox_open", "description": "Open a commit-bound workspace at a pinned SHA. Needs project:sandbox.",
+          "inputSchema": {"type": "object", "required": ["projectId", "sha", "image"],
+            "properties": {"projectId": {"type": "string"}, "sha": {"type": "string"},
+              "image": {"type": "string"}, "ttlSeconds": {"type": "integer"}},
+            "additionalProperties": false} },
+        { "name": "sandbox_exec", "description": "Start, poll, or cancel a workspace command (op is start, poll, or cancel). Needs project:sandbox.",
+          "inputSchema": {"type": "object", "required": ["projectId", "sandboxId", "op"],
+            "properties": {"projectId": {"type": "string"}, "sandboxId": {"type": "string"}, "op": {"type": "string"},
+              "command": {"type": "string"}, "pty": {"type": "boolean"}, "execId": {"type": "string"}},
+            "additionalProperties": false} },
+        { "name": "sandbox_ports", "description": "Grant, list, or revoke forwarded-port grants (op is grant, list, or revoke). Needs project:sandbox.",
+          "inputSchema": {"type": "object", "required": ["projectId", "sandboxId", "op"],
+            "properties": {"projectId": {"type": "string"}, "sandboxId": {"type": "string"}, "op": {"type": "string"},
+              "port": {"type": "integer"}, "ttlSeconds": {"type": "integer"}},
+            "additionalProperties": false} },
     ])
 }
 
@@ -172,6 +220,44 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 )
             }
         }
+        "deploy_target" => {
+            let Ok(args) = serde_json::from_value::<DeployTargetArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and sha");
+            };
+            call_result(
+                farol_projects::trigger_deployment(
+                    state,
+                    access,
+                    &args.project_id,
+                    farol_projects::TriggerDeploymentBody {
+                        sha: args.sha,
+                        intent: None,
+                        idempotency_key: args.idempotency_key,
+                    },
+                )
+                .await,
+            )
+        }
+        "rollback_target" => {
+            let Ok(args) = serde_json::from_value::<RollbackTargetArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and sha");
+            };
+            call_result(
+                farol_projects::rollback_target(
+                    state,
+                    access,
+                    &args.project_id,
+                    farol_projects::TriggerRollbackBody { sha: args.sha },
+                )
+                .await,
+            )
+        }
+        "project_sync_status" => {
+            let Ok(args) = serde_json::from_value::<SyncStatusArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId");
+            };
+            call_result(farol_projects::project_sync_status(state, access, &args.project_id).await)
+        }
         "replay_run" => {
             let Ok(body) = serde_json::from_value::<replay::StartRunBody>(arguments) else {
                 return rpc_error(
@@ -208,6 +294,25 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 )
                 .await,
             )
+        }
+        "sandbox_open" => {
+            let Ok(args) = serde_json::from_value::<farol_sandbox::mcp::OpenArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId, sha and image");
+            };
+            call_result(farol_sandbox::mcp::sandbox_open(state, access, args).await)
+        }
+        "sandbox_exec" => {
+            let Ok(args) = serde_json::from_value::<farol_sandbox::mcp::ExecArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId, sandboxId and op");
+            };
+            call_result(farol_sandbox::mcp::sandbox_exec(state, access, args).await)
+        }
+        "sandbox_ports" => {
+            let Ok(args) = serde_json::from_value::<farol_sandbox::mcp::PortsArgs>(arguments)
+            else {
+                return rpc_error(id, -32602, "Expected projectId, sandboxId and op");
+            };
+            call_result(farol_sandbox::mcp::sandbox_ports(state, access, args).await)
         }
         _ => return rpc_error(id, -32602, "Unknown tool"),
     };

@@ -11,6 +11,7 @@ import {
   parseScopeList,
   principalCreateOpArgs,
   recoverOpArgs,
+  reissueOpArgs,
   resolveAdminDir,
   resolveRunnerBin,
 } from "./farol-admin.js";
@@ -239,6 +240,12 @@ describe("grantRevokeOpArgs", () => {
     expect(() => grantRevokeOpArgs({ id: "" })).toThrow(
       "grant revoke needs a grant id"
     );
+  });
+});
+
+describe("reissueOpArgs", () => {
+  test("takes no flags", () => {
+    expect(reissueOpArgs()).toEqual(["reissue"]);
   });
 });
 

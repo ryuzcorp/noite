@@ -8,8 +8,9 @@
 //! [`activate_for_route`], which refuses a stale generation instead of
 //! publishing. A `Refused` outcome changes no committed state, so there is
 //! nothing for the edge publisher to pick up — and only one deploy per app
-//! holds the [`AppLock`] at a time, so a fence-approved `route_live` cannot
-//! interleave with another push for the same target.
+//! holds the [`AppLock`] at a time, so a fence-approved
+//! `deploy::publish_guarded_route` cannot interleave with another push for
+//! the same target.
 //!
 //! Operator authority (§3.2): rollback/stop paths call
 //! [`crate::deployment_target::record_pin`] before the pipeline advances;

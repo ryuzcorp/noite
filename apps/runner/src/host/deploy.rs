@@ -148,6 +148,18 @@ pub enum HeavyPriority {
 
 impl HeavyPriority {
     /// The deploy pipeline's lane: production serves traffic, everything
+    /// else is a preview or an explicit one-off on a preview fleet. A
+    /// rollback is operator authority (§3.2), not a background preview
+    /// build: it claims the production lane even when it retires a
+    /// preview target, so a rollback always preempts queued previews.
+    pub fn for_deploy(target: &DeployTarget, trigger: DeployTrigger) -> Self {
+        if trigger == DeployTrigger::Rollback {
+            return Self::Production;
+        }
+        Self::for_target(target)
+    }
+
+    /// The deploy pipeline's lane: production serves traffic, everything
     /// else is a preview or an explicit one-off on a preview fleet.
     pub fn for_target(target: &DeployTarget) -> Self {
         match target {
@@ -888,7 +900,9 @@ async fn deploy_inner_stages(
     if gate.available() == 0 {
         tracing::info!(app = %app.slug, "waiting for a heavy-job slot");
     }
-    let _slot = gate.acquire(HeavyPriority::for_target(target)).await;
+    let _slot = gate
+        .acquire(HeavyPriority::for_deploy(target, trigger))
+        .await;
     let fleet = fleet_label(app, target);
     let commit_sha = progress
         .sha
@@ -1908,6 +1922,20 @@ async fn deploy_inner_stages(
                 )
                 .await?;
                 migrated_staged = true;
+                // Preview auto-seed: the synthetic seed lands right after
+                // the staged migrations, before any traffic can reach the
+                // candidate. Production never seeds; a missing seed file is
+                // a quiet skip.
+                seed_preview_after_migrate(
+                    cfg,
+                    &cello,
+                    &scope_key,
+                    &deploy_root,
+                    &src_dir,
+                    target,
+                    &mut *progress,
+                )
+                .await?;
             }
             Err(error) => {
                 refuse_staged_unavailable(
@@ -1981,6 +2009,16 @@ async fn deploy_inner_stages(
                 .await?;
                 migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress).await?;
                 migrated_tenant_staged = true;
+                seed_preview_after_migrate(
+                    cfg,
+                    &cello,
+                    &scope_key,
+                    &deploy_root,
+                    &src_dir,
+                    target,
+                    &mut *progress,
+                )
+                .await?;
             }
             Err(error) => {
                 refuse_staged_unavailable(
@@ -2114,6 +2152,16 @@ async fn deploy_inner_stages(
             progress: &mut *progress,
         })
         .await?;
+        seed_preview_after_migrate(
+            cfg,
+            &cello,
+            &scope_key,
+            &deploy_root,
+            &src_dir,
+            target,
+            &mut *progress,
+        )
+        .await?;
     } else if void_app && !migrated_staged {
         progress
             .log(
@@ -2132,6 +2180,16 @@ async fn deploy_inner_stages(
     // skips already-applied rows and only applies what is pending.
     if !void_app && !migrated_tenant_staged && !fleet_stopped_early {
         migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress).await?;
+        seed_preview_after_migrate(
+            cfg,
+            &cello,
+            &scope_key,
+            &deploy_root,
+            &src_dir,
+            target,
+            &mut *progress,
+        )
+        .await?;
     } else if !void_app && !migrated_tenant_staged {
         progress
             .log(
@@ -2155,7 +2213,11 @@ async fn deploy_inner_stages(
     if !super::target_fence::activate_for_route(pool, fence).await? {
         anyhow::bail!("deploy superseded: a newer generation won the target; not routing");
     }
-    route_live(pool, cfg, &app.id, target.environment_id(), &commit_sha).await?;
+    // Generation enforced at push: re-read the committed serving state and
+    // refuse to publish anything behind it. Guard, legacy mark, and push
+    // are one critical section, so a back-to-back activation cannot land
+    // its route underneath a newer one.
+    publish_guarded_route(pool, cfg, app, target, &commit_sha, fence).await?;
 
     // Per-deploy source maps for the Errors tab (symbolication at read
     // time): the Worker map `cello deploy --sourcemap` wrote, plus every
@@ -2849,6 +2911,122 @@ async fn tenant_d1_applied_names(
     Ok(names)
 }
 
+/// Largest seed file the preview auto-seed executes inline: `cello d1
+/// execute` takes the statements as one `--command` argument, so a bigger
+/// fixture fails loudly instead of being silently truncated by argv limits.
+const PREVIEW_SEED_MAX_BYTES: usize = 1024 * 1024;
+
+/// Preview auto-seed (SPEC-V2 §6.1): after a preview target's migrations
+/// apply, run the repo-level synthetic seed file (`noite.seed.sql`, or the
+/// configured `seed_sql`) against each of the target's own D1 databases,
+/// so reviewers never land on an empty database. Production targets never
+/// seed; a missing seed file (or a target with no D1 bindings) is a quiet
+/// skip with a log line. A seed failure fails the deploy loudly — like a
+/// migration failure — with nothing activated.
+async fn seed_preview_after_migrate(
+    cfg: &Config,
+    cello: &void_cohost::CelloDeploy<'_>,
+    scope_key: &str,
+    deploy_root: &Path,
+    src_dir: &Path,
+    target: &DeployTarget,
+    progress: &mut Progress<'_>,
+) -> anyhow::Result<()> {
+    if target.environment().is_none() {
+        return Ok(());
+    }
+    let Some(seed) = crate::host::reconcile::preview_seed_sql(src_dir, None) else {
+        progress
+            .log(DeployStatus::Deploying, "seed: none (no noite.seed.sql)\n")
+            .await?;
+        return Ok(());
+    };
+    let sql = tokio::fs::read(&seed)
+        .await
+        .map_err(|e| anyhow::anyhow!("seed file {} unreadable: {e:#}", seed.display()))?;
+    if sql.len() > PREVIEW_SEED_MAX_BYTES {
+        anyhow::bail!(
+            "seed file {} is {} bytes (limit {PREVIEW_SEED_MAX_BYTES}): split the fixture",
+            seed.display(),
+            sql.len()
+        );
+    }
+    let sql = String::from_utf8(sql)
+        .map_err(|_| anyhow::anyhow!("seed file {} is not UTF-8", seed.display()))?;
+    if sql.trim().is_empty() {
+        progress
+            .log(DeployStatus::Deploying, "seed: none (empty seed file)\n")
+            .await?;
+        return Ok(());
+    }
+    // Fresh store env at seed time, like the migrate apply: the operator
+    // token is minted while the fleet starts, and extras ride the staged
+    // invocation shape so the SQL lands in the tenant's own D1 only.
+    let env_owned = s3::cello_cli_env(cfg, scope_key);
+    let mut env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for (key, value) in cello.env {
+        if !env.iter().any(|(existing, _)| existing == key) {
+            env.push((key, value));
+        }
+    }
+    let root = deploy_root.to_path_buf();
+    let bindings = tokio::task::spawn_blocking(move || tenant_d1::collect_d1_bindings(&root))
+        .await
+        .map_err(|e| anyhow::anyhow!("seed binding collection failed: {e}"))??;
+    if bindings.is_empty() {
+        progress
+            .log(DeployStatus::Deploying, "seed: none (no D1 bindings)\n")
+            .await?;
+        return Ok(());
+    }
+    let Some(project) = deploy_root.to_str() else {
+        anyhow::bail!("deploy root is not valid UTF-8: {}", deploy_root.display());
+    };
+    for binding in &bindings {
+        let args = [
+            "d1",
+            "execute",
+            binding.database_name.as_str(),
+            "--command",
+            sql.as_str(),
+            "--json",
+            project,
+            "--bucket",
+            cello.bucket,
+            "--endpoint",
+            cello.endpoint,
+            "--region",
+            cello.region,
+        ];
+        crate::host::exec::run_cmd(
+            cello.cello_bin,
+            &args,
+            None,
+            &env,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "preview seed of D1 `{}` failed: {:#}",
+                binding.database_name,
+                e
+            )
+        })?;
+        progress
+            .log(
+                DeployStatus::Deploying,
+                &format!(
+                    "seed: D1 `{}`: applied {}\n",
+                    binding.database_name,
+                    seed.display()
+                ),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// How many `pre-<deploy_id>` snapshots one production fleet keeps under
 /// `fleets/<slug>/snapshots/`; older ones are deleted after the new upload.
 const PRE_MIGRATION_SNAPSHOT_KEEP: usize = 5;
@@ -3378,27 +3556,43 @@ fn quoted(names: &[&str]) -> String {
     void_migrate::one_line(&out)
 }
 
-/// Make a healthy deploy's target routable (its sha and `running`, the state
-/// `edge_table::serves` / `edge::env_live` read) and push the edge table, so
-/// the route exists before the deploy row first reads `success`. A deploy
-/// that cannot get its route onto the edge does not report success:
-/// - a DB error, or a table that could not be built or written, fails it;
-/// - an edge that answers and refuses the table fails it (the running edge
-///   keeps serving the previous table, without this target);
-/// - an unreachable admin API does not: Caddy is booting or restarting, and
-///   it loads the table file written above, which already routes the target.
-async fn route_live(
+/// Publish this run's route from the committed serving state: the fenced
+/// activation above moved the serving pointer, and this re-reads it under
+/// the push lock before marking and pushing. A generation that moved on in
+/// between (a back-to-back activation won the race) refuses instead of
+/// publishing a stale route — the newer generation owns the edge.
+async fn publish_guarded_route(
     pool: &SqlitePool,
     cfg: &Config,
-    app_id: &str,
-    environment_id: Option<&str>,
+    app: &App,
+    target: &DeployTarget,
     sha: &str,
+    fence: &super::target_fence::TargetFence,
 ) -> anyhow::Result<()> {
-    use crate::host::edge_table::{push_routes, Pushed};
-    db::mark_deploy_live(pool, app_id, environment_id, sha).await?;
-    match push_routes(pool, cfg).await? {
-        Pushed::Rejected(detail) => anyhow::bail!("the edge refused the route table: {detail}"),
-        Pushed::Accepted | Pushed::Unreachable => Ok(()),
+    use crate::host::edge_table::{CommittedPublish, MarkLive, Pushed};
+    match crate::host::edge_table::publish_committed_target(
+        pool,
+        cfg,
+        &fence.target_id,
+        fence.generation,
+        MarkLive {
+            app_id: app.id.clone(),
+            environment_id: target.environment_id().map(str::to_string),
+            sha: sha.to_string(),
+        },
+    )
+    .await?
+    {
+        CommittedPublish::Published(Pushed::Accepted | Pushed::Unreachable) => Ok(()),
+        CommittedPublish::Published(Pushed::Rejected(detail)) => {
+            anyhow::bail!("the edge refused the route table: {detail}")
+        }
+        CommittedPublish::RefusedStale { .. } => {
+            anyhow::bail!("deploy superseded: a newer generation won the target; not routing")
+        }
+        CommittedPublish::Unrouted => {
+            anyhow::bail!("activation left no committed serving state; not routing")
+        }
     }
 }
 
@@ -3818,9 +4012,10 @@ mod tests {
         has_pending_tenant_migrations, has_pending_void_migrations, log_migrate_warnings,
         migrate_void_app, migrate_void_app_staged, parse_wrangler_build,
         pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted,
-        refuse_staged_unavailable, route_live, sanitize_snapshot_name, snapshot_object_key,
+        refuse_staged_unavailable, sanitize_snapshot_name, snapshot_object_key,
         snapshot_production_d1_before_migrate, translate_wrangler_config, wipe_worktree,
-        DeployTarget, MigrateInputs, Progress, SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
+        DeployTarget, DeployTrigger, HeavyGate, HeavyPriority, MigrateInputs, Progress,
+        SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
     };
     use crate::models::DeployStatus;
     use serde_json::json;
@@ -3852,6 +4047,104 @@ mod tests {
             crate::host::exec::pnpm_workers_flag_for(memory, cpus),
             Some("2".to_string())
         );
+    }
+
+    /// Rollback is operator authority, not a preview build: it claims the
+    /// production heavy lane whatever the target, so gate 2 holds — a
+    /// rollback preempts queued previews under load instead of waiting
+    /// behind them.
+    #[test]
+    fn rollback_claims_the_production_lane_on_any_target() {
+        let preview = DeployTarget::Environment(Box::new(crate::models::Environment {
+            id: "env-1".to_string(),
+            app_id: "app-1".to_string(),
+            label: "feat".to_string(),
+            kind: crate::models::EnvironmentKind::Branch,
+            git_ref: "refs/heads/feat".to_string(),
+            created_by: String::new(),
+            fleet_bucket: String::new(),
+            listen_port: None,
+            internal_port: None,
+            status: crate::models::AppStatus::Pending,
+            desired_state: crate::models::DesiredState::Running,
+            asleep_since: None,
+            woke_at: None,
+            last_deploy_sha: None,
+            last_deployed_at: None,
+            public: false,
+            last_error: None,
+            auto_deploy: crate::models::AutoDeploy::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            app_slug: "shop".to_string(),
+        }));
+        assert_eq!(
+            HeavyPriority::for_deploy(&DeployTarget::Production, DeployTrigger::Tip),
+            HeavyPriority::Production
+        );
+        assert_eq!(
+            HeavyPriority::for_deploy(&preview, DeployTrigger::Explicit),
+            HeavyPriority::Preview
+        );
+        assert_eq!(
+            HeavyPriority::for_deploy(&preview, DeployTrigger::Rollback),
+            HeavyPriority::Production,
+            "a rollback preempts previews even when it retires a preview target"
+        );
+    }
+
+    /// One permit, held: a queued preview and a queued rollback race for
+    /// it, and the rollback wins — the gate drains production first no
+    /// matter who queued first. No sleeps: the loser stays pending until
+    /// the winner's guard drops, which the test observes directly.
+    #[tokio::test]
+    async fn rollback_preempts_queued_preview_on_one_permit() {
+        let gate = std::sync::Arc::new(HeavyGate::new(1));
+        let held = gate.acquire(HeavyPriority::Background).await;
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let preview_gate = gate.clone();
+        let preview_order = order.clone();
+        let rollback_gate = gate.clone();
+        let rollback_order = order.clone();
+        let preview = tokio::spawn(async move {
+            let _slot = preview_gate.acquire(HeavyPriority::Preview).await;
+            preview_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("preview");
+        });
+        // Yield once so the preview waiter enqueues before the rollback
+        // waiter: winning from behind is the assertion, not FIFO luck.
+        tokio::task::yield_now().await;
+        let rollback = tokio::spawn(async move {
+            let _slot = rollback_gate.acquire(HeavyPriority::Production).await;
+            rollback_order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("rollback");
+        });
+        // Both waiters must be enqueued before the permit frees: poll the
+        // queue (no sleeps — a waiter that never enqueues trips the join
+        // deadline below instead of wedging the test).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while gate.queued() < 2 {
+            if tokio::time::Instant::now() > deadline {
+                panic!("waiters never queued");
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            preview.await.expect("preview waiter");
+            rollback.await.expect("rollback waiter");
+        })
+        .await;
+        assert!(outcome.is_ok(), "both waiters drain");
+        let seen = order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(seen, vec!["rollback", "preview"], "rollback drains first");
     }
 
     /// A convert-step heap abort keeps its header: the mapper strips only
@@ -3951,19 +4244,21 @@ mod tests {
         );
     }
 
-    /// A client that waits for the deploy row (the CLI, the UI, the e2e)
-    /// sends its first request the moment the row reads `success`. The edge
-    /// table must already route a first deploy by then, or that request gets
-    /// the "Starting" fallback (503). Before this, the target only became
-    /// routable through the success write itself, and the table was pushed
-    /// after it.
+    /// A client that waits for the serving pointer sends its first request
+    /// the moment the target flips. The fenced publish routes exactly the
+    /// committed serving state: the winning generation lands on the edge,
+    /// and a stale generation publishes nothing instead of clobbering the
+    /// newer route.
     #[tokio::test]
-    async fn a_first_deploy_is_routed_before_its_row_reads_success() {
+    async fn fenced_publish_routes_only_the_winning_generation() {
+        use crate::deployment_target::TargetDeployStatus;
+        use crate::host::target_fence::{self, FenceEnter};
+
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("memory db");
         let dir =
-            std::env::temp_dir().join(format!("noite-route-live-{}", crate::models::new_id()));
+            std::env::temp_dir().join(format!("noite-route-fenced-{}", crate::models::new_id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let mut cfg = crate::config::config_for_tests();
         cfg.routes_path = dir.join("routes.json").to_string_lossy().into_owned();
@@ -3983,21 +4278,48 @@ mod tests {
         )
         .await
         .expect("seed app");
-        let deploy_id = crate::db::upsert_deploy(
-            &pool,
-            None,
-            &app.id,
-            None,
-            DeployStatus::Deploying,
-            Some("abc123"),
-            "",
-        )
-        .await
-        .expect("deploy row");
-
-        route_live(&pool, &cfg, &app.id, None, "abc123")
+        let target = DeployTarget::Production;
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let entered = target_fence::enter(&pool, &app, &target, sha, DeployTrigger::Tip)
             .await
-            .expect("route live");
+            .expect("enter");
+        let FenceEnter::Proceed(fence) = entered else {
+            panic!("a fresh sha must proceed");
+        };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            let outcome = crate::deployment_target::transition(
+                &pool,
+                &fence.target_id,
+                &fence.deployment_id,
+                fence.generation,
+                next,
+                None,
+            )
+            .await
+            .expect("step");
+            assert!(
+                matches!(
+                    outcome,
+                    crate::deployment_target::TransitionOutcome::Applied
+                ),
+                "{next:?} must apply"
+            );
+        }
+        assert!(
+            target_fence::activate_for_route(&pool, &fence)
+                .await
+                .expect("activate"),
+            "the winning generation activates"
+        );
+        super::publish_guarded_route(&pool, &cfg, &app, &target, sha, &fence)
+            .await
+            .expect("publish");
 
         let raw = std::fs::read_to_string(&cfg.routes_path).expect("route table written");
         let table: crate::host::edge_table::EdgeTable =
@@ -4008,16 +4330,27 @@ mod tests {
             "{host} not routed: {:?}",
             table.exact.keys().collect::<Vec<_>>()
         );
-        let status: crate::models::DeployStatus =
-            sqlx::query_scalar("SELECT status FROM deploy WHERE id = ?")
-                .bind(&deploy_id.id)
-                .fetch_one(&pool)
-                .await
-                .expect("deploy status");
-        assert_eq!(
-            status,
-            crate::models::DeployStatus::Deploying,
-            "routing must not announce the deploy"
+        let served = crate::deployment_target::get_target(&pool, &fence.target_id)
+            .await
+            .expect("read target")
+            .expect("target exists");
+        assert_eq!(served.serving_sha.as_deref(), Some(sha));
+        // A back-to-back activation wins the target: the older fence must
+        // refuse instead of publishing its stale route underneath.
+        let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let entered = target_fence::enter(&pool, &app, &target, sha2, DeployTrigger::Tip)
+            .await
+            .expect("second enter");
+        assert!(
+            matches!(entered, FenceEnter::Proceed(_)),
+            "a newer sha proceeds at a new generation"
+        );
+        let stale = super::publish_guarded_route(&pool, &cfg, &app, &target, sha, &fence)
+            .await
+            .expect_err("a stale generation must not publish");
+        assert!(
+            format!("{stale:#}").contains("superseded"),
+            "stale publish names the winner: {stale:#}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4085,10 +4418,61 @@ mod tests {
 
     /// A deploy whose route the edge refuses must not go on to report
     /// success: the running edge keeps its previous table, without the
-    /// target, so a client that trusted the row would get "Starting". An
-    /// edge that accepts the table lets it through.
+    /// target, so a client that trusted the serving pointer would get
+    /// "Starting". An edge that accepts the table lets it through. The
+    /// serving pointer still flips first (the fenced activation owns it);
+    /// the refusal fails the publish step, not the activation.
     #[tokio::test]
     async fn a_deploy_the_edge_refuses_to_route_fails() {
+        use crate::deployment_target::TargetDeployStatus;
+        use crate::host::target_fence::{self, FenceEnter};
+
+        async fn activated_fence(
+            pool: &sqlx::SqlitePool,
+            app: &crate::models::App,
+            target: &DeployTarget,
+            sha: &str,
+        ) -> target_fence::TargetFence {
+            let entered = target_fence::enter(pool, app, target, sha, DeployTrigger::Tip)
+                .await
+                .expect("enter");
+            let FenceEnter::Proceed(fence) = entered else {
+                panic!("a fresh sha must proceed");
+            };
+            for next in [
+                TargetDeployStatus::Building,
+                TargetDeployStatus::Checking,
+                TargetDeployStatus::Staging,
+                TargetDeployStatus::Migrating,
+                TargetDeployStatus::Activating,
+            ] {
+                let outcome = crate::deployment_target::transition(
+                    pool,
+                    &fence.target_id,
+                    &fence.deployment_id,
+                    fence.generation,
+                    next,
+                    None,
+                )
+                .await
+                .expect("step");
+                assert!(
+                    matches!(
+                        outcome,
+                        crate::deployment_target::TransitionOutcome::Applied
+                    ),
+                    "{next:?} must apply"
+                );
+            }
+            assert!(
+                target_fence::activate_for_route(pool, &fence)
+                    .await
+                    .expect("activate"),
+                "the winning generation activates"
+            );
+            fence
+        }
+
         let pool = crate::db::connect("sqlite::memory:")
             .await
             .expect("memory db");
@@ -4111,9 +4495,12 @@ mod tests {
         )
         .await
         .expect("seed app");
+        let target = DeployTarget::Production;
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fence = activated_fence(&pool, &app, &target, sha).await;
 
         cfg.caddy_admin_url = admin_stub("409 Conflict", "stale generation").await;
-        let refused = route_live(&pool, &cfg, &app.id, None, "abc123")
+        let refused = super::publish_guarded_route(&pool, &cfg, &app, &target, sha, &fence)
             .await
             .expect_err("a refused table must fail the deploy");
         assert!(
@@ -4122,7 +4509,7 @@ mod tests {
         );
 
         cfg.caddy_admin_url = admin_stub("200 OK", "{}").await;
-        route_live(&pool, &cfg, &app.id, None, "abc123")
+        super::publish_guarded_route(&pool, &cfg, &app, &target, sha, &fence)
             .await
             .expect("an accepted table lets the deploy through");
         let _ = std::fs::remove_dir_all(&dir);

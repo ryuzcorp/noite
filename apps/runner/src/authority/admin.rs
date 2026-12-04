@@ -33,6 +33,7 @@ use super::{
     begin_immediate, consume_approval, create_grant, create_principal, list_grants, revoke_grant,
     write_audit, AuditEntry, GrantMeta, NewGrant, Resource, Scope, ADMIN_MUTATE,
 };
+use crate::host::master_key::MasterKey;
 use crate::models::new_id;
 
 const USAGE: &str = "usage:
@@ -42,6 +43,7 @@ const USAGE: &str = "usage:
   admin grant list [--principal <id>]
   admin grant revoke <grant-id>
   admin recover [--principal <id>] [--display <name>]
+  admin reissue
   admin approve create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] --challenge <pkce-s256>";
 
 /// `<work_dir>/admin.sock` (SPEC-V2 §4.2 names `/data/run/admin.sock`,
@@ -223,15 +225,37 @@ async fn handle_admin_conn(
     }
     let request: serde_json::Value = serde_json::from_slice(&buf).context("admin request")?;
     let reply = match Op::from_json(&request) {
-        Ok(op) => match exec_op(pool, &op, "admin:socket").await {
-            Ok((result, mutated)) => {
-                if mutated {
-                    on_mutation();
+        Ok(op) => {
+            // The master key loads lazily and only for the op that needs
+            // it: every other op works with no key on disk, and a key
+            // that will not load fails the reissue closed here.
+            let loaded;
+            let master = if matches!(op, Op::Reissue) {
+                match load_process_master_key() {
+                    Ok(key) => {
+                        loaded = key;
+                        Some(&loaded)
+                    }
+                    Err(error) => {
+                        let reply =
+                            serde_json::json!({ "ok": false, "error": format!("{error:#}") });
+                        writer.write_all(&serde_json::to_vec(&reply)?).await?;
+                        return Ok(());
+                    }
                 }
-                serde_json::json!({ "ok": true, "result": result })
+            } else {
+                None
+            };
+            match exec_op(pool, &op, "admin:socket", master).await {
+                Ok((result, mutated)) => {
+                    if mutated {
+                        on_mutation();
+                    }
+                    serde_json::json!({ "ok": true, "result": result })
+                }
+                Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
             }
-            Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
-        },
+        }
         Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
     };
     writer.write_all(&serde_json::to_vec(&reply)?).await?;
@@ -279,6 +303,7 @@ enum Op {
         display: String,
     },
     ApproveCreate(Box<NewApprovalOp>),
+    Reissue,
 }
 
 struct NewGrantOp {
@@ -511,6 +536,13 @@ fn parse_op(args: &[String]) -> anyhow::Result<Op> {
                     .unwrap_or_else(|| "recovered-operator".to_string()),
             })
         }
+        "reissue" => {
+            let parsed = split_args(rest, &[], &[], &[], false)?;
+            if !parsed.positional.is_empty() {
+                bail!("{USAGE}");
+            }
+            Ok(Op::Reissue)
+        }
         "approve" => {
             let (sub, rest) = rest.split_first().context(USAGE)?;
             match sub.as_str() {
@@ -595,6 +627,7 @@ impl Op {
             Self::GrantRevoke { .. } => "grant-revoke",
             Self::Recover { .. } => "recover",
             Self::ApproveCreate(_) => "approve-create",
+            Self::Reissue => "reissue",
         }
     }
 
@@ -629,6 +662,7 @@ impl Op {
                 "ttl_secs": a.ttl_secs,
                 "challenge": a.challenge,
             }),
+            Self::Reissue => serde_json::json!({ "op": self.name() }),
         }
     }
 
@@ -679,6 +713,7 @@ impl Op {
                     .unwrap_or(600),
                 challenge: str_field("challenge")?,
             }))),
+            "reissue" => Ok(Self::Reissue),
             _ => bail!("{USAGE}"),
         }
     }
@@ -707,6 +742,7 @@ async fn exec_op(
     pool: &SqlitePool,
     op: &Op,
     actor: &str,
+    master: Option<&MasterKey>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     if let Op::GrantList { principal } = op {
         let grants = list_grants(pool, principal.as_deref()).await?;
@@ -714,6 +750,14 @@ async fn exec_op(
             serde_json::json!({ "grants": grants.iter().map(grant_wire).collect::<Vec<_>>() }),
             false,
         ));
+    }
+    // Reissue owns its own [`db::mutate_fence`] inside
+    // [`crate::host::credentials::reissue_undecryptable`], so it runs
+    // outside the [`ADMIN_MUTATE`] transaction below — nesting the two
+    // fences could deadlock. Like every other mutation it reports `true`
+    // so the socket server marks state sync dirty.
+    if let Op::Reissue = op {
+        return Ok((exec_reissue(pool, master).await?, true));
     }
     let _guard = ADMIN_MUTATE.lock().await;
     let mut tx = begin_immediate(pool).await.context("admin db")?;
@@ -725,6 +769,56 @@ async fn exec_op(
     Ok((value, true))
 }
 
+/// Explicit operator reissue of sealed rows that no longer open under the
+/// loaded instance master key (a KEK change, or rows sealed before the
+/// master-key migration). Fails closed without a master key: `None`
+/// refuses instead of minting or touching anything.
+async fn exec_reissue(
+    pool: &SqlitePool,
+    master: Option<&MasterKey>,
+) -> anyhow::Result<serde_json::Value> {
+    let master =
+        master.context("instance master key is not loaded; refusing sealed-credential reissue")?;
+    let mut cfg = crate::config::Config::from_env().context("process config")?;
+    cfg.master_key = Some(master.clone());
+    let report = crate::host::credentials::reissue_undecryptable(pool, &cfg).await?;
+    Ok(serde_json::json!({
+        "scoped_marked_revoking": report.scoped_marked_revoking,
+        "operator_tokens_dropped": report.operator_tokens_dropped,
+    }))
+}
+
+/// Load the instance master key the same way the daemon boot does
+/// (`NOITE_MASTER_KEY` or the generated `<db-dir>/master.key`, via
+/// [`crate::host::master_key::load_or_init`]): the admin socket server
+/// holds no `Config`, so the reissue op re-derives it from process config
+/// per connection. Any failure (missing or rotated key while sealed data
+/// exists) fails the reissue closed.
+fn load_process_master_key() -> anyhow::Result<MasterKey> {
+    use crate::host::master_key::{load_or_init, PriorState};
+    let cfg = crate::config::Config::from_env().context("process config")?;
+    let db_file = cfg
+        .database_url
+        .strip_prefix("sqlite:")
+        .and_then(|s| s.split('?').next())
+        .unwrap_or("");
+    let db_path = Path::new(db_file);
+    let data_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&cfg.work_dir));
+    let fresh = std::fs::metadata(db_path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true);
+    let prior = if fresh {
+        PriorState::Fresh
+    } else {
+        PriorState::HasEncryptedData
+    };
+    Ok(load_or_init(&data_dir, prior)?.key)
+}
+
 /// One mutating op inside the caller's `BEGIN IMMEDIATE` transaction:
 /// principal, grant, and audit rows commit together or not at all.
 async fn mutate_in(
@@ -733,6 +827,9 @@ async fn mutate_in(
     actor: &str,
 ) -> anyhow::Result<serde_json::Value> {
     match op {
+        // Reissue never reaches the transaction: `exec_op` runs it outside
+        // the [`ADMIN_MUTATE`] fence, next to its own `db::mutate_fence`.
+        Op::Reissue => bail!("reissue runs outside the admin transaction"),
         Op::Init { display } => {
             // Bootstrap is operator-only by construction: other kinds are
             // created after bootstrap with `principal create`.
@@ -990,13 +1087,18 @@ mod tests {
     async fn init_is_one_time_and_recover_mints_working_admin() {
         let (pool, _guard) = pool().await;
         let op = parse_op(&args(&["init"])).expect("parse");
-        let (first, mutated) = exec_op(&pool, &op, "t").await.expect("init");
+        let (first, mutated) = exec_op(&pool, &op, "t", None).await.expect("init");
         assert!(mutated);
         assert!(first.get("bearer").and_then(|v| v.as_str()).is_some());
-        assert!(exec_op(&pool, &op, "t").await.is_err());
-        let (rec, _) = exec_op(&pool, &parse_op(&args(&["recover"])).expect("parse"), "t")
-            .await
-            .expect("recover");
+        assert!(exec_op(&pool, &op, "t", None).await.is_err());
+        let (rec, _) = exec_op(
+            &pool,
+            &parse_op(&args(&["recover"])).expect("parse"),
+            "t",
+            None,
+        )
+        .await
+        .expect("recover");
         let bearer = rec.get("bearer").and_then(|v| v.as_str()).expect("bearer");
         let access = authenticate(&pool, bearer)
             .await
@@ -1010,7 +1112,10 @@ mod tests {
     async fn concurrent_init_wins_exactly_once() {
         let (pool, _guard) = pool().await;
         let op = parse_op(&args(&["init"])).expect("parse");
-        let (a, b) = tokio::join!(exec_op(&pool, &op, "t"), exec_op(&pool, &op, "t"));
+        let (a, b) = tokio::join!(
+            exec_op(&pool, &op, "t", None),
+            exec_op(&pool, &op, "t", None)
+        );
         assert!(a.is_ok() ^ b.is_ok(), "exactly one init wins");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal")
             .fetch_one(&pool)
@@ -1032,7 +1137,7 @@ mod tests {
             "--instance",
         ]))
         .expect("parse");
-        assert!(exec_op(&pool, &op, "t").await.is_err());
+        assert!(exec_op(&pool, &op, "t", None).await.is_err());
     }
 
     #[tokio::test]
@@ -1131,7 +1236,7 @@ mod tests {
             "--instance",
         ]))
         .expect("parse");
-        let (grant, _) = exec_op(&pool, &op, "t").await.expect("grant");
+        let (grant, _) = exec_op(&pool, &op, "t", None).await.expect("grant");
         let bearer = grant
             .get("bearer")
             .and_then(|v| v.as_str())
@@ -1149,7 +1254,7 @@ mod tests {
         let (pool, _guard) = pool().await;
         seed_principal(&pool, "ci-1", "ci").await;
         let op = parse_op(&args(&["recover", "--principal", "ci-1"])).expect("parse");
-        assert!(exec_op(&pool, &op, "t").await.is_err());
+        assert!(exec_op(&pool, &op, "t", None).await.is_err());
     }
 
     #[tokio::test]
@@ -1167,6 +1272,7 @@ mod tests {
             ]))
             .expect("parse"),
             "t",
+            None,
         )
         .await
         .expect("principal create");
@@ -1200,7 +1306,9 @@ mod tests {
             "proj-a",
         ]))
         .expect("parse");
-        let (grant, _) = exec_op(&pool, &scoped, "t").await.expect("scoped grant");
+        let (grant, _) = exec_op(&pool, &scoped, "t", None)
+            .await
+            .expect("scoped grant");
         let bearer = grant
             .get("bearer")
             .and_then(|v| v.as_str())
@@ -1222,7 +1330,7 @@ mod tests {
             "--instance",
         ]))
         .expect("parse");
-        assert!(exec_op(&pool, &admin, "t").await.is_err());
+        assert!(exec_op(&pool, &admin, "t", None).await.is_err());
     }
 
     #[tokio::test]
@@ -1327,5 +1435,58 @@ mod tests {
         assert!(format!("{err:#}").contains("is the runner running?"));
         let after: Vec<_> = std::fs::read_dir(guard.path()).expect("ls").collect();
         assert!(after.is_empty(), "client opened no database file");
+    }
+    #[tokio::test]
+    async fn reissue_takes_no_arguments() {
+        assert!(parse_op(&args(&["reissue"])).is_ok());
+        assert!(parse_op(&args(&["reissue", "extra"])).is_err());
+        assert!(parse_op(&args(&["reissue", "--instance"])).is_err());
+        let op = parse_op(&args(&["reissue"])).expect("parse");
+        assert_eq!(
+            op.to_json().get("op").and_then(|v| v.as_str()),
+            Some("reissue")
+        );
+        assert!(matches!(
+            Op::from_json(&op.to_json()).expect("round trip"),
+            Op::Reissue
+        ));
+    }
+
+    #[tokio::test]
+    async fn reissue_fails_closed_without_master_key() {
+        let (pool, _guard) = pool().await;
+        let op = parse_op(&args(&["reissue"])).expect("parse");
+        let err = exec_op(&pool, &op, "t", None).await.expect_err("no key");
+        assert!(format!("{err:#}").contains("master key"));
+    }
+
+    #[tokio::test]
+    // `ENV_LOCK` is a leaf test-only lock (never acquired under another
+    // lock), so holding it across the reissue awaits cannot deadlock; it
+    // just keeps a parallel `with_env` mutation out of this `from_env`.
+    #[allow(clippy::await_holding_lock)]
+    async fn reissue_reports_an_empty_store_with_key() {
+        // `exec_reissue` reads process config like the daemon boot, so hold
+        // the env lock like every other `Config::from_env` reader.
+        let _env = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (pool, _guard) = pool().await;
+        let op = parse_op(&args(&["reissue"])).expect("parse");
+        let key = crate::host::master_key::test_key();
+        let (report, mutated) = exec_op(&pool, &op, "t", Some(&key)).await.expect("reissue");
+        assert!(mutated);
+        assert_eq!(
+            report
+                .get("scoped_marked_revoking")
+                .and_then(|v| v.as_u64()),
+            Some(0)
+        );
+        assert_eq!(
+            report
+                .get("operator_tokens_dropped")
+                .and_then(|v| v.as_u64()),
+            Some(0)
+        );
     }
 }
