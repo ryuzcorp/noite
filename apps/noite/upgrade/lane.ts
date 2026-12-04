@@ -8,12 +8,25 @@ import type {
 } from "@playwright/test";
 import * as Schema from "effect/Schema";
 
-import {
-  E2E_EMAIL,
-  E2E_NAME,
-  addVirtualAuthenticator,
-  runnerCall,
-} from "../e2e/helpers";
+import { E2E_EMAIL, E2E_NAME, runnerCall } from "../e2e/helpers";
+
+/** Virtual WebAuthn device for the old lane's passkey signup. Upgrade-only:
+ * the old image's control UI requires a resident credential, the headless
+ * runner has no signup surface at all. */
+export const addVirtualAuthenticator = async (page: Page): Promise<void> => {
+  const session = await page.context().newCDPSession(page);
+  await session.send("WebAuthn.enable");
+  await session.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      automaticPresenceSimulation: true,
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      protocol: "ctap2",
+      transport: "usb",
+    },
+  });
+};
 
 /** POST a control JSON action with the page's session cookies and answer the
  * raw response. Playwright's request context sends no Origin or

@@ -66,9 +66,13 @@ test(
         );
 
         // No record exists for this name: the lookup fails, and the runner
-        // names the missing TXT record instead of a generic error.
+        // names the missing TXT record instead of a generic error. Some
+        // resolvers answer empty (missing record), others fail the lookup
+        // outright (no such name) — both are readable 400s.
         expect(verify.status).toBe(400);
-        expect(JSON.stringify(verify.body)).toMatch(/no TXT record/u);
+        expect(JSON.stringify(verify.body)).toMatch(
+          /no TXT record|DNS lookup failed/u
+        );
 
         // The failed verify leaves the claim pending, not verified.
         claims = await listDomains(request, appId);
