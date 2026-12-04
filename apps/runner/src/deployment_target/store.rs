@@ -273,6 +273,49 @@ pub async fn next_queued(
     .await
 }
 
+/// Every queued unit of driver work, oldest first: attempts still `queued`
+/// at exactly their target's `current_generation`, across all targets.
+/// Superseded rows (an older generation) are never returned, so a stale row
+/// can neither activate nor publish. Bounded FIFO: the driver takes at most
+/// `limit` per tick.
+pub async fn queued_attempts(
+    pool: &SqlitePool,
+    limit: usize,
+) -> sqlx::Result<Vec<TargetDeployment>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment d \
+         WHERE d.status = 'queued' \
+         AND d.generation = (SELECT current_generation FROM deployment_target WHERE id = d.target_id) \
+         ORDER BY d.created_at ASC, d.rowid ASC LIMIT ?"
+    )))
+    .bind(limit.max(1) as i64)
+    .fetch_all(pool)
+    .await
+}
+
+/// Supersede one attempt the driver claimed but lost: a newer generation won
+/// the target between the claim and the first stage, so the owned row must
+/// not stay in-flight. No generation check — the caller already observed the
+/// target move on. Only in-flight rows move; a terminal row is untouched.
+pub async fn supersede_claim(
+    pool: &SqlitePool,
+    target_id: &str,
+    deployment_id: &str,
+) -> sqlx::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE target_deployment SET status = 'superseded', updated_at = ? \
+         WHERE id = ? AND target_id = ? \
+         AND status IN ('queued','building','checking','staging','migrating','activating')",
+    )
+    .bind(now_iso())
+    .bind(deployment_id)
+    .bind(target_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
 /// What one [`advance_desired`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvanceOutcome {
@@ -1573,5 +1616,107 @@ mod tests {
             .expect("read")
             .expect("row");
         assert_eq!(row.status, TargetDeployStatus::Serving);
+    }
+
+    /// The driver's queue view is oldest-first across targets at the current
+    /// generation only: superseded rows never surface, and a claimed
+    /// (`Building`) row leaves the view so a second tick cannot double-drive.
+    #[tokio::test]
+    async fn queued_attempts_skips_superseded_and_claimed() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "queue").await;
+        let first = ensure_production_target(&pool, "queue")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            deployment_id: old_id,
+            ..
+        } = advance_desired(&pool, &first.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        assert_eq!(
+            queued_attempts(&pool, 10)
+                .await
+                .expect("read")
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            [old_id.as_str()]
+        );
+        // A newer SHA supersedes the old row: the driver sees only the new one.
+        let AdvanceOutcome::Advanced {
+            deployment_id: new_id,
+            generation: new_generation,
+        } = advance_desired(&pool, &first.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("newer SHA must allocate");
+        };
+        let visible = queued_attempts(&pool, 10).await.expect("read");
+        assert_eq!(
+            visible
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            [new_id.as_str()],
+            "the superseded row never drives"
+        );
+        // Claiming it (queued -> building) removes it from the driver's view.
+        assert_eq!(
+            transition(
+                &pool,
+                &first.id,
+                &new_id,
+                new_generation,
+                TargetDeployStatus::Building,
+                None,
+            )
+            .await
+            .expect("claim"),
+            TransitionOutcome::Applied
+        );
+        assert!(queued_attempts(&pool, 10).await.expect("read").is_empty());
+    }
+
+    /// The driver's lost-claim cleanup supersedes only in-flight rows: a
+    /// terminal row keeps its story.
+    #[tokio::test]
+    async fn supersede_claim_closes_in_flight_only() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "cleanup").await;
+        let target = ensure_production_target(&pool, "cleanup")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            deployment_id: in_flight,
+            ..
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance")
+        else {
+            panic!("must allocate");
+        };
+        assert!(supersede_claim(&pool, &target.id, &in_flight)
+            .await
+            .expect("close"));
+        assert_eq!(
+            get_deployment(&pool, &in_flight)
+                .await
+                .expect("read")
+                .expect("row")
+                .status,
+            TargetDeployStatus::Superseded
+        );
+        // A second call (or a terminal row) changes nothing.
+        assert!(!supersede_claim(&pool, &target.id, &in_flight)
+            .await
+            .expect("again"));
+        assert!(!supersede_claim(&pool, &target.id, "no-such-row")
+            .await
+            .expect("missing"));
     }
 }

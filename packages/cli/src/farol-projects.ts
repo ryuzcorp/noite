@@ -477,7 +477,9 @@ const deployStatus = Command.make(
   runV2Get((flags: { deployment: string; project: string }) =>
     deploymentPath(flags.project, flags.deployment)
   )
-).pipe(Command.withDescription("One production deployment's persisted status"));
+).pipe(
+  Command.withDescription("One target deployment attempt's persisted status")
+);
 
 const deployLog = Command.make(
   "deploy-log",
@@ -489,7 +491,7 @@ const deployLog = Command.make(
   runV2Get((flags: { deployment: string; project: string }) =>
     deploymentLogPath(flags.project, flags.deployment)
   )
-).pipe(Command.withDescription("One production deployment's stored build log"));
+).pipe(Command.withDescription("One target deployment attempt's outcome line"));
 
 const deploy = Command.make(
   "deploy",

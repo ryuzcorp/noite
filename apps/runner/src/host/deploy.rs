@@ -7,7 +7,10 @@ use anyhow::Context;
 
 use crate::config::{Config, Tenancy};
 use crate::db;
-use crate::deployment_target::TargetDeployStatus;
+use crate::deployment_target::{
+    get_deployment, get_target, queued_attempts, supersede_claim, transition, TargetDeployStatus,
+    TargetDeployment, TargetIntent, TargetKind, TransitionOutcome,
+};
 use crate::host::build_output;
 use crate::host::cancel::CANCELLED;
 use crate::host::credentials;
@@ -328,6 +331,318 @@ pub async fn snapshot_claimed(deploying: &Deploying) -> HashSet<String> {
         .clone()
 }
 
+/// Cadence of the v2 target-deployment driver: prompt enough that a queued
+/// trigger serves seconds after queueing (plus the build itself), cheap
+/// enough that an idle install notices nothing — one bounded SELECT per tick
+/// when nothing is queued.
+#[cfg_attr(test, allow(dead_code))] // wired by the main spawn; tests tick `drive_ready_targets_with` directly
+pub const TARGET_DRIVER_INTERVAL_SECS: u64 = 5;
+/// Queued attempts taken per driver tick, oldest first across all targets.
+const TARGET_DRIVER_BATCH: usize = 10;
+
+/// What one driver tick did. Returned (not just logged) so tests assert the
+/// outcome without reading process-global state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriveReport {
+    /// Queued rows examined this tick.
+    pub checked: usize,
+    /// Rows claimed and handed to the pipeline this tick.
+    pub driven: usize,
+}
+
+/// The v2 target-deployment driver (SPEC-V2 §3.2): queued `target_deployment`
+/// rows the trigger/reconcile paths advance are driven to activation here,
+/// reusing the legacy pipeline (`run_pipeline` under an adopted fence) —
+/// never a second pipeline. Exits with the process (shutdown flag), like
+/// the replay and CI workers.
+#[cfg_attr(test, allow(dead_code))] // wired by the main spawn; tests never run the forever loop
+pub async fn run_target_driver_forever(
+    pool: SqlitePool,
+    cfg: Config,
+    procs: ProcMap,
+    logs: LogState,
+    deploying: Deploying,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(TARGET_DRIVER_INTERVAL_SECS));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let report = drive_ready_targets(&pool, &cfg, &procs, &logs, &deploying).await;
+        if report.driven > 0 {
+            tracing::info!(
+                checked = report.checked,
+                driven = report.driven,
+                "target driver tick"
+            );
+        } else {
+            tracing::debug!(checked = report.checked, "target driver tick: idle");
+        }
+    }
+}
+
+/// One driver tick with the production pipeline: claim every drivable queued
+/// row and hand it to the legacy stages on its own task, so one build never
+/// blocks another target's claim.
+#[cfg_attr(test, allow(dead_code))] // tests inject the fake through `drive_ready_targets_with`
+pub async fn drive_ready_targets(
+    pool: &SqlitePool,
+    cfg: &Config,
+    procs: &ProcMap,
+    logs: &LogState,
+    deploying: &Deploying,
+) -> DriveReport {
+    drive_ready_targets_with(pool, cfg, procs, logs, deploying, Arc::new(LegacyPipeline)).await
+}
+
+/// One driver tick with an injected stage runner. Production passes
+/// [`LegacyPipeline`] (the real stages); tests pass a fake that walks the
+/// fence in memory where the real Cello would run.
+async fn drive_ready_targets_with(
+    pool: &SqlitePool,
+    cfg: &Config,
+    procs: &ProcMap,
+    logs: &LogState,
+    deploying: &Deploying,
+    executor: Arc<dyn AttemptExecutor>,
+) -> DriveReport {
+    let mut report = DriveReport::default();
+    let queued = match queued_attempts(pool, TARGET_DRIVER_BATCH).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "target driver: queued read failed");
+            return report;
+        }
+    };
+    // One task per prepared attempt, so a slow mirror check or S3 read for
+    // one target never blocks another's claim; the tick joins them because
+    // the heavy gate serializes builds anyway — a tick that returned while
+    // builds run would only re-scan rows that are already `Building` and
+    // therefore invisible to the next tick.
+    let mut joins = tokio::task::JoinSet::new();
+    for attempt in &queued {
+        report.checked += 1;
+        match prepare_attempt(pool, cfg, deploying, attempt).await {
+            Ok(Some(prepared)) => {
+                report.driven += 1;
+                let (pool, cfg, procs, logs) =
+                    (pool.clone(), cfg.clone(), procs.clone(), logs.clone());
+                let executor = executor.clone();
+                joins.spawn(async move {
+                    if let Err(e) = executor.execute(&pool, &cfg, &procs, &logs, prepared).await {
+                        tracing::error!(error = %format!("{e:#}"), "target driver: pipeline failed");
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "target driver: prepare failed");
+            }
+        }
+    }
+    while joins.join_next().await.is_some() {}
+    report
+}
+
+/// How one prepared attempt runs its stages. The production impl reuses the
+/// legacy pipeline; the test fake walks the generation fence in memory.
+#[async_trait::async_trait]
+trait AttemptExecutor: Send + Sync {
+    async fn execute(
+        &self,
+        pool: &SqlitePool,
+        cfg: &Config,
+        procs: &ProcMap,
+        logs: &LogState,
+        prepared: PreparedAttempt,
+    ) -> anyhow::Result<()>;
+}
+
+/// [`AttemptExecutor`] for production: the legacy pipeline under the adopted
+/// fence — build, checks, staged migrate, guarded activation, edge publish.
+#[cfg_attr(test, allow(dead_code))] // tests drive the fake; the pipeline runs in prod and e2e lanes
+struct LegacyPipeline;
+
+#[async_trait::async_trait]
+impl AttemptExecutor for LegacyPipeline {
+    async fn execute(
+        &self,
+        pool: &SqlitePool,
+        cfg: &Config,
+        procs: &ProcMap,
+        logs: &LogState,
+        prepared: PreparedAttempt,
+    ) -> anyhow::Result<()> {
+        run_pipeline(
+            pool,
+            cfg,
+            procs,
+            logs,
+            prepared.app,
+            prepared.target,
+            &prepared.object_key,
+            Some(&prepared.sha),
+            prepared.trigger,
+            None,
+            None,
+            prepared.claim,
+            EnterMode::Adopted(prepared.fence),
+        )
+        .await;
+        Ok(())
+    }
+}
+
+/// One claimed attempt ready for the pipeline: the app, where it lands, the
+/// proven bundle key, and the exact fence the stages run under.
+#[cfg_attr(test, allow(dead_code))] // the fake reads sha/trigger/fence; the pipeline reads the rest
+struct PreparedAttempt {
+    app: App,
+    target: DeployTarget,
+    object_key: String,
+    sha: String,
+    trigger: DeployTrigger,
+    claim: AppClaim,
+    fence: super::target_fence::TargetFence,
+}
+
+/// Claim one queued attempt for this tick, or return `None` (the row stays
+/// queued for a later tick or never drives):
+/// - the row is still `queued` at its target's `current_generation`
+///   (superseded rows never drive — a stale row can neither activate nor
+///   publish);
+/// - the app exists and is not stopped;
+/// - the target maps to a legacy lane (production, or a preview with a live
+///   environment row — a preview target without one belongs to the preview
+///   slice, not this driver);
+/// - the mirror holds the SHA's tip bundle (a body SHA the mirror does not
+///   hold is never deployed);
+/// - the app claim and the exact-row (`queued` → `building`, fenced) claim
+///   both succeed, and the generation still matches afterwards (a newer
+///   generation winning in between supersedes the owned row instead of
+///   running it stale).
+async fn prepare_attempt(
+    pool: &SqlitePool,
+    cfg: &Config,
+    deploying: &Deploying,
+    attempt: &TargetDeployment,
+) -> anyhow::Result<Option<PreparedAttempt>> {
+    let Some(target_row) = get_target(pool, &attempt.target_id).await? else {
+        return Ok(None);
+    };
+    if target_row.current_generation != attempt.generation {
+        return Ok(None);
+    }
+    let Some(row) = get_deployment(pool, &attempt.id).await? else {
+        return Ok(None);
+    };
+    if row.status != TargetDeployStatus::Queued || row.generation != target_row.current_generation {
+        return Ok(None);
+    }
+    let Some(app) = db::get_app(pool, &target_row.app_id).await? else {
+        return Ok(None);
+    };
+    if app.is_stopped() {
+        return Ok(None);
+    }
+    // Branch mapping from the target's source ref: production follows
+    // `refs/heads/main` (the legacy production ref), previews their branch.
+    let (target, git_ref) = match target_row.kind {
+        TargetKind::Production => (DeployTarget::Production, "refs/heads/main".to_string()),
+        TargetKind::Preview => {
+            let Some(env) =
+                db::get_environment_by_ref(pool, &app.id, &target_row.source_ref).await?
+            else {
+                return Ok(None);
+            };
+            let git_ref = env.git_ref.clone();
+            (DeployTarget::Environment(Box::new(env)), git_ref)
+        }
+    };
+    let trigger = match row.intent {
+        TargetIntent::Rollback => DeployTrigger::Rollback,
+        TargetIntent::Deploy | TargetIntent::Resume => DeployTrigger::Explicit,
+    };
+    // The tip must be mirrored first: only a bundle the store holds under
+    // this ref may drive. Anything else leaves the row queued — the next
+    // tick retries once the push/GHA mirror lands it.
+    let Some(object_key) = resolve_bundle_object_key(cfg, &app.slug, &git_ref, &row.sha).await
+    else {
+        return Ok(None);
+    };
+    // One deploy per app at a time; a busy app keeps its queued row for the
+    // next tick instead of failing it.
+    let Some(claim) = claim_owned(deploying, &app.id).await else {
+        return Ok(None);
+    };
+    // Claim the exact row under its generation: a concurrent advance that
+    // queued a newer SHA refuses here, and the row stays queued (it is
+    // superseded by the advance itself) instead of forking a second attempt.
+    match transition(
+        pool,
+        &target_row.id,
+        &row.id,
+        row.generation,
+        TargetDeployStatus::Building,
+        None,
+    )
+    .await?
+    {
+        TransitionOutcome::Applied => {}
+        TransitionOutcome::RefusedStale { .. } | TransitionOutcome::RefusedState { .. } => {
+            return Ok(None);
+        }
+    }
+    // A newer generation winning between the read and the claim must not run
+    // stale: supersede the owned row and leave the winner to its own tick.
+    let latest = get_target(pool, &target_row.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("target {} vanished mid-claim", target_row.id))?;
+    if latest.current_generation != row.generation {
+        let _ = supersede_claim(pool, &target_row.id, &row.id).await;
+        return Ok(None);
+    }
+    Ok(Some(PreparedAttempt {
+        app,
+        target,
+        object_key,
+        sha: row.sha.clone(),
+        trigger,
+        claim,
+        fence: super::target_fence::TargetFence {
+            target_id: target_row.id.clone(),
+            deployment_id: row.id.clone(),
+            generation: row.generation,
+        },
+    }))
+}
+
+/// Prove the mirror holds this SHA's tip bundle before the driver spends a
+/// heavy slot: the exact S3 key the push path lays (`git/<slug>/<ref>/…`)
+/// must be present. `None` leaves the row queued — a store outage and a
+/// missing bundle both retry on a later tick, never fail the attempt.
+async fn resolve_bundle_object_key(
+    cfg: &Config,
+    slug: &str,
+    git_ref: &str,
+    sha: &str,
+) -> Option<String> {
+    let key = format!("git/{slug}/{git_ref}/{sha}.bundle");
+    let prefix = format!("git/{slug}/{git_ref}/");
+    let listing = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix)
+        .await
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&listing).ok()?;
+    let contents = value.get("Contents")?.as_array()?;
+    contents
+        .iter()
+        .any(|obj| obj.get("Key").and_then(|k| k.as_str()) == Some(key.as_str()))
+        .then_some(key)
+}
+
 /// Why a deploy runs. A tip deploy is deduped against the sha already live
 /// (the push fast-path and the reconcile poll can both fire for one push); an
 /// explicit one (redeploy, branch deploy) always builds, so redeploying the
@@ -430,7 +745,7 @@ pub async fn deploy_app(
         }
         None => claim_owned(deploying, &app.id).await,
     };
-    let Some(_claim) = claimed else {
+    let Some(claim) = claimed else {
         // The caller may be waiting on that pre-created row: close it, or it
         // sits "building" until the stuck-deploy sweep. A row the operator
         // already stopped keeps the stop as its story.
@@ -478,6 +793,57 @@ pub async fn deploy_app(
         tracing::info!(slug = %app.slug, "deploy skip (cancelled while queued)");
         return;
     }
+    run_pipeline(
+        pool,
+        cfg,
+        procs,
+        logs,
+        app,
+        target,
+        object_key,
+        tip_sha,
+        trigger,
+        deploy_id,
+        early_cancel,
+        claim,
+        EnterMode::Auto,
+    )
+    .await;
+}
+
+/// How a pipeline run enters the generation fence. The legacy paths advance
+/// (or adopt) through `target_fence::enter`; the v2 driver adopts the exact
+/// queued row it claimed, so a concurrent advance can never resurrect a
+/// superseded SHA under it.
+enum EnterMode {
+    /// Advance the desired SHA (coalescing onto an in-flight row, refusing
+    /// the pinned tip), exactly as before.
+    Auto,
+    /// Drive this already-claimed attempt: no advance, no coalesce, no
+    /// second row — the stages run under the adopted fence.
+    Adopted(super::target_fence::TargetFence),
+}
+
+/// The deploy pipeline after the app claim: wake, legacy row, progress,
+/// fence entry, stages, failure record, cache prune. Shared by the legacy
+/// entry points (tip, explicit, rollback) and the v2 target driver — one
+/// pipeline, two ways to enter the fence.
+#[allow(clippy::too_many_arguments)] // shared deps threaded by reference; a context struct would only obfuscate the call sites
+async fn run_pipeline(
+    pool: &SqlitePool,
+    cfg: &Config,
+    procs: &ProcMap,
+    logs: &LogState,
+    app: App,
+    target: DeployTarget,
+    object_key: &str,
+    tip_sha: Option<&str>,
+    trigger: DeployTrigger,
+    deploy_id: Option<&str>,
+    early_cancel: Option<crate::host::cancel::CancelHandle>,
+    _claim: AppClaim,
+    enter: EnterMode,
+) {
     // A deploy is activity (SPEC, Scale to zero): wake an asleep app — or
     // preview environment — so the reconcile loop spawns the fleet this
     // release lands in.
@@ -534,38 +900,21 @@ pub async fn deploy_app(
         id: deploy_id.clone(),
         step: "fetch",
     };
+    let run = run_entered(
+        pool,
+        cfg,
+        procs,
+        logs,
+        &app,
+        &target,
+        object_key,
+        &mut progress,
+        trigger,
+        enter,
+    );
     let result = match &cancel {
-        Some(token) => {
-            crate::host::cancel::with(
-                token.clone(),
-                deploy_inner(
-                    pool,
-                    cfg,
-                    procs,
-                    logs,
-                    &app,
-                    &target,
-                    object_key,
-                    &mut progress,
-                    trigger,
-                ),
-            )
-            .await
-        }
-        None => {
-            deploy_inner(
-                pool,
-                cfg,
-                procs,
-                logs,
-                &app,
-                &target,
-                object_key,
-                &mut progress,
-                trigger,
-            )
-            .await
-        }
+        Some(token) => crate::host::cancel::with(token.clone(), run).await,
+        None => run.await,
     };
     if let Err(e) = &result {
         let fleet = fleet_label(&app, &target);
@@ -826,12 +1175,13 @@ fn convert_failure_detail(message: &str) -> String {
     format!("{CF_CONFIG}: {}", detail.trim())
 }
 
-/// Run one deploy under the generation fence: enter the target attempt,
-/// drive the stages, and flip the route only through the guarded activation.
-/// A stale completion never routes; a duplicate tip returns success without
-/// rebuilding; a pinned tip refuses with an operator-actionable error.
+/// Run one deploy under the generation fence: enter the target attempt (or
+/// drive the adopted one), run the stages, and flip the route only through
+/// the guarded activation. A stale completion never routes; a duplicate tip
+/// returns success without rebuilding; a pinned tip refuses with an
+/// operator-actionable error.
 #[allow(clippy::too_many_arguments)] // same shared deps as deploy_app; a context struct would only obscure this one call site
-async fn deploy_inner(
+async fn run_entered(
     pool: &SqlitePool,
     cfg: &Config,
     procs: &ProcMap,
@@ -841,38 +1191,43 @@ async fn deploy_inner(
     object_key: &str,
     progress: &mut Progress<'_>,
     trigger: DeployTrigger,
+    enter: EnterMode,
 ) -> anyhow::Result<()> {
-    let commit_sha = progress
-        .sha
-        .clone()
-        .or_else(|| {
-            let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
-            re.captures(object_key)
-                .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
-        })
-        .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"))?;
-    progress.sha = Some(commit_sha.clone());
-    let entered = super::target_fence::enter(pool, app, target, &commit_sha, trigger)
-        .await
-        .map_err(|e| anyhow::anyhow!("target fence enter failed: {e:#}"))?;
-    let fence =
-        match entered {
-            super::target_fence::FenceEnter::Proceed(fence) => fence,
-            super::target_fence::FenceEnter::SkipSameSha => {
-                tracing::info!(
-                    slug = %fleet_label(app, target),
-                    sha = %&commit_sha[..12.min(commit_sha.len())],
-                    "deploy skip (same sha already in flight)",
+    let fence = match enter {
+        EnterMode::Adopted(fence) => fence,
+        EnterMode::Auto => {
+            let commit_sha = progress
+                .sha
+                .clone()
+                .or_else(|| {
+                    let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
+                    re.captures(object_key)
+                        .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
+                })
+                .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"))?;
+            progress.sha = Some(commit_sha.clone());
+            let entered = super::target_fence::enter(pool, app, target, &commit_sha, trigger)
+                .await
+                .map_err(|e| anyhow::anyhow!("target fence enter failed: {e:#}"))?;
+            match entered {
+                super::target_fence::FenceEnter::Proceed(fence) => fence,
+                super::target_fence::FenceEnter::SkipSameSha => {
+                    tracing::info!(
+                        slug = %fleet_label(app, target),
+                        sha = %&commit_sha[..12.min(commit_sha.len())],
+                        "deploy skip (same sha already in flight)",
+                    );
+                    return Ok(());
+                }
+                super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
+                    anyhow::bail!(
+                    "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
+                    pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
                 );
-                return Ok(());
+                }
             }
-            super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
-                anyhow::bail!(
-                "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
-                pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
-            );
-            }
-        };
+        }
+    };
     let result = deploy_inner_stages(
         pool, cfg, procs, logs, app, target, object_key, progress, trigger, &fence,
     )
@@ -6463,5 +6818,366 @@ mod tests {
             "{err}"
         );
         assert!(keys.is_empty(), "no partial snapshot left behind: {keys:?}");
+    }
+
+    /// The v2 driver, standing in where the real Cello would run: a fake
+    /// [`AttemptExecutor`] that walks the generation fence exactly like the
+    /// legacy stages do (Checking → Staging → Migrating → Activating, then
+    /// the guarded activation), so trigger → queued → driven → serving is
+    /// deterministic without a fleet.
+    mod driver {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        use super::super::{
+            drive_ready_targets_with, resolve_bundle_object_key, AttemptExecutor, DeployTrigger,
+            DriveReport, LogState, PreparedAttempt, ProcMap,
+        };
+        use crate::api::tests::Harness;
+        use crate::deployment_target::{
+            advance_desired, ensure_production_target, get_deployment, get_target, transition,
+            try_activate, AdvanceOutcome, TargetDeployStatus, TargetIntent, TransitionOutcome,
+        };
+
+        const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        #[derive(Debug, Default)]
+        struct FakeExecutor {
+            walked: Mutex<Vec<(String, DeployTrigger)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AttemptExecutor for FakeExecutor {
+            async fn execute(
+                &self,
+                pool: &sqlx::SqlitePool,
+                _cfg: &crate::config::Config,
+                _procs: &ProcMap,
+                _logs: &LogState,
+                prepared: PreparedAttempt,
+            ) -> anyhow::Result<()> {
+                // The prepared row is already `Building` (the claim); walk it
+                // through the remaining stages exactly as the legacy pipeline
+                // would, then flip the route through the guarded activation.
+                let fence = &prepared.fence;
+                for next in [
+                    TargetDeployStatus::Checking,
+                    TargetDeployStatus::Staging,
+                    TargetDeployStatus::Migrating,
+                ] {
+                    let outcome = transition(
+                        pool,
+                        &fence.target_id,
+                        &fence.deployment_id,
+                        fence.generation,
+                        next,
+                        None,
+                    )
+                    .await?;
+                    assert_eq!(outcome, TransitionOutcome::Applied, "{next:?} must apply");
+                }
+                assert_eq!(
+                    transition(
+                        pool,
+                        &fence.target_id,
+                        &fence.deployment_id,
+                        fence.generation,
+                        TargetDeployStatus::Activating,
+                        None,
+                    )
+                    .await?,
+                    TransitionOutcome::Applied
+                );
+                assert!(
+                    try_activate(
+                        pool,
+                        &fence.target_id,
+                        &fence.deployment_id,
+                        fence.generation
+                    )
+                    .await?
+                    .is_applied(),
+                    "the current generation activates"
+                );
+                self.walked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((prepared.sha.clone(), prepared.trigger));
+                Ok(())
+            }
+        }
+
+        /// A harness whose S3 is the stateful stub, so tests lay tip bundles
+        /// exactly where the push path would (`git/<slug>/<ref>/<sha>.bundle`).
+        async fn driver_harness() -> (Harness, Arc<Mutex<BTreeMap<String, String>>>) {
+            let (endpoint, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+            let harness = Harness::with_config(|cfg| {
+                cfg.s3_endpoint = endpoint.clone();
+                cfg.s3_public_endpoint = endpoint;
+            })
+            .await;
+            crate::deployment_target::store::apply_schema(&harness.state.pool)
+                .await
+                .expect("targets schema");
+            (harness, objects)
+        }
+
+        fn bundle_key(slug: &str, git_ref: &str, sha: &str) -> String {
+            format!("git/{slug}/{git_ref}/{sha}.bundle")
+        }
+
+        /// Trigger → queued → driven → serving: the driver claims the queued
+        /// row, proves the mirror holds the bundle, and walks it to the
+        /// serving pointer through the guarded writers.
+        #[tokio::test]
+        async fn driver_drives_queued_attempt_to_serving() {
+            let (harness, objects) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("driven").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced {
+                generation,
+                deployment_id,
+            } = advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                .await
+                .expect("advance")
+            else {
+                panic!("first advance must allocate");
+            };
+            objects.lock().unwrap().insert(
+                bundle_key(&app.slug, "refs/heads/main", SHA_A),
+                "bundle-bytes".to_string(),
+            );
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 1
+                }
+            );
+            assert_eq!(
+                *executor.walked.lock().unwrap(),
+                vec![(SHA_A.to_string(), DeployTrigger::Explicit)]
+            );
+            let row = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.status, TargetDeployStatus::Serving);
+            assert_eq!(row.generation, generation);
+            let target = get_target(pool, &target.id)
+                .await
+                .expect("read")
+                .expect("target");
+            assert_eq!(target.serving_sha.as_deref(), Some(SHA_A));
+            assert_eq!(
+                target.serving_deployment_id.as_deref(),
+                Some(deployment_id.as_str())
+            );
+        }
+
+        /// The mirror gate: a SHA the mirror does not hold leaves its row
+        /// queued — the driver never deploys a body SHA the mirror lacks,
+        /// and a store outage retries instead of failing the attempt.
+        #[tokio::test]
+        async fn driver_leaves_unmirrored_rows_queued() {
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("unmirrored").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            // No bundle in the stub: nothing drives, the row stays queued.
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 0
+                }
+            );
+            assert!(executor.walked.lock().unwrap().is_empty());
+            let row = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.status, TargetDeployStatus::Queued);
+            // A store outage also retries: an unreachable endpoint resolves to
+            // no bundle, never to a failure.
+            let mut offline = (*harness.state.config).clone();
+            offline.s3_endpoint = "http://127.0.0.1:1".to_string();
+            assert_eq!(
+                resolve_bundle_object_key(&offline, &app.slug, "refs/heads/main", SHA_A).await,
+                None
+            );
+        }
+
+        /// A superseded row never drives: after a newer SHA advances, only
+        /// the current generation's row is prepared, and the stale row is
+        /// never handed to the pipeline.
+        #[tokio::test]
+        async fn driver_never_drives_superseded_rows() {
+            let (harness, objects) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("superseded").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced {
+                deployment_id: old_id,
+                ..
+            } = advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                .await
+                .expect("advance aaa")
+            else {
+                panic!("must allocate");
+            };
+            let AdvanceOutcome::Advanced {
+                deployment_id: new_id,
+                ..
+            } = advance_desired(pool, &target.id, SHA_B, TargetIntent::Deploy)
+                .await
+                .expect("advance bbb")
+            else {
+                panic!("newer SHA must allocate");
+            };
+            objects.lock().unwrap().insert(
+                bundle_key(&app.slug, "refs/heads/main", SHA_B),
+                "bundle-bytes".to_string(),
+            );
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 1
+                }
+            );
+            assert_eq!(
+                *executor.walked.lock().unwrap(),
+                vec![(SHA_B.to_string(), DeployTrigger::Explicit)]
+            );
+            assert_eq!(
+                get_deployment(pool, &old_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Superseded
+            );
+            assert_eq!(
+                get_deployment(pool, &new_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Serving
+            );
+        }
+
+        /// A rollback attempt keeps its intent into the pipeline: the driver
+        /// claims the production lane for operator authority, and the pin
+        /// the rollback recorded beforehand is untouched by the drive.
+        #[tokio::test]
+        async fn rollback_attempt_claims_the_production_lane() {
+            use crate::deployment_target::record_pin;
+            use crate::deployment_target::status::PinReason;
+
+            let (harness, objects) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("rollback").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            record_pin(pool, &target.id, PinReason::Rollback, SHA_A)
+                .await
+                .expect("pin the rejected tip");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, SHA_B, TargetIntent::Rollback)
+                    .await
+                    .expect("advance rollback")
+            else {
+                panic!("must allocate");
+            };
+            objects.lock().unwrap().insert(
+                bundle_key(&app.slug, "refs/heads/main", SHA_B),
+                "bundle-bytes".to_string(),
+            );
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 1
+                }
+            );
+            assert_eq!(
+                *executor.walked.lock().unwrap(),
+                vec![(SHA_B.to_string(), DeployTrigger::Rollback)]
+            );
+            // The pin survives the drive: reconciliation still cannot redeploy
+            // the rejected tip while the rollback serves.
+            let target = get_target(pool, &target.id)
+                .await
+                .expect("read")
+                .expect("target");
+            assert_eq!(target.pinned_sha.as_deref(), Some(SHA_A));
+            assert_eq!(target.serving_sha.as_deref(), Some(SHA_B));
+            assert_eq!(
+                get_deployment(pool, &deployment_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Serving
+            );
+        }
     }
 }

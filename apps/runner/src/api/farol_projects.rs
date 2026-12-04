@@ -3,19 +3,18 @@
 //! Four read-only routes over the projects already stored in runner SQLite:
 //! `GET /v2/projects`, `GET /v2/projects/{project_id}`,
 //! `GET /v2/projects/{project_id}/deployments/{deployment_id}` and the same
-//! deployment's `/log`. Every read needs `Scope::ProjectRead` on the project;
-//! the deployment reads additionally pin the row to the production target
-//! (`deploy.environment_id IS NULL` — production currently has no
-//! `target_id`, and preview deployments are never widened into this
-//! surface).
+//! attempt's `/log`. Every read needs `Scope::ProjectRead` on the project;
+//! the attempt reads additionally pin the row to the project
+//! (`target.app_id`): a missing row and a row owned by another project both
+//! read as 404, so one project can never observe another's attempts.
 //!
 //! The same typed reads back the MCP tools (`list_projects`, `get_project`,
 //! `deploy_status`, `deploy_log`): the REST handlers below are thin adapters
 //! over the shared callbacks, so HTTP and MCP cannot disagree. Payloads are
 //! dedicated DTOs, never raw [`crate::models::App`]: the list query projects
 //! only DTO columns (no fleet buckets, git prefixes, keys, import sources,
-//! or deployed configs), and nothing invents a desired SHA. Status fields
-//! report the actual persisted lifecycle (`AppStatus` / `DeployStatus`).
+//! or deployed configs), and nothing invents a desired SHA. Attempt fields
+//! report the actual persisted target lifecycle (`TargetDeployStatus`).
 //!
 //! Scope is verified before any existence lookup: a grant that cannot read
 //! a project gets 403 whether or not the row exists, so scope failures are
@@ -34,8 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Resource, Scope};
-use crate::db;
-use crate::models::{AppStatus, Deploy, DesiredState};
+use crate::models::{AppStatus, DesiredState};
 use crate::AppState;
 
 /// Default page size for `GET /v2/projects`.
@@ -91,53 +89,21 @@ pub struct Project {
     pub updated_at: String,
 }
 
-/// One production deployment attempt: the actual persisted row, without its
-/// build log (served by the `/log` read).
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Deployment {
-    /// Deploy row id.
-    pub id: String,
-    /// Owning project id.
-    pub project_id: String,
-    /// Built commit SHA, if the row recorded one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha: Option<String>,
-    /// Persisted lifecycle (`DeployStatus`: `queued`, `building`,
-    /// `deploying`, `success`, `failed`, `cancelled`, `stalled`).
-    pub status: String,
-    /// Why the run exists (`DeployIntent`: `deploy`, `rollback`,
-    /// `redeploy`, `branch`).
-    pub intent: String,
-    /// Who asked for the run, when a caller could say (a profile key's
-    /// label, or the branch ref for a branch deploy); `None` is the
-    /// automatic push/tip pipeline.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub actor: Option<String>,
-    /// One-line close reason of a terminal run (the row's own `ERROR:`
-    /// line); `None` on success and while in flight.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    /// Row creation time (ISO-8601 UTC); with `updated_at`, the run's
-    /// duration once terminal (terminal rows are never rewritten).
-    pub created_at: String,
-    /// Last row update (ISO-8601 UTC).
-    pub updated_at: String,
-}
-
-/// A production deployment's full build log. Finished deploys never change,
-/// so callers may cache this by deployment id.
+/// One unified-target deployment attempt's outcome line. Finished attempts
+/// never change, so callers may cache this by attempt id. The text is the
+/// attempt's own one-line close reason (`ERROR: …`); attempts still in
+/// flight or closed without one read an empty log.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentLog {
     /// Owning project id.
     pub project_id: String,
-    /// Deploy row id.
+    /// Attempt row id.
     pub deployment_id: String,
     /// Persisted lifecycle at read time (same vocabulary as
-    /// [`Deployment::status`]).
+    /// [`TargetAttempt::status`]).
     pub status: String,
-    /// Complete stored build log text.
+    /// The attempt's close reason as an `ERROR:` line, or empty.
     pub log: String,
 }
 
@@ -325,7 +291,6 @@ pub fn router() -> Router<AppState> {
     components(schemas(
         Project,
         ProjectPage,
-        Deployment,
         DeploymentLog,
         TargetAttempt,
         TriggerDeploymentBody,
@@ -379,23 +344,23 @@ pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<
     Ok(project_from_row(&project_lookup(&state.pool, id).await?))
 }
 
-/// MCP/HTTP shared read: one production deployment's persisted status.
-/// Preview deployments 404 here — this surface never widens past the
-/// production target.
+/// MCP/HTTP shared read: one target deployment attempt's persisted status.
+/// The row is pinned to the project through its target: an unknown id and
+/// an attempt owned by another project both read as not found.
 pub async fn deployment_status(
     state: &AppState,
     access: &Access,
     project: &str,
     deployment: &str,
-) -> Result<Deployment, ApiError> {
+) -> Result<TargetAttempt, ApiError> {
     let project = project.trim();
     require_project_read(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
-    let row = production_deployment_lookup(&state.pool, &app.id, deployment).await?;
-    Ok(deployment_from_row(&row))
+    target_attempt_lookup(&state.pool, &app.id, deployment).await
 }
 
-/// MCP/HTTP shared read: one production deployment's stored build log.
+/// MCP/HTTP shared read: one target deployment attempt's outcome line —
+/// the attempt's own close reason, or empty while in flight.
 pub async fn deployment_log(
     state: &AppState,
     access: &Access,
@@ -405,12 +370,15 @@ pub async fn deployment_log(
     let project = project.trim();
     require_project_read(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
-    let row = production_deployment_lookup(&state.pool, &app.id, deployment).await?;
+    let attempt = target_attempt_lookup(&state.pool, &app.id, deployment).await?;
     Ok(DeploymentLog {
-        project_id: row.app_id.clone(),
-        deployment_id: row.id.clone(),
-        status: row.status.as_str().to_string(),
-        log: row.log.clone(),
+        project_id: attempt.project_id,
+        deployment_id: attempt.id,
+        status: attempt.status,
+        log: attempt
+            .error
+            .map(|error| format!("ERROR: {error}\n"))
+            .unwrap_or_default(),
     })
 }
 
@@ -794,19 +762,28 @@ async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<ProjectRow,
     row.ok_or_else(|| ApiError::not_found("project not found"))
 }
 
-/// Load one deployment of a project, pinned to the production target: a
-/// missing row, a row owned by another project, and a preview-environment
-/// row all read as not found.
-async fn production_deployment_lookup(
+/// Load one target deployment attempt of a project: a missing row and a row
+/// owned by another project both read as not found. Previews read here too
+/// — ownership is the project, never the target kind.
+async fn target_attempt_lookup(
     pool: &sqlx::SqlitePool,
     project_id: &str,
     deployment_id: &str,
-) -> Result<Deploy, ApiError> {
-    match db::get_deploy(pool, project_id, deployment_id.trim()).await {
-        Ok(Some(row)) if row.environment_id.is_none() => Ok(row),
-        Ok(_) => Err(ApiError::not_found("deployment not found")),
-        Err(e) => Err(internal(e)),
+) -> Result<TargetAttempt, ApiError> {
+    let row = crate::deployment_target::get_deployment(pool, deployment_id.trim())
+        .await
+        .map_err(internal)?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found("deployment not found"));
+    };
+    let target = crate::deployment_target::get_target(pool, &row.target_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("deployment not found"))?;
+    if target.app_id != project_id {
+        return Err(ApiError::not_found("deployment not found"));
     }
+    Ok(attempt_from_row(project_id, &target.source_ref, &row))
 }
 
 fn require_instance_read(access: &Access) -> Result<(), ApiError> {
@@ -872,20 +849,6 @@ fn project_from_row(row: &ProjectRow) -> Project {
     }
 }
 
-fn deployment_from_row(row: &Deploy) -> Deployment {
-    Deployment {
-        id: row.id.clone(),
-        project_id: row.app_id.clone(),
-        sha: row.sha.clone(),
-        status: row.status.as_str().to_string(),
-        intent: row.intent.as_str().to_string(),
-        actor: row.actor.clone(),
-        error: row.error.clone(),
-        created_at: row.created_at.clone(),
-        updated_at: row.updated_at.clone(),
-    }
-}
-
 /// Datastore failure mapped for the client: the chain stays in the runner
 /// log (with the query context), the body stays a generic 500.
 fn internal(e: sqlx::Error) -> ApiError {
@@ -928,16 +891,16 @@ async fn get_project_handler(
     path = "/v2/projects/{project_id}/deployments/{deployment_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
-        ("deployment_id" = String, Path, description = "Production deployment id")
+        ("deployment_id" = String, Path, description = "Target deployment attempt id")
     ),
-    responses((status = 200, description = "The production deployment", body = Deployment)),
+    responses((status = 200, description = "The target deployment attempt", body = TargetAttempt)),
     security(("grant" = []))
 )]
 async fn deployment_status_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path((project_id, deployment_id)): Path<(String, String)>,
-) -> Result<Json<Deployment>, ApiError> {
+) -> Result<Json<TargetAttempt>, ApiError> {
     deployment_status(&state, &access, &project_id, &deployment_id)
         .await
         .map(Json)
@@ -948,9 +911,9 @@ async fn deployment_status_handler(
     path = "/v2/projects/{project_id}/deployments/{deployment_id}/log",
     params(
         ("project_id" = String, Path, description = "Project id"),
-        ("deployment_id" = String, Path, description = "Production deployment id")
+        ("deployment_id" = String, Path, description = "Target deployment attempt id")
     ),
-    responses((status = 200, description = "The production deployment's build log", body = DeploymentLog)),
+    responses((status = 200, description = "The target attempt's outcome line", body = DeploymentLog)),
     security(("grant" = []))
 )]
 async fn deployment_log_handler(
@@ -1024,7 +987,8 @@ mod tests {
     use crate::api::tests::Harness;
     use crate::authority::grants::{self, NewGrant};
     use crate::authority::{self};
-    use crate::models::{new_id, DeployIntent, DeployStatus};
+    use crate::db;
+    use crate::models::{new_id, DeployStatus};
 
     /// A real grant minted in runner SQLite, authenticated back to an
     /// [`Access`] exactly as the bearer middleware resolves it.
@@ -1367,93 +1331,140 @@ mod tests {
         };
         let parked_value = serde_json::to_value(project_from_row(&parked)).expect("serializes");
         assert!(parked_value.get("servingSha").is_none());
-        let deployment_value = serde_json::to_value(deployment_from_row(&Deploy {
-            id: "d".into(),
-            app_id: "p".into(),
-            environment_id: None,
-            sha: Some("abc1234".into()),
-            status: DeployStatus::Success,
-            intent: DeployIntent::Deploy,
-            actor: None,
-            log: "full log stays on the /log read".into(),
-            error: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        }))
+        let attempt_value = serde_json::to_value(attempt_from_row(
+            "p",
+            "production",
+            &crate::deployment_target::TargetDeployment {
+                id: "d".into(),
+                target_id: "t".into(),
+                generation: 3,
+                sha: "abc1234".into(),
+                intent: crate::deployment_target::TargetIntent::Deploy,
+                status: crate::deployment_target::TargetDeployStatus::Building,
+                error: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+        ))
         .expect("serializes");
+        for present in [
+            "id",
+            "projectId",
+            "targetId",
+            "sourceRef",
+            "generation",
+            "sha",
+            "intent",
+            "status",
+            "createdAt",
+            "updatedAt",
+        ] {
+            assert!(attempt_value.get(present).is_some(), "{present} is served");
+        }
         assert!(
-            deployment_value.get("log").is_none(),
-            "log stays on the /log read"
+            attempt_value.get("log").is_none(),
+            "the outcome line stays on the /log read"
+        );
+        assert!(
+            attempt_value.get("error").is_none(),
+            "a clean attempt carries no error field"
         );
         assert_eq!(
-            deployment_value.get("status").and_then(|v| v.as_str()),
-            Some("success")
+            attempt_value.get("status").and_then(|v| v.as_str()),
+            Some("building")
         );
     }
 
     #[tokio::test]
-    async fn deployment_reads_stay_production_scoped() {
+    async fn deployment_reads_follow_target_rows() {
+        use crate::deployment_target::{
+            ensure_preview_target, get_deployment, transition, TargetDeployStatus, TargetIntent,
+        };
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
         let app = seed_app(pool, "scoped", 30060).await;
         let other = seed_app(pool, "other", 30062).await;
-        let upsert = db::upsert_deploy(
+        // Queue one production attempt through the trigger path, like an
+        // operator would: the status/log arms must read that row back.
+        let deployer = deploy_access(pool).await;
+        let queued = trigger_deployment(&harness.state, &deployer, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("trigger");
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let status = deployment_status(&harness.state, &reader, &app.id, &queued.id)
+            .await
+            .expect("own attempt reads");
+        assert_eq!(status.sha, SHA_A);
+        assert_eq!(status.status, "queued");
+        assert_eq!(status.source_ref, "production");
+        assert_eq!(status.project_id, app.id);
+        // Still queued: no close reason, so the outcome line is empty.
+        let log = deployment_log(&harness.state, &reader, &app.id, &queued.id)
+            .await
+            .expect("own outcome line reads");
+        assert_eq!(log.status, "queued");
+        assert!(log.log.is_empty());
+        // Fail it through the guarded writer: the /log read carries the
+        // attempt's own close reason.
+        transition(
             pool,
+            &queued.target_id,
+            &queued.id,
+            queued.generation,
+            TargetDeployStatus::Building,
             None,
-            &app.id,
-            None,
-            DeployStatus::Building,
-            Some("abc1234"),
-            "building app\n",
         )
         .await
-        .expect("seed production deploy");
-        let access = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
-        // Visible under its own project, with the stored log on the /log shape.
-        let status = deployment_status(&harness.state, &access, &app.id, &upsert.id)
+        .expect("building");
+        transition(
+            pool,
+            &queued.target_id,
+            &queued.id,
+            queued.generation,
+            TargetDeployStatus::Failed,
+            Some("build boom"),
+        )
+        .await
+        .expect("failed");
+        let failed = get_deployment(pool, &queued.id)
             .await
-            .expect("own production deploy");
-        assert_eq!(status.sha.as_deref(), Some("abc1234"));
-        assert_eq!(status.status, "building");
-        let log = deployment_log(&harness.state, &access, &app.id, &upsert.id)
+            .expect("read")
+            .expect("row");
+        assert_eq!(failed.status, TargetDeployStatus::Failed);
+        let log = deployment_log(&harness.state, &reader, &app.id, &queued.id)
             .await
-            .expect("own production log");
-        assert!(log.log.contains("building app"));
+            .expect("failed outcome line reads");
+        assert_eq!(log.status, "failed");
+        assert!(log.log.contains("build boom"), "got {:?}", log.log);
         // Another project's id does not resolve it (ownership binds app_id).
-        let cross = deployment_status(&harness.state, &access, &other.id, &upsert.id).await;
+        let cross = deployment_status(&harness.state, &reader, &other.id, &queued.id).await;
         assert!(matches!(cross, Err(ApiError::NotFound(_))));
         // Unknown ids 404.
-        let missing = deployment_status(&harness.state, &access, &app.id, "no-such-deploy").await;
+        let missing = deployment_status(&harness.state, &reader, &app.id, "no-such-deploy").await;
         assert!(matches!(missing, Err(ApiError::NotFound(_))));
-        // A preview deployment never widens into the production surface.
-        let env = db::create_environment(
+        // A preview target's attempt reads under the same project: ownership
+        // is the project, never the target kind.
+        let preview = ensure_preview_target(pool, &app.id, "refs/heads/feat")
+            .await
+            .expect("preview target");
+        let outcome = crate::deployment_target::advance_desired(
             pool,
-            &harness.state.config,
-            db::NewEnvironment {
-                app_id: &app.id,
-                slug: &app.slug,
-                label: "preview",
-                kind: crate::models::EnvironmentKind::Branch,
-                git_ref: "refs/heads/feat",
-                created_by: "test",
-                listen: 30064,
-                internal: 30065,
-            },
+            &preview.id,
+            SHA_B,
+            TargetIntent::Deploy,
         )
         .await
-        .expect("seed environment");
-        let env_deploy = db::queue_deploy(
-            pool,
-            &app.id,
-            Some(&env.id),
-            DeployIntent::Redeploy,
-            "abc1234",
-            None,
-        )
-        .await
-        .expect("seed preview deploy");
-        let widened = deployment_status(&harness.state, &access, &app.id, &env_deploy).await;
-        assert!(matches!(widened, Err(ApiError::NotFound(_))));
+        .expect("advance preview");
+        let preview_id = match outcome {
+            crate::deployment_target::AdvanceOutcome::Advanced { deployment_id, .. } => {
+                deployment_id
+            }
+            other => panic!("must allocate, got {other:?}"),
+        };
+        let preview_status = deployment_status(&harness.state, &reader, &app.id, &preview_id)
+            .await
+            .expect("preview attempt reads");
+        assert_eq!(preview_status.source_ref, "refs/heads/feat");
     }
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

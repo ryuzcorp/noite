@@ -217,6 +217,16 @@ describe("paths", () => {
     expect(rollbackPath("p1")).toBe("/v2/projects/p1/rollback");
     expect(syncStatusPath("p1")).toBe("/v2/projects/p1/sync-status");
   });
+
+  test("status and log reads address target attempt ids opaquely", () => {
+    const attempt = "9f3a2c1e-0000-4000-8000-000000000000";
+    expect(deploymentPath("p1", attempt)).toBe(
+      `/v2/projects/p1/deployments/${attempt}`
+    );
+    expect(deploymentLogPath("p1", attempt)).toBe(
+      `/v2/projects/p1/deployments/${attempt}/log`
+    );
+  });
 });
 
 describe("v2Get", () => {

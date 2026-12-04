@@ -761,6 +761,23 @@ async fn main() -> anyhow::Result<()> {
             host::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
         });
     }
+    // v2 target-deployment driver (SPEC-V2 §3.2): queued `target_deployment`
+    // rows the trigger/reconcile paths advance are driven to activation here,
+    // reusing the legacy pipeline under an adopted fence. Own cadence (5 s);
+    // exits with the process like the replay/CI workers.
+    {
+        let pool = pool.clone();
+        let cfg = (*config).clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(host::deploy::run_target_driver_forever(
+            pool,
+            cfg,
+            procs.clone(),
+            logs.clone(),
+            deploying.clone(),
+            shutdown,
+        ));
+    }
     {
         // Runner-managed opt-in workspaces (SPEC Farol v2.2): the sweep is a
         // no-op while the instance policy disables sandboxes. The handle is
