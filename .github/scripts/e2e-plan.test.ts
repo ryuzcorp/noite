@@ -25,12 +25,12 @@ describe("planE2E", () => {
     expect(plan.suite).toBe("fast");
   });
 
-  test("a-invite is excluded: the policy project already runs it fully", () => {
-    const plan = planE2E(["apps/noite/e2e/a-invite.spec.ts"], "fast");
+  test("the grant setup ceremony escalates instead of selecting", () => {
+    const plan = planE2E(["apps/noite/e2e/grant.setup.ts"], "fast");
 
     expect(plan.extraSpecs).toEqual([]);
-    expect(plan.suite).toBe("fast");
-    expect(plan.runRelease).toBe(false);
+    expect(plan.suite).toBe("release");
+    expect(plan.runRelease).toBe(true);
   });
 
   test("a changed shared helper escalates the gate to the release suite", () => {

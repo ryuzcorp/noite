@@ -4,13 +4,14 @@
 //
 // The fast suite runs the tagged PR gate only, so a rewritten spec first ran
 // in the merge queue's release suite — and failed there (Candidate 10,
-// #347's rewritten `admin.spec.ts`). `e2e.yml`'s `plan` job runs this on
-// `pull_request` and hands the result to both tenancy lanes as
-// `E2E_CHANGED_SPECS`; `playwright.config.ts` runs those files' untagged
-// tests in an `e2e-changed` project beside the tagged `e2e` project.
+// #347's rewritten `admin.spec.ts`, back when the control UI still existed).
+// `e2e.yml`'s `plan` job runs this on `pull_request` and hands the result to
+// both tenancy lanes as `E2E_CHANGED_SPECS`; `playwright.config.ts` runs
+// those files' untagged tests in an `e2e-changed` project beside the tagged
+// `e2e` project.
 //
 // A changed shared helper (`e2e/helpers.ts`, `e2e/fixtures/**`,
-// `e2e/auth.setup.ts`, `playwright.config.ts`, or any other non-spec file
+// `e2e/grant.setup.ts`, `playwright.config.ts`, or any other non-spec file
 // under `e2e/`) escalates the gate to the release suite instead: its blast
 // radius is every spec, so selecting files would be false precision. Lane
 // infrastructure (`docker/e2e-local.sh`, compose files, the image) does not
@@ -37,12 +38,11 @@ const SAFE_PATH = /^[A-Za-z0-9./@_+[\]-]+$/u;
 const E2E_DIR = "apps/noite/e2e/";
 const CONFIG_PATH = "apps/noite/playwright.config.ts";
 
-// Always fully run, untagged, in both suites: the `setup` project runs the
-// ceremony and the `policy` project runs this spec with no grep. Selecting it
-// as an extra would run it twice.
-const ALWAYS_FULL_SPECS = {
-  "a-invite.spec.ts": true,
-} satisfies Record<string, true>;
+// Deleted specs are never selected (`--diff-filter=AMR`: added, modified,
+// renamed — renames list the new path). The `setup` ceremony
+// (`grant.setup.ts`) always runs as the `setup` project dependency and is
+// never an extra: selecting it would run it twice.
+const ALWAYS_FULL_SPECS = {} satisfies Record<string, true>;
 
 export interface E2EPlan {
   extraSpecs: string[];
@@ -90,9 +90,8 @@ export const planE2E = (
 
     const path = raw;
 
-    // A non-spec file under e2e/ (helpers, fixtures, setup, page objects) is
-    // shared by every spec, so it escalates instead of selecting. Specs the
-    // shared projects already run fully (a-invite) select nothing.
+    // A non-spec file under e2e/ (helpers, fixtures, the grant setup) is
+    // shared by every spec, so it escalates instead of selecting.
     if (!path.endsWith(".spec.ts")) {
       if (path === CONFIG_PATH || path.startsWith(E2E_DIR)) {
         runRelease = true;

@@ -2,11 +2,12 @@ import { defineConfig } from "@playwright/test";
 
 import { changedSpecPatterns } from "./e2e/changed-specs";
 
-// Raw-port lane locally (control UI through Caddy on noite.localhost:8090;
-// runner API direct on localhost:8080; tenants on their 81xx ports). No Caddy
-// site per app, no /etc/hosts entry: the lane's base is `*.localhost`, which
-// the browser resolves to loopback and treats as a secure context (the
-// WebAuthn RP ID must be a host, never 127.0.0.1).
+// Headless lane (Farol, 0.3.0): the edge serves no control UI on the bare
+// base, so specs drive the runner API direct on localhost:8080 (`/v1/*` with
+// the lane's operator token), git smart-HTTP and `/v2/*` with the lane's
+// scoped grant (`E2E_GRANT_TOKEN`), and tenant fleets on their own ports. No
+// Caddy site per app, no /etc/hosts entry: the lane's base is `*.localhost`,
+// which the browser resolves to loopback.
 const baseURL = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
 
 // Spec files run in parallel across workers (E2E_WORKERS, default 3: the lane
@@ -14,17 +15,17 @@ const baseURL = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
 // Tests within one file stay serial (fullyParallel: false): files own their
 // slugs and cleanup arrays, and afterEach/afterAll hooks assume no in-flight
 // sibling test. Every file is hermetic — its own apps, its own deploys —
-// except the two ordered projects below, so any file may run beside any
-// other. Shared lane resources are bounded instead: the app quota is raised
-// for the lane (compose.e2e.yaml) and email invites are single-use
-// (e2e/helpers.ts). Runner capacity note: deploys have no global semaphore
+// except the setup project below, so any file may run beside any other.
+// Shared lane resources are bounded instead: the app quota is raised for the
+// lane (compose.e2e.yaml). Runner capacity note: deploys have no global
+// semaphore
 // (per-app locks only), so concurrent deploys contend on CPU but proceed;
 // each deploy keeps its 8-minute budget, and 3 workers leave headroom on a
 // 4-vCPU GitHub runner.
 // Sharding across CI jobs (E2E_SHARD="<current>/<total>", set by e2e.yml):
-// a shard with tests still runs the setup and policy dependency projects in
-// full beside its share of the bulk — but a shard Playwright assigns zero
-// tests runs nothing at all, dependencies included (#359). The plan avoids
+// a shard with tests still runs the setup dependency project in full beside
+// its share of the bulk — but a shard Playwright assigns zero tests runs
+// nothing at all, dependencies included (#359). The plan avoids
 // scheduling such shards (one unsharded cell instead), and the lane fails
 // loudly if one ever runs zero tests. Unset locally means today's
 // behaviour: one unsharded run.
@@ -50,14 +51,13 @@ const workers = Number(process.env.E2E_WORKERS ?? 3);
 // the tests tagged for this lane's tenancy — plus every spec file the PR
 // rewrote in full (E2E_CHANGED_SPECS, from e2e.yml's plan job), so a
 // rewritten spec first runs on the PR instead of in the merge queue.
-// `@fast` marks the single lane's critical user paths (create, push and
-// deploy, live logs, Code mode push, PR merge, auth and invite gates,
-// template deploy, rollback, environments, error ingest); `@isolation` marks
-// the multi lane's set, the paths `NOITE_TENANCY=multi` changes (the hostile
-// tenant, a sandboxed deploy, domain verification). A tag is opt-in on
-// purpose: a new test joins the release suite, and joining the gate every
-// pull request waits on is a decision. The setup and policy projects run in
-// both suites (every other test needs them).
+// `@fast` marks the single lane's critical paths (push and deploy, error
+// ingest, rollback, sleep/wake, delete/recreate, CLI and MCP surfaces);
+// `@isolation` marks the multi lane's set, the paths `NOITE_TENANCY=multi`
+// changes (the hostile tenant, a sandboxed deploy, domain verification). A
+// tag is opt-in on purpose: a new test joins the release suite, and joining
+// the gate every pull request waits on is a decision. The setup project runs
+// in both suites (every other test needs the grant ceremony).
 const SUITE_TAGS = {
   multi: /@isolation/u,
   single: /@fast/u,
@@ -76,12 +76,9 @@ if (tenancy !== "single" && tenancy !== "multi") {
 }
 
 // Parallel lanes (E2E_SLOT, set by docker/e2e-local.sh) keep their Playwright
-// state apart: two lanes in one checkout must not share a cookie jar
-// (cookies ignore ports, so one .auth dir would cross logins), a report dir
-// or a test-results dir. Slot 0 keeps today's paths.
-const authFile = process.env.E2E_AUTH_DIR
-  ? `${process.env.E2E_AUTH_DIR}/user.json`
-  : "e2e/.auth/user.json";
+// state apart: report and test-results dirs are per-slot (slot 0 keeps
+// today's paths). There is no cookie jar anymore: with no control UI, specs
+// carry bearer credentials per request, never a stored session.
 
 const suiteGrep = suite === "fast" ? SUITE_TAGS[tenancy] : undefined;
 
@@ -93,8 +90,8 @@ const suiteGrep = suite === "fast" ? SUITE_TAGS[tenancy] : undefined;
 // non-empty list — the release suite already runs everything, and an empty
 // list keeps today's plan identical. Sharding still balances: `--shard`
 // splits the run's full test list across every project. Patterns anchor on
-// a path boundary (`changedSpecPatterns`), so `create.spec.ts` never
-// selects `delete-recreate.spec.ts` again (#359).
+// a path boundary (`changedSpecPatterns`), so `deploy.spec.ts` never
+// selects another file again (#359).
 const changedSpecs = changedSpecPatterns(
   (process.env.E2E_CHANGED_SPECS ?? "")
     .split(/\s+/u)
@@ -115,38 +112,25 @@ export default defineConfig({
   outputDir: process.env.E2E_TEST_DIR ?? "test-results",
   projects: [
     // No retries: a flaky setup must fail loudly (the lane's first project),
-    // never pass on a second attempt with the same email.
-    { name: "setup", testMatch: /auth\.setup\.ts/u },
-    // The signup-policy probe runs right after setup, before the parallel
-    // bulk: it pins the policy the bootstrap account established, and later
-    // specs redeem email invites and register accounts beside it.
+    // never pass on a second attempt with the same grant.
+    { name: "setup", testMatch: /grant\.setup\.ts/u },
     {
       dependencies: ["setup"],
-      name: "policy",
-      testMatch: /a-invite\.spec\.ts/u,
-      // Same session as the bulk project (it ran there before the split).
-      use: { storageState: authFile },
-    },
-    {
-      dependencies: ["policy"],
       grep: suiteGrep,
       name: "e2e",
-      testIgnore: [/a-invite\.spec\.ts/u, /auth\.setup\.ts/u],
+      testIgnore: [/grant\.setup\.ts/u],
       testMatch: /.*\.spec\.ts/u,
-      // Deploy tests reuse the registered session, not the browser context.
-      use: { storageState: authFile },
     },
     // The PR's rewritten specs, minus their tagged tests (those ran in `e2e`
     // above). Absent outside the fast suite with changed specs.
     ...(suite === "fast" && changedSpecs.length > 0
       ? [
           {
-            dependencies: ["policy"],
+            dependencies: ["setup"],
             grepInvert: suiteGrep,
             name: "e2e-changed",
-            testIgnore: [/a-invite\.spec\.ts/u, /auth\.setup\.ts/u],
+            testIgnore: [/grant\.setup\.ts/u],
             testMatch: changedSpecs,
-            use: { storageState: authFile },
           },
         ]
       : []),
