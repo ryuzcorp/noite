@@ -1,6 +1,7 @@
 use std::env;
 
 use crate::host::credentials::{Credentials, ProviderSetting, StoreAccess};
+use crate::host::master_key::MasterKey;
 
 /// Process-wide lock serializing tests that mutate process env (and every
 /// other test that reads the whole env through `Config::from_env`): tests run
@@ -1072,6 +1073,14 @@ pub struct Config {
     pub bind: String,
     pub runner_token: String,
     pub(crate) dashboard_origins: crate::api::farol::DashboardOrigins,
+    /// Instance KEK root for sealed rows (SPEC-V2 §2, §4.2). `None` until
+    /// boot loads it (`master_key::load_or_init`, then set here before any
+    /// bucket mutation). [`MasterKey`]'s `Debug` redacts, so this field never
+    /// leaks key material through the derived `Debug`.
+    pub master_key: Option<MasterKey>,
+    /// GitHub REST API base for the reconcile loop (SPEC-V2 §6.1). Tests
+    /// point it at a fake; production is `https://api.github.com`.
+    pub github_api_base: String,
     pub database_url: String,
     pub s3_endpoint: String,
     /// `S3_ENDPOINT` exactly as configured, userinfo included. Only the
@@ -1471,6 +1480,10 @@ impl Config {
                 env::var("NOITE_DASHBOARD_ORIGINS").ok().as_deref(),
             )?,
             database_url,
+            // Set by boot from `master_key::load_or_init` before any bucket
+            // mutation; credential paths fail closed while it is `None`.
+            master_key: None,
+            github_api_base: env_or(&["GITHUB_API_BASE"], "https://api.github.com"),
             s3_endpoint: s3_endpoint.clone(),
             s3_endpoint_as_configured: s3_endpoint_as_configured.clone(),
             s3_public_endpoint: env::var("S3_PUBLIC_ENDPOINT")
@@ -1768,6 +1781,16 @@ impl Config {
             .await?;
         }
         Ok(())
+    }
+
+    /// The instance KEK root for sealed rows. Fails closed while boot has
+    /// not loaded it: every credential mint/open path goes through here so
+    /// a missing key refuses the operation instead of minting under a
+    /// fallback or fabricating material.
+    pub fn require_master_key(&self) -> anyhow::Result<&MasterKey> {
+        self.master_key.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("instance master key is not loaded; refusing sealed-credential use")
+        })
     }
 
     /// Boot validation (SPEC, Configuration): fail fast with a
@@ -2132,6 +2155,8 @@ pub(crate) fn config_for_tests() -> Config {
         bind: "127.0.0.1:0".into(),
         runner_token: "test-token".into(),
         dashboard_origins: crate::api::farol::DashboardOrigins::default(),
+        master_key: Some(crate::host::master_key::test_key()),
+        github_api_base: "https://api.github.com".into(),
         database_url: "sqlite::memory:".into(),
         s3_endpoint: "http://rustfs:9000".into(),
         s3_endpoint_as_configured: "http://rustfs:9000".into(),

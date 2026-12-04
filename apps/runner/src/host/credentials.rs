@@ -33,9 +33,13 @@
 //!   read the process env): the scope's own key, else root in `root` mode.
 //!   See [`fleet_credentials`].
 //!
-//! Rows are AES-256-GCM under a key derived from `RUNNER_TOKEN` (HKDF) with
-//! the scope as associated data, so the bucket snapshot is not a key dump
-//! and a row copied onto another scope does not decrypt.
+//! Rows are AES-256-GCM under a context-separated subkey of the instance
+//! master key (`NOITE_MASTER_KEY` or the generated `master.key`, via
+//! [`crate::host::master_key`]) with the scope as associated data, so the
+//! bucket snapshot is not a key dump and a row copied onto another scope
+//! does not decrypt. A row that no longer opens under the loaded key is
+//! never silently re-sealed: the caller gets [`CredentialError::NeedsReissue`]
+//! and the operator runs the explicit [`reissue_undecryptable`] path.
 
 #[path = "credentials_aws.rs"]
 mod aws;
@@ -45,17 +49,12 @@ mod minio;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use aes_gcm::{
-    aead::{Aead, Payload},
-    Aes256Gcm, KeyInit, Nonce,
-};
-use futures::future::BoxFuture;
-use hkdf::Hkdf;
-use sha2::Sha256;
-
 use crate::config::{Config, Tenancy};
 use crate::db;
+use crate::host::master_key::{self, MasterKey};
 use crate::models::{App, Environment};
+use futures::future::BoxFuture;
+use sha2::Sha256;
 
 pub use aws::AwsIam;
 pub use minio::MinioAdmin;
@@ -488,50 +487,54 @@ impl Scope {
     }
 }
 
-fn kek(runner_token: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    Hkdf::<Sha256>::new(None, runner_token.as_bytes())
-        .expand(b"noite-app-credential-v1", &mut out)
-        .expect("hkdf expand");
-    out
+/// Seal contexts: one master-key subkey per table, so a row copied across
+/// tables (or onto another scope) never opens. The scope stays the AAD in
+/// both, namespaced for the token table exactly as before (`op:<scope>`).
+const SCOPED_CTX: &str = "scoped-credential-v1";
+const OPERATOR_CTX: &str = "operator-token-v1";
+
+/// A sealed row that no longer opens under the loaded instance master key.
+/// Returned — never auto-migrated — so a KEK change cannot silently
+/// re-seal rows: the operator runs [`reissue_undecryptable`] explicitly,
+/// which revokes by the plaintext handle and only then lets the next call
+/// mint fresh.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialError {
+    #[error(
+        "stored credential for scope {scope} does not open under the instance master key; \
+         run the explicit reissue path (host::credentials::reissue_undecryptable) to revoke and re-mint it"
+    )]
+    NeedsReissue { scope: String },
 }
 
-fn encrypt(runner_token: &str, aad: &str, plaintext: &str) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-    let cipher = Aes256Gcm::new_from_slice(&kek(runner_token))?;
-    // Random 96-bit nonce per row: GCM breaks outright on a repeated
-    // (key, nonce) pair, and every row shares one key.
-    let mut nonce_bytes = [0u8; 12];
-    use rand::TryRng;
-    rand::rngs::SysRng
-        .try_fill_bytes(&mut nonce_bytes)
-        .map_err(|e| anyhow::anyhow!("os randomness: {e}"))?;
-    let ct = cipher
-        .encrypt(
-            &Nonce::from(nonce_bytes),
-            Payload {
-                aad: aad.as_bytes(),
-                msg: plaintext.as_bytes(),
-            },
-        )
-        .map_err(|_| anyhow::anyhow!("credential encrypt failed"))?;
-    Ok((nonce_bytes.to_vec(), ct))
+fn encrypt(
+    master: &MasterKey,
+    ctx: &str,
+    aad: &str,
+    plaintext: &str,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let sealed = master_key::seal(master, ctx, aad, plaintext.as_bytes())
+        .map_err(|e| anyhow::anyhow!("credential seal failed: {e}"))?;
+    Ok((sealed.nonce.to_vec(), sealed.ciphertext))
 }
 
-fn decrypt(runner_token: &str, aad: &str, nonce: &[u8], ct: &[u8]) -> anyhow::Result<String> {
-    let key = kek(runner_token);
-    let cipher = Aes256Gcm::new_from_slice(&key)?;
-    let nonce =
-        Nonce::try_from(nonce).map_err(|_| anyhow::anyhow!("credential nonce is not 96-bit"))?;
-    let pt = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                aad: aad.as_bytes(),
-                msg: ct,
-            },
-        )
-        .map_err(|_| anyhow::anyhow!("credential decrypt failed"))?;
-    Ok(String::from_utf8(pt)?)
+fn decrypt(
+    master: &MasterKey,
+    ctx: &str,
+    aad: &str,
+    nonce: &[u8],
+    ct: &[u8],
+) -> anyhow::Result<String> {
+    let nonce: [u8; 12] = nonce
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("credential nonce is not 96-bit"))?;
+    let sealed = master_key::Sealed {
+        nonce,
+        ciphertext: ct.to_vec(),
+    };
+    let pt = master_key::open(master, ctx, aad, &sealed)
+        .map_err(|e| anyhow::anyhow!("credential open failed: {e}"))?;
+    String::from_utf8(pt).map_err(|_| anyhow::anyhow!("credential plaintext is not UTF-8"))
 }
 
 /// This install's tag: a short, stable hash of the configured store (the S3
@@ -683,7 +686,8 @@ async fn ensure(
     }
     if let Some(row) = db::live_scoped_credential(pool, &scope_key).await? {
         if row.prefix == prefix && row.store == store {
-            match decrypt(&cfg.runner_token, &scope_key, &row.nonce, &row.ciphertext)
+            let master = cfg.require_master_key()?;
+            match decrypt(master, SCOPED_CTX, &scope_key, &row.nonce, &row.ciphertext)
                 .and_then(|json| Ok(serde_json::from_str::<StoredKey>(&json)?))
             {
                 Ok(key) => {
@@ -692,16 +696,20 @@ async fn ensure(
                         secret_key: key.secret_key,
                     });
                 }
-                // RUNNER_TOKEN rotated: the handle is plaintext, so the old
-                // key is still revocable even though its secret is lost.
-                Err(e) => tracing::warn!(
-                    scope = %scope_key,
-                    error = %format!("{e:#}"),
-                    "stored scoped key does not decrypt; minting a new one"
-                ),
+                // Never silently re-seal: a row that does not open under the
+                // loaded master key (KEK change, or a pre-migration row)
+                // fails the call so the operator runs the explicit
+                // `reissue_undecryptable` path. The handle stays plaintext,
+                // so the old key remains revocable.
+                Err(_) => {
+                    return Err(CredentialError::NeedsReissue {
+                        scope: scope_key.clone(),
+                    }
+                    .into())
+                }
             }
         }
-        // Moved prefix (rename), another store, or unreadable: supersede.
+        // Moved prefix (rename) or another store: supersede.
         db::mark_scoped_credential_revoking(pool, &row.handle).await?;
     }
     // A key that still reaches this prefix must be gone before a new owner
@@ -756,7 +764,7 @@ async fn ensure(
         access_key: minted.access_key.clone(),
         secret_key: minted.secret_key.clone(),
     })?;
-    let (nonce, ciphertext) = encrypt(&cfg.runner_token, &scope_key, &json)?;
+    let (nonce, ciphertext) = encrypt(cfg.require_master_key()?, SCOPED_CTX, &scope_key, &json)?;
     let row = db::NewScopedCredential {
         app_id: scope.app_id(),
         ciphertext: &ciphertext,
@@ -1035,17 +1043,18 @@ fn operator_token_aad(scope_key: &str) -> String {
 }
 
 /// This fleet's cello operator token, minting and storing it on first use:
-/// 32 random bytes per scope, AES-256-GCM under the RUNNER_TOKEN KEK with
-/// the namespaced scope as associated data — the same envelope as [`ensure`],
-/// so the bucket snapshot is not a token dump and a row copied onto another
-/// scope (or across tables) does not decrypt. Stable across restarts (the
-/// row is re-read); app and environment deletes drop the row, so a recreated
-/// slug mints fresh. A row that no longer decrypts (RUNNER_TOKEN rotated) is
-/// replaced; the running fleet keeps serving on the old token until its next
-/// spawn adopts the row.
+/// 32 random bytes per scope, sealed under the instance-master-key subkey
+/// for the token table with the namespaced scope as associated data — the
+/// same envelope as [`ensure`], so the bucket snapshot is not a token dump
+/// and a row copied onto another scope (or across tables) does not decrypt.
+/// Stable across restarts (the row is re-read); app and environment deletes
+/// drop the row, so a recreated slug mints fresh. A row that no longer
+/// decrypts fails with [`CredentialError::NeedsReissue`] instead of
+/// replacing itself: the running fleet keeps serving on the old token until
+/// the operator runs [`reissue_undecryptable`] and the next spawn adopts it.
 pub async fn operator_token(
     pool: &sqlx::SqlitePool,
-    runner_token: &str,
+    master: &MasterKey,
     scope_key: &str,
     app_id: &str,
 ) -> anyhow::Result<String> {
@@ -1056,39 +1065,93 @@ pub async fn operator_token(
     if let Some(token) = cached_operator_token(scope_key) {
         return Ok(token);
     }
-    let token = ensure_operator_token_row(pool, runner_token, scope_key, app_id).await?;
+    let token = ensure_operator_token_row(pool, master, scope_key, app_id).await?;
     cache_operator_token(scope_key, &token);
     Ok(token)
 }
 
 /// The row behind [`operator_token`], without the cache: re-read a live
-/// row, or mint and store. Split out so tests can drive rotation past the
+/// row, or mint and store. Split out so tests can drive reissue past the
 /// same-process cache (a restarted runner always reads the row).
 async fn ensure_operator_token_row(
     pool: &sqlx::SqlitePool,
-    runner_token: &str,
+    master: &MasterKey,
     scope_key: &str,
     app_id: &str,
 ) -> anyhow::Result<String> {
     let aad = operator_token_aad(scope_key);
     if let Some((nonce, ciphertext)) = db::get_operator_token(pool, scope_key).await? {
-        match decrypt(runner_token, &aad, &nonce, &ciphertext) {
+        match decrypt(master, OPERATOR_CTX, &aad, &nonce, &ciphertext) {
             Ok(token) => return Ok(token),
-            Err(e) => tracing::warn!(
-                scope = %scope_key,
-                error = %format!("{e:#}"),
-                "stored operator token does not decrypt; minting a new one"
-            ),
+            // Never silently re-seal: see the `ensure` branch above.
+            Err(_) => {
+                return Err(CredentialError::NeedsReissue {
+                    scope: scope_key.to_string(),
+                }
+                .into())
+            }
         }
     }
     let token = mint_operator_token();
-    let (nonce, ciphertext) = encrypt(runner_token, &aad, &token)?;
+    let (nonce, ciphertext) = encrypt(master, OPERATOR_CTX, &aad, &token)?;
     // A superseded row (undecryptable after a rotation) goes before the
     // insert: the scope is the primary key, and two rows cannot share it.
     db::remove_operator_token_row(pool, scope_key).await?;
     db::insert_operator_token(pool, scope_key, app_id, &nonce, &ciphertext).await?;
     tracing::info!(scope = %scope_key, "minted cello operator token");
     Ok(token)
+}
+
+/// What one explicit reissue pass did. Returned (not just logged) so the
+/// operator — and tests — see the outcome without reading process state.
+// REMAINDER (Authority): consumed by the operator reissue command (admin
+// socket / CLI), which is parent-owned; until then this is exercised by
+// tests, not by a running install.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReissueReport {
+    /// Sealed scoped rows that no longer opened, now marked `revoking` (the
+    /// periodic [`sweep`] retracts them at the store by their plaintext
+    /// handle; the next [`ensure`] mints fresh).
+    pub scoped_marked_revoking: usize,
+    /// Operator-token rows that no longer opened, now dropped (the next
+    /// [`operator_token`] call mints fresh; the cache is evicted here).
+    pub operator_tokens_dropped: usize,
+}
+
+/// Explicit operator reissue path for sealed rows that no longer open under
+/// the loaded instance master key (a KEK change, or rows sealed before the
+/// master-key migration). This is the ONLY migration: nothing here mints or
+/// re-seals — it only revokes the old material by its plaintext handle
+/// (scoped keys, via the `revoking` mark the [`sweep`] retires) or drops it
+/// (operator tokens), so the next normal call mints fresh under the current
+/// key. Rows that still open are left untouched.
+// REMAINDER (Authority): see [`ReissueReport`].
+#[allow(dead_code)]
+pub async fn reissue_undecryptable(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+) -> anyhow::Result<ReissueReport> {
+    let master = cfg.require_master_key()?;
+    let _guard = db::mutate_fence().await;
+    let mut report = ReissueReport::default();
+    for row in db::live_scoped_credentials(pool).await? {
+        if decrypt(master, SCOPED_CTX, &row.scope, &row.nonce, &row.ciphertext).is_err() {
+            db::mark_scoped_credential_revoking(pool, &row.handle).await?;
+            tracing::warn!(scope = %row.scope, handle = %row.handle, "reissued undecryptable scoped row: marked revoking");
+            report.scoped_marked_revoking += 1;
+        }
+    }
+    for (scope, _app_id, nonce, ciphertext) in db::all_operator_tokens(pool).await? {
+        let aad = operator_token_aad(&scope);
+        if decrypt(master, OPERATOR_CTX, &aad, &nonce, &ciphertext).is_err() {
+            db::remove_operator_token_row(pool, &scope).await?;
+            forget_operator_token(&scope);
+            tracing::warn!(scope = %scope, "reissued undecryptable operator token: dropped row");
+            report.operator_tokens_dropped += 1;
+        }
+    }
+    Ok(report)
 }
 
 /// Delete every key marked `revoking` at the store. A failure stays marked

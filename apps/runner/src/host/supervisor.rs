@@ -1831,7 +1831,7 @@ async fn spawn_fleet_inner(
     // declared vars only).
     let operator_token = credentials::operator_token(
         pool,
-        &cfg.runner_token,
+        cfg.require_master_key()?,
         &spec.scope.key(),
         spec.scope.app_id(),
     )
@@ -3813,7 +3813,8 @@ mod tests {
         );
         assert_eq!(*seen.lock().await, None, "no token cached yet");
         // Ensuring the fleet caches its token; the next reload sends it.
-        let token = credentials::operator_token(&pool, &cfg.runner_token, &scope_key, &app_id)
+        let master = cfg.require_master_key().expect("test master key");
+        let token = credentials::operator_token(&pool, master, &scope_key, &app_id)
             .await
             .expect("mint");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

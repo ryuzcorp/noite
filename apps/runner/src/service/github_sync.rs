@@ -638,7 +638,7 @@ mod tests {
                 source_maps: Default::default(),
                 control_boot: Default::default(),
             };
-            let router = crate::api::router::router(state.clone());
+            let router = crate::api::router::router_for_tests(state.clone());
             Self { router, state, dir }
         }
 

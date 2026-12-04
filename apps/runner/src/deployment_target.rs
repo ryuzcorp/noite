@@ -68,7 +68,7 @@
 pub mod status;
 pub mod store;
 
-// REMAINDER (Delivery): the reconciler loop + activation publisher consume
+// The reconciler loop (`host::reconcile`) and activation publisher consume
 // the rest; the writers are live via `farol_*` handlers.
 #[allow(unused_imports)]
 pub use status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};

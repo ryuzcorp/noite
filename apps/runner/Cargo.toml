@@ -26,6 +26,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
   "stream",
 ] }
+ring = "0.17"
 hmac = "0.13"
 anyhow = "1"
 libc = "0.2"

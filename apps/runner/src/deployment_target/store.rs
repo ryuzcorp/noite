@@ -265,8 +265,8 @@ pub enum AdvanceOutcome {
 }
 
 impl AdvanceOutcome {
-    // REMAINDER (Delivery): outcome predicate for the reconciler loop.
-    #[allow(dead_code)]
+    /// True when the observation moved the target: a fresh generation was
+    /// allocated (`CoalescedSameSha` and `RefusedPinned` change nothing).
     pub fn is_applied(&self) -> bool {
         matches!(self, Self::Advanced { .. })
     }

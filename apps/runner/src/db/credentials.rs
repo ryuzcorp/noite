@@ -4,8 +4,9 @@
 //! AES-GCM ciphertext over JSON `{access_key, secret_key}`, plus the plaintext
 //! the runner needs without decrypting (the store handle for revocation, the
 //! prefix the key reaches, which store minted it, and whether the row is
-//! still handed out). The KEK derives from RUNNER_TOKEN so the bucket
-//! snapshot is not a key dump.
+//! still handed out). The KEK is a context-separated subkey of the instance
+//! master key (`NOITE_MASTER_KEY` or the generated `master.key`), so the
+//! bucket snapshot is not a key dump.
 
 use sqlx::SqlitePool;
 
@@ -273,9 +274,9 @@ pub async fn scoped_credential_handle_exists(
 }
 
 /// The stored token row for `scope` (`app:<id>`, `env:<id>`, `control`),
-/// as nonce + ciphertext over the token, if any. The KEK derives from
-/// RUNNER_TOKEN (see `host::credentials`), so the bucket snapshot is not a
-/// token dump.
+/// as nonce + ciphertext over the token, if any. Sealed under a
+/// context-separated subkey of the instance master key (see
+/// `host::credentials`), so the bucket snapshot is not a token dump.
 pub async fn get_operator_token(
     pool: &SqlitePool,
     scope: &str,
@@ -337,6 +338,35 @@ pub async fn operator_token_scopes_for_app(
 ) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar("SELECT scope FROM main.fleet_operator_token WHERE app_id = ?")
         .bind(app_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// Every still-handed-out scoped row. The explicit reissue path
+/// (`host::credentials::reissue_undecryptable`) opens each one under the
+/// instance master key and marks whatever no longer opens `revoking`.
+// REMAINDER (Authority): consumed only by the reissue path above until the
+// operator command lands (see `host::credentials::ReissueReport`).
+#[allow(dead_code)]
+pub async fn live_scoped_credentials(pool: &SqlitePool) -> sqlx::Result<Vec<ScopedCredential>> {
+    sqlx::query_as(
+        "SELECT scope, app_id, handle, prefix, store, state, nonce, ciphertext \
+         FROM main.scoped_credential WHERE state = 'live'",
+    )
+    .fetch_all(pool)
+    .await
+    .map(|rows: Vec<ScopedRow>| rows.into_iter().map(ScopedCredential::from_row).collect())
+}
+
+/// Every operator-token row with its ciphertext. Same reissue consumer as
+/// [`live_scoped_credentials`]: rows that no longer open are dropped (the
+/// process cache eviction is the caller's job).
+// REMAINDER (Authority): see [`live_scoped_credentials`].
+#[allow(dead_code)]
+pub async fn all_operator_tokens(
+    pool: &SqlitePool,
+) -> sqlx::Result<Vec<(String, String, Vec<u8>, Vec<u8>)>> {
+    sqlx::query_as("SELECT scope, app_id, nonce, ciphertext FROM main.fleet_operator_token")
         .fetch_all(pool)
         .await
 }

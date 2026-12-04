@@ -274,13 +274,12 @@ async fn main() -> anyhow::Result<()> {
         from_env = loaded_key.from_env,
         "instance master key ready"
     );
-    // Held until the credential stores take it (their migration owns the
-    // `AppState` field); the load above already gates the boot fail-closed.
-    // REMAINDER (Authority): `host::credentials` still derives its KEK from
-    // `RUNNER_TOKEN` — switching it to this master key means threading the
-    // key through `AppState` into every `operator_token`/credential mint
-    // path, which is not small; kept as-is until that migration lands.
-    let _master_key = loaded_key.key;
+    // Into `Config` (hence `AppState`) before any bucket mutation: every
+    // sealed-row path fails closed through `require_master_key` while it is
+    // absent. The `Clone` keeps the redacted `Debug` — see `MasterKey`.
+    Arc::get_mut(&mut config)
+        .expect("config uniquely owned at boot")
+        .master_key = Some(loaded_key.key);
     // Wall clock for the boot-phase log lines below (fleet start vs control UI).
     let boot = std::time::Instant::now();
     // Process start, for the instance heartbeat's whole-hours uptime.
@@ -336,6 +335,7 @@ async fn main() -> anyhow::Result<()> {
     // standalone. Idempotent CREATEs on every boot, like the metrics schema.
     crate::deployment_target::store::apply_schema(&pool).await?;
     crate::api::github_webhook::ensure_schema(&pool).await?;
+    host::reconcile::ensure_schema(&pool).await?;
     // Where tenant keys come from (SPEC, Scoped credentials): `auto` probes
     // an unknown store now that the bucket answers, before any fleet spawns.
     // A store that cannot answer fails the boot rather than guess, because
@@ -749,11 +749,20 @@ async fn main() -> anyhow::Result<()> {
         tip_rx,
         log_tx_loop,
     ));
-    // REMAINDER (Delivery): the GitHub reconciler loop is not spawned yet —
-    // no loop constructor exists (`claim_pending`/`mark_reconciled` in
-    // `api::github_webhook` are the batch protocol it will drive on a 60 s
-    // tick plus the waker parked in `api::router`). The durable pending set
-    // survives until it lands; nothing here runs a stub reconciler.
+    // GitHub reconcile loop (SPEC-V2 §6.1): 60 s tick plus the delivery
+    // waker (built here so both the router and the loop share it). Boot
+    // requeues claims orphaned by a crash before the first drain; a missing
+    // GitHub App config parks the loop with a blocking-sync error instead
+    // of fabricating tokens.
+    let (reconcile_waker, reconcile_rx) = crate::api::github_webhook::ReconcileWaker::new();
+    {
+        let pool = pool.clone();
+        let cfg = (*config).clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            host::reconcile::run_forever(pool, cfg, reconcile_rx, shutdown).await;
+        });
+    }
     // REMAINDER (Replay): the queue worker
     // (`replay_scenario::service::replay_worker`) is not spawned yet — no
     // Cello-backed `SideProvisioner` exists, and a worker with no fenced
@@ -803,15 +812,21 @@ async fn main() -> anyhow::Result<()> {
         // and the stale published token (if any) is deleted so `make
         // doctor` fails loudly instead of probing with a dead token.
         let mut control_token = String::new();
+        let control_master = config.require_master_key();
         for attempt in 1..=3 {
-            match host::credentials::operator_token(
-                &pool,
-                &config.runner_token,
-                host::credentials::CONTROL_OPERATOR_SCOPE,
-                "_control",
-            )
-            .await
-            {
+            let attempt_result = match &control_master {
+                Ok(master) => {
+                    host::credentials::operator_token(
+                        &pool,
+                        master,
+                        host::credentials::CONTROL_OPERATOR_SCOPE,
+                        "_control",
+                    )
+                    .await
+                }
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            };
+            match attempt_result {
                 Ok(token) => {
                     control_token = token;
                     break;
@@ -896,7 +911,16 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let app = api::router::router(state);
+    // Webhook HMAC secret from the sealed GitHub App config (owner-provisioned
+    // via the setup flow). Absent until then: the receiver refuses every
+    // delivery fail-closed (see `github_webhook::router`). A corrupt sealed
+    // row fails the boot rather than serving with half an App config.
+    let webhook_secret =
+        match host::reconcile::load_app(&state.pool, config.require_master_key()?).await? {
+            Some(app) => crate::api::github_webhook::WebhookSecret::new(app.webhook_secret),
+            None => crate::api::github_webhook::WebhookSecret::new(Vec::new()),
+        };
+    let app = api::router::router_with_github(state, webhook_secret, reconcile_waker);
 
     let budget = std::time::Duration::from_millis(config.stop_budget_ms);
     axum::serve(listener, app)

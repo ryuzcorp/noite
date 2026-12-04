@@ -125,13 +125,15 @@ impl MasterKey {
     }
 }
 
+/// Deterministic 32-byte key for unit tests. Tests only: production keys
+/// always come from [`load_or_init`] (env or the generated file).
+#[cfg(test)]
+pub fn test_key() -> MasterKey {
+    MasterKey([7u8; 32])
+}
+
 /// Sealed service credential: random 96-bit nonce plus AES-GCM ciphertext.
 /// Debug-redacted like the key itself.
-///
-/// The credential migration (RUNNER_TOKEN KEK → master-key subkeys) is the
-/// first caller; until it lands the seal/open pair below has no production
-/// use, hence the allowance instead of a second KEK convention.
-#[allow(dead_code)]
 pub struct Sealed {
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
@@ -397,7 +399,6 @@ fn wire_aad(context: &str, aad: &str) -> Vec<u8> {
 /// Seal `plaintext` under a context-separated subkey. `context` names the
 /// service (e.g. `"github-app-pem"`); `aad` binds the row identity (e.g.
 /// installation id). Either must match exactly on open.
-#[allow(dead_code)]
 pub fn seal(
     master: &MasterKey,
     context: &str,
@@ -429,7 +430,6 @@ pub fn seal(
 
 /// Open a value sealed with [`seal`]. Wrong key, context, AAD, nonce, or any
 /// tampered byte fails with [`MasterKeyError::CryptoFailure`].
-#[allow(dead_code)]
 pub fn open(
     master: &MasterKey,
     context: &str,

@@ -1411,10 +1411,10 @@ mod tests {
                 .any(|(k, _)| *k == crate::host::credentials::OPERATOR_TOKEN_ENV),
             "no token before the fleet was ensured"
         );
-        let token =
-            crate::host::credentials::operator_token(&pool, &cfg.runner_token, &scope_key, &app_id)
-                .await
-                .expect("mint");
+        let master = cfg.require_master_key().expect("test master key");
+        let token = crate::host::credentials::operator_token(&pool, master, &scope_key, &app_id)
+            .await
+            .expect("mint");
         let guarded_owned = cello_cli_env(&cfg, &scope_key);
         let guarded: Vec<(&str, &str)> = guarded_owned
             .iter()

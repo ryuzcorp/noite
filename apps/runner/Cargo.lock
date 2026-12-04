@@ -1659,6 +1659,7 @@ dependencies = [
  "rand",
  "regex",
  "reqwest",
+ "ring",
  "rusty-s3",
  "ryuz_git",
  "ryuz_workflow",

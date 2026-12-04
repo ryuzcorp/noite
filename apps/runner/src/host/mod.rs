@@ -36,6 +36,7 @@ pub mod opt_out;
 pub mod package_manager;
 pub mod preview_auth;
 pub mod purge;
+pub mod reconcile;
 pub mod rehydrate;
 pub mod rename;
 pub mod s3;

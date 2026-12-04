@@ -15,7 +15,8 @@
 //! - Apply `schema.github.sql` at boot next to `schema.sql` (idempotent
 //!   CREATEs; `ensure_schema` does it on any pool).
 //!
-//! Reconcile consumer contract (parent-owned loop, not this module):
+//! Reconcile consumer contract (`host::reconcile::run_forever`, spawned at
+//! boot):
 //! - Boot: call `requeue_claims` (crash recovery for rows orphaned between
 //!   claim and mark), then drain `claim_pending` before serving.
 //! - Tick: every 60 s AND on `ReconcileWaker` change. `claim_pending(BATCH)`
@@ -51,8 +52,6 @@ use crate::AppState;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// How many deliveries one reconciler pass claims at most.
-// REMAINDER (Delivery): batch size for the reconciler loop, not yet landed.
-#[allow(dead_code)]
 pub const CLAIM_BATCH: i64 = 32;
 
 /// Longest accepted `X-GitHub-Delivery` value (GitHub sends UUIDs).
@@ -318,8 +317,6 @@ pub async fn record_delivery(
 
 /// Deliveries still owed reconciliation (`reconciled_at IS NULL`,
 /// claimed or not).
-// REMAINDER (Delivery): read by the reconciler loop, not yet landed.
-#[allow(dead_code)]
 pub async fn pending_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
     let (n,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM github_delivery WHERE reconciled_at IS NULL")
@@ -331,8 +328,6 @@ pub async fn pending_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
 /// Atomically claim up to `limit` unreconciled deliveries, oldest first. One
 /// statement (`UPDATE ... RETURNING`), so two racing reconciler passes can
 /// never claim the same delivery.
-// REMAINDER (Delivery): driven by the reconciler loop, not yet landed.
-#[allow(dead_code)]
 pub async fn claim_pending(pool: &SqlitePool, limit: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "UPDATE github_delivery SET claimed = 1 WHERE delivery_id IN (
@@ -347,10 +342,54 @@ pub async fn claim_pending(pool: &SqlitePool, limit: i64) -> Result<Vec<String>,
     Ok(rows.into_iter().map(|row| row.0).collect())
 }
 
+/// One claimed delivery's reconcile hints, for grouping: the immutable
+/// (`installation_id`, `repository_id`) pair that locates the project
+/// binding, plus when it arrived (mirror-lag accounting). Push SHAs are
+/// never stored and therefore never readable here — the loop resolves the
+/// current tip through the GitHub API instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryHint {
+    pub delivery_id: String,
+    pub installation_id: Option<i64>,
+    pub repository_id: Option<i64>,
+    pub received_at: String,
+}
+
+/// Read back the hints for claimed delivery ids. Empty in, empty out (no
+/// `IN ()` query); unknown ids are skipped, so a concurrent cleanup can
+/// never fail a batch.
+pub async fn delivery_hints(
+    pool: &SqlitePool,
+    ids: &[String],
+) -> Result<Vec<DeliveryHint>, sqlx::Error> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row: Option<(String, Option<i64>, Option<i64>, String)> = sqlx::query_as(
+            "SELECT delivery_id, installation_id, repository_id, received_at \
+             FROM github_delivery WHERE delivery_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        if let Some((delivery_id, installation_id, repository_id, received_at)) = row {
+            out.push(DeliveryHint {
+                delivery_id,
+                installation_id,
+                repository_id,
+                received_at,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.received_at
+            .cmp(&b.received_at)
+            .then_with(|| a.delivery_id.cmp(&b.delivery_id))
+    });
+    Ok(out)
+}
+
 /// Mark claimed deliveries reconciled. Idempotent: already-marked rows are
 /// left alone and not counted.
-// REMAINDER (Delivery): driven by the reconciler loop, not yet landed.
-#[allow(dead_code)]
 pub async fn mark_reconciled(pool: &SqlitePool, ids: &[String]) -> Result<u64, sqlx::Error> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut marked = 0u64;
@@ -369,11 +408,9 @@ pub async fn mark_reconciled(pool: &SqlitePool, ids: &[String]) -> Result<u64, s
 }
 
 /// Reset claims orphaned by a crash between `claim_pending` and
-/// `mark_reconciled`. The parent runs this once at boot before draining, so
+/// `mark_reconciled`. The loop runs this once at boot before draining, so
 /// a crash can delay reconciliation but never strand it. Returns how many
 /// rows were requeued.
-// REMAINDER (Delivery): driven by the reconciler loop, not yet landed.
-#[allow(dead_code)]
 pub async fn requeue_claims(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE github_delivery SET claimed = 0 \

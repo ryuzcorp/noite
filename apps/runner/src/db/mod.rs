@@ -43,9 +43,9 @@ pub use compaction::{
     get_metric_version, mark_hour_compacted, prune_compactions,
 };
 pub use credentials::{
-    all_scoped_credential_handles, delete_scoped_credential, get_operator_token,
-    insert_operator_token, insert_scoped_credential, live_scoped_credential,
-    mark_app_scoped_credentials_revoking, mark_scoped_credential_revoking,
+    all_operator_tokens, all_scoped_credential_handles, delete_scoped_credential,
+    get_operator_token, insert_operator_token, insert_scoped_credential, live_scoped_credential,
+    live_scoped_credentials, mark_app_scoped_credentials_revoking, mark_scoped_credential_revoking,
     operator_token_scopes_for_app, orphan_operator_token_scopes, orphan_scoped_credentials,
     remove_app_operator_token_rows, remove_operator_token_row, revoking_scoped_credentials,
     scoped_credential_handle_exists, scoped_credentials_for_prefix, NewScopedCredential,

@@ -3405,7 +3405,7 @@ mod tests {
                 .expect("publish");
         }
 
-        let router = crate::api::router::router(h.state.clone());
+        let router = crate::api::router::router_for_tests(h.state.clone());
         let app_path = format!("/v1/apps/{}", app.id);
 
         let refs_out = rest(&router, &format!("{app_path}/git/refs")).await;
@@ -3662,7 +3662,7 @@ mod tests {
     #[tokio::test]
     async fn unauthenticated_bodies_are_refused_before_the_limit() {
         let h = Harness::new("bodyauth").await;
-        let router = crate::api::router::router(h.state.clone());
+        let router = crate::api::router::router_for_tests(h.state.clone());
         let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(2 * 1024 * 1024 + 16));
         for path in ["/v1/errors/ingest", "/v1/apps/anything/source/commit"] {
             let request = axum::http::Request::builder()
@@ -3708,7 +3708,7 @@ mod tests {
                 .expect("publish");
         }
 
-        let router = crate::api::router::router(h.state.clone());
+        let router = crate::api::router::router_for_tests(h.state.clone());
         let tree = rest(&router, &format!("/v1/apps/{}/tree?ref=main", app.id)).await;
         assert_eq!(tree["sha"], json!(main));
         let entries = tree["files"].as_array().expect("files").clone();
@@ -3752,7 +3752,7 @@ mod tests {
         )
         .await
         .expect("seed app");
-        let router = crate::api::router::router(h.state.clone());
+        let router = crate::api::router::router_for_tests(h.state.clone());
         // A pod-shaped host names no live app and cannot become one.
         assert_eq!(
             ask_tls(&router, &format!("pod-{}.localhost", app.id)).await,

@@ -17,15 +17,23 @@ use crate::auth;
 use crate::host;
 use crate::AppState;
 
-pub fn router(state: AppState) -> Router {
-    // GitHub delivery signal (SPEC-V2 §6.1): the waker's receiver belongs to
-    // the reconciler loop (Delivery remainder, not yet landed); until then
-    // the durable `reconciled_at IS NULL` set in SQLite is the signal and a
-    // wake is best-effort only, so the receiver parks here.
+/// Test constructor: an empty webhook secret (fail-closed) and a parked
+/// waker — the durable pending set stays the signal, as in production.
+#[cfg(test)]
+pub fn router_for_tests(state: AppState) -> Router {
     let (reconcile_waker, _reconcile_rx) = api::github_webhook::ReconcileWaker::new();
-    // Unconfigured until GitHub App setup lands (SPEC-V2 §6.1): an empty
-    // secret refuses every delivery fail-closed (the module warns once).
     let webhook_secret = api::github_webhook::WebhookSecret::new(Vec::new());
+    router_with_github(state, webhook_secret, reconcile_waker)
+}
+
+/// Boot's router: the sealed GitHub App config supplies the webhook HMAC
+/// secret and the reconciler loop shares this waker, so accepted deliveries
+/// wake a drain instead of waiting for the next poll.
+pub fn router_with_github(
+    state: AppState,
+    webhook_secret: api::github_webhook::WebhookSecret,
+    reconcile_waker: api::github_webhook::ReconcileWaker,
+) -> Router {
     Router::new()
         .route("/health", get(api::health))
         .route("/ready", get(api::ready))

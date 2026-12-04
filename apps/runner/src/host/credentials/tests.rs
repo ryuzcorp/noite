@@ -18,6 +18,7 @@ use super::{
 };
 use crate::config::{config_for_tests, Config, Tenancy};
 use crate::db;
+use crate::host::master_key::MasterKey;
 
 #[derive(Debug, Default)]
 struct FakeState {
@@ -142,6 +143,11 @@ fn test_config(provider: FakeProvider) -> (Config, FakeProvider) {
     (cfg, provider)
 }
 
+/// The test KEK root: `config_for_tests` carries a deterministic master key,
+/// and every seal/open path takes it explicitly — never a bearer token.
+fn test_master(cfg: &Config) -> &MasterKey {
+    cfg.require_master_key().expect("test master key")
+}
 fn app_scope() -> Scope {
     Scope::App {
         app_id: "app-1".into(),
@@ -332,23 +338,60 @@ async fn recreated_slug_blocks_until_old_key_revoked() {
     pool.close().await;
 }
 
-/// A row that no longer decrypts (rotated RUNNER_TOKEN) is superseded, not
-/// reused; the unreadable secret is replaced at the next call.
+/// A row sealed under another master key is never silently re-sealed: the
+/// next call fails with `NeedsReissue`, the explicit reissue path marks it
+/// `revoking`, and only then does a fresh mint land (the old key is revoked
+/// at the store by its plaintext handle).
 #[tokio::test]
-async fn rotated_token_mints_fresh_key() {
+async fn rotated_master_key_needs_explicit_reissue() {
     let pool = memory_db().await;
     let (cfg, provider) = test_config(FakeProvider::new());
     ensure(&pool, &cfg, &provider, &app_scope())
         .await
         .expect("mint");
     let mut rotated = cfg.clone();
-    rotated.runner_token = "rotated-token".into();
+    rotated.master_key = Some(MasterKey::generate());
+    let err = ensure(&pool, &rotated, &provider, &app_scope())
+        .await
+        .expect_err("undecryptable row must not mint");
+    assert!(
+        err.downcast_ref::<super::CredentialError>().is_some(),
+        "typed NeedsReissue, got {err:#}"
+    );
+    assert_eq!(provider.mint_count(), 1, "no silent re-mint");
+    let report = super::reissue_undecryptable(&pool, &rotated)
+        .await
+        .expect("reissue");
+    assert_eq!(report.scoped_marked_revoking, 1);
+    assert_eq!(report.operator_tokens_dropped, 0);
     let fresh = ensure(&pool, &rotated, &provider, &app_scope())
         .await
-        .expect("re-mint");
+        .expect("re-mint after explicit reissue");
     assert!(fresh.access_key.contains("fleets/shop/"));
     assert_eq!(provider.mint_count(), 2);
     assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    pool.close().await;
+}
+
+/// The explicit reissue path leaves rows that still open untouched and
+/// reports zero work.
+#[tokio::test]
+async fn reissue_leaves_openable_rows_alone() {
+    let pool = memory_db().await;
+    let (cfg, provider) = test_config(FakeProvider::new());
+    ensure(&pool, &cfg, &provider, &app_scope())
+        .await
+        .expect("mint");
+    let report = super::reissue_undecryptable(&pool, &cfg)
+        .await
+        .expect("reissue");
+    assert_eq!(
+        report,
+        super::ReissueReport {
+            scoped_marked_revoking: 0,
+            operator_tokens_dropped: 0,
+        }
+    );
     pool.close().await;
 }
 
@@ -799,50 +842,23 @@ fn debug_redacts_secrets() {
     );
 }
 
-/// Encrypted rows round-trip and bind to their scope; a row copied onto
-/// another scope refuses to decrypt.
+/// Encrypted rows round-trip and bind to their scope and table; a row copied
+/// onto another scope, another table context, or another key refuses to open.
 #[test]
 fn credential_rows_round_trip_and_bind_to_their_scope() {
-    let (nonce, ct) = encrypt("token", "app:a", "secret").expect("encrypt");
+    let master = MasterKey::generate();
+    let other = MasterKey::generate();
+    let ctx = super::SCOPED_CTX;
+    let (nonce, ct) = encrypt(&master, ctx, "app:a", "secret").expect("encrypt");
     assert_eq!(
-        decrypt("token", "app:a", &nonce, &ct).expect("decrypt"),
+        decrypt(&master, ctx, "app:a", &nonce, &ct).expect("decrypt"),
         "secret"
     );
-    assert!(decrypt("token", "app:b", &nonce, &ct).is_err());
-    let (nonce2, _) = encrypt("token", "app:a", "secret").expect("encrypt");
+    assert!(decrypt(&master, ctx, "app:b", &nonce, &ct).is_err());
+    assert!(decrypt(&master, super::OPERATOR_CTX, "app:a", &nonce, &ct).is_err());
+    assert!(decrypt(&other, ctx, "app:a", &nonce, &ct).is_err());
+    let (nonce2, _) = encrypt(&master, ctx, "app:a", "secret").expect("encrypt");
     assert_ne!(nonce, nonce2);
-}
-
-/// The KEK derivation (HKDF-SHA256 `noite-app-credential-v1`) and the
-/// AES-GCM shape are unchanged from the pre-scoped implementation, so the
-/// golden vector still decrypts. (The associated data is now the scope key,
-/// e.g. `app:<id>`; the vector passes the same `app-golden` string as both.)
-#[test]
-fn kek_and_row_format_are_stable() {
-    fn unhex(s: &str) -> Vec<u8> {
-        let b = s.as_bytes();
-        let digit = |c: u8| match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            _ => panic!("bad hex"),
-        };
-        (0..b.len())
-            .step_by(2)
-            .map(|i| (digit(b[i]) << 4) | digit(b[i + 1]))
-            .collect()
-    }
-    let token = "noite-golden-token-v1";
-    let app_id = "app-golden";
-    let nonce = unhex("07132a03ff00804009c80b4d");
-    let ct = unhex(
-        "6aaaffc0eef1009cbfe6f07e917190f41f1acafdb54ef0f955dc09e7199c0016db09be1c3881fc576c35113\
-         4c1425e4e17379a205d4ec649be6032a98a4539e67c84",
-    );
-    let pt = r#"{"access_key":"AKGOLDEN","secret_key":"sk-golden"}"#;
-    assert_eq!(
-        decrypt(token, app_id, &nonce, &ct).expect("golden decrypt"),
-        pt
-    );
 }
 
 /// `NOITE_CREDENTIAL_PROVIDER` parsing: unset is auto, unknown is a boot
@@ -1737,10 +1753,10 @@ async fn operator_token_mints_once_then_reuses() {
     let pool = memory_db().await;
     let cfg = config_for_tests();
     let scope = unique_scope("app");
-    let first = operator_token(&pool, &cfg.runner_token, &scope, "app-1")
+    let first = operator_token(&pool, test_master(&cfg), &scope, "app-1")
         .await
         .expect("mint");
-    let second = operator_token(&pool, &cfg.runner_token, &scope, "app-1")
+    let second = operator_token(&pool, test_master(&cfg), &scope, "app-1")
         .await
         .expect("reuse");
     assert_eq!(first, second, "the row is stable across calls");
@@ -1764,13 +1780,13 @@ async fn operator_tokens_differ_per_scope() {
     let app = unique_scope("app");
     let env = unique_scope("env");
     let control = unique_scope("control");
-    let a = operator_token(&pool, &cfg.runner_token, &app, "app-1")
+    let a = operator_token(&pool, test_master(&cfg), &app, "app-1")
         .await
         .expect("app token");
-    let e = operator_token(&pool, &cfg.runner_token, &env, "app-1")
+    let e = operator_token(&pool, test_master(&cfg), &env, "app-1")
         .await
         .expect("env token");
-    let c = operator_token(&pool, &cfg.runner_token, &control, "_control")
+    let c = operator_token(&pool, test_master(&cfg), &control, "_control")
         .await
         .expect("control token");
     assert_ne!(a, e);
@@ -1779,33 +1795,50 @@ async fn operator_tokens_differ_per_scope() {
     pool.close().await;
 }
 
-/// A row that no longer decrypts (RUNNER_TOKEN rotated) is replaced, not
-/// reused: the next row read mints fresh, and the new row decrypts under
-/// the new key. Driven past the cache, as a restarted runner reads it.
+/// A token row sealed under another master key fails with `NeedsReissue`
+/// instead of replacing itself; the explicit reissue path drops the row and
+/// the next call mints fresh under the loaded key. Driven past the cache, as
+/// a restarted runner reads it.
 #[tokio::test]
-async fn undecryptable_row_is_replaced() {
+async fn undecryptable_row_needs_explicit_reissue() {
     let pool = memory_db().await;
     let cfg = config_for_tests();
     let scope = unique_scope("app");
-    let before = operator_token(&pool, &cfg.runner_token, &scope, "app-1")
+    let before = operator_token(&pool, test_master(&cfg), &scope, "app-1")
         .await
         .expect("mint");
-    let after = ensure_operator_token_row(&pool, "rotated-token", &scope, "app-1")
+    let mut rotated = cfg.clone();
+    rotated.master_key = Some(MasterKey::generate());
+    super::forget_operator_token(&scope);
+    let err = ensure_operator_token_row(&pool, test_master(&rotated), &scope, "app-1")
         .await
-        .expect("replace");
-    assert_ne!(before, after, "rotation mints a new token");
+        .expect_err("undecryptable row must not mint");
+    assert!(
+        err.downcast_ref::<super::CredentialError>().is_some(),
+        "typed NeedsReissue, got {err:#}"
+    );
+    let report = super::reissue_undecryptable(&pool, &rotated)
+        .await
+        .expect("reissue");
+    assert_eq!(report.scoped_marked_revoking, 0);
+    assert_eq!(report.operator_tokens_dropped, 1);
+    let after = ensure_operator_token_row(&pool, test_master(&rotated), &scope, "app-1")
+        .await
+        .expect("re-mint after explicit reissue");
+    assert_ne!(before, after, "reissue mints a new token");
     let (nonce, ciphertext) = db::get_operator_token(&pool, &scope)
         .await
         .expect("read row")
         .expect("row stored");
     assert_eq!(
         decrypt(
-            "rotated-token",
+            test_master(&rotated),
+            super::OPERATOR_CTX,
             &super::operator_token_aad(&scope),
             &nonce,
             &ciphertext
         )
-        .expect("replacement decrypts under the rotated key"),
+        .expect("replacement decrypts under the loaded key"),
         after
     );
     pool.close().await;
@@ -1819,7 +1852,7 @@ async fn token_row_rejects_the_scoped_credential_aad() {
     let pool = memory_db().await;
     let cfg = config_for_tests();
     let scope = unique_scope("app");
-    operator_token(&pool, &cfg.runner_token, &scope, "app-1")
+    operator_token(&pool, test_master(&cfg), &scope, "app-1")
         .await
         .expect("mint");
     let (nonce, ciphertext) = db::get_operator_token(&pool, &scope)
@@ -1827,7 +1860,14 @@ async fn token_row_rejects_the_scoped_credential_aad() {
         .expect("read row")
         .expect("row stored");
     assert!(
-        decrypt(&cfg.runner_token, &scope, &nonce, &ciphertext).is_err(),
+        decrypt(
+            test_master(&cfg),
+            super::SCOPED_CTX,
+            &scope,
+            &nonce,
+            &ciphertext
+        )
+        .is_err(),
         "the bare-scope AAD must not open a token row"
     );
     pool.close().await;
@@ -1843,10 +1883,10 @@ async fn deletes_drop_the_token_rows_and_cache() {
     let app_id = format!("app-{}", crate::models::new_id());
     let app_scope = format!("app:{app_id}");
     let env_scope = unique_scope("env");
-    let app_token = operator_token(&pool, &cfg.runner_token, &app_scope, &app_id)
+    let app_token = operator_token(&pool, test_master(&cfg), &app_scope, &app_id)
         .await
         .expect("app token");
-    let env_token = operator_token(&pool, &cfg.runner_token, &env_scope, &app_id)
+    let env_token = operator_token(&pool, test_master(&cfg), &env_scope, &app_id)
         .await
         .expect("env token");
     assert_eq!(cached_operator_token(&env_scope), Some(env_token.clone()));
@@ -1903,7 +1943,7 @@ async fn ensured_token_serves_pool_less_callers() {
     let cfg = config_for_tests();
     let scope = unique_scope("app");
     assert_eq!(cached_operator_token(&scope), None, "cold cache misses");
-    let token = operator_token(&pool, &cfg.runner_token, &scope, "app-1")
+    let token = operator_token(&pool, test_master(&cfg), &scope, "app-1")
         .await
         .expect("mint");
     assert_eq!(cached_operator_token(&scope), Some(token));
@@ -2215,7 +2255,7 @@ async fn boot_reconcile_marks_an_environment_key_whose_environment_row_is_gone()
         .expect("environment key");
     operator_token(
         &pool,
-        &cfg.runner_token,
+        test_master(&cfg),
         &format!("env:{}", env.id),
         &app.id,
     )
@@ -2316,15 +2356,15 @@ async fn boot_reconcile_marks_key_and_token_rows_whose_app_is_gone() {
         .execute(&pool)
         .await
         .expect("orphan the app row");
-    operator_token(&pool, &cfg.runner_token, "app:gone", &gone.id)
+    operator_token(&pool, test_master(&cfg), "app:gone", &gone.id)
         .await
         .expect("orphan token");
-    operator_token(&pool, &cfg.runner_token, "env:gone-env", &gone.id)
+    operator_token(&pool, test_master(&cfg), "env:gone-env", &gone.id)
         .await
         .expect("orphan env token");
     operator_token(
         &pool,
-        &cfg.runner_token,
+        test_master(&cfg),
         super::CONTROL_OPERATOR_SCOPE,
         "_control",
     )
