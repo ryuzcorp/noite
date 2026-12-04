@@ -1,19 +1,17 @@
-# The refusal lane: the last pre-reset release's published image
-# (`v0.1.0-beta.6`) seeds live data (app + env var, deploy, custom domain,
-# collaborator, worker-written D1/R2 state), then the tree image restarts on
-# the SAME volumes and bucket and must REFUSE to boot: the stack never
-# becomes ready and the container logs carry the reset message. A tree that
-# boots and serves the seed back FAILS the lane. The old image then reboots
-# on the untouched volumes and the seed is verified against it, proving the
-# refusal reshaped nothing (`sh docker/e2e-upgrade.sh`, `make e2e-upgrade`
-# locally).
+# The refusal lane: the last 0.2 release's published image (`v0.2.0-beta.2`)
+# seeds live data (app + env var, deploy, custom domain, collaborator,
+# worker-written D1/R2 state), then the tree image restarts on the SAME
+# volumes and bucket and must REFUSE to boot: the stack never becomes ready
+# and the container logs carry the refusal message. A tree that boots and
+# serves the seed back FAILS the lane. The old image then reboots on the
+# untouched volumes and the seed is verified against it, proving the refusal
+# reshaped nothing (`sh docker/e2e-upgrade.sh`, `make e2e-upgrade` locally).
 #
-# This is the one-cycle shape across the 0.2.0 beta reset (which has no
-# upgrade path: pre-reset installs reinstall). After the first post-reset
-# release ships, this lane returns to proving previous-release -> tree
-# upgrades in place — and the nightly schedule below is what catches a slow
-# main-branch regression outside a release.
-# No retries anywhere: a failure is a finding.
+# This is the standing shape across the 0.3.0 clean break (which has no
+# upgrade path: pre-0.3 installs reinstall). Every pre-0.3 stamp (200 and
+# lower, including populated unstamped databases) must refuse — the nightly
+# schedule below is what catches a slow main-branch regression outside a
+# release.
 name: upgrade
 
 on:
@@ -35,7 +33,7 @@ permissions:
 
 jobs:
   upgrade:
-    name: refusal lane (pre-reset data -> tree refuses)
+    name: refusal lane (pre-0.3 data -> tree refuses)
     runs-on: ubuntu-latest
     # The lane boots two stacks and a full sample deploy in sequence; ~3x the
     # e2e single-lane p95, rounded up.

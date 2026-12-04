@@ -2,6 +2,8 @@
 
 Ground truth for working on Noite. Read this before touching code — the rules below are the lessons learned the hard way, and the generic Ultracite standards ([`.claude/CLAUDE.md`](.claude/CLAUDE.md)) are not enough.
 
+For Noite v2 work, read [SPEC-V2.md](SPEC-V2.md) first. It is the locked Farol implementation target and supersedes pre-Farol product decisions in [SPEC.md](SPEC.md) where they disagree. The engineering and verification rules below still apply.
+
 This file holds only what every session needs. Everything else is a page, read on demand:
 
 | Before touching | Read |
@@ -32,7 +34,7 @@ This file holds only what every session needs. Everything else is a page, read o
   - Lint + format: `bun run check` (this is `ultracite check`)
   - Auto-fix: `bun x ultracite fix`
   - UI changes: `cd apps/noite && bun run build` (worker build — proves workerd compat; `check` alone doesn't catch Node/Bun-only imports).
-  - Pre-push gate: `bun docker/pr-ready.ts` (runs every local gate for the changed areas — lint, runner/UI builds and tests, changelog + version pins, `merge-tree` conflict check — then prints a summary table; `--skip-build` skips the UI bundle build)
+  - Farol pre-commit gate: `.husky/pre-commit` checks an isolated copy of the exact staged candidate. It never formats or re-stages the worktree.
 - **Runner is the "ryu" dialect**: after any change under `apps/runner/src/` run `cd apps/runner && ~/.cargo/bin/cargo fmt && ~/.cargo/bin/cargo build --release` (cargo lives there, **not** on PATH). Zero errors/warnings = done. Details: [runner.md](docs/agents/runner.md).
 - **JSX tag balance is NOT validated by the lens** — re-read the changed block manually after editing `*.tsx`.
 - **Void JSON actions**: import the runner helper for every action; throw `fail(message)` or a declared `Schema.TaggedError`, never a plain throw (masked as the generic 500 "Internal error"). Details: [frontend-style.md](docs/agents/frontend-style.md).
@@ -43,17 +45,11 @@ This file holds only what every session needs. Everything else is a page, read o
 - Do not bump baked-image pins casually; adding a tool means an image rebuild. Procedure: [pins.md](docs/agents/pins.md).
 - Runner↔UI: the runner returns raw JSON objects, never a `{ body }` envelope — do not unwrap `.body`. Schema changes go through `schema.sql`/`schema.metrics.sql` and `schema_version.rs`; do not reintroduce `apps/runner/migrations/` or `sqlx::migrate!`. Details: [runner.md](docs/agents/runner.md).
 
-## Merging
+## Integrating Farol
 
-- **One push per review round.** Each push restarts CI (~5 min) and strips `security-reviewed`; collect every finding (CodeRabbit, security review, CI), fix them all, push once. CodeRabbit reviews once at ready; ask `@coderabbitai review` only after a substantial change.
-- **Order:** CI green and every thread answered or resolved → independent security review and `security-reviewed` (when the gate asks) → merge queue. Never start the security review against a red or still-moving PR.
-- **CodeRabbit is advisory**: don't wait for it (the free tier stops at "Review limit reached"). A late valid finding is a roadmap candidate, unless release-blocking — a security, isolation or data-integrity defect is fixed before it ships.
-- Open PRs as drafts; mark ready only when the report is written. Merge only on green (`ci-ok` + `security-gate`), through a squash merge queue.
-- **~800 changed lines per PR**, excluding lockfiles, generated bindings and `changelog.d/`. Split bigger items: dependent layers as a GitHub stack, independent items as parallel PRs. Never stack unrelated items.
-- Local e2e only reproduces a failure; don't pre-flight PRs with it. The one local run CI cannot replace is the release-image smoke test (`TAG=<short-sha> make e2e`). Details: [e2e.md](docs/agents/e2e.md), [merging.md](docs/agents/merging.md).
-- If a push starts no `pull_request` run within two minutes, close/reopen the PR or `gh workflow run ci.yml --ref <branch> -f suite=release`.
-- `merge_group` runs never skip by paths and never cancel each other or a PR's run.
-- `.github/security-paths.yml`: touching a listed path fails `security-gate` until a reviewer, never the change's author, adds `security-reviewed`; every push strips it. Relabel after a pure rebase only once `git range-diff` shows the PR's own commits unchanged. Details: [merging.md](docs/agents/merging.md).
+- Land small, dependency-ordered commits directly on `main`. No pull requests are required for Farol.
+- Keep the pre-commit gate enabled. Hosted `main` CI covers cross-architecture images, external provenance, and container integration lanes that the hook does not run.
+- Review changes to credentials, network fencing, and state transitions independently before pushing. The exact candidate must still pass the release gates in [SPEC-V2.md](SPEC-V2.md#12-launch-gates).
 
 ## Subsystem invariants
 

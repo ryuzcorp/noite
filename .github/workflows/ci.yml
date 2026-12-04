@@ -1,18 +1,18 @@
-# Pull-request gate: the shared checks below (`check.yml`: lint, formatting,
-# version-pin drift, every compose variant, script parsing, schema idempotency,
-# the CLI bundle), the Rust crate warning-free with its tests, the worker
-# bundle for Cello, and a build of the release image (pushed nowhere).
-# Release images are a separate workflow (`images.yml`).
+# Pull-request and direct-main gate: the shared checks below (`check.yml`:
+# lint, formatting, version-pin drift, every compose variant, script parsing,
+# schema idempotency, the CLI bundle), the Rust crate warning-free with its
+# tests, the worker bundle for Cello, and a build of the release image
+# (pushed nowhere). Release images are a separate workflow (`images.yml`).
 #
 # The end-to-end lanes (`make e2e`, `make e2e-isolation`) need a container
-# engine plus a few minutes, so the pull-request default is the fast suite:
-# PRs that touch runtime code run the tagged gate automatically, PRs that
-# touch schema or migration paths also run the refusal lane (`make
-# e2e-upgrade`: the last pre-reset release seeds data, the tree must refuse
-# it and leave it untouched), and the `e2e` label upgrades the run to the
-# release suite (every spec). Dispatch from the Actions tab runs the chosen
-# suite. They are the release gate too: `images.yml` runs the release suite
-# plus the refusal lane on every `v*` tag before pushing an image.
+# engine plus a few minutes, so the default is the fast suite: PRs and main
+# pushes that touch runtime code run the tagged gate automatically, PRs and
+# main pushes that touch schema or migration paths also run the refusal lane
+# (`make e2e-upgrade`: the last pre-reset release seeds data, the tree must
+# refuse it and leave it untouched), and the `e2e` label upgrades the run to
+# the release suite (every spec). Dispatch from the Actions tab runs the
+# chosen suite. They are the release gate too: `images.yml` runs the release
+# suite plus the refusal lane on every `v*` tag before pushing an image.
 #
 # Labels never start this workflow: `pull_request` has no `labeled`/`unlabeled`
 # trigger on purpose. A label change (security labels, `e2e`) neither starts
@@ -36,6 +36,13 @@ on:
   pull_request:
     # No `labeled`/`unlabeled`: see above. Reopened still re-runs the gate.
     types: [opened, synchronize, reopened]
+  # Direct-main workflow (no PRs): a push to main runs the same gate, so the
+  # read-only pre-commit hook's deferred legs (full Rust gate, contract
+  # parity, images, e2e/upgrade lanes, store qualification, online pins)
+  # still run before the tree is trusted. PR and tag (`images.yml`)
+  # workflows are unchanged.
+  push:
+    branches: [main]
   # The merge queue runs every job on the merged result, never skipped by
   # paths, with the release suite on both lanes.
   merge_group:
@@ -52,11 +59,12 @@ permissions:
   contents: read
 
 concurrency:
-  # One in-flight run per PR ref (a push cancels the superseded run). Each
-  # merge-queue entry gets its own group from its head SHA, so queued entries
-  # never cancel each other or a PR's run.
+  # One in-flight run per PR ref (a push cancels the superseded run); pushes
+  # to main share the main-ref group, so a newer direct push likewise cancels
+  # the superseded run. Each merge-queue entry gets its own group from its
+  # head SHA, so queued entries never cancel each other or a PR's run.
   group: ci-${{ github.event_name == 'merge_group' && github.sha || github.ref }}
-  # Merge-queue entries must run to completion; PR pushes cancel in progress.
+  # Merge-queue entries must run to completion; PR and main pushes cancel in progress.
   cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
@@ -203,14 +211,15 @@ jobs:
           if-no-files-found: error
 
   # Which runtime-code filter decides the automatic fast run. The `e2e` label
-  # upgrades a pull request to the release suite; docs-only PRs run no lane.
-  # PR-only: the merge queue runs everything with no paths-filter skip.
+  # upgrades a pull request to the release suite; docs-only PRs (and
+  # docs-only main pushes) run no lane. PR-only: the merge queue runs
+  # everything with no paths-filter skip.
   changes:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     # ~3x the 0.1 min p95 (50 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
-    # paths-filter lists a pull request's files through the API.
+    # paths-filter lists a pull request's files through the API; on push it diffs the pushed range locally.
     permissions:
       contents: read
       pull-requests: read
@@ -248,9 +257,10 @@ jobs:
               - 'apps/noite/src/db/migrations.test.ts'
               - 'docker/**'
 
-  # Fast on code pull requests, release on the `e2e` label or by hand from the
-  # Actions tab, always release on merge_group. The lanes live in e2e.yml,
-  # which `images.yml` also runs as the release gate.
+  # Fast on code pull requests and code pushes to main, release on the `e2e`
+  # label or by hand from the Actions tab, always release on merge_group.
+  # On push the suite expression below resolves to fast (no label, no input).
+  # The lanes live in e2e.yml, which `images.yml` also runs as the release gate.
   e2e:
     needs: [changes, image]
     if: always() && needs.image.result == 'success' && (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || contains(github.event.pull_request.labels.*.name, 'e2e') || needs.changes.outputs.code == 'true')
@@ -267,14 +277,14 @@ jobs:
       suite: ${{ (github.event_name == 'merge_group' || contains(github.event.pull_request.labels.*.name, 'e2e')) && 'release' || inputs.suite || 'fast' }}
       image_artifact: noite-ci-image
 
-  # The refusal lane (pre-reset data -> tree refuses), on pull requests that
-  # touch schema or migration paths only (`docker/**` overlaps `code`, so a
-  # compose or lane change alone runs it too — the lane owns those files).
-  # The tag gate (`images.yml`) and the nightly schedule (upgrade.yml) cover
-  # the rest; the merge queue inherits the PR run.
+  # The refusal lane (pre-reset data -> tree refuses), on pull requests and
+  # main pushes that touch schema or migration paths only (`docker/**`
+  # overlaps `code`, so a compose or lane change alone runs it too — the lane
+  # owns those files). The tag gate (`images.yml`) and the nightly schedule
+  # (upgrade.yml) cover the rest; the merge queue inherits the PR run.
   upgrade:
     needs: [changes, image]
-    if: always() && needs.image.result == 'success' && github.event_name == 'pull_request' && needs.changes.outputs.schema == 'true'
+    if: always() && needs.image.result == 'success' && (github.event_name == 'pull_request' || github.event_name == 'push') && needs.changes.outputs.schema == 'true'
     # Permission envelope for the called workflow: the lane downloads the
     # shared image artifact (`actions: read`).
     permissions:
@@ -286,9 +296,10 @@ jobs:
 
   # The merge-queue gate (required check, with `security-gate`): fails if any
   # needed job failed or was cancelled. `skipped` is accepted only where the
-  # paths-filter legitimately skips: docs-only PRs run no lane, and the
-  # `changes` job itself runs on `pull_request` only. On `merge_group` and
-  # `workflow_dispatch` the e2e lanes must be `success`.
+  # paths-filter legitimately skips: docs-only PRs and docs-only main pushes
+  # run no lane, and the `changes` job itself runs on `pull_request` and
+  # `push` only. On `merge_group` and `workflow_dispatch` the e2e lanes must
+  # be `success`.
   ci-ok:
     name: ci-ok
     if: always()
@@ -318,7 +329,7 @@ jobs:
           require_success rust "$rust_result"
           require_success worker "$worker_result"
           require_success image "$image_result"
-          # The paths-filter job runs on pull_request only; elsewhere it is
+          # The paths-filter job runs on pull_request and push; elsewhere it is
           # legitimately skipped.
           case "$changes_result" in
             success|skipped) ;;
@@ -337,10 +348,10 @@ jobs:
               *) echo "::error::e2e must be success or skipped, was $e2e_result"; fail=1 ;;
             esac
           fi
-          # The upgrade lane runs on schema-path pull requests only: `skipped`
-          # is accepted everywhere else, exactly when the upgrade job's own
-          # condition is false.
-          upgrade_expected="${{ github.event_name == 'pull_request' && needs.changes.outputs.schema == 'true' }}"
+          # The upgrade lane runs on schema-path pull requests and main pushes
+          # only: `skipped` is accepted everywhere else, exactly when the
+          # upgrade job's own condition is false.
+          upgrade_expected="${{ (github.event_name == 'pull_request' || github.event_name == 'push') && needs.changes.outputs.schema == 'true' }}"
           if [ "$upgrade_expected" = "true" ]; then
             require_success upgrade "$upgrade_result"
           else

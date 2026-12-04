@@ -16,4 +16,4 @@ The runner returns **raw JSON objects, never a `{ body }` envelope**. `GET /v1/a
 
 ## Schema
 
-Its SQLite shape lives in two idempotent files — `apps/runner/schema.sql` (main DB) and `apps/runner/schema.metrics.sql` (the ATTACHed `metrics` DB) — with installs upgraded by the numbered steps in `schema_version.rs` (see [SPEC: Runner schema evolution](../../SPEC.md#runner-schema-evolution)). Do not reintroduce `apps/runner/migrations/` or `sqlx::migrate!`.
+Its SQLite shape lives in two idempotent files — `apps/runner/schema.sql` (main DB) and `apps/runner/schema.metrics.sql` (the `ATTACH`ed metrics DB). `schema_version.rs` refuses pre-Farol databases; Noite 0.3.0 requires a fresh install. Do not reintroduce `apps/runner/migrations/` or `sqlx::migrate!`.
