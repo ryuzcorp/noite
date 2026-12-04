@@ -31,6 +31,7 @@ pub mod loop_;
 pub mod master_key;
 pub mod memory;
 pub mod metrics;
+pub mod mirror;
 pub mod netisolation;
 pub mod opt_out;
 pub mod package_manager;

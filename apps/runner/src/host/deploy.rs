@@ -70,7 +70,7 @@ pub fn ci_cache_volume_install_prefix(cfg: &Config) -> String {
 /// containment is active (without containment the cgroup globals stay unset,
 /// so the globals-based flags would silently vanish in the lane). `0` keeps
 /// the old 1024 MiB fallback, matching the container's `memory_mb`.
-fn ci_container_budgets(build_memory_mb: u64, cores: u64) -> (u64, u64) {
+pub fn ci_container_budgets(build_memory_mb: u64, cores: u64) -> (u64, u64) {
     let memory_mb = if build_memory_mb == 0 {
         1024
     } else {
@@ -289,6 +289,14 @@ impl Drop for HeavyPermit<'_> {
 fn heavy_gate(cfg: &Config) -> &'static HeavyGate {
     static GATE: std::sync::OnceLock<HeavyGate> = std::sync::OnceLock::new();
     GATE.get_or_init(|| HeavyGate::new(cfg.build_concurrency.max(1) as usize))
+}
+
+/// The process's one heavy-job pool (SPEC-V2 §9.2) for non-deploy lanes:
+/// standalone CI claims it at preview priority so production deploys always
+/// preempt queued checks. Same static as the deploy lane — never a second
+/// semaphore.
+pub fn shared_heavy_gate(cfg: &Config) -> &'static HeavyGate {
+    heavy_gate(cfg)
 }
 
 pub async fn claim_owned(deploying: &Deploying, app_id: &str) -> Option<AppClaim> {
@@ -1528,6 +1536,31 @@ async fn deploy_inner_stages(
     // Artifact built and checks passed: the candidate stages next. A newer
     // generation that won the target while the build ran stops this run
     // before it stages anything, instead of burning the heavy slot further.
+    // Required-checks gate (SPEC-V2 §8.1, branch protection on the runner):
+    // only the runner's recorded pass for this exact SHA under the current
+    // policy promotes the candidate. A failed or stale check fails the
+    // deploy here — before staging, migrating, or activating — so the live
+    // version is untouched.
+    match crate::workflows::checks::promotion_allowed(pool, &app.id, &commit_sha).await {
+        Ok(verdict) if verdict.is_allowed() => {}
+        Ok(verdict) => {
+            let detail = format!(
+                "required checks not satisfied for {}: {}",
+                commit_sha,
+                verdict.missing().join(", ")
+            );
+            progress
+                .log(DeployStatus::Building, &format!("{detail}\n"))
+                .await?;
+            super::target_fence::fail(pool, fence, false, &detail).await;
+            anyhow::bail!("{detail}");
+        }
+        Err(e) => {
+            let detail = format!("required-checks gate unavailable: {e}");
+            super::target_fence::fail(pool, fence, false, &detail).await;
+            anyhow::bail!("{detail}");
+        }
+    }
     if !super::target_fence::step(pool, fence, TargetDeployStatus::Checking).await? {
         anyhow::bail!("deploy superseded: a newer generation won the target; not staging");
     }

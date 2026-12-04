@@ -84,6 +84,13 @@ pub const MAX_ASSERTION_NAME_LEN: usize = 128;
 pub const MAX_BINDING_LEN: usize = 64;
 /// Hard cap on SQL column names in `sql_columns`, in bytes.
 pub const MAX_COLUMN_LEN: usize = 128;
+/// Hard cap on declared outbound stubs (v2.1 display; the stub proxy lands
+/// with execution and reads these verbatim).
+pub const MAX_STUBS: usize = 16;
+/// Hard cap on a stub match URL, in bytes.
+pub const MAX_STUB_URL_LEN: usize = 2048;
+/// Hard cap on a stub name, in chars.
+pub const MAX_STUB_NAME_LEN: usize = 128;
 
 /// v2.0 egress mode. `block` is the default and the only accepted value:
 /// Replay fleets run with all non-loopback outbound traffic blocked. v2.1
@@ -118,6 +125,12 @@ pub struct Scenario {
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_egress")]
     pub egress: Egress,
+    /// Declared outbound mocks (v2.1 display): method + absolute match URL
+    /// per external call the runner-local stub proxy answers deterministically.
+    /// Parsed and displayed only — the executor ignores these until the stub
+    /// proxy lands, and unmatched outbound traffic stays hard-blocked.
+    #[serde(default)]
+    pub stubs: Vec<StubRule>,
     #[serde(default)]
     pub normalize: Normalize,
     pub steps: Vec<Step>,
@@ -144,6 +157,19 @@ pub struct Normalize {
     pub json_fields: Vec<String>,
     #[serde(default)]
     pub sql_columns: BTreeMap<String, Vec<String>>,
+}
+
+/// One declared outbound mock (v2.1 display): an external call the stub
+/// proxy answers deterministically instead of blocking. `method` uses the
+/// same vocabulary as step requests; `url` is an absolute `http(s)` match
+/// URL (prefix match on the request URL, no userinfo, no credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StubRule {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// One sequenced HTTP step. Cookies flow automatically through the
@@ -305,6 +331,10 @@ pub enum ScenarioError {
         column: String,
         reason: String,
     },
+    #[error("scenario declares {got} stubs, max is {MAX_STUBS}")]
+    TooManyStubs { got: usize },
+    #[error("stub {index}: bad stub: {reason}")]
+    BadStub { index: usize, reason: String },
     #[error("scenario declares {got} assertions, max is {MAX_ASSERTIONS}")]
     TooManyAssertions { got: usize },
     #[error("assertion {index}: bad binding {binding:?}: {reason}")]
@@ -375,7 +405,7 @@ impl Scenario {
                 })
             })
             .collect();
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "assertions": assertions,
             "egress": "block",
             "env": self.env,
@@ -388,6 +418,26 @@ impl Scenario {
             "timeout_seconds": self.timeout_seconds,
             "version": self.version,
         });
+        // Stubs shape execution once the proxy lands, so they join the digest
+        // — but only when declared. Omitting the empty list keeps every
+        // pre-stub scenario digest (and its stored pins) byte-stable.
+        if !self.stubs.is_empty() {
+            value.as_object_mut().expect("canonical object").insert(
+                "stubs".to_string(),
+                serde_json::Value::Array(
+                    self.stubs
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "method": s.method,
+                                "url": s.url,
+                                "name": s.name,
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+        }
         serde_json::to_vec(&value).expect("scenario canonical JSON serializes")
     }
 
@@ -403,6 +453,7 @@ impl Scenario {
         }
         self.validate_fixture()?;
         self.validate_env()?;
+        self.validate_stubs()?;
         self.validate_normalize()?;
         self.validate_steps()?;
         self.validate_assertions()?;
@@ -459,6 +510,51 @@ impl Scenario {
                     key: key.clone(),
                     reason: "value contains NUL".to_string(),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Declared outbound mocks (v2.1 display): bounded count, request-method
+    /// vocabulary, absolute `http(s)` match URLs. Parsed and displayed only —
+    /// the executor ignores these until the stub proxy lands.
+    fn validate_stubs(&mut self) -> Result<(), ScenarioError> {
+        const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+        if self.stubs.len() > MAX_STUBS {
+            return Err(ScenarioError::TooManyStubs {
+                got: self.stubs.len(),
+            });
+        }
+        for (index, stub) in self.stubs.iter_mut().enumerate() {
+            let upper = stub.method.to_ascii_uppercase();
+            if !METHODS.contains(&upper.as_str()) {
+                return Err(ScenarioError::BadStub {
+                    index,
+                    reason: format!(
+                        "bad method {:?}, expected one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
+                        stub.method
+                    ),
+                });
+            }
+            stub.method = upper;
+            check_stub_url(&stub.url).map_err(|reason| ScenarioError::BadStub {
+                index,
+                reason: reason.to_string(),
+            })?;
+            if let Some(name) = stub.name.as_deref() {
+                let trimmed = name.trim();
+                if trimmed.is_empty() || name.chars().count() > MAX_STUB_NAME_LEN {
+                    return Err(ScenarioError::BadStub {
+                        index,
+                        reason: format!("bad name: must be 1..={MAX_STUB_NAME_LEN} chars"),
+                    });
+                }
+                if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(ScenarioError::BadStub {
+                        index,
+                        reason: "bad name: must not contain control characters".to_string(),
+                    });
+                }
             }
         }
         Ok(())
@@ -895,6 +991,30 @@ fn check_local_path(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Absolute stub match URL: `http` or `https`, a host, no userinfo, no
+/// whitespace/control characters, bounded length. Prefix match happens at
+/// the proxy; the loader only refuses ambiguous shapes.
+fn check_stub_url(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("must not be empty");
+    }
+    if raw.len() > MAX_STUB_URL_LEN {
+        return Err("too long");
+    }
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .ok_or("must be an absolute http(s) URL")?;
+    if rest.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("must have a host and no whitespace or control characters");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains("..") {
+        return Err("must have a valid host (no userinfo)");
+    }
+    Ok(())
+}
+
 /// Env is non-secret synthetic vars only. The loader refuses secret-like
 /// names (`*_SECRET`, `*_TOKEN`, `*_PASSWORD`, private keys) and the
 /// runner-reserved `NOITE_`/`RUNNER_` prefixes; production credentials never
@@ -1143,9 +1263,101 @@ assertions:
     fn rejects_unknown_fields() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&section_7_1_json()).expect("example is JSON");
-        doc["stubs"] = serde_json::json!([{ "method": "POST", "url": "https://api.stripe.com/x" }]);
-        let err = Scenario::parse_json(&doc.to_string()).expect_err("stubs refused in v1");
+        doc["bogus"] = serde_json::Value::from(true);
+        let err = Scenario::parse_json(&doc.to_string()).expect_err("unknown fields refused");
         assert!(matches!(err, ScenarioError::Syntax(_)), "{err}");
+    }
+
+    #[test]
+    fn accepts_declared_stubs_for_display() {
+        // v2.1 display: stubs parse (and validate) so the display layer can
+        // render them; the executor ignores them until the stub proxy lands.
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&section_7_1_json()).expect("example is JSON");
+        doc["stubs"] = serde_json::json!([
+            { "method": "post", "url": "https://api.stripe.com/v1/charges", "name": "stripe" },
+            { "method": "GET", "url": "https://api.resend.com/emails" },
+        ]);
+        let scenario = Scenario::parse_json(&doc.to_string()).expect("stubs parse");
+        assert_eq!(scenario.stubs.len(), 2);
+        assert_eq!(
+            scenario.stubs[0].method, "POST",
+            "methods normalize to uppercase"
+        );
+        assert_eq!(scenario.stubs[0].name.as_deref(), Some("stripe"));
+        // Stubs participate in the digest: the same execution inputs pin the
+        // same scenario, stubs included.
+        let redigested = Scenario::parse_json(
+            &serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "steps": doc["steps"],
+                "stubs": doc["stubs"],
+            }))
+            .expect("re-encode"),
+        )
+        .expect("minimal stub scenario parses");
+        assert_eq!(redigested.stubs, scenario.stubs);
+    }
+
+    #[test]
+    fn refuses_bad_stubs() {
+        let mut bad_method: serde_json::Value =
+            serde_json::from_str(&section_7_1_json()).expect("example is JSON");
+        bad_method["stubs"] =
+            serde_json::json!([{ "method": "QUERY", "url": "https://x.example/" }]);
+        assert!(
+            matches!(
+                Scenario::parse_json(&bad_method.to_string()),
+                Err(ScenarioError::BadStub { .. })
+            ),
+            "bad stub methods refuse"
+        );
+        let mut relative: serde_json::Value =
+            serde_json::from_str(&section_7_1_json()).expect("example is JSON");
+        relative["stubs"] = serde_json::json!([{ "method": "GET", "url": "/relative/path" }]);
+        assert!(
+            matches!(
+                Scenario::parse_json(&relative.to_string()),
+                Err(ScenarioError::BadStub { .. })
+            ),
+            "relative stub URLs refuse"
+        );
+        let mut userinfo: serde_json::Value =
+            serde_json::from_str(&section_7_1_json()).expect("example is JSON");
+        userinfo["stubs"] =
+            serde_json::json!([{ "method": "GET", "url": "https://user:pass@x.example/" }]);
+        assert!(
+            matches!(
+                Scenario::parse_json(&userinfo.to_string()),
+                Err(ScenarioError::BadStub { .. })
+            ),
+            "stub URLs with userinfo refuse"
+        );
+        let mut many: serde_json::Value =
+            serde_json::from_str(&section_7_1_json()).expect("example is JSON");
+        many["stubs"] = serde_json::Value::Array(
+            (0..MAX_STUBS + 1)
+                .map(|i| serde_json::json!({ "method": "GET", "url": format!("https://x.example/{i}") }))
+                .collect(),
+        );
+        assert!(
+            matches!(
+                Scenario::parse_json(&many.to_string()),
+                Err(ScenarioError::TooManyStubs { .. })
+            ),
+            "too many stubs refuse"
+        );
+        let mut unknown: serde_json::Value =
+            serde_json::from_str(&section_7_1_json()).expect("example is JSON");
+        unknown["stubs"] =
+            serde_json::json!([{ "method": "GET", "url": "https://x.example/", "handler": "x" }]);
+        assert!(
+            matches!(
+                Scenario::parse_json(&unknown.to_string()),
+                Err(ScenarioError::Syntax(_))
+            ),
+            "unknown stub fields refuse"
+        );
     }
 
     #[test]

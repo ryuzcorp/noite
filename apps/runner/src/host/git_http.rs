@@ -1087,11 +1087,44 @@ pub async fn receive_pack(
     } else {
         "push"
     };
-    match git_policy::check_push_policy(role, &parsed) {
-        PolicyDecision::Allow => {}
-        PolicyDecision::Deny(msg) => {
-            audit_push(&state.pool, &access, &app.id, None, "refused").await;
-            return (StatusCode::FORBIDDEN, msg).into_response();
+    // v2.1 outage mode (SPEC-V2 §6.2): while GitHub is unreachable, mirrored
+    // upstream refs are read-only and authorized pushes land on
+    // `refs/heads/local/*` only. Admins keep the full policy; everyone else
+    // moves through the outage gate, which directs them at `local/<name>`.
+    if role != "admin"
+        && crate::host::mirror::outage_active(&state.pool)
+            .await
+            .unwrap_or(false)
+    {
+        let flags: Vec<(String, bool, bool)> = parsed
+            .iter()
+            .map(|cmd| {
+                (
+                    cmd.refname.clone(),
+                    crate::host::git_policy::is_zero_oid(&cmd.new),
+                    crate::host::git_policy::is_zero_oid(&cmd.old),
+                )
+            })
+            .collect();
+        let updates = crate::host::git_policy::updates_needing_ff(&parsed)
+            .into_iter()
+            .map(|(r, o, n)| (r.to_string(), o.to_string(), n.to_string()))
+            .collect();
+        match crate::host::mirror::check_local_push(&flags, updates) {
+            crate::host::mirror::LocalPush::Allow => {}
+            crate::host::mirror::LocalPush::NeedsFfCheck(_) => {}
+            crate::host::mirror::LocalPush::Deny(msg) => {
+                audit_push(&state.pool, &access, &app.id, None, "refused").await;
+                return (StatusCode::FORBIDDEN, msg).into_response();
+            }
+        }
+    } else {
+        match git_policy::check_push_policy(role, &parsed) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny(msg) => {
+                audit_push(&state.pool, &access, &app.id, None, "refused").await;
+                return (StatusCode::FORBIDDEN, msg).into_response();
+            }
         }
     }
     let bare = match state.wal.ensure_synced_locked(&app.slug).await {
@@ -1175,6 +1208,27 @@ pub async fn receive_pack(
                     "ok",
                 )
                 .await;
+            }
+            // Outage resume set (SPEC-V2 §6.2, v2.1): every local-only tip is
+            // tracked in the mirror queue, so the reconnect pass reconciles
+            // exactly what moved while GitHub was unreachable. Best-effort:
+            // a dropped enqueue never fails the push it records.
+            for tip in &moved.tips {
+                if tip
+                    .git_ref
+                    .starts_with(crate::host::mirror::LOCAL_REF_PREFIX)
+                {
+                    if let Err(e) = crate::host::mirror::enqueue_sync(
+                        &state.pool,
+                        &app.id,
+                        &tip.git_ref,
+                        &tip.bundle.sha,
+                    )
+                    .await
+                    {
+                        tracing::warn!(refname = %tip.git_ref, error = %e, "mirror queue enqueue failed");
+                    }
+                }
             }
             // A deleted ref's environment is torn down on its own task, so the
             // push does not wait for a fleet drain; `moved.tips` below holds

@@ -12,6 +12,7 @@ import { pr } from "./pr.js";
 import { logs, rollback } from "./release.js";
 import { fixture, replay } from "./replay.js";
 import { sandbox } from "./sandbox.js";
+import { ci, doctor } from "./workflows.js";
 
 // Bundled from package.json at build time (the bundler inlines the JSON import), so
 // the advertised version can never drift from the published package.
@@ -29,6 +30,8 @@ const root = Command.make("noite").pipe(
     sandbox,
     replay,
     fixture,
+    ci,
+    doctor,
     deploy,
     environments,
     logs,

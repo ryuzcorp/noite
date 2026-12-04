@@ -629,6 +629,24 @@ async fn handle(
                             installation_id,
                             repository_id,
                         ));
+                    } else if let Some(tip) = crate::host::mirror::parse_fork_tip(&json) {
+                        // Fork watch (SPEC-V2 §6.2, v2.1): fork PRs never
+                        // execute, but their tips are watched so the
+                        // reconnect pass reconciles them. Fire-and-forget —
+                        // the delivery is already durable.
+                        let pool = state.pool.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::host::mirror::note_fork_tip(
+                                &pool,
+                                &tip.repo,
+                                &tip.refname,
+                                &tip.sha,
+                            )
+                            .await
+                            {
+                                tracing::warn!(error = %e, "fork tip watch failed");
+                            }
+                        });
                     }
                 }
             }

@@ -23,6 +23,7 @@ mod farol_projects;
 mod farol_replay;
 mod farol_sandbox;
 mod farol_streams;
+mod farol_workflows;
 pub mod git;
 pub mod github_webhook;
 pub mod limits;

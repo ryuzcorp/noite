@@ -23,6 +23,7 @@ mod telemetry;
 #[cfg(test)]
 mod testutil;
 mod void_cmd;
+mod workflows;
 
 use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc};
@@ -193,6 +194,16 @@ async fn main() -> anyhow::Result<()> {
     // config, no logging setup, nothing started — it must not need runner env.
     if argv.first().map(String::as_str) == Some("sandbox-relay") {
         return host::sandbox::relay::run_standalone(&argv[1..]).await;
+    }
+    // GitHub outage cutover gate (SPEC-V2 §6.2, v2.1): drain the mirror
+    // queue exactly once, run one reconcile tick, and exit with the pass
+    // report (0 clean, 1 blocked/parked, 2 internal error). Needs only the
+    // runner env (database + master key via Config), never the daemon.
+    if argv.first().map(String::as_str) == Some("reconcile")
+        && argv.get(1).map(String::as_str) == Some("--once")
+    {
+        let config = Config::from_env()?;
+        std::process::exit(host::mirror::reconcile_once(&config).await);
     }
 
     tracing_subscriber::fmt()
@@ -781,6 +792,15 @@ async fn main() -> anyhow::Result<()> {
             admission,
             shutdown,
         ));
+    }
+    // Standalone CI worker (SPEC-V2 §8.1, v2.1): claims queued workflow runs
+    // against the shared heavy-job pool at preview priority. Exits with the
+    // process (shutdown flag), like the replay worker above.
+    {
+        let pool = pool.clone();
+        let config = config.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(crate::workflows::run::ci_worker(pool, config, shutdown));
     }
     // Tenant fleets boot from here (the loop's first tick spawns them all, in
     // this same millisecond). Farol runs no local control UI: the runner

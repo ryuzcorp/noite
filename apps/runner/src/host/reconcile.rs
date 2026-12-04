@@ -628,6 +628,48 @@ impl GithubApi {
             updated: false,
         })
     }
+
+    /// Mirror one workflow run's check results to the commit that triggered
+    /// it (SPEC-V2 §8.1, v2.1): one status per job, all pinned to `sha`
+    /// (the PR head the run observed, never the moving branch tip). The
+    /// repository resolves by id, like the sticky comment above; contexts
+    /// come from `workflows::status` (`noite/<check>`). Best-effort from the
+    /// CI worker: a failed POST warns and never fails the run it reports on.
+    pub async fn post_commit_statuses(
+        &self,
+        installation_id: i64,
+        repository_id: i64,
+        sha: &str,
+        statuses: &[crate::workflows::status::CommitStatus],
+    ) -> anyhow::Result<()> {
+        let jwt = app_jwt(self.app_id, &self.pem)?;
+        let token = installation_token(&self.client, &self.api_base, &jwt, installation_id).await?;
+        let repo: RepoResponse = check_response(
+            api_get(
+                &self.client,
+                &format!("{}/repositories/{repository_id}", self.api_base),
+                &token,
+            )
+            .await?,
+            "repository lookup",
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("github repository lookup decoded nothing usable: {e:#}"))?;
+        for status in statuses {
+            crate::workflows::status::post_commit_status(
+                &self.client,
+                &self.api_base,
+                &token,
+                &repo.full_name,
+                sha,
+                status,
+            )
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -873,12 +915,13 @@ pub async fn tick_once(
         });
     };
     let api = GithubApi::new(&cfg.github_api_base, app.app_id, app.pem)?;
-    tick_with(pool, &api, now).await
+    tick_with(pool, cfg, &api, now).await
 }
 
 /// Test seam: the same drain over an injected resolver (no network).
 pub async fn tick_with(
     pool: &SqlitePool,
+    cfg: &Config,
     resolver: &dyn TipResolver,
     now: DateTime<Utc>,
 ) -> anyhow::Result<TickReport> {
@@ -892,7 +935,7 @@ pub async fn tick_with(
         // A failed batch releases its claims for the next tick and stops
         // this one: reclaiming inside the same tick would spin on a sick
         // API until the batch cap instead of backing off to the cadence.
-        if drain_batch(pool, resolver, &claimed, now, &mut report).await? {
+        if drain_batch(pool, cfg, resolver, &claimed, now, &mut report).await? {
             break;
         }
     }
@@ -901,6 +944,7 @@ pub async fn tick_with(
 
 async fn drain_batch(
     pool: &SqlitePool,
+    cfg: &Config,
     resolver: &dyn TipResolver,
     claimed: &[String],
     now: DateTime<Utc>,
@@ -931,7 +975,7 @@ async fn drain_batch(
                 );
                 settled.extend(ids);
             }
-            Some(binding) => match reconcile_project(pool, resolver, &binding, now).await {
+            Some(binding) => match reconcile_project(pool, cfg, resolver, &binding, now).await {
                 Ok(stats) => {
                     report.advanced += stats.advanced;
                     report.coalesced += stats.coalesced;
@@ -982,6 +1026,7 @@ struct ProjectStats {
 
 async fn reconcile_project(
     pool: &SqlitePool,
+    cfg: &Config,
     resolver: &dyn TipResolver,
     binding: &ProjectBinding,
     now: DateTime<Utc>,
@@ -1042,7 +1087,34 @@ async fn reconcile_project(
             }
         }
     }
+    // Reconnect divergence report: the tick just resolved live tips, so if
+    // an outage was in effect, name the local-only commits the remote
+    // dropped. Observability only — a failed report warns, never fails
+    // the batch that just recovered.
+    if let Err(e) = report_reconnect(pool, cfg, binding, &tips.tips).await {
+        tracing::warn!(app_id = %binding.app_id, error = %e, "reconnect report failed; continuing");
+    }
     Ok(stats)
+}
+/// Reconnect pass entry: slug lookup plus the mirror divergence report.
+/// Best effort — a missing project or an unreadable mirror skips quietly;
+/// errors come back for the caller to log, never to fail the batch.
+async fn report_reconnect(
+    pool: &SqlitePool,
+    cfg: &Config,
+    binding: &ProjectBinding,
+    remote: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let Some(app_row) = crate::db::get_app(pool, &binding.app_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("project read failed: {e:#}"))?
+    else {
+        return Ok(());
+    };
+    crate::host::mirror::reconnect_pass(pool, cfg, &binding.app_id, &app_row.slug, remote)
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[derive(sqlx::FromRow)]
@@ -1704,7 +1776,14 @@ mod tests {
         assert!(!deliver(&pool, "d-1").await, "same delivery id dedups");
         assert!(deliver(&pool, "d-2").await);
         let tips = FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_B)]);
-        let report = tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!(report.deliveries, 2);
         assert_eq!(report.advanced, 1);
         let target_id = production_target_id(&pool).await;
@@ -1712,7 +1791,14 @@ mod tests {
         assert_eq!(desired.as_deref(), Some(SHA_B));
         // A redelivered event for the same tip coalesces: no new generation.
         assert!(deliver(&pool, "d-3").await);
-        let report = tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!((report.advanced, report.coalesced), (0, 1));
         assert_eq!(
             desired_of(&pool, &target_id).await,
@@ -1734,7 +1820,14 @@ mod tests {
         deliver(&pool, "d-1").await;
         let tips =
             FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_A), ("other", SHA_F)]);
-        tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         let target_id = production_target_id(&pool).await;
         assert_eq!(
             desired_of(&pool, &target_id).await.0.as_deref(),
@@ -1759,7 +1852,14 @@ mod tests {
             "main",
             &[("main", SHA_A), ("feat", SHA_F), ("evil", SHA_B)],
         );
-        let report = tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!(report.advanced, 2, "production plus the one bound preview");
         let (desired, _) = desired_of(&pool, &preview.id).await;
         assert_eq!(desired.as_deref(), Some(SHA_F));
@@ -1781,7 +1881,14 @@ mod tests {
             .await
             .expect("fork delivery");
         let tips = FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_A)]);
-        let report = tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!((report.deliveries, report.advanced), (1, 0));
         let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM deployment_target")
             .fetch_one(&pool)
@@ -1803,14 +1910,28 @@ mod tests {
         bind(&pool).await;
         deliver(&pool, "d-1").await;
         let tips = FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_A)]);
-        tick_with(&pool, &tips, fixed_now()).await.expect("advance");
+        tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("advance");
         let target_id = production_target_id(&pool).await;
         let (_, generation) = desired_of(&pool, &target_id).await;
         record_pin(&pool, &target_id, PinReason::Stop, SHA_A)
             .await
             .expect("pin");
         deliver(&pool, "d-2").await;
-        let report = tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!((report.pins_held, report.advanced), (1, 0));
         assert_eq!(
             desired_of(&pool, &target_id).await,
@@ -2145,7 +2266,14 @@ mod tests {
             1
         );
         let tips = FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_B)]);
-        let report = tick_with(&pool, &tips, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!((report.deliveries, report.advanced), (1, 1));
         pool.close().await;
     }
@@ -2162,7 +2290,14 @@ mod tests {
             .await
             .expect("pin received_at");
         let down = FakeResolver::failing(INST, REPO);
-        let report = tick_with(&pool, &down, fixed_now()).await.expect("drain");
+        let report = tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &down,
+            fixed_now(),
+        )
+        .await
+        .expect("drain");
         assert_eq!(report.deliveries, 1);
         assert_eq!(report.advanced, 0);
         let status = sync_status(&pool, APP_ID).await.expect("status");
@@ -2175,7 +2310,14 @@ mod tests {
             "failed claims are released, not lost"
         );
         let tips = FakeResolver::with_tips(INST, REPO, "main", &[("main", SHA_A)]);
-        tick_with(&pool, &tips, fixed_now()).await.expect("recover");
+        tick_with(
+            &pool,
+            &crate::config::config_for_tests(),
+            &tips,
+            fixed_now(),
+        )
+        .await
+        .expect("recover");
         let status = sync_status(&pool, APP_ID).await.expect("status");
         assert_eq!(status.blocking_error, None, "success clears the block");
         assert_eq!(status.mirror_lag_s, 0);

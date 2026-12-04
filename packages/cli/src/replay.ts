@@ -33,6 +33,10 @@ export const replayPath = (id: string): string =>
 /** `GET /v2/replays/{replay_id}/diff`. */
 export const replayDiffPath = (id: string): string => `${replayPath(id)}/diff`;
 
+/** `GET /v2/replays/{replay_id}/display` — v2.1 display document. */
+export const replayDisplayPath = (id: string): string =>
+  `${replayPath(id)}/display`;
+
 /** `GET /v2/projects/{project_id}/d1/schema`. */
 export const schemaDumpPath = (project: string, database: string): string => {
   const base = `/v2/projects/${encodeURIComponent(project)}/d1/schema`;
@@ -276,11 +280,24 @@ const dumpSchema = Command.make(
   )
 );
 
+const display = Command.make(
+  "display",
+  {
+    replay: Argument.String("replay"),
+    runnerUrl: runnerUrlFlag,
+  },
+  runV2Get((flags: { replay: string }) => replayDisplayPath(flags.replay))
+).pipe(
+  Command.withDescription(
+    "One Replay run's v2.1 display: banners, stubs, side-effect diffs"
+  )
+);
+
 export const replay = Command.make("replay").pipe(
   Command.withDescription(
     "Queue and read Replay comparisons (grant bearer from NOITE_GRANT)"
   ),
-  Command.withSubcommands([run, status, diff])
+  Command.withSubcommands([run, status, diff, display])
 );
 
 export const fixture = Command.make("fixture").pipe(

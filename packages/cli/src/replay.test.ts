@@ -8,6 +8,7 @@ import {
   parseFixtureRefs,
   parsePairs,
   replayDiffPath,
+  replayDisplayPath,
   replayPath,
   replayRunPath,
   schemaDumpPath,
@@ -152,5 +153,11 @@ describe("v2Post", () => {
     );
 
     expect(String(error)).toContain("grant refused by the runner (401)");
+  });
+});
+
+describe("replay display path", () => {
+  test("display hangs off the run", () => {
+    expect(replayDisplayPath("r/1")).toBe("/v2/replays/r%2F1/display");
   });
 });

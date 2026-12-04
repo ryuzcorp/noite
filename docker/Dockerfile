@@ -104,7 +104,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libs
 COPY apps/runner/Cargo.toml apps/runner/Cargo.lock ./
 COPY apps/runner/src ./src
 # The schemas are `include_str!`-embedded: needed to build, never shipped.
-COPY apps/runner/schema.sql apps/runner/schema.metrics.sql ./
+COPY apps/runner/schema*.sql ./
 # The Void proxy worker is `include_str!`-embedded the same way:
 # `src/host/void_proxy.rs` includes `../../../void-proxy/...`, which is
 # `/void-proxy/...` from this stage's `/src` crate root. Only the shipped
@@ -156,6 +156,7 @@ ARG PNPM_SHA512
 # Re-declared so they can be read after FROM: the global defaults (or the
 # --build-arg values) are what the ENV block below bakes in.
 ARG CELLO_VERSION
+ARG NOITE_BUILD_VERSION
 ARG DOCKER_VERSION
 # bun: tenant `bun install` / builds. node: real Node (not bun's shim) for
 # tenant steps that need it, e.g. loading `cloudflare.config.ts` (the `cf`
