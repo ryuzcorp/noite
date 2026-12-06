@@ -1,5 +1,5 @@
 // Landing page behaviour: copy buttons and tour chapters (the install tabs
-// are daisyUI radio tabs and need no script). Runs on
+// are CSS-only radio tabs and need no script). Runs on
 // every Astro page load, since Blume navigates with the client router.
 
 const COPIED_MS = 1600;

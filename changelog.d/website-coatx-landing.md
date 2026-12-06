@@ -1,0 +1,3 @@
+### Changed
+
+- The marketing landing page (`apps/website/pages/index.astro`) now styles its buttons and FAQ disclosures with coatx recipes (`coatx/button`, `coatx/collapsible`, `coatx/themes.stylex`) instead of daisyUI, and the install tabs are CSS-only radio tabs. `apps/website/theme.css` drops the daisyUI plugin blocks in favor of a layered `@import "coatx/styles.css" layer(coatx)` plus Blume-mapped color tokens (with a static deep-ocean `[data-theme="noite"]` scope for the night sections); the `daisyui` dependency is removed. Why: the VICE stack (coatx on StyleX) replaces Tailwind plus daisyUI in templates and the site. Operator action: none — the site rebuilds and deploys through the existing `website.yml` Pages workflow.
