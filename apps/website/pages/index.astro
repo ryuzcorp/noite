@@ -1,9 +1,18 @@
 ---
 // Landing page at `/` (Blume custom page: it wins over any generated route
-// there). Copy lives in ./_home/content.ts. Styling is Tailwind plus daisyUI
-// (prefixed `d-`); both are configured in ../theme.css.
+// there). Copy lives in ./_home/content.ts. Buttons and FAQ disclosures are
+// coatx recipes called below; the rest is Tailwind on Blume tokens. Both are
+// configured in ../theme.css.
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
+
+import { button } from "coatx/button";
+import {
+  collapsible,
+  collapsibleContent,
+  collapsibleTrigger,
+} from "coatx/collapsible";
+import { theme, themeStyle } from "coatx/themes.stylex";
 
 import {
   FAQ,
@@ -21,6 +30,70 @@ import logoSvg from "../public/logo.svg?raw";
 
 const { config } = data;
 const hasVideo = TOUR.src !== "";
+
+// coatx tokens follow Blume in day sections, so recipes match the docs in
+// both modes; night sections override them with static deep-ocean values.
+const coatxDay = theme("light");
+
+const coatxDayStyle = themeStyle({
+  colors: {
+    accent: "var(--blume-accent)",
+    accentForeground: "var(--blume-accent-foreground)",
+    background: "var(--blume-background)",
+    border: "var(--blume-border)",
+    card: "var(--blume-background)",
+    cardForeground: "var(--blume-foreground)",
+    foreground: "var(--blume-foreground)",
+    input: "var(--blume-border)",
+    muted: "var(--blume-muted)",
+    mutedForeground: "var(--blume-muted-foreground)",
+    popover: "var(--blume-background)",
+    popoverForeground: "var(--blume-foreground)",
+    primary: "var(--blume-accent)",
+    primaryForeground: "var(--blume-accent-foreground)",
+    ring: "var(--blume-accent)",
+    secondary: "var(--blume-muted)",
+    secondaryForeground: "var(--blume-foreground)",
+  },
+  fonts: {
+    mono: "var(--blume-font-mono)",
+    sans: "var(--blume-font-body)",
+  },
+});
+
+const coatxNight = theme("dark");
+
+const coatxNightStyle = themeStyle({
+  colors: {
+    accent: "oklch(91% 0.096 180.426)",
+    accentForeground: "oklch(27% 0.046 192.524)",
+    background: "oklch(15% 0.018 205)",
+    border: "oklch(29% 0.035 195)",
+    card: "oklch(19% 0.024 200)",
+    cardForeground: "oklch(96% 0.012 190)",
+    destructive: "oklch(70% 0.19 22)",
+    destructiveForeground: "oklch(96% 0.015 12.422)",
+    foreground: "oklch(96% 0.012 190)",
+    input: "oklch(29% 0.035 195)",
+    muted: "oklch(19% 0.024 200)",
+    mutedForeground: "oklch(72% 0.03 195)",
+    popover: "oklch(19% 0.024 200)",
+    popoverForeground: "oklch(96% 0.012 190)",
+    primary: "oklch(91% 0.096 180.426)",
+    primaryForeground: "oklch(27% 0.046 192.524)",
+    ring: "oklch(91% 0.096 180.426)",
+    secondary: "oklch(69% 0.17 162.48)",
+    secondaryForeground: "oklch(20% 0.04 170)",
+  },
+  fonts: {
+    mono: "var(--blume-font-mono)",
+    sans: "var(--blume-font-body)",
+  },
+});
+
+const primaryCta = button();
+const outlineCta = button({ variant: "outline" });
+const copyButton = button({ size: "xs", variant: "outline" });
 
 // Shared class strings: the bordered frame every section sits in.
 const section = "border-t border-base-300";
@@ -60,11 +133,12 @@ const link =
     title: "Noite: the app platform you own",
   }}
 >
-  <div data-landing class="text-base-content">
-    <!-- Hero: always night (daisyUI theme `noite`), under the transparent header. -->
+  <div data-landing class={`text-base-content ${coatxDay}`} style={coatxDayStyle}>
+    <!-- Hero: always night, under the transparent header. -->
     <section
       data-theme="noite"
-      class="bg-night-sky relative -mt-16 overflow-hidden bg-base-100 pt-[calc(4rem+clamp(3.5rem,9vw,7rem))] pb-[clamp(3.5rem,8vw,6rem)] text-base-content"
+      style={coatxNightStyle}
+      class={`bg-night-sky relative -mt-16 overflow-hidden bg-base-100 pt-[calc(4rem+clamp(3.5rem,9vw,7rem))] pb-[clamp(3.5rem,8vw,6rem)] text-base-content ${coatxNight}`}
     >
       <div
         class="mx-auto grid max-w-[76rem] items-center gap-10 px-4 sm:px-10 lg:grid-cols-[1.15fr_1fr] lg:gap-16"
@@ -84,14 +158,14 @@ const link =
             image runs it, and your data lives in a bucket you own.
           </p>
           <div
-            class="flex max-w-2xl items-center gap-3 rounded-box border border-base-300 bg-base-200/60 py-2.5 pr-2.5 pl-4"
+            class="flex max-w-2xl items-center gap-3 rounded-xl border border-base-300 bg-base-200/60 py-2.5 pr-2.5 pl-4"
           >
             <code class="min-w-0 flex-1 overflow-x-auto whitespace-pre font-mono text-sm">
               <span class="mr-2 select-none text-primary" aria-hidden="true">$</span>{INSTALL_COMMAND}
             </code>
             <button
               type="button"
-              class="d-btn d-btn-outline d-btn-xs font-mono"
+              class={copyButton}
               data-copy={INSTALL_COMMAND}
               aria-label="Copy the install command"
             >
@@ -103,11 +177,11 @@ const link =
             to try it
           </p>
           <div class="mt-8 flex flex-wrap gap-3">
-            <a class="d-btn d-btn-neutral" href="/quickstart">
+            <a class={primaryCta} href="/quickstart">
               Read the quickstart →
             </a>
             <a
-              class="d-btn d-btn-outline"
+              class={outlineCta}
               href={GITHUB_URL}
               target="_blank"
               rel="noopener noreferrer">View on GitHub</a
@@ -116,7 +190,7 @@ const link =
         </div>
 
         <div
-          class="d-mockup-code border border-base-300 bg-base-200/85 text-base-content text-[0.78rem] shadow-[0_30px_80px_-20px_oklch(70%_0.14_182.503/0.28)]"
+          class="noite-terminal border border-base-300 bg-base-200/85 text-base-content text-[0.78rem] shadow-[0_30px_80px_-20px_oklch(70%_0.14_182.503/0.28)]"
           role="img"
           aria-label="Terminal: installing Noite, then deploying an app with git push"
         >
@@ -140,10 +214,10 @@ const link =
           From empty VPS <em>to</em> live app
         </h2>
         <div class="grid gap-8 lg:grid-cols-[20rem_1fr] lg:gap-10">
-          <ul class="d-list max-lg:order-last">
+          <ul class="m-0 grid list-none gap-1 p-0 max-lg:order-last">
             {
               TOUR.chapters.map((chapter) => (
-                <li class="d-list-row items-baseline px-0">
+                <li class="flex items-baseline gap-3 border-b border-base-300 px-0 py-2.5 last:border-b-0">
                   <span class="w-11 font-mono text-sm text-base-content/60">
                     {formatTime(chapter.at)}
                   </span>
@@ -164,7 +238,7 @@ const link =
           </ul>
           <div
             data-theme="noite"
-            class="relative aspect-video overflow-hidden rounded-box border border-base-300 bg-base-100 text-base-content"
+            class="relative aspect-video overflow-hidden rounded-xl border border-base-300 bg-base-100 text-base-content"
           >
             {
               hasVideo ? (
@@ -228,7 +302,7 @@ const link =
             ))
           }
         </ol>
-        <div class="d-mockup-code rounded-t-none border border-t-0 border-base-300 bg-base-200 text-base-content text-[0.8125rem] before:hidden">
+        <div class="noite-terminal noite-terminal-bare rounded-t-none border border-t-0 border-base-300 bg-base-200 text-base-content text-[0.8125rem]">
           <pre data-prefix="$"><code>git remote add origin https://git:$KEY@git.example.com/hello</code></pre>
           <pre data-prefix="$"><code>git push -u origin main</code></pre>
           <pre data-prefix="#" class="text-primary"><code>→ https://hello.example.com</code></pre>
@@ -278,18 +352,18 @@ const link =
               nothing is lost: a fresh install restores itself from the bucket.
             </p>
           </div>
-          <div class="d-stats d-stats-vertical self-end rounded-none bg-transparent">
-            <div class="d-stat border-base-300 px-0">
-              <div class="d-stat-value font-noite text-6xl font-normal">1</div>
-              <div class="d-stat-desc font-mono text-sm">command to install</div>
+          <div class="grid content-start gap-6 self-end">
+            <div class="border-t border-base-300 px-0 pt-6 first:border-t-0 first:pt-0">
+              <div class="font-noite text-6xl font-normal">1</div>
+              <div class="font-mono text-sm text-base-content/60">command to install</div>
             </div>
-            <div class="d-stat border-base-300 px-0">
-              <div class="d-stat-value font-noite text-6xl font-normal">1</div>
-              <div class="d-stat-desc font-mono text-sm">container to run</div>
+            <div class="border-t border-base-300 px-0 pt-6 first:border-t-0 first:pt-0">
+              <div class="font-noite text-6xl font-normal">1</div>
+              <div class="font-mono text-sm text-base-content/60">container to run</div>
             </div>
-            <div class="d-stat border-base-300 px-0">
-              <div class="d-stat-value font-noite text-6xl font-normal">1</div>
-              <div class="d-stat-desc font-mono text-sm">bucket to back up</div>
+            <div class="border-t border-base-300 px-0 pt-6 first:border-t-0 first:pt-0">
+              <div class="font-noite text-6xl font-normal">1</div>
+              <div class="font-mono text-sm text-base-content/60">bucket to back up</div>
             </div>
           </div>
         </div>
@@ -297,7 +371,7 @@ const link =
           class="mt-12 mb-0 border-t border-base-300 pt-5 font-mono text-xs text-base-content/60"
         >
           Powered by <a
-            class="d-link"
+            class="underline underline-offset-4"
             href="https://cello.ryuz.eu"
             target="_blank"
             rel="noopener noreferrer">Cello</a
@@ -330,32 +404,32 @@ const link =
       </div>
     </section>
 
-    <!-- 06 · Install: daisyUI radio tabs, no script needed. -->
+    <!-- 06 · Install: CSS-only radio tabs, no script needed. -->
     <section class={section} aria-labelledby="install-title">
       <div class={frame}>
         <p class={eyebrow}>06 · Install</p>
         <h2 id="install-title" class={`${h2} mb-10 sm:mb-12`}>
           Install it <em>your</em> way.
         </h2>
-        <div class="d-tabs d-tabs-border">
+        <div class="noite-install-tabs">
           {
             INSTALL_TABS.map((tab, index) => (
               <>
                 <input
                   type="radio"
                   name="install-target"
-                  class="d-tab font-mono text-sm"
+                  class="noite-install-tab"
                   aria-label={tab.label}
                   checked={index === 0}
                 />
-                <div class="d-tab-content border-t-base-300 pt-6">
-                  <div class="flex items-start gap-3 rounded-box border border-base-300 bg-base-200 py-2.5 pr-2.5 pl-4">
+                <div class="noite-install-panel">
+                  <div class="flex items-start gap-3 rounded-xl border border-base-300 bg-base-200 py-2.5 pr-2.5 pl-4">
                     <code class="min-w-0 flex-1 overflow-x-auto whitespace-pre py-1 font-mono text-sm">
                       {tab.code}
                     </code>
                     <button
                       type="button"
-                      class="d-btn d-btn-outline d-btn-xs font-mono"
+                      class={copyButton}
                       data-copy={tab.code}
                       aria-label={`Copy the ${tab.label} instructions`}
                     >
@@ -381,15 +455,15 @@ const link =
           <p class={eyebrow}>07 · FAQ</p>
           <h2 id="faq-title" class={h2}>Questions, <em>answered</em>.</h2>
         </div>
-        <div class="d-join d-join-vertical w-full">
+        <div class="noite-faq grid w-full content-start gap-3">
           {
             FAQ.map((item) => (
-              <details class="d-collapse d-collapse-plus d-join-item border border-base-300">
-                <summary class="d-collapse-title font-medium">
+              <details class={`${collapsible()} rounded-xl border border-base-300 p-2`}>
+                <summary class={collapsibleTrigger()}>
                   {item.question}
                 </summary>
-                <div class="d-collapse-content leading-relaxed text-base-content/70">
-                  <p class="m-0">{item.answer}</p>
+                <div class={`${collapsibleContent()} px-3 pt-1 pb-3`}>
+                  <p class="m-0 leading-relaxed text-base-content/70">{item.answer}</p>
                 </div>
               </details>
             ))
@@ -401,7 +475,8 @@ const link =
     <!-- Final call to action: back to night. -->
     <section
       data-theme="noite"
-      class="bg-night-sky relative overflow-hidden bg-base-100 py-[clamp(4.5rem,10vw,8rem)] text-base-content"
+      style={coatxNightStyle}
+      class={`bg-night-sky relative overflow-hidden bg-base-100 py-[clamp(4.5rem,10vw,8rem)] text-base-content ${coatxNight}`}
       aria-labelledby="final-title"
     >
       <div class="mx-auto flex max-w-[76rem] flex-col items-center px-4 text-center sm:px-10">
@@ -409,14 +484,14 @@ const link =
           Your next app is <em>one push</em> away.
         </h2>
         <div
-          class="flex w-full max-w-2xl items-center gap-3 rounded-box border border-base-300 bg-base-200/60 py-2.5 pr-2.5 pl-4 text-left"
+          class="flex w-full max-w-2xl items-center gap-3 rounded-xl border border-base-300 bg-base-200/60 py-2.5 pr-2.5 pl-4 text-left"
         >
           <code class="min-w-0 flex-1 overflow-x-auto whitespace-pre font-mono text-sm">
             <span class="mr-2 select-none text-primary" aria-hidden="true">$</span>{INSTALL_COMMAND}
           </code>
           <button
             type="button"
-            class="d-btn d-btn-outline d-btn-xs font-mono"
+            class={copyButton}
             data-copy={INSTALL_COMMAND}
             aria-label="Copy the install command"
           >
@@ -424,10 +499,10 @@ const link =
           </button>
         </div>
         <div class="mt-8 flex flex-wrap justify-center gap-3">
-          <a class="d-btn d-btn-neutral" href="/quickstart">Quickstart →</a>
-          <a class="d-btn d-btn-outline" href="/introduction">Docs</a>
+          <a class={primaryCta} href="/quickstart">Quickstart →</a>
+          <a class={outlineCta} href="/introduction">Docs</a>
           <a
-            class="d-btn d-btn-outline"
+            class={outlineCta}
             href={GITHUB_URL}
             target="_blank"
             rel="noopener noreferrer">GitHub</a
@@ -439,7 +514,7 @@ const link =
 
   <footer slot="footer" class="border-t border-base-300 text-base-content">
     <div
-      class="d-footer mx-auto max-w-[76rem] px-4 py-12 sm:d-footer-horizontal sm:px-10"
+      class="mx-auto grid max-w-[76rem] gap-10 px-4 py-12 sm:grid-cols-[1.4fr_1fr_1fr_1fr] sm:px-10"
     >
       <aside>
         <a href="/" class="flex items-center gap-3 text-base-content no-underline">
@@ -450,24 +525,24 @@ const link =
           Tiny, self-hosted, yours.
         </p>
       </aside>
-      <nav aria-label="Product">
-        <h2 class="d-footer-title">Product</h2>
-        <a class="d-link d-link-hover" href="/quickstart">Quickstart</a>
-        <a class="d-link d-link-hover" href="/how-it-works">How it works</a>
-        <a class="d-link d-link-hover" href="/apps">Deploy apps</a>
+      <nav aria-label="Product" class="grid content-start gap-2">
+        <h2 class="m-0 mb-1 text-xs font-bold tracking-wider text-base-content/60 uppercase">Product</h2>
+        <a class="underline-offset-4 hover:underline" href="/quickstart">Quickstart</a>
+        <a class="underline-offset-4 hover:underline" href="/how-it-works">How it works</a>
+        <a class="underline-offset-4 hover:underline" href="/apps">Deploy apps</a>
       </nav>
-      <nav aria-label="Self-hosting">
-        <h2 class="d-footer-title">Self-hosting</h2>
-        <a class="d-link d-link-hover" href="/self-hosting/install">Install</a>
-        <a class="d-link d-link-hover" href="/self-hosting/operations">Operations</a>
-        <a class="d-link d-link-hover" href="/reference/environment-variables">Configuration</a>
+      <nav aria-label="Self-hosting" class="grid content-start gap-2">
+        <h2 class="m-0 mb-1 text-xs font-bold tracking-wider text-base-content/60 uppercase">Self-hosting</h2>
+        <a class="underline-offset-4 hover:underline" href="/self-hosting/install">Install</a>
+        <a class="underline-offset-4 hover:underline" href="/self-hosting/operations">Operations</a>
+        <a class="underline-offset-4 hover:underline" href="/reference/environment-variables">Configuration</a>
       </nav>
-      <nav aria-label="Resources">
-        <h2 class="d-footer-title">Resources</h2>
-        <a class="d-link d-link-hover" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a class="d-link d-link-hover" href={DISCORD_URL} target="_blank" rel="noopener noreferrer">Discord</a>
-        <a class="d-link d-link-hover" href="https://cello.ryuz.eu" target="_blank" rel="noopener noreferrer">Cello</a>
-        <a class="d-link d-link-hover" href="https://www.npmjs.com/package/@noitenow/cli" target="_blank" rel="noopener noreferrer">CLI on npm</a>
+      <nav aria-label="Resources" class="grid content-start gap-2">
+        <h2 class="m-0 mb-1 text-xs font-bold tracking-wider text-base-content/60 uppercase">Resources</h2>
+        <a class="underline-offset-4 hover:underline" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="underline-offset-4 hover:underline" href={DISCORD_URL} target="_blank" rel="noopener noreferrer">Discord</a>
+        <a class="underline-offset-4 hover:underline" href="https://cello.ryuz.eu" target="_blank" rel="noopener noreferrer">Cello</a>
+        <a class="underline-offset-4 hover:underline" href="https://www.npmjs.com/package/@noitenow/cli" target="_blank" rel="noopener noreferrer">CLI on npm</a>
       </nav>
     </div>
     <div class="mx-auto max-w-[76rem] px-4 pb-8 sm:px-10">

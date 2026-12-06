@@ -1,83 +1,35 @@
 /* Spliced verbatim into Blume's Tailwind entry (after `@import "tailwindcss"`),
    so everything here is Tailwind v4 CSS shared by the docs and the landing. */
 
-/* daisyUI, for the landing page (pages/index.astro).
-   - `d-` prefix: Blume's own markup uses class names daisyUI also defines
-     (link, table, menu, footer, …), and the docs must not pick those styles up.
-   - No built-in themes, and none of the base layers that restyle the page
-     root (background, scrollbar, scrollbar gutter): the docs keep Blume's. */
-@plugin "daisyui" {
-  themes: false;
-  prefix: "d-";
-  exclude: rootcolor, rootscrollgutter, scrollbar;
-}
+/* coatx component CSS for the landing page recipes (`pages/index.astro`),
+   nested in its own layer so it stays above Tailwind's preflight. */
+@import "coatx/styles.css" layer(coatx);
 
-/* daisyUI's `light` and `dark` follow Blume's own `data-theme` switch and
-   read Blume's tokens, so daisyUI components match the docs in both modes. */
-@plugin "daisyui/theme" {
-  name: "light";
-  default: true;
+/* Landing color tokens. These Tailwind utilities (`bg-base-100`,
+   `text-primary`, …) used to come from daisyUI; they now read Blume's own
+   tokens, so the landing matches the docs in both modes. */
+@theme {
   --color-base-100: var(--blume-background);
   --color-base-200: var(--blume-muted);
   --color-base-300: var(--blume-border);
   --color-base-content: var(--blume-foreground);
   --color-primary: var(--blume-accent);
   --color-primary-content: var(--blume-accent-foreground);
-  --color-accent: var(--blume-accent);
-  --color-accent-content: var(--blume-accent-foreground);
-  --radius-field: 0.5rem;
-  --radius-box: 0.75rem;
-}
-
-@plugin "daisyui/theme" {
-  name: "dark";
-  --color-base-100: var(--blume-background);
-  --color-base-200: var(--blume-muted);
-  --color-base-300: var(--blume-border);
-  --color-base-content: var(--blume-foreground);
-  --color-primary: var(--blume-accent);
-  --color-primary-content: var(--blume-accent-foreground);
-  --color-accent: var(--blume-accent);
-  --color-accent-content: var(--blume-accent-foreground);
-  --radius-field: 0.5rem;
-  --radius-box: 0.75rem;
+  --color-success: var(--blume-accent);
 }
 
 /* The night: the landing's hero and final call to action set
-   `data-theme="noite"` and stay dark in either mode. */
-@plugin "daisyui/theme" {
-  name: "noite";
+   `data-theme="noite"` and stay dark in either mode. Deep-ocean night; teal
+   and ocean green from the control UI's palette (apps/noite/src/app.css). */
+[data-theme="noite"] {
   color-scheme: dark;
-  /* Deep-ocean night; teal and ocean green from the control UI's palette
-     (apps/noite/src/app.css). */
   --color-base-100: oklch(15% 0.018 205);
   --color-base-200: oklch(19% 0.024 200);
   --color-base-300: oklch(29% 0.035 195);
   --color-base-content: oklch(96% 0.012 190);
   --color-primary: oklch(91% 0.096 180.426);
   --color-primary-content: oklch(27% 0.046 192.524);
-  --color-secondary: oklch(69% 0.17 162.48);
-  --color-secondary-content: oklch(20% 0.04 170);
-  --color-accent: oklch(91% 0.096 180.426);
-  --color-accent-content: oklch(27% 0.046 192.524);
-  --color-neutral: oklch(96% 0.012 190);
-  --color-neutral-content: oklch(15% 0.018 205);
-  --color-info: oklch(78% 0.154 211.53);
-  --color-info-content: oklch(30% 0.056 229.695);
   --color-success: oklch(69% 0.17 162.48);
-  --color-success-content: oklch(20% 0.04 170);
-  --color-warning: oklch(82% 0.189 84.429);
-  --color-warning-content: oklch(27% 0.077 45.635);
-  --color-error: oklch(70% 0.19 22);
-  --color-error-content: oklch(96% 0.015 12.422);
-  --radius-selector: 2rem;
-  --radius-field: 2rem;
-  --radius-box: 0.875rem;
-  --size-selector: 0.25rem;
-  --size-field: 0.25rem;
-  --border: 1px;
-  --depth: 0;
-  --noise: 0;
 }
 
 /* Blume pairs every accent with white text; on the pale-aqua dark accent that
@@ -162,4 +114,143 @@ header a[href^="https://discord.gg/"]:hover {
     radial-gradient(1.5px 1.5px at 84% 72%, #fff9, transparent),
     radial-gradient(1px 1px at 92% 14%, #fff7, transparent),
     radial-gradient(1px 1px at 22% 88%, #fff5, transparent);
+}
+
+/* Landing page components (`pages/index.astro`). `noite-` prefixed:
+   everything above is shared with the docs. */
+
+/* Terminal blocks. `pre::before` renders the `data-prefix` prompt. The
+   container's `::before` is the old mockup-code window dots; the
+   `noite-terminal-bare` variant (the git push block) hides both. */
+.noite-terminal {
+  border-radius: 0.75rem;
+  font-family: var(--blume-font-mono);
+  padding: 1.25rem 1.5rem;
+  padding-top: 2.75rem;
+  position: relative;
+}
+
+.noite-terminal::before {
+  background-color: color-mix(
+    in oklab,
+    var(--blume-foreground) 22%,
+    transparent
+  );
+  border-radius: 9999px;
+  box-shadow:
+    1.125rem 0 0 color-mix(in oklab, var(--blume-foreground) 22%, transparent),
+    2.25rem 0 0 color-mix(in oklab, var(--blume-foreground) 22%, transparent);
+  content: "";
+  height: 0.625rem;
+  left: 1.5rem;
+  position: absolute;
+  top: 1.25rem;
+  width: 0.625rem;
+}
+
+.noite-terminal-bare {
+  padding-top: 1.25rem;
+}
+
+.noite-terminal-bare::before {
+  display: none;
+}
+
+.noite-terminal pre {
+  display: grid;
+  gap: 0 2ch;
+  grid-template-columns: auto minmax(0, 1fr);
+  margin: 0;
+  overflow-x: auto;
+  padding-block: 0.2rem;
+}
+
+.noite-terminal pre::before {
+  content: attr(data-prefix);
+  opacity: 0.45;
+  user-select: none;
+  white-space: pre;
+}
+
+.noite-terminal-bare pre::before {
+  display: none;
+}
+
+/* Install tabs: CSS-only radio tabs. Each `input` is its own tab (its label
+   comes from `aria-label`); the panel right after a `:checked` input shows. */
+.noite-install-tabs {
+  column-gap: 0.25rem;
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.noite-install-tab {
+  appearance: none;
+  background: transparent;
+  border-bottom: 2px solid transparent;
+  color: color-mix(in oklab, var(--blume-foreground) 60%, transparent);
+  cursor: pointer;
+  font-family: var(--blume-font-mono);
+  font-size: 0.8125rem;
+  margin: 0;
+  padding: 0.625rem 0.875rem;
+}
+
+.noite-install-tab::after {
+  content: attr(aria-label);
+  display: block;
+}
+
+.noite-install-tab:hover {
+  color: var(--blume-foreground);
+}
+
+.noite-install-tab:checked {
+  border-bottom-color: var(--blume-accent);
+  color: var(--blume-foreground);
+}
+
+.noite-install-tab:focus-visible {
+  border-radius: 0.25rem;
+  outline: 2px solid var(--blume-accent);
+  outline-offset: -2px;
+}
+
+.noite-install-panel {
+  border-top: 1px solid var(--blume-border);
+  display: none;
+  flex-basis: 100%;
+  order: 10;
+  padding-top: 1.5rem;
+}
+
+.noite-install-tab:checked + .noite-install-panel {
+  display: block;
+}
+
+/* FAQ: coatx collapsible on native `<details>`. The first rule re-hides the
+   panel while closed (coatx sets `display: flex`, which would otherwise beat
+   the UA hiding), and `::after` restores the plus/minus affordance. */
+.noite-faq details:not([open]) > :not(summary) {
+  display: none;
+}
+
+.noite-faq summary::-webkit-details-marker {
+  display: none;
+}
+
+.noite-faq summary::marker {
+  content: "";
+}
+
+.noite-faq summary::after {
+  content: "+";
+  font-weight: 400;
+  margin-left: auto;
+  opacity: 0.55;
+  padding-left: 1rem;
+}
+
+.noite-faq details[open] > summary::after {
+  content: "–";
 }
