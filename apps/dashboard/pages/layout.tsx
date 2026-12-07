@@ -168,12 +168,14 @@ const styles = stylex.create({
     marginInlineEnd: "auto",
     paddingInline: "0.75rem",
     paddingTop: "0.25rem",
+    overflowX: "auto",
   },
   tabItem: {
     minHeight: "2.75rem",
+    minWidth: "3.25rem",
     flexDirection: "column",
     gap: "0.125rem",
-    fontSize: "0.75rem",
+    fontSize: "0.625rem",
   },
   mark: {
     display: "inline-flex",
@@ -369,7 +371,7 @@ export default function Layout({ children }: { children?: View }) {
       <nav aria-label="Primary" class={stylex.attrs(styles.tabbar).class}>
         <div
           class={stylex.attrs(styles.tabGrid).class}
-          style={`grid-template-columns:repeat(${NAV.length},minmax(0,1fr));padding-bottom:calc(env(safe-area-inset-bottom) + var(--outer-badge-space, 0px))`}
+          style={`grid-template-columns:repeat(${NAV.length},minmax(3.25rem,1fr));padding-bottom:calc(env(safe-area-inset-bottom) + var(--outer-badge-space, 0px))`}
         >
           {NAV.map(({ href, label, icon }) => (
             <NavLink
