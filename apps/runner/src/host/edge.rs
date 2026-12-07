@@ -266,11 +266,10 @@ pub async fn wake(State(state): State<AppState>, headers: HeaderMap) -> axum::re
     );
     // An environment host wakes *its* fleet (its own bucket, its own ports),
     // not the app's: the environment id, not the app id, keys the wake.
-    if let Some((slug, label)) = parse_env_host(&host, &cfg.tenant_bases()) {
-        let route = match crate::db::environment_route(&state.pool, &slug, &label).await {
-            Ok(Some(route)) => route,
-            _ => return StatusCode::NOT_FOUND.into_response(),
-        };
+    if let Some(route) =
+        super::preview_auth::resolve_environment_route(&state.pool, &cfg.tenant_bases(), &host)
+            .await
+    {
         let woken = crate::host::sleep::wake_environment(
             &state.pool,
             cfg,
@@ -362,23 +361,9 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
     // the exact site exists for a live one, so this page answers a parked
     // environment, a label no environment owns, and the moment between a
     // change and the next Caddyfile rewrite.
-    if let Some((slug, label)) = parse_env_host(host, &bases) {
-        let route = crate::db::environment_route(&state.pool, &slug, &label)
-            .await
-            .ok()
-            .flatten();
-        let Some(route) = route else {
-            return page(
-                StatusCode::NOT_FOUND,
-                "Not found",
-                &format!(
-                    "<code>{}</code> has no environment called <code>{}</code>.",
-                    escape(&slug),
-                    escape(&label)
-                ),
-                &control,
-            );
-        };
+    if let Some(route) =
+        super::preview_auth::resolve_environment_route(&state.pool, &bases, host).await
+    {
         if route.desired_state == crate::models::DesiredState::Stopped {
             return page(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -407,6 +392,17 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
             &format!(
                 "Preview <code>{}</code> is starting — retry in a few seconds.",
                 escape(&route.label)
+            ),
+            &control,
+        );
+    } else if let Some((slug, label)) = parse_env_host(host, &bases) {
+        return page(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            &format!(
+                "<code>{}</code> has no environment called <code>{}</code>.",
+                escape(&slug),
+                escape(&label)
             ),
             &control,
         );
@@ -527,16 +523,16 @@ pub async fn tls_ask(
     ) {
         return StatusCode::OK;
     }
-    // An environment host (`<label>.<slug>.<base>`) is ours when the
-    // environment exists: its own stable host means one certificate per
-    // environment, and the fleet need not be up (a newly created environment
-    // still gets the host it will serve on). A label no environment owns is
-    // refused, so a typo can never drain CA issuance.
-    if let Some((slug, label)) = parse_env_host(domain, &cfg.tenant_bases()) {
-        return match crate::db::environment_route(&state.pool, &slug, &label).await {
-            Ok(Some(_)) => StatusCode::OK,
-            _ => StatusCode::NOT_FOUND,
-        };
+    // An environment host — legacy two-level or flat single-label — is ours
+    // when the environment exists: its own stable host means one certificate
+    // per environment, and the fleet need not be up (a newly created
+    // environment still gets the host it will serve on). A label no
+    // environment owns is refused, so a typo can never drain CA issuance.
+    if super::preview_auth::resolve_environment_route(&state.pool, &cfg.tenant_bases(), domain)
+        .await
+        .is_some()
+    {
+        return StatusCode::OK;
     }
     // A tenant hostname or a verified custom hostname. Both must belong to
     // an app that is deployed and running, so a certificate is never minted for

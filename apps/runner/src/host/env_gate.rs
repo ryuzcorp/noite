@@ -39,9 +39,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::config::{is_localhost_domain, Config};
-use crate::{db, AppState};
+use crate::AppState;
 
-use super::edge::{control_url, page, parse_env_host};
+use super::edge::{control_url, page};
 
 /// The gate's cookie: host-only on the environment host, so it never travels
 /// to the control UI, to production, or to another environment.
@@ -194,16 +194,6 @@ fn cookie_value(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
-/// The environment host a request arrived on, as `(slug, label)`. Caddy's
-/// `forward_auth` names the original host in `X-Forwarded-Host`.
-fn request_host(cfg: &Config, headers: &HeaderMap) -> Option<(String, String)> {
-    let raw = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())?;
-    parse_env_host(raw, &cfg.tenant_bases())
-}
-
 /// The return path a token was minted for, or `/`. An attacker-controlled
 /// value is refused outright (open-redirect safety): only a rooted same-host
 /// path survives, never `//host`, a scheme, a backslash or a fragment.
@@ -312,12 +302,11 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let Some((slug, label)) = request_host(cfg, &headers) else {
+    let Some(route) =
+        super::preview_auth::resolve_environment_route(&state.pool, &cfg.tenant_bases(), host)
+            .await
+    else {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let route = match db::environment_route(&state.pool, &slug, &label).await {
-        Ok(Some(route)) => route,
-        _ => return StatusCode::NOT_FOUND.into_response(),
     };
     // Public environments render no gate at all; this is the defensive answer
     // for a direct call, not a route the Caddyfile emits.
@@ -397,7 +386,15 @@ pub async fn env_auth(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let cfg = &state.config;
-    let Some((slug, label)) = request_host(cfg, &headers) else {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let Some(route) =
+        super::preview_auth::resolve_environment_route(&state.pool, &cfg.tenant_bases(), host)
+            .await
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let token = params.get("token").map(String::as_str).unwrap_or("");
@@ -411,10 +408,9 @@ pub async fn env_auth(
     // A token is bound to one environment and only good news on that
     // environment's own host, so a token for `a.test` can never admit a visitor
     // to `b.test` (or to production).
-    let route = match db::environment_route(&state.pool, &slug, &label).await {
-        Ok(Some(route)) if route.id == env_id => route,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
+    if route.id != env_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     tracing::info!(
         slug = %route.app_slug,
         label = %route.label,

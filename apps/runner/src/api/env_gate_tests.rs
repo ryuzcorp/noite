@@ -6,11 +6,13 @@
 use std::collections::HashMap;
 
 use axum::{
+    body::Body,
     extract::{Query, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use tower::ServiceExt as _;
 
 use crate::api::tests::Harness;
 use crate::host::env_gate;
@@ -388,5 +390,119 @@ async fn grant_stays_on_its_app() {
         .rest("POST", &other_path, Some(json!({ "userId": "user-1" })))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    harness.finish().await;
+}
+
+/// Flat preview hostnames (`<slug-prefix>-p-<hash8>.<base>`, SPEC-V2 §5.3)
+/// resolve through the same edge the legacy two-level hosts do: the TLS ask
+/// gate admits them, the access gate challenges instead of 404ing, the
+/// hand-back sets the cookie on the flat host, and the runner-owned
+/// preview-auth bounces a valid grant there. A flat host no environment owns
+/// is a 404 everywhere, never a bounce.
+#[tokio::test]
+async fn flat_preview_hostname_serves_through_gate_and_auth() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let env = seed_environment(&harness, &app, "feat-x").await;
+    let state = &harness.state;
+    let base = state
+        .config
+        .tenant_bases()
+        .first()
+        .cloned()
+        .expect("tenant base");
+    let flat = crate::host::preview_auth::flat_preview_hostname(
+        &app.slug,
+        &app.id,
+        "refs/heads/feat-x",
+        &base,
+    );
+    let unknown = crate::host::preview_auth::flat_preview_hostname(
+        &app.slug,
+        &app.id,
+        "refs/heads/nope",
+        &base,
+    );
+
+    // The TLS ask gate admits the flat host of an existing environment, and
+    // refuses a flat host no environment owns.
+    assert_eq!(tls_ask(state, &flat).await, StatusCode::OK);
+    assert_eq!(tls_ask(state, &unknown).await, StatusCode::NOT_FOUND);
+
+    // The gate challenges on the flat host (302 into the control UI), never
+    // 404s — with the flat host as the return URL — and a valid cookie
+    // admits the request.
+    let resp = gate(state, caddy_headers(&flat, "/dash?tab=1")).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let target = location(&resp);
+    assert!(target.contains(&env.id), "{target}");
+    assert!(target.contains(&flat), "{target}");
+    let mut headers = caddy_headers(&flat, "/dash");
+    headers.insert(
+        "cookie",
+        cookie_header(&env_gate::mint_cookie(&state.config, &env.id)),
+    );
+    assert_eq!(gate(state, headers).await.status(), StatusCode::OK);
+    // An unknown flat host is not routed at all.
+    assert_eq!(
+        gate(state, caddy_headers(&unknown, "/")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // The hand-back sets the host-only cookie on the flat host, and the
+    // cookie it sets admits the very next request there.
+    let token = env_gate::mint_grant(&state.config, &env.id, "user-1");
+    let resp = auth(
+        state,
+        caddy_headers(&flat, "/__noite/auth"),
+        &[("token", &token), ("return", "/dash")],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(location(&resp), "/dash");
+    let value = set_cookie(&resp)
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, v)| v.to_string())
+        .expect("cookie value");
+    let mut headers = caddy_headers(&flat, "/dash");
+    headers.insert("cookie", cookie_header(&value));
+    assert_eq!(gate(state, headers).await.status(), StatusCode::OK);
+
+    // The runner-owned preview-auth bounces a valid grant to the flat host's
+    // hand-back. A forged token, or a token for another environment, is a
+    // 404 that never names a host.
+    let bounce = |host: &str, token: &str| {
+        let router = harness.router.clone();
+        let uri = format!("/v2/preview-auth?host={host}&token={token}&ret=%2Fdash");
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("preview-auth")
+        }
+    };
+    let resp = bounce(&flat, &token).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        location(&resp),
+        format!("http://{flat}/__noite/auth?token={token}&return=%2Fdash")
+    );
+    assert_eq!(
+        bounce(&flat, "garbage").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let other = seed_environment(&harness, &app, "other").await;
+    let foreign = env_gate::mint_grant(&state.config, &other.id, "user-1");
+    assert_eq!(
+        bounce(&flat, &foreign).await.status(),
+        StatusCode::NOT_FOUND
+    );
     harness.finish().await;
 }

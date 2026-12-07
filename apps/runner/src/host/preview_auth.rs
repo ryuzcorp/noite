@@ -92,9 +92,6 @@ pub fn flat_preview_hostname(slug: &str, project_id: &str, source_ref: &str, bas
 /// must equal the computed flat hostname byte for byte (after the same
 /// normalization the edge applies). Returns the route and the base it
 /// matched under. Never splits on hyphens: a slug may contain them.
-// REMAINDER (Delivery): the edge-table publisher consumes this when flat
-// preview routing lands; the grant-exchange path is live via `router`.
-#[allow(dead_code)]
 pub fn find_flat_preview<'a>(
     envs: &'a [db::EnvironmentRoute],
     host: &str,
@@ -128,6 +125,27 @@ pub fn find_flat_preview<'a>(
             if bare == flat_preview_hostname(&env.app_slug, &env.app_id, &env.git_ref, &base) {
                 return Some((env, base));
             }
+        }
+    }
+    None
+}
+/// Resolve a request host to its environment route: the legacy two-level
+/// host (`<label>.<slug>.<base>`) first, then the flat single-label hostname
+/// by exact lookup. `None` when no environment owns the host — whether the
+/// shape is unknown or the label simply names nothing.
+pub async fn resolve_environment_route(
+    pool: &sqlx::SqlitePool,
+    bases: &[String],
+    host: &str,
+) -> Option<db::EnvironmentRoute> {
+    if let Some((slug, label)) = super::edge::parse_env_host(host, bases) {
+        if let Ok(Some(route)) = db::environment_route(pool, &slug, &label).await {
+            return Some(route);
+        }
+    }
+    if let Ok(envs) = db::list_environment_routes(pool).await {
+        if let Some((route, _)) = find_flat_preview(&envs, host, bases) {
+            return Some(route.clone());
         }
     }
     None
