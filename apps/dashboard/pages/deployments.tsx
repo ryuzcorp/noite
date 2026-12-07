@@ -294,7 +294,7 @@ function HistoryPanel({ runnerUrl }: { runnerUrl: string }) {
                 <Row>
                   <StatusBadge status={inspected()?.status ?? ""} />
                   <Subtle>
-                    {inspected()?.id} · target {inspected()?.targetId} · generation{" "}
+                    {inspected()?.id} · target {inspected()?.targetId ?? "—"} · generation{" "}
                     {inspected()?.generation} · {inspected()?.sourceRef}
                   </Subtle>
                 </Row>

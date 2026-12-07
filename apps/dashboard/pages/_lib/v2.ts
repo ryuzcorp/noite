@@ -37,7 +37,8 @@ export interface Project {
 export interface TargetAttempt {
   id: string;
   projectId: string;
-  targetId: string;
+  /** Owning target row id; absent when a v1 row has no production target at all. */
+  targetId?: string;
   /** `production`, or `refs/heads/<branch>` for a preview. */
   sourceRef: string;
   generation: number;

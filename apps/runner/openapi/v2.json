@@ -2362,8 +2362,11 @@
             "type": "string"
           },
           "targetId": {
-            "description": "Owning target row id.",
-            "type": "string"
+            "description": "Owning target row id. `None` when a v1 row has no production target\nat all (no attempt ever drove it and none was ever fenced): the id\nwould name no real target, so the field is absent on the wire.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "updatedAt": {
             "description": "Last row update (ISO-8601 UTC).",
@@ -2373,7 +2376,6 @@
         "required": [
           "id",
           "projectId",
-          "targetId",
           "sourceRef",
           "generation",
           "sha",

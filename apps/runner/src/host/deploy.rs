@@ -490,6 +490,12 @@ impl AttemptExecutor for LegacyPipeline {
         logs: &LogState,
         prepared: PreparedAttempt,
     ) -> anyhow::Result<()> {
+        // The attempt's own stop token (registered at claim time) travels
+        // with it: a stop between claim and pipeline start is already
+        // tripped when the run observes it. The release guard is held to the
+        // end of the run so the token survives until the pipeline installs
+        // its own.
+        let _release = prepared.release;
         run_pipeline(
             pool,
             cfg,
@@ -502,7 +508,7 @@ impl AttemptExecutor for LegacyPipeline {
             Some(&prepared.sha),
             prepared.trigger,
             prepared.deploy_id.as_deref(),
-            None,
+            prepared.early_cancel.clone(),
             prepared.claim,
             EnterMode::Adopted(prepared.fence),
         )
@@ -529,6 +535,15 @@ struct PreparedAttempt {
     /// The v1 row pre-created at claim time and linked to the attempt, so
     /// the pipeline continues this row instead of minting a second one.
     deploy_id: Option<String>,
+    /// The stop token for the pre-created row, registered the moment the
+    /// row exists: a stop between claim and pipeline start trips this, so
+    /// the run ends in the cancel line instead of failing on a row the
+    /// endpoint already closed.
+    early_cancel: Option<crate::host::cancel::CancelHandle>,
+    /// Holds the `early_cancel` registration until the run ends: dropping
+    /// the attempt before the pipeline starts releases the token, so a
+    /// later stop answers from the row instead of a stale key.
+    release: Option<crate::host::cancel::ReleaseGuard>,
 }
 
 /// Claim one queued attempt for this tick, or return `None` (the row stays
@@ -758,6 +773,17 @@ async fn prepare_attempt(
             None
         }
     };
+    // The row is the operator's stop target from the moment it exists (the
+    // `deploy_app` rule): register its token now — not when the pipeline
+    // starts — so a stop in between trips a live token and the run ends in
+    // the cancel line. The guard travels in the attempt, so the token
+    // survives until the pipeline installs its own.
+    let early_cancel = deploy_id
+        .as_deref()
+        .map(|id| crate::host::cancel::CANCELS.register(id));
+    let release = deploy_id
+        .as_deref()
+        .map(|id| crate::host::cancel::CANCELS.guard(id));
     Ok(Some(PreparedAttempt {
         app,
         target,
@@ -772,6 +798,8 @@ async fn prepare_attempt(
             generation: row.generation,
         },
         deploy_id,
+        early_cancel,
+        release,
     }))
 }
 
@@ -1638,6 +1666,21 @@ async fn run_entered(
                         sha = %&commit_sha[..12.min(commit_sha.len())],
                         "deploy skip (same sha already in flight)",
                     );
+                    // The run is a redundant duplicate: nothing failed, the
+                    // wanted SHA is already in flight under another run, so
+                    // the row closes as success — never failed (a failure
+                    // would count toward the automatic-deploy pause) and
+                    // never open (or the stuck-deploy sweep fails it). The
+                    // SHA is cleared first: this run staged nothing, so it
+                    // must not mark the commit live ahead of the run that
+                    // actually drives it.
+                    progress.sha = None;
+                    progress
+                        .close(
+                            DeployStatus::Success,
+                            "deploy skipped, same sha already in flight\n",
+                        )
+                        .await?;
                     return Ok(());
                 }
                 super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
@@ -7474,10 +7517,171 @@ mod tests {
             );
         }
 
+        /// A stop between claim and pipeline start ends the attempt
+        /// cancelled: the token is registered when the row is created, so
+        /// the endpoint signals a live run instead of closing the row
+        /// itself (which the run would then fail on).
+        #[tokio::test]
+        async fn stop_between_claim_and_pipeline_start_cancels() {
+            let (harness, objects) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("stopgap").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("first advance must allocate");
+            };
+            objects.lock().unwrap().insert(
+                bundle_key(&app.slug, "refs/heads/main", SHA_A),
+                "bundle-bytes".to_string(),
+            );
+            let row = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("queued row");
+            let prepared = super::super::prepare_attempt(
+                pool,
+                &harness.state.config,
+                &harness.state.wal,
+                &harness.state.deploying,
+                &row,
+            )
+            .await
+            .expect("prepare")
+            .expect("drivable");
+            let deploy_id = prepared
+                .deploy_id
+                .clone()
+                .expect("claim pre-creates the row");
+            // The stop lands before the pipeline starts: a live token
+            // answers, so the endpoint signals instead of closing the row
+            // itself.
+            assert_eq!(
+                crate::host::cancel::CANCELS.cancel(&deploy_id),
+                crate::host::cancel::CancelOutcome::Signalled
+            );
+            assert!(prepared
+                .early_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled()));
+            // The pipeline observes the tripped token at its first step: the
+            // attempt closes as cancelled, never failed.
+            let mut progress = super::super::Progress {
+                pool,
+                app_id: &app.id,
+                cancel: prepared.early_cancel.clone(),
+                environment_id: None,
+                sha: Some(SHA_A.to_string()),
+                id: Some(deploy_id.clone()),
+                step: "fetch",
+            };
+            progress
+                .fail(&anyhow::anyhow!(crate::host::cancel::CANCELLED))
+                .await
+                .expect("record the stop");
+            crate::host::target_fence::fail(
+                pool,
+                &prepared.fence,
+                true,
+                crate::host::cancel::CANCELLED,
+            )
+            .await;
+            let closed = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(closed.status, TargetDeployStatus::Cancelled);
+            let v1 = crate::db::get_deploy(pool, &app.id, &deploy_id)
+                .await
+                .expect("read")
+                .expect("v1 row");
+            assert_eq!(v1.status, crate::models::DeployStatus::Cancelled);
+            crate::host::cancel::CANCELS.release(&deploy_id);
+        }
+
+        /// A duplicate tip run closes the `Building` row it created as a
+        /// skipped success: the wanted SHA is already in flight, so nothing
+        /// failed — and the row must not sit open for the stuck-deploy
+        /// sweep to fail.
+        #[tokio::test]
+        async fn skip_same_sha_closes_its_building_row() {
+            let (harness, _objects) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("skipdup").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { .. } =
+                advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("first advance must allocate");
+            };
+            // The row `run_pipeline` mints before entering the fence.
+            let row = crate::db::upsert_deploy(
+                pool,
+                None,
+                &app.id,
+                None,
+                crate::models::DeployStatus::Building,
+                Some(SHA_A),
+                "▸ queued\n",
+            )
+            .await
+            .expect("deploy row");
+            let mut progress = super::super::Progress {
+                pool,
+                app_id: &app.id,
+                cancel: None,
+                environment_id: None,
+                sha: Some(SHA_A.to_string()),
+                id: Some(row.id.clone()),
+                step: "fetch",
+            };
+            super::super::run_entered(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &app,
+                &super::super::DeployTarget::Production,
+                &bundle_key(&app.slug, "refs/heads/main", SHA_A),
+                "refs/heads/main",
+                &mut progress,
+                DeployTrigger::Tip,
+                super::super::EnterMode::Auto,
+            )
+            .await
+            .expect("the skip closes cleanly");
+            let closed = crate::db::get_deploy(pool, &app.id, &row.id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(closed.status, crate::models::DeployStatus::Success);
+            assert!(
+                closed.log.contains("same sha already in flight"),
+                "got {:?}",
+                closed.log
+            );
+            assert_eq!(closed.error, None);
+            // A skipped run staged nothing: the commit is not marked live
+            // ahead of the run that actually drives it.
+            let fresh = crate::db::get_app(pool, &app.id)
+                .await
+                .expect("read")
+                .expect("app");
+            assert_eq!(fresh.last_deploy_sha, None);
+        }
+
         /// The gate's four outcomes: a listed bundle is ready; a healthy
         /// but empty listing with a push mirror too cold to judge stays
         /// queued instead of failing; a failed mirror sync reads as a
-        /// store outage (retry, never fail), like an unreadable listing.
         #[tokio::test]
         async fn gate_bundle_names_the_four_outcomes() {
             let (harness, objects) = driver_harness().await;

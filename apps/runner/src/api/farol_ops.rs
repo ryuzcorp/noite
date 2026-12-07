@@ -557,7 +557,7 @@ impl DeploymentHistoryRow {
         TargetAttempt {
             id: self.id.clone(),
             project_id: project_id.to_string(),
-            target_id: self.target_id.clone(),
+            target_id: Some(self.target_id.clone()),
             source_ref: self.source_ref.clone(),
             generation: self.generation,
             sha: self.sha.clone(),

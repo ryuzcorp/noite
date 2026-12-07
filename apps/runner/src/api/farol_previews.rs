@@ -450,7 +450,7 @@ pub async fn create_preview(
         deployment: TargetAttempt {
             id: row.id,
             project_id: app.id,
-            target_id: row.target_id,
+            target_id: Some(row.target_id),
             source_ref: source_ref.clone(),
             generation: row.generation,
             sha: row.sha,

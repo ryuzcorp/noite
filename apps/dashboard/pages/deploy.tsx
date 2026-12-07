@@ -299,7 +299,7 @@ function DeployPanel({ runnerUrl, kind }: { runnerUrl: string; kind: "deploy" | 
                   <Row>
                     <StatusBadge status={attempt()?.status ?? ""} />
                     <Subtle>
-                      Attempt {attempt()?.id} · target {attempt()?.targetId} · generation{" "}
+                      Attempt {attempt()?.id} · target {attempt()?.targetId ?? "—"} · generation{" "}
                       {attempt()?.generation}
                     </Subtle>
                   </Row>
