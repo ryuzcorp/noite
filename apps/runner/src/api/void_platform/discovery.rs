@@ -87,7 +87,10 @@ pub async fn discovery_handler(
             "authenticationProviders": ["noite"],
             "authentication": {
                 "methods": [
-                    { "id": "noite", "label": "Noite operator approval" }
+                    // kind must be github|google|oidc|cloudflare-access
+                    // (platform contract); oidc is the closest family for a
+                    // challenge-bound local approval the CLI redeems.
+                    { "id": "noite", "kind": "oidc", "label": "Noite operator approval" }
                 ],
                 "protectedByAccess": false,
             },
