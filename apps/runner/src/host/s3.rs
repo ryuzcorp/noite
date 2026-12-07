@@ -756,6 +756,10 @@ async fn put_once(
     {
         Ok(resp) => resp,
         Err(e) => {
+            // `without_url`: reqwest's Display carries the full presigned URL
+            // (access-key id plus a live signature), and this text reaches
+            // the caller through the S3 error chain.
+            let e = e.without_url();
             return Err(S3Fail::Retryable(anyhow::anyhow!(
                 "s3 upload {key} transport: {e:#}"
             )));

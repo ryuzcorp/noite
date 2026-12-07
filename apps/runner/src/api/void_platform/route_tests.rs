@@ -1,0 +1,749 @@
+//! Router-level tests for the granted Void surface (`/migrations`,
+//! `/migrations/apply`, `/migrations/rename`, `/d1/query`, `/requests`,
+//! `logs?deploymentId`, and the shared [`app_scoped`] helper). Every test
+//! below drives `public_router()` + `router()` with `grant_middleware`, the
+//! way the stock CLI does — handler-level tests skip the middleware and
+//! prove nothing about the real auth shape.
+//!
+//! The D1 backend is never touched: the apps under test record no D1
+//! config, so status reads empty, applies/renames refuse before any D1
+//! call, and `/d1/query` 404s on the unknown binding. What these tests pin
+//! is the auth shape (missing bearer, 403-before-404, cross-project,
+//! target-scoped grants) plus the validation 400s and the log
+//! deployment markers.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use tower::ServiceExt;
+
+use crate::authority::{Access, Resource, Scope};
+use crate::AppState;
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+async fn void_test_state() -> AppState {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("memory pool");
+    sqlx::raw_sql(include_str!("../../../schema.sql"))
+        .execute(&pool)
+        .await
+        .expect("base schema");
+    crate::deployment_target::store::apply_schema(&pool)
+        .await
+        .expect("targets schema");
+    super::schema::apply_schema(&pool)
+        .await
+        .expect("void schema");
+    let mut cfg = crate::config::config_for_tests();
+    cfg.work_dir = std::env::temp_dir()
+        .join(format!("void-routes-test-{}", crate::models::new_id()))
+        .to_string_lossy()
+        .into_owned();
+    let (tip_tx, _tip_rx) = crate::host::tips::channel();
+    let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
+    AppState {
+        pool,
+        config: std::sync::Arc::new(cfg),
+        procs: crate::host::supervisor::new_procs(),
+        logs: crate::host::logs::new_state(),
+        deploying: crate::host::deploy::new_deploying(),
+        log_notify,
+        wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+        tip_tx,
+        ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
+            crate::host::isolation::IsolationStatus::default(),
+        )),
+        state_sync: crate::host::state::StateSync::new(),
+        dns: std::sync::Arc::new(crate::dns::FakeResolver::default()),
+        bucket_ok: std::sync::Arc::new(tokio::sync::RwLock::new((
+            true,
+            String::new(),
+            std::time::Instant::now(),
+        ))),
+        started_at: chrono::Utc::now(),
+        source_maps: Default::default(),
+    }
+}
+
+async fn insert_app(state: &AppState, id: &str, slug: &str) {
+    sqlx::query(
+        "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'g', 'b', ?, ?)",
+    )
+    .bind(id)
+    .bind(slug)
+    .bind(slug)
+    .bind(format!("{slug}.localhost"))
+    .bind(now_iso())
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    .expect("app row");
+}
+async fn mint(
+    state: &AppState,
+    principal: &str,
+    scopes: Vec<Scope>,
+    resource: Resource,
+) -> (Access, String) {
+    sqlx::query("INSERT OR IGNORE INTO principal (id, created_at) VALUES (?, ?)")
+        .bind(principal)
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("principal");
+    let (meta, bearer) = crate::authority::create_grant(
+        &state.pool,
+        &crate::authority::NewGrant {
+            principal_id: principal.to_string(),
+            label: "test".to_string(),
+            scopes: scopes.clone(),
+            resource: resource.clone(),
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("mint grant");
+    (
+        Access {
+            grant_id: meta.id,
+            principal_id: principal.to_string(),
+            scopes,
+            resource,
+            expires_at: None,
+        },
+        bearer,
+    )
+}
+
+fn router_app(state: &AppState) -> axum::Router {
+    super::public_router()
+        .merge(super::router(state))
+        .with_state(state.clone())
+}
+
+async fn roundtrip(app: axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let res = app.oneshot(req).await.expect("oneshot");
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("body");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+fn get(uri: String, token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    builder.body(Body::empty()).expect("request")
+}
+
+fn post(uri: String, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    builder.body(Body::from(body.to_string())).expect("request")
+}
+
+fn all_scopes() -> Vec<Scope> {
+    vec![
+        Scope::ProjectRead,
+        Scope::ProjectDeploy,
+        Scope::ProjectDataWrite,
+    ]
+}
+
+async fn two_apps() -> (AppState, String, String) {
+    let state = void_test_state().await;
+    insert_app(&state, "app_1", "void-test").await;
+    insert_app(&state, "app_2", "void-other").await;
+    (state, "app_1".to_string(), "app_2".to_string())
+}
+
+/// Every granted route refuses without a bearer, and an unknown bearer
+/// reads as expired (so the CLI starts a fresh login instead of aborting).
+#[tokio::test]
+async fn missing_and_unknown_bearers_are_401_everywhere() {
+    let (state, _, _) = two_apps().await;
+    let routes = vec![
+        get("/projects/app_1/migrations".to_string(), None),
+        post(
+            "/projects/app_1/migrations/apply".to_string(),
+            None,
+            serde_json::json!({}),
+        ),
+        post(
+            "/projects/app_1/migrations/rename".to_string(),
+            None,
+            serde_json::json!({}),
+        ),
+        post("/d1/query".to_string(), None, serde_json::json!({})),
+        get("/projects/app_1/requests".to_string(), None),
+        get("/projects/app_1/logs".to_string(), None),
+    ];
+    for req in routes {
+        let (status, _) = roundtrip(router_app(&state), req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // An unknown bearer is a 401 too (never a 403 or 500).
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/migrations".to_string(),
+            Some("nt_deadbeef"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A grant that cannot touch the project learns nothing about which rows
+/// exist: an existing foreign project and a missing one both read 403.
+#[tokio::test]
+async fn grant_scope_checked_before_existence() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p2",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    for id in ["app_1", "no-such-app"] {
+        let (status, _) = roundtrip(
+            router_app(&state),
+            get(format!("/projects/{id}/migrations"), Some(&bearer)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "project {id}");
+    }
+    // The grant's own project works, by slug as well as by id.
+    for id in ["app_2", "void-other"] {
+        let (status, body) = roundtrip(
+            router_app(&state),
+            get(format!("/projects/{id}/migrations"), Some(&bearer)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "project {id}");
+        assert_eq!(body["applied"], serde_json::json!([]));
+    }
+}
+
+/// A target-scoped grant cannot use the project-level data plane, even on
+/// its own project.
+#[tokio::test]
+async fn target_scoped_grant_refused_on_project_routes() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Target {
+            project_id: "app_1".to_string(),
+            target_id: "tgt_1".to_string(),
+        },
+    )
+    .await;
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get("/projects/app_1/migrations".to_string(), Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get("/projects/app_1/logs".to_string(), Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Migration status validation happens before any D1 call.
+#[tokio::test]
+async fn migration_status_validation_needs_no_d1() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/migrations?dialect=postgresql".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/migrations?dialect=plan9".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/migrations?dialect=sqlite".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["applied"], serde_json::json!([]));
+}
+
+/// Apply validation 400s before any snapshot or D1 call; a valid batch on
+/// a D1-less project refuses loudly.
+#[tokio::test]
+async fn apply_validation_needs_no_d1() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/apply".to_string(),
+            Some(&bearer),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/apply".to_string(),
+            Some(&bearer),
+            serde_json::json!({"migrations": [
+                {"name": "a.sql", "sql": "SELECT 1"},
+                {"name": "a.sql", "sql": "SELECT 2"},
+            ]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/apply".to_string(),
+            Some(&bearer),
+            serde_json::json!({"migrations": [
+                {"name": "0001.sql", "sql": "CREATE TABLE t (id INTEGER);"},
+            ]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("no D1 database"));
+}
+
+/// Rename validation 400s before any D1 call; a valid batch on a D1-less
+/// project refuses loudly.
+#[tokio::test]
+async fn rename_validation_needs_no_d1() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/rename".to_string(),
+            Some(&bearer),
+            serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/rename".to_string(),
+            Some(&bearer),
+            serde_json::json!({"renames": [
+                {"from": "a.sql", "to": "b.sql"},
+                {"from": "b.sql", "to": "c.sql"},
+            ]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("chains"));
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/rename".to_string(),
+            Some(&bearer),
+            serde_json::json!({"renames": [{"from": "a.sql", "to": "b.sql"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("no D1 database"));
+}
+
+/// `/d1/query` validates the body before resolving anything, and an
+/// unknown binding 404s without touching Cello.
+#[tokio::test]
+async fn d1_query_validation_needs_no_cello() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let query = |body: serde_json::Value| post("/d1/query".to_string(), Some(&bearer), body);
+    let (status, _) = roundtrip(router_app(&state), query(serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        query(serde_json::json!({
+            "projectId": "app_1", "binding": "DB", "sql": "SELECT 1", "method": "bogus",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        query(serde_json::json!({
+            "projectId": "app_1", "binding": "DB", "sql": "SELECT 1", "params": ["x"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        query(serde_json::json!({
+            "projectId": "   ", "binding": "DB", "sql": "SELECT 1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A grant for another project is 403 even though the binding is unknown.
+    let (_, other) = mint(
+        &state,
+        "p2",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post(
+            "/d1/query".to_string(),
+            Some(&other),
+            serde_json::json!({"projectId": "app_1", "binding": "DB", "sql": "SELECT 1"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The own project's unknown binding 404s without touching Cello.
+    let (status, _) = roundtrip(
+        router_app(&state),
+        query(serde_json::json!({"projectId": "app_1", "binding": "DB", "sql": "SELECT 1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Requests and logs validate their query params; empty backends read as
+/// empty, and a malformed deployment id fails closed.
+#[tokio::test]
+async fn requests_and_logs_validation() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/requests?since=zzz".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/requests?status=bogus".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_1/requests".to_string(), Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], serde_json::json!([]));
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/logs?level=bogus".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/logs?deploymentId=not-a-uuid".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // An unknown-but-wellformed id reads as empty, never as an error.
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/logs?deploymentId=00000000-0000-0000-0000-000000000000".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], serde_json::json!([]));
+}
+
+async fn seed_target(
+    state: &AppState,
+    target_id: &str,
+    kind: &str,
+    source_ref: &str,
+    serving_deployment_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO deployment_target \
+         (id, app_id, kind, source_ref, current_generation, serving_deployment_id, created_at, updated_at) \
+         VALUES (?, 'app_1', ?, ?, 1, ?, ?, ?)",
+    )
+    .bind(target_id)
+    .bind(kind)
+    .bind(source_ref)
+    .bind(serving_deployment_id)
+    .bind(now_iso())
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    .expect("target row");
+}
+
+async fn seed_deployment(state: &AppState, deployment_id: &str, target_id: &str) {
+    sqlx::query(
+        "INSERT INTO target_deployment \
+         (id, target_id, generation, sha, intent, status, created_at, updated_at) \
+         VALUES (?, ?, 1, 'abc123', 'deploy', 'serving', ?, ?)",
+    )
+    .bind(deployment_id)
+    .bind(target_id)
+    .bind(now_iso())
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    .expect("deployment row");
+}
+
+async fn seed_env(state: &AppState, env_id: &str, label: &str, git_ref: &str) {
+    sqlx::query(
+        "INSERT INTO environment \
+         (id, app_id, label, kind, git_ref, fleet_bucket, created_at, updated_at) \
+         VALUES (?, 'app_1', ?, 'branch', ?, 'b', ?, ?)",
+    )
+    .bind(env_id)
+    .bind(label)
+    .bind(git_ref)
+    .bind(now_iso())
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    .expect("env row");
+}
+
+/// A production `deploymentId` resolves with a production marker and keeps
+/// reading production telemetry.
+#[tokio::test]
+async fn logs_production_deployment_has_production_marker() {
+    let (state, _, _) = two_apps().await;
+    let dep = "11111111-1111-1111-1111-111111111111";
+    seed_target(&state, "tgt-prod", "production", "production", Some(dep)).await;
+    seed_deployment(&state, dep, "tgt-prod").await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            format!("/projects/app_1/logs?deploymentId={dep}"),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], serde_json::json!([]));
+    assert_eq!(body["deployment"]["id"], serde_json::json!(dep));
+    assert_eq!(
+        body["deployment"]["target"],
+        serde_json::json!("production")
+    );
+}
+
+/// A preview `deploymentId` resolves with a preview marker and reads the
+/// preview's telemetry — never production's.
+#[tokio::test]
+async fn logs_preview_deployment_has_preview_marker() {
+    let (state, _, _) = two_apps().await;
+    let dep = "22222222-2222-2222-2222-222222222222";
+    seed_env(&state, "env-feat", "feat", "refs/heads/feat").await;
+    seed_target(&state, "tgt-prev", "preview", "refs/heads/feat", Some(dep)).await;
+    seed_deployment(&state, dep, "tgt-prev").await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            format!("/projects/app_1/logs?deploymentId={dep}"),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], serde_json::json!([]));
+    assert_eq!(body["deployment"]["id"], serde_json::json!(dep));
+    assert_eq!(body["deployment"]["target"], serde_json::json!("preview"));
+}
+
+/// A preview `deploymentId` whose storage is already gone reads as empty
+/// with its preview marker — never production logs.
+#[tokio::test]
+async fn logs_preview_deployment_without_storage_is_empty_with_marker() {
+    let (state, _, _) = two_apps().await;
+    let dep = "33333333-3333-3333-3333-333333333333";
+    seed_target(&state, "tgt-gone", "preview", "refs/heads/gone", Some(dep)).await;
+    seed_deployment(&state, dep, "tgt-gone").await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            format!("/projects/app_1/logs?deploymentId={dep}"),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], serde_json::json!([]));
+    assert_eq!(body["deployment"]["target"], serde_json::json!("preview"));
+}
+
+/// A deployment id from another project reads as empty, never as that
+/// project's logs.
+#[tokio::test]
+async fn logs_deployment_from_another_project_is_empty() {
+    let (state, _, _) = two_apps().await;
+    let dep = "44444444-4444-4444-4444-444444444444";
+    sqlx::query(
+        "INSERT INTO deployment_target \
+         (id, app_id, kind, source_ref, current_generation, serving_deployment_id, created_at, updated_at) \
+         VALUES ('tgt-other', 'app_2', 'production', 'production', 1, ?, ?, ?)",
+    )
+    .bind(dep)
+    .bind(now_iso())
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    .expect("target row");
+    seed_deployment(&state, dep, "tgt-other").await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            format!("/projects/app_1/logs?deploymentId={dep}"),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], serde_json::json!([]));
+    assert_eq!(body.get("deployment"), None);
+}

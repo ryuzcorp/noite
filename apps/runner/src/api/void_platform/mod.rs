@@ -31,6 +31,8 @@ mod ops;
 mod projects;
 pub(crate) mod remotedb;
 mod requests;
+#[cfg(test)]
+mod route_tests;
 mod schema;
 mod secrets;
 mod stubs;

@@ -614,6 +614,10 @@ fn database_id_ok(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('-')
 }
 
+/// Spool names for [`D1::exec_file`]: one process-wide counter keeps
+/// concurrent compound applies from sharing a file.
+static EXEC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl<'a> D1<'a> {
     async fn connect(
         cfg: &'a Config,
@@ -646,6 +650,42 @@ impl<'a> D1<'a> {
         args.extend(["--bucket", bucket]);
         let out = self.cello(&args, None).await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Several statements from a file in one `cello d1 execute --file` call:
+    /// the worker's `db.exec()` fallback for compound bodies the splitter
+    /// cannot divide (a trigger body hides inner semicolons, so the batch
+    /// path's single-statement prepare refuses it). The SQL rides a file,
+    /// never the argv (one argv string caps at 128 KiB); the file is
+    /// removed afterwards, best-effort.
+    async fn exec_file(&self, sql: &str) -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "noite-void-exec-{}-{}.sql",
+            std::process::id(),
+            EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if let Err(error) = tokio::fs::write(&path, sql).await {
+            anyhow::bail!("spool exec SQL: {error:#}");
+        }
+        let outcome = async {
+            let bucket = self.store.bucket();
+            let Some(path) = path.to_str() else {
+                anyhow::bail!("spool path is not valid UTF-8");
+            };
+            let args = [
+                "d1",
+                "execute",
+                self.database_id.as_str(),
+                "--file",
+                path,
+                "--bucket",
+                bucket,
+            ];
+            self.cello(&args, None).await.map(|_| ())
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&path).await;
+        outcome
     }
 
     /// Several independent statements in one `cello d1 execute --batch --json`
@@ -831,14 +871,17 @@ fn with_project_name(text: &str, slug: &str) -> String {
 /// `d1` can find wrangler.json(c) (resolve_config reads it from the cwd).
 ///
 /// Config priority: a preview's own recorded `environment.deployed_config`
-/// (normalized JSON, written by its last deploy) wins outright; a preview
-/// with no record yet (deployed before config recording) falls back to the
-/// checked-out files, then the app's deployed config — the pre-F3 chain its
-/// next deploy repairs. Production keeps its old chain: checked-out files,
-/// then `app.deployed_config`. A file only counts when it is a project
-/// config Cello can act on (top-level `name` plus a `d1_databases` entry):
-/// an upload stub or a legacy fragment falls through instead of shadowing
-/// the record. Both wrangler names are removed before the chosen bytes are
+/// (JSON that parses, written by its last deploy) wins outright — stamped
+/// with the slug when it predates naming — so a preview never resolves
+/// production's bindings; a preview with no parseable record yet (deployed
+/// before config recording) falls back to the checked-out files, then the
+/// app's deployed config — the pre-F3 chain its next deploy repairs.
+/// Production keeps its old chain: checked-out files, then
+/// `app.deployed_config`. A checked-in file only counts when it is a
+/// project config Cello can act on (top-level `name` plus a
+/// `d1_databases` entry): an upload stub or a legacy fragment falls
+/// through instead of shadowing the record. Both wrangler names are
+/// removed before the chosen bytes are
 /// written back under their own name(s), so a config left by an earlier
 /// call for the other target (or the other name) can never shadow the
 /// chosen one; production with both names checked in keeps both,
@@ -878,15 +921,21 @@ async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::
             .is_some()
     };
     if let Some(env) = store.env {
-        // An unreadable record reads as absent (like the old bucket object):
-        // fall back rather than materializing bytes Cello would choke on.
+        // A parseable preview record wins outright: it is this target's own
+        // last deploy, so it never falls through to the checked-out files
+        // or (worse) production's config. The slug is stamped in as `name`
+        // when the record predates naming; a present name is never
+        // overwritten. An unreadable record reads as absent (like the old
+        // bucket object): fall back rather than materializing bytes Cello
+        // would choke on.
         let recorded = env
             .deployed_config
             .as_deref()
             .filter(|text| !text.trim().is_empty())
             .filter(|text| serde_json::from_str::<serde_json::Value>(text).is_ok());
-        if let Some(json) = recorded.filter(|text| is_d1_project_config(text)) {
-            tokio::fs::write(proj.join("wrangler.json"), json).await?;
+        if let Some(json) = recorded {
+            let stamped = with_project_name(json, &app.slug);
+            tokio::fs::write(proj.join("wrangler.json"), stamped).await?;
             return Ok(proj);
         }
     }
@@ -978,6 +1027,21 @@ pub async fn d1_exec_batch_raw(
     let d1 = D1::connect(cfg, pool, store, database_id).await?;
     d1.exec_batch(stmts).await?;
     Ok(())
+}
+
+/// One `cello d1 execute --file` call against the target's fleet: the whole
+/// SQL runs as-is (multi-statement included), like the worker's `db.exec()`
+/// fallback for compound bodies the splitter cannot divide. Row-sets are
+/// discarded — this is the write path for whole-file migration bodies.
+pub async fn d1_exec_sql_raw(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: TargetStore<'_>,
+    database_id: &str,
+    sql: &str,
+) -> anyhow::Result<()> {
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
+    d1.exec_file(sql).await
 }
 
 /// One `cello d1 export DATABASE --output PATH` against the target's fleet:
@@ -1512,10 +1576,38 @@ pub async fn d1_query_raw(
     sql: &str,
     max_rows: usize,
 ) -> anyhow::Result<RawQueryResult> {
+    d1_query_raw_inner(cfg, pool, store, database_id, sql, max_rows, true).await
+}
+
+/// Run caller-validated SQL exactly as given (`cello d1 execute --json`,
+/// multi-statement included): the Void `d1/query` proxy path, which must
+/// not rewrite the CLI's SQL. Trailing semicolons, multi-statement input
+/// and trailing comments all run as-is; the row/byte caps below still bound
+/// the page, with `truncated` set when any cap cuts the tail.
+pub async fn d1_query_raw_unwrapped(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: TargetStore<'_>,
+    database_id: &str,
+    sql: &str,
+    max_rows: usize,
+) -> anyhow::Result<RawQueryResult> {
+    d1_query_raw_inner(cfg, pool, store, database_id, sql, max_rows, false).await
+}
+
+async fn d1_query_raw_inner(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: TargetStore<'_>,
+    database_id: &str,
+    sql: &str,
+    max_rows: usize,
+    wrap: bool,
+) -> anyhow::Result<RawQueryResult> {
     let d1 = D1::connect(cfg, pool, store, database_id).await?;
     let limit = max_rows.clamp(1, RAW_QUERY_MAX_ROWS);
     let exec_sql;
-    let sql = match wrap_limited(sql, limit) {
+    let sql = match wrap.then(|| wrap_limited(sql, limit)).flatten() {
         Some(wrapped) => {
             exec_sql = wrapped;
             exec_sql.as_str()
@@ -2337,6 +2429,38 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
             prod_config("legacy", "PRODDB"),
+        );
+        h.finish();
+    }
+
+    /// A parseable preview record wins outright even without `name`: the
+    /// slug is stamped in, and the preview never falls through to
+    /// production's bindings (the F3 class). Before the fix a nameless
+    /// preview record fell through to the checked-out files and then the
+    /// app's production config.
+    #[tokio::test]
+    async fn nameless_preview_record_wins_with_the_slug_stamped() {
+        let mut h = ProjectHarness::new("prev").await;
+        h.push_main(&[("src/index.ts", "export default {};")]).await;
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("prev", "PRODDB")))
+            .await
+            .expect("production config");
+        h.app = crate::db::get_app(&h.pool, &h.app.id)
+            .await
+            .expect("reread")
+            .expect("app row");
+        let env = h.seed_env("feat", Some(&legacy_config("PREVIEWDB"))).await;
+
+        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+            .await
+            .expect("preview materializes");
+        let text =
+            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        assert_eq!(value["name"], "prev", "{text}");
+        assert_eq!(
+            value["d1_databases"][0]["database_name"], "PREVIEWDB",
+            "{text}"
         );
         h.finish();
     }

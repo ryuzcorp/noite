@@ -12,6 +12,9 @@
 //!   error, applied, skipped, failed?}`): pending files apply in order,
 //!   each in one `cello d1 execute --batch` transaction with its tracking
 //!   row — the same per-file atomicity the worker's `db.batch()` has.
+//!   Compound bodies the splitter cannot divide (trigger bodies) run whole
+//!   through one `cello d1 execute --file`, like the worker's `db.exec()`
+//!   fallback, with the tracking insert following separately.
 //! - `POST /projects/:id/migrations/rename {renames: [{from, to}]}` →
 //!   `{ok: true}` (or `{ok: false, error, committed?}`): the tracking-table
 //!   rename the CLI needs after renaming local files.
@@ -58,7 +61,7 @@ use crate::{
     authority::{Access, Scope},
     host::{
         deploy, s3,
-        storage::{self as host_storage, TargetStore},
+        storage::{self as host_storage},
         void_migrate,
     },
     models, AppState,
@@ -76,6 +79,30 @@ const MAX_MIGRATIONS_PER_APPLY: usize = 1000;
 const MAX_MIGRATION_SQL_BYTES: usize = 1024 * 1024;
 /// Largest rename batch the endpoint accepts.
 const MAX_RENAMES_PER_BATCH: usize = 1000;
+/// One tracking-table page per read: the applied scan pages `ORDER BY name`
+/// until the engine reports no cut, so any applied count reads whole
+/// instead of silently dropping names past the page.
+const TRACKING_PAGE_ROWS: u64 = 100;
+/// Rows one unwrapped `d1/query` call returns at most: the CLI sends whole
+/// `--file` contents and the engine has no per-statement deadline, so the
+/// page cuts with `meta.truncated` set, like the farol plane.
+const VOID_QUERY_MAX_ROWS: u64 = 100;
+
+/// Per-app apply/rename serialization: one in-flight apply or rename per
+/// app, so two racing applies cannot double-run legacy files and a rename
+/// cannot move a name mid-apply. The mutex is taken for the whole handler
+/// (never while the slug lock is held — that lock is taken per D1 call
+/// inside, never outside), so there is no lock-order inversion.
+static APPLY_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+async fn app_serial(app_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = APPLY_LOCKS.lock().expect("apply locks");
+    locks
+        .entry(app_id.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 /// `cello d1` positional: the database names it resolves are the deployed
 /// config's, and a dash-led name would parse as a flag.
 fn database_id_ok(id: &str) -> bool {
@@ -322,24 +349,65 @@ async fn read_tracking_table(
     if master.rows.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = farol_data::d1_raw(
-        state,
-        access,
-        gate(&app.id, Scope::ProjectRead, "data.d1.migrations"),
-        database,
-        &format!("SELECT name, applied_at FROM {table} ORDER BY name"),
-        None,
-    )
-    .await?;
+    // Page `ORDER BY name` until the engine reports no cut: a single capped
+    // read would silently drop applied names past the page, and the next
+    // apply would re-run those migrations.
     let mut out = Vec::new();
-    for row in &rows.rows {
-        let name = row.first().and_then(|cell| cell.as_deref()).unwrap_or("");
-        let applied_at = row.get(1).and_then(|cell| cell.as_deref()).unwrap_or("");
-        if !name.is_empty() {
-            out.push((name.to_string(), applied_at.to_string()));
+    let mut after: Option<String> = None;
+    loop {
+        let page = farol_data::d1_raw(
+            state,
+            access,
+            gate(&app.id, Scope::ProjectRead, "data.d1.migrations"),
+            database,
+            &tracking_page_sql(table, after.as_deref()),
+            Some(TRACKING_PAGE_ROWS),
+        )
+        .await?;
+        let cut = page.truncated;
+        match fold_tracking_page(&mut out, &page.rows, cut) {
+            Some(last) => after = Some(last),
+            None => break,
         }
     }
     Ok(out)
+}
+
+/// Fold one applied-names page into the accumulator, returning the name to
+/// page after — or `None` when the scan is done. A cut continues only when
+/// the page actually advanced, so an empty (or fully filtered) cut page
+/// still terminates. Pure so above-page-size applied sets stay
+/// unit-testable without a store.
+fn fold_tracking_page(
+    out: &mut Vec<(String, String)>,
+    rows: &[Vec<Option<String>>],
+    cut: bool,
+) -> Option<String> {
+    let mut last: Option<String> = None;
+    for row in rows {
+        let name = row.first().and_then(|cell| cell.as_deref()).unwrap_or("");
+        let applied_at = row.get(1).and_then(|cell| cell.as_deref()).unwrap_or("");
+        if !name.is_empty() {
+            last = Some(name.to_string());
+            out.push((name.to_string(), applied_at.to_string()));
+        }
+    }
+    match (cut, last) {
+        (true, Some(last)) => Some(last),
+        _ => None,
+    }
+}
+
+/// One applied-names page: `WHERE name >` the last seen name keeps the scan
+/// strictly advancing, `ORDER BY name` keeps it deterministic. Pure so the
+/// paging contract stays unit-testable without a store.
+fn tracking_page_sql(table: &str, after: Option<&str>) -> String {
+    let mut sql = format!("SELECT name, applied_at FROM {table}");
+    if let Some(last) = after {
+        sql.push_str(&format!(" WHERE name > {}", lit(last)));
+    }
+    sql.push_str(" ORDER BY name");
+    sql
 }
 
 /// The applied set the CLI's `db status` renders: `_void_migrations` over
@@ -446,31 +514,46 @@ async fn ensure_tracking_table(
 /// retention, exactly like the deploy's pre-migration snapshot: the export
 /// reads the tenant's own database only, and a snapshot failure fails the
 /// apply with nothing applied.
+///
+/// The export runs inside the mutation lane with the slug lock held, like
+/// every other D1 call: its checkout cannot race a concurrent data-plane
+/// call's, parallel applies share the per-owner lane, and a teardown that
+/// lands mid-apply refuses instead of snapshotting a wiped prefix. The
+/// client gets a generic failure (the chain — argv, buckets, S3 status —
+/// stays in the runner log), like the apply-failure path.
 async fn snapshot_before_apply(
     state: &AppState,
+    access: &Access,
     app: &models::App,
     database: &str,
     apply_id: &str,
 ) -> Result<(), String> {
+    const FAILED: &str = "pre-apply D1 snapshot failed; see the runner log for details";
     let tmp = std::env::temp_dir().join(format!("noite-void-apply-{apply_id}"));
     let out = tmp.join(format!("{}.sql", deploy::sanitize_snapshot_name(database)));
     let snapshot = async {
         tokio::fs::create_dir_all(&tmp)
             .await
             .map_err(|e| format!("snapshot spool: {e:#}"))?;
-        host_storage::d1_export_dump(
-            &state.config,
-            &state.pool,
-            TargetStore { app, env: None },
+        farol_data::d1_export_snapshot(
+            state,
+            access,
+            gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
             database,
             &out,
         )
         .await
-        .map_err(|e| format!("snapshot export of D1 `{database}` failed: {e:#}"))?;
+        .map_err(|error| {
+            tracing::warn!(project = %app.id, database = %database, error = %error, "remote apply snapshot export failed");
+            FAILED.to_string()
+        })?;
         let key = deploy::snapshot_object_key(&app.slug, apply_id, database);
         s3::s3_cp_upload(&state.config, &out, &key)
             .await
-            .map_err(|e| format!("snapshot upload for D1 `{database}` failed: {e:#}"))?;
+            .map_err(|error| {
+                tracing::warn!(project = %app.id, database = %database, error = %error, "remote apply snapshot upload failed");
+                FAILED.to_string()
+            })?;
         Ok::<(), String>(())
     }
     .await;
@@ -480,28 +563,31 @@ async fn snapshot_before_apply(
     Ok(())
 }
 
-/// Split one pending migration file into its batch statements plus the
-/// tracking insert, mirroring the worker's `executeMigrationPlan` kinds:
-/// single statements and breakpoint-framed files batch their split
-/// statements; legacy multi-statement files batch the top-level split, and
-/// compound bodies the splitter cannot divide run whole through one
-/// `--command` (the worker's `db.exec()` fallback for trigger bodies).
-/// Split one pending migration file into its batch statements, mirroring
-/// the worker's `executeMigrationPlan` kinds. Returns the atomic batch
-/// (statements plus their tracking insert) or, for compound bodies the
-/// splitter cannot divide, the whole SQL plus a separate tracking insert
-/// (the worker's `db.exec()` fallback for trigger bodies, which also
-/// records with `OR IGNORE`).
-///
-/// The tracking insert is plain for single-statement and
-/// breakpoint-framed files (already-applied names are filtered before this
-/// point, so a conflict is a real error) and `OR IGNORE` for legacy files
-/// (the worker's choice for the unsplit path).
-fn migration_statements(
-    name: &str,
-    sql: &str,
-    applied_at: &str,
-) -> Result<(Vec<String>, Option<String>), String> {
+/// One pending migration file as Cello will run it, mirroring the worker's
+/// `executeMigrationPlan` kinds.
+enum MigrationBatch {
+    /// Atomic batch: the split statements plus their tracking insert in one
+    /// `cello d1 execute --batch` transaction, so a failed file applies
+    /// nothing. The tracking insert is plain for single-statement and
+    /// breakpoint-framed files (already-applied names are filtered before
+    /// this point, so a conflict is a real error) and `OR IGNORE` for
+    /// legacy files (the worker's choice for the unsplit path).
+    Atomic(Vec<String>),
+    /// Whole-file body the splitter cannot divide (a trigger body hides
+    /// inner semicolons, so the batch path's single-statement prepare
+    /// refuses it) plus its separate tracking insert: runs through one
+    /// `cello d1 execute --file`, like the worker's `db.exec()` fallback,
+    /// which also records with `OR IGNORE`.
+    WholeFile { sql: String, record: String },
+}
+
+/// Split one pending migration file into its [`MigrationBatch`], mirroring
+/// the worker's `executeMigrationPlan` kinds: single statements and
+/// breakpoint-framed files batch their split statements; legacy
+/// multi-statement files batch the top-level split, and compound bodies the
+/// splitter cannot divide run whole through `--file` (the worker's
+/// `db.exec()` fallback for trigger bodies).
+fn migration_statements(name: &str, sql: &str, applied_at: &str) -> Result<MigrationBatch, String> {
     let classified = void_migrate::classify_migration(name, sql)?;
     let record = |or_ignore: bool| {
         format!(
@@ -512,7 +598,7 @@ fn migration_statements(
         )
     };
     match classified.kind {
-        "single-statement" => Ok((vec![sql.to_string(), record(false)], None)),
+        "single-statement" => Ok(MigrationBatch::Atomic(vec![sql.to_string(), record(false)])),
         "breakpoint-framed" => {
             let mut stmts = classified.statements.unwrap_or_default();
             stmts.retain(|s| !s.trim().is_empty());
@@ -520,7 +606,7 @@ fn migration_statements(
                 return Err(format!("migration {name} has no SQL statements"));
             }
             stmts.push(record(false));
-            Ok((stmts, None))
+            Ok(MigrationBatch::Atomic(stmts))
         }
         _ => match void_migrate::split_sql_statements(sql) {
             Some(mut stmts) => {
@@ -529,11 +615,15 @@ fn migration_statements(
                     return Err(format!("migration {name} has no SQL statements"));
                 }
                 stmts.push(record(true));
-                Ok((stmts, None))
+                Ok(MigrationBatch::Atomic(stmts))
             }
-            // Compound body (triggers): one `--command`, like the worker's
-            // `db.exec()` fallback. The tracking insert follows separately.
-            None => Ok((vec![sql.to_string()], Some(record(true)))),
+            // Compound body (triggers): whole through `--file`, like the
+            // worker's `db.exec()` fallback. The tracking insert follows
+            // separately.
+            None => Ok(MigrationBatch::WholeFile {
+                sql: sql.to_string(),
+                record: record(true),
+            }),
         },
     }
 }
@@ -560,9 +650,10 @@ pub async fn apply_handler(
         )
             .into_response();
     };
-    if let Err(error) = ensure_tracking_table(&state, &access, &app, &database).await {
-        return error.into_response();
-    }
+    // One apply or rename per app at a time: two racing applies would
+    // double-run legacy files, and a rename must not move a name mid-apply.
+    let serial = app_serial(&app.id).await;
+    let _held = serial.lock().await;
     let applied = match applied_migrations(&state, &access, &app, &database).await {
         Ok(applied) => applied,
         Err(error) => return error.into_response(),
@@ -610,13 +701,18 @@ pub async fn apply_handler(
             .into_response();
     }
     let apply_id = models::new_id();
-    if let Err(error) = snapshot_before_apply(&state, &app, &database, &apply_id).await {
-        tracing::warn!(project = %app.id, error = %error, "remote apply snapshot failed");
+    if let Err(error) = snapshot_before_apply(&state, &access, &app, &database, &apply_id).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": error, "applied": [], "skipped": skipped})),
         )
             .into_response();
+    }
+    // The tracking-table upgrade (including its `DROP TABLE _migrations`)
+    // runs only after the destructive gate and the snapshot: a refused or
+    // unsnapshotted apply leaves the database untouched.
+    if let Err(error) = ensure_tracking_table(&state, &access, &app, &database).await {
+        return error.into_response();
     }
     let mut applied_now = Vec::new();
     let mut warnings = Vec::new();
@@ -644,11 +740,12 @@ pub async fn apply_handler(
         let now = chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string();
-        // The atomic batch plus, for compound bodies the splitter cannot
-        // divide, the separate tracking insert (the worker's `db.exec()`
-        // fallback for trigger bodies). Everything else carries its
-        // tracking row in the batch, so a failed file applies nothing.
-        let (batch, record_separately) = match migration_statements(name, sql, &now) {
+        // The atomic batch or, for compound bodies the splitter cannot
+        // divide, the whole file through `--file` plus its separate tracking
+        // insert (the worker's `db.exec()` fallback for trigger bodies).
+        // Everything else carries its tracking row in the batch, so a
+        // failed file applies nothing.
+        let batch = match migration_statements(name, sql, &now) {
             Ok(statements) => statements,
             Err(error) => {
                 return (
@@ -664,27 +761,40 @@ pub async fn apply_handler(
                     .into_response();
             }
         };
-        let outcome = farol_data::d1_batch(
-            &state,
-            &access,
-            gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
-            &database,
-            batch,
-        )
-        .await;
-        let outcome = match (outcome, record_separately) {
-            (Ok(()), None) => Ok(()),
-            (Ok(()), Some(record)) => farol_data::d1_raw(
-                &state,
-                &access,
-                gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
-                &database,
-                &record,
-                Some(1),
-            )
-            .await
-            .map(|_| ()),
-            (Err(error), _) => Err(error),
+        let outcome = match batch {
+            MigrationBatch::Atomic(batch) => {
+                farol_data::d1_batch(
+                    &state,
+                    &access,
+                    gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+                    &database,
+                    batch,
+                )
+                .await
+            }
+            MigrationBatch::WholeFile { sql, record } => {
+                let outcome = farol_data::d1_exec(
+                    &state,
+                    &access,
+                    gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+                    &database,
+                    &sql,
+                )
+                .await;
+                match outcome {
+                    Ok(()) => farol_data::d1_raw(
+                        &state,
+                        &access,
+                        gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+                        &database,
+                        &record,
+                        Some(1),
+                    )
+                    .await
+                    .map(|_| ()),
+                    Err(error) => Err(error),
+                }
+            }
         };
         if let Err(error) = outcome {
             let message = error_message(&error);
@@ -792,6 +902,10 @@ pub async fn rename_handler(
         )
             .into_response();
     };
+    // Serialized with applies (see `app_serial`): a rename must not move a
+    // name mid-apply.
+    let serial = app_serial(&app.id).await;
+    let _held = serial.lock().await;
     if let Err(error) = ensure_tracking_table(&state, &access, &app, &database).await {
         return error.into_response();
     }
@@ -906,12 +1020,15 @@ fn result_objects(columns: &[String], rows: &[Vec<Option<String>>]) -> Vec<Value
 /// `db execute --remote` and the runtime remote bindings. The bearer is
 /// checked by the granted router; the body `projectId` scopes the grant
 /// (scope first, then existence), the `binding` resolves through the
-/// deployed config, and the SQL runs through the farol D1 lane with its
-/// row/byte caps and audit lifecycle.
+/// deployed config, and the SQL runs unwrapped through the farol D1 lane
+/// with the proxy's own row/byte caps and audit lifecycle.
 ///
-/// `params` must be empty — `cello d1 execute --command` takes no bind
-/// parameters, and interpolating caller values into SQL would be a second
-/// query path. The CLI always sends `[]`.
+/// The SQL runs exactly as sent — never wrapped in a subselect — so the
+/// CLI's trailing semicolons, multi-statement input and trailing comments
+/// all execute as-is, like the platform (which forwards to D1 batching).
+/// `params` must be empty — `cello d1 execute` takes no bind parameters,
+/// and interpolating caller values into SQL would be a second query path.
+/// The CLI always sends `[]`.
 pub async fn d1_query_proxy_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -971,13 +1088,13 @@ pub async fn d1_query_proxy_handler(
         )
             .into_response();
     }
-    let page = match farol_data::d1_raw(
+    let page = match farol_data::d1_raw_unwrapped(
         &state,
         &access,
         gate(&app.id, Scope::ProjectDataWrite, "data.d1.query"),
         &database,
         &sql,
-        None,
+        Some(VOID_QUERY_MAX_ROWS),
     )
     .await
     {
@@ -1147,13 +1264,15 @@ mod tests {
 
     #[test]
     fn single_statement_batches_with_its_tracking_row() {
-        let (batch, separate) = migration_statements(
+        let batch = migration_statements(
             "0001.sql",
             "CREATE TABLE t (id INTEGER);",
             "2026-12-07T00:00:00.000Z",
         )
         .unwrap();
-        assert!(separate.is_none());
+        let MigrationBatch::Atomic(batch) = batch else {
+            panic!("single statements batch atomically");
+        };
         assert_eq!(batch.len(), 2);
         assert!(batch[1].starts_with("INSERT INTO _void_migrations"));
     }
@@ -1162,10 +1281,90 @@ mod tests {
     fn breakpoint_framed_files_split_first() {
         let sql =
             "CREATE TABLE t (id INTEGER);\n--> statement-breakpoint\nCREATE TABLE u (id INTEGER);";
-        let (batch, separate) =
-            migration_statements("0001.sql", sql, "2026-12-07T00:00:00.000Z").unwrap();
-        assert!(separate.is_none());
+        let batch = migration_statements("0001.sql", sql, "2026-12-07T00:00:00.000Z").unwrap();
+        let MigrationBatch::Atomic(batch) = batch else {
+            panic!("breakpoint-framed files batch atomically");
+        };
         assert_eq!(batch.len(), 3);
+    }
+
+    #[test]
+    fn compound_bodies_run_whole_with_a_separate_tracking_insert() {
+        // A table plus a trigger: the splitter cannot divide it (the
+        // trigger body hides inner semicolons), so it must not go through
+        // the batch path's single-statement prepare.
+        let sql = "CREATE TABLE t (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE t SET id = id; END;";
+        let batch =
+            migration_statements("0003_trigger.sql", sql, "2026-12-07T00:00:00.000Z").unwrap();
+        let MigrationBatch::WholeFile { sql: whole, record } = batch else {
+            panic!("compound bodies run whole, got atomic");
+        };
+        assert!(whole.contains("CREATE TRIGGER"), "{whole}");
+        assert!(whole.contains("CREATE TABLE"), "{whole}");
+        assert!(
+            record.starts_with("INSERT OR IGNORE INTO _void_migrations"),
+            "{record}"
+        );
+        assert!(record.contains("0003_trigger.sql"), "{record}");
+    }
+
+    #[test]
+    fn tracking_pages_advance_past_the_last_seen_name() {
+        assert_eq!(
+            tracking_page_sql("_void_migrations", None),
+            "SELECT name, applied_at FROM _void_migrations ORDER BY name"
+        );
+        assert_eq!(
+            tracking_page_sql("_void_migrations", Some("0042.sql")),
+            "SELECT name, applied_at FROM _void_migrations WHERE name > '0042.sql' ORDER BY name"
+        );
+        // Quotes in names escape; the scan still advances.
+        assert_eq!(
+            tracking_page_sql("_migrations", Some("o'clock.sql")),
+            "SELECT name, applied_at FROM _migrations WHERE name > 'o''clock.sql' ORDER BY name"
+        );
+    }
+
+    #[test]
+    fn tracking_fold_pages_a_150_migration_applied_set() {
+        // The regression B1 fixes: drive the real fold helper the paged
+        // read uses, with 100-row cut pages, over 150 synthetic rows.
+        let rows: Vec<Vec<Option<String>>> = (1..=150)
+            .map(|n| {
+                vec![
+                    Some(format!("{n:04}.sql")),
+                    Some("2026-12-07T00:00:00.000Z".to_string()),
+                ]
+            })
+            .collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut pages = rows.chunks(TRACKING_PAGE_ROWS as usize);
+        let mut page_count = 0;
+        while let Some(page) = pages.next() {
+            page_count += 1;
+            // Every page but the last reports its cut, like the engine.
+            let cut = pages.len() > 0;
+            if fold_tracking_page(&mut out, page, cut).is_none() {
+                break;
+            }
+        }
+        assert_eq!(page_count, 2, "150 rows page as 100 + 50");
+        assert_eq!(out.len(), 150);
+        assert_eq!(out.first().unwrap().0, "0001.sql");
+        assert_eq!(out.last().unwrap().0, "0150.sql");
+        assert!(out.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn tracking_fold_stops_without_progress() {
+        // A cut page that advances nothing still terminates the scan.
+        let mut out = Vec::new();
+        assert_eq!(fold_tracking_page(&mut out, &[], true), None);
+        assert!(out.is_empty());
+        // The last partial page ends the scan even though it advanced.
+        let page = vec![vec![Some("0001.sql".to_string()), Some("t".to_string())]];
+        assert_eq!(fold_tracking_page(&mut out, &page, false), None);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

@@ -61,18 +61,27 @@ fn entry_for_line(line: &str, timestamp_ms: i64) -> serde_json::Value {
         "status": "-",
     })
 }
+/// What a `deploymentId` resolved to: its serving window plus whether its
+/// target is a preview (and then its environment, when its storage still
+/// exists). `None` reads as "no such attempt in this project" — unknown
+/// renders as empty, never as an error.
+struct AttemptScope {
+    start_ms: i64,
+    end_ms: Option<i64>,
+    preview: bool,
+    env: Option<models::Environment>,
+}
+
 /// Resolve a `deploymentId` to its serving window: `(start_ms, None)` for
 /// the currently serving attempt (it owns everything since its creation),
-/// `(start_ms, Some(end_ms))` for a closed one. `None` reads as "no such
-/// attempt in this project" — unknown renders as empty, never as an error.
-/// Malformed ids fail closed with a 400, mirroring the platform's
-/// `invalid deploymentId format`.
+/// `(start_ms, Some(end_ms))` for a closed one. Malformed ids fail closed
+/// with a 400, mirroring the platform's `invalid deploymentId format`.
 #[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
 async fn attempt_window(
     pool: &sqlx::SqlitePool,
     app: &models::App,
     deployment_id: &str,
-) -> Result<Option<(i64, Option<i64>)>, axum::response::Response> {
+) -> Result<Option<AttemptScope>, axum::response::Response> {
     if uuid::Uuid::parse_str(deployment_id.trim()).is_err() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -108,13 +117,34 @@ async fn attempt_window(
             .fetch_optional(pool)
             .await
             .unwrap_or(None);
+    // A preview attempt reads the preview's own telemetry below — never
+    // production's. A preview whose storage is already gone resolves with
+    // no environment, which the handler renders as empty with its marker.
+    let preview = target.kind == deployment_target::TargetKind::Preview;
+    let env = if preview {
+        crate::db::get_environment_by_ref(pool, &app.id, &target.source_ref)
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
     if serving.as_ref().and_then(|(sid,)| sid.as_deref()) == Some(id) {
-        return Ok(Some((start, None)));
+        return Ok(Some(AttemptScope {
+            start_ms: start,
+            end_ms: None,
+            preview,
+            env,
+        }));
     }
     let end = models::parse_time(&attempt.updated_at)
         .map(|t| t.timestamp_millis())
         .unwrap_or(start);
-    Ok(Some((start, Some(end))))
+    Ok(Some(AttemptScope {
+        start_ms: start,
+        end_ms: Some(end),
+        preview,
+        env,
+    }))
 }
 
 pub async fn logs_handler(
@@ -163,58 +193,97 @@ pub async fn logs_handler(
     // A deployment filter narrows the read to the attempt's window; the
     // unfiltered read keeps the old merged-tail behavior with `since`
     // applied to the timestamped rows.
-    let window = match query.deployment_id.as_deref() {
+    let attempt = match query.deployment_id.as_deref() {
         Some(deployment_id) => match attempt_window(&state.pool, &app, deployment_id).await {
-            Ok(window) => window,
+            Ok(attempt) => attempt,
             Err(res) => return res,
         },
         None => None,
     };
-    if query.deployment_id.is_some() && window.is_none() {
+    if query.deployment_id.is_some() && attempt.is_none() {
         return (StatusCode::OK, Json(json!({ "data": [] }))).into_response();
     }
-    let (window_start, window_end) = match window {
-        Some((start, end)) => (start, end.unwrap_or(now_ms)),
-        None => (cutoff_ms, now_ms),
+    // A preview attempt reads the preview's own telemetry and fleet tail —
+    // never production's. A preview whose storage is already gone has no
+    // rows to read: empty with its marker, like the unknown id above.
+    let preview_tail_key;
+    let (window_start, window_end, tail_key, target_marker) = match &attempt {
+        Some(scope) => {
+            let marker = if scope.preview {
+                "preview"
+            } else {
+                "production"
+            };
+            let key = match scope.env.as_ref() {
+                Some(env) if scope.preview => {
+                    preview_tail_key =
+                        crate::host::supervisor::env_fleet_key(&app.slug, &env.label);
+                    preview_tail_key.as_str()
+                }
+                _ => &app.slug,
+            };
+            (
+                scope.start_ms,
+                scope.end_ms.unwrap_or(now_ms),
+                key,
+                Some(marker),
+            )
+        }
+        None => (cutoff_ms, now_ms, app.slug.as_str(), None),
     };
-    let serving = match window {
-        Some((_, end)) => end.is_none(),
+    let serving = match &attempt {
+        Some(scope) => scope.end_ms.is_none(),
         None => true,
+    };
+    let deployment = match (&query.deployment_id, target_marker) {
+        (Some(id), Some(target)) => Some(json!({"id": id.trim(), "target": target})),
+        _ => None,
     };
     let start_ms = window_start.max(cutoff_ms);
     let mut entries = Vec::new();
-    if let Ok(scope) = service::observe::telemetry_scope(&state.pool, &app.id, None).await {
-        let since_us = start_ms.max(0).saturating_mul(1000);
-        if let Ok(rows) = crate::db::list_app_logs(
-            &state.pool,
-            &scope.app_id,
-            &scope.environment_id,
-            since_us,
-            2000,
-        )
-        .await
+    let environment_id = attempt
+        .as_ref()
+        .and_then(|scope| scope.env.as_ref())
+        .map(|env| env.id.clone());
+    // A preview with no storage left reads nothing (but keeps its marker);
+    // every other filtered read addresses its own target's telemetry.
+    let readable = !matches!(&attempt, Some(scope) if scope.preview && scope.env.is_none());
+    if readable {
+        if let Ok(scope) =
+            service::observe::telemetry_scope(&state.pool, &app.id, environment_id.as_deref()).await
         {
-            for (ts_us, body) in rows {
-                let ts_ms = ts_us / 1000;
-                if ts_ms < start_ms || ts_ms > window_end {
-                    continue;
+            let since_us = start_ms.max(0).saturating_mul(1000);
+            if let Ok(rows) = crate::db::list_app_logs(
+                &state.pool,
+                &scope.app_id,
+                &scope.environment_id,
+                since_us,
+                2000,
+            )
+            .await
+            {
+                for (ts_us, body) in rows {
+                    let ts_ms = ts_us / 1000;
+                    if ts_ms < start_ms || ts_ms > window_end {
+                        continue;
+                    }
+                    if !matches(&body) {
+                        continue;
+                    }
+                    entries.push((ts_ms, entry_for_line(&body, ts_ms)));
                 }
-                if !matches(&body) {
-                    continue;
-                }
-                entries.push((ts_ms, entry_for_line(&body, ts_ms)));
             }
         }
-    }
-    // The live in-memory tail has no timestamps: it joins only reads where
-    // "now" belongs — the unfiltered tail and the serving attempt's.
-    if serving {
-        let tail = crate::host::logs::tail(&state.logs, &app.slug, limit as usize * 2).await;
-        for line in tail {
-            if !matches(&line) {
-                continue;
+        // The live in-memory tail has no timestamps: it joins only reads where
+        // "now" belongs — the unfiltered tail and the serving attempt's.
+        if serving {
+            let tail = crate::host::logs::tail(&state.logs, tail_key, limit as usize * 2).await;
+            for line in tail {
+                if !matches(&line) {
+                    continue;
+                }
+                entries.push((now_ms, entry_for_line(&line, now_ms)));
             }
-            entries.push((now_ms, entry_for_line(&line, now_ms)));
         }
     }
     // Oldest first; the newest `limit` wins when the window overflows.
@@ -223,5 +292,12 @@ pub async fn logs_handler(
         entries.drain(..entries.len() - limit as usize);
     }
     let data: Vec<serde_json::Value> = entries.into_iter().map(|(_, entry)| entry).collect();
-    (StatusCode::OK, Json(json!({ "data": data }))).into_response()
+    match deployment {
+        Some(deployment) => (
+            StatusCode::OK,
+            Json(json!({ "data": data, "deployment": deployment })),
+        )
+            .into_response(),
+        None => (StatusCode::OK, Json(json!({ "data": data }))).into_response(),
+    }
 }

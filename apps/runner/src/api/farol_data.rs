@@ -112,19 +112,19 @@ pub(crate) const MUTATION_PER_OWNER: usize = 4;
 
 /// Per-owner in-use counts, enforcing the share of each lane. A plain
 /// mutex is enough: the critical sections never await.
-static TRANSFER_COUNTS: std::sync::OnceLock<
+static TRANSFER_COUNTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, usize>>,
-> = std::sync::OnceLock::new();
-static MUTATION_COUNTS: std::sync::OnceLock<
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static MUTATION_COUNTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, usize>>,
-> = std::sync::OnceLock::new();
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn lane_counts(
-    global: &'static std::sync::OnceLock<
+    global: &'static std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, usize>>,
     >,
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
-    global.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    global
 }
 
 /// A held lane slot: the global semaphore permit plus this project's share
@@ -188,7 +188,7 @@ fn take_lane_slot(
     transfer: bool,
     share: usize,
     lane: &'static tokio::sync::Semaphore,
-    counts: &'static std::sync::OnceLock<
+    counts: &'static std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, usize>>,
     >,
     code: &'static str,
@@ -395,6 +395,14 @@ const R2_LIST_MAX: u32 = 100;
 const RAW_QUERY_DEFAULT_ROWS: u64 = 50;
 /// Largest raw SQL text the query endpoint accepts.
 const MAX_SQL_CHARS: usize = 16_384;
+/// Largest SQL text the unwrapped Void `d1/query` proxy accepts: the stock
+/// CLI sends `--file` contents inline up to its 100 KiB import threshold,
+/// and the proxy must run them as-is. The row/byte caps still bound the page.
+pub(crate) const VOID_QUERY_MAX_SQL: usize = 100_000;
+/// Largest SQL text the whole-file exec path accepts: migration files are
+/// capped at 1 MiB at the route edge, and the SQL rides a file (never the
+/// argv) so the whole file runs as-is.
+pub(crate) const D1_EXEC_MAX_SQL: usize = 1024 * 1024;
 /// Client-wait budget for D1 mutations: above Cello's own 30 s subprocess
 /// cap, so a slow write answers instead of 504ing while it still commits.
 pub(crate) const D1_MUTATION_BUDGET: Duration = Duration::from_secs(45);
@@ -690,18 +698,29 @@ fn validate_sql(sql: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
-/// [`validate_sql`] without the single-statement rule: the Void `d1/query`
-/// proxy runs whatever the CLI sends (the platform forwards multi-statement
-/// SQL to D1 batching), and the char cap plus the row/byte caps still bound
-/// the call. Pure, like the strict version.
-fn validate_sql_lenient(sql: &str) -> Result<(), ApiError> {
-    if sql.len() > MAX_SQL_CHARS {
-        return Err(ApiError::bad("sql exceeds the 16 KiB cap"));
+/// [`validate_sql`] without the single-statement rule and with a
+/// caller-chosen SQL cap: the unwrapped Void proxy accepts the CLI's
+/// `--file` import threshold, the whole-file exec path the migration file
+/// cap. Pure, like the strict version.
+fn validate_sql_capped(sql: &str, max_sql: usize) -> Result<(), ApiError> {
+    if sql.len() > max_sql {
+        return Err(ApiError::bad(format!(
+            "sql exceeds the {} cap",
+            humansize(max_sql)
+        )));
     }
     if sql.trim().is_empty() {
         return Err(ApiError::bad("empty sql"));
     }
     Ok(())
+}
+/// Short byte-cap label for SQL refusals (`16384` reads as `16 KiB`).
+fn humansize(bytes: usize) -> String {
+    if bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 /// Resolve the project row and pin the addressed target, gating on `scope`
@@ -1174,9 +1193,10 @@ pub struct D1Access<'a> {
     pub action: &'static str,
 }
 /// The [`d1_query`] engine with a caller-chosen gate and without the
-/// single-statement rule: the Void `d1/query` proxy runs whatever the CLI
-/// sends (multi-statement included, like the platform, which forwards to
-/// D1 REST batching), and the migration status reads run on a read scope.
+/// single-statement rule: the migration status reads run on a read scope,
+/// and the Void `d1/query` proxy runs whatever the CLI sends
+/// (multi-statement included, like the platform, which forwards to D1 REST
+/// batching) through [`d1_raw_unwrapped`], which never rewrites the SQL.
 /// The write-scope warning above still applies — callers pick the narrowest
 /// scope their contract allows, and Cello still has no per-statement
 /// deadline, so only the lane and the row/byte caps bound a runaway query.
@@ -1188,7 +1208,55 @@ pub async fn d1_raw(
     sql: &str,
     max_rows: Option<u64>,
 ) -> Result<host_storage::d1::RawQueryResult, ApiError> {
-    validate_sql_lenient(sql)?;
+    d1_raw_inner(
+        state,
+        access,
+        gate,
+        database,
+        sql,
+        max_rows,
+        MAX_SQL_CHARS,
+        true,
+    )
+    .await
+}
+/// The [`d1_raw`] engine without the `SELECT`-wrapping rewrite: the Void
+/// `d1/query` proxy runs the CLI's SQL exactly as sent (trailing
+/// semicolons, multi-statement input and trailing comments all execute
+/// as-is). The SQL cap is the CLI's own `--file` import threshold, and the
+/// row/byte caps still bound the page with `truncated` set on any cut.
+pub async fn d1_raw_unwrapped(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    sql: &str,
+    max_rows: Option<u64>,
+) -> Result<host_storage::d1::RawQueryResult, ApiError> {
+    d1_raw_inner(
+        state,
+        access,
+        gate,
+        database,
+        sql,
+        max_rows,
+        VOID_QUERY_MAX_SQL,
+        false,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn d1_raw_inner(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    sql: &str,
+    max_rows: Option<u64>,
+    max_sql: usize,
+    wrap: bool,
+) -> Result<host_storage::d1::RawQueryResult, ApiError> {
+    validate_sql_capped(sql, max_sql)?;
     let resolved = resolve_scope(
         state,
         access,
@@ -1228,20 +1296,35 @@ pub async fn d1_raw(
                 task_env.as_ref(),
             )
             .await?;
-            host_storage::d1_query_raw(
-                &task_state.config,
-                &task_state.pool,
-                host_storage::TargetStore {
-                    app: &task_app,
-                    env: task_env.as_ref(),
-                },
-                &database,
-                &sql,
-                limit,
-            )
-            .await
-            .map_err(svc::error)
-            .map_err(scrub_error)
+            let store = host_storage::TargetStore {
+                app: &task_app,
+                env: task_env.as_ref(),
+            };
+            if wrap {
+                host_storage::d1_query_raw(
+                    &task_state.config,
+                    &task_state.pool,
+                    store,
+                    &database,
+                    &sql,
+                    limit,
+                )
+                .await
+                .map_err(svc::error)
+                .map_err(scrub_error)
+            } else {
+                host_storage::d1_query_raw_unwrapped(
+                    &task_state.config,
+                    &task_state.pool,
+                    store,
+                    &database,
+                    &sql,
+                    limit,
+                )
+                .await
+                .map_err(svc::error)
+                .map_err(scrub_error)
+            }
         },
     )
     .await
@@ -1297,6 +1380,130 @@ pub async fn d1_batch(
                 },
                 &database,
                 &stmts,
+            )
+            .await
+            .map_err(svc::error)
+            .map_err(scrub_error)
+        },
+    )
+    .await
+}
+
+/// Run whole SQL as-is in one `cello d1 execute --file` call: the worker's
+/// `db.exec()` fallback for compound bodies the splitter cannot divide
+/// (trigger bodies hide inner semicolons, so the batch path's
+/// single-statement prepare refuses them). The SQL rides a file, never the
+/// argv. Lane, locks and audit are the same as [`d1_batch`]; the scope and
+/// action are the caller's.
+pub async fn d1_exec(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    sql: &str,
+) -> Result<(), ApiError> {
+    validate_sql_capped(sql, D1_EXEC_MAX_SQL)?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        gate.project,
+        gate.target,
+        gate.scope,
+        gate.action,
+    )
+    .await?;
+    let database = segment(database, "database")?.to_string();
+    let sql = sql.to_string();
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    let task_env = resolved.env.clone();
+    let task_action = gate.action;
+    run_mutation(
+        state,
+        access,
+        task_action,
+        &resolved.app.id,
+        &resolved.app.user_id,
+        resolved.target_id.as_deref(),
+        move || async move {
+            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
+            let _live = svc::live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
+            host_storage::d1_exec_sql_raw(
+                &task_state.config,
+                &task_state.pool,
+                host_storage::TargetStore {
+                    app: &task_app,
+                    env: task_env.as_ref(),
+                },
+                &database,
+                &sql,
+            )
+            .await
+            .map_err(svc::error)
+            .map_err(scrub_error)
+        },
+    )
+    .await
+}
+
+/// Export one D1 to a dump file inside the mutation lane with the slug lock
+/// held: the pre-apply snapshot reads the tenant's own database through the
+/// same checkout serialization and per-owner lane as every other D1 call,
+/// so it cannot race a concurrent data-plane checkout or run unbounded
+/// beside other applies.
+pub async fn d1_export_snapshot(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    out: &std::path::Path,
+) -> Result<(), ApiError> {
+    let resolved = resolve_scope(
+        state,
+        access,
+        gate.project,
+        gate.target,
+        gate.scope,
+        gate.action,
+    )
+    .await?;
+    let database = segment(database, "database")?.to_string();
+    let out = out.to_path_buf();
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    let task_env = resolved.env.clone();
+    let task_action = gate.action;
+    run_mutation(
+        state,
+        access,
+        task_action,
+        &resolved.app.id,
+        &resolved.app.user_id,
+        resolved.target_id.as_deref(),
+        move || async move {
+            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
+            let _live = svc::live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
+            host_storage::d1_export_dump(
+                &task_state.config,
+                &task_state.pool,
+                host_storage::TargetStore {
+                    app: &task_app,
+                    env: task_env.as_ref(),
+                },
+                &database,
+                &out,
             )
             .await
             .map_err(svc::error)
