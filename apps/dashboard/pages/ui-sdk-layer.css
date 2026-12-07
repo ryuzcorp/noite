@@ -1,0 +1,13 @@
+/* Layer order, declared before everything: ui-sdk base first (lowest),
+ * then all of coatx nested under one `coatx` layer, then the app's own
+ * top-level StyleX `priority*` layers (emitted after coatx, so they sit
+ * above it). Every app rule therefore beats every coatx rule on the same
+ * element — the `stylex.props(coatxStyles, appStyles)` semantics — while
+ * coatx's internal `priority1…7` ordering is preserved inside its layer.
+ * `void.config.ts` cannot emit a raw `<style>` (no `style` slot in the
+ * head descriptor), so this first-imported stylesheet carries the
+ * declaration instead: `@layer` may legally precede `@import`, and Vite
+ * keeps the final bundle in import order. */
+@layer ui-sdk, coatx;
+
+@import "./ui-sdk-base.css" layer(ui-sdk);

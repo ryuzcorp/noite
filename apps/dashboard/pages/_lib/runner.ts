@@ -1,0 +1,586 @@
+// Browser-direct runner client: every call is a browser `fetch` straight
+// to the runner's /v2 API with the pairing grant in the `Authorization`
+// header. The Void server never sees the grant and serves no runner data:
+// no loader or action in this app may import this module.
+//
+// Transport rules (mirroring `packages/cli/src/farol-projects.ts` and
+// `examples/dashboard/index.html`):
+// - runner URL: https, or http on loopback only; origin only (no creds,
+//   query, fragment, or path).
+// - bearer travels in exactly one place: the `Authorization` header.
+// - `redirect: "error"` (the bearer must never leak onto another origin),
+//   `credentials: "omit"`, `AbortSignal.timeout` (the runner bounds
+//   handling at 15 s).
+// - runner errors are `{code, message}`; the pairing endpoint answers with
+//   standardized OAuth errors instead.
+import { clearSession, getGrant, setSession } from "./session.ts";
+import type {
+  CiRun,
+  CiRunLog,
+  CiRunPage,
+  DeploymentLog,
+  OAuthError,
+  Project,
+  ProjectPage,
+  ProjectSyncStatus,
+  QueueCiRunBody,
+  ReplayDiff,
+  ReplayDisplay,
+  ReplayRunSummary,
+  RunnerErrorBody,
+  SchemaDump,
+  StartReplayBody,
+  StartReplayResult,
+  TargetAttempt,
+  TokenResponse,
+  TriggerDeploymentBody,
+  TriggerRollbackBody,
+} from "./v2.ts";
+
+/** How long one v2 call may take. The runner bounds handling at 15 s. */
+export const V2_TIMEOUT_MS = 30_000;
+
+const LOOPBACK: Record<string, true> = {
+  "::1": true,
+  "[::1]": true,
+  "127.0.0.1": true,
+  localhost: true,
+};
+
+/** Why a runner URL is unusable, or `null` when it may carry a bearer. */
+export function runnerUrlError(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return `Runner URL is not a valid URL: ${raw.trim()}`;
+  }
+  if (url.username !== "" || url.password !== "") {
+    return "Runner URL must not contain credentials.";
+  }
+  if (url.search !== "" || url.hash !== "") {
+    return "Runner URL must not contain a query or fragment.";
+  }
+  if (url.pathname !== "/") {
+    return "Enter the runner origin only, without a path.";
+  }
+  if (url.protocol === "https:") {
+    return null;
+  }
+  if (url.protocol === "http:" && LOOPBACK[url.hostname] === true) {
+    return null;
+  }
+  return "Runner URL must be https (plain http is loopback-only).";
+}
+
+/** Validated by `runnerUrlError` first; strips the trailing slash. */
+export function normalizeApiBase(raw: string): string {
+  return new URL(raw.trim()).origin;
+}
+
+export class RunnerError extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "RunnerError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+async function readError(res: Response): Promise<RunnerError> {
+  const text = await res.text().catch(() => "");
+  try {
+    const body = JSON.parse(text) as Partial<RunnerErrorBody & OAuthError>;
+    if (typeof body.error === "string") {
+      // OAuth shape (pairing endpoint): `invalid_grant` and friends.
+      return new RunnerError(
+        res.status,
+        body.error,
+        typeof body.error_description === "string" ? body.error_description : body.error,
+      );
+    }
+    if (typeof body.code === "string" && typeof body.message === "string") {
+      return new RunnerError(res.status, body.code, body.message);
+    }
+  } catch {
+    // Falls through to the generic mapping below.
+  }
+  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`);
+}
+
+interface CallOptions {
+  /** Bearer override for the pairing exchange (no grant yet). */
+  grant?: string;
+  method?: string;
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+async function call<T>(runnerUrl: string, path: string, options: CallOptions = {}): Promise<T> {
+  const grant = options.grant ?? getGrant();
+  if (grant === null || grant === "") {
+    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
+  }
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${grant}`,
+    "content-type": "application/json",
+  };
+  let res: Response;
+  try {
+    res = await fetch(`${runnerUrl}${path}`, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      signal: options.signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new RunnerError(
+      0,
+      "network_error",
+      error instanceof Error
+        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        : "Cannot reach the runner.",
+    );
+  }
+  if (!res.ok) {
+    throw await readError(res);
+  }
+  return (await res.json()) as T;
+}
+
+const enc = new TextEncoder();
+
+function base64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const byte of bytes) {
+    s += String.fromCharCode(byte);
+  }
+  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+/** 64 random bytes → 86 base64url chars, inside the 43..128 RFC 7636 range. */
+export function newVerifier(): string {
+  return base64url(crypto.getRandomValues(new Uint8Array(64)));
+}
+
+/** S256 code challenge for a verifier (always 43 chars). */
+export async function s256Challenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode(verifier));
+  return base64url(new Uint8Array(digest));
+}
+
+/** The exact admin-socket command the operator runs to approve a challenge. */
+export function approveCommand(
+  challenge: string,
+  scopes: readonly string[],
+  projectId?: string,
+): string {
+  const scopeFlags = scopes.map((scope) => ` \\\n  --scope ${scope}`).join("");
+  const project = (projectId ?? "").trim();
+  const projectFlag = project === "" ? "" : ` \\\n  --project ${project}`;
+  return `noite-runner admin approve create --principal <id>${scopeFlags}${projectFlag} \\\n  --challenge ${challenge}`;
+}
+
+export interface ExchangeInput {
+  runnerUrl: string;
+  code: string;
+  verifier: string;
+}
+
+/** Exchange the one-use `ap_…` code for a scoped grant (public endpoint). */
+export async function exchangeCode(input: ExchangeInput): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${input.runnerUrl}/v2/pairing/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "authorization_code",
+        code: input.code.trim(),
+        code_verifier: input.verifier,
+      }),
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(V2_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new RunnerError(
+      0,
+      "network_error",
+      error instanceof Error
+        ? `Cannot reach the runner: ${error.message}.`
+        : "Cannot reach the runner.",
+    );
+  }
+  if (!res.ok) {
+    throw await readError(res);
+  }
+  const token = (await res.json()) as TokenResponse;
+  setSession(
+    {
+      expiresAt: token.expires_at ?? null,
+      grantId: token.grant_id,
+      principalId: token.principal_id,
+      runnerUrl: input.runnerUrl,
+      scope: token.scope,
+      scopes: token.scope.split(" ").filter((scope) => scope !== ""),
+    },
+    token.access_token,
+  );
+}
+
+/** Revoke the caller's own grant, then drop the session either way. */
+export async function unpair(runnerUrl: string): Promise<void> {
+  try {
+    await call<{ revoked: boolean }>(runnerUrl, "/v2/pairing/revoke", { method: "POST" });
+  } finally {
+    clearSession();
+  }
+}
+
+// --- Projects & production deploys -----------------------------------------
+
+export function listProjects(
+  runnerUrl: string,
+  cursor?: string,
+  limit?: number,
+): Promise<ProjectPage> {
+  const query = new URLSearchParams();
+  if (cursor !== undefined && cursor !== "") {
+    query.set("cursor", cursor);
+  }
+  if (limit !== undefined) {
+    query.set("limit", String(limit));
+  }
+  const suffix = query.size === 0 ? "" : `?${query.toString()}`;
+  return call<ProjectPage>(runnerUrl, `/v2/projects${suffix}`);
+}
+
+export function getProject(runnerUrl: string, projectId: string): Promise<Project> {
+  return call<Project>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}`);
+}
+
+export function getSyncStatus(runnerUrl: string, projectId: string): Promise<ProjectSyncStatus> {
+  return call<ProjectSyncStatus>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/sync-status`,
+  );
+}
+
+export function deploymentStatus(
+  runnerUrl: string,
+  projectId: string,
+  deploymentId: string,
+): Promise<TargetAttempt> {
+  return call<TargetAttempt>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}`,
+  );
+}
+
+export function deploymentLog(
+  runnerUrl: string,
+  projectId: string,
+  deploymentId: string,
+): Promise<DeploymentLog> {
+  return call<DeploymentLog>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/deployments/${encodeURIComponent(deploymentId)}/log`,
+  );
+}
+
+const SHA_RE = /^[0-9a-f]{40}$/;
+
+export function shaError(sha: string): string | null {
+  return SHA_RE.test(sha.trim()) ? null : "Enter the full 40-char lowercase hex commit SHA.";
+}
+
+export function newIdempotencyKey(): string {
+  return crypto.randomUUID();
+}
+
+export function triggerDeployment(
+  runnerUrl: string,
+  projectId: string,
+  body: TriggerDeploymentBody,
+): Promise<TargetAttempt> {
+  return call<TargetAttempt>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/deployments`,
+    {
+      body,
+      method: "POST",
+    },
+  );
+}
+
+export function rollbackTarget(
+  runnerUrl: string,
+  projectId: string,
+  body: TriggerRollbackBody,
+): Promise<TargetAttempt> {
+  return call<TargetAttempt>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/rollback`, {
+    body,
+    method: "POST",
+  });
+}
+
+// --- Replay ----------------------------------------------------------------
+
+export function startReplay(runnerUrl: string, body: StartReplayBody): Promise<StartReplayResult> {
+  return call<StartReplayResult>(runnerUrl, "/v2/replays", { body, method: "POST" });
+}
+
+export function replayStatus(runnerUrl: string, replayId: string): Promise<ReplayRunSummary> {
+  return call<ReplayRunSummary>(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}`);
+}
+
+export function replayDiff(runnerUrl: string, replayId: string): Promise<ReplayDiff> {
+  return call<ReplayDiff>(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}/diff`);
+}
+
+export function replayDisplay(runnerUrl: string, replayId: string): Promise<ReplayDisplay> {
+  return call<ReplayDisplay>(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}/display`);
+}
+
+export function cancelReplay(
+  runnerUrl: string,
+  replayId: string,
+): Promise<{ replayId: string; status: string }> {
+  return call(runnerUrl, `/v2/replays/${encodeURIComponent(replayId)}/cancel`, { method: "POST" });
+}
+
+export function dumpSchema(
+  runnerUrl: string,
+  projectId: string,
+  database?: string,
+): Promise<SchemaDump> {
+  const suffix =
+    database === undefined || database === "" ? "" : `?database=${encodeURIComponent(database)}`;
+  return call<SchemaDump>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/d1/schema${suffix}`,
+  );
+}
+
+// --- CI runs -----------------------------------------------------------------
+
+export interface ListCiRunsInput {
+  cursor?: string;
+  limit?: number;
+}
+
+export function listCiRuns(
+  runnerUrl: string,
+  projectId: string,
+  input: ListCiRunsInput = {},
+): Promise<CiRunPage> {
+  const query = new URLSearchParams();
+  if (input.cursor !== undefined && input.cursor !== "") {
+    query.set("cursor", input.cursor);
+  }
+  if (input.limit !== undefined) {
+    query.set("limit", String(input.limit));
+  }
+  const suffix = query.size === 0 ? "" : `?${query.toString()}`;
+  return call<CiRunPage>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs${suffix}`,
+  );
+}
+
+export function queueCiRun(
+  runnerUrl: string,
+  projectId: string,
+  body: QueueCiRunBody,
+): Promise<CiRun> {
+  return call<CiRun>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/ci/runs`, {
+    body,
+    method: "POST",
+  });
+}
+
+export function ciRunStatus(runnerUrl: string, projectId: string, runId: string): Promise<CiRun> {
+  return call<CiRun>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}`,
+  );
+}
+
+export function ciRunLog(runnerUrl: string, projectId: string, runId: string): Promise<CiRunLog> {
+  return call<CiRunLog>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/log`,
+  );
+}
+
+export function rerunCi(runnerUrl: string, projectId: string, runId: string): Promise<CiRun> {
+  return call<CiRun>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/rerun`,
+    { method: "POST" },
+  );
+}
+
+export function cancelCiRun(
+  runnerUrl: string,
+  projectId: string,
+  runId: string,
+): Promise<{ runId: string; status: string }> {
+  return call(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/ci/runs/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+// --- Fetch-based SSE ----------------------------------------------------------
+//
+// The runner's streams authenticate with an `Authorization` header and
+// recheck the grant on every frame, so the browser's `EventSource` cannot
+// be used (it sends no headers). This reader parses the SSE framing over
+// `fetch` instead: resolves on each `data:` frame, reconnects with
+// backoff on drops, and stops on abort (callers abort on unmount).
+
+export interface StreamFrame {
+  event: string;
+  data: string;
+}
+
+export interface StreamOptions {
+  signal: AbortSignal;
+  /** Reconnect attempts after a drop before giving up. */
+  retries?: number;
+}
+
+const STREAM_RETRY_BASE_MS = 1000;
+const STREAM_RETRY_MAX_MS = 15_000;
+
+export async function* readStream(
+  runnerUrl: string,
+  path: string,
+  options: StreamOptions,
+): AsyncGenerator<StreamFrame, void, void> {
+  const grant = getGrant();
+  if (grant === null || grant === "") {
+    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
+  }
+  const retries = options.retries ?? 5;
+  let attempt = 0;
+  let buffer = "";
+  let pendingEvent = "message";
+
+  const connect = async (): Promise<Response> => {
+    const res = await fetch(`${runnerUrl}${path}`, {
+      headers: { authorization: `Bearer ${grant}`, accept: "text/event-stream" },
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      signal: options.signal,
+    });
+    if (!res.ok || res.body === null) {
+      throw await readError(res);
+    }
+    return res;
+  };
+
+  while (true) {
+    let res: Response;
+    try {
+      res = await connect();
+    } catch (error) {
+      if (options.signal.aborted || attempt >= retries) {
+        throw error;
+      }
+      attempt += 1;
+      await sleep(
+        Math.min(STREAM_RETRY_BASE_MS * 2 ** (attempt - 1), STREAM_RETRY_MAX_MS),
+        options.signal,
+      );
+      continue;
+    }
+    attempt = 0;
+    try {
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let index: number;
+        while ((index = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, index).replace(/\r$/, "");
+          buffer = buffer.slice(index + 1);
+          if (line === "") {
+            pendingEvent = "message";
+            continue;
+          }
+          if (line.startsWith(":")) {
+            continue; // heartbeat comment
+          }
+          if (line.startsWith("event:")) {
+            pendingEvent = line.slice(6).trim();
+            continue;
+          }
+          if (line.startsWith("data:")) {
+            const data = line.slice(5).replace(/^ /, "");
+            yield { data, event: pendingEvent };
+            pendingEvent = "message";
+          }
+        }
+      }
+    } catch (error) {
+      if (options.signal.aborted) {
+        return;
+      }
+      if (attempt >= retries) {
+        throw error;
+      }
+      attempt += 1;
+      await sleep(
+        Math.min(STREAM_RETRY_BASE_MS * 2 ** (attempt - 1), STREAM_RETRY_MAX_MS),
+        options.signal,
+      );
+      continue;
+    }
+    if (options.signal.aborted) {
+      return;
+    }
+    if (attempt >= retries) {
+      return;
+    }
+    attempt += 1;
+    await sleep(
+      Math.min(STREAM_RETRY_BASE_MS * 2 ** (attempt - 1), STREAM_RETRY_MAX_MS),
+      options.signal,
+    );
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  const { promise, reject, resolve } = Promise.withResolvers<void>();
+  if (signal.aborted) {
+    reject(new DOMException("Aborted", "AbortError"));
+    return promise;
+  }
+  const timer = setTimeout(() => {
+    signal.removeEventListener("abort", onAbort);
+    resolve();
+  }, ms);
+  const onAbort = () => {
+    clearTimeout(timer);
+    reject(new DOMException("Aborted", "AbortError"));
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return promise;
+}

@@ -1,0 +1,6 @@
+{
+  "accent": "#e8590c",
+  "description": "Thin browser client for a Noite Farol runner. Pairs over OAuth PKCE and talks straight to the runner v2 API — no proxy, no standing credentials.",
+  "name": "Noite Dashboard",
+  "shortName": "Noite"
+}

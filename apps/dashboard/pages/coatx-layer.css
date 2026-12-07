@@ -1,0 +1,6 @@
+/* coatx, nested under one layer: the pre-compiled `priority1…7` output
+ * becomes `coatx.priority1…7`, so the app's own top-level StyleX layers
+ * (same names, emitted after this import) all sit above all of coatx.
+ * Keep this import AFTER `ui-sdk-layer.css` and BEFORE `app.css` in
+ * `layout.tsx`. */
+@import "coatx/styles.css" layer(coatx);

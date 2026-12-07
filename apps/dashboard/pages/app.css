@@ -1,0 +1,49 @@
+/* App base styles (plain CSS, no layers): the document defaults coatx
+ * recipes assume but never set — coatx ships components, not a preflight —
+ * plus motion and focus defaults. Loads AFTER `coatx/styles.css`, so these
+ * plain unlayered rules win ties against layered coatx atoms where they
+ * overlap. Layout itself lives in `stylex.create` blocks next to the markup
+ * (see `layout.tsx`); component styling is always a coatx recipe first. */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  /* Overscroll canvas only; the page itself is painted by the layout root
+   * from coatx tokens (which follow the theme). */
+  background-color: #ffffff;
+  background-color: light-dark(#ffffff, #09090b);
+}
+
+body {
+  margin: 0;
+  font-family:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-feature-settings: "cv11", "ss01";
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Visible keyboard focus beyond the browser default. coatx recipes draw
+ * their own focus rings; this covers plain links and app-chrome elements. */
+:where(a, button, input, summary, [tabindex]):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  border-radius: 0.25rem;
+}
+
+/* A little motion, everywhere the same: nav highlights fade, the tab-bar
+ * indicator settles. Switches off below for `prefers-reduced-motion`. */
+.nav-link {
+  transition:
+    color 160ms ease,
+    background-color 160ms ease,
+    opacity 160ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

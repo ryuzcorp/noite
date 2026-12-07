@@ -1,0 +1,44 @@
+{
+  "name": "@noite/dashboard",
+  "private": true,
+  "license": "MIT-0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "vite build && tsc --noEmit",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "test": "bun test",
+    "check": "bun run typecheck && bun run lint && bun run fmt:check && bun run test"
+  },
+  "dependencies": {
+    "@ilha/ui-sdk": "0.1.0-beta.1",
+    "@stylexjs/stylex": "^0.19.2",
+    "@ui-sdk/core": "0.1.0-beta.23",
+    "coatx": "^0.1.0-beta.2",
+    "effect": "^4.2.0",
+    "ilha": "^0.17.2",
+    "lucide": "^1.84.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5",
+    "@ilha/void": "^0.1.9",
+    "@stylexjs/unplugin": "^0.19.2",
+    "@types/bun": "^1.4.5",
+    "@vite-pwa/assets-generator": "^2.0.0",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "typescript": "^7",
+    "vite": "^8",
+    "vite-plugin-pwa": "^2.0.0",
+    "void": "^1.13.1",
+    "workbox-window": "^7.4.1"
+  },
+  "trustedDependencies": [
+    "esbuild",
+    "workerd"
+  ]
+}

@@ -1,0 +1,22 @@
+/* The ui-sdk base rules, vendored from `@ui-sdk/core@0.1.0-beta.24`
+ * (`dist/layer.css`, Apache-2.0). The pinned `@ui-sdk/core@0.1.0-beta.23`
+ * (the exact peer `@ilha/ui-sdk@0.1.0-beta.1` requires) does not ship this
+ * file yet, so it lives here until the pin moves forward. Imported as
+ * `layer(ui-sdk)` from `ui-sdk-layer.css` (never directly), so these rules
+ * sit in the lowest-priority layer; they are what server-rendered markup
+ * needs before the page hydrates. */
+:where([data-slot][hidden]:not([hidden="until-found"])) {
+  display: none !important;
+}
+
+:where([data-mirror][aria-hidden]) {
+  display: inline-block;
+}
+
+:where([data-mirror][aria-hidden]:dir(rtl)) {
+  scale: -1 1;
+}
+
+:where([data-slot="slider-thumb"]:dir(rtl)) {
+  --slider-thumb-sign: 1;
+}
