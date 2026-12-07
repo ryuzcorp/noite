@@ -436,34 +436,37 @@ fn static_caddyfile(cfg: &Config) -> String {
     lines.push("\t\t\tidle 2m".into());
     lines.push("\t\t}".into());
     // The visitor address behind a proxy: `trusted_proxies` makes
-    // `{client_ip}` (the rate-limit key) the visitor, not the proxy. A
-    // tunnel install always carries one proxy the operator never lists:
-    // `cloudflared` reaches the loopback edge from 127/8 or ::1, forwarding
-    // Cloudflare's `CF-Connecting-IP`. Trust that hop and read the header
-    // even with no `NOITE_TRUSTED_PROXIES`, or every visitor would share
-    // the tunnel's address in `{client_ip}` (and in `X-Noite-Client-Ip`).
-    // `private_ranges` already covers loopback, so it is not repeated.
+    // `{client_ip}` (the rate-limit key) the visitor, not the proxy. Only
+    // the operator's own ranges go here, so the public :80/:443 listeners
+    // believe no hop the operator did not list — a local process must not
+    // be able to set forwarding headers on a public listener.
     let proxies = &cfg.edge.trusted_proxies;
-    let mut ranges: Vec<&str> = proxies.ranges.iter().map(String::as_str).collect();
-    let mut cf_header = proxies.cloudflare;
-    if cfg.tunnel_ingress {
-        if !ranges.contains(&"private_ranges") {
-            for hop in ["127.0.0.0/8", "::1/128"] {
-                if !ranges.contains(&hop) {
-                    ranges.push(hop);
-                }
-            }
-        }
-        cf_header = true;
-    }
-    if !ranges.is_empty() {
-        lines.push(format!("\t\ttrusted_proxies static {}", ranges.join(" ")));
-        if cf_header {
+    if !proxies.ranges.is_empty() {
+        lines.push(format!(
+            "\t\ttrusted_proxies static {}",
+            proxies.ranges.join(" ")
+        ));
+        if proxies.cloudflare {
             lines.push("\t\tclient_ip_headers CF-Connecting-IP X-Forwarded-For".into());
         }
         lines.push("\t\ttrusted_proxies_strict".into());
     }
     lines.push("\t}".into());
+    // A tunnel install carries one proxy the operator never lists:
+    // `cloudflared` reaches the loopback edge from 127/8 or ::1, forwarding
+    // Cloudflare's `CF-Connecting-IP`. Trust that hop — and read the header —
+    // only on the tunnel listener, or every visitor would share the tunnel's
+    // address in `{client_ip}` (and in `X-Noite-Client-Ip`). Scoped to the
+    // loopback bind, a local process still cannot spoof a visitor address on
+    // the public sites; `private_ranges` stays the operator's explicit
+    // choice there and is never injected.
+    if cfg.tunnel_ingress {
+        lines.push(format!("\tservers {TUNNEL_EDGE_BIND} {{"));
+        lines.push("\t\ttrusted_proxies static 127.0.0.0/8 ::1/128".into());
+        lines.push("\t\tclient_ip_headers CF-Connecting-IP X-Forwarded-For".into());
+        lines.push("\t\ttrusted_proxies_strict".into());
+        lines.push("\t}".into());
+    }
     lines.push("\ton_demand_tls {".into());
     lines.push(format!(
         "\t\task http://{}/v1/edge/tls-ask",
@@ -767,29 +770,50 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_ingress_trusts_the_local_hop_and_reads_cf_connecting_ip() {
+    fn tunnel_ingress_trusts_the_local_hop_only_on_the_tunnel_listener() {
         // A tunnel install carries one proxy the operator never lists:
         // cloudflared on loopback, forwarding CF-Connecting-IP. With no
-        // NOITE_TRUSTED_PROXIES the render still trusts the hop, or every
-        // visitor would share the tunnel's address in {client_ip}.
+        // NOITE_TRUSTED_PROXIES the render still trusts the hop on the
+        // tunnel listener, or every visitor would share the tunnel's
+        // address in {client_ip} — but the public listeners believe no
+        // hop at all, so a local process cannot spoof a visitor there.
         let mut cfg = prod_config();
         cfg.tunnel_ingress = true;
         let out = static_caddyfile(&cfg);
+        let scoped = format!("\tservers {TUNNEL_EDGE_BIND} {{");
+        let at = out.find(&scoped).expect("tunnel servers block:\n{out}");
+        let mut rest = out[at..].lines();
+        assert_eq!(rest.next(), Some(scoped.as_str()));
+        let mut block = String::new();
+        for line in rest {
+            if line == "\t}" {
+                break;
+            }
+            block.push_str(line);
+            block.push('\n');
+        }
         assert!(
-            out.contains("trusted_proxies static 127.0.0.0/8 ::1/128"),
+            block.contains("trusted_proxies static 127.0.0.0/8 ::1/128"),
             "{out}"
         );
         assert!(
-            out.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
+            block.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
             "{out}"
         );
-        assert!(out.contains("trusted_proxies_strict"), "{out}");
+        assert!(block.contains("trusted_proxies_strict"), "{out}");
+        // One static list, scoped to the tunnel bind — the unnamed
+        // (public) servers block carries no proxy trust at all.
+        assert_eq!(out.matches("trusted_proxies static").count(), 1, "{out}");
+        assert!(!out[..at].contains("trusted_proxies"), "{out}");
+        assert!(!out[..at].contains("client_ip_headers"), "{out}");
     }
 
     #[test]
-    fn tunnel_ingress_keeps_operator_ranges_without_repeating_loopback() {
-        // private_ranges already covers loopback: the tunnel hop adds
-        // nothing there, and the operator's cloudflare ranges stay intact.
+    fn tunnel_ingress_keeps_operator_ranges_on_the_public_listeners() {
+        // Operator ranges stay on the public :80/:443 listeners untouched —
+        // private_ranges already covers loopback there, so nothing is
+        // injected — while the tunnel listener carries its own loopback
+        // trust for the cloudflared hop.
         let mut cfg = prod_config();
         cfg.tunnel_ingress = true;
         cfg.edge.trusted_proxies = TrustedProxies {
@@ -801,14 +825,21 @@ mod tests {
                 .collect(),
         };
         let out = static_caddyfile(&cfg);
-        assert!(out.contains("private_ranges"), "{out}");
-        assert!(!out.contains("127.0.0.0/8"), "{out}");
+        let scoped = format!("\tservers {TUNNEL_EDGE_BIND} {{");
+        let at = out.find(&scoped).expect("tunnel servers block:\n{out}");
+        let (public, tunnel) = out.split_at(at);
+        assert!(public.contains("private_ranges"), "{out}");
+        assert!(!public.contains("127.0.0.0/8"), "{out}");
         assert!(
-            out.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
+            public.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
             "{out}"
         );
-        // One static list, not one per source.
-        assert_eq!(out.matches("trusted_proxies static").count(), 1, "{out}");
+        assert!(
+            tunnel.contains("trusted_proxies static 127.0.0.0/8 ::1/128"),
+            "{out}"
+        );
+        // Two static lists: one per listener scope, not one per source.
+        assert_eq!(out.matches("trusted_proxies static").count(), 2, "{out}");
     }
 
     #[test]
