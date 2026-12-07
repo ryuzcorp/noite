@@ -4,10 +4,11 @@
 // once paired — each page explains that itself when unpaired.
 import {
   ChartColumn,
+  Database,
+  FlaskConical,
   GitBranch,
   History,
   House,
-  FlaskConical,
   KeyRound,
   Rocket,
   Settings,
@@ -33,7 +34,7 @@ export const NAV: readonly NavItem[] = [
   { href: "/metrics", label: "Metrics", icon: ChartColumn },
   { href: "/errors", label: "Errors", icon: TriangleAlert },
   { href: "/env", label: "Env", icon: KeyRound },
-  { href: "/project-settings", label: "Project", icon: SlidersHorizontal },
+  { href: "/data", label: "Data", icon: Database },
   // vice:nav-items — add_example inserts pages above this line
   { href: "/settings", label: "Settings", icon: Settings },
 ];

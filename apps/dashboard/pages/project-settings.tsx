@@ -1,8 +1,8 @@
 // Project settings: safe identity fields, domains with verification
-// status, and limit overrides. Reads need `project:read`; every write
-// needs `project:deploy`, runs through a confirm machine, and hides
-// without the scope.
-
+// status, and limit overrides. Reads need `project:read`; the desired-state
+// flip needs `project:deploy`; domain claim/verify/remove and every limit
+// write need `instance:admin` and hide without it. Pending-claim TXT
+// records render for grants that can manage domains.
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
@@ -37,6 +37,7 @@ import {
   RunnerError,
   verifyDomain,
 } from "./_lib/runner.ts";
+import { challengeName } from "./_lib/data.ts";
 import { hasScope } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
 import type { ProjectSettings, SettingsDomain } from "./_lib/v2.ts";
@@ -97,8 +98,8 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
         : { code: "error", message: String(error), status: 0 },
     );
   }
-
   const canMutate = hasScope("project:deploy");
+  const canAdmin = hasScope("instance:admin");
 
   async function load(): Promise<void> {
     const id = projectInput().trim();
@@ -216,7 +217,8 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
         <div class={cardHeader()}>
           <h2 class={cardTitle()}>Project settings</h2>
           <p class={cardDescription()}>
-            Identity, domains, and limits — verification tokens and credentials never travel.
+            Identity, domains, and limits — credentials never travel; pending-claim tokens render
+            only for domain managers.
           </p>
         </div>
         <div class={cardContent()}>
@@ -355,7 +357,9 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
         <section aria-label="Domains" class={card()}>
           <div class={cardHeader()}>
             <h2 class={cardTitle()}>Domains</h2>
-            <p class={cardDescription()}>Claims without tokens — verify proves the claim.</p>
+            <p class={cardDescription()}>
+              Pending claims carry their TXT proof for domain managers.
+            </p>
           </div>
           <div class={cardContent()}>
             <div class={stylex.attrs(styles.stack).class}>
@@ -374,12 +378,28 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
                     <tbody class={tableBody()}>
                       {current.domains.map((domain) => (
                         <tr key={domain.hostname} class={tableRow()}>
-                          <td class={tableCell()}>{domain.hostname}</td>
+                          <td class={tableCell()}>
+                            {domain.hostname}
+                            {domain.status === "pending" &&
+                            domain.verificationToken !== null &&
+                            domain.verificationToken !== undefined ? (
+                              <p class={stylex.attrs(styles.detailLabel).class}>
+                                TXT {challengeName(domain.hostname)} → {domain.verificationToken}
+                              </p>
+                            ) : null}
+                            {domain.status === "pending" &&
+                            (domain.verificationToken === null ||
+                              domain.verificationToken === undefined) ? (
+                              <p class={stylex.attrs(styles.detailLabel).class}>
+                                Token hidden — pair with `instance:admin` to prove this claim.
+                              </p>
+                            ) : null}
+                          </td>
                           <td class={tableCell()}>
                             <StatusBadge status={domain.status} />
                           </td>
                           <td class={tableCell()}>
-                            {!canMutate ? null : (
+                            {!canAdmin ? null : (
                               <Row>
                                 <button
                                   type="button"
@@ -416,10 +436,10 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
                   </table>
                 </div>
               )}
-              {!canMutate ? (
+              {!canAdmin ? (
                 <Note title="Missing scope">
-                  This grant has no `project:deploy` scope, so domain changes hide. Pair again with
-                  the deploy scope to manage domains.
+                  This grant has no `instance:admin` scope, so domain changes hide. Pair again with
+                  the admin scope to manage domains.
                 </Note>
               ) : (
                 <div class={stylex.attrs(styles.stack).class}>
@@ -477,10 +497,10 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
                   />
                 </div>
               ))}
-              {!canMutate ? (
+              {!canAdmin ? (
                 <Note title="Missing scope">
-                  This grant has no `project:deploy` scope, so limit writes hide. Pair again with
-                  the deploy scope to change limits.
+                  This grant has no `instance:admin` scope, so limit writes hide. Pair again with
+                  the admin scope to change limits.
                 </Note>
               ) : confirmState._tag === "Idle" ? (
                 <Row>

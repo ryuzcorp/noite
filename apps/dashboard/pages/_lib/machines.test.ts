@@ -24,11 +24,24 @@ import {
   opsFailed,
   opsStarted,
   opsSucceeded,
+  RowEdit,
+  rowEditCancelled,
+  rowEditConfirmed,
+  rowEditDismissed,
+  rowEditFailed,
+  rowEditStarted,
+  rowEditSucceeded,
   streamClosed,
   streamDropped,
   streamForbidden,
   streamFrameReceived,
   StreamConnection,
+  UploadFlow,
+  uploadDismissed,
+  uploadFailed,
+  uploadProgressed,
+  uploadStarted,
+  uploadSucceeded,
 } from "./machines.ts";
 
 describe("connection", () => {
@@ -170,5 +183,83 @@ describe("stream connection", () => {
     const live = streamFrameReceived(StreamConnection.Cold());
     expect(streamClosed(live)._tag).toBe("Cold");
     expect(streamClosed(StreamConnection.Cold())._tag).toBe("Cold");
+  });
+});
+
+describe("r2 upload", () => {
+  test("a file walks Idle → Uploading → Done with its confirmed bytes", () => {
+    const uploading = uploadStarted("a/b.png", 1024);
+    expect(uploading._tag).toBe("Uploading");
+    const moved = uploadProgressed(uploading, 512);
+    expect(moved._tag).toBe("Uploading");
+    if (moved._tag === "Uploading") {
+      expect(moved.loaded).toBe(512);
+      expect(moved.total).toBe(1024);
+    }
+    const done = uploadSucceeded(moved, 1024);
+    expect(done._tag).toBe("Done");
+    if (done._tag === "Done") {
+      expect(done.key).toBe("a/b.png");
+      expect(done.bytes).toBe(1024);
+    }
+    expect(uploadDismissed(done)._tag).toBe("Idle");
+  });
+
+  test("a failed upload retries the same key, then dismisses", () => {
+    const failed = uploadFailed(uploadStarted("a/b.png", 100), "body_too_large: cap");
+    expect(failed._tag).toBe("Failed");
+    const retry = uploadStarted("a/b.png", 100);
+    expect(retry._tag).toBe("Uploading");
+    expect(uploadDismissed(failed)._tag).toBe("Idle");
+  });
+
+  test("progress and terminal events are refused outside Uploading", () => {
+    const cold = UploadFlow.Idle();
+    expect(uploadProgressed(cold, 5)._tag).toBe("Idle");
+    expect(uploadSucceeded(cold, 1)._tag).toBe("Idle");
+    expect(uploadFailed(cold, "e")._tag).toBe("Idle");
+    expect(uploadDismissed(cold)._tag).toBe("Idle");
+  });
+});
+
+describe("d1 row edit", () => {
+  test("an update walks Editing → Saving → Done", () => {
+    const editing = rowEditStarted("users", "update");
+    expect(editing._tag).toBe("Editing");
+    const saving = rowEditConfirmed(editing);
+    expect(saving._tag).toBe("Saving");
+    const done = rowEditSucceeded(saving);
+    expect(done._tag).toBe("Done");
+    if (done._tag === "Done") {
+      expect(done.table).toBe("users");
+      expect(done.op).toBe("update");
+    }
+    expect(rowEditDismissed(done)._tag).toBe("Idle");
+  });
+
+  test("a failed insert retries, then cancels", () => {
+    const failed = rowEditFailed(rowEditConfirmed(rowEditStarted("users", "insert")), "forbidden");
+    expect(failed._tag).toBe("Failed");
+    expect(rowEditConfirmed(failed)._tag).toBe("Saving");
+    expect(rowEditCancelled(failed)._tag).toBe("Idle");
+  });
+
+  test("stray events never move the machine", () => {
+    const editing = rowEditStarted("users", "insert");
+    expect(rowEditSucceeded(editing)._tag).toBe("Editing");
+    expect(rowEditFailed(editing, "e")._tag).toBe("Editing");
+    expect(rowEditDismissed(editing)._tag).toBe("Editing");
+  });
+});
+
+describe("data deletes reuse the ops confirm machine", () => {
+  test("d1 and r2 deletes confirm through the shared actions", () => {
+    for (const action of ["d1.delete", "d1.deleteRows", "r2.delete", "r2.deleteMany"]) {
+      const done = opsSucceeded(opsConfirmed(opsStarted(action, `${action} on p1`)));
+      expect(done._tag).toBe("Done");
+      if (done._tag === "Done") {
+        expect(done.action).toBe(action);
+      }
+    }
   });
 });

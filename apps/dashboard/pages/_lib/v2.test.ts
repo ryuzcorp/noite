@@ -13,7 +13,10 @@ const snapshotUrl = new URL("../../../runner/openapi/v2.json", import.meta.url);
 const snapshot = (await Bun.file(snapshotUrl).json()) as {
   paths: Record<string, Record<string, { security?: Array<Record<string, string[]>> }>>;
   components: {
-    schemas: Record<string, { properties?: Record<string, unknown>; required?: string[] }>;
+    schemas: Record<
+      string,
+      { properties?: Record<string, unknown>; required?: string[]; enum?: string[] }
+    >;
   };
 };
 
@@ -44,6 +47,13 @@ function expectFields(schema: string, fields: readonly string[]): void {
   }
 }
 
+function expectEnum(schema: string, values: readonly string[]): void {
+  const entry = snapshot.components.schemas[schema];
+  if (entry === undefined) {
+    throw new Error(`OpenAPI snapshot is missing schema ${schema}`);
+  }
+  expect(entry.enum).toEqual([...values]);
+}
 describe("routes the dashboard calls", () => {
   test("pairing: public token, authenticated revoke", () => {
     // The public token endpoint carries an empty requirement (`[{}]`);
@@ -134,6 +144,31 @@ describe("routes the dashboard calls", () => {
     expectMethod("/v2/projects/{project_id}/limits", "get");
     expectMethod("/v2/projects/{project_id}/limits", "put");
   });
+
+  test("data D1: databases, tables, schema, rows, writes, query", () => {
+    expectMethod("/v2/projects/{project_id}/data/d1", "get");
+    expectMethod("/v2/projects/{project_id}/data/d1/{database}/tables", "get");
+    expectMethod("/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema", "get");
+    expectMethod("/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows", "post");
+    expectMethod("/v2/projects/{project_id}/data/d1/{database}/write", "post");
+    expectMethod("/v2/projects/{project_id}/data/d1/{database}/delete-rows", "post");
+    expectMethod("/v2/projects/{project_id}/data/d1/{database}/query", "post");
+  });
+
+  test("data DO: classes and read-only inspection", () => {
+    expectMethod("/v2/projects/{project_id}/data/do", "get");
+    expectMethod("/v2/projects/{project_id}/data/do/{class}", "get");
+  });
+
+  test("data R2: buckets, listing, preview, download, upload, deletes", () => {
+    expectMethod("/v2/projects/{project_id}/data/r2", "get");
+    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}", "get");
+    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "get");
+    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "put");
+    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "delete");
+    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object/raw", "get");
+    expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/delete", "post");
+  });
 });
 
 describe("schemas the dashboard reads", () => {
@@ -176,11 +211,51 @@ describe("schemas the dashboard reads", () => {
     expectFields("EnvVarView", ["name", "value", "secret", "updatedAt"]);
     expectFields("SetEnvBody", ["name", "value"]);
     expectFields("ProjectSettings", ["project", "domains", "limits"]);
-    expectFields("SettingsDomain", ["hostname", "status"]);
+    expectFields("SettingsDomain", ["hostname", "status", "verificationToken", "verifiedAt"]);
     expectFields("SettingsLimits", ["clientRpm", "appRpm", "memoryMb", "sleepAfterS"]);
     expectFields("TriageErrorBody", ["status"]);
     expectFields("AddDomainBody", ["hostname"]);
     expectFields("VerifyDomainBody", ["hostname"]);
     expectFields("PutLimitsBody", ["clientRpm", "appRpm", "memoryMb", "sleepAfterS"]);
+  });
+
+  test("data D1 DTOs", () => {
+    expectFields("D1Databases", ["databases"]);
+    expectFields("D1Tables", ["databaseId", "tables"]);
+    expectFields("D1TableInfo", ["name", "rowCount"]);
+    expectFields("D1TableSchemaRaw", ["table", "columns", "foreignKeys", "indexes", "sql"]);
+    expectFields("D1Column", ["name", "type", "notNull", "pk", "defaultValue"]);
+    expectFields("D1ForeignKey", ["from", "table", "to"]);
+    expectFields("D1Index", ["name", "unique", "columns"]);
+    expectFields("D1Rows", ["table", "columns", "rows", "total", "page", "pageSize"]);
+    expectFields("D1RowsBody", ["page", "page_size", "sort", "filters", "search"]);
+    expectFields("D1Filter", ["column", "op", "value"]);
+    expectFields("D1Sort", ["column", "desc"]);
+    expectFields("D1WriteBody", ["op", "table", "key", "values"]);
+    expectFields("D1DeleteRowsBody", ["table", "keys"]);
+    expectEnum("D1WriteOp", ["insert", "update", "delete"]);
+    expectFields("MutationResult", ["ok", "deleted"]);
+    expectFields("DataError", ["code", "message"]);
+  });
+
+  test("data DO and R2 DTOs", () => {
+    expectFields("DoClasses", ["classes"]);
+    expectFields("DoInspect", ["className", "instances", "truncated"]);
+    expectFields("DoInstance", ["id", "scope", "preview"]);
+    expectFields("R2Buckets", ["buckets"]);
+    expectFields("R2Preview", [
+      "appId",
+      "appSlug",
+      "bucket",
+      "prefix",
+      "folders",
+      "objects",
+      "nextCursor",
+    ]);
+    expectFields("R2Folder", ["name", "prefix"]);
+    expectFields("R2Object", ["key", "name", "size", "lastModified", "contentType", "etag"]);
+    expectFields("R2File", ["key", "size", "truncated", "contentType", "text"]);
+    expectFields("R2DeleteManyBody", ["keys"]);
+    expectFields("UploadResult", ["ok", "key", "bytes"]);
   });
 });

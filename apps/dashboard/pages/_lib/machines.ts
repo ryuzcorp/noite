@@ -1,8 +1,9 @@
-// Closed lifecycle machines: pairing/connection, deploy request, and
-// stream connection. Each lifecycle is one `Data.TaggedEnum` with guarded
-// transitions as pure functions — never parallel flags, never raw status
-// string compares in components. Transitions are table-tested in
-// `machines.test.ts`; adding a variant updates its table there first.
+// Closed lifecycle machines: pairing/connection, deploy request, ops
+// confirm, stream connection, and the data flows (R2 upload, D1 row edit).
+// Each lifecycle is one `Data.TaggedEnum` with guarded transitions as pure
+// functions — never parallel flags, never raw status string compares in
+// components. Transitions are table-tested in `machines.test.ts`; adding a
+// variant updates its table there first.
 
 import { Data } from "effect";
 
@@ -328,4 +329,152 @@ export function streamClosed(state: StreamConnection): StreamConnection {
     return state;
   }
   return StreamConnection.Cold();
+}
+// --- R2 upload -------------------------------------------------------------------
+//
+// One file's streaming PUT: progress events only move the bar, they never
+// change the lifecycle. `Failed` keeps the key for retry; `Done` carries
+// the stored bytes the runner confirmed.
+//
+// ```mermaid
+// stateDiagram-v2
+//   [*] --> Idle
+//   Idle --> Uploading: Started
+//   Uploading --> Uploading: Progressed
+//   Uploading --> Done: Succeeded
+//   Uploading --> Failed: Failed
+//   Failed --> Uploading: Started
+//   Failed --> Idle: Dismissed
+//   Done --> Idle: Dismissed
+// ```
+export type UploadFlow = Data.TaggedEnum<{
+  Idle: Record<never, never>;
+  Uploading: {
+    readonly key: string;
+    readonly loaded: number;
+    readonly total: number;
+  };
+  Done: {
+    readonly key: string;
+    readonly bytes: number;
+  };
+  Failed: {
+    readonly key: string;
+    readonly error: string;
+  };
+}>;
+
+export const UploadFlow = Data.taggedEnum<UploadFlow>();
+
+export function uploadStarted(key: string, total: number): UploadFlow {
+  return UploadFlow.Uploading({ key, loaded: 0, total });
+}
+
+export function uploadProgressed(state: UploadFlow, loaded: number): UploadFlow {
+  if (state._tag !== "Uploading") {
+    return state;
+  }
+  return UploadFlow.Uploading({ key: state.key, loaded, total: state.total });
+}
+
+export function uploadSucceeded(state: UploadFlow, bytes: number): UploadFlow {
+  if (state._tag !== "Uploading") {
+    return state;
+  }
+  return UploadFlow.Done({ key: state.key, bytes });
+}
+
+export function uploadFailed(state: UploadFlow, error: string): UploadFlow {
+  if (state._tag !== "Uploading") {
+    return state;
+  }
+  return UploadFlow.Failed({ key: state.key, error });
+}
+
+export function uploadDismissed(state: UploadFlow): UploadFlow {
+  if (state._tag !== "Done" && state._tag !== "Failed") {
+    return state;
+  }
+  return UploadFlow.Idle();
+}
+
+// --- D1 row edit -----------------------------------------------------------------
+//
+// One curated row write (insert or update): the editor drafts values in
+// component atoms, then this machine guards the send. Deletes run through
+// the shared `OpsConfirm` machine (`d1.delete`, `r2.delete`,
+// `r2.deleteMany` actions) — one confirm shape for every destructive call.
+//
+// ```mermaid
+// stateDiagram-v2
+//   [*] --> Idle
+//   Idle --> Editing: Started
+//   Editing --> Saving: Confirmed
+//   Editing --> Idle: Cancelled
+//   Saving --> Done: Succeeded
+//   Saving --> Failed: Failed
+//   Failed --> Saving: Confirmed
+//   Failed --> Idle: Cancelled
+//   Done --> Idle: Dismissed
+// ```
+export type RowEdit = Data.TaggedEnum<{
+  Idle: Record<never, never>;
+  Editing: {
+    readonly table: string;
+    readonly op: "insert" | "update";
+  };
+  Saving: {
+    readonly table: string;
+    readonly op: "insert" | "update";
+  };
+  Done: {
+    readonly table: string;
+    readonly op: "insert" | "update";
+  };
+  Failed: {
+    readonly table: string;
+    readonly op: "insert" | "update";
+    readonly error: string;
+  };
+}>;
+
+export const RowEdit = Data.taggedEnum<RowEdit>();
+
+export function rowEditStarted(table: string, op: "insert" | "update"): RowEdit {
+  return RowEdit.Editing({ table, op });
+}
+
+export function rowEditConfirmed(state: RowEdit): RowEdit {
+  if (state._tag !== "Editing" && state._tag !== "Failed") {
+    return state;
+  }
+  return RowEdit.Saving({ table: state.table, op: state.op });
+}
+
+export function rowEditCancelled(state: RowEdit): RowEdit {
+  if (state._tag !== "Editing" && state._tag !== "Failed") {
+    return state;
+  }
+  return RowEdit.Idle();
+}
+
+export function rowEditSucceeded(state: RowEdit): RowEdit {
+  if (state._tag !== "Saving") {
+    return state;
+  }
+  return RowEdit.Done({ table: state.table, op: state.op });
+}
+
+export function rowEditFailed(state: RowEdit, error: string): RowEdit {
+  if (state._tag !== "Saving") {
+    return state;
+  }
+  return RowEdit.Failed({ table: state.table, op: state.op, error });
+}
+
+export function rowEditDismissed(state: RowEdit): RowEdit {
+  if (state._tag !== "Done") {
+    return state;
+  }
+  return RowEdit.Idle();
 }

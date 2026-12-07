@@ -161,3 +161,29 @@ export function NeedsScope({
     </Note>
   );
 }
+
+/** A data-route failure rendered with its scope: `preview_data_shared`
+ * gets the production-only notice with the runner's message (the grant or
+ * the addressed row is not production-provable), every other 403 names the
+ * data scope to pair with, and anything else keeps its code. */
+export function DataDenied({
+  status,
+  code,
+  message,
+  scope,
+}: {
+  status: number;
+  code: string;
+  message: string;
+  scope: string;
+}) {
+  if (status === 403 && code === "preview_data_shared") {
+    return (
+      <Note title="Production data only">
+        {message} Data views address production storage — pair a production data grant and retry
+        without a preview target.
+      </Note>
+    );
+  }
+  return <NeedsScope status={status} code={code} message={message} scope={scope} />;
+}

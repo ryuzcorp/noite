@@ -20,13 +20,24 @@ import type {
   CiRun,
   CiRunLog,
   CiRunPage,
+  D1Databases,
+  D1DeleteRowsBody,
+  D1QueryBody,
+  D1Rows,
+  D1RowsBody,
+  D1Tables,
+  D1TableSchema,
+  D1WriteBody,
   DeploymentLog,
   DeploymentPage,
+  DoClasses,
+  DoInspect,
   EnvVarView,
   ErrorIssueDetail,
   ErrorIssueList,
   MetricsBreakdown,
   MetricsVersion,
+  MutationResult,
   OAuthError,
   Project,
   ProjectPage,
@@ -35,6 +46,11 @@ import type {
   ProjectSyncStatus,
   PutLimitsBody,
   QueueCiRunBody,
+  R2Buckets,
+  R2DeleteManyBody,
+  R2File,
+  R2Preview,
+  RawQueryResult,
   ReplayDiff,
   ReplayDisplay,
   ReplayRunSummary,
@@ -51,6 +67,7 @@ import type {
   TriageErrorBody,
   TriggerDeploymentBody,
   TriggerRollbackBody,
+  UploadResult,
   VerifyDomainBody,
 } from "./v2.ts";
 
@@ -721,6 +738,322 @@ export function putLimits(
     body,
     method: "PUT",
   });
+}
+// --- Data: D1 / Durable Objects / R2 -------------------------------------------
+//
+// Reads need `project:data:read`; every mutation — including every raw
+// query — needs `project:data:write`. Data is production-only while
+// per-target fleet storage is absent, so the client never sends `?target=`
+// and a target-scoped grant (or a `?target=` naming a preview) answers 403
+// `preview_data_shared`. That code, like every other `{code, message}`
+// envelope, maps to `RunnerError` in `readError`.
+
+function dataPath(projectId: string, suffix: string): string {
+  return `/v2/projects/${encodeURIComponent(projectId)}/data${suffix}`;
+}
+
+export function listDatabases(runnerUrl: string, projectId: string): Promise<D1Databases> {
+  return call<D1Databases>(runnerUrl, dataPath(projectId, "/d1"));
+}
+
+export function listTables(
+  runnerUrl: string,
+  projectId: string,
+  database: string,
+): Promise<D1Tables> {
+  return call<D1Tables>(
+    runnerUrl,
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/tables`),
+  );
+}
+
+export function tableSchema(
+  runnerUrl: string,
+  projectId: string,
+  database: string,
+  table: string,
+): Promise<D1TableSchema> {
+  return call<D1TableSchema>(
+    runnerUrl,
+    dataPath(
+      projectId,
+      `/d1/${encodeURIComponent(database)}/tables/${encodeURIComponent(table)}/schema`,
+    ),
+  );
+}
+
+export function tableRows(
+  runnerUrl: string,
+  projectId: string,
+  database: string,
+  table: string,
+  body: D1RowsBody,
+): Promise<D1Rows> {
+  return call<D1Rows>(
+    runnerUrl,
+    dataPath(
+      projectId,
+      `/d1/${encodeURIComponent(database)}/tables/${encodeURIComponent(table)}/rows`,
+    ),
+    { body, method: "POST" },
+  );
+}
+
+export function d1Write(
+  runnerUrl: string,
+  projectId: string,
+  database: string,
+  body: D1WriteBody,
+): Promise<MutationResult> {
+  return call<MutationResult>(
+    runnerUrl,
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/write`),
+    {
+      body,
+      method: "POST",
+    },
+  );
+}
+
+export function d1DeleteRows(
+  runnerUrl: string,
+  projectId: string,
+  database: string,
+  body: D1DeleteRowsBody,
+): Promise<MutationResult> {
+  return call<MutationResult>(
+    runnerUrl,
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/delete-rows`),
+    { body, method: "POST" },
+  );
+}
+
+export function d1Query(
+  runnerUrl: string,
+  projectId: string,
+  database: string,
+  body: D1QueryBody,
+): Promise<RawQueryResult> {
+  return call<RawQueryResult>(
+    runnerUrl,
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/query`),
+    {
+      body,
+      method: "POST",
+    },
+  );
+}
+
+export function listDoClasses(runnerUrl: string, projectId: string): Promise<DoClasses> {
+  return call<DoClasses>(runnerUrl, dataPath(projectId, "/do"));
+}
+
+export function inspectDoClass(
+  runnerUrl: string,
+  projectId: string,
+  className: string,
+): Promise<DoInspect> {
+  return call<DoInspect>(runnerUrl, dataPath(projectId, `/do/${encodeURIComponent(className)}`));
+}
+
+export function listBuckets(runnerUrl: string, projectId: string): Promise<R2Buckets> {
+  return call<R2Buckets>(runnerUrl, dataPath(projectId, "/r2"));
+}
+
+export interface ListObjectsInput {
+  prefix?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+export function listObjects(
+  runnerUrl: string,
+  projectId: string,
+  bucket: string,
+  input: ListObjectsInput = {},
+): Promise<R2Preview> {
+  const params = new URLSearchParams();
+  if (input.prefix !== undefined) {
+    params.set("prefix", input.prefix);
+  }
+  if (input.cursor !== undefined) {
+    params.set("cursor", input.cursor);
+  }
+  if (input.limit !== undefined) {
+    params.set("limit", String(input.limit));
+  }
+  const query = params.size > 0 ? `?${params.toString()}` : "";
+  return call<R2Preview>(
+    runnerUrl,
+    `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}`)}${query}`,
+  );
+}
+
+export function objectPreview(
+  runnerUrl: string,
+  projectId: string,
+  bucket: string,
+  key: string,
+): Promise<R2File> {
+  const params = new URLSearchParams({ key });
+  return call<R2File>(
+    runnerUrl,
+    `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
+  );
+}
+
+/** Raw bytes as a `Blob`: the bearer travels in the `Authorization`
+ * header, never in the URL — the returned object URL carries no token, so
+ * it is safe to hand to a download link. */
+export async function downloadObject(
+  runnerUrl: string,
+  projectId: string,
+  bucket: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const grant = getGrant();
+  if (grant === null || grant === "") {
+    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
+  }
+  const params = new URLSearchParams({ key });
+  let res: Response;
+  try {
+    res = await fetch(
+      `${runnerUrl}${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object/raw`)}?${params.toString()}`,
+      {
+        headers: { authorization: `Bearer ${grant}` },
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+        signal: signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
+      },
+    );
+  } catch (error) {
+    throw new RunnerError(
+      0,
+      "network_error",
+      error instanceof Error
+        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        : "Cannot reach the runner.",
+    );
+  }
+  if (!res.ok) {
+    throw await readError(res);
+  }
+  return await res.blob();
+}
+
+export interface UploadInput {
+  /** MIME type for the stored object; defaults to the file's own type. */
+  contentType?: string;
+  /** Progress reports while the body streams; never drives the lifecycle. */
+  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+/** One object PUT with progress. The body streams through a counting
+ * wrapper so neither the page nor the runner holds the whole file; the
+ * runner refuses past its cap with 413 (`body_too_large`). */
+export async function uploadObject(
+  runnerUrl: string,
+  projectId: string,
+  bucket: string,
+  key: string,
+  file: Blob,
+  input: UploadInput = {},
+): Promise<UploadResult> {
+  const grant = getGrant();
+  if (grant === null || grant === "") {
+    throw new RunnerError(401, "not_paired", "Pair with the runner first.");
+  }
+  const params = new URLSearchParams({ key });
+  const contentType = input.contentType ?? file.type;
+  const headers: Record<string, string> = { authorization: `Bearer ${grant}` };
+  if (contentType !== "") {
+    headers["content-type"] = contentType;
+  }
+  let body: BodyInit = file;
+  const report = input.onProgress;
+  if (report !== undefined && typeof ReadableStream !== "undefined" && file.stream !== undefined) {
+    const source = file.stream().getReader();
+    let loaded = 0;
+    const total = file.size;
+    body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = await source.read();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        loaded += next.value.byteLength;
+        report(loaded, total);
+        controller.enqueue(next.value);
+      },
+      async cancel() {
+        await source.cancel();
+      },
+    });
+  }
+  let res: Response;
+  try {
+    res = await fetch(
+      `${runnerUrl}${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
+      {
+        method: "PUT",
+        headers,
+        body,
+        // The streaming body needs an explicit duplex mode.
+        duplex: "half",
+        redirect: "error",
+        credentials: "omit",
+        cache: "no-store",
+        signal: input.signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
+      } as RequestInit,
+    );
+  } catch (error) {
+    throw new RunnerError(
+      0,
+      "network_error",
+      error instanceof Error
+        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        : "Cannot reach the runner.",
+    );
+  }
+  if (!res.ok) {
+    throw await readError(res);
+  }
+  return (await res.json()) as UploadResult;
+}
+
+export function deleteObject(
+  runnerUrl: string,
+  projectId: string,
+  bucket: string,
+  key: string,
+): Promise<MutationResult> {
+  const params = new URLSearchParams({ key });
+  return call<MutationResult>(
+    runnerUrl,
+    `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
+    { method: "DELETE" },
+  );
+}
+
+export function deleteManyObjects(
+  runnerUrl: string,
+  projectId: string,
+  bucket: string,
+  body: R2DeleteManyBody,
+): Promise<MutationResult> {
+  return call<MutationResult>(
+    runnerUrl,
+    dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/delete`),
+    {
+      body,
+      method: "POST",
+    },
+  );
 }
 
 // --- Fetch-based SSE ----------------------------------------------------------

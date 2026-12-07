@@ -5,18 +5,34 @@
 // Farol dev path (`make dev` + `NOITE_DASHBOARD_ORIGINS`) is up.
 
 import { afterEach, expect, test } from "bun:test";
-
 import {
+  d1DeleteRows,
+  d1Query,
+  d1Write,
   deleteEnv,
+  deleteManyObjects,
+  deleteObject,
+  downloadObject,
   getLogHistory,
   getMetrics,
+  inspectDoClass,
+  listBuckets,
+  listDatabases,
   listDeployments,
+  listDoClasses,
+  listObjects,
   listProjects,
+  listTables,
   listTargets,
+  objectPreview,
   putLimits,
   RunnerError,
   setEnv,
+  tableRows,
+  tableSchema,
   triageError,
+  uploadObject,
+  verifyDomain,
 } from "./runner.ts";
 import { clearSession, getSession, setSession } from "./session.ts";
 
@@ -165,4 +181,181 @@ test("limits replace sends PUT with explicit nulls", async () => {
   expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/limits");
   expect(seen[0]?.init.method).toBe("PUT");
   expect(seen[0]?.init.body).toBe(JSON.stringify({ appRpm: null, memoryMb: 512 }));
+});
+
+test("rows post the page body to the table path", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { columns: [], page: 0, pageSize: 25, rows: [], table: "users", total: 0 };
+  await tableRows("https://runner.example", "p1", "db", "users", { page: 1, search: "a@" });
+  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/tables/users/rows");
+  expect(seen[0]?.init.method).toBe("POST");
+  expect(seen[0]?.init.body).toBe(JSON.stringify({ page: 1, search: "a@" }));
+  await tableSchema("https://runner.example", "p1", "db", "users");
+  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/tables/users/schema");
+});
+
+test("raw query and curated writes post their bodies", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { columns: ["n"], rows: [["1"]], truncated: false };
+  await d1Query("https://runner.example", "p1", "db", { sql: "SELECT 1" });
+  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/query");
+  expect(seen[0]?.init.method).toBe("POST");
+  expect(seen[0]?.init.body).toBe(JSON.stringify({ sql: "SELECT 1" }));
+  nextBody = { deleted: 0, ok: true };
+  await d1Write("https://runner.example", "p1", "db", {
+    key: { id: "7" },
+    op: "update",
+    table: "users",
+    values: { email: "b@c.d" },
+  });
+  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/write");
+  expect(seen[1]?.init.body).toBe(
+    JSON.stringify({ key: { id: "7" }, op: "update", table: "users", values: { email: "b@c.d" } }),
+  );
+  await d1DeleteRows("https://runner.example", "p1", "db", {
+    keys: [{ id: "7" }],
+    table: "users",
+  });
+  expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/data/d1/db/delete-rows");
+});
+
+test("DO inspection and bucket listing hit the data paths", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { classes: [] };
+  await listDatabases("https://runner.example", "p1");
+  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1");
+  await listDoClasses("https://runner.example", "p1");
+  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/do");
+  nextBody = { className: "C", instances: [], truncated: false };
+  await inspectDoClass("https://runner.example", "p1", "C");
+  expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/data/do/C");
+  await listBuckets("https://runner.example", "p1");
+  expect(seen[3]?.url).toBe("https://runner.example/v2/projects/p1/data/r2");
+});
+
+test("object listing carries prefix, cursor, and limit", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { appId: "a", appSlug: "s", bucket: "b", folders: [], objects: [], prefix: "" };
+  await listObjects("https://runner.example", "p1", "bkt", {
+    cursor: "c1",
+    limit: 50,
+    prefix: "a/b ",
+  });
+  expect(seen[0]?.url).toBe(
+    "https://runner.example/v2/projects/p1/data/r2/bkt?prefix=a%2Fb+&cursor=c1&limit=50",
+  );
+  nextBody = { key: "a/b.txt", size: 3, text: "hi", truncated: false };
+  await objectPreview("https://runner.example", "p1", "bkt", "a/b.txt");
+  expect(seen[1]?.url).toBe(
+    "https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a%2Fb.txt",
+  );
+});
+
+test("download fetches bytes with the bearer, never a token URL", async () => {
+  pair();
+  globalThis.fetch = (async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    seen.push({ init: init ?? {}, url: String(url) });
+    return new Response(new Uint8Array([104, 105]), { status: 200 });
+  }) as typeof fetch;
+  const blob = await downloadObject("https://runner.example", "p1", "bkt", "a/b.bin");
+  expect(seen.length).toBe(1);
+  const init = seen[0]?.init ?? {};
+  expect(new Headers(init.headers).get("authorization")).toBe("Bearer secret-grant");
+  expect(init.redirect).toBe("error");
+  expect(init.credentials).toBe("omit");
+  expect(seen[0]?.url).toBe(
+    "https://runner.example/v2/projects/p1/data/r2/bkt/object/raw?key=a%2Fb.bin",
+  );
+  expect(seen[0]?.url).not.toContain("secret-grant");
+  expect(await blob.text()).toBe("hi");
+});
+
+test("upload PUTs the bytes with the content type", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { bytes: 5, key: "a.txt", ok: true };
+  const file = new File(["hello"], "a.txt", { type: "text/plain" });
+  const result = await uploadObject("https://runner.example", "p1", "bkt", "a.txt", file);
+  expect(result).toEqual({ bytes: 5, key: "a.txt", ok: true });
+  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a.txt");
+  const init = seen[0]?.init ?? {};
+  expect(init.method).toBe("PUT");
+  expect(new Headers(init.headers).get("authorization")).toBe("Bearer secret-grant");
+  expect(new Headers(init.headers).get("content-type")).toContain("text/plain");
+  expect(init.redirect).toBe("error");
+  expect(init.credentials).toBe("omit");
+});
+
+test("deletes hit the object and multi-delete paths", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { deleted: 1, ok: true };
+  await deleteObject("https://runner.example", "p1", "bkt", "a.txt");
+  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a.txt");
+  expect(seen[0]?.init.method).toBe("DELETE");
+  await deleteManyObjects("https://runner.example", "p1", "bkt", { keys: ["a.txt", "b.txt"] });
+  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/delete");
+  expect(seen[1]?.init.method).toBe("POST");
+  expect(seen[1]?.init.body).toBe(JSON.stringify({ keys: ["a.txt", "b.txt"] }));
+});
+
+test("preview-only production data answers its own typed code", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextStatus = 403;
+  nextBody = {
+    code: "preview_data_shared",
+    message: "preview targets share production storage; a production-scoped data grant is required",
+  };
+  const error = await listDatabases("https://runner.example", "p1").catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(RunnerError);
+  if (error instanceof RunnerError) {
+    expect(error.status).toBe(403);
+    expect(error.code).toBe("preview_data_shared");
+    expect(error.message).toContain("production-scoped");
+  }
+});
+
+test("an over-cap upload surfaces the 413 code", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextStatus = 413;
+  nextBody = { code: "body_too_large", message: "Request body exceeds limit" };
+  const error = await uploadObject(
+    "https://runner.example",
+    "p1",
+    "bkt",
+    "big.bin",
+    new File(["x"], "big.bin"),
+  ).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(RunnerError);
+  if (error instanceof RunnerError) {
+    expect(error.status).toBe(413);
+    expect(error.code).toBe("body_too_large");
+  }
+});
+
+test("a failed domain verify keeps its typed code and TXT hint", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextStatus = 400;
+  nextBody = {
+    code: "invalid_request",
+    message: "no TXT record at _noite-challenge.example.com yet — create it, then verify again",
+  };
+  const error = await verifyDomain("https://runner.example", "p1", {
+    hostname: "example.com",
+  }).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(RunnerError);
+  if (error instanceof RunnerError) {
+    expect(error.code).toBe("invalid_request");
+    expect(error.message).toContain("_noite-challenge.example.com");
+  }
 });

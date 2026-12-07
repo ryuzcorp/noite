@@ -33,6 +33,7 @@ runner's `/v2` API with the pairing grant in the `Authorization` header.
 - `/errors` — grouped issues with counts, occurrences, resolve/ignore triage
 - `/env` — masked env list, guarded set/delete (secrets never echo after send)
 - `/project-settings` — identity fields, domains with verification status, limit overrides
+- `/data` — D1 browser/editor, query console, read-only DO inspection, R2 browser/upload/download/delete
 - `/settings` — theme picker (from the VICE template)
 
 ## Checks

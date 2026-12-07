@@ -390,11 +390,225 @@ export interface SetEnvBody {
   value: string;
 }
 
-/** One custom domain claim (verification tokens never reach the browser). */
+/** One custom domain claim. `verificationToken` rides only on `pending`
+ * claims to grants that can manage domains (`instance:admin`); verified
+ * rows and readers never carry it. */
 export interface SettingsDomain {
   hostname: string;
   status: string;
-  verifiedAt?: string;
+  verifiedAt?: string | null;
+  /** Present only on `pending` claims for domain managers: the TXT value. */
+  verificationToken?: string | null;
+}
+
+// --- Farol data (D1 / Durable Objects / R2) ---------------------------------
+//
+// Every data route is production-only while per-target fleet storage is
+// absent: any `?target=` naming a preview row, and any target-scoped grant,
+// is refused as typed 403 `preview_data_shared`. Reads need
+// `project:data:read`; every mutation — including every raw query, which has
+// no per-statement engine time limit — needs `project:data:write`.
+
+/** `GET .../data/d1`: D1 database names bound in the deployed config. */
+export interface D1Databases {
+  databases: string[];
+}
+
+/** `GET .../data/do`: Durable Object class names bound in the deployed config. */
+export interface DoClasses {
+  classes: string[];
+}
+
+/** `GET .../data/r2`: R2 bucket names bound in the deployed config. */
+export interface R2Buckets {
+  buckets: string[];
+}
+
+/** One D1 table with its row count. */
+export interface D1TableInfo {
+  name: string;
+  rowCount: number;
+}
+
+/** `GET .../data/d1/{database}/tables`. */
+export interface D1Tables {
+  databaseId: string;
+  tables: D1TableInfo[];
+}
+
+/** One D1 column. `pk` is 0 when outside the key, else its 1-based slot. */
+export interface D1Column {
+  name: string;
+  type: string;
+  notNull: boolean;
+  pk: number;
+  defaultValue?: string | null;
+}
+
+/** One foreign key out of a D1 table. */
+export interface D1ForeignKey {
+  from: string;
+  table: string;
+  to: string;
+}
+
+/** One index on a D1 table. */
+export interface D1Index {
+  name: string;
+  unique: boolean;
+  columns: string[];
+}
+
+/** `GET .../data/d1/{database}/tables/{table}/schema`. */
+export interface D1TableSchema {
+  table: string;
+  columns: D1Column[];
+  foreignKeys: D1ForeignKey[];
+  indexes: D1Index[];
+  sql?: string | null;
+}
+
+/** One page of D1 rows: `columns` names the order of every row's cells. */
+export interface D1Rows {
+  table: string;
+  columns: string[];
+  rows: (string | null)[][];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+/** Filter ops the rows endpoint accepts (`is_null`/`not_null` ignore value). */
+export type D1FilterOp =
+  | "eq"
+  | "neq"
+  | "lt"
+  | "lte"
+  | "gt"
+  | "gte"
+  | "like"
+  | "is_null"
+  | "not_null";
+
+/** One column predicate on `POST .../tables/{table}/rows`. */
+export interface D1Filter {
+  column: string;
+  op: D1FilterOp;
+  value?: string;
+}
+
+/** Sort order on `POST .../tables/{table}/rows`. */
+export interface D1Sort {
+  column: string;
+  desc?: boolean;
+}
+
+/** `POST .../data/d1/{database}/tables/{table}/rows` body. */
+export interface D1RowsBody {
+  page?: number;
+  pageSize?: number;
+  sort?: D1Sort | null;
+  filters?: D1Filter[];
+  search?: string;
+}
+
+/** Curated write op: `insert`, `update`, or `delete`. */
+export type D1WriteOp = "insert" | "update" | "delete";
+
+/** `POST .../data/d1/{database}/write` body (`null` = SQL NULL). */
+export interface D1WriteBody {
+  op: D1WriteOp;
+  table: string;
+  key?: Record<string, string | null>;
+  values?: Record<string, string | null>;
+}
+
+/** `POST .../data/d1/{database}/delete-rows` body: up to one page of keys. */
+export interface D1DeleteRowsBody {
+  table: string;
+  keys: Record<string, string | null>[];
+}
+
+/** `POST .../data/d1/{database}/query` body: one SQL statement. */
+export interface D1QueryBody {
+  sql: string;
+  maxRows?: number | null;
+}
+
+/** One raw statement's capped rows. `truncated` means the cap cut the tail. */
+export interface RawQueryResult {
+  columns: string[];
+  rows: (string | null)[][];
+  truncated: boolean;
+}
+
+/** One curated D1 write or R2 delete-many outcome. */
+export interface MutationResult {
+  ok: boolean;
+  deleted: number;
+}
+
+/** One Durable Object instance: `preview` is the app's own `?read=1` JSON. */
+export interface DoInstance {
+  id: string;
+  scope: string;
+  preview?: string | null;
+}
+
+/** `GET .../data/do/{class}`: read-only inspection, capped before probing. */
+export interface DoInspect {
+  className: string;
+  instances: DoInstance[];
+  truncated: boolean;
+}
+
+/** One R2 folder: `prefix` is the key prefix including its trailing `/`. */
+export interface R2Folder {
+  name: string;
+  prefix: string;
+}
+
+/** One R2 object row. */
+export interface R2Object {
+  key: string;
+  name: string;
+  size: number;
+  lastModified: string;
+  contentType?: string | null;
+  etag?: string | null;
+}
+
+/** `GET .../data/r2/{bucket}`: one folder page (`nextCursor` ends the pages). */
+export interface R2Preview {
+  appId: string;
+  appSlug: string;
+  bucket: string;
+  prefix: string;
+  folders: R2Folder[];
+  objects: R2Object[];
+  nextCursor?: string | null;
+}
+
+/** `GET .../data/r2/{bucket}/object`: bounded text preview of one object. */
+export interface R2File {
+  key: string;
+  size: number;
+  truncated: boolean;
+  contentType?: string | null;
+  /** UTF-8 body up to the preview cap; `null` for binary objects. */
+  text?: string | null;
+}
+
+/** `POST .../data/r2/{bucket}/delete` body: up to 100 keys in one call. */
+export interface R2DeleteManyBody {
+  keys: string[];
+}
+
+/** `PUT .../data/r2/{bucket}/object` outcome. */
+export interface UploadResult {
+  ok: boolean;
+  key: string;
+  bytes: number;
 }
 
 /** The app's limit overrides (`null` = platform default). */
