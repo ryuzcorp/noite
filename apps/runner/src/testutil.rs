@@ -333,6 +333,33 @@ pub async fn spawn_stateful_s3_stub() -> (
                             store.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
                             ("204 No Content", String::new())
                         }
+                        // Batch delete (`DeleteObjects ?delete`, what the
+                        // prefix wipes use): every `<Key>` in the body is
+                        // removed and echoed in the `DeleteResult` the S3
+                        // client parses.
+                        "POST" if query.contains("delete") => {
+                            let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut deleted = String::new();
+                            let mut rest = body.as_str();
+                            while let Some(start) = rest.find("<Key>") {
+                                let after = &rest[start + "<Key>".len()..];
+                                let Some(end) = after.find("</Key>") else {
+                                    break;
+                                };
+                                let key = &after[..end];
+                                store.remove(key);
+                                deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                                rest = &after[end + "</Key>".len()..];
+                            }
+                            (
+                                "200 OK",
+                                format!(
+                                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                     <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                                     {deleted}</DeleteResult>"
+                                ),
+                            )
+                        }
                         _ => ("400 Bad Request", String::new()),
                     }
                 };
