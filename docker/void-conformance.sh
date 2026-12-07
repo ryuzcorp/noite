@@ -269,6 +269,45 @@ curl -s "$RUNNER/projects/$APP_ID/secrets" -H "Authorization: Bearer $APPROVE_TO
 curl -s -X DELETE "$RUNNER/projects/$APP_ID/secrets/$SECRET_NAME" \
   -H "Authorization: Bearer $APPROVE_TOKEN" | grep -q '"ok":true' && echo "delete: ok"
 
+log "8b. remote data plane (slice B: db --remote, requests, logs --deployment)"
+# Out-of-band D1 over the same apply path the deploy uses, plus the
+# requests feed and per-attempt log attribution. All stock-CLI driven.
+# The template's db/migrations holds the deploy-time files; the probe file
+# below is self-contained (its own table) and is verified end to end.
+MIGDIR="$WORK/$APP/db/migrations"
+[ -d "$MIGDIR" ] || { echo "FAIL: no db/migrations in template"; exit 1; }
+"$VOID_BIN" db status --remote 2>&1 | tail -3
+"$VOID_BIN" db status --remote 2>&1 | grep -q "up to date" && echo "status up to date: ok"
+NEXT=$(python3 -c "
+import os, re
+names = sorted(f for f in os.listdir('$MIGDIR') if re.match(r'^\d{4}_', f) and f.endswith('.sql'))
+last = int(names[-1].split('_')[0]) if names else 0
+print(f'{last+1:04d}_void_conformance.sql')")
+printf 'CREATE TABLE IF NOT EXISTS void_conformance (id INTEGER PRIMARY KEY, note TEXT);\n' > "$MIGDIR/$NEXT"
+echo "probe migration: $NEXT"
+"$VOID_BIN" db migrate --remote 2>&1 | tail -3
+"$VOID_BIN" db status --remote 2>&1 | grep -q "up to date" && echo "migrate applied: ok"
+"$VOID_BIN" db execute --remote "INSERT INTO void_conformance (note) VALUES ('slice-b')" 2>&1 | tail -2
+"$VOID_BIN" db execute --remote --json "SELECT note FROM void_conformance" 2>&1 | grep -q "slice-b" \
+  && echo "execute write+read: ok"
+# Requests: step 5 traffic must be visible; the 2xx filter must keep it; the
+# 5xx filter exits 0 either way (edge-generated 5xx are included when any
+# exist, an empty class is not an error).
+"$VOID_BIN" project requests --range 1h 2>&1 | tail -4
+"$VOID_BIN" project requests --range 1h 2>&1 | grep -q "request" && echo "requests visible: ok"
+"$VOID_BIN" project requests --range 1h --status 2xx 2>&1 | grep -q "request" && echo "requests 2xx: ok"
+"$VOID_BIN" project requests --range 1h --status 5xx 2>&1 | tail -2
+# Logs scoped to one deployment: the first deployment's window holds the
+# deploy traffic, and an unknown id reads as empty (never an error).
+ACTIVE=$(curl -s "$RUNNER/projects/$APP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+print(json.load(sys.stdin)['activeDeploymentId'])")
+"$VOID_BIN" project logs --deployment "$ACTIVE" 2>&1 | tail -3
+"$VOID_BIN" project logs --deployment 00000000-0000-0000-0000-000000000000 2>&1 | grep -q "No logs found" \
+  && echo "logs unknown deployment empty: ok"
+rm -f "$MIGDIR/$NEXT"
+
+
 log "9. project token + CI path (fresh home, env credentials)"
 # CI credentials live only inside this subshell: nothing persists in the
 # environment past this step (a stale VOID_TOKEN would shadow the human
