@@ -41,6 +41,7 @@ const APP = { id: "app-1", slug: "app-one" };
 const ENVIRONMENT = {
   appId: "app-1",
   appSlug: "app-one",
+  gitRef: "refs/heads/feat-x",
   id: "env-1",
   label: "feat-x",
 };
@@ -282,6 +283,26 @@ describe("GET /api/env-auth", () => {
 
     expect(response.headers.get("location")).toBe(
       "http://feat-x.app-one.noite.localhost:9080/__noite/auth?token=tok&return=%2F"
+    );
+  });
+
+  test("sends a flat-host visitor back to the flat host", async () => {
+    signIn("u-view");
+    await grantCollaborator(APP.id, "u-view", "view");
+
+    // The runner hashes `app-1 + "\n" + refs/heads/feat-x` to 2624a5c0; a
+    // visitor gated on the flat host must land back on it (Cloudflare
+    // Universal SSL covers only the single-label host).
+    const flat = "app-one-p-2624a5c0.noite.localhost:9080";
+    const flatReturn = encodeURIComponent(`http://${flat}/files/a.ts?line=3`);
+
+    const response = await call(`?env=env-1&app=app-1&return=${flatReturn}`, {
+      "x-forwarded-host": "noite.localhost:9080",
+    });
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(
+      `http://${flat}/__noite/auth?token=tok&return=%2Ffiles%2Fa.ts%3Fline%3D3`
     );
   });
 

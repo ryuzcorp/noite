@@ -842,10 +842,9 @@ mod tests {
         let first = first.expect("first create");
         let second = second.expect("second create");
         assert_eq!(first.id, second.id, "one environment row");
-        let count =
-            crate::db::count_environments_for_app(&harness.state.pool, &app.id)
-                .await
-                .expect("count");
+        let count = crate::db::count_environments_for_app(&harness.state.pool, &app.id)
+            .await
+            .expect("count");
         assert_eq!(count, 1, "concurrent creates share one row");
         harness.finish().await;
     }
@@ -855,8 +854,7 @@ mod tests {
     /// rows can 409.
     #[tokio::test]
     async fn recreate_at_the_cap_still_reports_the_tip() {
-        let harness =
-            Harness::with_config(|cfg| cfg.max_environments_per_app = 1).await;
+        let harness = Harness::with_config(|cfg| cfg.max_environments_per_app = 1).await;
         let app = harness.seed_app("prev-cap").await;
         seed_branch(&harness, &app.slug, "feat").await;
         seed_branch(&harness, &app.slug, "other").await;

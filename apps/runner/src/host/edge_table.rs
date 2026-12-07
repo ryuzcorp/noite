@@ -417,8 +417,22 @@ pub fn build_table(
                 };
                 let ctx = AppRoutes { cfg, app, limits };
                 let route = fleet_route(&ctx, kind, up, rewrite, asleep, gated);
-                insert_env_route(&mut exact, &platform, &reserved, host, route.clone(), "environment");
-                insert_env_route(&mut exact, &platform, &reserved, flat, route, "environment-flat");
+                insert_env_route(
+                    &mut exact,
+                    &platform,
+                    &reserved,
+                    host,
+                    route.clone(),
+                    "environment",
+                );
+                insert_env_route(
+                    &mut exact,
+                    &platform,
+                    &reserved,
+                    flat,
+                    route,
+                    "environment-flat",
+                );
             } else {
                 let ctx = AppRoutes { cfg, app, limits };
                 insert_env_route(
@@ -1063,7 +1077,13 @@ mod tests {
             .strip_suffix(&format!(".{base}"))
             .expect("flat host under the base");
         let hijack = test_app(hijack_slug);
-        let t = build_table(&cfg, &[victim.clone(), hijack], &[], &[], &[env.clone()]);
+        let t = build_table(
+            &cfg,
+            &[victim.clone(), hijack],
+            &[],
+            &[],
+            std::slice::from_ref(&env),
+        );
         let route = t.exact.get(&flat).expect("host stays routed");
         assert_eq!(
             route.kind,

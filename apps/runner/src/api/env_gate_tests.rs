@@ -434,9 +434,13 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     // admits the request.
     let resp = gate(state, caddy_headers(&flat, "/dash?tab=1")).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
-    let target = location(&resp);
-    assert!(target.contains(&env.id), "{target}");
-    assert!(target.contains(&flat), "{target}");
+    assert_eq!(
+        location(&resp),
+        format!(
+            "//localhost/api/env-auth?env={}&app={}&return=http%3A%2F%2F{flat}%2Fdash%3Ftab%3D1",
+            env.id, app.id
+        )
+    );
     let mut headers = caddy_headers(&flat, "/dash");
     headers.insert(
         "cookie",
@@ -470,9 +474,9 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     headers.insert("cookie", cookie_header(&value));
     assert_eq!(gate(state, headers).await.status(), StatusCode::OK);
 
-    // The runner-owned preview-auth bounces a valid grant to the flat host's
-    // hand-back. A forged token, or a token for another environment, is a
-    // 404 that never names a host.
+    // The runner-owned preview-auth bounces a valid grant to either of the
+    // environment's own hosts (flat or legacy). A forged token, or a token
+    // for another environment, is a 404 that never names a host.
     let bounce = |host: &str, token: &str| {
         let router = harness.router.clone();
         let uri = format!("/v2/preview-auth?host={host}&token={token}&ret=%2Fdash");
@@ -493,6 +497,12 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     assert_eq!(
         location(&resp),
         format!("http://{flat}/__noite/auth?token={token}&return=%2Fdash")
+    );
+    let resp = bounce(ENV_HOST, &token).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        location(&resp),
+        format!("http://{ENV_HOST}/__noite/auth?token={token}&return=%2Fdash")
     );
     assert_eq!(
         bounce(&flat, "garbage").await.status(),

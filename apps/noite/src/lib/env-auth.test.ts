@@ -2,8 +2,12 @@ import { describe, expect, test } from "bun:test";
 
 import {
   environmentHost,
+  environmentHostForReturn,
   environmentReturnPath,
   envAuthLocation,
+  flatPreviewHost,
+  previewHash8,
+  previewSlugPrefix,
   sameOriginPath,
 } from "./env-auth";
 
@@ -81,5 +85,79 @@ describe("envAuthLocation", () => {
     ).toBe(
       "http://feat-x.app-one.noite.localhost:9080/__noite/auth?token=a%20b&return=%2Fx%3Fy%3D1"
     );
+  });
+});
+
+describe("previewSlugPrefix", () => {
+  test("lowercases and collapses separators", () => {
+    expect(previewSlugPrefix("App_One!")).toBe("app-one");
+    expect(previewSlugPrefix("--a--b--")).toBe("a-b");
+  });
+
+  test("falls back to preview when nothing survives", () => {
+    expect(previewSlugPrefix("---")).toBe("preview");
+    expect(previewSlugPrefix("")).toBe("preview");
+  });
+
+  test("truncates to 48 chars without a trailing dash", () => {
+    expect(previewSlugPrefix(`${"a".repeat(60)}-b`)).toBe("a".repeat(48));
+  });
+});
+
+describe("previewHash8", () => {
+  test("hashes project id and source ref like the runner", async () => {
+    // `printf 'app-1\nrefs/heads/feat-x' | sha256sum` starts 2624a5c0.
+    await expect(previewHash8("app-1", "refs/heads/feat-x")).resolves.toBe(
+      "2624a5c0"
+    );
+  });
+});
+
+describe("flatPreviewHost", () => {
+  test("builds the single-label host", () => {
+    expect(flatPreviewHost("app-one", "2624a5c0", "noite.now", "")).toBe(
+      "app-one-p-2624a5c0.noite.now"
+    );
+  });
+
+  test("keeps the dev port", () => {
+    expect(
+      flatPreviewHost("app-one", "2624a5c0", "noite.localhost", "9080")
+    ).toBe("app-one-p-2624a5c0.noite.localhost:9080");
+  });
+});
+
+describe("environmentHostForReturn", () => {
+  const legacy = "feat-x.app-one.noite.localhost:9080";
+  const flat = "app-one-p-2624a5c0.noite.localhost:9080";
+
+  test("keeps a flat-host visitor on the flat host", () => {
+    expect(
+      environmentHostForReturn(`http://${flat}/dash?tab=1`, legacy, flat)
+    ).toBe(flat);
+  });
+
+  test("matches the flat host case-insensitively", () => {
+    expect(
+      environmentHostForReturn(
+        `http://${flat.toUpperCase()}/dash`,
+        legacy,
+        flat
+      )
+    ).toBe(flat);
+  });
+
+  test("keeps a legacy-host visitor on the legacy host", () => {
+    expect(
+      environmentHostForReturn(`http://${legacy}/dash`, legacy, flat)
+    ).toBe(legacy);
+  });
+
+  test("falls back to legacy for another host or garbage (open-redirect guard)", () => {
+    expect(
+      environmentHostForReturn("https://evil.example/steal", legacy, flat)
+    ).toBe(legacy);
+    expect(environmentHostForReturn("not a url", legacy, flat)).toBe(legacy);
+    expect(environmentHostForReturn("", legacy, flat)).toBe(legacy);
   });
 });

@@ -57,6 +57,9 @@ pub fn slug_ok(cfg: &Config, slug: &str) -> bool {
     // The retired pod-origin namespace (`pod-<uuid>`): browsers may still hold
     // a certificate and origin storage for the host whose app had that id, so
     // no tenant may claim it. Other `pod-` names were never pod hosts.
+    if crate::host::edge::retired_pod_label(slug) {
+        return false;
+    }
     // Flat preview hostnames (`<prefix>-p-<hash8>`, SPEC-V2 §5.3) resolve by
     // exact lookup in the edge table: a tenant slug of that shape would let
     // its app take over another project's preview host whenever the 32-bit
@@ -178,10 +181,7 @@ mod tests {
             "a-very-long-prefix-p-abcdef01",
         ] {
             assert!(is_flat_preview_slug(bad), "shape {bad}");
-            assert!(
-                !slug_ok(&config_for_tests(), bad),
-                "should refuse {bad}"
-            );
+            assert!(!slug_ok(&config_for_tests(), bad), "should refuse {bad}");
         }
         // Near-misses stay claimable (and the shape check is not the
         // grammar): a short tail, a 9-hex tail, no `-p-` seam, or an empty

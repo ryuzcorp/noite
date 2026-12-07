@@ -482,7 +482,6 @@ impl Drop for QuarantineGuard {
 /// the quarantine dir on return or on drop, and the boot sweep clears
 /// leftovers from a kill. Any failure — a missing pack, corrupt objects, an
 /// unknown revision — refuses: fail closed, never open.
-
 async fn ff_updates_allowed(
     bare: &Path,
     updates: &[(&str, &str, &str)],
@@ -2655,11 +2654,7 @@ mod tests {
         use std::io::{Read, Write};
         let mut out = std::io::BufWriter::new(out);
         let mut rand = std::io::BufReader::new(rand);
-        std::io::copy(
-            &mut rand.by_ref().take(64 * 1024 * 1024),
-            &mut out,
-        )
-        .expect("fill");
+        std::io::copy(&mut rand.by_ref().take(64 * 1024 * 1024), &mut out).expect("fill");
         out.flush().expect("flush");
         drop(out);
         git_in(&work, &["add", "big.bin"]).await;

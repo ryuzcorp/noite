@@ -2,15 +2,19 @@
 //! members-only environment needs a grant. It resolves the viewer's session
 //! and `view` role here (the runner has no session), mints the short-lived
 //! grant through `environments.grant`, and sends the browser on to the
-//! environment's own `/__noite/auth` — the host rebuilt from the environment's
-//! label, the app's slug and the base, never from the `return` parameter.
+//! environment's own `/__noite/auth` — the host rebuilt from the runner's own
+//! environment row (legacy or flat, selected by the `return` host), never
+//! from the `return` parameter itself.
 
 import { requireAppRole } from "../../lib/collaborators";
 import { ensureDb } from "../../lib/db";
 import {
   environmentHost,
+  environmentHostForReturn,
   environmentReturnPath,
   envAuthLocation,
+  flatPreviewHost,
+  previewHash8,
   sameOriginPath,
 } from "../../lib/env-auth";
 import { isLocalhostDomain } from "../../lib/local-host";
@@ -72,16 +76,20 @@ const forwardedPort = (host: string): string => {
   return /^\d+$/u.test(port) ? port : "";
 };
 
-/** The environment's own origin for this request: the base follows the page
- * onto a `CONTROL_EXTRA_HOSTS` entry, and the dev port is kept on a localhost
- * base. Never read from `return`. */
-const envOriginFor = (
+/** The environment's own hosts for this request, under the base the page's
+ * host implies: the legacy two-level host and the flat single-label host.
+ * The base follows the page onto a `CONTROL_EXTRA_HOSTS` entry, and the dev
+ * port is kept on a localhost base. Never read from `return`: the flat hash
+ * comes from the runner's own environment row. */
+const envHostsFor = async (
   url: URL,
   forwarded: string,
   env: KitEnv,
   slug: string,
-  label: string
-) => {
+  label: string,
+  appId: string,
+  gitRef: string
+): Promise<{ flatHost: string; legacyHost: string; localhost: boolean }> => {
   const base = previewBase(
     forwarded || url.host,
     env.BASE_DOMAIN ?? "localhost",
@@ -90,9 +98,16 @@ const envOriginFor = (
 
   const localhost = isLocalhostDomain(base);
   const port = localhost ? forwardedPort(forwarded) || url.port : "";
-  const host = environmentHost(label, slug, base, port);
+  const legacyHost = environmentHost(label, slug, base, port);
 
-  return { host, origin: `${localhost ? "http" : "https"}://${host}` };
+  const flatHost = flatPreviewHost(
+    slug,
+    await previewHash8(appId, gitRef),
+    base,
+    port
+  );
+
+  return { flatHost, legacyHost, localhost };
 };
 
 /** A signed-out viewer goes back to this exact hand-off after signing in. */
@@ -106,17 +121,18 @@ const loginRedirect = (url: URL): Response => redirect(loginPath(url));
 
 /** Resolve the environment the hand-off names, or the refusal to answer with.
  * The caller's role is resolved before this and passed through to the
- * runner, which enforces it again. */
+ * runner, which enforces it again. The ref travels too: the flat hostname
+ * hashes it, so the control UI cannot rebuild the flat host without it. */
 const resolveEnvironment = async (
   appId: string,
   envId: string,
   role: string
-): Promise<{ label: string } | Response> => {
-  let label: string | undefined;
+): Promise<{ gitRef: string; label: string } | Response> => {
+  let found: { gitRef: string; label: string } | undefined;
 
   try {
     const list = await runnerEnvironmentsList(appId, role);
-    label = list.find((row) => row.id === envId)?.label;
+    found = list.find((row) => row.id === envId);
   } catch {
     return noticePage(
       502,
@@ -125,7 +141,7 @@ const resolveEnvironment = async (
     );
   }
 
-  if (!label) {
+  if (!found) {
     return noticePage(
       404,
       "This preview expired or was deleted",
@@ -133,7 +149,7 @@ const resolveEnvironment = async (
     );
   }
 
-  return { label };
+  return { gitRef: found.gitRef, label: found.label };
 };
 
 export const handleEnvAuth: RouteHandler = async (request, env) => {
@@ -197,18 +213,23 @@ export const handleEnvAuth: RouteHandler = async (request, env) => {
 
   const forwarded = request.headers.get("x-forwarded-host") ?? "";
 
-  const { host, origin } = envOriginFor(
+  const { flatHost, legacyHost, localhost } = await envHostsFor(
     url,
     forwarded,
     env,
     grant.app.slug,
-    resolved.label
+    resolved.label,
+    appId,
+    resolved.gitRef
   );
 
-  const returnPath = environmentReturnPath(
-    url.searchParams.get("return") ?? "",
-    host
-  );
+  // A flat-host visitor lands back on the flat host: the `return` host only
+  // selects between the two rebuilt hosts, so it can never steer the browser
+  // elsewhere (and a legacy return keeps the legacy host).
+  const rawReturn = url.searchParams.get("return") ?? "";
+  const host = environmentHostForReturn(rawReturn, legacyHost, flatHost);
+  const returnPath = environmentReturnPath(rawReturn, host);
+  const origin = `${localhost ? "http" : "https"}://${host}`;
 
   const { token } = await runnerEnvironmentGrant(appId, envId, user.id);
 
