@@ -11,7 +11,7 @@ import { describe, expect, test } from "bun:test";
 
 const snapshotUrl = new URL("../../../runner/openapi/v2.json", import.meta.url);
 const snapshot = (await Bun.file(snapshotUrl).json()) as {
-  paths: Record<string, Record<string, { security?: Array<Record<string, string[]>> }>>;
+  paths: Record<string, Record<string, PathOperation>>;
   components: {
     schemas: Record<
       string,
@@ -20,7 +20,12 @@ const snapshot = (await Bun.file(snapshotUrl).json()) as {
   };
 };
 
-function pathItem(path: string): Record<string, { security?: Array<Record<string, string[]>> }> {
+interface PathOperation {
+  security?: Array<Record<string, string[]>>;
+  parameters?: Array<{ name: string; in: string }>;
+}
+
+function pathItem(path: string): Record<string, PathOperation> {
   const item = snapshot.paths[path];
   if (item === undefined) {
     throw new Error(`OpenAPI snapshot is missing route ${path}`);
@@ -38,6 +43,17 @@ function schemaProperties(name: string): Record<string, unknown> {
 
 function expectMethod(path: string, method: "get" | "post" | "patch" | "put" | "delete"): void {
   expect(pathItem(path)[method], `${method.toUpperCase()} ${path}`).toBeDefined();
+}
+
+/** The dashboard builds these as `?name=` pairs: a runner that reads them
+ * from the path would never see them. */
+function expectQueryParams(path: string, method: string, names: readonly string[]): void {
+  const params = pathItem(path)[method]?.parameters ?? [];
+  for (const name of names) {
+    const param = params.find((entry) => entry.name === name);
+    expect(param, `${method.toUpperCase()} ${path} ?${name}`).toBeDefined();
+    expect(param?.in).toBe("query");
+  }
 }
 
 function expectFields(schema: string, fields: readonly string[]): void {
@@ -153,11 +169,14 @@ describe("routes the dashboard calls", () => {
     expectMethod("/v2/projects/{project_id}/data/d1/{database}/write", "post");
     expectMethod("/v2/projects/{project_id}/data/d1/{database}/delete-rows", "post");
     expectMethod("/v2/projects/{project_id}/data/d1/{database}/query", "post");
+    expectQueryParams("/v2/projects/{project_id}/data/d1", "get", ["target"]);
   });
 
   test("data DO: classes and read-only inspection", () => {
     expectMethod("/v2/projects/{project_id}/data/do", "get");
     expectMethod("/v2/projects/{project_id}/data/do/{class}", "get");
+    expectQueryParams("/v2/projects/{project_id}/data/do", "get", ["target"]);
+    expectQueryParams("/v2/projects/{project_id}/data/do/{class}", "get", ["target"]);
   });
 
   test("data R2: buckets, listing, preview, download, upload, deletes", () => {
@@ -168,6 +187,20 @@ describe("routes the dashboard calls", () => {
     expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object", "delete");
     expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/object/raw", "get");
     expectMethod("/v2/projects/{project_id}/data/r2/{bucket}/delete", "post");
+    expectQueryParams("/v2/projects/{project_id}/data/r2/{bucket}", "get", [
+      "prefix",
+      "cursor",
+      "limit",
+      "target",
+    ]);
+    expectQueryParams("/v2/projects/{project_id}/data/r2/{bucket}/object", "get", [
+      "key",
+      "target",
+    ]);
+    expectQueryParams("/v2/projects/{project_id}/data/r2/{bucket}/object/raw", "get", [
+      "key",
+      "target",
+    ]);
   });
 });
 
@@ -228,7 +261,7 @@ describe("schemas the dashboard reads", () => {
     expectFields("D1ForeignKey", ["from", "table", "to"]);
     expectFields("D1Index", ["name", "unique", "columns"]);
     expectFields("D1Rows", ["table", "columns", "rows", "total", "page", "pageSize"]);
-    expectFields("D1RowsBody", ["page", "page_size", "sort", "filters", "search"]);
+    expectFields("D1RowsBody", ["page", "pageSize", "sort", "filters", "search"]);
     expectFields("D1Filter", ["column", "op", "value"]);
     expectFields("D1Sort", ["column", "desc"]);
     expectFields("D1WriteBody", ["op", "table", "key", "values"]);

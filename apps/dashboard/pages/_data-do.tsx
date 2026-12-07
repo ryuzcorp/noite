@@ -42,6 +42,8 @@ interface Failure {
   message: string;
   status: number;
   scope: string;
+  /** Only transport failures carry this; local failures leave it unset. */
+  retryAfterMs?: number | null;
 }
 
 export function DoPanel({ runnerUrl, projectId }: { runnerUrl: string; projectId: string }) {
@@ -61,8 +63,15 @@ export function DoPanel({ runnerUrl, projectId }: { runnerUrl: string; projectId
             message: error.message,
             scope: "project:data:read",
             status: error.status,
+            retryAfterMs: error.retryAfterMs,
           }
-        : { code: "error", message: String(error), scope: "project:data:read", status: 0 },
+        : {
+            code: "error",
+            message: String(error),
+            scope: "project:data:read",
+            status: 0,
+            retryAfterMs: null,
+          },
     );
   }
 
@@ -159,6 +168,7 @@ export function DoPanel({ runnerUrl, projectId }: { runnerUrl: string; projectId
                 code={failureSnapshot.code}
                 message={failureSnapshot.message}
                 scope={failureSnapshot.scope}
+                retryAfterMs={failureSnapshot.retryAfterMs}
               />
             )}
             {current === null ? null : (

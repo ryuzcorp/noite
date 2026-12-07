@@ -359,3 +359,31 @@ test("a failed domain verify keeps its typed code and TXT hint", async () => {
     expect(error.message).toContain("_noite-challenge.example.com");
   }
 });
+
+test("a 503 shed-load error carries the Retry-After delay", async () => {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ code: "transfer_busy", message: "lane full, retry" }), {
+      headers: { "content-type": "application/json", "retry-after": "5" },
+      status: 503,
+    })) as unknown as typeof fetch;
+  pair();
+  const error = await listDatabases("https://runner.example", "p1").catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(RunnerError);
+  if (error instanceof RunnerError) {
+    expect(error.status).toBe(503);
+    expect(error.code).toBe("transfer_busy");
+    expect(error.retryAfterMs).toBe(5000);
+  }
+});
+
+test("an error without Retry-After leaves the delay empty", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextStatus = 403;
+  nextBody = { code: "forbidden", message: "nope" };
+  const error = await listDatabases("https://runner.example", "p1").catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(RunnerError);
+  if (error instanceof RunnerError) {
+    expect(error.retryAfterMs).toBe(null);
+  }
+});

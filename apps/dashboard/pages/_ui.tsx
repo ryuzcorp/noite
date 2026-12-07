@@ -162,21 +162,37 @@ export function NeedsScope({
   );
 }
 
-/** A data-route failure rendered with its scope: `preview_data_shared`
- * gets the production-only notice with the runner's message (the grant or
- * the addressed row is not production-provable), every other 403 names the
- * data scope to pair with, and anything else keeps its code. */
+/** A data-route failure rendered with its scope: 503 `transfer_busy` /
+ * `mutation_busy` is a shed-load retryable (the runner sends `Retry-After`),
+ * `preview_data_shared` gets the production-only notice with the runner's
+ * message (the grant or the addressed row is not production-provable),
+ * every other 403 names the data scope to pair with, and anything else
+ * keeps its code. */
 export function DataDenied({
   status,
   code,
   message,
   scope,
+  retryAfterMs,
 }: {
   status: number;
   code: string;
   message: string;
   scope: string;
+  retryAfterMs?: number | null;
 }) {
+  if (status === 503 && (code === "transfer_busy" || code === "mutation_busy")) {
+    const seconds =
+      retryAfterMs === null || retryAfterMs === undefined ? null : Math.ceil(retryAfterMs / 1000);
+    return (
+      <Note title="Runner busy — retryable">
+        {message}{" "}
+        {seconds === null
+          ? "The runner is shedding load; wait a moment and retry."
+          : `The runner is shedding load; retry in about ${seconds} second${seconds === 1 ? "" : "s"}.`}
+      </Note>
+    );
+  }
   if (status === 403 && code === "preview_data_shared") {
     return (
       <Note title="Production data only">

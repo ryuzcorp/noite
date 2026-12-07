@@ -85,6 +85,8 @@ interface Failure {
   message: string;
   status: number;
   scope: string;
+  /** Only transport failures carry this; local failures leave it unset. */
+  retryAfterMs?: number | null;
 }
 
 interface Draft {
@@ -137,8 +139,14 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
   function fail(scope: string, error: unknown): void {
     failure.set(
       error instanceof RunnerError
-        ? { code: error.code, message: error.message, scope, status: error.status }
-        : { code: "error", message: String(error), scope, status: 0 },
+        ? {
+            code: error.code,
+            message: error.message,
+            scope,
+            status: error.status,
+            retryAfterMs: error.retryAfterMs,
+          }
+        : { code: "error", message: String(error), scope, status: 0, retryAfterMs: null },
     );
   }
 
@@ -487,6 +495,7 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
                 code={failureSnapshot.code}
                 message={failureSnapshot.message}
                 scope={failureSnapshot.scope}
+                retryAfterMs={failureSnapshot.retryAfterMs}
               />
             )}
             {currentSchema === null ? null : (

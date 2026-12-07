@@ -126,16 +126,37 @@ export function normalizeApiBase(raw: string): string {
 export class RunnerError extends Error {
   readonly code: string;
   readonly status: number;
-  constructor(status: number, code: string, message: string) {
+  /** Milliseconds from the `Retry-After` response header, if the runner sent one. */
+  readonly retryAfterMs: number | null;
+  constructor(status: number, code: string, message: string, retryAfterMs: number | null = null) {
     super(message);
     this.name = "RunnerError";
     this.code = code;
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+/** The runner sheds load with 503 + `Retry-After: <seconds>` (data
+ * `transfer_busy`/`mutation_busy`); an HTTP date answers the same way. */
+export function retryAfterMs(header: string | null): number | null {
+  if (header === null || header.trim() === "") {
+    return null;
+  }
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) {
+    return Math.max(0, Math.floor(seconds * 1000));
+  }
+  const at = Date.parse(header);
+  if (!Number.isNaN(at)) {
+    return Math.max(0, at - Date.now());
+  }
+  return null;
 }
 
 async function readError(res: Response): Promise<RunnerError> {
   const text = await res.text().catch(() => "");
+  const retryMs = retryAfterMs(res.headers.get("retry-after"));
   try {
     const body = JSON.parse(text) as Partial<RunnerErrorBody & OAuthError>;
     if (typeof body.error === "string") {
@@ -144,15 +165,16 @@ async function readError(res: Response): Promise<RunnerError> {
         res.status,
         body.error,
         typeof body.error_description === "string" ? body.error_description : body.error,
+        retryMs,
       );
     }
     if (typeof body.code === "string" && typeof body.message === "string") {
-      return new RunnerError(res.status, body.code, body.message);
+      return new RunnerError(res.status, body.code, body.message, retryMs);
     }
   } catch {
     // Falls through to the generic mapping below.
   }
-  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`);
+  return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retryMs);
 }
 
 interface CallOptions {

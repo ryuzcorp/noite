@@ -51,3 +51,38 @@ test("a data 403 without the shared-storage code names the scope", async () => {
   expect(html).toContain("Needs scope");
   expect(html).toContain("project:data:write");
 });
+
+test("a shed-load 503 renders the retryable notice with its delay", async () => {
+  const html = await renderHtml(
+    () => (
+      <DataDenied
+        status={503}
+        code="transfer_busy"
+        message="lane full"
+        scope="project:data:read"
+        retryAfterMs={5000}
+      />
+    ),
+    { markers: false, snapshot: false },
+  );
+  expect(html).toContain("Runner busy");
+  expect(html).toContain("lane full");
+  expect(html).toContain("5 seconds");
+  expect(html).not.toContain("Needs scope");
+});
+
+test("a mutation-lane 503 without a delay still renders retryable", async () => {
+  const html = await renderHtml(
+    () => (
+      <DataDenied
+        status={503}
+        code="mutation_busy"
+        message="lane full"
+        scope="project:data:write"
+      />
+    ),
+    { markers: false, snapshot: false },
+  );
+  expect(html).toContain("Runner busy");
+  expect(html).toContain("wait a moment and retry");
+});
