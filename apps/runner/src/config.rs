@@ -1473,6 +1473,15 @@ pub struct Config {
     /// Pre-activation canary probe timeout in seconds
     /// (`RUNNER_DEPLOY_PROBE_TIMEOUT_S`, 30).
     pub deploy_probe_timeout_s: u64,
+    /// How long a queued deploy or resume waits for its tip bundle before
+    /// the driver closes it as failed (`RUNNER_MISSING_BUNDLE_GRACE_S`,
+    /// 900): reconcile and trigger paths queue the row before the mirror
+    /// push lays the bundle, so a missing bundle on a healthy listing only
+    /// fails the attempt once the row is older than this grace. A store
+    /// outage never counts toward the grace — an unreadable listing always
+    /// retries. Rollbacks skip the grace (their SHA is historical and the
+    /// bundle can never land). Zero closes on the first tick past queueing.
+    pub missing_bundle_grace_s: u64,
     /// Malformed numeric env values seen by `from_env` (var, value and
     /// expected form per entry). `validate` refuses the boot with all of
     /// them at once; empty for configs built any other way.
@@ -1875,6 +1884,12 @@ impl Config {
             deploy_probe_timeout_s: env_num(
                 "RUNNER_DEPLOY_PROBE_TIMEOUT_S",
                 30,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
+            missing_bundle_grace_s: env_num(
+                "RUNNER_MISSING_BUNDLE_GRACE_S",
+                900,
                 "a non-negative integer",
                 &mut env_problems,
             ),
@@ -2383,6 +2398,7 @@ pub(crate) fn config_for_tests() -> Config {
         farol_sandbox: FarolSandboxPolicy::default(),
         deploy_probe_path: "/".into(),
         deploy_probe_timeout_s: 30,
+        missing_bundle_grace_s: 900,
         env_problems: Vec::new(),
     }
 }
@@ -2889,6 +2905,7 @@ mod tests {
             assert_eq!(cfg.wake_timeout_s, 120);
             assert_eq!(cfg.deploy_probe_path, "/");
             assert_eq!(cfg.deploy_probe_timeout_s, 30);
+            assert_eq!(cfg.missing_bundle_grace_s, 900);
             // Derived from the machine, so assert the bands.
             assert!((64..=512).contains(&cfg.fleet_local_cache_mb));
             assert!((256..=1024).contains(&cfg.control_memory_mb));

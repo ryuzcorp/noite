@@ -250,10 +250,11 @@ async fn authorize(
     Ok(Authed { app })
 }
 
-/// Test-only mirror locator: the canonical push-mirror path the WAL manages
-/// (`Wal::mirror_path`). Production goes through the WAL; tests seed bare
-/// mirrors at this path directly.
-#[cfg(test)]
+/// Canonical push-mirror path (`Wal::mirror_path`): `<work>/git-http/<slug>.git`,
+/// holding the real pushed refs. Writers go through the WAL under the slug
+/// lock; lock-free readers (the deploy driver's ancestry probe) may read refs
+/// directly — a concurrent push only ever shows the previous ref. Tests seed
+/// bare mirrors at this path directly.
 pub fn http_bare(cfg: &Config, slug: &str) -> PathBuf {
     exec::work_root(cfg)
         .join("git-http")

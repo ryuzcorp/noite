@@ -113,6 +113,7 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `RUNNER_TIP_SWEEP_S` | `60` | Fallback S3 tip sweep per app; covers out-of-band bundle writes | runner-owned |
 | `RUNNER_DEPLOY_PROBE_PATH` | `/` | Pre-activation canary: after staging, the deploy asks the staged generation for `HEAD <path>` through `cello invoke` before the one activate serves it; an answer below 500 moves the pointer, anything else fails the deploy with the old generation still serving. Empty disables the probe (a Cello without `invoke`) | runner-owned |
 | `RUNNER_DEPLOY_PROBE_TIMEOUT_S` | `30` | Seconds the canary waits for the staged generation | runner-owned |
+| `RUNNER_MISSING_BUNDLE_GRACE_S` | `900` | Seconds a queued deploy/resume waits for its tip bundle before the driver closes it as failed; a store outage never counts toward the grace, rollbacks fail fast immediately | runner-owned |
 | `RUNNER_FLEET_LOG` | `error,cello=warn` | Fleet `RUST_LOG` (runner's own filter stays separate) | worker-passthrough (fleet) |
 
 ## Sleep
