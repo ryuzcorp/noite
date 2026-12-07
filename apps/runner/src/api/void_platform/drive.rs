@@ -76,7 +76,7 @@ pub async fn drive_upload(
     app: crate::models::App,
     validated: Validated,
     asset_manifest: HashMap<String, Value>,
-    modules: Vec<(String, Vec<u8>)>,
+    mut modules: Vec<(String, Vec<u8>)>,
     _staging_id: String,
     entry: String,
     idempotency_key: Option<String>,
@@ -141,36 +141,37 @@ pub async fn drive_upload(
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
     if !validated.deferred_edge.is_empty() {
-        tracing::info!(edge = ?validated.deferred_edge, "void deploy serves edge rules at the Cello asset layer (_redirects/_headers; worker-first narrows to the API/internal list); header rules apply to asset-served responses only, worker-served SSR/API responses excepted");
+        tracing::info!(edge = ?validated.deferred_edge, "void deploy wraps the worker with the generated edge dispatcher (redirects before fetch, headers on every response); run_worker_first forced /**; assetConfig translated into the Cello assets block");
     }
-    // Narrow `run_worker_first` lists need `_redirects`/`_headers` files
-    // in the asset dir (the worker never sees those requests); worker-first
-    // deploys get none (the worker bundle serves the rules itself). A root
-    // `_redirects`/`_headers` upload colliding with a generated file fails
-    // the deploy instead of silently winning or losing.
-    match super::manifest::edge_files(&validated) {
-        Ok(Some(files)) => {
-            for (name, body) in [("redirects", files.redirects), ("headers", files.headers)]
-                .into_iter()
-                .filter_map(|(kind, body)| body.map(|body| (kind, body)))
-            {
-                let staged = if name == "redirects" {
-                    "_redirects"
-                } else {
-                    "_headers"
-                };
-                if assets.iter().any(|(path, _)| path == staged) {
-                    return Err(fail(format!(
-                        "asset {staged:?} collides with the generated edge file; remove it from the upload (its rules already ride in the manifest)"
-                    )));
-                }
-                assets.push((staged.to_string(), body.into_bytes()));
-            }
+    // The edge wrapper (see `edge_wrap`): staged as Cello `main` when the
+    // manifest carries rules the worker bundle does not enforce. An upload
+    // colliding with the wrapper name (or the entry itself naming it) fails
+    // the deploy instead of silently replacing the generated dispatch.
+    let main = if super::edge_wrap::needs_wrapper(&manifest) {
+        if entry == super::edge_wrap::WRAPPER_FILE {
+            return Err(fail(format!(
+                "workerMain {:?} is reserved for the generated edge dispatcher",
+                super::edge_wrap::WRAPPER_FILE
+            )));
         }
-        Ok(None) => {}
-        Err(refusal) => return Err(super::deploy::refusal_response(&refusal)),
-    }
-    let config = super::manifest::cello_config(&app.slug, &validated, &entry);
+        if modules
+            .iter()
+            .any(|(name, _)| name == super::edge_wrap::WRAPPER_FILE)
+        {
+            return Err(fail(format!(
+                "worker module {:?} collides with the generated edge dispatcher; rename it (its rules already ride in the manifest)",
+                super::edge_wrap::WRAPPER_FILE
+            )));
+        }
+        modules.push((
+            super::edge_wrap::WRAPPER_FILE.to_string(),
+            super::edge_wrap::wrapper_source(&entry, &manifest).into_bytes(),
+        ));
+        super::edge_wrap::WRAPPER_FILE.to_string()
+    } else {
+        entry.clone()
+    };
+    let config = super::manifest::cello_config(&app.slug, &validated, &main);
     // A fresh random work directory per deploy: the staging id is client
     // input for uploaded modules, so it must never name the temp tree.
     let work = std::env::temp_dir().join(format!("void-stage-{}", crate::models::new_id()));

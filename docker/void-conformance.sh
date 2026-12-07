@@ -258,8 +258,9 @@ text = open(path).read()
 anchor = "export default defineConfig({"
 assert anchor in text, "void.config.ts has no defineConfig"
 routing = """  routing: {
-    redirects: { "/old-voidc": { to: "/d1check", status: 308 } },
-    headers: { "/favicon.svg": ["x-voidc-edge: slice-c"] },
+    redirects: { "/old-voidc": { to: "/d1check", status: 308 }, "/greet/:name": "/d1check" },
+    rewrites: { "/r-check": "/d1check" },
+    headers: { "/d1check": ["x-voidc-edge-ssr: slice-c"], "/favicon.svg": ["x-voidc-edge: slice-c"] },
   },
 """
 text = text.replace(anchor, anchor + "\n" + routing, 1)
@@ -267,12 +268,14 @@ open(path, "w").write(text)
 print("routing appended")
 PYEOF
 "$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -2
-# 308 + Location, the header on the target, and the target serving.
+# 308 + Location (exact and :param-capture), the rewrite served at its own
+# URL, and headers on the SSR response (wrapper, worker-served) and on an
+# asset response.
 curl -s -o /dev/null -D - "$PROJ_URL/old-voidc" | grep -qi 'location: /d1check' && echo "redirect 308: ok"
-# Header rules ride the `_headers` file: they apply to asset-served
-# responses (worker-served SSR/API responses are a known gap — the stock
-# platform applies them in dispatch, which has no Cello equivalent).
-curl -s -D - -o /dev/null "$PROJ_URL/favicon.svg" | grep -qi 'x-voidc-edge: slice-c' && echo "header rule: ok"
+curl -s -o /dev/null -D - "$PROJ_URL/greet/ada" | grep -qi 'location: /d1check' && echo "redirect param: ok"
+curl -s "$PROJ_URL/r-check" | grep -q 'seed: d1-live' && echo "rewrite serves: ok"
+curl -s -D - -o /dev/null "$PROJ_URL/d1check" | grep -qi 'x-voidc-edge-ssr: slice-c' && echo "header rule ssr: ok"
+curl -s -D - -o /dev/null "$PROJ_URL/favicon.svg" | grep -qi 'x-voidc-edge: slice-c' && echo "header rule asset: ok"
 curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "redirect target serves: ok"
 # alwaysUseHttps:true is refused loudly, never silently dropped.
 HTTPS_CODE=$(curl -s -o "$WORK/https-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \

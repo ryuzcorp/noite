@@ -24,6 +24,7 @@ mod auth;
 mod deploy;
 mod discovery;
 pub(crate) mod drive;
+mod edge_wrap;
 mod events;
 mod logs;
 mod manifest;

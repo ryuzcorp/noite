@@ -970,7 +970,14 @@ pub async fn deploy_handler(
             ),
         );
     }
-    let validated = match validate_manifest(&manifest) {
+    // The public edge enforces HTTPS itself (Caddy automatic HTTPS or
+    // tunnel ingress in front of an https origin): plain-HTTP never reaches
+    // the fleet, so `alwaysUseHttps: true` is safe to accept. Any other
+    // install refuses it instead of shipping a worker upgrade loop.
+    let origin = state.config.public_api_origin();
+    let edge_enforces_https =
+        origin.starts_with("https://") && (state.config.auto_https || state.config.tunnel_ingress);
+    let validated = match validate_manifest(&manifest, edge_enforces_https) {
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),
     };

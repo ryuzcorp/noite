@@ -100,7 +100,15 @@ fn str_array(value: &Value) -> Option<Vec<String>> {
     })
 }
 
-pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
+/// `edge_enforces_https` names a public edge that upgrades HTTP itself
+/// (Caddy automatic HTTPS / tunnel in front of an https origin): with it,
+/// `alwaysUseHttps: true` is accepted and the edge does the upgrade (the
+/// worker's own upgrade never fires on edge-terminated traffic); without it
+/// the manifest is refused instead of shipping a redirect loop.
+pub fn validate_manifest(
+    manifest: &Value,
+    edge_enforces_https: bool,
+) -> Result<Validated, Refusal> {
     let obj = manifest
         .as_object()
         .ok_or_else(|| Refusal::Malformed("manifest is required and must be an object".into()))?;
@@ -211,7 +219,7 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
         }
     }
 
-    validate_edge(obj)?;
+    validate_edge(obj, edge_enforces_https)?;
 
     let mut deferred_edge = Vec::new();
     for key in [
@@ -389,7 +397,10 @@ fn validate_routing_rules(list: &Value, kind: &str) -> Result<(), Refusal> {
 /// upgrade would loop on plain-HTTP serving — so it fails the deploy
 /// instead of shipping an app that redirects to an https the fleet never
 /// serves.
-fn validate_edge(obj: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
+fn validate_edge(
+    obj: &serde_json::Map<String, Value>,
+    edge_enforces_https: bool,
+) -> Result<(), Refusal> {
     let malformed = |detail: &str| Refusal::Malformed(format!("invalid manifest shape: {detail}"));
     for key in [
         "workerMain",
@@ -468,8 +479,8 @@ fn validate_edge(obj: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
                     // `["/**"]` for SSR/page apps, narrower API/internal
                     // lists otherwise, `true` for worker-only static
                     // deploys). Cello takes the same shapes, so it passes
-                    // through in `cello_config`; a narrower list additionally
-                    // needs `_redirects`/`_headers` files (see `edge_files`).
+                    // through in `cello_config` when no wrapper is staged;
+                    // under the wrapper `run_worker_first` is forced `["/**"]`.
                     let ok = value.as_bool().is_some()
                         || value.as_array().is_some_and(|items| {
                             items.len() <= 100
@@ -499,9 +510,9 @@ fn validate_edge(obj: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
         if !https.is_boolean() {
             return Err(malformed("alwaysUseHttps must be a boolean"));
         }
-        if https == &Value::Bool(true) {
+        if https == &Value::Bool(true) && !edge_enforces_https {
             return Err(Refusal::Malformed(
-                "alwaysUseHttps is not supported on this platform (Cello terminates no TLS; the worker's own upgrade would loop on plain-HTTP serving). Terminate TLS in front of the runner or leave it off."
+                "alwaysUseHttps is not supported on this platform (Cello terminates no TLS and this install serves plain HTTP; the worker's own upgrade would loop). Terminate TLS in front of the runner or leave it off."
                     .into(),
             ));
         }
@@ -750,13 +761,13 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
     // was refused in `validate_edge`). `run_worker_first` passes through
     // verbatim — the stock CLI computes it from the app (`["/**"]` for
     // worker-first apps, narrower API/internal lists otherwise, `true` for
-    // worker-only static deploys) and Cello takes the same shapes. When the
-    // list narrows, redirect/header/fallback rules additionally ship as
-    // `_redirects`/`_headers` files (see `edge_files`); under `["/**"]` or
-    // `true` the uploaded worker serves them itself (the stock build
-    // compiles them into the worker), so no file is emitted.
+    // worker-only static deploys) and Cello takes the same shapes — except
+    // under the edge wrapper (rules present): the wrapper is Cello `main`
+    // and must see every request, so `run_worker_first` is forced `["/**"]`.
     // `html_handling` is only set when the manifest names it; otherwise
     // Cello's default (`auto-trailing-slash`) applies, as on Cloudflare.
+    // `entry` names the wrapper when one is staged (see `drive_upload`);
+    // otherwise it is the boot module the deploy resolved.
     let mut assets = serde_json::json!({
         "binding": "ASSETS",
         "not_found_handling": "none",
@@ -774,20 +785,8 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
             assets["run_worker_first"] = worker_first.clone();
         }
     }
-    // The stock platform enforces redirect/header/fallback rules in front of
-    // a worker-first worker (dispatch); here the asset layer is that front.
-    // It narrows to the CLI's own API/internal list: API, auth and `__void`
-    // calls still reach the worker first, asset hits serve directly, and
-    // anything the asset layer misses falls through to the worker (SSR
-    // included).
-    // `true` stays: a worker-only static deploy enforces its own compiled
-    // entry rules. But `["/**"]` (or absent) with rules would route every
-    // request past the files above, so it narrows (see comment above).
-    let narrow = has_edge_rules(manifest)
-        && effective_worker_first(manifest).as_bool() != Some(true)
-        && is_worker_first(&effective_worker_first(manifest));
-    if narrow {
-        assets["run_worker_first"] = serde_json::json!(["/api", "/api/*", "/__void", "/__void/*"]);
+    if super::edge_wrap::needs_wrapper(manifest) {
+        assets["run_worker_first"] = serde_json::json!(["/**"]);
     }
     config.insert("assets".into(), assets);
     if !d1.is_empty() {
@@ -837,218 +836,6 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
     Value::Object(config)
 }
 
-/// Staged `_redirects`/`_headers` files for the asset directory, or `None`
-/// when the manifest carries no rule.
-///
-/// The uploaded worker bundle does not enforce these rules (the stock CLI
-/// leaves them in the manifest for the platform dispatch), so whenever rules
-/// exist they ship as files — the same `_redirects`/`_headers` the stock CLI
-/// generates for static deploys; Cello honours both, first match wins for
-/// redirects — and `cello_config` narrows a worker-first `run_worker_first`
-/// so asset-path requests actually reach them. Anything Cello cannot express
-/// is refused here,
-/// naming the rule: a host-scoped redirect/rewrite (Cello `_redirects`
-/// sources take no absolute URL), a pattern Cello cannot compile (`:name*`
-/// catch-alls, a second `*`, a `:9x`-style placeholder Cello would read as
-/// literal text, a duplicated placeholder), or a file past Cello's 100 KiB
-/// cap. Host-scoped *header* rules stay expressible (Cello `_headers`
-/// patterns take absolute URLs) and keep their host.
-#[derive(Debug)]
-pub struct EdgeFiles {
-    pub redirects: Option<String>,
-    pub headers: Option<String>,
-}
-
-/// The effective `run_worker_first` the Cello assets block will carry:
-/// the manifest's verbatim, or the worker-first default.
-fn effective_worker_first(manifest: &Value) -> Value {
-    manifest
-        .get("assetConfig")
-        .and_then(|edge| edge.get("run_worker_first"))
-        .cloned()
-        .unwrap_or(Value::Array(vec![Value::from("/**")]))
-}
-
-/// Whether every request reaches the worker (no asset file needed).
-fn is_worker_first(worker_first: &Value) -> bool {
-    if worker_first.as_bool() == Some(true) {
-        return true;
-    }
-    worker_first
-        .as_array()
-        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("/**")))
-}
-
-/// A Void source pattern Cello's `_redirects`/`_headers` can compile:
-/// literal text (Cello escapes everything but `*` and `:param`), one `*`
-/// splat at most, `:name` single-segment placeholders with a Cello-valid
-/// name — and no `:name*` catch-all, which Cello cannot spell.
-fn check_pattern(pattern: &str, owner: &str) -> Result<(), Refusal> {
-    let malformed = |detail: String| Refusal::Malformed(detail);
-    let mut splats = 0;
-    let mut names = std::collections::HashSet::new();
-    let mut chars = pattern.chars().peekable();
-    while let Some(char) = chars.next() {
-        if char == '*' {
-            splats += 1;
-            if splats > 1 {
-                return Err(malformed(format!(
-                    "{owner} pattern {pattern:?} has more than one `*`: Cello rules take a single splat"
-                )));
-            }
-        } else if char == ':' {
-            let mut name = String::new();
-            while chars
-                .peek()
-                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
-            {
-                name.push(chars.next().expect("peeked placeholder char"));
-            }
-            if name.is_empty() {
-                continue; // Literal colon in both syntaxes.
-            }
-            if chars.peek() == Some(&'*') {
-                return Err(malformed(format!(
-                    "{owner} pattern {pattern:?} uses :{name}* (multi-segment placeholder): Cello rules cannot spell it"
-                )));
-            }
-            if !name
-                .bytes()
-                .next()
-                .is_some_and(|first| first.is_ascii_alphabetic())
-            {
-                return Err(malformed(format!(
-                    "{owner} pattern {pattern:?} placeholder :{name} does not start with a letter: Cello would match it literally"
-                )));
-            }
-            if !names.insert(name.clone()) {
-                return Err(malformed(format!(
-                    "{owner} pattern {pattern:?} repeats placeholder :{name}: Cello refuses duplicated placeholders"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// File bytes for one Cello `_redirects`/`_headers` file, capped at Cello's
-/// 100 KiB per file (a bigger translation fails the deploy here, with the
-/// file named, instead of mid-pipeline at `cello deploy`).
-fn cap_file(name: &str, body: String) -> Result<String, Refusal> {
-    if body.len() > 100_000 {
-        return Err(Refusal::Malformed(format!(
-            "edge rules do not fit in the Cello {name} file (past 100 KiB); split the app or drop rules"
-        )));
-    }
-    Ok(body)
-}
-
-/// Routing entries out of one manifest list. Shapes were refused in
-/// `validate_edge`, so a misshapen row is skipped, never trusted.
-fn routing_entries(list: Option<&Value>) -> Vec<(Option<String>, String, String, u64)> {
-    let mut out = Vec::new();
-    for rule in list.and_then(Value::as_array).cloned().unwrap_or_default() {
-        let (Some(source), Some(destination), Some(status)) = (
-            rule.get("source").and_then(Value::as_str),
-            rule.get("destination").and_then(Value::as_str),
-            rule.get("status").and_then(Value::as_u64),
-        ) else {
-            continue;
-        };
-        let host = rule.get("host").and_then(Value::as_str).map(str::to_string);
-        out.push((host, source.to_string(), destination.to_string(), status));
-    }
-    out
-}
-
-/// Whether the manifest carries any rule the asset layer may need to
-/// serve (worker-first apps rely on the platform for these: the uploaded
-/// worker bundle does not enforce them).
-pub fn has_edge_rules(manifest: &Value) -> bool {
-    ["redirectRules", "headerRules", "fallbackRules"]
-        .iter()
-        .any(|key| {
-            manifest
-                .get(key)
-                .and_then(Value::as_array)
-                .is_some_and(|rules| !rules.is_empty())
-        })
-}
-
-pub fn edge_files(validated: &Validated) -> Result<Option<EdgeFiles>, Refusal> {
-    let manifest = &validated.manifest;
-    if !has_edge_rules(manifest) {
-        return Ok(None);
-    }
-    let mut redirects = String::new();
-    let mut headers = String::new();
-    for (host, source, destination, status) in routing_entries(manifest.get("redirectRules"))
-        .into_iter()
-        .chain(routing_entries(manifest.get("fallbackRules")))
-    {
-        let owner = if status == 200 {
-            "fallback"
-        } else {
-            "redirect"
-        };
-        check_pattern(&source, owner)?;
-        if host.is_some() {
-            return Err(Refusal::Malformed(format!(
-                "{owner} rule for {source:?} is host-scoped: Cello `_redirects` sources take no absolute URL, and the uploaded worker does not enforce host rules, so this rule has nowhere to run"
-            )));
-        }
-        redirects.push_str(&format!("{source} {destination} {status}\n"));
-    }
-    for rule in manifest
-        .get("headerRules")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-    {
-        let (Some(pattern), Some(pairs)) = (
-            rule.get("pattern").and_then(Value::as_str),
-            rule.get("headers").and_then(Value::as_array),
-        ) else {
-            continue; // Shapes were refused in `validate_edge`.
-        };
-        check_pattern(pattern, "header")?;
-        let mut absolute = pattern.to_string();
-        if let Some(host) = rule.get("host").and_then(Value::as_str) {
-            absolute = format!("https://{host}{pattern}");
-        }
-        headers.push_str(&absolute);
-        headers.push('\n');
-        for pair in pairs {
-            let (Some(name), Some(value)) = (
-                pair.as_array()
-                    .and_then(|pair| pair.first())
-                    .and_then(Value::as_str),
-                pair.get(1).and_then(Value::as_str),
-            ) else {
-                continue; // Shapes were refused in `validate_edge`.
-            };
-            if name.contains(['\n', '\r']) || value.contains(['\n', '\r']) {
-                return Err(Refusal::Malformed(format!(
-                    "header rule for {pattern:?} carries a newline in its {name:?} entry: Cello `_headers` values are single lines"
-                )));
-            }
-            headers.push_str(&format!("  {name}: {value}\n"));
-        }
-    }
-    Ok(Some(EdgeFiles {
-        redirects: if redirects.is_empty() {
-            None
-        } else {
-            Some(cap_file("_redirects", redirects)?)
-        },
-        headers: if headers.is_empty() {
-            None
-        } else {
-            Some(cap_file("_headers", headers)?)
-        },
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,13 +848,16 @@ mod tests {
     #[test]
     fn supported_versions_pass() {
         for version in [3, 4, 5, 6, 7, 8] {
-            assert!(validate_manifest(&minimal(version)).is_ok(), "{version}");
+            assert!(
+                validate_manifest(&minimal(version), false).is_ok(),
+                "{version}"
+            );
         }
     }
 
     #[test]
     fn future_version_names_platform_upgrade() {
-        let err = validate_manifest(&minimal(9)).unwrap_err();
+        let err = validate_manifest(&minimal(9), false).unwrap_err();
         let body = err.body();
         assert_eq!(
             body.get("error"),
@@ -1084,7 +874,7 @@ mod tests {
 
     #[test]
     fn ancient_version_names_cli_update() {
-        let err = validate_manifest(&minimal(2)).unwrap_err();
+        let err = validate_manifest(&minimal(2), false).unwrap_err();
         assert!(err
             .body()
             .get("message")
@@ -1095,17 +885,20 @@ mod tests {
 
     #[test]
     fn non_object_manifest_refused() {
-        assert!(validate_manifest(&json!([1, 2])).is_err());
+        assert!(validate_manifest(&json!([1, 2]), false).is_err());
     }
 
     #[test]
     fn ai_and_email_refused_as_capabilities() {
-        let ai =
-            validate_manifest(&json!({ "version": 7, "bindings": { "ai": true } })).unwrap_err();
+        let ai = validate_manifest(&json!({ "version": 7, "bindings": { "ai": true } }), false)
+            .unwrap_err();
         assert_eq!(ai.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
         assert_eq!(ai.body().get("capability"), Some(&Value::from("ai")));
-        let email =
-            validate_manifest(&json!({ "version": 7, "auth": true, "bindings": {} })).unwrap_err();
+        let email = validate_manifest(
+            &json!({ "version": 7, "auth": true, "bindings": {} }),
+            false,
+        )
+        .unwrap_err();
         assert_eq!(email.body().get("capability"), Some(&Value::from("email")));
     }
 
@@ -1117,19 +910,22 @@ mod tests {
             json!({ "version": 7, "bindings": {}, "sandbox": {} }),
             json!({ "version": 7, "bindings": {}, "workflows": [] }),
         ] {
-            assert!(validate_manifest(&manifest).is_err(), "{manifest}");
+            assert!(validate_manifest(&manifest, false).is_err(), "{manifest}");
         }
     }
 
     #[test]
     fn cello_config_carries_bindings() {
-        let validated = validate_manifest(&json!({
-            "version": 7,
-            "bindings": { "d1": ["DB"], "kv": ["CACHE"], "r2": ["FILES"] },
-            "schedules": [{ "name": "nightly", "cron": "0 0 * * *" }],
-            "vars": { "HELLO": "world" },
-            "compatibilityFlags": ["export_commonjs_default"],
-        }))
+        let validated = validate_manifest(
+            &json!({
+                "version": 7,
+                "bindings": { "d1": ["DB"], "kv": ["CACHE"], "r2": ["FILES"] },
+                "schedules": [{ "name": "nightly", "cron": "0 0 * * *" }],
+                "vars": { "HELLO": "world" },
+                "compatibilityFlags": ["export_commonjs_default"],
+            }),
+            false,
+        )
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         assert_eq!(config.get("name"), Some(&Value::from("my-app")));
@@ -1200,8 +996,12 @@ mod tests {
 
     #[test]
     fn artifact_digest_is_stable() {
-        let first = validate_manifest(&minimal(7)).unwrap().artifact_digest;
-        let second = validate_manifest(&minimal(7)).unwrap().artifact_digest;
+        let first = validate_manifest(&minimal(7), false)
+            .unwrap()
+            .artifact_digest;
+        let second = validate_manifest(&minimal(7), false)
+            .unwrap()
+            .artifact_digest;
         assert_eq!(first, second);
         assert_eq!(first.len(), 64);
     }
@@ -1313,7 +1113,7 @@ mod tests {
                 "prerender must be an array of strings",
             ),
         ] {
-            let err = validate_manifest(&manifest).unwrap_err();
+            let err = validate_manifest(&manifest, false).unwrap_err();
             let body = err.body();
             assert_eq!(
                 body.get("error"),
@@ -1331,8 +1131,9 @@ mod tests {
     }
 
     #[test]
-    fn always_use_https_true_is_refused_not_dropped() {
-        let err = validate_manifest(&json!({"version": 7, "alwaysUseHttps": true})).unwrap_err();
+    fn always_use_https_true_refused_on_plain_http() {
+        let err =
+            validate_manifest(&json!({"version": 7, "alwaysUseHttps": true}), false).unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(
             err.body()
@@ -1344,7 +1145,18 @@ mod tests {
             err.body()
         );
         // Off (or absent) passes: the worker enforces nothing then.
-        assert!(validate_manifest(&json!({"version": 7, "alwaysUseHttps": false})).is_ok());
+        assert!(validate_manifest(&json!({"version": 7, "alwaysUseHttps": false}), false).is_ok());
+    }
+
+    #[test]
+    fn always_use_https_true_accepted_behind_tls_edge() {
+        // The public edge upgrades HTTP itself, so the worker's own upgrade
+        // never fires and the deploy proceeds.
+        let validated =
+            validate_manifest(&json!({"version": 7, "alwaysUseHttps": true}), true).unwrap();
+        assert!(validated
+            .deferred_edge
+            .contains(&"alwaysUseHttps".to_string()));
     }
 
     #[test]
@@ -1360,7 +1172,7 @@ mod tests {
             "pages": [{"pattern": "/blog/*", "revalidate": 60}],
             "prerender": ["/about"],
             "hashedAssetsPrefix": "assets",
-        }))
+        }), false)
         .unwrap();
         for key in [
             "redirectRules",
@@ -1384,33 +1196,61 @@ mod tests {
         assert_eq!(assets.get("html_handling"), Some(&Value::from("none")));
         assert_eq!(
             assets.get("run_worker_first"),
-            Some(&json!(["/api", "/api/*", "/__void", "/__void/*"])),
-            "worker-first narrows so asset-path requests reach the emitted files"
+            Some(&json!(["/**"])),
+            "the wrapper is Cello main and must see every request"
         );
+        assert_eq!(config.get("main"), Some(&Value::from("index.js")));
     }
 
     #[test]
-    fn narrow_worker_first_emits_files() {
+    fn host_scoped_rules_pass_to_wrapper() {
+        // Host matching lives in the wrapper (Cello files could not spell
+        // it); validation only checks the host shape.
         let validated = validate_manifest(&json!({
             "version": 7,
-            "assetConfig": {
-                "not_found_handling": "single-page-application",
-                "run_worker_first": ["/api", "/api/*"],
-            },
-            "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
-            "fallbackRules": [{"source": "/app/*", "destination": "/app", "status": 200}],
-            "headerRules": [{"pattern": "/assets/*", "headers": [["cache-control", "public, max-age=60"]]}],
-        }))
+            "redirectRules": [{"source": "/o", "destination": "/n", "status": 302, "host": "WWW.EXAMPLE.COM"}],
+        }), false)
         .unwrap();
-        let files = edge_files(&validated).unwrap().expect("files emitted");
-        assert_eq!(
-            files.redirects.as_deref(),
-            Some("/old /new 308\n/app/* /app 200\n")
-        );
-        assert!(files
-            .headers
-            .unwrap()
-            .contains("cache-control: public, max-age=60"));
+        assert!(crate::api::void_platform::edge_wrap::needs_wrapper(
+            &validated.manifest
+        ));
+    }
+
+    #[test]
+    fn wrapper_forces_worker_first_and_main() {
+        // Whatever the manifest computes, rules ride the wrapper as Cello
+        // main with every request routed worker-first.
+        for asset_config in [
+            json!({}),
+            json!({"run_worker_first": ["/api", "/api/*"]}),
+            json!({"run_worker_first": true}),
+        ] {
+            let validated = validate_manifest(
+                &json!({
+                    "version": 7,
+                    "assetConfig": asset_config,
+                    "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
+                }),
+                false,
+            )
+            .unwrap();
+            let config = cello_config("my-app", &validated, "index.js");
+            assert_eq!(config.get("main"), Some(&Value::from("index.js")));
+            assert_eq!(
+                config.get("assets").and_then(|a| a.get("run_worker_first")),
+                Some(&json!(["/**"])),
+                "{asset_config:?}"
+            );
+        }
+        // No rules: manifest passes through untouched.
+        let validated = validate_manifest(
+            &json!({
+                "version": 7,
+                "assetConfig": {"run_worker_first": ["/api", "/api/*"]},
+            }),
+            false,
+        )
+        .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         assert_eq!(
             config.get("assets").and_then(|a| a.get("run_worker_first")),
@@ -1419,107 +1259,8 @@ mod tests {
     }
 
     #[test]
-    fn files_emit_whenever_rules_exist() {
-        // No rules: nothing to serve, even worker-first.
-        for asset_config in [
-            json!({}),
-            json!({"run_worker_first": true}),
-            json!({"run_worker_first": ["/**"]}),
-        ] {
-            let validated =
-                validate_manifest(&json!({"version": 7, "assetConfig": asset_config})).unwrap();
-            assert!(edge_files(&validated).unwrap().is_none());
-        }
-        // Rules under `["/**"]`: files emit AND the config narrows so
-        // asset-path requests reach them (the worker bundle itself does
-        // not enforce them — proven against the stock 1.13.1 build).
-        let validated = validate_manifest(&json!({
-            "version": 7,
-            "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
-        }))
-        .unwrap();
-        let files = edge_files(&validated).unwrap().expect("files emitted");
-        assert_eq!(files.redirects.as_deref(), Some("/old /new 308\n"));
-        let config = cello_config("my-app", &validated, "index.js");
-        assert_eq!(
-            config.get("assets").and_then(|a| a.get("run_worker_first")),
-            Some(&json!(["/api", "/api/*", "/__void", "/__void/*"]))
-        );
-        // `true` (worker-only static entry) keeps the worker authoritative.
-        let validated = validate_manifest(&json!({
-            "version": 7,
-            "assetConfig": {"run_worker_first": true},
-            "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
-        }))
-        .unwrap();
-        assert!(edge_files(&validated).unwrap().is_some());
-        let config = cello_config("my-app", &validated, "index.js");
-        assert_eq!(
-            config.get("assets").and_then(|a| a.get("run_worker_first")),
-            Some(&json!(true))
-        );
-    }
-
-    #[test]
-    fn run_worker_first_shape_refused() {
-        let err =
-            validate_manifest(&json!({"version": 7, "assetConfig": {"run_worker_first": "yes"}}))
-                .unwrap_err();
-        assert!(
-            err.body()
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .contains("must be a boolean or an array"),
-            "{}",
-            err.body()
-        );
-    }
-
-    #[test]
-    fn inexpressible_narrow_rules_refused() {
-        for (manifest, fragment) in [
-            (
-                json!({"version": 7,
-                    "assetConfig": {"run_worker_first": ["/api/*"]},
-                    "redirectRules": [{"source": "/o", "destination": "/n", "status": 302, "host": "www.example.com"}]}),
-                "host-scoped",
-            ),
-            (
-                json!({"version": 7,
-                    "assetConfig": {"run_worker_first": ["/api/*"]},
-                    "redirectRules": [{"source": "/a/:rest*", "destination": "/b", "status": 302}]}),
-                "multi-segment placeholder",
-            ),
-            (
-                json!({"version": 7,
-                    "assetConfig": {"run_worker_first": ["/api/*"]},
-                    "redirectRules": [{"source": "/a/*/*", "destination": "/b", "status": 302}]}),
-                "more than one",
-            ),
-        ] {
-            // validate_manifest passes (shapes are fine); edge_files refuses.
-            let validated = validate_manifest(&manifest).unwrap_or_else(|_| panic!("{manifest}"));
-            let err = edge_files(&validated).unwrap_err();
-            let body = err.body();
-            assert_eq!(
-                body.get("error"),
-                Some(&Value::from("invalid_manifest")),
-                "{manifest}"
-            );
-            assert!(
-                body.get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .contains(fragment),
-                "{body}"
-            );
-        }
-    }
-
-    #[test]
     fn asset_defaults_stay_when_unmentioned() {
-        let validated = validate_manifest(&minimal(7)).unwrap();
+        let validated = validate_manifest(&minimal(7), false).unwrap();
         assert!(validated.deferred_edge.is_empty());
         let config = cello_config("my-app", &validated, "index.js");
         let assets = config.get("assets").unwrap();
