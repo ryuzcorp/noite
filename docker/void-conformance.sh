@@ -296,28 +296,38 @@ flat domain list | grep -q "does not support custom domains" \
   && echo "domain list: ok" || { echo "FAIL: domain list"; exit 1; }
 flat project team list | grep -q "project token" \
   && echo "team list: ok" || { echo "FAIL: team list"; exit 1; }
-flat project zero-trust status | grep -q "Zero Trust" \
+flat project zero-trust status | grep -q "Zero Trust (HTTP 501)" \
   && echo "zero-trust status: ok" || { echo "FAIL: zero-trust status"; exit 1; }
 flat email usage | grep -q "does not enable email" \
   && echo "email usage: ok" || { echo "FAIL: email usage"; exit 1; }
-flat github status | grep -q "GitHub" \
+flat github status | grep -q "GitHub connection (HTTP 501)" \
   && echo "github status: ok" || { echo "FAIL: github status"; exit 1; }
-(cd "$WORK/$APP" && "$VOID_BIN" env check --remote 2>&1 | tail -2) \
+(cd "$WORK/$APP" && "$VOID_BIN" env check --remote 2>&1 | tr '\n' ' ' | tr -s ' ' | grep -q "nothing to validate") \
   && echo "env check --remote: ok" || { echo "FAIL: env check"; exit 1; }
 # Token lifecycle over the CLI (create is covered by step 9's CI path).
-# Renew rotates the bearer, so the revoked id is the renewed one.
-(cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | tail -3) \
+# Renew rotates the bearer, so the revoked id is the renewed one. The temp
+# token is revoked even if an assertion below fails first.
+TMP_ID=""; NEW_ID=""
+revoke_tmp() {
+  [ -n "$NEW_ID" ] && (cd "$WORK/$APP" && "$VOID_BIN" project token revoke "$NEW_ID" >/dev/null 2>&1);
+  [ -n "$TMP_ID" ] && [ "$TMP_ID" != "$NEW_ID" ] && (cd "$WORK/$APP" && "$VOID_BIN" project token revoke "$TMP_ID" >/dev/null 2>&1);
+  true
+}
+trap revoke_tmp EXIT
+(cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | tr '\n' ' ' | tr -s ' ' | grep -q " active ") \
   && echo "token list: ok" || { echo "FAIL: token list"; exit 1; }
-TMP_JSON=$("$VOID_BIN" project token create --name conformance-tmp --json 2>&1 | tail -1)
+TMP_JSON=$((cd "$WORK/$APP" && "$VOID_BIN" project token create --name conformance-tmp --json 2>&1) | tail -1)
 TMP_ID=$(echo "$TMP_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
 (cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | grep -q "conformance-tmp") \
   && echo "token list shows tmp: ok" || { echo "FAIL: token list shows tmp"; exit 1; }
-RENEW_JSON=$("$VOID_BIN" project token renew "$TMP_ID" --json 2>&1 | tail -1)
+RENEW_JSON=$((cd "$WORK/$APP" && "$VOID_BIN" project token renew "$TMP_ID" --json 2>&1) | tail -1)
 echo "$RENEW_JSON" | grep -q '"token"' \
   && echo "token renew: ok" || { echo "FAIL: token renew"; exit 1; }
 NEW_ID=$(echo "$RENEW_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
 (cd "$WORK/$APP" && "$VOID_BIN" project token revoke "$NEW_ID" 2>&1 | grep -q "Revoked") \
   && echo "token revoke: ok" || { echo "FAIL: token revoke"; exit 1; }
+TMP_ID=""; NEW_ID=""
+trap - EXIT
 
 log "10. unsupported capability refused (direct API, stock CLI shapes)"
 AI_CODE=$(curl -s -o "$WORK/ai-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \

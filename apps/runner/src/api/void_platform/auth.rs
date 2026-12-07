@@ -1763,6 +1763,17 @@ mod tests {
         builder.body(Body::from(body.to_string())).expect("request")
     }
 
+    fn put(uri: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        builder.body(Body::from(body.to_string())).expect("request")
+    }
+
     fn delete(uri: String, token: &str) -> Request<Body> {
         Request::builder()
             .method("DELETE")
@@ -2804,5 +2815,270 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["id"], "tester");
         assert_eq!(json["login"], "operator");
+    }
+
+    /// B2: the stubs sit behind `grant_middleware` — no bearer reads as a
+    /// JSON 401 on a project stub and an account stub, and a dead bearer
+    /// reads as the expired-token code the CLI keys a fresh login on.
+    #[tokio::test]
+    async fn stub_routes_reject_anonymous_bearers() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let app = || router_app(&state);
+        for uri in [
+            "/projects/app_1/domains".to_string(),
+            "/github/installations".to_string(),
+        ] {
+            let (status, json, _) =
+                roundtrip(app(), get(uri.clone(), None, Some("10.240.2.1"))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(json["error"], "missing token", "{uri}");
+            let (status, json, _) =
+                roundtrip(app(), get(uri.clone(), Some("nt_dead"), Some("10.240.2.1"))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(json["error"], "invalid or expired token", "{uri}");
+        }
+    }
+
+    async fn insert_second_app(state: &AppState) {
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app_2', 'void-other', 'o', 'void-other', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+    }
+
+    /// B2: a project-B token on project A's stub routes gets 403, never a
+    /// 501 sentence and never a cross-project read.
+    #[tokio::test]
+    async fn foreign_project_token_cannot_touch_project_a_stubs() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        insert_second_app(&state).await;
+        let (_, b_token) = mint_access(
+            &state,
+            "ci-b",
+            PROJECT_TOKEN_SCOPES.to_vec(),
+            Resource::Project {
+                project_id: "app_2".to_string(),
+            },
+        )
+        .await;
+        for uri in [
+            "/projects/app_1/domains",
+            "/projects/app_1/members",
+            "/projects/app_1/zero-trust",
+            "/projects/app_1/github",
+            "/projects/app_1/database-url",
+        ] {
+            let (status, json, _) = roundtrip(
+                router_app(&state),
+                get(uri.to_string(), Some(&b_token), Some("10.240.2.2")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(json["error"], "forbidden", "{uri}");
+        }
+    }
+
+    /// B2: the project's own read token hears the refusal in the right
+    /// shape — capability stubs name the capability, plain stubs carry no
+    /// `capability` key.
+    #[tokio::test]
+    async fn own_read_token_hears_stub_refusals() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, reader) = mint_access(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let app = || router_app(&state);
+        for (uri, capability) in [
+            ("/projects/app_1/domains", "customDomains"),
+            ("/projects/app_1/email/usage", "email"),
+            ("/projects/app_1/github", "githubActions"),
+        ] {
+            let (status, json, _) = roundtrip(
+                app(),
+                get(uri.to_string(), Some(&reader), Some("10.240.2.3")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}");
+            assert_eq!(json["error"], "platform capability unavailable", "{uri}");
+            assert_eq!(json["capability"], capability, "{uri}");
+        }
+        for uri in [
+            "/projects/app_1/members",
+            "/projects/app_1/zero-trust",
+            "/projects/app_1/database-url",
+        ] {
+            let (status, json, _) = roundtrip(
+                app(),
+                get(uri.to_string(), Some(&reader), Some("10.240.2.3")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}");
+            assert_eq!(json["error"], "unsupported", "{uri}");
+            assert!(json.get("capability").is_none(), "{uri}");
+        }
+    }
+
+    /// B2: a read-only token cannot take the mutating verbs — the split
+    /// handlers gate POST/PUT/PATCH/DELETE on the deploy scope.
+    #[tokio::test]
+    async fn read_only_token_cannot_mutate_domains() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, reader) = mint_access(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/domains",
+                Some(&reader),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["error"], "forbidden");
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            delete("/projects/app_1/domains/d_x".to_string(), &reader),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["error"], "forbidden");
+        // The split PUT halves gate on deploy too.
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            put(
+                "/projects/app_1/database-url",
+                Some(&reader),
+                serde_json::json!({ "url": "https://db.example" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["error"], "forbidden");
+    }
+
+    /// B1: an over-size manifest never reaches validation — refused with
+    /// `invalid_manifest` at deploy.
+    #[tokio::test]
+    async fn oversize_manifest_refused_through_router() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let big = "x".repeat(600 * 1024);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/deploy",
+                Some(&deploy),
+                serde_json::json!({ "manifest": { "version": 8, "pad": big } }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "invalid_manifest");
+    }
+
+    /// B1/B2: the deployments list emits the bounded projection as a JSON
+    /// string — it parses, carries the keys the CLI reads, and never the
+    /// stored `vars` or unbounded padding.
+    #[tokio::test]
+    async fn deployments_list_emits_bounded_projection() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
+        let now = now_iso();
+        sqlx::query(
+            "INSERT INTO deployment_target (id, app_id, kind, source_ref, serving_deployment_id, created_at, updated_at) \
+             VALUES ('tgt_1', 'app_1', 'production', 'production', 'dep_1', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("target");
+        sqlx::query(
+            "INSERT INTO target_deployment (id, target_id, generation, sha, intent, status, created_at, updated_at) \
+             VALUES ('dep_1', 'tgt_1', 1, 'abc', 'deploy', 'serving', ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("attempt");
+        let stored = serde_json::json!({
+            "version": 8,
+            "type": "workers",
+            "framework": "none",
+            "revalidate": 60,
+            "pathRevalidate": { "/x": 1 },
+            "live": { "bindingName": "LIVE", "className": "Live", "extra": "drop" },
+            "vars": { "SECRET_LIKE": "must-not-list" },
+            "pad": "y".repeat(9000),
+        });
+        let stored_str = serde_json::to_string(&stored).expect("stored");
+        sqlx::query(
+            "INSERT INTO void_deployment_meta (deployment_id, client_sha, synthetic_sha, manifest_json, artifact_digest, asset_manifest_json, created_at) \
+             VALUES ('dep_1', 'deadbee', 's', ?, 'd', '{}', ?)",
+        )
+        .bind(&stored_str)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .expect("meta");
+        let (_, reader) = mint_access(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            get(
+                "/projects/app_1/deployments".to_string(),
+                Some(&reader),
+                Some("10.240.2.4"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let manifest = json["deployments"][0]["manifest"]
+            .as_str()
+            .expect("manifest string");
+        let parsed: serde_json::Value = serde_json::from_str(manifest).expect("manifest parses");
+        assert_eq!(parsed["type"], "workers");
+        assert_eq!(parsed["framework"], "none");
+        assert_eq!(parsed["live"]["bindingName"], "LIVE");
+        assert_eq!(parsed["live"]["className"], "Live");
+        assert!(parsed.get("vars").is_none(), "vars never listed");
+        assert!(parsed.get("pad").is_none(), "unbounded keys never listed");
+        assert!(manifest.len() < 1024, "projection stays bounded");
     }
 }

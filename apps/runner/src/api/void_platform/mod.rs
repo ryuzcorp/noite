@@ -181,7 +181,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/projects/{id}/invitations",
-            get(stubs::team_project_handler).post(stubs::team_project_handler),
+            get(stubs::team_project_handler).post(stubs::team_invitations_add_handler),
         )
         .route(
             "/projects/{id}/invitations/{invitation_id}",
@@ -199,7 +199,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/projects/{id}/zero-trust",
-            get(stubs::zero_trust_handler).put(stubs::zero_trust_handler),
+            get(stubs::zero_trust_handler).put(stubs::zero_trust_put_handler),
         )
         .route(
             "/projects/{id}/zero-trust/reconcile",
@@ -207,7 +207,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/projects/{id}/database-url",
-            get(stubs::database_url_handler).put(stubs::database_url_handler),
+            get(stubs::database_url_handler).put(stubs::database_url_put_handler),
         )
         .route("/auth/link", post(stubs::auth_link_handler))
         .route_layer(axum::middleware::from_fn_with_state(

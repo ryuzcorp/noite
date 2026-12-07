@@ -40,6 +40,11 @@ const MAX_WORKER_CODE_BYTES: u64 = 64 * 1024 * 1024;
 /// into memory, so an unbounded declared size is an unbounded allocation
 /// on a deploy-scoped credential. Matches the route body cap.
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+/// One deploy manifest may not exceed this (canonical JSON bytes): the
+/// deployments list materialises stored manifests per row, so an unbounded
+/// manifest is an unbounded per-row allocation on a read credential.
+/// Real CLI manifests are a few KB; 512 KiB leaves wide headroom.
+const MAX_MANIFEST_JSON_BYTES: usize = 512 * 1024;
 const UPLOAD_TTL_SECS: i64 = 1800;
 
 fn hex32_token(prefix: &str) -> String {
@@ -955,6 +960,16 @@ pub async fn deploy_handler(
             "manifest is required and must be an object".into(),
         );
     };
+    if manifest.to_string().len() > MAX_MANIFEST_JSON_BYTES {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest",
+            format!(
+                "manifest exceeds this platform's {} KiB limit",
+                MAX_MANIFEST_JSON_BYTES / 1024
+            ),
+        );
+    }
     let validated = match validate_manifest(&manifest) {
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),

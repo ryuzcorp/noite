@@ -39,6 +39,35 @@ fn status_word(status: TargetDeployStatus) -> &'static str {
     }
 }
 
+/// The stock CLI only reads these keys from a listed `manifest` (parsed
+/// with `JSON.parse`): top-level `type`, `framework`, `revalidate`,
+/// `pathRevalidate`, and `live.{bindingName,className}`. Emit only that
+/// projection as a JSON string: the stored manifest is unbounded
+/// deploy-supplied JSON (notably `vars` build config), so echoing it whole
+/// turns every list call into up to 20 full-manifest allocations.
+fn project_manifest(stored: &str) -> String {
+    let parsed: Value = serde_json::from_str(stored).unwrap_or(Value::Null);
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = parsed.as_object() {
+        for key in ["type", "framework", "revalidate", "pathRevalidate"] {
+            if let Some(value) = obj.get(key) {
+                out.insert(key.to_string(), value.clone());
+            }
+        }
+        if let Some(live) = obj.get("live").and_then(Value::as_object) {
+            let mut slim = serde_json::Map::new();
+            for key in ["bindingName", "className"] {
+                if let Some(value) = live.get(key) {
+                    slim.insert(key.to_string(), value.clone());
+                }
+            }
+            if !slim.is_empty() {
+                out.insert("live".to_string(), Value::Object(slim));
+            }
+        }
+    }
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
 /// `GET /projects/:id/deployments`: the production target's attempts,
 /// newest first, with the serving id highlighted.
 pub async fn list_deployments_handler(
@@ -76,12 +105,13 @@ pub async fn list_deployments_handler(
     .await
     .unwrap_or_default();
     // Scoped to the page: one query for exactly the listed attempts, never
-    // the whole table on every request.
-    let mut metas: std::collections::HashMap<String, (Option<String>, String, String, String)> =
+    // the whole table on every request. Only the columns the response
+    // reads: digests never leave this handler.
+    let mut metas: std::collections::HashMap<String, (Option<String>, String)> =
         std::collections::HashMap::new();
     if !rows.is_empty() {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT deployment_id, client_sha, synthetic_sha, artifact_digest, manifest_json FROM void_deployment_meta \
+            "SELECT deployment_id, client_sha, manifest_json FROM void_deployment_meta \
              WHERE deployment_id IN (",
         );
         let mut ids = qb.separated(", ");
@@ -89,11 +119,11 @@ pub async fn list_deployments_handler(
             ids.push_bind(dep_id);
         }
         ids.push_unseparated(")");
-        let query = qb.build_query_as::<(String, Option<String>, String, String, String)>();
-        for (id, client_sha, synthetic, digest, manifest_json) in
+        let query = qb.build_query_as::<(String, Option<String>, String)>();
+        for (id, client_sha, manifest_json) in
             query.fetch_all(&state.pool).await.unwrap_or_default()
         {
-            metas.insert(id, (client_sha, synthetic, digest, manifest_json));
+            metas.insert(id, (client_sha, manifest_json));
         }
     }
     let mut deployments = Vec::new();
@@ -106,28 +136,25 @@ pub async fn list_deployments_handler(
                 .unwrap_or(None);
         let _ = sha;
         // The CLI `JSON.parse`s `manifest` for live-binding restore and the
-        // status table (both inside try/catch): emit the stored canonical
-        // manifest JSON string, never a digest prefix that parses to a
-        // number and silently drops every field.
-        let (client_sha, _synthetic, _digest, manifest_json) =
-            metas
-                .remove(&dep_id)
-                .unwrap_or((None, String::new(), String::new(), String::new()));
+        // status table (both inside try/catch): emit the bounded projection
+        // (`project_manifest`), never the stored whole manifest and never a
+        // digest prefix that parses to a number and silently drops fields.
+        let (client_sha, manifest_json) = metas.remove(&dep_id).unwrap_or((None, String::new()));
         let status = status_row
             .and_then(|(s,)| deployment_status_from_str(&s))
             .unwrap_or(TargetDeployStatus::Failed);
         let live = serving.as_deref() == Some(dep_id.as_str());
         deployments.push(json!({
-            "id": dep_id,
-            "status": status_word(status),
-            "source": "upload",
-            "commit": client_sha,
-            "manifest": if manifest_json.is_empty() { Value::Null } else { Value::String(manifest_json) },
-            "error_message": error,
-            "retained": true,
-            "applied_migrations": null,
-            "created_at": created_at,
-            "deployed_at": if live { Value::String(updated_at) } else { Value::Null },
+             "id": dep_id,
+             "status": status_word(status),
+             "source": "upload",
+             "commit": client_sha,
+            "manifest": if manifest_json.is_empty() { Value::Null } else { Value::String(project_manifest(&manifest_json)) },
+             "error_message": error,
+             "retained": true,
+             "applied_migrations": null,
+             "created_at": created_at,
+             "deployed_at": if live { Value::String(updated_at) } else { Value::Null },
         }));
     }
     (

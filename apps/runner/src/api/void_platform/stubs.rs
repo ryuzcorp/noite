@@ -9,9 +9,12 @@
 //!
 //! Deliberately absent: anything under `/security/*` (the CLI's graceful
 //! `tooOld` path depends on the fallback 404 staying bodyless) and the
-//! deploy-gate refusals in [`super::manifest`]. Nothing here mutates, so
-//! nothing here audits; project-scoped stubs still resolve the app and
-//! check the grant first so a wrong-project token cannot probe existence.
+//! deploy-gate refusals in [`super::manifest`]. Nothing here audits — every
+//! refusal is a fixed sentence with no project data — but project-scoped
+//! stubs still resolve the app before checking the grant, so a
+//! wrong-project token gets 403 while a missing project gets 404 (the
+//! module-wide `app_or_404`-then-`check` pattern; the existence-oracle fix
+//! belongs at integration, not in these stubs).
 
 use axum::{
     extract::{Extension, Path, State},
@@ -204,7 +207,7 @@ pub async fn team_project_member_handler(
     Extension(access): Extension<Access>,
     Path((id, _member)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Some(res) = scoped_read(&state, &access, &id).await {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
         return res;
     }
     plain(TEAM_MESSAGE.into())
@@ -215,7 +218,20 @@ pub async fn team_project_invitation_handler(
     Extension(access): Extension<Access>,
     Path((id, _invitation)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Some(res) = scoped_read(&state, &access, &id).await {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    plain(TEAM_MESSAGE.into())
+}
+
+/// `POST /projects/{id}/invitations`: inviting mutates, so the deploy
+/// scope gates it; the list half of the route stays on the read check.
+pub async fn team_invitations_add_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
         return res;
     }
     plain(TEAM_MESSAGE.into())
@@ -226,7 +242,7 @@ pub async fn team_leave_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if let Some(res) = scoped_read(&state, &access, &id).await {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
         return res;
     }
     plain(TEAM_MESSAGE.into())
@@ -265,7 +281,23 @@ pub async fn zero_trust_reconcile_handler(
     plain(ZERO_TRUST_MESSAGE.into())
 }
 
+/// `PUT /projects/{id}/zero-trust`: replacing policy mutates, so the
+/// deploy scope gates it; status stays on the read check.
+pub async fn zero_trust_put_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    plain(ZERO_TRUST_MESSAGE.into())
+}
+
 // --- External database URL (Hyperdrive-only; match the `/database` refusal) ---
+
+const DATABASE_URL_MESSAGE: &str =
+    "This Void platform does not provision external databases; use D1.";
 
 pub async fn database_url_handler(
     State(state): State<AppState>,
@@ -275,7 +307,20 @@ pub async fn database_url_handler(
     if let Some(res) = scoped_read(&state, &access, &id).await {
         return res;
     }
-    plain("This Void platform does not provision external databases; use D1.".into())
+    plain(DATABASE_URL_MESSAGE.into())
+}
+
+/// `PUT /projects/{id}/database-url`: pointing at an external database
+/// mutates, so the deploy scope gates it; the read half stays on read.
+pub async fn database_url_put_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    plain(DATABASE_URL_MESSAGE.into())
 }
 
 // --- Account link (single login method; the CLI posts `{connectionId}`) ---
