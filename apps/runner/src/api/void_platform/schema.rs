@@ -121,5 +121,20 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // Deploy idempotency receipts (`x-void-deploy-idempotency-key`): one row
+    // per `(project_id, key)` naming the attempt the first request queued.
+    // The farol trigger path owns the same table; `IF NOT EXISTS` keeps both
+    // writers independent of boot ordering.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS deployment_idempotency ( \
+             project_id TEXT NOT NULL, \
+             idem_key TEXT NOT NULL, \
+             deployment_id TEXT NOT NULL, \
+             created_at TEXT NOT NULL, \
+             PRIMARY KEY (project_id, idem_key) \
+         )",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }

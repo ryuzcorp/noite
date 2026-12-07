@@ -75,15 +75,27 @@ pub async fn list_deployments_handler(
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
-    let metas: std::collections::HashMap<String, (Option<String>, String, String)> = sqlx::query_as::<_, (String, Option<String>, String, String)>(
-        "SELECT deployment_id, client_sha, synthetic_sha, artifact_digest FROM void_deployment_meta",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|(id, client_sha, _synthetic, digest)| (id, (client_sha, _synthetic, digest)))
-    .collect();
+    // Scoped to the page: one query for exactly the listed attempts, never
+    // the whole table on every request.
+    let mut metas: std::collections::HashMap<String, (Option<String>, String, String)> =
+        std::collections::HashMap::new();
+    if !rows.is_empty() {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT deployment_id, client_sha, synthetic_sha, artifact_digest FROM void_deployment_meta \
+             WHERE deployment_id IN (",
+        );
+        let mut ids = qb.separated(", ");
+        for (dep_id, _, _, _, _, _) in &rows {
+            ids.push_bind(dep_id);
+        }
+        ids.push_unseparated(")");
+        let query = qb.build_query_as::<(String, Option<String>, String, String)>();
+        for (id, client_sha, synthetic, digest) in
+            query.fetch_all(&state.pool).await.unwrap_or_default()
+        {
+            metas.insert(id, (client_sha, synthetic, digest));
+        }
+    }
     let mut deployments = Vec::new();
     for (dep_id, sha, _intent, error, created_at, updated_at) in rows {
         let status_row: Option<(String,)> =

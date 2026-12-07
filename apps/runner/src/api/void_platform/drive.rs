@@ -30,10 +30,13 @@ use super::{
 };
 use axum::response::IntoResponse;
 
-/// S3 key of one upload artifact's tip bundle. Content-addressed and
-/// outside every watched ref prefix, so the tip sweep never sees it.
-pub(crate) fn upload_bundle_key(slug: &str, sha: &str) -> String {
-    format!("git/{slug}/noite-uploads/{sha}.bundle")
+/// S3 key of one upload artifact's tip bundle. Content-addressed, keyed by
+/// the app id (never the slug: after a delete or rename a new app reusing
+/// the slug must not reach the old app's bundles through a rollback by
+/// sha), and outside every watched ref prefix, so the tip sweep never sees
+/// it.
+pub(crate) fn upload_bundle_key(app_id: &str, sha: &str) -> String {
+    format!("git/{app_id}/noite-uploads/{sha}.bundle")
 }
 
 /// Mirror ref one upload artifact fetches into. Never a real branch: the
@@ -217,6 +220,8 @@ pub async fn drive_upload(
     .execute(&state.pool)
     .await;
     if let Some(key) = idempotency_key {
+        // All four placeholders bound: `created_at` is `NOT NULL`, so a
+        // short bind silently skips the row and every retry redeploys.
         let _ = sqlx::query(
             "INSERT OR IGNORE INTO deployment_idempotency (project_id, idem_key, deployment_id, created_at) \
              VALUES (?, ?, ?, ?)",
@@ -224,9 +229,15 @@ pub async fn drive_upload(
         .bind(&app.id)
         .bind(&key)
         .bind(&deployment_id)
+        .bind(&now)
         .execute(&state.pool)
         .await;
     }
+    // The target row moved: sync it out like every other authority write,
+    // and prune the upload tables so anonymous deploy traffic cannot grow
+    // them without bound.
+    state.state_sync.mark_dirty();
+    prune_void_tables(&state.pool).await;
     append(
         &state.pool,
         &deployment_id,
@@ -243,12 +254,57 @@ pub async fn drive_upload(
     Ok(deployment_id)
 }
 
+/// Upload-table garbage collection: expired single-use upload rows, event
+/// rows for deployments the target table no longer knows (deleted apps),
+/// and metadata for the same. Runs after every successful drive so
+/// anonymous deploy traffic cannot grow these tables without bound. CAS
+/// blobs and tip bundles are content-addressed and shared across
+/// deployments, so they are retained (a rollback re-reads its bundle).
+async fn prune_void_tables(pool: &sqlx::SqlitePool) {
+    let now = now_iso();
+    let _ = sqlx::query("DELETE FROM void_upload WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(
+        "DELETE FROM void_deploy_event WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(
+        "DELETE FROM void_deployment_meta WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
+    )
+    .execute(pool)
+    .await;
+}
+
 async fn stage_tree(
     tree: &Path,
     config: &Value,
     modules: &[(String, Vec<u8>)],
     assets: &[(String, Vec<u8>)],
 ) -> anyhow::Result<()> {
+    // Collision guard: the two `wrangler.json` configs land first, so a
+    // module or asset naming the same staged path would silently replace
+    // one and bypass the manifest refusals. Names are validated upstream;
+    // this is the defense in depth that fails the deploy instead.
+    {
+        use std::collections::HashSet;
+        let mut staged: HashSet<String> = HashSet::from([
+            "wrangler.json".to_string(),
+            "dist/ssr/wrangler.json".to_string(),
+        ]);
+        for (name, _) in modules {
+            if !staged.insert(format!("dist/ssr/{name}")) {
+                anyhow::bail!("worker module {name:?} collides with a staged path");
+            }
+        }
+        for (path, _) in assets {
+            if !staged.insert(format!("dist/client/{path}")) {
+                anyhow::bail!("asset {path:?} collides with a staged path");
+            }
+        }
+    }
     // Root wrangler: only the no-op build that marks the tree prebuilt
     // (`built=true` selects the dist/ssr config without running installs).
     tokio::fs::create_dir_all(tree).await?;
@@ -372,7 +428,7 @@ async fn commit_bundle(
         Duration::from_secs(120),
     )
     .await?;
-    let key = upload_bundle_key(&app.slug, &sha);
+    let key = upload_bundle_key(&app.id, &sha);
     s3::s3_cp_upload(&state.config, &bundle_path, &key).await?;
     Ok(sha)
 }
@@ -625,13 +681,20 @@ pub fn replay_then_live(
             .unwrap_or_default();
             for (seq, event_json) in rows {
                 cursor = seq;
+                // Terminal events are the `event` field reading exactly
+                // `done` or `error` — never a substring: names like
+                // `asset_upload_done` or a migration named "done" stream on.
+                let terminal = serde_json::from_str::<Value>(&event_json)
+                    .ok()
+                    .and_then(|v| v.get("event").and_then(Value::as_str).map(str::to_string))
+                    .is_some_and(|event| event == "done" || event == "error");
                 let mut line = event_json;
                 line.push('\n');
                 if tx.send(Ok(Bytes::from(line.clone()))).await.is_err() {
                     return;
                 }
                 last_heartbeat = std::time::Instant::now();
-                if line.contains("\"done\"") || line.contains("\"error\"") {
+                if terminal {
                     return;
                 }
             }
