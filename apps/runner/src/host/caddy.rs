@@ -380,9 +380,15 @@ fn access_log_block(cfg: &Config) -> Vec<String> {
 }
 
 /// One serving site: access log (with the trace id), compression, the trace
-/// map, then the shared branch.
-fn serving_site(addr: &str, tls: bool, cfg: &Config) -> Vec<String> {
+/// map, then the shared branch. `bind` pins the listener interface: Caddy
+/// matches the host part of a site address against the request Host, so only
+/// `bind` (never the address text) chooses the interface — a loopback-only
+/// site needs a wildcard address plus an explicit bind.
+fn serving_site(addr: &str, tls: bool, bind: Option<&str>, cfg: &Config) -> Vec<String> {
     let mut out = vec![format!("{addr} {{")];
+    if let Some(bind) = bind {
+        out.push(format!("\tbind {bind}"));
+    }
     if tls {
         out.push("\ttls {".into());
         out.push("\t\ton_demand".into());
@@ -407,6 +413,19 @@ fn serving_site(addr: &str, tls: bool, cfg: &Config) -> Vec<String> {
     out
 }
 
+/// Request bounds every server enforces. One definition, emitted into the
+/// global block and repeated in full in any listener-scoped `servers`
+/// block: a scoped block replaces the global one for its server instead of
+/// merging with it, so a scoped server without these lines would lose them.
+fn server_timeouts() -> Vec<String> {
+    vec![
+        "\t\ttimeouts {".into(),
+        "\t\t\tread_header 10s".into(),
+        "\t\t\tidle 2m".into(),
+        "\t\t}".into(),
+    ]
+}
+
 /// The static Caddyfile: everything here derives from platform config (env
 /// vars), never from app rows. App events must never rewrite it.
 fn static_caddyfile(cfg: &Config) -> String {
@@ -423,18 +442,15 @@ fn static_caddyfile(cfg: &Config) -> String {
         lines.push("\tauto_https off".into());
     }
     lines.push("\tadmin 127.0.0.1:2019".into());
-    // Server-wide request bounds. `read_header` drops a client that trickles
-    // its headers (slowloris) instead of holding the connection open; only
-    // `read_header` and `idle` are set, so Caddy 2.11's progress-based
-    // `read_body_idle`/`write_idle` (1m) still apply: a stalled body or
-    // response is cut, a quiet event stream between writes is not. Behind
-    // a proxy, `trusted_proxies` makes `{client_ip}` (the rate-limit key)
-    // the visitor, not the proxy.
+    // Server-wide request bounds (`server_timeouts`): `read_header` drops a
+    // client that trickles its headers (slowloris) instead of holding the
+    // connection open; only `read_header` and `idle` are set, so Caddy
+    // 2.11's progress-based `read_body_idle`/`write_idle` (1m) still apply:
+    // a stalled body or response is cut, a quiet event stream between writes
+    // is not. Behind a proxy, `trusted_proxies` makes `{client_ip}` (the
+    // rate-limit key) the visitor, not the proxy.
     lines.push("\tservers {".into());
-    lines.push("\t\ttimeouts {".into());
-    lines.push("\t\t\tread_header 10s".into());
-    lines.push("\t\t\tidle 2m".into());
-    lines.push("\t\t}".into());
+    lines.extend(server_timeouts());
     // The visitor address behind a proxy: `trusted_proxies` makes
     // `{client_ip}` (the rate-limit key) the visitor, not the proxy. Only
     // the operator's own ranges go here, so the public :80/:443 listeners
@@ -455,13 +471,19 @@ fn static_caddyfile(cfg: &Config) -> String {
     // A tunnel install carries one proxy the operator never lists:
     // `cloudflared` reaches the loopback edge from 127/8 or ::1, forwarding
     // Cloudflare's `CF-Connecting-IP`. Trust that hop — and read the header —
-    // only on the tunnel listener, or every visitor would share the tunnel's
-    // address in `{client_ip}` (and in `X-Noite-Client-Ip`). Scoped to the
-    // loopback bind, a local process still cannot spoof a visitor address on
-    // the public sites; `private_ranges` stays the operator's explicit
-    // choice there and is never injected.
+    // only on the tunnel listener, whose address matches the adapted
+    // `listen` exactly (`bind` pins the interface; the global block never
+    // applies here). The block repeats the server timeouts: a scoped
+    // `servers` block replaces the global one for its server instead of
+    // merging with it. Without the loopback trust, every visitor would
+    // share the tunnel's address in `{client_ip}` (and in
+    // `X-Noite-Client-Ip`); scoped to the loopback bind, a local process
+    // still cannot spoof a visitor address on the public sites.
+    // `private_ranges` stays the operator's explicit choice there and is
+    // never injected.
     if cfg.tunnel_ingress {
         lines.push(format!("\tservers {TUNNEL_EDGE_BIND} {{"));
+        lines.extend(server_timeouts());
         lines.push("\t\ttrusted_proxies static 127.0.0.0/8 ::1/128".into());
         lines.push("\t\tclient_ip_headers CF-Connecting-IP X-Forwarded-For".into());
         lines.push("\t\ttrusted_proxies_strict".into());
@@ -477,12 +499,12 @@ fn static_caddyfile(cfg: &Config) -> String {
     lines.push(String::new());
     if local {
         // Plain HTTP only; no :443 listener at all.
-        lines.extend(serving_site(":80", false, cfg));
+        lines.extend(serving_site(":80", false, None, cfg));
     } else if edge_tls {
         // Behind a terminating proxy: plaintext :80 plus TLS on :443.
-        lines.extend(serving_site(":80", false, cfg));
+        lines.extend(serving_site(":80", false, None, cfg));
         lines.push(String::new());
-        lines.extend(serving_site(":443", true, cfg));
+        lines.extend(serving_site(":443", true, None, cfg));
     } else {
         // Direct TLS: :80 redirects (ACME challenges are answered by
         // Caddy itself before the handler chain), :443 serves.
@@ -503,16 +525,27 @@ fn static_caddyfile(cfg: &Config) -> String {
         lines.push(format!("\tredir {target} 308"));
         lines.push("}".into());
         lines.push(String::new());
-        lines.extend(serving_site(":443", true, cfg));
+        lines.extend(serving_site(":443", true, None, cfg));
     }
     // Loopback-only edge for the Cloudflare Tunnel (and any loopback-bound
     // sidecar such as `tailscale serve`): plain HTTP — the tunnel or tailnet
     // terminates visitor TLS — serving the same route table as the public
-    // sites. Always present and always loopback: `cloudflared --url` points
-    // here, raw runner/RustFS/SSH sockets are never tunnel targets (see
+    // sites. The site address is a wildcard port because Caddy matches the
+    // address host against the request Host (`cloudflared` forwards the
+    // public hostname); `bind` pins the interface, which the address text
+    // alone never does. Always present; `cloudflared --url` points here,
+    // raw runner/RustFS/SSH sockets are never tunnel targets (see
     // `host::tunnel::ingress_yaml`), and no inbound port is required.
+    let (tunnel_ip, tunnel_port) = TUNNEL_EDGE_BIND
+        .rsplit_once(':')
+        .expect("TUNNEL_EDGE_BIND is ip:port");
     lines.push(String::new());
-    lines.extend(serving_site(TUNNEL_EDGE_BIND, false, cfg));
+    lines.extend(serving_site(
+        &format!("http://:{tunnel_port}"),
+        false,
+        Some(tunnel_ip),
+        cfg,
+    ));
     lines.join("\n")
 }
 
@@ -547,7 +580,6 @@ mod tests {
         cfg.auto_https = true;
         cfg
     }
-
     #[test]
     fn local_plain_http_has_no_tls_site() {
         let cfg = config_for_tests();
@@ -557,8 +589,13 @@ mod tests {
         assert!(!out.contains("redir https://"), "{out}");
         assert!(!out.contains("\ttls {"), "{out}");
         // Zero-inbound path: the loopback tunnel edge renders in every
-        // scheme mode, and is never a public listener.
-        assert!(out.contains("127.0.0.1:8091 {"), "{out}");
+        // scheme mode, and is never a public listener. The site address is
+        // a wildcard port (Caddy matches the address host against the
+        // request Host, so a literal address would only route that Host);
+        // `bind` is what pins the interface.
+        let (ip, port) = TUNNEL_EDGE_BIND.rsplit_once(':').expect("ip:port");
+        assert!(out.contains(&format!("http://:{port} {{")), "{out}");
+        assert!(out.contains(&format!("\tbind {ip}")), "{out}");
     }
 
     #[test]
@@ -801,6 +838,10 @@ mod tests {
             "{out}"
         );
         assert!(block.contains("trusted_proxies_strict"), "{out}");
+        // A scoped block replaces the global one instead of merging with
+        // it, so the server timeouts are repeated here.
+        assert!(block.contains("read_header 10s"), "{out}");
+        assert!(block.contains("idle 2m"), "{out}");
         // One static list, scoped to the tunnel bind — the unnamed
         // (public) servers block carries no proxy trust at all.
         assert_eq!(out.matches("trusted_proxies static").count(), 1, "{out}");
@@ -899,5 +940,145 @@ mod tests {
             .expect("redirect site");
         assert!(redirect.contains("redir https://"), "{redirect}");
         assert!(redirect.contains("\theader >Server noite"), "{redirect}");
+    }
+    /// The `caddy` binary that can adapt the rendered Caddyfile:
+    /// `NOITE_CADDY_BIN` first, then `caddy` on PATH. The binary must be
+    /// the image-built one (`docker/Dockerfile` caddy-build stage): stock
+    /// releases lack the `edge_routes` module and fail the adapt. Test
+    /// envs without it skip with a message instead of failing.
+    fn caddy_bin() -> Option<String> {
+        if let Ok(bin) = std::env::var("NOITE_CADDY_BIN") {
+            if !bin.is_empty() {
+                return Some(bin);
+            }
+        }
+        std::process::Command::new("caddy")
+            .arg("version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+            .then(|| "caddy".to_string())
+    }
+
+    /// Collect every `host` matcher value under a server's routes,
+    /// recursing through handles and subroutes.
+    fn host_matchers(route: &serde_json::Value, into: &mut Vec<String>) {
+        match route {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Array(hosts)) = map.get("host") {
+                    into.extend(hosts.iter().filter_map(|h| h.as_str().map(str::to_string)));
+                }
+                for value in map.values() {
+                    host_matchers(value, into);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    host_matchers(item, into);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn tunnel_listener_adapts_to_loopback_with_scoped_trust() {
+        // String tests above pin the rendered Caddyfile; this one pins
+        // what Caddy actually builds from it: the scoped `servers` block
+        // must land on the tunnel server (address match, not merge), the
+        // tunnel listener must be loopback-only, and any Host must route.
+        let Some(bin) = caddy_bin() else {
+            eprintln!(
+                "SKIP caddy adapt check: no caddy binary (set NOITE_CADDY_BIN to the image-built caddy)"
+            );
+            return;
+        };
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        let dir = std::env::temp_dir().join(format!("noite-caddy-adapt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Caddyfile");
+        std::fs::write(&file, static_caddyfile(&cfg)).unwrap();
+        let adapted = std::process::Command::new(&bin)
+            .args(["adapt", "--adapter", "caddyfile", "--config"])
+            .arg(&file)
+            .output()
+            .expect("run caddy adapt");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            adapted.status.success(),
+            "caddy adapt failed: {}",
+            String::from_utf8_lossy(&adapted.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&adapted.stdout).expect("adapt emits JSON");
+        let servers = json
+            .pointer("/apps/http/servers")
+            .and_then(|servers| servers.as_object())
+            .expect("adapted servers");
+        let tunnel: Vec<(&String, &serde_json::Value)> = servers
+            .iter()
+            .filter(|(_, server)| server["listen"] == serde_json::json!(["127.0.0.1:8091"]))
+            .collect();
+        assert_eq!(tunnel.len(), 1, "one loopback tunnel server:\n{json:#}");
+        let (_, tunnel) = tunnel[0];
+        assert_eq!(
+            tunnel["trusted_proxies"]["ranges"],
+            serde_json::json!(["127.0.0.0/8", "::1/128"]),
+            "{tunnel:#}"
+        );
+        assert_eq!(
+            tunnel["client_ip_headers"],
+            serde_json::json!(["CF-Connecting-IP", "X-Forwarded-For"]),
+            "{tunnel:#}"
+        );
+        assert!(
+            tunnel["trusted_proxies_strict"]
+                .as_u64()
+                .is_some_and(|v| v != 0),
+            "{tunnel:#}"
+        );
+        // The scoped block replaces the global one, so it repeats the
+        // timeouts; anything less would leave the tunnel listener boundless.
+        assert_eq!(
+            tunnel["read_header_timeout"],
+            serde_json::json!(10_000_000_000u64),
+            "{tunnel:#}"
+        );
+        assert_eq!(
+            tunnel["idle_timeout"],
+            serde_json::json!(120_000_000_000u64),
+            "{tunnel:#}"
+        );
+        // Every Host routes: no Host matcher may pin the tunnel routes to
+        // an address (the pre-bind render only routed `127.0.0.1`).
+        let mut hosts = Vec::new();
+        host_matchers(&tunnel["routes"], &mut hosts);
+        assert!(hosts.is_empty(), "tunnel routes match hosts: {hosts:?}");
+        // The public listeners keep no proxy trust, and nothing listens
+        // on the tunnel port outside loopback.
+        for (name, server) in servers {
+            let listen = server["listen"].to_string();
+            assert!(
+                !listen.contains(":8091") || listen.contains("127.0.0.1:8091"),
+                "server {name} on a non-loopback tunnel port: {listen}"
+            );
+            if server["listen"] == serde_json::json!([":80"])
+                || server["listen"] == serde_json::json!([":443"])
+            {
+                for key in [
+                    "trusted_proxies",
+                    "client_ip_headers",
+                    "trusted_proxies_strict",
+                ] {
+                    assert_eq!(
+                        server[key],
+                        serde_json::Value::Null,
+                        "server {name} leaks {key}"
+                    );
+                }
+            }
+        }
     }
 }
