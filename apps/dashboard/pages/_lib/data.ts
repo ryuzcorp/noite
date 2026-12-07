@@ -75,3 +75,45 @@ export function rowKey(
   }
   return key;
 }
+
+/** One editor field: NULL and `""` are different values, and an untouched
+ * insert field is omitted so the DDL default applies. */
+export interface FieldDraft {
+  text: string;
+  isNull: boolean;
+  touched: boolean;
+}
+
+/** Fresh-insert defaults: every field starts editable and untouched, so
+ * the form needs no toggle pass and untouched fields (including the
+ * autoincrement PK) are omitted from the write. NULL stays opt-in per
+ * field. */
+export function insertDrafts(columns: readonly D1Column[]): Record<string, FieldDraft> {
+  const drafts: Record<string, FieldDraft> = {};
+  for (const column of columns) {
+    drafts[column.name] = { isNull: false, text: "", touched: false };
+  }
+  return drafts;
+}
+
+/** Values for an insert write: only touched fields travel, and `""`
+ * never goes out for a key column (SQLite rejects `''` for an integer
+ * PK where omitting the field autoincrements). An explicit NULL still
+ * sends, which also triggers autoincrement for integer PKs. */
+export function insertValues(
+  columns: readonly D1Column[],
+  drafts: Record<string, FieldDraft>,
+): Record<string, string | null> {
+  const values: Record<string, string | null> = {};
+  for (const column of columns) {
+    const draft = drafts[column.name];
+    if (draft === undefined || !draft.touched) {
+      continue;
+    }
+    if (column.pk > 0 && !draft.isNull && draft.text === "") {
+      continue;
+    }
+    values[column.name] = draft.isNull ? null : draft.text;
+  }
+  return values;
+}

@@ -289,9 +289,9 @@ function ErrorFallback({ reset }: { error: Error; reset(): void }) {
           <button type="button" onclick={() => reset()} class={button()}>
             Try again
           </button>
-          <a href="/" class={button({ variant: "outline" })}>
+          <Link href="/" class={button({ variant: "outline" })}>
             Home
-          </a>
+          </Link>
         </div>
       </div>
     </div>

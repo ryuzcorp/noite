@@ -2,11 +2,11 @@
 // distinct from `""`, row identity follows the PK, and the client-side
 // upload guard mirrors the runner's default cap.
 
-import { describe, expect, test } from "bun:test";
-
 import {
   challengeName,
   formatCell,
+  insertDrafts,
+  insertValues,
   isBlobText,
   pkColumns,
   R2_MULTI_DELETE_MAX,
@@ -74,5 +74,49 @@ describe("upload guard", () => {
 
   test("challenge name prefixes the label", () => {
     expect(challengeName("app.example.com")).toBe("_noite-challenge.app.example.com");
+  });
+});
+
+describe("insert drafts and values", () => {
+  const columns = [
+    { name: "id", type: "INTEGER", notNull: true, pk: 1 },
+    { name: "email", type: "TEXT", notNull: true, pk: 0 },
+  ];
+
+  test("fresh inserts start editable and untouched, so DDL defaults apply", () => {
+    expect(insertDrafts(columns)).toEqual({
+      id: { isNull: false, text: "", touched: false },
+      email: { isNull: false, text: "", touched: false },
+    });
+    // Nothing touched means nothing to send: the autoincrement PK and
+    // every default stay server-side instead of going out as `""`/NULL.
+    expect(insertValues(columns, insertDrafts(columns))).toEqual({});
+  });
+
+  test("only touched fields travel; empty key text is omitted, explicit NULL sends", () => {
+    expect(
+      insertValues(columns, {
+        ...insertDrafts(columns),
+        email: { isNull: false, text: "a@b.c", touched: true },
+      }),
+    ).toEqual({ email: "a@b.c" });
+    // Touched-then-cleared PK: omit so the row autoincrements instead of
+    // failing with SQLITE_MISMATCH on `''`.
+    expect(
+      insertValues(columns, {
+        ...insertDrafts(columns),
+        id: { isNull: false, text: "", touched: true },
+        email: { isNull: false, text: "a@b.c", touched: true },
+      }),
+    ).toEqual({ email: "a@b.c" });
+    // Explicit NULL is a value, not an empty field — it sends, including
+    // for the integer PK (which then autoincrements server-side).
+    expect(
+      insertValues(columns, {
+        ...insertDrafts(columns),
+        id: { isNull: true, text: "", touched: true },
+        email: { isNull: true, text: "", touched: true },
+      }),
+    ).toEqual({ id: null, email: null });
   });
 });

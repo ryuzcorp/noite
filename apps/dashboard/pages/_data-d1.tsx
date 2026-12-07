@@ -38,7 +38,14 @@ import {
   type OpsConfirm,
   type RowEdit,
 } from "./_lib/machines.ts";
-import { formatCell, isBlobText, rowKey } from "./_lib/data.ts";
+import {
+  formatCell,
+  insertDrafts,
+  insertValues,
+  isBlobText,
+  rowKey,
+  type FieldDraft,
+} from "./_lib/data.ts";
 import {
   d1DeleteRows,
   d1Query,
@@ -89,11 +96,7 @@ interface Failure {
   retryAfterMs?: number | null;
 }
 
-interface Draft {
-  text: string;
-  isNull: boolean;
-  touched: boolean;
-}
+type Draft = FieldDraft;
 
 const PAGE_SIZE = 25;
 
@@ -101,9 +104,16 @@ function emptyDrafts(
   columns: readonly D1Column[],
   row?: Record<string, string | null>,
 ): Record<string, Draft> {
+  if (row === undefined) {
+    // Fresh insert: shared defaults — every field starts editable and
+    // untouched, so untouched fields (including the autoincrement PK)
+    // are omitted and DDL defaults apply. NULL stays opt-in via the
+    // toggle. Starting NULL would disable every input until toggled.
+    return insertDrafts(columns);
+  }
   const drafts: Record<string, Draft> = {};
   for (const column of columns) {
-    const cell = row?.[column.name] ?? null;
+    const cell = row[column.name] ?? null;
     drafts[column.name] =
       cell === null
         ? { isNull: true, text: "", touched: false }
@@ -271,21 +281,22 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     const pk = new Set(
       current.columns.filter((column) => column.pk > 0).map((column) => column.name),
     );
+    if (op === "insert") {
+      // Shared pure helper (table-tested in `_lib/data.test.ts`): only
+      // touched fields travel, and `""` never goes out for a key column.
+      return insertValues(current.columns, currentDrafts);
+    }
     const values: Record<string, string | null> = {};
     for (const column of current.columns) {
       const draft = currentDrafts[column.name];
       if (draft === undefined) {
         continue;
       }
-      if (op === "update" && pk.has(column.name)) {
+      if (pk.has(column.name)) {
         continue;
       }
       const value = draft.isNull ? null : draft.text;
-      if (op === "insert") {
-        if (draft.touched) {
-          values[column.name] = value;
-        }
-      } else if ((original?.[column.name] ?? null) !== value) {
+      if ((original?.[column.name] ?? null) !== value) {
         values[column.name] = value;
       }
     }

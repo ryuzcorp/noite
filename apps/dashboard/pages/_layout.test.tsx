@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { expect, test } from "bun:test";
 
 import { renderHtml } from "ilha/test";
@@ -34,4 +37,35 @@ test("the layout renders every nav list with unique keys", async () => {
     console.warn = origWarn;
   }
   expect(warns.filter((w) => w.includes("ILHA005"))).toEqual([]);
+});
+
+// The grant lives in memory only, so a document load unpairs the
+// dashboard. Every in-app navigation must stay client-side through the
+// Void Router's `Link`: a raw anchor with an app-path href bypasses
+// interception and drops the session (seen live on /projects and
+// /env→/settings, where the router fell back to a document load). Blob
+// downloads (`download=`) save files instead of navigating and stay
+// native; the router-less 404 document in `middleware/` has no client
+// router by design.
+test("in-app navigation uses the router Link, never a raw anchor", () => {
+  const offenders: string[] = [];
+  for (const entry of readdirSync(import.meta.dir)) {
+    if (!entry.endsWith(".tsx")) {
+      continue;
+    }
+    // Comments explain intent; only markup navigates.
+    const source = readFileSync(join(import.meta.dir, entry), "utf8")
+      .split("\n")
+      .map((line) => line.slice(0, line.indexOf("//") === -1 ? undefined : line.indexOf("//")))
+      .join("\n");
+    for (const tag of source.match(/<a(?:\s[^>]*)?>/g) ?? []) {
+      if (/\bdownload\b/.test(tag)) {
+        continue;
+      }
+      if (/\bhref=(["'])\//.test(tag) || /\bhref=\{["']\//.test(tag)) {
+        offenders.push(`${entry}: ${tag}`);
+      }
+    }
+  }
+  expect(offenders).toEqual([]);
 });
