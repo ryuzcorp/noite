@@ -57,7 +57,12 @@ pub fn slug_ok(cfg: &Config, slug: &str) -> bool {
     // The retired pod-origin namespace (`pod-<uuid>`): browsers may still hold
     // a certificate and origin storage for the host whose app had that id, so
     // no tenant may claim it. Other `pod-` names were never pod hosts.
-    if crate::host::edge::retired_pod_label(slug) {
+    // Flat preview hostnames (`<prefix>-p-<hash8>`, SPEC-V2 §5.3) resolve by
+    // exact lookup in the edge table: a tenant slug of that shape would let
+    // its app take over another project's preview host whenever the 32-bit
+    // hash collides (brute-forced offline). The shape stays claimable by
+    // nothing — previews address it, tenants never do.
+    if is_flat_preview_slug(slug) {
         return false;
     }
     let platform: std::collections::HashSet<String> = crate::host::edge_table::platform_routes(cfg)
@@ -87,6 +92,25 @@ pub fn slug_grammar_ok(slug: &str) -> bool {
         regex::Regex::new(r"^[a-z0-9]([a-z0-9\-]{0,46}[a-z0-9])?$").expect("slug re")
     });
     re.is_match(slug)
+}
+/// Whether `slug` has the flat preview hostname shape (`<prefix>-p-<hash8>`):
+/// a `-p-` seam followed by exactly 8 lowercase hex chars. Grammar-checked
+/// slugs are lowercase already; the check lowercases anyway so mixed-case
+/// input cannot slip the reservation.
+pub fn is_flat_preview_slug(slug: &str) -> bool {
+    let lower = slug.to_ascii_lowercase();
+    if !lower.is_ascii() || lower.len() < 12 {
+        // Shortest shape: one stem char, `-p-`, 8 hash chars.
+        return false;
+    }
+    let (stem, hash) = lower.split_at(lower.len() - 8);
+    if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(stem) = stem.strip_suffix("-p-") else {
+        return false;
+    };
+    !stem.is_empty() && stem.len() <= crate::host::preview_auth::MAX_SLUG_PREFIX
 }
 
 /// A hostname an app may serve on. Lowercase DNS shape only: at least two
@@ -142,6 +166,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn flat_preview_host_slugs_are_unclaimable() {
+        // `<prefix>-p-<8hex>` is the flat preview hostname shape: a tenant
+        // slug of that shape would take over another project's preview host
+        // on a 32-bit hash collision, so create and rename refuse it while
+        // the shape stays servable by previews.
+        for bad in [
+            "myapp-p-1a2b3c4d",
+            "a-p-12345678",
+            "a-very-long-prefix-p-abcdef01",
+        ] {
+            assert!(is_flat_preview_slug(bad), "shape {bad}");
+            assert!(
+                !slug_ok(&config_for_tests(), bad),
+                "should refuse {bad}"
+            );
+        }
+        // Near-misses stay claimable (and the shape check is not the
+        // grammar): a short tail, a 9-hex tail, no `-p-` seam, or an empty
+        // stem are ordinary slugs.
+        for ok in ["myapp-p-123", "myapp-x-1a2b3c4d", "p-1a2b3c4d", "myapp"] {
+            assert!(!is_flat_preview_slug(ok), "not a shape {ok}");
+            assert!(slug_ok(&config_for_tests(), ok), "should accept {ok}");
+        }
+        // Nine hex chars: the last eight are hex, but the stem keeps a
+        // trailing digit past the seam, so the shape does not match.
+        assert!(!is_flat_preview_slug("myapp-p-123456789"));
+        // Over-long prefixes cannot be flat hosts (48 chars max), so they
+        // stay claimable as tenant slugs.
+        let long = format!("{}-p-1a2b3c4d", "a".repeat(49));
+        assert!(!is_flat_preview_slug(&long));
+    }
     #[test]
     fn strip_ansi_removes_colors() {
         assert_eq!(

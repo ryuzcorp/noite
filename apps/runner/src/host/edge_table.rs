@@ -266,6 +266,45 @@ fn insert_app_route(
     exact.insert(host, route);
 }
 
+/// Insert an environment route unless the host is taken: platform hosts
+/// first (same drop-and-warn as tenant routes above), then tenant and custom
+/// hosts. An environment flat host is a single computed label, so a tenant
+/// slug (or a verified custom claim) spelling it keeps serving the tenant —
+/// the preview keeps its row but loses that host, logged like the platform
+/// collisions.
+fn insert_env_route(
+    exact: &mut HashMap<String, EdgeRoute>,
+    platform: &HashMap<String, EdgeRoute>,
+    reserved: &HashMap<String, EdgeRoute>,
+    host: String,
+    route: EdgeRoute,
+    source: &'static str,
+) {
+    if let Some(owned) = platform.get(&host) {
+        if first_drop_warning(&host) {
+            tracing::warn!(
+                %host,
+                source,
+                platform = ?owned.kind,
+                "app route dropped: the host belongs to the platform"
+            );
+        }
+        return;
+    }
+    if let Some(owned) = reserved.get(&host) {
+        if first_drop_warning(&host) {
+            tracing::warn!(
+                %host,
+                source,
+                owner = ?owned.kind,
+                "environment route dropped: the host belongs to a tenant or custom domain"
+            );
+        }
+        return;
+    }
+    exact.insert(host, route);
+}
+
 /// Build the route table from the same DB rows `rewrite_caddy` rendered.
 pub fn build_table(
     cfg: &Config,
@@ -341,6 +380,10 @@ pub fn build_table(
             "custom domain",
         );
     }
+    // Tenant and custom routes win every host collision below: an
+    // environment label (or its computed flat host) that spells a serving
+    // tenant or a verified custom hostname loses the host but keeps its row.
+    let reserved = exact.clone();
     // Environment hosts, under every tenant base.
     for base in cfg.tenant_bases() {
         for env in envs {
@@ -374,13 +417,14 @@ pub fn build_table(
                 };
                 let ctx = AppRoutes { cfg, app, limits };
                 let route = fleet_route(&ctx, kind, up, rewrite, asleep, gated);
-                insert_app_route(&mut exact, &platform, host, route.clone(), "environment");
-                insert_app_route(&mut exact, &platform, flat, route, "environment-flat");
+                insert_env_route(&mut exact, &platform, &reserved, host, route.clone(), "environment");
+                insert_env_route(&mut exact, &platform, &reserved, flat, route, "environment-flat");
             } else {
                 let ctx = AppRoutes { cfg, app, limits };
-                insert_app_route(
+                insert_env_route(
                     &mut exact,
                     &platform,
+                    &reserved,
                     host,
                     fleet_route(
                         &ctx,
@@ -998,6 +1042,53 @@ mod tests {
         assert_eq!(wild.route.kind, EdgeKind::Fallback);
     }
 
+    /// A tenant slug spelling another preview's flat host never takes it
+    /// over: tenant and custom routes win every collision with environment
+    /// hosts, logged like the platform collisions.
+    #[test]
+    fn tenant_and_custom_routes_win_over_environment_flat_hosts() {
+        let cfg = config_for_tests();
+        let victim = test_app("victim");
+        let env = test_env(&victim, "feat");
+        let base = &cfg.tenant_bases()[0];
+        let flat = super::preview_auth::flat_preview_hostname(
+            &victim.slug,
+            &victim.id,
+            &env.git_ref,
+            base,
+        );
+        // An attacker app whose slug is the flat label: without the
+        // reservation its tenant host would overwrite the preview's route.
+        let hijack_slug = flat
+            .strip_suffix(&format!(".{base}"))
+            .expect("flat host under the base");
+        let hijack = test_app(hijack_slug);
+        let t = build_table(&cfg, &[victim.clone(), hijack], &[], &[], &[env.clone()]);
+        let route = t.exact.get(&flat).expect("host stays routed");
+        assert_eq!(
+            route.kind,
+            EdgeKind::Tenant,
+            "the tenant keeps a host the preview flat-hash lands on"
+        );
+        // A verified custom claim on the same host wins the same way.
+        let mut custom = test_app("other");
+        custom.id = "app-other".into();
+        let domain = AppDomain {
+            app_id: custom.id.clone(),
+            hostname: flat.clone(),
+            status: DomainStatus::Verified,
+            token: "tok".into(),
+            verified_at: Some("t".into()),
+            created_at: "t".into(),
+        };
+        let t = build_table(&cfg, &[victim, custom], &[domain], &[], &[env]);
+        let route = t.exact.get(&flat).expect("host stays routed");
+        assert_eq!(
+            route.kind,
+            EdgeKind::Custom,
+            "a verified custom claim keeps a host the preview flat-hash lands on"
+        );
+    }
     /// The retired pod host leaves no route behind: an app's only hosts are
     /// its tenant/custom names and its environments'.
     #[test]
