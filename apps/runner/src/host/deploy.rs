@@ -594,23 +594,26 @@ async fn prepare_attempt(
     // driver. A `Deploy` or `Resume` whose bundle simply hasn't landed yet
     // (reconcile and trigger paths queue the row before the mirror push
     // lays the bundle) stays queued until it outlives
-    // `missing_bundle_grace_s` from its creation. An unreadable listing
+    // `missing_bundle_grace_s` from its creation — including when the push
+    // mirror cannot judge the ref at all (a first mirror push that never
+    // arrives, a deleted ref), so a commit that never reached the runner
+    // surfaces instead of wedging silently. An unreadable listing
     // is a store outage: the row stays queued until the listing succeeds
     // again, but wall-clock age keeps accruing, so a row older than the
     // grace closes on the first healthy tick. Every close is queued-only
     // at this generation (`fail_if_queued`): a concurrent fence adoption
     // that already moved the row to `Building` owns the attempt and is
-    // never overwritten. A push mirror too cold to judge (no resolvable
-    // HEAD even after a sync) never fails a row — it stays queued.
+    // never overwritten. A push mirror too cold to judge still never
+    // fails a rollback — it stays queued.
     let object_key = match gate_bundle(cfg, wal, &app.slug, &git_ref, &row.sha).await {
         BundleGate::Ready(key) => key,
         BundleGate::StoreUnavailable => return Ok(None),
-        BundleGate::NotFinal => {
+        BundleGate::NotFinal if row.intent == TargetIntent::Rollback => {
             tracing::debug!(
                 slug = %app.slug,
                 sha = %row.sha,
                 git_ref = %git_ref,
-                "target driver: push mirror has no HEAD to judge against; leaving queued",
+                "target driver: push mirror cannot judge this ref yet; leaving queued",
             );
             return Ok(None);
         }
@@ -626,7 +629,14 @@ async fn prepare_attempt(
             close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
             return Ok(None);
         }
-        BundleGate::Missing if row_outlived_grace(&row, cfg.missing_bundle_grace_s) => {
+        // A deploy or resume outlives the grace with no bundle and no
+        // resolvable ref: the commit provably never reached the runner
+        // (a first mirror push that never arrives, a deleted ref), so
+        // leaving it queued would wedge it silently.
+        BundleGate::Missing | BundleGate::NotFinal
+            if row.intent != TargetIntent::Rollback
+                && row_outlived_grace(&row, cfg.missing_bundle_grace_s) =>
+        {
             let detail = format!(
                 "commit {} never reached {} (no bundle within {}): push the commit \
                  to {} and trigger the deploy again",
@@ -638,7 +648,7 @@ async fn prepare_attempt(
             close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
             return Ok(None);
         }
-        BundleGate::Missing => return Ok(None),
+        BundleGate::Missing | BundleGate::NotFinal => return Ok(None),
     };
     // One deploy per app at a time; a busy app keeps its queued row for the
     // next tick instead of failing it.
@@ -784,20 +794,24 @@ enum MirrorProbe {
     StoreDown,
 }
 
-/// True when the bare mirror's `HEAD` resolves to a commit. Existence is
-/// not enough: a sync against an empty store leaves a dangling HEAD
-/// behind, and a dangling HEAD judges no history.
-async fn rev_parse_head(git_dir: &str) -> Result<String, String> {
+/// True when `rev` resolves to a commit in the bare mirror. Resolvability,
+/// not mere existence: a sync against an empty store leaves a dangling
+/// HEAD behind, and a dangling ref judges no history.
+async fn rev_parse_commit(git_dir: &str, rev: &str) -> bool {
     exec::run_cmd(
         "git",
-        &[git_dir, "rev-parse", "--verify", "HEAD^{commit}"],
+        &[
+            git_dir,
+            "rev-parse",
+            "--verify",
+            &format!("{rev}^{{commit}}"),
+        ],
         None,
         &[],
         Duration::from_secs(10),
     )
     .await
-    .map(|out| out.trim().to_string())
-    .map_err(|e| format!("{e:#}"))
+    .is_ok()
 }
 
 /// The pipeline's warm-mirror read, reused by the driver gate and bound
@@ -811,11 +825,12 @@ async fn rev_parse_head(git_dir: &str) -> Result<String, String> {
 /// force-moves them on every production run (rollbacks included), so they
 /// track the last deploy, not upstream history — reading them would fail a
 /// roll-forward between rollbacks and admit branch-deploy commits. When the
-/// push mirror has no resolvable HEAD, the probe syncs it through the
+/// push mirror's HEAD won't resolve, the probe syncs it through the
 /// process WAL (never a second WAL, whose locks wouldn't be shared): a
-/// sync error reads as a store outage, and a mirror still without a
-/// resolvable HEAD reads as not final. Both probes are read-only and
-/// bounded; a missing ref or an unknown SHA is simply absent.
+/// sync error reads as a store outage. What is judged afterwards is the
+/// target ref itself, so a preview ref drives while `main` is still
+/// unborn; a ref that still won't resolve is not final. Both probes are
+/// read-only and bounded; an unknown SHA is simply absent.
 async fn mirror_probe(
     cfg: &Config,
     wal: &GitWal,
@@ -827,7 +842,7 @@ async fn mirror_probe(
     let push_dir = format!("--git-dir={}", push_bare.display());
     // Resolvability, not mere existence: a sync against an empty store
     // leaves a dangling HEAD behind, which judges nothing.
-    if rev_parse_head(&push_dir).await.is_err() {
+    if !rev_parse_commit(&push_dir, "HEAD").await {
         // Cold or empty-shell push mirror (wipe/restore): rebuild from
         // the store before judging history. Only this case syncs — a
         // warm mirror's refs move on pushes, which the probe reads
@@ -835,7 +850,7 @@ async fn mirror_probe(
         if wal.ensure_synced(slug).await.is_err() {
             return MirrorProbe::StoreDown;
         }
-        if rev_parse_head(&push_dir).await.is_err() {
+        if !rev_parse_commit(&push_dir, git_ref).await {
             return MirrorProbe::NotFinal;
         }
     }
@@ -7719,6 +7734,67 @@ mod tests {
             );
         }
 
+        /// A deploy that outlives the grace with no resolvable ref closes
+        /// too: when the push mirror has nothing to judge (a first mirror
+        /// push that never arrives), the commit provably never reached the
+        /// runner, so staying queued would wedge it silently. Rollbacks in
+        /// the same state keep waiting (see
+        /// `rollback_waits_out_a_cold_push_mirror`).
+        #[tokio::test]
+        async fn driver_fails_graceless_deploys_without_a_ref() {
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("noref").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            // No mirrors at all, and older than the default grace: the
+            // sync rebuilds nothing from the empty store, so there is no
+            // ref to judge — and the row is old enough to call it final.
+            sqlx::query("UPDATE target_deployment SET created_at = ? WHERE id = ?")
+                .bind("2020-01-01T00:00:00.000Z")
+                .bind(&deployment_id)
+                .execute(pool)
+                .await
+                .expect("backdate");
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.wal,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 0
+                }
+            );
+            assert!(executor.walked.lock().unwrap().is_empty());
+            let row = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.status, TargetDeployStatus::Failed);
+            let error = row.error.expect("a failed attempt names its cause");
+            assert!(
+                error.contains(&SHA_A[..12]) && error.contains("never reached"),
+                "actionable cause, got: {error}"
+            );
+        }
+
         /// A store outage still retries: when the listing itself fails the
         /// driver cannot tell "pruned" from "unreachable", so the row stays
         /// queued for a later tick instead of failing.
@@ -8192,6 +8268,94 @@ mod tests {
                 .expect("read")
                 .expect("target");
             assert_eq!(target.serving_sha.as_deref(), Some(feature_sha.as_str()));
+            assert_eq!(
+                get_deployment(pool, &deployment_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Serving
+            );
+        }
+
+        /// A preview ref drives while `main` is still unborn: the probe
+        /// judges the target ref itself, not HEAD, so a dangling HEAD
+        /// with a live preview ref still serves. A HEAD-only check would
+        /// leave this row queued until the grace.
+        #[tokio::test]
+        async fn preview_drives_while_main_is_unborn() {
+            use std::time::Duration;
+
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("unbornmain").await;
+            let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+            let (_main_sha, feature_sha) = seed_mirror_with_branch(&work, &app.slug).await;
+            // Unborn main on the push mirror only: delete the ref and
+            // point HEAD at it, the way a feature-only repo looks.
+            let push = work.join("git-http").join(format!("{}.git", app.slug));
+            let git_dir = format!("--git-dir={}", push.display());
+            for args in [
+                vec!["update-ref", "-d", "refs/heads/main"],
+                vec!["symbolic-ref", "HEAD", "refs/heads/main"],
+            ] {
+                let mut refs = vec![git_dir.as_str()];
+                refs.extend(args.iter().copied());
+                crate::host::exec::run_cmd(
+                    "git",
+                    &refs,
+                    None,
+                    &[("GIT_CONFIG_NOSYSTEM", "1")],
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("reshape push mirror");
+            }
+            let env = crate::db::create_environment(
+                pool,
+                &harness.state.config,
+                crate::db::NewEnvironment {
+                    app_id: &app.id,
+                    slug: &app.slug,
+                    label: "feature",
+                    kind: crate::models::EnvironmentKind::Branch,
+                    git_ref: "refs/heads/feature",
+                    created_by: "local",
+                    listen: 31224,
+                    internal: 31225,
+                },
+            )
+            .await
+            .expect("preview environment");
+            assert_eq!(env.git_ref, "refs/heads/feature");
+            let target = ensure_preview_target(pool, &app.id, "refs/heads/feature")
+                .await
+                .expect("preview target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, &feature_sha, TargetIntent::Deploy)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.wal,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 1
+                }
+            );
             assert_eq!(
                 get_deployment(pool, &deployment_id)
                     .await
