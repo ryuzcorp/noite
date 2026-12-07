@@ -2,7 +2,19 @@
 // the desktop sidebar, and the phone tab bar. Pairing state lives in memory
 // (see pages/_lib/session.ts), so every page except Settings is useful only
 // once paired — each page explains that itself when unpaired.
-import { GitBranch, History, House, FlaskConical, Settings, TerminalSquare } from "lucide"; // vice:nav-icons
+import {
+  ChartColumn,
+  GitBranch,
+  History,
+  House,
+  FlaskConical,
+  KeyRound,
+  Rocket,
+  Settings,
+  SlidersHorizontal,
+  TerminalSquare,
+  TriangleAlert,
+} from "lucide"; // vice:nav-icons
 import type { IconNode } from "lucide";
 
 export interface NavItem {
@@ -15,8 +27,13 @@ export const NAV: readonly NavItem[] = [
   { href: "/", label: "Home", icon: House },
   { href: "/projects", label: "Projects", icon: GitBranch },
   { href: "/deploy", label: "Deploy", icon: TerminalSquare },
+  { href: "/deployments", label: "Deployments", icon: Rocket },
   { href: "/replay", label: "Replay", icon: FlaskConical },
   { href: "/ci", label: "CI runs", icon: History },
+  { href: "/metrics", label: "Metrics", icon: ChartColumn },
+  { href: "/errors", label: "Errors", icon: TriangleAlert },
+  { href: "/env", label: "Env", icon: KeyRound },
+  { href: "/project-settings", label: "Project", icon: SlidersHorizontal },
   // vice:nav-items — add_example inserts pages above this line
   { href: "/settings", label: "Settings", icon: Settings },
 ];

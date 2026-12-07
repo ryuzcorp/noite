@@ -133,3 +133,31 @@ export function Mono({ text, label }: { text: string; label?: string }) {
 export function Subtle({ children }: { children?: View }) {
   return <p class={stylex.attrs(styles.subtle).class}>{children}</p>;
 }
+
+/** A 403 from the runner is a scope denial, not a fetch failure: name the
+ * missing scope (the grant in the header cannot do this) instead of
+ * surfacing a bare `forbidden`. Every other error keeps its code. */
+export function NeedsScope({
+  status,
+  code,
+  message,
+  scope,
+}: {
+  status: number;
+  code: string;
+  message: string;
+  scope: string;
+}) {
+  if (status === 403) {
+    return (
+      <Note title="Needs scope">
+        This grant cannot do that — pair again with the `{scope}` scope and retry.
+      </Note>
+    );
+  }
+  return (
+    <Note tone="destructive" title="Request failed">
+      {code}: {message}
+    </Note>
+  );
+}

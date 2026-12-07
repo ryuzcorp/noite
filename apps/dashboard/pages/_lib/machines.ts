@@ -181,6 +181,89 @@ export function deployDismissed(state: DeployRequest): DeployRequest {
   return DeployRequest.Idle();
 }
 
+// --- Ops confirm ---------------------------------------------------------------
+//
+// One shared confirm → send → done/failed machine for every ops mutation
+// (env set/delete, error triage, domain claim/verify/remove, limits and
+// settings writes). The `action` names the mutation (`env.delete`,
+// `error.triage`, …) and `summary` is the human line shown in the confirm
+// note — the value being written never lands here, so a secret can never
+// reach the machine state.
+//
+// ```mermaid
+// stateDiagram-v2
+//   [*] --> Idle
+//   Idle --> Confirming: Started
+//   Confirming --> Sending: Confirmed
+//   Confirming --> Idle: Cancelled
+//   Sending --> Done: Succeeded
+//   Sending --> Failed: Failed
+//   Failed --> Sending: Confirmed
+//   Failed --> Idle: Cancelled
+//   Done --> Idle: Dismissed
+// ```
+export type OpsConfirm = Data.TaggedEnum<{
+  Idle: Record<never, never>;
+  Confirming: {
+    readonly action: string;
+    readonly summary: string;
+  };
+  Sending: {
+    readonly action: string;
+    readonly summary: string;
+  };
+  Done: {
+    readonly action: string;
+    readonly summary: string;
+  };
+  Failed: {
+    readonly action: string;
+    readonly summary: string;
+    readonly error: string;
+  };
+}>;
+
+export const OpsConfirm = Data.taggedEnum<OpsConfirm>();
+
+export function opsStarted(action: string, summary: string): OpsConfirm {
+  return OpsConfirm.Confirming({ action, summary });
+}
+
+export function opsConfirmed(state: OpsConfirm): OpsConfirm {
+  if (state._tag !== "Confirming" && state._tag !== "Failed") {
+    return state;
+  }
+  return OpsConfirm.Sending({ action: state.action, summary: state.summary });
+}
+
+export function opsCancelled(state: OpsConfirm): OpsConfirm {
+  if (state._tag !== "Confirming" && state._tag !== "Failed") {
+    return state;
+  }
+  return OpsConfirm.Idle();
+}
+
+export function opsSucceeded(state: OpsConfirm): OpsConfirm {
+  if (state._tag !== "Sending") {
+    return state;
+  }
+  return OpsConfirm.Done({ action: state.action, summary: state.summary });
+}
+
+export function opsFailed(state: OpsConfirm, error: string): OpsConfirm {
+  if (state._tag !== "Sending") {
+    return state;
+  }
+  return OpsConfirm.Failed({ action: state.action, error, summary: state.summary });
+}
+
+export function opsDismissed(state: OpsConfirm): OpsConfirm {
+  if (state._tag !== "Done") {
+    return state;
+  }
+  return OpsConfirm.Idle();
+}
+
 // --- Stream connection -----------------------------------------------------------
 //
 // ```mermaid

@@ -28,6 +28,11 @@ runner's `/v2` API with the pairing grant in the `Authorization` header.
 - `/deploy` — production deploy by SHA (idempotency key) + rollback, build stream
 - `/replay` — start/status/diff/display/cancel, D1 schema dump
 - `/ci` — runs list/get/log/rerun/cancel
+- `/deployments` — targets (production + previews) and paginated deploy history with status/target filters
+- `/metrics` — windowed request/latency/CPU counters, per-kind breakdown, app log history
+- `/errors` — grouped issues with counts, occurrences, resolve/ignore triage
+- `/env` — masked env list, guarded set/delete (secrets never echo after send)
+- `/project-settings` — identity fields, domains with verification status, limit overrides
 - `/settings` — theme picker (from the VICE template)
 
 ## Checks

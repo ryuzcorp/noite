@@ -33,7 +33,7 @@ function schemaProperties(name: string): Record<string, unknown> {
   return schema.properties ?? {};
 }
 
-function expectMethod(path: string, method: "get" | "post"): void {
+function expectMethod(path: string, method: "get" | "post" | "patch" | "put" | "delete"): void {
   expect(pathItem(path)[method], `${method.toUpperCase()} ${path}`).toBeDefined();
 }
 
@@ -98,6 +98,42 @@ describe("routes the dashboard calls", () => {
     expectMethod("/v2/projects/{project_id}/ci/runs/{run_id}/rerun", "post");
     expectMethod("/v2/projects/{project_id}/ci/runs/{run_id}/cancel", "post");
   });
+
+  test("ops history: deployments, targets, metrics, logs", () => {
+    for (const path of [
+      "/v2/projects/{project_id}/deployments",
+      "/v2/projects/{project_id}/targets",
+      "/v2/projects/{project_id}/metrics",
+      "/v2/projects/{project_id}/metrics/breakdown",
+      "/v2/projects/{project_id}/metrics/version",
+      "/v2/projects/{project_id}/logs",
+    ]) {
+      expectMethod(path, "get");
+    }
+  });
+
+  test("ops errors: list, detail, triage", () => {
+    expectMethod("/v2/projects/{project_id}/errors", "get");
+    expectMethod("/v2/projects/{project_id}/errors/{fingerprint}", "get");
+    expectMethod("/v2/projects/{project_id}/errors/{fingerprint}", "patch");
+  });
+
+  test("ops env: masked list, set, delete", () => {
+    expectMethod("/v2/projects/{project_id}/env", "get");
+    expectMethod("/v2/projects/{project_id}/env", "post");
+    expectMethod("/v2/projects/{project_id}/env/{name}", "delete");
+  });
+
+  test("ops settings: identity, domains, limits", () => {
+    expectMethod("/v2/projects/{project_id}/settings", "get");
+    expectMethod("/v2/projects/{project_id}/settings", "patch");
+    expectMethod("/v2/projects/{project_id}/domains", "get");
+    expectMethod("/v2/projects/{project_id}/domains", "post");
+    expectMethod("/v2/projects/{project_id}/domains/verify", "post");
+    expectMethod("/v2/projects/{project_id}/domains/{hostname}", "delete");
+    expectMethod("/v2/projects/{project_id}/limits", "get");
+    expectMethod("/v2/projects/{project_id}/limits", "put");
+  });
 });
 
 describe("schemas the dashboard reads", () => {
@@ -122,5 +158,29 @@ describe("schemas the dashboard reads", () => {
     expectFields("WorkflowRunView", ["runId", "projectId", "sha", "status", "trigger"]);
     expectFields("WorkflowRunPage", ["runs", "nextCursor"]);
     expectFields("RunLogView", ["runId", "status", "log"]);
+  });
+
+  test("ops deploy history and targets", () => {
+    expectFields("DeploymentPage", ["deployments", "nextCursor"]);
+    expectFields("TargetSummary", [
+      "id",
+      "projectId",
+      "kind",
+      "sourceRef",
+      "currentGeneration",
+      "createdAt",
+    ]);
+  });
+
+  test("ops env and settings", () => {
+    expectFields("EnvVarView", ["name", "value", "secret", "updatedAt"]);
+    expectFields("SetEnvBody", ["name", "value"]);
+    expectFields("ProjectSettings", ["project", "domains", "limits"]);
+    expectFields("SettingsDomain", ["hostname", "status"]);
+    expectFields("SettingsLimits", ["clientRpm", "appRpm", "memoryMb", "sleepAfterS"]);
+    expectFields("TriageErrorBody", ["status"]);
+    expectFields("AddDomainBody", ["hostname"]);
+    expectFields("VerifyDomainBody", ["hostname"]);
+    expectFields("PutLimitsBody", ["clientRpm", "appRpm", "memoryMb", "sleepAfterS"]);
   });
 });

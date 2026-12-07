@@ -15,26 +15,43 @@
 //   standardized OAuth errors instead.
 import { clearSession, getGrant, setSession } from "./session.ts";
 import type {
+  AddDomainBody,
+  AppMetric,
   CiRun,
   CiRunLog,
   CiRunPage,
   DeploymentLog,
+  DeploymentPage,
+  EnvVarView,
+  ErrorIssueDetail,
+  ErrorIssueList,
+  MetricsBreakdown,
+  MetricsVersion,
   OAuthError,
   Project,
   ProjectPage,
+  ProjectSettings,
+  PatchSettingsBody,
   ProjectSyncStatus,
+  PutLimitsBody,
   QueueCiRunBody,
   ReplayDiff,
   ReplayDisplay,
   ReplayRunSummary,
   RunnerErrorBody,
   SchemaDump,
+  SetEnvBody,
+  SettingsDomain,
+  SettingsLimits,
   StartReplayBody,
   StartReplayResult,
   TargetAttempt,
+  TargetSummary,
   TokenResponse,
+  TriageErrorBody,
   TriggerDeploymentBody,
   TriggerRollbackBody,
+  VerifyDomainBody,
 } from "./v2.ts";
 
 /** How long one v2 call may take. The runner bounds handling at 15 s. */
@@ -455,6 +472,255 @@ export function cancelCiRun(
       method: "POST",
     },
   );
+}
+
+// --- Ops: deployments, targets, metrics, errors, env, settings ---------------
+//
+// Reads need `project:read`; every mutation needs `project:deploy` and hides
+// in the UI without it. A 403 answers `forbidden` — pages render that as a
+// "needs scope" note, never a dead end.
+
+export interface ListDeploymentsInput {
+  cursor?: string;
+  limit?: number;
+  status?: string;
+  targetId?: string;
+}
+
+export function listDeployments(
+  runnerUrl: string,
+  projectId: string,
+  input: ListDeploymentsInput = {},
+): Promise<DeploymentPage> {
+  const query = new URLSearchParams();
+  if (input.cursor !== undefined && input.cursor !== "") {
+    query.set("cursor", input.cursor);
+  }
+  if (input.limit !== undefined) {
+    query.set("limit", String(input.limit));
+  }
+  if (input.status !== undefined && input.status !== "") {
+    query.set("status", input.status);
+  }
+  if (input.targetId !== undefined && input.targetId !== "") {
+    query.set("targetId", input.targetId);
+  }
+  const suffix = query.size === 0 ? "" : `?${query.toString()}`;
+  return call<DeploymentPage>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/deployments${suffix}`,
+  );
+}
+
+export function listTargets(runnerUrl: string, projectId: string): Promise<TargetSummary[]> {
+  return call<TargetSummary[]>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/targets`);
+}
+
+export interface MetricsWindowInput {
+  hours?: number;
+  limit?: number;
+  environmentId?: string;
+}
+
+function windowQuery(input: MetricsWindowInput): string {
+  const query = new URLSearchParams();
+  if (input.hours !== undefined) {
+    query.set("hours", String(input.hours));
+  }
+  if (input.limit !== undefined) {
+    query.set("limit", String(input.limit));
+  }
+  if (input.environmentId !== undefined && input.environmentId !== "") {
+    query.set("environmentId", input.environmentId);
+  }
+  return query.size === 0 ? "" : `?${query.toString()}`;
+}
+
+export function getMetrics(
+  runnerUrl: string,
+  projectId: string,
+  input: MetricsWindowInput = {},
+): Promise<AppMetric[]> {
+  return call<AppMetric[]>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/metrics${windowQuery(input)}`,
+  );
+}
+
+export function getBreakdown(
+  runnerUrl: string,
+  projectId: string,
+  input: MetricsWindowInput = {},
+): Promise<MetricsBreakdown> {
+  return call<MetricsBreakdown>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/metrics/breakdown${windowQuery(input)}`,
+  );
+}
+
+export function getMetricsVersion(
+  runnerUrl: string,
+  projectId: string,
+  environmentId?: string,
+): Promise<MetricsVersion> {
+  const input: MetricsWindowInput = environmentId === undefined ? {} : { environmentId };
+  return call<MetricsVersion>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/metrics/version${windowQuery(input)}`,
+  );
+}
+
+export function getLogHistory(
+  runnerUrl: string,
+  projectId: string,
+  input: MetricsWindowInput = {},
+): Promise<string[]> {
+  return call<string[]>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/logs${windowQuery(input)}`,
+  );
+}
+
+export function listErrors(
+  runnerUrl: string,
+  projectId: string,
+  status?: string,
+  environmentId?: string,
+): Promise<ErrorIssueList> {
+  const query = new URLSearchParams();
+  if (status !== undefined && status !== "") {
+    query.set("status", status);
+  }
+  if (environmentId !== undefined && environmentId !== "") {
+    query.set("environmentId", environmentId);
+  }
+  const suffix = query.size === 0 ? "" : `?${query.toString()}`;
+  return call<ErrorIssueList>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/errors${suffix}`,
+  );
+}
+
+export function getErrorDetail(
+  runnerUrl: string,
+  projectId: string,
+  fingerprint: string,
+): Promise<ErrorIssueDetail> {
+  return call<ErrorIssueDetail>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
+  );
+}
+
+export function triageError(
+  runnerUrl: string,
+  projectId: string,
+  fingerprint: string,
+  body: TriageErrorBody,
+): Promise<{ ok: boolean }> {
+  return call(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/errors/${encodeURIComponent(fingerprint)}`,
+    { body, method: "PATCH" },
+  );
+}
+
+export function listEnv(runnerUrl: string, projectId: string): Promise<EnvVarView[]> {
+  return call<EnvVarView[]>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/env`);
+}
+
+export function setEnv(
+  runnerUrl: string,
+  projectId: string,
+  body: SetEnvBody,
+): Promise<EnvVarView> {
+  return call<EnvVarView>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/env`, {
+    body,
+    method: "POST",
+  });
+}
+
+export function deleteEnv(
+  runnerUrl: string,
+  projectId: string,
+  name: string,
+): Promise<{ ok: boolean }> {
+  return call(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(name)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function getSettings(runnerUrl: string, projectId: string): Promise<ProjectSettings> {
+  return call<ProjectSettings>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/settings`);
+}
+
+export function patchSettings(
+  runnerUrl: string,
+  projectId: string,
+  body: PatchSettingsBody,
+): Promise<ProjectSettings> {
+  return call<ProjectSettings>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/settings`,
+    { body, method: "PATCH" },
+  );
+}
+
+export function listDomains(runnerUrl: string, projectId: string): Promise<SettingsDomain[]> {
+  return call<SettingsDomain[]>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/domains`);
+}
+
+export function addDomain(
+  runnerUrl: string,
+  projectId: string,
+  body: AddDomainBody,
+): Promise<SettingsDomain[]> {
+  return call<SettingsDomain[]>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/domains`,
+    { body, method: "POST" },
+  );
+}
+
+export function verifyDomain(
+  runnerUrl: string,
+  projectId: string,
+  body: VerifyDomainBody,
+): Promise<SettingsDomain[]> {
+  return call<SettingsDomain[]>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/domains/verify`,
+    { body, method: "POST" },
+  );
+}
+
+export function removeDomain(
+  runnerUrl: string,
+  projectId: string,
+  hostname: string,
+): Promise<SettingsDomain[]> {
+  return call<SettingsDomain[]>(
+    runnerUrl,
+    `/v2/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(hostname)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function getLimits(runnerUrl: string, projectId: string): Promise<SettingsLimits> {
+  return call<SettingsLimits>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/limits`);
+}
+
+export function putLimits(
+  runnerUrl: string,
+  projectId: string,
+  body: PutLimitsBody,
+): Promise<SettingsLimits> {
+  return call<SettingsLimits>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/limits`, {
+    body,
+    method: "PUT",
+  });
 }
 
 // --- Fetch-based SSE ----------------------------------------------------------

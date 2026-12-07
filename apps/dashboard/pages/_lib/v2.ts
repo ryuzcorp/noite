@@ -234,3 +234,206 @@ export interface RunnerErrorBody {
   code: string;
   message: string;
 }
+
+/** `GET .../deployments`: keyset page, newest first. */
+export interface DeploymentPage {
+  deployments: TargetAttempt[];
+  nextCursor?: string;
+}
+
+/** One routable target: committed pointers plus the newest attempt's outcome. */
+export interface TargetSummary {
+  id: string;
+  projectId: string;
+  /** `production` or `preview`. */
+  kind: string;
+  /** `production`, or `refs/heads/<branch>` for a preview. */
+  sourceRef: string;
+  desiredSha?: string;
+  servingSha?: string;
+  servingDeploymentId?: string;
+  currentGeneration: number;
+  pinnedSha?: string;
+  pinnedReason?: string;
+  lastStatus?: string;
+  lastDeploymentId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One hourly counter row (`GET .../metrics` returns an array of these). */
+export interface AppMetric {
+  appId: string;
+  bucketTs: string;
+  requests: number;
+  errors: number;
+  p50Ms: number;
+  p95Ms: number;
+  memoryMaxBytes: number;
+  memoryAvgBytes: number;
+  cpuMs: number;
+}
+
+export interface BreakdownEntry {
+  value: string;
+  requests: number;
+}
+
+/** `GET .../metrics/breakdown`: per-kind top values over one window. */
+export interface MetricsBreakdown {
+  browsers: BreakdownEntry[];
+  os: BreakdownEntry[];
+  paths: BreakdownEntry[];
+  referrers: BreakdownEntry[];
+}
+
+/** `GET .../metrics/version`: the window-query polling version. */
+export interface MetricsVersion {
+  version: number;
+}
+
+/** Per-status issue counts (`errors.list` result). */
+export interface ErrorCounts {
+  open: number;
+  resolved: number;
+  ignored: number;
+}
+
+/** One grouped error issue. Wire field names mirror the runner's camelCase. */
+export interface ErrorIssue {
+  fingerprint: string;
+  kind: string;
+  message: string;
+  culprit: string;
+  handler: string;
+  source: string;
+  count: number;
+  firstSeenUs: number;
+  lastSeenUs: number;
+  firstSha?: string;
+  lastSha?: string;
+  status: string;
+  regressed: boolean;
+  statusAtUs?: number;
+}
+
+/** One issue plus its 24-hour series. */
+export interface ErrorIssueView {
+  fingerprint: string;
+  kind: string;
+  message: string;
+  culprit: string;
+  handler: string;
+  source: string;
+  count: number;
+  firstSeenUs: number;
+  lastSeenUs: number;
+  firstSha?: string;
+  lastSha?: string;
+  status: string;
+  regressed: boolean;
+  statusAtUs?: number;
+  hourly: number[];
+}
+
+/** `GET .../errors`: one status's issues with counts. */
+export interface ErrorIssueList {
+  issues: ErrorIssueView[];
+  counts: ErrorCounts;
+}
+
+/** One stored error occurrence with parsed frames and logs. */
+export interface ErrorEventView {
+  tsUs: number;
+  traceId: string;
+  source: string;
+  handler: string;
+  cell: string;
+  kind: string;
+  message: string;
+  context: string;
+  frames: Array<{ file: string; line: number; column: number; function?: string }>;
+  logs: string[];
+  method: string;
+  path: string;
+  httpStatus: number;
+  browser: string;
+  os: string;
+  sha: string;
+  url: string;
+  release: string;
+  environment: string;
+}
+
+/** `GET .../errors/{fingerprint}`: the issue plus its recent occurrences. */
+export interface ErrorIssueDetail {
+  issue: ErrorIssueView;
+  events: ErrorEventView[];
+}
+
+/** `PATCH .../errors/{fingerprint}` body: triage one issue. */
+export interface TriageErrorBody {
+  status: string;
+}
+
+/** One env row: the value travels only for non-secret (`FLAG_*` 1/0) rows. */
+export interface EnvVarView {
+  name: string;
+  value: string;
+  secret: boolean;
+  updatedAt: string;
+}
+
+/** `POST .../env` body: which variable to write. */
+export interface SetEnvBody {
+  name: string;
+  value: string;
+}
+
+/** One custom domain claim (verification tokens never reach the browser). */
+export interface SettingsDomain {
+  hostname: string;
+  status: string;
+  verifiedAt?: string;
+}
+
+/** The app's limit overrides (`null` = platform default). */
+export interface SettingsLimits {
+  clientRpm?: number | null;
+  appRpm?: number | null;
+  memoryMb?: number | null;
+  sleepAfterS?: number | null;
+}
+
+/** `GET .../settings`: safe identity fields plus domains and limits. */
+export interface ProjectSettings {
+  project: Project;
+  domains: SettingsDomain[];
+  limits: SettingsLimits;
+}
+
+/** `PATCH .../settings` body: every field optional, only present fields apply. */
+export interface PatchSettingsBody {
+  desiredState?: string;
+  clientRpm?: number | null;
+  appRpm?: number | null;
+  memoryMb?: number | null;
+  sleepAfterS?: number | null;
+}
+
+/** `POST .../domains` body: which hostname to claim. */
+export interface AddDomainBody {
+  hostname: string;
+}
+
+/** `POST .../domains/verify` body: which claim to prove. */
+export interface VerifyDomainBody {
+  hostname: string;
+}
+/** `PUT .../limits` body: per-app overrides, `null` clears to default. */
+export interface PutLimitsBody {
+  clientRpm?: number | null;
+  appRpm?: number | null;
+  memoryMb?: number | null;
+  sleepAfterS?: number | null;
+}

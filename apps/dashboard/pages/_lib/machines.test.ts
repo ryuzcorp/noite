@@ -18,6 +18,12 @@ import {
   deployFailed,
   deployStarted,
   deploySucceeded,
+  opsCancelled,
+  opsConfirmed,
+  opsDismissed,
+  opsFailed,
+  opsStarted,
+  opsSucceeded,
   streamClosed,
   streamDropped,
   streamForbidden,
@@ -103,6 +109,42 @@ describe("deploy request", () => {
     expect(deploySucceeded(idle, "d", "s")._tag).toBe("Confirming");
     expect(deployFailed(idle, "e")._tag).toBe("Confirming");
     expect(deployDismissed(idle)._tag).toBe("Confirming");
+  });
+});
+
+describe("ops confirm", () => {
+  test("env delete walks Confirming → Sending → Done without the value", () => {
+    const confirming = opsStarted("env.delete", "Delete FOO from p1");
+    expect(confirming._tag).toBe("Confirming");
+    const sending = opsConfirmed(confirming);
+    expect(sending._tag).toBe("Sending");
+    const done = opsSucceeded(sending);
+    expect(done._tag).toBe("Done");
+    if (done._tag === "Done") {
+      expect(done.action).toBe("env.delete");
+      expect(done.summary).not.toContain("s3cr3t");
+    }
+    expect(opsDismissed(done)._tag).toBe("Idle");
+  });
+
+  test("a failed triage retries the same action, then cancels", () => {
+    const sending = opsConfirmed(opsStarted("error.triage", "Resolve abc in p1"));
+    const failed = opsFailed(sending, "forbidden");
+    expect(failed._tag).toBe("Failed");
+    const retry = opsConfirmed(failed);
+    expect(retry._tag).toBe("Sending");
+    if (retry._tag === "Sending") {
+      expect(retry.action).toBe("error.triage");
+    }
+    expect(opsCancelled(failed)._tag).toBe("Idle");
+  });
+
+  test("stray events never move the machine", () => {
+    const idle = opsStarted("domain.add", "Claim example.com on p1");
+    expect(opsSucceeded(idle)._tag).toBe("Confirming");
+    expect(opsFailed(idle, "e")._tag).toBe("Confirming");
+    expect(opsDismissed(idle)._tag).toBe("Confirming");
+    expect(opsConfirmed(opsSucceeded(opsConfirmed(idle)))._tag).toBe("Done");
   });
 });
 

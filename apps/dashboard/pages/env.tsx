@@ -1,0 +1,314 @@
+// Env vars: masked list plus add/edit/delete behind confirm machines.
+// The runner masks every secret server-side (`secret: true` rows carry an
+// empty value); only `FLAG_*` toggles holding `1`/`0` travel in plain. This
+// page never echoes a typed value after send — it renders the masked row
+// the runner returns and clears the input.
+
+import * as stylex from "@stylexjs/stylex";
+import { button } from "coatx/button";
+import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
+import { input } from "coatx/input";
+import { label } from "coatx/label";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { atom } from "ilha";
+
+import {
+  opsCancelled,
+  opsConfirmed,
+  opsDismissed,
+  opsFailed,
+  opsStarted,
+  opsSucceeded,
+  type OpsConfirm,
+} from "./_lib/machines.ts";
+import { deleteEnv, listEnv, RunnerError, setEnv } from "./_lib/runner.ts";
+import { hasScope } from "./_lib/session.ts";
+import { readSession } from "./_lib/store.ts";
+import type { EnvVarView } from "./_lib/v2.ts";
+import { NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
+
+const styles = stylex.create({
+  stack: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "1rem",
+  },
+});
+
+interface Failure {
+  status: number;
+  code: string;
+  message: string;
+}
+
+function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
+  const projectInput = atom("");
+  const nameInput = atom("");
+  const valueInput = atom("");
+  const pendingName = atom("");
+  const rows = atom<EnvVarView[]>([]);
+  const confirm = atom<OpsConfirm>({ _tag: "Idle" });
+  const failure = atom<Failure | null>(null);
+  const working = atom(false);
+
+  function fail(error: unknown): void {
+    failure.set(
+      error instanceof RunnerError
+        ? { code: error.code, message: error.message, status: error.status }
+        : { code: "error", message: String(error), status: 0 },
+    );
+  }
+
+  const canMutate = hasScope("project:deploy");
+
+  async function load(): Promise<void> {
+    const id = projectInput().trim();
+    if (id === "") {
+      failure.set({ code: "input", message: "Enter a project id.", status: 0 });
+      return;
+    }
+    working.set(true);
+    failure.set(null);
+    try {
+      rows.set(await listEnv(runnerUrl, id));
+    } catch (error) {
+      fail(error);
+    } finally {
+      working.set(false);
+    }
+  }
+
+  function reviewSet(): void {
+    const name = nameInput().trim();
+    if (name === "") {
+      failure.set({ code: "input", message: "Enter a variable name.", status: 0 });
+      return;
+    }
+    pendingName.set(name);
+    confirm.set(opsStarted("env.set", `Set ${name} on ${projectInput().trim()}`));
+  }
+
+  function reviewDelete(name: string): void {
+    pendingName.set(name);
+    confirm.set(opsStarted("env.delete", `Delete ${name} from ${projectInput().trim()}`));
+  }
+
+  async function send(): Promise<void> {
+    const id = projectInput().trim();
+    const state = opsConfirmed(confirm());
+    confirm.set(state);
+    if (state._tag !== "Sending") {
+      return;
+    }
+    try {
+      if (state.action === "env.delete") {
+        await deleteEnv(runnerUrl, id, pendingName());
+      } else {
+        await setEnv(runnerUrl, id, { name: pendingName(), value: valueInput() });
+      }
+      // The typed value never renders again: clear it, then show the
+      // masked rows the runner returns.
+      valueInput.set("");
+      confirm.set(opsSucceeded(state));
+      rows.set(await listEnv(runnerUrl, id));
+    } catch (error) {
+      confirm.set(
+        opsFailed(
+          state,
+          error instanceof RunnerError ? `${error.code}: ${error.message}` : String(error),
+        ),
+      );
+    }
+  }
+
+  const failureSnapshot = failure();
+  const confirmState = confirm();
+  return (
+    <div class={stylex.attrs(styles.stack).class}>
+      <section aria-label="Environment variables" class={card()}>
+        <div class={cardHeader()}>
+          <h2 class={cardTitle()}>Env vars</h2>
+          <p class={cardDescription()}>
+            Secrets stay masked — a secret row reads empty with its badge, never its value.
+          </p>
+        </div>
+        <div class={cardContent()}>
+          <div class={stylex.attrs(styles.stack).class}>
+            <label class={label()} for="env-project">
+              Project id
+            </label>
+            <input
+              id="env-project"
+              class={input()}
+              type="text"
+              placeholder="project id"
+              autocomplete="off"
+              spellcheck={false}
+              value={projectInput()}
+              oninput={(event) => projectInput.set((event.target as HTMLInputElement).value)}
+            />
+            <Row>
+              <button
+                type="button"
+                class={button()}
+                disabled={working()}
+                onclick={() => void load()}
+              >
+                {working() ? "Loading…" : "Load"}
+              </button>
+              <Subtle>
+                {rows().length === 0 ? "No variables loaded." : `${rows().length} shown`}
+              </Subtle>
+            </Row>
+            {failureSnapshot === null ? null : (
+              <NeedsScope
+                status={failureSnapshot.status}
+                code={failureSnapshot.code}
+                message={failureSnapshot.message}
+                scope="project:read"
+              />
+            )}
+            {rows().length === 0 ? null : (
+              <div class={tableContainer()}>
+                <table class={table()}>
+                  <thead class={tableHeader()}>
+                    <tr class={tableRow()}>
+                      <th class={tableHead()}>Name</th>
+                      <th class={tableHead()}>Value</th>
+                      <th class={tableHead()}>Delete</th>
+                    </tr>
+                  </thead>
+                  <tbody class={tableBody()}>
+                    {rows().map((row) => (
+                      <tr key={row.name} class={tableRow()}>
+                        <td class={tableCell()}>{row.name}</td>
+                        <td class={tableCell()}>
+                          {row.secret ? "•••••• (secret, masked)" : row.value}
+                        </td>
+                        <td class={tableCell()}>
+                          {!canMutate ? null : (
+                            <button
+                              type="button"
+                              class={button({ variant: "outline" })}
+                              onclick={() => reviewDelete(row.name)}
+                            >
+                              Delete…
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {!canMutate ? (
+              <Note title="Missing scope">
+                This grant has no `project:deploy` scope, so add, edit, and delete hide. Pair again
+                with the deploy scope to change variables.
+              </Note>
+            ) : (
+              <div class={stylex.attrs(styles.stack).class}>
+                <label class={label()} for="env-name">
+                  Variable name
+                </label>
+                <input
+                  id="env-name"
+                  class={input()}
+                  type="text"
+                  placeholder="API_KEY"
+                  autocomplete="off"
+                  spellcheck={false}
+                  value={nameInput()}
+                  oninput={(event) => nameInput.set((event.target as HTMLInputElement).value)}
+                />
+                <label class={label()} for="env-value">
+                  New value (never shown again after send)
+                </label>
+                <input
+                  id="env-value"
+                  class={input()}
+                  type="password"
+                  placeholder="value"
+                  autocomplete="off"
+                  spellcheck={false}
+                  value={valueInput()}
+                  oninput={(event) => valueInput.set((event.target as HTMLInputElement).value)}
+                />
+                {confirmState._tag === "Idle" ? (
+                  <Row>
+                    <button type="button" class={button()} onclick={() => reviewSet()}>
+                      Set variable…
+                    </button>
+                  </Row>
+                ) : (
+                  <div class={stylex.attrs(styles.stack).class}>
+                    <Note title={confirmState._tag === "Failed" ? "Write failed" : "Confirm write"}>
+                      {confirmState.summary}
+                      {confirmState._tag === "Failed" ? ` — ${confirmState.error}` : ""}
+                    </Note>
+                    <Row>
+                      {confirmState._tag === "Sending" ? (
+                        <Subtle>Sending…</Subtle>
+                      ) : confirmState._tag === "Done" ? (
+                        <button
+                          type="button"
+                          class={button({ variant: "outline" })}
+                          onclick={() => confirm.set(opsDismissed(confirmState))}
+                        >
+                          Done
+                        </button>
+                      ) : (
+                        <button type="button" class={button()} onclick={() => void send()}>
+                          {confirmState._tag === "Failed" ? "Retry" : "Confirm"}
+                        </button>
+                      )}
+                      {confirmState._tag === "Done" ? null : (
+                        <button
+                          type="button"
+                          class={button({ variant: "outline" })}
+                          onclick={() => confirm.set(opsCancelled(confirmState))}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </Row>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export default function Env() {
+  const session = readSession();
+  if (session === null) {
+    return (
+      <div class={stylex.attrs(styles.stack).class}>
+        <PageHeader title="Env vars" description="Masked variables, guarded writes." />
+        <Unpaired what="Env vars" />
+      </div>
+    );
+  }
+  return (
+    <div class={stylex.attrs(styles.stack).class}>
+      <PageHeader
+        title="Env vars"
+        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+      />
+      <EnvPanel key={session.grantId} runnerUrl={session.runnerUrl} />
+    </div>
+  );
+}
