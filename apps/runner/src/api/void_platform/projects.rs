@@ -477,7 +477,7 @@ mod tests {
         .await
         .expect("seed app");
         for key in [&app.id, "slug-app", "  slug-app  "] {
-            let found = app_or_404(&pool, key).await.ok().expect("resolves");
+            let found = app_or_404(&pool, key).await.expect("resolves");
             assert_eq!(found.id, app.id);
         }
         assert!(app_or_404(&pool, "no-such-project").await.is_err());

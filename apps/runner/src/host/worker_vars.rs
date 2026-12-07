@@ -777,7 +777,10 @@ mod tests {
         std::os::unix::fs::symlink(&victim, dir.join("wrangler.json")).unwrap();
         merge_deploy_root(&dir, &settings(&[("N", "v")]), "Settings").unwrap();
         // The link is replaced by a real file; the outside target is intact.
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), r#"{"name":"a","main":"w.js"}"#);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            r#"{"name":"a","main":"w.js"}"#
+        );
         assert!(std::fs::symlink_metadata(dir.join("wrangler.json"))
             .unwrap()
             .is_file());

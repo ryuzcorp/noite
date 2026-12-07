@@ -154,6 +154,38 @@ slug, field = os.environ['APP'], sys.argv[1]
 ps = json.load(sys.stdin)
 print(next(p[field] for p in ps if p['slug'] == slug))" "$1"
 }
+# IDs for any slug (proj_field covers $APP).
+proj_slug_field() {
+  slug="$1"; field="$2"
+  curl -s "$RUNNER/projects" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+slug, field = sys.argv[1], sys.argv[2]
+ps = json.load(sys.stdin)
+print(next(p[field] for p in ps if p['slug'] == slug))" "$slug" "$field"
+}
+# Block until no deployment on the slug is driving (pending/uploading/
+# migrating/prerendering). Steps that race a previous attempt (the CI
+# deploy in step 9, the Slice D cancel/conflict probes) call this first
+# instead of sleeping a fixed amount.
+wait_settled() {
+  slug="$1"
+  id="$(proj_slug_field "$slug" id)"
+  i=0
+  while [ "$i" -lt 60 ]; do
+    driving="$(curl -s "$RUNNER/projects/$id/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+act = d.get('activeDeploymentId')
+open_rows = [x for x in d['deployments'] if x['id'] != act and x.get('status') not in ('live', 'canceled', 'failed', 'stopped')]
+print(' '.join(x['id'][:8] + ':' + str(x.get('status')) for x in open_rows))")"
+    [ -z "$driving" ] && { echo "settled: $slug ok"; return 0; }
+    echo "waiting on $slug: $driving"
+    sleep 5
+    i=$((i + 1))
+  done
+  echo "FAIL: $slug never settled: $driving"
+  exit 1
+}
 
 cd "$WORK"
 log "1. discovery"
@@ -410,6 +442,235 @@ grep -q "request" "$WORK/requests.log" && echo "requests visible: ok" || { echo 
   && echo "logs unknown deployment empty: ok" || { echo "FAIL: logs unknown deployment"; exit 1; }
 rm -f "$MIGDIR/$NEXT" "$MIGDIR/$NEXT2"
 
+
+ log "8b. Slice D: workflows deploy + HTTP trigger + cron run"
+# A second app next to $APP: the same scaffold plus a workflow, a cron
+# job, and two pages (one that starts an instance, one that reads the
+# D1 marks both leave behind). The cron fires on the minute boundary, so
+# this step takes just over a minute when aligned unluckily.
+WFAPP="$APP-wf"
+mkdir -p "$WORK/$WFAPP"
+for f in "$WORK/$APP"/* "$WORK/$APP"/.[^.]*; do
+  [ -e "$f" ] || continue
+  case "$f" in
+    */node_modules|*/dist|*/.git|*/.void) continue;;
+    *) cp -r "$f" "$WORK/$WFAPP/";;
+  esac
+done
+ln -s "$WORK/$APP/node_modules" "$WORK/$WFAPP/node_modules"
+mkdir -p "$WORK/$WFAPP/workflows" "$WORK/$WFAPP/crons"
+cat > "$WORK/$WFAPP/workflows/hello.ts" <<'TS'
+import { defineWorkflow } from "void/workflows";
+
+export default defineWorkflow({
+  async run(_event, step, { env }) {
+    await step.do("mark", async () => {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS conformance_wf (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+      ).run();
+      await env.DB.prepare(
+        "INSERT OR REPLACE INTO conformance_wf (k, v) VALUES ('hello', 'wf-done')",
+      ).run();
+    });
+  },
+});
+TS
+cat > "$WORK/$WFAPP/crons/every-minute.ts" <<'TS'
+import { defineScheduled } from "void";
+
+export const cron = "* * * * *";
+
+export default defineScheduled(async (_controller, env) => {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS conformance_wf (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+  ).run();
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO conformance_wf (k, v) VALUES ('cron', 'cron-done')",
+  ).run();
+});
+TS
+cat > "$WORK/$WFAPP/pages/wfrun.server.ts" <<'TS'
+import { env } from "cloudflare:workers";
+import { defineHandler, defineHead } from "void";
+
+export interface Props {
+  id: string;
+}
+
+export const loader = defineHandler(async (): Promise<Props> => {
+  const instance = await env.WORKFLOW_HELLO.create();
+  return { id: instance.id };
+});
+
+export const head = defineHead(() => ({ title: "WF run" }));
+TS
+cat > "$WORK/$WFAPP/pages/wfrun.tsx" <<'TSX'
+import type { Props } from "./wfrun.server.ts";
+
+export default function WfRun({ id }: Props) {
+  return (
+    <main>
+      <h1>wfrun</h1>
+      <p data-testid="wfid">id: {id}</p>
+    </main>
+  );
+}
+TSX
+cat > "$WORK/$WFAPP/pages/wfcheck.server.ts" <<'TS'
+import { env } from "cloudflare:workers";
+import { defineHandler, defineHead } from "void";
+
+export interface Props {
+  hello: string;
+  cron: string;
+}
+
+export const loader = defineHandler(async (): Promise<Props> => {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS conformance_wf (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+  ).run();
+  const hello = await env.DB.prepare(
+    "SELECT v FROM conformance_wf WHERE k = 'hello'",
+  ).first<{ v: string }>();
+  const cron = await env.DB.prepare(
+    "SELECT v FROM conformance_wf WHERE k = 'cron'",
+  ).first<{ v: string }>();
+  return { hello: hello?.v ?? "missing", cron: cron?.v ?? "missing" };
+});
+
+export const head = defineHead(() => ({ title: "WF check" }));
+TS
+cat > "$WORK/$WFAPP/pages/wfcheck.tsx" <<'TSX'
+import type { Props } from "./wfcheck.server.ts";
+
+export default function WfCheck({ hello, cron }: Props) {
+  return (
+    <main>
+      <h1>wfcheck</h1>
+      <p data-testid="wfhello">hello: {hello}</p>
+      <p data-testid="wfcron">cron: {cron}</p>
+    </main>
+  );
+}
+TSX
+(cd "$WORK/$WFAPP" && "$VOID_BIN" deploy --platform void --project "$WFAPP" </dev/null >"$WORK/wfdeploy.log" 2>&1 | tail -6)
+grep -q "cron job" "$WORK/wfdeploy.log" || { echo "FAIL: no cron job scheduled"; tail -6 "$WORK/wfdeploy.log"; exit 1; }
+echo "cron job scheduled: ok"
+WFAPP_ID="$(proj_slug_field "$WFAPP" id)"
+WF_URL="$(proj_slug_field "$WFAPP" url)"
+[ -n "$WFAPP_ID" ] || { echo "FAIL: wf project missing"; exit 1; }
+echo "workflow project url: $WF_URL"
+curl -s "$WF_URL/wfrun" | grep -q 'wfid' || { echo "FAIL: wfrun page missing"; exit 1; }
+echo "workflow HTTP trigger accepted: ok"
+i=0
+while [ "$i" -lt 24 ]; do
+  curl -s "$WF_URL/wfcheck" | grep -q 'hello: wf-done' && break
+  sleep 5
+  i=$((i + 1))
+done
+curl -s "$WF_URL/wfcheck" | grep -q 'hello: wf-done' || { echo "FAIL: workflow never wrote its D1 mark"; exit 1; }
+echo "workflow ran to D1: ok"
+i=0
+while [ "$i" -lt 40 ]; do
+  curl -s "$WF_URL/wfcheck" | grep -q 'cron: cron-done' && break
+  sleep 5
+  i=$((i + 1))
+done
+curl -s "$WF_URL/wfcheck" | grep -q 'cron: cron-done' || { echo "FAIL: cron never fired"; exit 1; }
+echo "cron run fired: ok"
+
+log "8c. Slice D: --dir static deploy + --spa fallback"
+# Deterministic static roots (no build output to depend on).
+mkdir -p "$WORK/staticroot"
+cat > "$WORK/staticroot/index.html" <<'HTML'
+<!doctype html><html><body><h1>static-root</h1></body></html>
+HTML
+STATICAPP="$APP-static"
+SPAAPP="$APP-spa"
+(cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --platform void --project "$STATICAPP" </dev/null >"$WORK/staticdeploy.log" 2>&1 | tail -3)
+STATICAPP_ID="$(proj_slug_field "$STATICAPP" id)"
+STATIC_URL="$(proj_slug_field "$STATICAPP" url)"
+curl -s "$STATIC_URL/" | grep -q 'static-root' || { echo "FAIL: static home wrong"; exit 1; }
+echo "static home: ok"
+[ "$(curl -s -o /dev/null -w "%{http_code}" "$STATIC_URL/no/such/page")" = 404 ] || { echo "FAIL: plain static dir serves deep paths"; exit 1; }
+echo "plain static deep path 404: ok"
+(cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --spa --platform void --project "$SPAAPP" </dev/null >"$WORK/spadeploy.log" 2>&1 | tail -3)
+SPA_URL="$(proj_slug_field "$SPAAPP" url)"
+curl -s "$SPA_URL/no/such/page" | grep -q 'static-root' || { echo "FAIL: spa fallback missed"; exit 1; }
+echo "spa fallback serves index: ok"
+
+log "8d. Slice D: static->worker flip with D1 migration"
+# The flip exercises first-deploy ordering: the live version is
+# static/asset-only, so the staged migrate cannot run on it and the
+# pipeline activates first, migrating after (D4).
+(cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/flipdeploy.log" 2>&1 | tail -3)
+curl -s "$STATIC_URL/d1check" | grep -q 'seed: d1-live' || { echo "FAIL: d1check missing after flip"; exit 1; }
+echo "static->worker flip serves D1 rows: ok"
+
+log "8e. Slice D: cancel an in-flight deploy (answer Yes on stdin)"
+mkdir -p "$WORK/scratch"
+(cd "$WORK/scratch" && "$VOID_BIN" project link "$STATICAPP" >/dev/null 2>&1)
+(cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/canceldeploy.log" 2>&1 &)
+CANCEL_ID=""
+i=0
+while [ "$i" -lt 60 ]; do
+  CANDIDATES="$(curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+act = d.get('activeDeploymentId')
+open_rows = [x['id'] for x in d['deployments'] if x['id'] != act and x.get('status') not in ('live', 'canceled', 'failed', 'stopped')]
+print(open_rows[-1] if open_rows else '')")"
+  if [ -n "$CANDIDATES" ]; then CANCEL_ID="$CANDIDATES"; break; fi
+  sleep 1
+  i=$((i + 1))
+done
+[ -n "$CANCEL_ID" ] || { echo "FAIL: no in-flight deploy to cancel"; exit 1; }
+(cd "$WORK/scratch" && printf 'Yes\n' | "$VOID_BIN" project cancel "$CANCEL_ID" 2>&1 | tail -2)
+curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+row = next(x for x in d['deployments'] if x['id'] == '$CANCEL_ID')
+assert row.get('status') == 'canceled', row
+print('canceled row: ok')"
+# A completed deploy refuses with the stock 409 sentence.
+wait_settled "$STATICAPP"
+LIVE_ID="$(curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+print([x['id'] for x in d['deployments'] if x.get('status') == 'live'][0])")"
+(cd "$WORK/scratch" && printf 'Yes\n' | "$VOID_BIN" project cancel "$LIVE_ID" 2>&1 | tail -1 | grep -q "already 'live'") \
+  || { echo "FAIL: cancel of completed deploy missed the 409 wording"; exit 1; }
+echo "cancel of completed deploy refused: ok"
+
+log "8f. Slice D: concurrent deploy prints the conflict text"
+CONFLICT_OK=""
+for attempt in 1 2 3; do
+  (cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/conflictA-$attempt.log" 2>&1 &)
+  i=0
+  FIRED=""
+  while [ "$i" -lt 60 ] && [ -z "$FIRED" ]; do
+    if curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+act = d.get('activeDeploymentId')
+exit(0 if any(x['id'] != act and x.get('status') not in ('live', 'canceled', 'failed', 'stopped') for x in d['deployments']) else 1)"; then
+      FIRED=1
+    else
+      sleep 1
+      i=$((i + 1))
+    fi
+  done
+  (cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --platform void --project "$STATICAPP" </dev/null >"$WORK/conflictB-$attempt.log" 2>&1 || true)
+  if grep -q "deploy in progress" "$WORK/conflictB-$attempt.log"; then CONFLICT_OK=1; break; fi
+  wait_settled "$STATICAPP"
+done
+[ -n "$CONFLICT_OK" ] || { echo "FAIL: concurrent deploy never conflicted"; exit 1; }
+grep "inspect with \`void project status\` before redeploying" "$WORK/conflictB-$attempt.log" | head -1
+echo "concurrent deploy conflict: ok"
+wait_settled "$STATICAPP"
+# The CI deploy below POSTs to $APP: anything still driving there (step
+# 7's redeploy, the rollback) would 409, so settle it first.
+wait_settled "$APP"
 
 log "9. project token + CI path (fresh home, env credentials)"
 # CI credentials live only inside this subshell: nothing persists in the

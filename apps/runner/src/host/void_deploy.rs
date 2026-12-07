@@ -1082,7 +1082,11 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("noite-merge-void-root-{}", crate::models::new_id()));
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("wrangler.json"), r#"{"name": "void-app", "main": "worker.js"}"#).unwrap();
+        std::fs::write(
+            root.join("wrangler.json"),
+            r#"{"name": "void-app", "main": "worker.js"}"#,
+        )
+        .unwrap();
         let (stats, token) = merge_void_root(&pool, &app, None, &ctx(&root, false))
             .await
             .unwrap()
@@ -1093,7 +1097,11 @@ mod tests {
         assert_eq!(value["vars"][PROXY_TOKEN_VAR], token);
         // A second deploy reuses the same row value (a deploy always
         // starts from fresh build output).
-        std::fs::write(root.join("wrangler.json"), r#"{"name": "void-app", "main": "worker.js"}"#).unwrap();
+        std::fs::write(
+            root.join("wrangler.json"),
+            r#"{"name": "void-app", "main": "worker.js"}"#,
+        )
+        .unwrap();
         let (_, again) = merge_void_root(&pool, &app, None, &ctx(&root, false))
             .await
             .unwrap()
@@ -1108,18 +1116,21 @@ mod tests {
     async fn merge_void_root_skips_asset_only_roots() {
         let pool = crate::db::connect("sqlite::memory:").await.expect("boot");
         let app = seed(&pool).await;
-        let root =
-            std::env::temp_dir().join(format!("noite-merge-void-asset-{}", crate::models::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "noite-merge-void-asset-{}",
+            crate::models::new_id()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let before = r#"{"name": "void-app"}"#;
         std::fs::write(root.join("wrangler.json"), before).unwrap();
-        assert!(
-            merge_void_root(&pool, &app, None, &ctx(&root, false))
-                .await
-                .unwrap()
-                .is_none()
+        assert!(merge_void_root(&pool, &app, None, &ctx(&root, false))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            std::fs::read_to_string(root.join("wrangler.json")).unwrap(),
+            before
         );
-        assert_eq!(std::fs::read_to_string(root.join("wrangler.json")).unwrap(), before);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1414,7 +1425,11 @@ mod tests {
         let app = seed(&pool).await;
         let guard_sandbox_flag = scratch("sandbox-flag");
         let dir = guard_sandbox_flag.path().canonicalize().unwrap();
-        std::fs::write(dir.join("wrangler.json"), r#"{"name": "blog", "main": "worker.js"}"#).unwrap();
+        std::fs::write(
+            dir.join("wrangler.json"),
+            r#"{"name": "blog", "main": "worker.js"}"#,
+        )
+        .unwrap();
 
         let (stats, _) = merge_void_root(&pool, &app, None, &ctx(&dir, true))
             .await

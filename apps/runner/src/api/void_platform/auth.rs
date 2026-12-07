@@ -1085,7 +1085,9 @@ pub async fn create_token_handler(
     };
     let (project_id, resource) = (
         app.id.clone(),
-        Resource::Project { project_id: app.id.clone() },
+        Resource::Project {
+            project_id: app.id.clone(),
+        },
     );
     if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
         audit_refused(&state.pool, &access, "void.token.create", &project_id).await;
@@ -1332,7 +1334,9 @@ pub async fn renew_token_handler(
     };
     let (project_id, resource) = (
         app.id.clone(),
-        Resource::Project { project_id: app.id.clone() },
+        Resource::Project {
+            project_id: app.id.clone(),
+        },
     );
     if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
         audit_refused(&state.pool, &access, "void.token.renew", &project_id).await;
