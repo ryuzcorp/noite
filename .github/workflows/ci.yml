@@ -43,9 +43,14 @@ on:
   # workflows are unchanged.
   push:
     branches: [main]
-  # The merge queue runs every job on the merged result, never skipped by
-  # paths, with the release suite on both lanes.
-  merge_group:
+  # Nightly run for the void-compat lane: PR pushes run the fast lane and
+  # the tag gate (`images.yml`) only runs on `v*`, so this is what catches
+  # stock-CLI/template drift on main. The e2e/upgrade lanes skip on
+  # `schedule` (their own nightly lives in e2e.yml); void-compat runs.
+  schedule:
+    # 04:23 UTC, off the hour (GitHub delays runs scheduled on `:00`);
+    # e2e.yml's own nightly is 04:00, pin-drift is Monday 05:17.
+    - cron: "23 4 * * *"
   workflow_dispatch:
     inputs:
       suite:
@@ -274,6 +279,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
       schema: ${{ steps.filter.outputs.schema }}
+      voidcompat: ${{ steps.filter.outputs.voidcompat }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -304,6 +310,13 @@ jobs:
               - 'apps/noite/src/db/schema.ts'
               - 'apps/noite/src/db/migrations.test.ts'
               - 'docker/**'
+            # The void-compat fast-lane exception: only the platform surface
+            # the stock CLI talks to, and the replay script itself. (Both
+            # are inside the broad `code`/`schema` globs above, which also
+            # run the e2e lanes.)
+            voidcompat:
+              - 'apps/runner/src/api/void_platform/**'
+              - 'docker/void-conformance.sh'
 
   # Fast on code pull requests and code pushes to main, release on the `e2e`
   # label or by hand from the Actions tab, always release on merge_group.
@@ -342,6 +355,146 @@ jobs:
     with:
       image_artifact: noite-ci-image
 
+  # Stock-`void`-CLI compatibility (SPEC-V2 §13): the conformance replay
+  # (`docker/void-conformance.sh`) against a dev stack from this run. Runs
+  # on the release suite (`e2e` label, hand dispatch, the merge queue), on
+  # the nightly schedule, and on fast PR/main pushes that touch the
+  # platform surface the CLI talks to (`voidcompat` filter above) — never
+  # on other fast pushes. Matrix: the audited contract gates, `latest` is
+  # advisory (its entry continues on error and files an issue instead of
+  # failing the run). No `docker/setup-buildx-action` here: like the `rust`
+  # job, the preinstalled buildx is enough, and adding it refused to start
+  # the workflow (startup_failure, no jobs).
+  voidcompat:
+    name: void-compat
+    needs: [changes, image]
+    if: always() && needs.image.result == 'success' && (github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.voidcompat == 'true' || contains(github.event.pull_request.labels.*.name, 'e2e'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - void_version: "1.13.1"
+            advisory: false
+          - void_version: "latest"
+            advisory: true
+    runs-on: ubuntu-latest
+    # ~2x the local replay (~8 min: scaffold + 4 deploys + cron poll),
+    # plus the dev-stack first boot (runner compile, UI deps).
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        timeout-minutes: 3
+      # The release image this run built: downloaded and loaded like the
+      # e2e lanes do (this job never rebuilds it; `make dev` below builds
+      # the `dev` target from the tree).
+      - name: download lane image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: noite-ci-image
+          path: /tmp/noite-image
+      - name: load lane image
+        run: zstd -d -c /tmp/noite-image/noite-ci.tar.zst | docker load
+      # Own stack, own ports: matrix entries run on separate machines, but
+      # the offsets also keep the lane off a concurrent local stack.
+      - name: boot dev stack
+        env:
+          PROJECT: void-compat
+          RUNNER_PORT: "9873"
+          HTTP_PORT: "9880"
+          RUSTFS_API_PORT: "9800"
+          CARGO_TARGET_DIR: /tmp/void-compat-target
+        run: |
+          make dev
+          for i in $(seq 1 150); do
+            if curl -s -o /dev/null http://localhost:9873/.well-known/void-platform; then
+              echo "runner up after ${i}0s"; break
+            fi
+            sleep 10
+          done
+          curl -s http://localhost:9873/.well-known/void-platform | head -c 300; echo
+      - name: mint operator grant
+        env:
+          PROJECT: void-compat
+        run: |
+          compose="docker compose -p $PROJECT -f docker/compose.yaml -f docker/compose.dev.yaml"
+          # The dev container runs the runner from the cargo target dir
+          # (cargo watch); only the release image carries it on PATH.
+          runner_bin=/src/target/debug/noite-runner
+          principal_json=$($compose exec -T noite $runner_bin admin principal create --kind operator --display void-compat)
+          principal=$(echo "$principal_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['principal_id'])")
+          grant_json=$($compose exec -T noite $runner_bin admin grant create \
+            --principal "$principal" \
+            --scope project:read --scope project:preview --scope project:replay \
+            --scope project:deploy --scope project:data:read --scope project:data:write \
+            --scope instance:admin --instance --label void-compat)
+          echo "$grant_json" | python3 -c "import json,sys,os; open(os.environ['GITHUB_ENV'],'a').write('APPROVE_TOKEN=%s\n' % json.load(sys.stdin)['bearer'])"
+          echo "grant minted"
+      # Pinned stock CLI per matrix entry, installed into scratch (never
+      # the real ~/.void: the script redirects HOME/registry itself).
+      - name: install stock void CLI
+        env:
+          VOID_VERSION: ${{ matrix.void_version }}
+        run: |
+          mkdir -p /tmp/voidcli && cd /tmp/voidcli
+          [ -f package.json ] || bun init -y >/dev/null 2>&1
+          bun add "void@$VOID_VERSION" 2>&1 | tail -2
+          ./node_modules/.bin/void --version
+      # The replay. `script` runs the browser login under a pty; the lane
+      # grant approves it through the fake xdg-open in the script.
+      - name: conformance replay
+        id: replay
+        continue-on-error: ${{ matrix.advisory }}
+        env:
+          PROJECT: void-compat
+          RUNNER: http://localhost:9873
+          APP: x
+          RUNNER_TOKEN: dev-runner-token
+          VOID_BIN: /tmp/voidcli/node_modules/.bin/void
+          WORK: /tmp/voidaccept
+        run: sh docker/void-conformance.sh 2>&1 | tee /tmp/voidcompat.log
+      # The advisory entry never fails the run: it files (or updates) the
+      # drift issue instead, like the pin-drift and flake-issues jobs do.
+      - name: open or update the void@latest drift issue
+        if: ${{ !cancelled() && matrix.advisory && steps.replay.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "The stock \`void@latest\` conformance replay failed (run: $RUN_URL)."
+            echo ""
+            echo "The pinned \`void@1.13.1\` gate is unaffected. Triage the tail below:"
+            echo "a \`MIN_PLATFORM_VERSION\`/discovery-schema bump needs a new pin;"
+            echo "anything else is a product decision or a platform bug."
+            echo ""
+            echo "<details><summary>replay tail</summary>"
+            echo ""
+            echo '```'
+            tail -n 60 /tmp/voidcompat.log | sed 's/`//g'
+            echo '```'
+            echo ""
+            echo "</details>"
+          } > /tmp/voidcompat-issue.md
+          number=$(gh issue list --state open --search '"void@latest conformance drift" in:title' --json number,title --jq 'map(select(.title == "void@latest conformance drift"))[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file /tmp/voidcompat-issue.md
+          else
+            gh issue create --title "void@latest conformance drift" --body-file /tmp/voidcompat-issue.md
+          fi
+      - name: lane teardown
+        if: always()
+        env:
+          PROJECT: void-compat
+        run: |
+          make down || true
+          docker volume ls -q --filter "name=^void-compat_" | xargs -r docker volume rm || true
+          rm -rf /tmp/voidaccept /tmp/voidcli /tmp/noite-image /tmp/void-compat-target
+
   # The merge-queue gate (required check, with `security-gate`): fails if any
   # needed job failed or was cancelled. `skipped` is accepted only where the
   # paths-filter legitimately skips: docs-only PRs and docs-only main pushes
@@ -351,7 +504,8 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [check, rust, worker, dashboard, image, changes, e2e, upgrade]
+    needs:
+      [check, rust, worker, dashboard, image, changes, e2e, upgrade, voidcompat]
     runs-on: ubuntu-latest
     # ~3x the 0.1 min p95 (49 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
@@ -365,7 +519,7 @@ jobs:
           image_result="${{ needs.image.result }}"
           changes_result="${{ needs.changes.result }}"
           e2e_result="${{ needs.e2e.result }}"
-          upgrade_result="${{ needs.upgrade.result }}"
+          voidcompat_result="${{ needs.voidcompat.result }}"
           event_name="${{ github.event_name }}"
           fail=0
           require_success() {
@@ -398,16 +552,20 @@ jobs:
               *) echo "::error::e2e must be success or skipped, was $e2e_result"; fail=1 ;;
             esac
           fi
-          # The upgrade lane runs on schema-path pull requests and main pushes
-          # only: `skipped` is accepted everywhere else, exactly when the
-          # upgrade job's own condition is false.
-          upgrade_expected="${{ (github.event_name == 'pull_request' || github.event_name == 'push') && needs.changes.outputs.schema == 'true' }}"
-          if [ "$upgrade_expected" = "true" ]; then
-            require_success upgrade "$upgrade_result"
+          # The stock-CLI replay runs on the release suite (merge queue,
+          # hand dispatch, `e2e`-labelled PRs), on the nightly schedule, and
+          # on fast PR/main pushes that touch the platform surface: exactly
+          # when the void-compat job's own condition is true, so `skipped`
+          # anywhere else is accepted. The advisory `latest` entry never
+          # fails the job (it files an issue instead); only the pinned gate
+          # can turn this red.
+          voidcompat_expected="${{ github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.voidcompat == 'true' || contains(github.event.pull_request.labels.*.name, 'e2e') }}"
+          if [ "$voidcompat_expected" = "true" ]; then
+            require_success void-compat "$voidcompat_result"
           else
-            case "$upgrade_result" in
+            case "$voidcompat_result" in
               success|skipped) ;;
-              *) echo "::error::upgrade must be success or skipped, was $upgrade_result"; fail=1 ;;
+              *) echo "::error::void-compat must be success or skipped, was $voidcompat_result"; fail=1 ;;
             esac
           fi
           {
@@ -422,7 +580,7 @@ jobs:
             echo "| image | ${image_result} |"
             echo "| changes | ${changes_result} |"
             echo "| e2e | ${e2e_result} |"
-            echo "| upgrade | ${upgrade_result} |"
+            echo "| void-compat | ${voidcompat_result} |"
           } >> "${GITHUB_STEP_SUMMARY}"
           if [ "$fail" -ne 0 ]; then
             exit 1

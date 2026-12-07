@@ -314,7 +314,189 @@ GIT_CODE=$(curl -s -o "$WORK/git-refusal.json" -w "%{http_code}" -X POST "$RUNNE
  curl -s -o /dev/null -w "%{http_code}" -X DELETE "$RUNNER/v1/apps/$PROBE_ID" \
    -H "Authorization: Bearer $RUNNER_TOKEN" | grep -q "^20" && echo "probe deleted: ok"
 
-log "12. logout + no-trace check (real ~/.void and keychain keep nothing)"
+log "12. app coverage: KV, Durable Objects, cron, queues, R2 (slice E)"
+# Slice E: one binding family per feature the platform translates
+# (manifest.rs cello_config). `c.env.KV` / `c.env.STORAGE` uses infer the
+# kv/r2 bindings, `crons/` + `queues/` + `durable-objects/` infer schedules,
+# queues and DO bindings, and `routes/*.ws.ts` infers websocket routes. One
+# deploy carries them all; every assertion below runs over plain HTTP
+# against the live deployment. Cron and queue delivery are polled with a
+# deadline, never slept blindly.
+cd "$WORK/$APP"
+mkdir -p crons queues durable-objects routes/api
+# The stock template has no valibot: the .ws.ts route below needs it for
+# its message schemas.
+bun add valibot 2>&1 | tail -1
+cat > crons/heartbeat.ts <<'TS'
+import { defineScheduled } from 'void';
+
+export const cron = '* * * * *';
+
+export default defineScheduled(async (controller, env) => {
+  await env.KV.put(
+    'cron:last-run',
+    JSON.stringify({ cron: controller.cron, at: controller.scheduledTime }),
+  );
+});
+TS
+cat > queues/notes.ts <<'TS'
+import { defineQueue } from 'void';
+
+interface Note {
+  text: string;
+}
+
+export default defineQueue<Note>(async (batch, env) => {
+  for (const msg of batch.messages) {
+    try {
+      await env.KV.put('queue:last', msg.body.text);
+      msg.ack();
+    } catch {
+      msg.retry();
+    }
+  }
+});
+TS
+cat > durable-objects/counter.ts <<'TS'
+import { defineDurableState } from 'void/durable';
+
+export const Counter = defineDurableState({
+  initialState: { count: 0 },
+  methods: {
+    increment(context, amount: number) {
+      context.state.count += amount;
+      return context.state.count;
+    },
+    read(context) {
+      return context.state.count;
+    },
+  },
+});
+
+export default Counter;
+TS
+cat > routes/api/kv.ts <<'TS'
+import { defineHandler } from 'void';
+
+export const PUT = defineHandler(async (c) => {
+  const { key, value } = await c.req.json();
+  await c.env.KV.put(key, value);
+  return c.json({ ok: true });
+});
+
+export const GET = defineHandler(async (c) => {
+  const key = c.req.query('key') ?? '';
+  const value = await c.env.KV.get(key);
+  return c.json({ key, value });
+});
+TS
+cat > routes/api/r2.ts <<'TS'
+import { defineHandler } from 'void';
+
+export const PUT = defineHandler(async (c) => {
+  const { key, body } = await c.req.json();
+  await c.env.STORAGE.put(key, body);
+  return c.json({ ok: true });
+});
+
+export const GET = defineHandler(async (c) => {
+  const key = c.req.query('key') ?? '';
+  const obj = await c.env.STORAGE.get(key);
+  if (!obj) return c.notFound();
+  return c.text(await obj.text());
+});
+TS
+cat > routes/api/queue.ts <<'TS'
+import { defineHandler } from 'void';
+import { queues } from 'void/queues';
+
+export const POST = defineHandler(async (c) => {
+  const { text } = await c.req.json();
+  await queues.notes.send({ text });
+  return c.json({ ok: true });
+});
+TS
+cat > routes/api/do.ts <<'TS'
+import { defineHandler } from 'void';
+import { Counter } from '../../durable-objects/counter';
+
+export const POST = defineHandler(async () => {
+  const count = await Counter.get('conformance').increment(1);
+  return { count };
+});
+
+export const GET = defineHandler(async () => {
+  const count = await Counter.get('conformance').read();
+  return { count };
+});
+TS
+cat > routes/notes.ws.ts <<'TS'
+import * as v from 'valibot';
+import { defineWebSocket } from 'void/ws';
+
+export default defineWebSocket({
+  messages: {
+    client: v.object({ type: v.literal('notes.ping') }),
+    server: v.object({ type: v.literal('notes.pong') }),
+  },
+  async onConnect(ctx) {
+    await ctx.socket.send({ type: 'notes.pong' });
+  },
+});
+TS
+"$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -8
+# KV round-trips through the worker binding (run-unique value: the namespace
+# survives across script runs on a reused project).
+KV_VAL="kv-live-$$-$(date +%s)"
+curl -s -X PUT "$PROJ_URL/api/kv" -H 'Content-Type: application/json' \
+  -d "{\"key\":\"slice-e-kv\",\"value\":\"$KV_VAL\"}" | grep -q '"ok":true' && echo "kv put: ok"
+KV_GOT=$(curl -s "$PROJ_URL/api/kv?key=slice-e-kv" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value') or '')" || true)
+[ "$KV_GOT" = "$KV_VAL" ] && echo "kv get round-trips: ok" || { echo "FAIL: kv got [$KV_GOT] want [$KV_VAL]"; exit 1; }
+# R2 round-trips through the worker binding.
+R2_VAL="r2-live-$$-$(date +%s)"
+curl -s -X PUT "$PROJ_URL/api/r2" -H 'Content-Type: application/json' \
+  -d "{\"key\":\"slice-e/r2.txt\",\"body\":\"$R2_VAL\"}" | grep -q '"ok":true' && echo "r2 put: ok"
+R2_GOT=$(curl -s "$PROJ_URL/api/r2?key=slice-e/r2.txt" || true)
+[ "$R2_GOT" = "$R2_VAL" ] && echo "r2 get round-trips: ok" || { echo "FAIL: r2 got [$R2_GOT] want [$R2_VAL]"; exit 1; }
+# Durable Object state survives across requests (the 'conformance' object
+# persists across script runs, so assert +1 steps, not absolutes).
+DO_FIRST=$(curl -s -X POST "$PROJ_URL/api/do" | python3 -c "import json,sys; print(json.load(sys.stdin)['count'])")
+DO_SECOND=$(curl -s -X POST "$PROJ_URL/api/do" | python3 -c "import json,sys; print(json.load(sys.stdin)['count'])")
+DO_READ=$(curl -s "$PROJ_URL/api/do" | python3 -c "import json,sys; print(json.load(sys.stdin)['count'])")
+[ "$DO_SECOND" = "$((DO_FIRST + 1))" ] && [ "$DO_READ" = "$DO_SECOND" ] \
+  && echo "do increments and persists ($DO_FIRST -> $DO_SECOND): ok" \
+  || { echo "FAIL: do counts [$DO_FIRST $DO_SECOND $DO_READ]"; exit 1; }
+# Queue: produce over HTTP, the consumer persists the body to KV; poll it.
+Q_TEXT="queue-live-$$-$(date +%s)"
+curl -s -X POST "$PROJ_URL/api/queue" -H 'Content-Type: application/json' \
+  -d "{\"text\":\"$Q_TEXT\"}" | grep -q '"ok":true' && echo "queue send: ok"
+Q_END=$(($(date +%s) + 120)); Q_GOT=""
+while [ "$(date +%s)" -lt "$Q_END" ]; do
+  Q_GOT=$(curl -s "$PROJ_URL/api/kv?key=queue:last" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value') or '')" || true)
+  if [ "$Q_GOT" = "$Q_TEXT" ]; then break; fi
+  sleep 5
+done
+[ "$Q_GOT" = "$Q_TEXT" ] && echo "queue consumed (via KV): ok" || { echo "FAIL: queue never delivered [$Q_GOT]"; exit 1; }
+# Cron: the '* * * * *' job persists its run to KV; poll for a fresh value.
+C_BEFORE=$(curl -s "$PROJ_URL/api/kv?key=cron:last-run" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value') or '')" || true)
+C_END=$(($(date +%s) + 180)); C_GOT=""
+while [ "$(date +%s)" -lt "$C_END" ]; do
+  C_GOT=$(curl -s "$PROJ_URL/api/kv?key=cron:last-run" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value') or '')" || true)
+  if [ -n "$C_GOT" ] && [ "$C_GOT" != "$C_BEFORE" ]; then break; fi
+  sleep 5
+done
+if [ -n "$C_GOT" ] && [ "$C_GOT" != "$C_BEFORE" ]; then
+  echo "cron fired: $C_GOT"
+else
+  echo "FAIL: cron never fired"; exit 1
+fi
+# WebSocket route exists: a plain HTTP GET cannot upgrade, but the route
+# must be live (anything but 404).
+WS_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$PROJ_URL/notes" || true)
+[ "$WS_CODE" != "404" ] && [ -n "$WS_CODE" ] && echo "ws route live (http $WS_CODE): ok" \
+  || { echo "FAIL: ws route 404"; exit 1; }
+
+log "13. logout + no-trace check (real ~/.void and keychain keep nothing)"
 "$VOID_BIN" account logout 2>&1 | tail -1
 if "$VOID_BIN" account whoami 2>&1 | grep -q "Not logged in"; then
   echo "logged out, no usable credential remains: ok"
