@@ -659,7 +659,7 @@ pub async fn run_sandboxed(
 /// ESRCH when the group is already empty is fine — the call sites run it
 /// unconditionally after the wait, exactly like `run_sandboxed`.
 #[cfg(unix)]
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     // SAFETY: signals only the process group this call created.
     unsafe {
         libc::killpg(pid as i32, libc::SIGKILL);

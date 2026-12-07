@@ -566,12 +566,40 @@ async fn prepare_attempt(
         TargetIntent::Rollback => DeployTrigger::Rollback,
         TargetIntent::Deploy | TargetIntent::Resume => DeployTrigger::Explicit,
     };
-    // The tip must be mirrored first: only a bundle the store holds under
-    // this ref may drive. Anything else leaves the row queued — the next
-    // tick retries once the push/GHA mirror lands it.
-    let Some(object_key) = resolve_bundle_object_key(cfg, &app.slug, &git_ref, &row.sha).await
-    else {
-        return Ok(None);
+    // The SHA must be drivable before the driver spends a heavy slot:
+    // only a bundle the store holds under this ref (or the warm local
+    // mirror the pipeline reads instead) may run. A provably missing
+    // bundle fails the attempt with the recovery instruction — a pruned
+    // tip bundle never comes back, so leaving the row queued would wedge
+    // it behind an idle-looking driver. An unreadable listing is a store
+    // outage: the row stays queued and a later tick retries.
+    let object_key = match gate_bundle(cfg, &app.slug, &git_ref, &row.sha).await {
+        BundleGate::Ready(key) => key,
+        BundleGate::StoreUnavailable => return Ok(None),
+        BundleGate::Missing => {
+            let detail = format!(
+                "no bundle for {} under {} and the local mirror lacks it \
+                 (tip bundles are pruned on newer pushes); re-push the ref \
+                 so the runner holds the tip bundle, then retry",
+                row.sha, git_ref,
+            );
+            tracing::warn!(
+                slug = %app.slug,
+                sha = %row.sha,
+                git_ref = %git_ref,
+                "target driver: {detail}"
+            );
+            let _ = transition(
+                pool,
+                &target_row.id,
+                &row.id,
+                row.generation,
+                TargetDeployStatus::Failed,
+                Some(&detail),
+            )
+            .await;
+            return Ok(None);
+        }
     };
     // One deploy per app at a time; a busy app keeps its queued row for the
     // next tick instead of failing it.
@@ -620,27 +648,89 @@ async fn prepare_attempt(
     }))
 }
 
-/// Prove the mirror holds this SHA's tip bundle before the driver spends a
-/// heavy slot: the exact S3 key the push path lays (`git/<slug>/<ref>/…`)
-/// must be present. `None` leaves the row queued — a store outage and a
-/// missing bundle both retry on a later tick, never fail the attempt.
-async fn resolve_bundle_object_key(
-    cfg: &Config,
-    slug: &str,
-    git_ref: &str,
-    sha: &str,
-) -> Option<String> {
+/// What the bundle gate decided for one queued attempt: the S3 tip bundle
+/// the push path lays, the warm local mirror the pipeline materializes
+/// from, or a store outage the driver must ride out — never a silent skip.
+/// A healthy listing that names no bundle is proof the SHA is gone (every
+/// push prunes superseded tip bundles via `prune_old_bundles`), so the
+/// driver fails the attempt with the recovery instruction instead of
+/// wedging it `queued` forever behind an idle-looking driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BundleGate {
+    /// Deployable now: the S3 tip bundle, or the canonical key served
+    /// from the warm local mirror (a rollback past the previous push
+    /// still builds — the pipeline skips the download when `cat-file -e`
+    /// succeeds on its bare mirror).
+    Ready(String),
+    /// The listing succeeded and names no bundle, and the local mirror
+    /// lacks the SHA too: fail the attempt, do not queue it forever.
+    Missing,
+    /// The listing itself failed: a store outage retries on a later tick,
+    /// never fails the attempt.
+    StoreUnavailable,
+}
+
+/// Prove this SHA is drivable before the driver spends a heavy slot: the
+/// exact S3 key the push path lays (`git/<slug>/<ref>/…`), or the local
+/// bare mirror the pipeline reads when warm. A missing bundle on a
+/// healthy listing fails the attempt; an unreadable listing retries.
+async fn gate_bundle(cfg: &Config, slug: &str, git_ref: &str, sha: &str) -> BundleGate {
     let key = format!("git/{slug}/{git_ref}/{sha}.bundle");
     let prefix = format!("git/{slug}/{git_ref}/");
-    let listing = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix)
-        .await
-        .ok()?;
-    let value: serde_json::Value = serde_json::from_str(&listing).ok()?;
-    let contents = value.get("Contents")?.as_array()?;
-    contents
-        .iter()
-        .any(|obj| obj.get("Key").and_then(|k| k.as_str()) == Some(key.as_str()))
-        .then_some(key)
+    let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
+        Ok(listing) => listing,
+        Err(_) => return BundleGate::StoreUnavailable,
+    };
+    let value: serde_json::Value = match serde_json::from_str(&listing) {
+        Ok(value) => value,
+        Err(_) => return BundleGate::StoreUnavailable,
+    };
+    // A parseable listing is authoritative: S3 names every key under the
+    // prefix, so a missing key means the bundle is gone (pruned by a
+    // newer push), not merely slow. An absent `Contents` is the empty
+    // prefix — equally authoritative.
+    let present = value
+        .get("Contents")
+        .and_then(|c| c.as_array())
+        .is_some_and(|contents| {
+            contents
+                .iter()
+                .any(|obj| obj.get("Key").and_then(|k| k.as_str()) == Some(key.as_str()))
+        });
+    if present {
+        return BundleGate::Ready(key);
+    }
+    if mirror_holds_sha(cfg, slug, sha).await {
+        return BundleGate::Ready(key);
+    }
+    BundleGate::Missing
+}
+
+/// The pipeline's own warm-mirror read, reused by the driver gate: the
+/// bare mirror (`repos/<slug>.git`) already holds the SHA when
+/// `cat-file -e` succeeds, so the pipeline skips the S3 download.
+/// Read-only and bounded; a missing repo or unknown SHA is simply cold.
+async fn mirror_holds_sha(cfg: &Config, slug: &str, sha: &str) -> bool {
+    let bare = exec::work_root(cfg)
+        .join("repos")
+        .join(format!("{slug}.git"));
+    if !bare.join("HEAD").exists() {
+        return false;
+    }
+    exec::run_cmd(
+        "git",
+        &[
+            &format!("--git-dir={}", bare.display()),
+            "cat-file",
+            "-e",
+            sha,
+        ],
+        None,
+        &[],
+        Duration::from_secs(10),
+    )
+    .await
+    .is_ok()
 }
 
 /// Why a deploy runs. A tip deploy is deduped against the sha already live
@@ -6830,7 +6920,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use super::super::{
-            drive_ready_targets_with, resolve_bundle_object_key, AttemptExecutor, DeployTrigger,
+            drive_ready_targets_with, gate_bundle, AttemptExecutor, BundleGate, DeployTrigger,
             DriveReport, LogState, PreparedAttempt, ProcMap,
         };
         use crate::api::tests::Harness;
@@ -6989,55 +7079,33 @@ mod tests {
             );
         }
 
-        /// The mirror gate: a SHA the mirror does not hold leaves its row
-        /// queued — the driver never deploys a body SHA the mirror lacks,
-        /// and a store outage retries instead of failing the attempt.
+        /// The gate's three outcomes: a listed bundle is ready, a healthy
+        /// but empty listing with a cold local mirror is missing (the
+        /// driver fails the attempt instead of wedging it queued), and an
+        /// unreachable store is unavailable (retry, never fail).
         #[tokio::test]
-        async fn driver_leaves_unmirrored_rows_queued() {
-            let (harness, _) = driver_harness().await;
-            let pool = &harness.state.pool;
-            let app = harness.seed_app("unmirrored").await;
-            let target = ensure_production_target(pool, &app.id)
-                .await
-                .expect("target");
-            let AdvanceOutcome::Advanced { deployment_id, .. } =
-                advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
-                    .await
-                    .expect("advance")
-            else {
-                panic!("must allocate");
-            };
-            // No bundle in the stub: nothing drives, the row stays queued.
-            let executor = Arc::new(FakeExecutor::default());
-            let report = drive_ready_targets_with(
-                pool,
-                &harness.state.config,
-                &harness.state.procs,
-                &harness.state.logs,
-                &harness.state.deploying,
-                executor.clone(),
-            )
-            .await;
-            assert_eq!(
-                report,
-                DriveReport {
-                    checked: 1,
-                    driven: 0
-                }
+        async fn gate_bundle_names_the_three_outcomes() {
+            let (harness, objects) = driver_harness().await;
+            let cfg = &harness.state.config;
+            objects.lock().unwrap().insert(
+                bundle_key("gate", "refs/heads/main", SHA_A),
+                "bundle-bytes".to_string(),
             );
-            assert!(executor.walked.lock().unwrap().is_empty());
-            let row = get_deployment(pool, &deployment_id)
-                .await
-                .expect("read")
-                .expect("row");
-            assert_eq!(row.status, TargetDeployStatus::Queued);
-            // A store outage also retries: an unreachable endpoint resolves to
-            // no bundle, never to a failure.
-            let mut offline = (*harness.state.config).clone();
+            assert_eq!(
+                gate_bundle(cfg, "gate", "refs/heads/main", SHA_A).await,
+                BundleGate::Ready(bundle_key("gate", "refs/heads/main", SHA_A))
+            );
+            // Healthy listing, absent key, cold mirror: provably missing.
+            assert_eq!(
+                gate_bundle(cfg, "gate", "refs/heads/main", SHA_B).await,
+                BundleGate::Missing
+            );
+            // An unreachable endpoint is a store outage: unavailable.
+            let mut offline = (**cfg).clone();
             offline.s3_endpoint = "http://127.0.0.1:1".to_string();
             assert_eq!(
-                resolve_bundle_object_key(&offline, &app.slug, "refs/heads/main", SHA_A).await,
-                None
+                gate_bundle(&offline, "gate", "refs/heads/main", SHA_A).await,
+                BundleGate::StoreUnavailable
             );
         }
 
@@ -7113,6 +7181,216 @@ mod tests {
             );
         }
 
+        /// A rollback to a SHA whose tip bundle is gone must not wedge
+        /// `queued` forever: every push prunes superseded tip bundles
+        /// (`prune_old_bundles`), so a rollback past the previous push
+        /// names a key the store no longer holds. The driver closes the
+        /// attempt as failed with the recovery instruction, so the next
+        /// status read explains it instead of polling a row the idle
+        /// driver will never drive.
+        #[tokio::test]
+        async fn driver_fails_a_bundleless_attempt_fast() {
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("pruned").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            // Healthy store, no bundle: the previous push pruned it.
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, SHA_A, TargetIntent::Rollback)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 0
+                }
+            );
+            assert!(executor.walked.lock().unwrap().is_empty());
+            let row = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.status, TargetDeployStatus::Failed);
+            let error = row.error.expect("a failed attempt names its cause");
+            assert!(
+                error.contains(&SHA_A[..12]) && error.contains("re-push"),
+                "actionable cause, got: {error}"
+            );
+        }
+
+        /// A store outage still retries: when the listing itself fails the
+        /// driver cannot tell "pruned" from "unreachable", so the row stays
+        /// queued for a later tick instead of failing.
+        #[tokio::test]
+        async fn driver_retries_queued_rows_through_a_store_outage() {
+            let harness = Harness::with_config(|cfg| {
+                cfg.s3_endpoint = "http://127.0.0.1:1".to_string();
+                cfg.s3_public_endpoint = "http://127.0.0.1:1".to_string();
+            })
+            .await;
+            crate::deployment_target::store::apply_schema(&harness.state.pool)
+                .await
+                .expect("targets schema");
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("outage").await;
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, SHA_A, TargetIntent::Rollback)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 0
+                }
+            );
+            assert!(executor.walked.lock().unwrap().is_empty());
+            assert_eq!(
+                get_deployment(pool, &deployment_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Queued
+            );
+        }
+
+        /// A rollback past the previous push still drives when the local
+        /// bare mirror holds the SHA: the pipeline skips the S3 download
+        /// on a warm mirror, so the driver's gate accepts the mirror as
+        /// proof instead of demanding the pruned tip bundle.
+        #[tokio::test]
+        async fn rollback_to_a_pruned_sha_drives_from_the_warm_mirror() {
+            use std::time::Duration;
+
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("warmmirror").await;
+            // A real commit in the app's bare mirror, the way the receive
+            // path leaves history behind: no S3 bundle is laid for it.
+            let src = harness.dir.join("src");
+            std::fs::create_dir_all(&src).expect("src dir");
+            std::fs::write(src.join("index.txt"), "warm").expect("write");
+            async fn git(src: &std::path::Path, args: Vec<String>) -> String {
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                crate::host::exec::run_cmd(
+                    "git",
+                    &refs,
+                    Some(src),
+                    &[("GIT_CONFIG_NOSYSTEM", "1")],
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("git")
+            }
+            git(&src, vec!["init".to_string()]).await;
+            git(&src, vec!["add".to_string(), ".".to_string()]).await;
+            git(
+                &src,
+                vec![
+                    "-c".to_string(),
+                    "user.email=test@example.com".to_string(),
+                    "-c".to_string(),
+                    "user.name=test".to_string(),
+                    "commit".to_string(),
+                    "-m".to_string(),
+                    "warm".to_string(),
+                ],
+            )
+            .await;
+            let sha = git(&src, vec!["rev-parse".to_string(), "HEAD".to_string()]).await;
+            let sha = sha.trim().to_lowercase();
+            assert_eq!(sha.len(), 40, "a real commit SHA, got {sha:?}");
+            let bare = std::path::PathBuf::from(&harness.state.config.work_dir)
+                .join("repos")
+                .join(format!("{}.git", app.slug));
+            std::fs::create_dir_all(bare.parent().expect("repos dir")).expect("repos");
+            crate::host::exec::run_cmd(
+                "git",
+                &[
+                    "clone",
+                    "--bare",
+                    &src.to_string_lossy(),
+                    &bare.to_string_lossy(),
+                ],
+                None,
+                &[("GIT_CONFIG_NOSYSTEM", "1")],
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("clone bare");
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, &sha, TargetIntent::Rollback)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            let executor = Arc::new(FakeExecutor::default());
+            let report = drive_ready_targets_with(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                &harness.state.deploying,
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 1
+                }
+            );
+            assert_eq!(
+                *executor.walked.lock().unwrap(),
+                vec![(sha.clone(), DeployTrigger::Rollback)]
+            );
+            assert_eq!(
+                get_deployment(pool, &deployment_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Serving
+            );
+        }
         /// A rollback attempt keeps its intent into the pipeline: the driver
         /// claims the production lane for operator authority, and the pin
         /// the rollback recorded beforehand is untouched by the drive.

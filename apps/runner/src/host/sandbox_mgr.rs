@@ -1010,6 +1010,14 @@ async fn run_exec_command(
     for (key, value) in exec_env(scratch, sandbox_id) {
         cmd.env(key, value);
     }
+    // Its own process group (pgid == pid): one killpg takes `sh` and every
+    // grandchild it forked, so no orphan can keep the exec pipes open.
+    // See `kill_tree` at the cancel/timeout arms below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
     let mut child = match cmd.kill_on_drop(true).spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1070,13 +1078,13 @@ async fn run_exec_command(
     let status = tokio::select! {
         biased;
         _ = session.cancel.notified() => {
-            let _ = child.kill().await;
+            kill_tree(&mut child);
             child.wait().await.ok()
         }
         status = child.wait() => status.ok(),
         _ = tokio::time::sleep(MAX_EXEC_RUNTIME) => {
             session.cancelled.store(true, Ordering::SeqCst);
-            let _ = child.kill().await;
+            kill_tree(&mut child);
             child.wait().await.ok()
         }
     };
@@ -1091,6 +1099,26 @@ async fn run_exec_command(
     // was closed and its generation bumped underneath) refuses silently —
     // a finished command must never resurrect a reclaimed workspace.
     let _ = record_activity(pool, sandbox_id, Some(session.generation), now).await;
+}
+
+/// SIGKILL the whole exec tree. The child leads its own process group
+/// (`process_group(0)` at spawn, so pgid == pid): one `killpg` reaps
+/// `sh` and every grandchild it forked. Killing the leader alone
+/// orphans grandchildren that keep the stdout/stderr pipes open — the
+/// pumps never see EOF and the session never settles (the
+/// `cancel_kills_the_whole_process_tree` regression). ESRCH (group
+/// already gone) is fine; the `wait` at the call site reaps the leader
+/// either way.
+#[cfg(unix)]
+fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        crate::host::exec::kill_group(pid);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_tree(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
 }
 
 /// Reject `..`, absolute paths, and anything that is not a plain
@@ -2151,6 +2179,76 @@ mod tests {
         .await
         .expect("echo finished");
         assert!(done.output.contains("alive"));
+    }
+
+    /// Cancel kills the whole process tree, not just the leader: `sh -c`
+    /// forks the command, and an orphaned grandchild keeps the exec
+    /// pipes open — the pumps never see EOF and the session never
+    /// settles. The subshell touches its readiness file first, so the
+    /// pipe-holding grandchild provably exists before the cancel lands;
+    /// a leader-only kill wedges here for the full poll timeout.
+    #[tokio::test]
+    async fn cancel_kills_the_whole_process_tree() {
+        let dir = scratch_case("noite-sandbox-canceltree");
+        let pool = test_pool().await;
+        let mgr = test_mgr(pool.clone(), dir.path()).await;
+        let project = seed_app(&pool, "canceltree-app").await;
+        set_project_opt_in(&pool, &project, true)
+            .await
+            .expect("opt in");
+        let now = "2026-12-04T00:00:00.000Z";
+        let view = open(
+            &mgr,
+            &project,
+            "canceltree-app",
+            open_req(),
+            now,
+            fake_checkout!(&[]),
+        )
+        .await
+        .expect("open");
+        let started = start_exec(
+            &mgr,
+            &project,
+            &view.id,
+            "(touch .tree-ready; sleep 30) & wait",
+            false,
+            now,
+        )
+        .await
+        .expect("start sleep tree");
+        // The subshell forked before it touched the file, so the
+        // pipe-holding grandchild exists before the cancel lands.
+        let ready = mgr.scratch_path(&view.id).join(".tree-ready");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if ready.exists() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subshell forked");
+        let cancelled = cancel_exec(&mgr, &project, &started.exec_id)
+            .await
+            .expect("cancel");
+        assert!(cancelled.cancelled);
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = poll_exec(&mgr, &project, &started.exec_id)
+                    .await
+                    .expect("poll");
+                if status.done {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancel settles");
+        assert!(status.done);
+        assert!(status.cancelled);
     }
 
     /// PTY sessions stream output in chunks and are fenced to their
