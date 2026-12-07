@@ -406,7 +406,7 @@ pub async fn deployment_log(
     let app = project_lookup(&state.pool, project).await?;
     match resolve_deployment(&state.pool, &app.id, deployment).await? {
         ResolvedDeployment::Attempt(attempt) => {
-            let stored = correlated_log_for_attempt(&state.pool, &app.id, &attempt).await?;
+            let stored = correlated_row_for_attempt(&state.pool, &app.id, &attempt).await?;
             let status = attempt.status.as_str();
             let reason = attempt
                 .error
@@ -414,28 +414,26 @@ pub async fn deployment_log(
                 .map(|error| format!("ERROR: {error}\n"))
                 .unwrap_or_default();
             // Queued attempts have no run yet, so they read empty even when
-            // an older run of the same SHA left a stored log behind. A failed
-            // or cancelled attempt's close reason wins — unless the linked
-            // row already ends with exactly that line (`Progress::fail`
-            // writes `ERROR: {summary}\n{detail}`, and a stop writes exactly
-            // `ERROR: {CANCELLED}`, which is also the close reason) — so the
-            // error line is never doubled. Past-queued attempts otherwise
-            // serve their own linked row.
+            // an older run of the same SHA left a stored log behind. A
+            // failed or cancelled attempt serves its linked row unchanged
+            // once that row is closed: `Progress::fail` already wrote the
+            // `ERROR:` line, so appending the close reason would show it
+            // twice. The reason is appended only when the linked row isn't
+            // closed yet (a stale link) or when there is no row at all.
+            // Past-queued attempts otherwise serve their own linked row.
             let log = if status == TargetDeployStatus::Queued.as_str() {
                 String::new()
             } else if status == TargetDeployStatus::Failed.as_str()
                 || status == TargetDeployStatus::Cancelled.as_str()
             {
                 match stored {
-                    Some(text) if !text.is_empty() && !text.ends_with(&reason) => {
-                        format!("{text}{reason}")
-                    }
-                    Some(text) if !text.is_empty() => text,
+                    Some(row) if row.status.is_terminal() => row.log,
+                    Some(row) if !row.log.is_empty() => format!("{}{reason}", row.log),
                     _ => reason,
                 }
             } else {
                 match stored {
-                    Some(text) if !text.is_empty() => text,
+                    Some(row) if !row.log.is_empty() => row.log,
                     _ => reason,
                 }
             };
@@ -458,16 +456,18 @@ pub async fn deployment_log(
     }
 }
 
-/// The stored build log of the exact v1 row one attempt drives: the row the
-/// pipeline linked to the attempt when the run started. A production attempt
-/// matches only a production row; a preview attempt only the row of its own
-/// environment — never another target's or another run's text. `None` while
-/// the run has not started (or on rows that predate the link).
-async fn correlated_log_for_attempt(
+/// The exact v1 row one attempt drives: the row the pipeline linked to the
+/// attempt when the run started. A production attempt matches only a
+/// production row; a preview attempt only the row of its own environment —
+/// never another target's or another run's text. `None` while the run has
+/// not started (or on rows that predate the link). The whole row is
+/// returned (not just its log) so the read can tell a closed row — whose
+/// own text already carries the outcome — from a stale open link.
+async fn correlated_row_for_attempt(
     pool: &sqlx::SqlitePool,
     project_id: &str,
     attempt: &TargetAttempt,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<crate::models::Deploy>, ApiError> {
     let link: Option<(Option<String>,)> =
         sqlx::query_as("SELECT deploy_id FROM target_deployment WHERE id = ?")
             .bind(&attempt.id)
@@ -496,7 +496,7 @@ async fn correlated_log_for_attempt(
             return Ok(None);
         }
     }
-    Ok(Some(row.log))
+    Ok(Some(row))
 }
 
 /// What a `{deployment_id}` named: a target attempt, or a v1 production
@@ -2127,9 +2127,12 @@ mod tests {
         );
     }
 
-    /// A failed attempt whose linked row already ends with its close
-    /// reason serves the row once: `Progress::fail` wrote the `ERROR:`
-    /// line, so the read must not append it again.
+    /// A failed attempt serves its closed linked row unchanged: the stored
+    /// text below is exactly what `Progress::fail` writes for step
+    /// `"build"` and error `"build boom"` (`ERROR: {summary}\n{detail}`
+    /// with summary `"build failed: build boom"`), while the attempt's own
+    /// close reason is `ERROR: build boom` — appending it would double the
+    /// error line.
     #[tokio::test]
     async fn failed_attempt_with_linked_error_line_reads_once() {
         use crate::deployment_target::{record_attempt_deploy_id, transition, TargetDeployStatus};
@@ -2165,8 +2168,10 @@ mod tests {
         )
         .await
         .expect("failed");
-        // The linked run's own stored text already ends with the close
-        // reason, exactly as `Progress::fail` left it.
+        // Exactly `Progress::fail`'s output for this step and error: the
+        // row is closed as `Failed`, and its last line is the detail, not
+        // the attempt's close reason.
+        let stored = "▸ build: bun run build\nERROR: build failed: build boom\nbuild boom\n";
         let v1 = db::upsert_deploy(
             pool,
             None,
@@ -2174,7 +2179,7 @@ mod tests {
             None,
             DeployStatus::Failed,
             Some(SHA_A),
-            "▸ build: bun run build\nERROR: build boom\n",
+            stored,
         )
         .await
         .expect("seed linked v1 row");
@@ -2184,11 +2189,7 @@ mod tests {
         let log = deployment_log(&harness.state, &reader, &app.id, &queued.id)
             .await
             .expect("failed log reads");
-        assert_eq!(
-            log.log, "▸ build: bun run build\nERROR: build boom\n",
-            "got {:?}",
-            log.log
-        );
+        assert_eq!(log.log, stored, "got {:?}", log.log);
     }
 
     /// Preview v1 rows never widen into the v2 deployment surface, and

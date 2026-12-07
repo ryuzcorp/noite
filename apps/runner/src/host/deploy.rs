@@ -1270,11 +1270,52 @@ enum EnterMode {
     Adopted(super::target_fence::TargetFence),
 }
 
-/// The deploy pipeline after the app claim: wake, legacy row, progress,
-/// fence entry, stages, failure record, cache prune. Shared by the legacy
-/// entry points (tip, explicit, rollback) and the v2 target driver — one
-/// pipeline, two ways to enter the fence.
-#[allow(clippy::too_many_arguments)] // shared deps threaded by reference; a context struct would only obfuscate the call sites
+/// Record a pipeline error that fired before the stages ran (the fence
+/// refused, the SHA is unreadable): the failure line lands on the caller's
+/// row, or on a row created for it when a tip run has none yet — the same
+/// terminal state the old create-then-fail order produced.
+async fn record_pipeline_error(
+    app: &App,
+    target: &DeployTarget,
+    progress: &mut Progress<'_>,
+    err: &anyhow::Error,
+) {
+    let fleet = fleet_label(app, target);
+    tracing::error!(slug = %fleet, step = progress.step, error = %format!("{err:#}"), "deploy failed");
+    if let Err(db_e) = progress.fail(err).await {
+        tracing::error!(slug = %fleet, error = %db_e, "failed to record deploy failure");
+    }
+}
+
+/// Whether the target already serves `sha`: a tip run for it builds
+/// nothing. Re-read here rather than trusted from the caller — the claim
+/// serializes runs, so a concurrent activation in between is observed.
+async fn tip_already_live(
+    pool: &SqlitePool,
+    app: &App,
+    target: &DeployTarget,
+    sha: &str,
+) -> anyhow::Result<bool> {
+    let live = match target {
+        DeployTarget::Production => {
+            let Some(fresh) = db::get_app(pool, &app.id).await? else {
+                anyhow::bail!("app {} gone before deploy (deleted?)", app.id);
+            };
+            fresh.last_deploy_sha
+        }
+        DeployTarget::Environment(env) => match db::get_environment(pool, &env.id).await? {
+            Some(fresh) => fresh.last_deploy_sha,
+            None => anyhow::bail!("environment {} gone before deploy", env.id),
+        },
+    };
+    Ok(live.as_deref().is_some_and(|s| sha_same(s, sha)))
+}
+
+/// The deploy pipeline after the app claim: wake, fence entry, row, stages,
+/// failure record, cache prune. Shared by the legacy entry points (tip,
+/// explicit, rollback) and the v2 target driver — one pipeline, decided
+/// before the row exists.
+#[allow(clippy::too_many_arguments)] // shared deps threaded by reference; a context struct would only obscure the call sites
 async fn run_pipeline(
     pool: &SqlitePool,
     cfg: &Config,
@@ -1300,18 +1341,130 @@ async fn run_pipeline(
             crate::host::sleep::wake_environment_for_deploy(pool, procs, env).await;
         }
     }
-    // The row must exist before the pipeline runs: it is what the operator's
-    // stop acts on, and its id is the cancel key. A tip deploy has no
-    // caller-made row, so it creates one now that it owns the app.
-    let deploy_id = match deploy_id {
-        Some(id) => Some(id.to_string()),
+    // Decide before creating the row: a tip run has no caller-made row, so
+    // it enters the fence first and only creates its row on `Proceed` — a
+    // skip then leaves no row at all. A phantom `success` row would feed
+    // `prepare_rollback` and `sweep_needs_tip` as proof the SHA built, so no
+    // skip path below may close (or create) one.
+    let mut progress = Progress {
+        pool,
+        app_id: &app.id,
+        cancel: None,
+        environment_id: target.environment_id().map(str::to_string),
+        sha: tip_sha.map(str::to_string),
+        id: deploy_id.map(str::to_string),
+        step: "fetch",
+    };
+    let fence = match enter {
+        EnterMode::Adopted(fence) => fence,
+        EnterMode::Auto => {
+            let commit_sha = progress
+                .sha
+                .clone()
+                .or_else(|| {
+                    let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
+                    re.captures(object_key)
+                        .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
+                })
+                .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"));
+            let commit_sha = match commit_sha {
+                Ok(sha) => sha,
+                Err(e) => {
+                    record_pipeline_error(&app, &target, &mut progress, &e).await;
+                    return;
+                }
+            };
+            progress.sha = Some(commit_sha.clone());
+            let entered =
+                super::target_fence::enter(pool, &app, &target, &commit_sha, trigger).await;
+            let entered = match entered {
+                Ok(entered) => entered,
+                Err(e) => {
+                    let e = anyhow::anyhow!("target fence enter failed: {e:#}");
+                    record_pipeline_error(&app, &target, &mut progress, &e).await;
+                    return;
+                }
+            };
+            match entered {
+                super::target_fence::FenceEnter::Proceed(fence) => {
+                    // The tip dedupe, decided before the row exists too: an
+                    // automatic run for the commit the target already serves
+                    // builds nothing. (An explicit deploy or rollback of the
+                    // live SHA is a rebuild and runs.) Its fresh attempt is
+                    // superseded, and no v1 row is ever created for it.
+                    match (
+                        trigger == DeployTrigger::Tip,
+                        tip_already_live(pool, &app, &target, &commit_sha).await,
+                    ) {
+                        (true, Ok(true)) => {
+                            let _ =
+                                supersede_claim(pool, &fence.target_id, &fence.deployment_id).await;
+                            if deploy_id.is_some() {
+                                // Unreachable for tip runs (`deploy_tip`
+                                // passes no row): a caller row must not stay
+                                // open either.
+                                let _ = progress
+                                    .close(
+                                        DeployStatus::Cancelled,
+                                        "deploy skipped, already at sha\n",
+                                    )
+                                    .await;
+                            }
+                            return;
+                        }
+                        (true, Err(e)) => {
+                            record_pipeline_error(&app, &target, &mut progress, &e).await;
+                            return;
+                        }
+                        _ => {}
+                    }
+                    fence
+                }
+                super::target_fence::FenceEnter::SkipSameSha => {
+                    tracing::info!(
+                        slug = %fleet_label(&app, &target),
+                        sha = %&commit_sha[..12.min(commit_sha.len())],
+                        "deploy skip (same sha already in flight)",
+                    );
+                    // A tip run owns no row yet: nothing to close. A caller
+                    // row closes as cancelled — never success (nothing
+                    // built) and never failed (a skip must not count toward
+                    // the automatic-deploy pause).
+                    if deploy_id.is_some() {
+                        let _ = progress
+                            .close(
+                                DeployStatus::Cancelled,
+                                "deploy skipped, another run of this SHA owns the deploy\n",
+                            )
+                            .await;
+                    }
+                    return;
+                }
+                super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
+                    let e = anyhow::anyhow!(
+                        "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
+                        pinned_sha
+                            .map(|s| format!(" (pinned: {s})"))
+                            .unwrap_or_default(),
+                    );
+                    record_pipeline_error(&app, &target, &mut progress, &e).await;
+                    return;
+                }
+            }
+        }
+    };
+    // The row must exist before the stages run: it is what the operator's
+    // stop acts on, and its id is the cancel key. A tip deploy creates its
+    // own row now that every skip decision is behind it.
+    let deploy_id = match progress.id.clone() {
+        Some(id) => Some(id),
         None => match db::upsert_deploy(
             pool,
             None,
             &app.id,
             target.environment_id(),
             DeployStatus::Building,
-            tip_sha,
+            progress.sha.as_deref(),
             "▸ queued\n",
         )
         .await
@@ -1324,7 +1477,7 @@ async fn run_pipeline(
         },
     };
     // The caller's token (registered before the wait) is the run's token; a
-    // tip deploy registers its own now that it owns the app.
+    // tip deploy registers its own now that its row exists.
     let cancel = match early_cancel {
         Some(token) => Some(token),
         None => deploy_id
@@ -1338,15 +1491,8 @@ async fn run_pipeline(
     let _release = deploy_id
         .as_deref()
         .map(|id| crate::host::cancel::CANCELS.guard(id));
-    let mut progress = Progress {
-        pool,
-        app_id: &app.id,
-        cancel: cancel.clone(),
-        environment_id: target.environment_id().map(str::to_string),
-        sha: tip_sha.map(str::to_string),
-        id: deploy_id.clone(),
-        step: "fetch",
-    };
+    progress.id = deploy_id.clone();
+    progress.cancel = cancel.clone();
     let run = run_entered(
         pool,
         cfg,
@@ -1358,7 +1504,7 @@ async fn run_pipeline(
         fetch_ref,
         &mut progress,
         trigger,
-        enter,
+        fence,
     );
     let result = match &cancel {
         Some(token) => crate::host::cancel::with(token.clone(), run).await,
@@ -1623,11 +1769,11 @@ fn convert_failure_detail(message: &str) -> String {
     format!("{CF_CONFIG}: {}", detail.trim())
 }
 
-/// Run one deploy under the generation fence: enter the target attempt (or
-/// drive the adopted one), run the stages, and flip the route only through
-/// the guarded activation. A stale completion never routes; a duplicate tip
-/// returns success without rebuilding; a pinned tip refuses with an
-/// operator-actionable error.
+/// Run one deploy under its generation fence: link the run's row, run the
+/// stages, and flip the route only through the guarded activation. A stale
+/// completion never routes. The fence is resolved before this runs (entered
+/// for a legacy run, adopted for a driver attempt), so every skip decision
+/// is behind it and the row already exists.
 #[allow(clippy::too_many_arguments)] // same shared deps as deploy_app; a context struct would only obscure this one call site
 async fn run_entered(
     pool: &SqlitePool,
@@ -1640,60 +1786,8 @@ async fn run_entered(
     fetch_ref: &str,
     progress: &mut Progress<'_>,
     trigger: DeployTrigger,
-    enter: EnterMode,
+    fence: super::target_fence::TargetFence,
 ) -> anyhow::Result<()> {
-    let fence = match enter {
-        EnterMode::Adopted(fence) => fence,
-        EnterMode::Auto => {
-            let commit_sha = progress
-                .sha
-                .clone()
-                .or_else(|| {
-                    let re = regex::Regex::new(r"(?i)/([0-9a-f]{7,40})\.bundle$").ok()?;
-                    re.captures(object_key)
-                        .and_then(|c| c.get(1).map(|m| m.as_str().to_lowercase()))
-                })
-                .ok_or_else(|| anyhow::anyhow!("could not parse commit sha from {object_key}"))?;
-            progress.sha = Some(commit_sha.clone());
-            let entered = super::target_fence::enter(pool, app, target, &commit_sha, trigger)
-                .await
-                .map_err(|e| anyhow::anyhow!("target fence enter failed: {e:#}"))?;
-            match entered {
-                super::target_fence::FenceEnter::Proceed(fence) => fence,
-                super::target_fence::FenceEnter::SkipSameSha => {
-                    tracing::info!(
-                        slug = %fleet_label(app, target),
-                        sha = %&commit_sha[..12.min(commit_sha.len())],
-                        "deploy skip (same sha already in flight)",
-                    );
-                    // The run is a redundant duplicate: nothing failed, the
-                    // wanted SHA is already in flight under another run, so
-                    // the row closes as success — never failed (a failure
-                    // would count toward the automatic-deploy pause) and
-                    // never open (or the stuck-deploy sweep fails it). The
-                    // SHA is cleared first: this run staged nothing, so it
-                    // must not mark the commit live ahead of the run that
-                    // actually drives it.
-                    progress.sha = None;
-                    progress
-                        .close(
-                            DeployStatus::Success,
-                            "deploy skipped, same sha already in flight\n",
-                        )
-                        .await?;
-                    return Ok(());
-                }
-                super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
-                    anyhow::bail!(
-                        "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
-                        pinned_sha
-                            .map(|s| format!(" (pinned: {s})"))
-                            .unwrap_or_default(),
-                    );
-                }
-            }
-        }
-    };
     // Link this run's v1 row to the attempt it drives, so the v2 log read
     // serves exactly this row. The driver pre-creates and links the row at
     // claim time; the legacy entry links here. Best-effort like the fence
@@ -1769,31 +1863,20 @@ async fn deploy_inner_stages(
     // Dedupe: webhook + tip-poll can both fire; claim serializes, re-read sha.
     // An explicit deploy of the live sha is a rebuild and runs. Production
     // dedupes against `app.last_deploy_sha`; an environment against its own,
-    // so a preview can never make production skip (or the reverse).
-    let (live_sha, production_bucket) = match target {
+    // so a preview can never make production skip (or the reverse). The tip
+    // skip itself is decided in `run_pipeline` before the row exists.
+    let production_bucket = match target {
         DeployTarget::Production => {
             let Some(fresh) = db::get_app(pool, &app.id).await? else {
                 anyhow::bail!("app {} gone before deploy (deleted?)", app.id);
             };
-            (fresh.last_deploy_sha.clone(), Some(fresh.fleet_bucket))
+            Some(fresh.fleet_bucket)
         }
         DeployTarget::Environment(env) => match db::get_environment(pool, &env.id).await? {
-            Some(fresh) => (fresh.last_deploy_sha, None),
+            Some(_) => None,
             None => anyhow::bail!("environment {} gone before deploy", env.id),
         },
     };
-    if trigger == DeployTrigger::Tip
-        && live_sha
-            .as_deref()
-            .is_some_and(|s| sha_same(s, &commit_sha))
-    {
-        tracing::info!(
-            slug = %fleet,
-            sha = %&commit_sha[..12.min(commit_sha.len())],
-            "deploy skip (already at sha)"
-        );
-        return Ok(());
-    }
     // An environment deploy writes its own bucket; production keeps the app's
     // (re-read above so a concurrent rename cannot leave us writing the old
     // prefix).
@@ -7604,15 +7687,15 @@ mod tests {
             crate::host::cancel::CANCELS.release(&deploy_id);
         }
 
-        /// A duplicate tip run closes the `Building` row it created as a
-        /// skipped success: the wanted SHA is already in flight, so nothing
-        /// failed — and the row must not sit open for the stuck-deploy
-        /// sweep to fail.
+        /// A duplicate tip run leaves no row at all: the fence coalesces
+        /// onto the in-flight attempt before any row exists, so neither
+        /// `prepare_rollback` nor `sweep_needs_tip` ever sees a phantom
+        /// success for the SHA.
         #[tokio::test]
-        async fn skip_same_sha_closes_its_building_row() {
+        async fn skip_same_sha_creates_no_row() {
             let (harness, _objects) = driver_harness().await;
             let pool = &harness.state.pool;
-            let app = harness.seed_app("skipdup").await;
+            let app = harness.seed_app("skipless").await;
             let target = ensure_production_target(pool, &app.id)
                 .await
                 .expect("target");
@@ -7623,60 +7706,99 @@ mod tests {
             else {
                 panic!("first advance must allocate");
             };
-            // The row `run_pipeline` mints before entering the fence.
-            let row = crate::db::upsert_deploy(
-                pool,
-                None,
-                &app.id,
-                None,
-                crate::models::DeployStatus::Building,
-                Some(SHA_A),
-                "▸ queued\n",
-            )
-            .await
-            .expect("deploy row");
-            let mut progress = super::super::Progress {
-                pool,
-                app_id: &app.id,
-                cancel: None,
-                environment_id: None,
-                sha: Some(SHA_A.to_string()),
-                id: Some(row.id.clone()),
-                step: "fetch",
-            };
-            super::super::run_entered(
+            let app_id = app.id.clone();
+            let key = format!("git/{}/refs/heads/main/{SHA_A}.bundle", app.slug);
+            let claim = super::super::claim_owned(&harness.state.deploying, &app.id)
+                .await
+                .expect("claim");
+            super::super::run_pipeline(
                 pool,
                 &harness.state.config,
                 &harness.state.procs,
                 &harness.state.logs,
-                &app,
-                &super::super::DeployTarget::Production,
-                &bundle_key(&app.slug, "refs/heads/main", SHA_A),
+                app,
+                super::super::DeployTarget::Production,
+                &key,
                 "refs/heads/main",
-                &mut progress,
+                Some(SHA_A),
                 DeployTrigger::Tip,
+                None,
+                None,
+                claim,
                 super::super::EnterMode::Auto,
             )
+            .await;
+            // A duplicate tip run leaves no row at all: the fence coalesces
+            // onto the in-flight attempt before any row exists, so neither
+            // `prepare_rollback` nor `sweep_needs_tip` ever sees a phantom
+            // success for the SHA.
+            let recent = crate::db::latest_deploy_status(pool, &app_id)
+                .await
+                .expect("read");
+            assert!(recent.is_empty(), "got {recent:?}");
+            assert!(crate::db::get_success_deploy(pool, &app_id, SHA_A, None)
+                .await
+                .expect("read")
+                .is_none());
+        }
+
+        /// A tip run for the already-live SHA leaves no row and closes the
+        /// attempt it advanced: nothing built, so neither the v1 history nor
+        /// the attempt stays open behind the duplicate run.
+        #[tokio::test]
+        async fn already_at_sha_creates_no_row_and_closes_attempt() {
+            let (harness, _objects) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("alreadyat").await;
+            crate::db::mark_deploy_live(pool, &app.id, None, SHA_A)
+                .await
+                .expect("mark live");
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let app_id = app.id.clone();
+            let key = format!("git/{}/refs/heads/main/{SHA_A}.bundle", app.slug);
+            let claim = super::super::claim_owned(&harness.state.deploying, &app.id)
+                .await
+                .expect("claim");
+            super::super::run_pipeline(
+                pool,
+                &harness.state.config,
+                &harness.state.procs,
+                &harness.state.logs,
+                app,
+                super::super::DeployTarget::Production,
+                &key,
+                "refs/heads/main",
+                Some(SHA_A),
+                DeployTrigger::Tip,
+                None,
+                None,
+                claim,
+                super::super::EnterMode::Auto,
+            )
+            .await;
+            let recent = crate::db::latest_deploy_status(pool, &app_id)
+                .await
+                .expect("read");
+            assert!(recent.is_empty(), "got {recent:?}");
+            assert!(crate::db::get_success_deploy(pool, &app_id, SHA_A, None)
+                .await
+                .expect("read")
+                .is_none());
+            // The fresh attempt the run advanced closes as superseded: the
+            // target already serves this commit, so the generation will never
+            // drive.
+            let attempt: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, status FROM target_deployment WHERE target_id = ? \
+                 ORDER BY generation DESC LIMIT 1",
+            )
+            .bind(&target.id)
+            .fetch_optional(pool)
             .await
-            .expect("the skip closes cleanly");
-            let closed = crate::db::get_deploy(pool, &app.id, &row.id)
-                .await
-                .expect("read")
-                .expect("row");
-            assert_eq!(closed.status, crate::models::DeployStatus::Success);
-            assert!(
-                closed.log.contains("same sha already in flight"),
-                "got {:?}",
-                closed.log
-            );
-            assert_eq!(closed.error, None);
-            // A skipped run staged nothing: the commit is not marked live
-            // ahead of the run that actually drives it.
-            let fresh = crate::db::get_app(pool, &app.id)
-                .await
-                .expect("read")
-                .expect("app");
-            assert_eq!(fresh.last_deploy_sha, None);
+            .expect("read");
+            let (id, status) = attempt.expect("the run advanced an attempt");
+            assert_eq!(status, TargetDeployStatus::Superseded.as_str(), "{id}");
         }
 
         /// The gate's four outcomes: a listed bundle is ready; a healthy
