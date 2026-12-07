@@ -192,7 +192,13 @@ async fn check_origin(
 )]
 struct RunnerApi;
 
-async fn openapi() -> Json<utoipa::openapi::OpenApi> {
+/// The merged v2 contract, built once: every `/v2/openapi.json` read would
+/// otherwise re-merge eight module documents per request. The schema only
+/// changes with a new build, so a process-lifetime cache is exact.
+static OPENAPI_DOC: std::sync::LazyLock<serde_json::Value> =
+    std::sync::LazyLock::new(|| serde_json::to_value(build_openapi()).expect("openapi serializes"));
+
+fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
     api.merge(farol_projects::ProjectApi::openapi());
     api.merge(farol_ops::OpsApi::openapi());
@@ -208,7 +214,11 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
             "grant",
             SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
         );
-    Json(api)
+    api
+}
+
+async fn openapi() -> Json<serde_json::Value> {
+    Json(OPENAPI_DOC.clone())
 }
 
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {

@@ -36,7 +36,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Extension, Json, Router,
@@ -444,12 +444,23 @@ fn scrub(error: ApiError) -> ApiError {
 /// JSON bodies through untouched, so the TXT-record hint the verify path
 /// returns survives the edge instead of collapsing to a generic code.
 fn json_error(error: ApiError) -> Response {
+    // Lane shedding renders exactly like the runner's own refusal: 503 with
+    // the caller's code/message and a retry hint, never the generic word.
+    if let ApiError::Busy { code, message } = error {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(serde_json::json!({ "code": code, "message": message })),
+        )
+            .into_response();
+    }
     let status = match &error {
         ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ApiError::Forbidden(_) | ApiError::PreviewDataShared => StatusCode::FORBIDDEN,
         ApiError::NotFound(_) => StatusCode::NOT_FOUND,
         ApiError::Conflict(_) => StatusCode::CONFLICT,
         ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        ApiError::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
     };
     let code = match status {
         StatusCode::BAD_REQUEST => "invalid_request",

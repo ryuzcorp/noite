@@ -153,7 +153,7 @@ pub struct D1RowsQuery {
     /// 0-based.
     #[serde(default)]
     pub page: i64,
-    #[serde(default = "default_page_size", alias = "pageSize")]
+    #[serde(default = "default_page_size")]
     pub page_size: i64,
     /// null = primary key order (rowid when the table has no PK).
     #[serde(default)]
@@ -172,10 +172,11 @@ fn default_page_size() -> i64 {
 /// REST `POST .../tables/{table}/rows` body: the query minus `table`, which
 /// travels in the path.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct D1RowsBody {
     #[serde(default)]
     pub page: i64,
-    #[serde(default = "default_page_size", alias = "pageSize")]
+    #[serde(default = "default_page_size")]
     pub page_size: i64,
     #[serde(default)]
     pub sort: Option<D1Sort>,

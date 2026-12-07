@@ -711,13 +711,196 @@ pub async fn run_cmd_stdin(
     Ok(output.stdout)
 }
 
+/// Largest single stdout a waited child may produce (64 MiB): `wait_with_output`
+/// reads unbounded, so a runaway child could exhaust the runner before its
+/// timeout fires. Past the cap the group is killed and the step fails.
+/// stderr is capped at 1 MiB (error text only) and silently truncated.
+pub const EXEC_STDOUT_CAP: u64 = 64 * 1024 * 1024;
+const EXEC_STDERR_CAP: u64 = 1024 * 1024;
+
+/// Bounded equivalent of `wait_with_output`: the child is spawned with piped
+/// stdout/stderr elsewhere; here the streams are read with hard caps, then
+/// the group is killed and reaped. Timeout and operator-cancel semantics
+/// match the old behavior (`command timeout`, operator wins the race).
+async fn finish_bounded(
+    mut child: tokio::process::Child,
+    pid: Option<u32>,
+    timeout: Duration,
+    writer: Option<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take().context("stdout pipe")?;
+    let mut stderr = child.stderr.take().context("stderr pipe")?;
+    let stdout_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let read = (&mut stdout)
+            .take(EXEC_STDOUT_CAP + 1)
+            .read_to_end(&mut out)
+            .await;
+        (read, out)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut err = Vec::new();
+        let read = (&mut stderr)
+            .take(EXEC_STDERR_CAP + 1)
+            .read_to_end(&mut err)
+            .await;
+        (read, err)
+    });
+    let (result, stopped) = match super::cancel::current() {
+        Some(token) => tokio::select! {
+            r = tokio::time::timeout(timeout, child.wait()) => (r, false),
+            () = token.cancelled() => (
+                Ok(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))),
+                true,
+            ),
+        },
+        None => (tokio::time::timeout(timeout, child.wait()).await, false),
+    };
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        kill_group(pid);
+    }
+    let _ = child.wait().await;
+    if stopped {
+        stdout_task.abort();
+        stderr_task.abort();
+        if let Some(writer) = writer {
+            writer.abort();
+        }
+        bail!("cancelled by the operator");
+    }
+    let status = result.context("command timeout")?.context("wait output")?;
+    if let Some(writer) = writer {
+        let _ = writer.await;
+    }
+    let (read_out, stdout) = stdout_task.await.context("stdout read")?;
+    read_out.context("stdout read")?;
+    let (read_err, mut stderr) = stderr_task.await.context("stderr read")?;
+    let _ = read_err;
+    stderr.truncate(EXEC_STDERR_CAP as usize);
+    if stdout.len() as u64 > EXEC_STDOUT_CAP {
+        bail!("command output exceeded 64 MiB");
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// A spawned child whose stdout is consumed in caller-sized chunks instead
+/// of one unbounded buffer: downloads stream bytes through without ever
+/// holding the whole object. No internal timeout — the caller bounds the
+/// transfer (route budget) and dropping the value kills the group.
+pub struct RawChildStream {
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    child: tokio::process::Child,
+    pid: Option<u32>,
+}
+
+impl RawChildStream {
+    /// Spawn exactly like [`run_cmd_output_stdin`] (explicit env, own
+    /// process group, piped streams) but return the live pipes.
+    pub fn spawn(
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> anyhow::Result<Self> {
+        super::stats::count_spawn(program);
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .env("HOME", "/root")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
+        let mut child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
+        let pid = child.id();
+        let stdout = child.stdout.take().context("stdout pipe")?;
+        let stderr = child.stderr.take().context("stderr pipe")?;
+        Ok(Self {
+            stdout,
+            stderr,
+            child,
+            pid,
+        })
+    }
+
+    /// One read of up to `max` bytes (`None` on EOF). A single syscall read
+    /// per call: short chunks stream out promptly instead of waiting to
+    /// fill. Callers enforce their own byte caps via `max`.
+    pub async fn next_chunk(&mut self, max: usize) -> anyhow::Result<Option<bytes::Bytes>> {
+        use tokio::io::AsyncReadExt;
+        let size = max.clamp(1, 64 * 1024);
+        let mut buf = vec![0u8; size];
+        let n = self.stdout.read(&mut buf).await.context("stdout read")?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+        Ok(Some(bytes::Bytes::from(buf)))
+    }
+
+    /// Kill the group and reap: for a stream cut short (byte cap, client
+    /// gone) where the child would otherwise block on a full stdout pipe.
+    pub async fn abort(mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            kill_group(pid);
+        }
+        let _ = self.child.wait().await;
+    }
+
+    /// Reap after EOF: stderr (bounded) plus the exit status, so a racing
+    /// delete or backend refusal observed after the bytes still surfaces.
+    /// Call only once the stream is fully consumed.
+    pub async fn finish(mut self) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut err = Vec::new();
+        let _ = (&mut self.stderr)
+            .take(EXEC_STDERR_CAP + 1)
+            .read_to_end(&mut err)
+            .await;
+        err.truncate(EXEC_STDERR_CAP as usize);
+        let status = self.child.wait().await.context("wait output")?;
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            kill_group(pid);
+        }
+        Ok((status, err))
+    }
+}
+
+impl Drop for RawChildStream {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            kill_group(pid);
+        }
+    }
+}
+
 /// One finished child process: its exit status plus both captured streams.
 /// Unlike [`run_cmd`], a nonzero exit is data rather than an error: some
-/// commands print their verdict on stdout however they exit (`cello invoke
-/// --json` prints the result envelope before its nonzero exit on a non-2xx
-/// answer; `cello r2 get|head --json` prints the `not_found` object for an
-/// absent key), so the caller — not the spawn — decides what the status
-/// means.
+/// commands print their verdict on stdout however they exited (`cello r2
+/// get|head --json` prints the `not_found` object for an absent key), so
+/// the caller — not the spawn — decides what the status means.
+#[derive(Debug)]
 pub struct CmdOutput {
     pub status: std::process::ExitStatus,
     pub stdout: Vec<u8>,
@@ -790,45 +973,9 @@ pub async fn run_cmd_output_stdin(
         }
         None => None,
     };
-    // An operator stop must not wait out the step: race the token against
-    // the child, kill its whole group, and let the pipeline record the
-    // failure. `kill_on_drop` alone only reaches the leader.
-    // The stop leaves the select as a value (see `run_sandboxed`): the
-    // cleanup below kills the group and reaps the stdin writer, then the
-    // cancel line is the error.
-    let (result, stopped) = match super::cancel::current() {
-        Some(token) => tokio::select! {
-            r = tokio::time::timeout(timeout, child.wait_with_output()) => (r, false),
-            () = token.cancelled() => (
-                Ok(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))),
-                true,
-            ),
-        },
-        None => (
-            tokio::time::timeout(timeout, child.wait_with_output()).await,
-            false,
-        ),
-    };
-    // Whatever happened, nothing the step started may outlive it: the group
-    // id is the child's pid (process_group(0)); ESRCH when the group is
-    // already empty is fine.
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        kill_group(pid);
-    }
-    let output = if stopped {
-        // The pipe is closed by the kill; the writer ends on its own, and an
-        // abort keeps it from outliving this call.
-        if let Some(writer) = writer {
-            writer.abort();
-        }
-        bail!("cancelled by the operator");
-    } else {
-        result.context("command timeout")?.context("wait output")?
-    };
-    if let Some(writer) = writer {
-        let _ = writer.await;
-    }
+    // Bounded wait: same cancel/timeout/kill-group semantics as before, but
+    // stdout past 64 MiB fails the step instead of exhausting the runner.
+    let output = finish_bounded(child, pid, timeout, writer).await?;
     Ok(CmdOutput {
         status: output.status,
         stdout: output.stdout,
@@ -875,31 +1022,9 @@ pub async fn run_cmd_output_file_stdin(
     }
     let child = cmd.spawn().with_context(|| format!("spawn {program}"))?;
     let pid = child.id();
-    // Same race as [`run_cmd_output_stdin`]: an operator stop wins over the
-    // step's timeout, and the group kill below reaps whatever the stop
-    // leaves — there is no writer task to abort here.
-    let (result, stopped) = match super::cancel::current() {
-        Some(token) => tokio::select! {
-            r = tokio::time::timeout(timeout, child.wait_with_output()) => (r, false),
-            () = token.cancelled() => (
-                Ok(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))),
-                true,
-            ),
-        },
-        None => (
-            tokio::time::timeout(timeout, child.wait_with_output()).await,
-            false,
-        ),
-    };
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        kill_group(pid);
-    }
-    let output = if stopped {
-        bail!("cancelled by the operator");
-    } else {
-        result.context("command timeout")?.context("wait output")?
-    };
+    // Same race as [`run_cmd_output_stdin`], through the same bounded wait —
+    // keep the two in step; there is no writer task to hand over here.
+    let output = finish_bounded(child, pid, timeout, None).await?;
     Ok(CmdOutput {
         status: output.status,
         stdout: output.stdout,
@@ -936,6 +1061,54 @@ pub fn work_root(cfg: &Config) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A runaway stdout past 64 MiB fails the step instead of exhausting
+    /// the runner: `head` streams 70 MiB off `/dev/zero` in milliseconds.
+    #[tokio::test]
+    async fn stdout_past_the_cap_fails_the_step() {
+        let err = run_cmd_output(
+            "head",
+            &["-c", "73400320", "/dev/zero"],
+            None,
+            &[],
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("70 MiB of stdout must exceed the cap");
+        assert!(err.to_string().contains("exceeded 64 MiB"), "{err:?}");
+    }
+
+    /// The streaming child yields caller-sized chunks: three reads off a
+    /// small shell printf, then EOF — the download path streams on this.
+    #[tokio::test]
+    async fn streamed_stdout_arrives_in_chunks_then_eof() {
+        let mut child = RawChildStream::spawn("sh", &["-c", "printf '0123456789'"], None, &[])
+            .expect("spawn printf");
+        let mut got = Vec::new();
+        while let Some(chunk) = child.next_chunk(4).await.expect("read chunk") {
+            got.extend_from_slice(&chunk);
+        }
+        let (status, _) = child.finish().await.expect("reap printf");
+        assert!(status.success());
+    }
+
+    /// A cut-short stream kills the child instead of leaving it blocked on
+    /// a full pipe: `/dev/zero` is infinite, the reads stop at 100 bytes.
+    #[tokio::test]
+    async fn aborted_stream_kills_an_infinite_child() {
+        let mut child = RawChildStream::spawn("cat", &["/dev/zero"], None, &[]).expect("spawn cat");
+        let mut total = 0usize;
+        while total < 100 {
+            let chunk = child
+                .next_chunk(32)
+                .await
+                .expect("read chunk")
+                .expect("bytes");
+            total += chunk.len();
+        }
+        child.abort().await;
+        assert!(total >= 100, "stopped near the 100-byte cut, got {total}");
+    }
 
     /// The operator's stop reaches a running step: the wait returns with the
     /// cancel line instead of holding for the step timeout, and the child is

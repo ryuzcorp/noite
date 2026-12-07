@@ -202,10 +202,24 @@ async fn probe_instance(client: &reqwest::Client, app: &App, scope: &str) -> DoP
     if !response.status().is_success() {
         return DoProbe::Refused(response.status().as_u16());
     }
-    let Ok(body) = response.text().await else {
-        return DoProbe::Unreachable;
-    };
-    DoProbe::Preview(body.chars().take(2000).collect())
+    // Chunked: a 2000-char prefix out of a multi-megabyte body must not
+    // buffer the body. `bytes_stream` polls hyper's chunks as they arrive
+    // (unlike `text()`, which awaits the whole body); two 4 KiB takes
+    // cover the window and the connection is dropped with the stream.
+    use futures::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut prefix = Vec::with_capacity(4096);
+    while prefix.len() < 4096 {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let Ok(chunk) = chunk else {
+            return DoProbe::Unreachable;
+        };
+        prefix.extend_from_slice(&chunk[..chunk.len().min(4096 - prefix.len())]);
+    }
+    let text = String::from_utf8_lossy(&prefix);
+    DoProbe::Preview(text.chars().take(2000).collect())
 }
 
 #[cfg(test)]
@@ -213,11 +227,7 @@ mod tests {
     use super::*;
 
     /// Minimal Cello `/do/` stand-in: one canned status and body.
-    async fn serve_status(
-        listener: tokio::net::TcpListener,
-        status: &'static str,
-        body: &'static str,
-    ) {
+    async fn serve_status(listener: tokio::net::TcpListener, status: &'static str, body: String) {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
@@ -287,7 +297,7 @@ mod tests {
                 .await
                 .expect("bind");
             let port = i64::from(listener.local_addr().expect("addr").port());
-            tokio::spawn(serve_status(listener, status, body));
+            tokio::spawn(serve_status(listener, status, body.to_string()));
             let app = seed_app_on(&pool, port).await;
             let client = probe_client();
             assert_eq!(
@@ -302,13 +312,35 @@ mod tests {
             .await
             .expect("bind");
         let port = i64::from(listener.local_addr().expect("addr").port());
-        tokio::spawn(serve_status(listener, "200 OK", r#"{"n":1}"#));
+        tokio::spawn(serve_status(listener, "200 OK", r#"{"n":1}"#.to_string()));
         let app = seed_app_on(&pool, port).await;
         let client = probe_client();
         assert_eq!(
             probe_instance(&client, &app, "scope").await,
             DoProbe::Preview(r#"{"n":1}"#.to_string()),
             "a 200 previews"
+        );
+        pool.close().await;
+    }
+    /// A body far past the preview window still previews its first 2000
+    /// chars: the probe accumulates chunk by chunk, never the whole body.
+    #[tokio::test]
+    async fn probe_reads_large_bodies_in_chunks() {
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = i64::from(listener.local_addr().expect("addr").port());
+        let body = "x".repeat(100_000);
+        tokio::spawn(serve_status(listener, "200 OK", body));
+        let app = seed_app_on(&pool, port).await;
+        let client = probe_client();
+        assert_eq!(
+            probe_instance(&client, &app, "scope").await,
+            DoProbe::Preview("x".repeat(2000)),
+            "only the window previews"
         );
         pool.close().await;
     }

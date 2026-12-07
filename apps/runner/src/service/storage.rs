@@ -183,3 +183,18 @@ pub async fn r2_raw(
         .await
         .map_err(error)
 }
+
+/// Object bytes as a stream for the download route (REST only), refusing
+/// past `cap`: the bytes never sit whole in the runner.
+pub async fn r2_raw_stream(
+    state: &AppState,
+    id: &str,
+    bucket: &str,
+    key: &str,
+    cap: i64,
+) -> Result<storage::R2Stream, ApiError> {
+    let app = app_or_404(state, id).await?;
+    storage::r2_get_stream(&state.config, &app, bucket, key, cap)
+        .await
+        .map_err(error)
+}

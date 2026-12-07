@@ -218,6 +218,7 @@ fn call_error(error: ApiError) -> Value {
         }
         ApiError::NotFound(_) => "Resource not found",
         ApiError::Conflict(_) => "Operation conflicts with current state",
+        ApiError::Busy { .. } => "Runner is busy; retry shortly",
         ApiError::Internal(_) => "Runner could not read the resource",
     };
     json!({ "isError": true, "content": [{"type": "text", "text": message}] })

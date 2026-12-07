@@ -441,6 +441,116 @@ async fn r2_get_bytes(cfg: &Config, app: &App, bucket: &str, key: &str) -> anyho
     )
 }
 
+/// One download as a byte stream: the media type plus chunks that never
+/// hold the whole object. A missing key bails `object not found` before
+/// any byte is yielded (the verdict is tiny, so reading up to 1 KiB past
+/// EOF proves absence); larger bodies stream with `cap` enforced across
+/// chunks, killing the child on a cut. Small objects arrive as one chunk.
+pub struct R2Stream {
+    pub content_type: Option<String>,
+    pub size: u64,
+    pub stream: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
+}
+
+/// Stream one object's bytes (refusing past `cap`): the head decides the
+/// size, one `cello r2 get` child supplies the bytes.
+pub async fn r2_get_stream(
+    cfg: &Config,
+    app: &App,
+    bucket: &str,
+    key: &str,
+    cap: i64,
+) -> anyhow::Result<R2Stream> {
+    if !r2_key_ok(key) {
+        anyhow::bail!("invalid key");
+    }
+    let head = r2_head(cfg, app, bucket, key).await?;
+    if head.size > cap.max(0) as u64 {
+        anyhow::bail!("object too large to download");
+    }
+    let fleet = fleet_args(app, cfg);
+    let args = r2_argv("get", bucket, &[key], &["--json"], &fleet)?;
+    let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let scope_key = crate::host::credentials::Scope::app(app).key();
+    let env_owned = s3::cello_cli_env(cfg, &scope_key);
+    let env: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let mut child = exec::RawChildStream::spawn(&cfg.cello_bin, &refs, None, &env)?;
+    // Verdict window: past 1 KiB without EOF the key exists (absence
+    // prints only the tiny verdict, then EOF), so large bodies stream on
+    // the first chunk while small ones buffer whole.
+    let mut prefix = Vec::new();
+    let mut eof = false;
+    while prefix.len() <= 1024 && !eof {
+        match child.next_chunk(64 * 1024).await? {
+            Some(chunk) => prefix.extend_from_slice(&chunk),
+            None => eof = true,
+        }
+    }
+    let slot = if eof {
+        let (status, err) = child.finish().await?;
+        if is_not_found(&prefix) {
+            anyhow::bail!("object not found")
+        }
+        if !status.success() {
+            anyhow::bail!(
+                "{} r2 get exit {:?}\n{}",
+                cfg.cello_bin,
+                status.code(),
+                String::from_utf8_lossy(&err)
+            )
+        }
+        None
+    } else {
+        Some(child)
+    };
+    let remaining = cap.max(0) as u64 - prefix.len().min(cap.max(0) as usize) as u64;
+    let first = Some(bytes::Bytes::from(prefix));
+    let rest = futures::stream::unfold((slot, remaining, first), |state| async move {
+        let (mut slot, mut rem, first) = state;
+        if let Some(bytes) = first {
+            return Some((Ok(bytes), (slot, rem, None)));
+        }
+        let mut child = slot.take()?;
+        if rem == 0 {
+            // Over the cap mid-body (the object grew past the head):
+            // end the body so the content length never matches.
+            child.abort().await;
+            return None;
+        }
+        match child.next_chunk(rem.min(64 * 1024) as usize).await {
+            Ok(Some(bytes)) => {
+                rem -= bytes.len() as u64;
+                Some((Ok(bytes), (Some(child), rem, None)))
+            }
+            Ok(None) => {
+                let finished = child.finish().await;
+                match finished {
+                    Ok((status, err)) if !status.success() => {
+                        tracing::warn!(
+                            code = status.code(),
+                            err = %String::from_utf8_lossy(&err),
+                            "cello r2 get failed after streaming started"
+                        );
+                    }
+                    Err(err) => tracing::warn!(%err, "cello r2 get reap failed"),
+                    Ok(_) => {}
+                }
+                None
+            }
+            Err(err) => Some((Err(std::io::Error::other(err)), (None, 0, None))),
+        }
+    });
+    Ok(R2Stream {
+        content_type: head.content_type,
+        size: head.size,
+        stream: Box::pin(rest),
+    })
+}
+
 /// Download one object's bytes (refusing past `cap`) and the media type to
 /// re-serve it.
 pub async fn r2_raw(

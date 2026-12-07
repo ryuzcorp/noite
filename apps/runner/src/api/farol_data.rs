@@ -34,17 +34,30 @@
 //! any cap cuts the tail), R2 listings to `1..=100`, DO probes to 200
 //! instances with bounded concurrency, R2 uploads stream to a spool file
 //! under the configurable `RUNNER_FAROL_R2_UPLOAD_CAP` (100 MiB default)
-//! and are refused with 413 past it, downloads serve up to the larger of
-//! the 64 MiB default and the upload cap. Address segments with surrounding
-//! whitespace are rejected, never trimmed. Backend failures are scrubbed
-//! to `data store unavailable` at this module's edge.
+//! and are refused with 413 past it, downloads stream the bytes (never
+//! buffered whole) up to the larger of the 64 MiB default and the upload
+//! cap. Address segments with surrounding whitespace are rejected, never
+//! trimmed. Backend failures are scrubbed to `data store unavailable` at
+//! this module's edge.
+//!
+//! Concurrency lanes: at most 8 concurrent R2 transfers (uploads plus
+//! streaming downloads — the download holds its slot until the body is
+//! fully sent or dropped) and 16 concurrent data mutations; past that the
+//! route sheds with 503 `transfer_busy` / `mutation_busy` plus
+//! `Retry-After: 5`. There is no `Idempotency-Key` deduplication: a retried
+//! POST/PUT/DELETE after a 503 replays the whole backend call, so
+//! `data.d1.write` callers must make their own retries idempotent (curated
+//! writes keyed on stable row keys, raw SQL guarded by preconditions).
 //!
 //! Every mutation runs with its audit lifecycle: `attempted` is recorded
 //! before the backend runs, `ok` / `failed` after — in a spawned task that
 //! always completes, even if the client-wait budget drops the handler
-//! mid-flight — and every gate refusal writes `denied`. Who, what, where,
-//! and a fixed-word outcome only: never secret values or application data,
-//! and a failed append never fails the operation itself.
+//! mid-flight (even a panicking backend still lands `failed`) — and every
+//! gate refusal writes `denied`. Who, what, where, and a fixed-word outcome
+//! only: never secret values or application data, and a failed append never
+//! fails the operation itself. Denials for addresses outside the grant's
+//! own project (or with malformed ids) are not audited at all: writing
+//! them would let anyone mint rows against arbitrary project ids.
 
 use axum::{
     body::Body,
@@ -54,9 +67,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use crate::api_error::ApiError;
@@ -69,10 +83,33 @@ use crate::models::App;
 use crate::service::storage as svc;
 use crate::AppState;
 
+/// Concurrent R2 transfers (uploads plus streaming downloads) before 503.
+/// The download holds its permit inside the body stream, so the lane bound
+/// covers the slow send — not just the handler.
+pub(crate) const TRANSFER_CONCURRENCY: usize = 8;
+static TRANSFER_LANE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(TRANSFER_CONCURRENCY);
+/// Concurrent data mutations (D1 writes, raw queries, R2 deletes/uploads)
+/// before 503.
+pub(crate) const MUTATION_CONCURRENCY: usize = 16;
+static MUTATION_LANE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MUTATION_CONCURRENCY);
+
+/// Take a transfer slot or shed with 503 `transfer_busy`.
+fn take_transfer_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    TRANSFER_LANE.try_acquire().map_err(|_| {
+        ApiError::busy(
+            "transfer_busy",
+            "R2 transfer concurrency exhausted; retry shortly",
+        )
+    })
+}
+
 /// `?target=` (alias `?target_id=`): the addressed `deployment_target` row.
 /// Absent is the production default; a given id must belong to the project,
 /// else 404. Never across projects.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetQuery {
     #[serde(default, alias = "target_id")]
@@ -81,6 +118,7 @@ pub struct TargetQuery {
 
 /// `GET .../data/r2/{bucket}` listing page.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 pub struct R2ListQuery {
     #[serde(default)]
@@ -295,10 +333,14 @@ fn percent_encode(value: &str) -> String {
 /// name, so hostile objects download instead of executing in the dashboard
 /// origin whatever their bytes claim to be.
 fn content_disposition(filename: &str) -> String {
+    // `filename` is attacker-controlled: `"` is flattened and `\` is RFC
+    // 6266-escaped, so the quoted fallback cannot break out of its quotes
+    // (the `filename*` form carries the exact name for honest clients).
     let fallback: String = filename
         .chars()
         .filter(|c| c.is_ascii() && !c.is_control())
         .collect::<String>()
+        .replace('\\', "\\\\")
         .replace('"', "_");
     let fallback = if fallback.is_empty() {
         "object".to_string()
@@ -480,7 +522,7 @@ async fn resolve_scope(
         Some(t) => Some(segment(t, "target")?),
     };
     if !access.allows(scope, Some(project), target) {
-        audit_data(&state.pool, access, action, project, target, "denied").await;
+        audit_denied(state, access, action, project, target).await;
         return Err(ApiError::forbidden("grant does not allow this data scope"));
     }
     let app = match db::get_app(&state.pool, project).await {
@@ -495,7 +537,7 @@ async fn resolve_scope(
     // preview name. The target check runs after the scope gate and the
     // project lookup, so denials stay ordered 403 before 404.
     if matches!(access.resource, authority::Resource::Target { .. }) {
-        audit_data(&state.pool, access, action, project, target, "denied").await;
+        audit_denied(state, access, action, project, target).await;
         return Err(ApiError::preview_data_shared());
     }
     let target_id = match target {
@@ -503,7 +545,7 @@ async fn resolve_scope(
         Some(id) => match deployment_target::get_target(&state.pool, id).await {
             Ok(Some(row)) if row.app_id == app.id => {
                 if row.kind != deployment_target::TargetKind::Production {
-                    audit_data(&state.pool, access, action, project, target, "denied").await;
+                    audit_denied(state, access, action, project, target).await;
                     return Err(ApiError::preview_data_shared());
                 }
                 Some(row.id)
@@ -549,11 +591,56 @@ async fn audit_data(
     }
 }
 
+/// Whether an id may appear in an audit row: ids are segment-checked
+/// (nonempty, unpadded) but still attacker-controlled (`"!!!"`, a spread of
+/// whitespace-trimmed padding), so only identifier-shaped values audit, and
+/// only against the grant's own project. Covers real [`Access`] ids (UUIDs)
+/// with room to spare.
+fn auditable_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The gate's `denied` row, written only when it names the grant's own
+/// project with a well-formed id: a project-scoped grant denied on its own
+/// project audits; an instance grant audits any well-formed id; anything
+/// cross-project or malformed is refused silently, so denials cannot mint
+/// audit rows against arbitrary projects.
+async fn audit_denied(
+    state: &AppState,
+    access: &Access,
+    action: &'static str,
+    project: &str,
+    target: Option<&str>,
+) {
+    if !auditable_id(project) {
+        return;
+    }
+    if target.is_some_and(|t| !auditable_id(t)) {
+        return;
+    }
+    let own = match &access.resource {
+        authority::Resource::Instance => true,
+        authority::Resource::Project { project_id } => project_id == project,
+        authority::Resource::Target { project_id, .. } => project_id == project,
+    };
+    if !own {
+        return;
+    }
+    audit_data(&state.pool, access, action, project, target, "denied").await;
+}
+
 /// Run a mutation plus its audit in a spawned task that always completes:
-/// `attempted` is recorded before the backend runs, `ok` / `failed` after —
-/// even if the handler is dropped (edge timeout) mid-flight, the task runs
-/// on and the audit row still lands. Returns the backend outcome to the
-/// handler, scrubbed of internals at the caller's edge.
+/// `attempted` is recorded inside the task before the backend runs, `ok` /
+/// `failed` after — even if the handler is dropped (edge timeout)
+/// mid-flight, the task runs on and the audit row still lands; even a
+/// panicking backend lands `failed` via the unwind guard. The lane sheds
+/// with 503 `mutation_busy` past [`MUTATION_CONCURRENCY`]. Returns the
+/// backend outcome to the handler, scrubbed of internals at the caller's
+/// edge.
 async fn run_mutation<T, F, Fut>(
     state: &AppState,
     access: &Access,
@@ -567,13 +654,32 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, ApiError>> + Send,
 {
-    audit_data(&state.pool, access, action, project, target_id, "attempted").await;
+    let permit = MUTATION_LANE.try_acquire().map_err(|_| {
+        ApiError::busy(
+            "mutation_busy",
+            "data mutation concurrency exhausted; retry shortly",
+        )
+    })?;
     let pool = state.pool.clone();
     let access = access.clone();
     let project = project.to_string();
     let target_id = target_id.map(str::to_string);
     let task = tokio::spawn(async move {
-        let outcome = op().await;
+        let _permit = permit;
+        audit_data(
+            &pool,
+            &access,
+            action,
+            &project,
+            target_id.as_deref(),
+            "attempted",
+        )
+        .await;
+        let outcome = AssertUnwindSafe(op())
+            .catch_unwind()
+            .await
+            .map_err(|_| ApiError::internal("data mutation task failed"))
+            .and_then(|inner| inner);
         let word = if outcome.is_ok() { "ok" } else { "failed" };
         audit_data(&pool, &access, action, &project, target_id.as_deref(), word).await;
         outcome
@@ -1021,12 +1127,14 @@ fn safe_filename(key: &str) -> String {
     }
 }
 
-/// Download one R2 object. Always `attachment` with an RFC 6266 name pair,
-/// `nosniff`, and a sandboxed content policy, so a hostile object opened
-/// from the dashboard origin downloads instead of executing in the
-/// dashboard's origin. Serves up to the larger of the default download cap
-/// and the configured upload cap, so an uploaded object is always
-/// downloadable. Needs `project:data:read`.
+/// Download one R2 object as a stream: always `attachment` with an RFC 6266
+/// name pair, `nosniff`, and a sandboxed content policy, so a hostile object
+/// opened from the dashboard origin downloads instead of executing in the
+/// dashboard's origin. The bytes stream from the backend in chunks and are
+/// never buffered whole; the transfer slot travels inside the body, so the
+/// [`TRANSFER_CONCURRENCY`] lane covers the slow send. Serves up to the
+/// larger of the default download cap and the configured upload cap, so an
+/// uploaded object is always downloadable. Needs `project:data:read`.
 pub async fn r2_download(
     state: &AppState,
     access: &Access,
@@ -1062,26 +1170,39 @@ pub async fn r2_download(
     if !r2_host::r2_key_ok(key) {
         return ApiError::bad("invalid key").into_response();
     }
+    let permit = match take_transfer_slot() {
+        Ok(permit) => permit,
+        Err(e) => return e.into_response(),
+    };
     let cap = (state.config.farol_r2_upload_cap as i64).max(host_storage::r2::R2_RAW_CAP);
-    let raw = match svc::r2_raw(state, &resolved.app.id, bucket, key, cap).await {
-        Ok(raw) => raw,
+    let streamed = match svc::r2_raw_stream(state, &resolved.app.id, bucket, key, cap).await {
+        Ok(streamed) => streamed,
         Err(e) => return scrub_error(e).into_response(),
     };
-    let content_type = raw
+    let content_type = streamed
         .content_type
         .filter(|v| header::HeaderValue::from_str(v).is_ok())
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let filename = safe_filename(key);
+    // The slot rides inside the body: it frees when the send completes or
+    // the client goes away, and the stream's drop kills the backend child.
+    let body = Body::from_stream(futures::stream::unfold(
+        (permit, streamed.stream),
+        |(permit, mut inner)| async move {
+            let item = futures::StreamExt::next(&mut inner).await?;
+            Some((item, (permit, inner)))
+        },
+    ));
     let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .header("x-content-type-options", "nosniff")
         .header("content-security-policy", "sandbox")
-        .header(header::CONTENT_LENGTH, raw.bytes.len());
+        .header(header::CONTENT_LENGTH, streamed.size);
     // `Response::builder` only fails on invalid header values, all of which
     // are sanitized above; the fallback keeps a failed build fail-closed.
-    match builder.body(Body::from(raw.bytes)) {
+    match builder.body(body) {
         Ok(res) => res,
         Err(_) => ApiError::internal("download failed").into_response(),
     }
@@ -1139,10 +1260,13 @@ async fn spool_capped(body: Body, dest: &std::path::Path, cap: usize) -> Result<
 /// streaming limit — the v2 router's 64 KiB default never sees it, because
 /// the handler consumes the [`Body`] directly — then through `cello r2 put`
 /// exactly as a Worker's `env.BUCKET.put()` writes it. Needs
-/// `project:data:write`. The `attempted`/`ok`/`failed` audit lifecycle
-/// always completes: the put, the spool cleanup, and the terminal audit
-/// row run in a spawned task, while the [`SpoolGuard`] removes a partial
-/// spool on any earlier return.
+/// `project:data:write`. The spool, the put, and the whole
+/// `attempted`/`ok`/`failed` audit lifecycle run in a spawned task that
+/// always completes — even if the handler is dropped mid-flight — so there
+/// is no window where a dropped wait leaves `attempted` without a terminal
+/// row, and the [`SpoolGuard`] inside the task removes the spool on every
+/// path. The lane sheds with 503 `transfer_busy` past
+/// [`TRANSFER_CONCURRENCY`].
 #[allow(clippy::too_many_arguments)]
 pub async fn r2_upload(
     state: &AppState,
@@ -1167,8 +1291,6 @@ pub async fn r2_upload(
         Ok(resolved) => resolved,
         Err(e) => return e.into_response(),
     };
-    let project = resolved.app.id.clone();
-    let target_id = resolved.target_id.clone();
     let bucket = match segment(bucket, "bucket") {
         Ok(bucket) => bucket.to_string(),
         Err(e) => return e.into_response(),
@@ -1189,68 +1311,63 @@ pub async fn r2_upload(
         }
         value => value.map(str::to_string),
     };
-    audit_data(
-        &state.pool,
-        access,
-        "data.r2.put",
-        &project,
-        target_id.as_deref(),
-        "attempted",
-    )
-    .await;
-    let cap = state.config.farol_r2_upload_cap;
-    let dir = exec::work_root(&state.config).join("r2-upload");
-    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        let message = format!("{e:#}");
-        tracing::warn!(message, "v2 data: spool dir unavailable");
-        audit_data(
-            &state.pool,
-            access,
-            "data.r2.put",
-            &project,
-            target_id.as_deref(),
-            "failed",
-        )
-        .await;
-        return ApiError::internal("data store unavailable").into_response();
-    }
-    let dest = dir.join(format!("{}-{}", resolved.app.slug, uuid::Uuid::new_v4()));
-    let _guard = SpoolGuard::new(dest.clone());
-    let bytes = match spool_capped(body, &dest, cap).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            audit_data(
-                &state.pool,
-                access,
-                "data.r2.put",
-                &project,
-                target_id.as_deref(),
-                "failed",
-            )
-            .await;
-            return error.into_response();
-        }
+    let permit = match take_transfer_slot() {
+        Ok(permit) => permit,
+        Err(e) => return e.into_response(),
     };
+    let cap = state.config.farol_r2_upload_cap;
     let pool = state.pool.clone();
     let access = access.clone();
     let state = state.clone();
     let app = resolved.app.clone();
+    let project = app.id.clone();
+    let target_id = resolved.target_id.clone();
+    let dir = exec::work_root(&state.config).join("r2-upload");
     let task_key = key.clone();
     let task = tokio::spawn(async move {
-        let stored = host_storage::r2_put(
-            &state.config,
-            &app,
-            &bucket,
-            &task_key,
-            content_type.as_deref(),
-            &dest,
+        let _permit = permit;
+        audit_data(
+            &pool,
+            &access,
+            "data.r2.put",
+            &project,
+            target_id.as_deref(),
+            "attempted",
         )
         .await;
-        let _ = tokio::fs::remove_file(&dest).await;
-        let word = match &stored {
-            Ok(()) => "ok",
-            Err(_) => "failed",
-        };
+        let outcome: Result<u64, Response> = async {
+            if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                tracing::warn!(error = %e, "v2 data: spool dir unavailable");
+                return Err(ApiError::internal("data store unavailable").into_response());
+            }
+            let dest = dir.join(format!("{}-{}", app.slug, uuid::Uuid::new_v4()));
+            // Owned by the task: a dropped handler no longer strands the
+            // spool, and every early return below still deletes it.
+            let _guard = SpoolGuard::new(dest.clone());
+            let bytes = spool_capped(body, &dest, cap)
+                .await
+                .map_err(SpoolError::into_response)?;
+            let stored = AssertUnwindSafe(host_storage::r2_put(
+                &state.config,
+                &app,
+                &bucket,
+                &task_key,
+                content_type.as_deref(),
+                &dest,
+            ))
+            .catch_unwind()
+            .await
+            .map_err(|_| ApiError::internal("data mutation task failed"))
+            .and_then(|inner| inner.map_err(svc::error))
+            .map_err(scrub_error);
+            let _ = tokio::fs::remove_file(&dest).await;
+            match stored {
+                Ok(()) => Ok(bytes),
+                Err(e) => Err(e.into_response()),
+            }
+        }
+        .await;
+        let word = if outcome.is_ok() { "ok" } else { "failed" };
         audit_data(
             &pool,
             &access,
@@ -1260,10 +1377,10 @@ pub async fn r2_upload(
             word,
         )
         .await;
-        stored.map_err(svc::error).map_err(scrub_error)
+        outcome
     });
     match task.await {
-        Ok(Ok(())) => (
+        Ok(Ok(bytes)) => (
             StatusCode::OK,
             Json(UploadResult {
                 ok: true,
@@ -1272,7 +1389,7 @@ pub async fn r2_upload(
             }),
         )
             .into_response(),
-        Ok(Err(e)) => e.into_response(),
+        Ok(Err(res)) => res,
         Err(_) => ApiError::internal("data mutation task failed").into_response(),
     }
 }
@@ -1901,6 +2018,10 @@ mod tests {
     use crate::api::tests::Harness;
     use crate::authority::grants::{self, NewGrant};
 
+    /// Serializes the tests that exhaust a concurrency lane: the lanes are
+    /// process-global, so two lane tests overlapping would shed each
+    /// other's rows.
+    static LANE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     /// A real grant minted in runner SQLite, authenticated back to an
     /// [`Access`] exactly as the bearer middleware resolves it.
     async fn grant_access(
@@ -2089,6 +2210,10 @@ mod tests {
             "{header}"
         );
         assert!(!header.contains('✓'), "{header}");
+        // A backslash is RFC 6266-escaped and a quote flattened, so the
+        // quoted fallback cannot break out of its quotes.
+        let hostile = content_disposition("a\\b\".txt");
+        assert!(hostile.contains("filename=\"a\\\\b_.txt\""), "{hostile}");
     }
 
     fn tokio_test_block_on<F>(future: F) -> F::Output
@@ -2322,6 +2447,16 @@ mod tests {
         )
         .await;
         assert!(matches!(missing, Err(ApiError::NotFound(_))));
+        // Both instance-grant denials above audited: the gate only skips
+        // rows for foreign or malformed addresses, never for its own.
+        let denied: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE grant_id = ? AND outcome = 'denied'",
+        )
+        .bind(&reader.grant_id)
+        .fetch_one(&harness.state.pool)
+        .await
+        .expect("audit count");
+        assert_eq!(denied, 2);
         harness.finish().await;
     }
 
@@ -2383,6 +2518,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutation_audit_writes_attempted_then_terminal() {
+        let _serial = LANE_SERIAL.lock().await;
         let (harness, app, _production, _preview) = harness_with_targets().await;
         let access = grant_access(
             &harness.state.pool,
@@ -2455,6 +2591,116 @@ mod tests {
             rows,
             vec![("data.d1.read".to_string(), "denied".to_string())]
         );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn denied_rows_skip_foreign_and_malformed_addresses() {
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // A well-formed but foreign project: refused, but no audit row
+        // mints against another project's id.
+        let foreign = crate::models::new_id();
+        let denied = resolve_scope(
+            &harness.state,
+            &reader,
+            &foreign,
+            None,
+            Scope::ProjectDataRead,
+            "data.d1.read",
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        // Malformed ids never audit either — neither a grant on this
+        // project nor an instance grant may mint rows for them.
+        for bad in ["!!!", &"x".repeat(200)] {
+            let denied = resolve_scope(
+                &harness.state,
+                &reader,
+                bad,
+                None,
+                Scope::ProjectDataRead,
+                "data.d1.read",
+            )
+            .await;
+            assert!(matches!(denied, Err(ApiError::Forbidden(_))), "{bad:?}");
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE grant_id = ?")
+            .bind(&reader.grant_id)
+            .fetch_one(&harness.state.pool)
+            .await
+            .expect("audit count");
+        assert_eq!(count, 0, "foreign and malformed denials audit nothing");
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn transfer_lane_sheds_with_503() {
+        let _serial = LANE_SERIAL.lock().await;
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataRead],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // Hold every transfer slot: the download sheds before any backend
+        // is touched (no cello in tests — the gate must fire first).
+        let mut held = Vec::new();
+        for _ in 0..TRANSFER_CONCURRENCY {
+            held.push(TRANSFER_LANE.try_acquire().expect("lane slot"));
+        }
+        let res = r2_download(&harness.state, &reader, &app.id, None, "files", "a.txt").await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()["retry-after"], "5");
+        let body = axum::body::to_bytes(res.into_body(), 1024)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["code"], "transfer_busy");
+        drop(held);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mutation_lane_sheds_with_503() {
+        let _serial = LANE_SERIAL.lock().await;
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let writer = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let mut held = Vec::new();
+        for _ in 0..MUTATION_CONCURRENCY {
+            held.push(MUTATION_LANE.try_acquire().expect("lane slot"));
+        }
+        let shed: Result<u64, ApiError> = run_mutation(
+            &harness.state,
+            &writer,
+            "data.d1.write",
+            &app.id,
+            None,
+            || async { Ok(1u64) },
+        )
+        .await;
+        match shed {
+            Err(ApiError::Busy { code, .. }) => assert_eq!(code, "mutation_busy"),
+            other => panic!("expected 503 shed, got {other:?}"),
+        }
+        drop(held);
         harness.finish().await;
     }
 
