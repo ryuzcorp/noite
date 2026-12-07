@@ -891,13 +891,33 @@ where
 /// recreated cell) that the next environment to reuse the label inherits.
 /// Fails closed on row absence, app mismatch, or the in-memory teardown
 /// mark. Production (no environment) always passes.
-async fn env_still_live(state: &AppState, app_id: &str, env: &Environment) -> bool {
-    if crate::host::supervisor::env_teardown_began(&state.procs, &env.id).await {
-        return false;
+/// Hold a preview's mutation lock across one backend call. The shared guard
+/// is taken before the liveness check and held by the caller for the whole
+/// call, while teardown takes the same lock exclusive right after marking
+/// and holds it for the whole wipe: a mutation either completes before the
+/// wipe starts or refuses after it ends, never mid-wipe. Production calls
+/// (no environment) need no guard — no teardown can take their storage.
+/// The guard is an owned (`'static`) permit, so `run_mutation` closures can
+/// move it into their spawned task.
+async fn live_env_guard(
+    procs: &crate::host::supervisor::ProcMap,
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    env: Option<&Environment>,
+) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApiError> {
+    let Some(env) = env else {
+        return Ok(None);
+    };
+    let guard = crate::host::supervisor::env_mut_lock(procs, &env.id)
+        .await
+        .read_owned()
+        .await;
+    if crate::host::supervisor::env_teardown_began(procs, &env.id).await {
+        return Err(ApiError::not_found("preview storage is being torn down"));
     }
-    match db::get_environment(&state.pool, &env.id).await {
-        Ok(Some(row)) => row.app_id == app_id,
-        _ => false,
+    match crate::db::get_environment(pool, &env.id).await {
+        Ok(Some(row)) if row.app_id == app_id => Ok(Some(guard)),
+        _ => Err(ApiError::not_found("preview storage is being torn down")),
     }
 }
 
@@ -1057,11 +1077,13 @@ pub async fn d1_write_op(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            if let Some(env) = task_env.as_ref() {
-                if !env_still_live(&task_state, &task_app.id, env).await {
-                    return Err(ApiError::not_found("preview storage is being torn down"));
-                }
-            }
+            let _live = live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
             svc::d1_write(
                 &task_state,
                 &task_app.id,
@@ -1116,11 +1138,13 @@ pub async fn d1_delete_rows(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            if let Some(env) = task_env.as_ref() {
-                if !env_still_live(&task_state, &task_app.id, env).await {
-                    return Err(ApiError::not_found("preview storage is being torn down"));
-                }
-            }
+            let _live = live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
             let deleted = svc::d1_delete_rows(
                 &task_state,
                 &task_app.id,
@@ -1177,11 +1201,18 @@ pub async fn d1_query(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            if let Some(env) = task_env.as_ref() {
-                if !env_still_live(&task_state, &task_app.id, env).await {
-                    return Err(ApiError::not_found("preview storage is being torn down"));
-                }
-            }
+            let _live = live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
+            // Serialized with every other D1 materialization for this slug
+            // (the `svc::d1_*` service calls hold the same guard): the
+            // per-target project dir is checked out and written here, and two
+            // concurrent checkouts race on the mirror's index.lock.
+            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
             host_storage::d1_query_raw(
                 &task_state.config,
                 &task_state.pool,
@@ -1663,14 +1694,13 @@ async fn upload_inner(
         .await;
         let outcome: Result<u64, Response> = async {
             // A teardown that landed after resolve refuses before anything
-            // spools, so a marked environment never even stages bytes.
-            if let Some(env) = env.as_ref() {
-                if !env_still_live(&state, &app.id, env).await {
-                    return Err(
-                        ApiError::not_found("preview storage is being torn down").into_response()
-                    );
-                }
-            }
+            // spools, so a marked environment never even stages bytes. The
+            // guard stays held across the spool and the put: teardown's
+            // exclusive lock queues behind it, so the wipe can only start
+            // once this upload has landed (and is then wiped) or refused.
+            let _live = live_env_guard(&state.procs, &state.pool, &app.id, env.as_ref())
+                .await
+                .map_err(|e| e.into_response())?;
             if let Err(e) = tokio::fs::create_dir_all(&dir).await {
                 tracing::warn!(error = %e, "v2 data: spool dir unavailable");
                 return Err(ApiError::internal("data store unavailable").into_response());
@@ -1687,15 +1717,9 @@ async fn upload_inner(
                     Ok(Err(error)) => return Err(error.into_response()),
                     Err(_) => return Err(SpoolError::Stalled.into_response()),
                 };
-            // … and again after the spool: a teardown that landed during it
-            // must refuse instead of writing into the wiped prefix.
-            if let Some(env) = env.as_ref() {
-                if !env_still_live(&state, &app.id, env).await {
-                    return Err(
-                        ApiError::not_found("preview storage is being torn down").into_response()
-                    );
-                }
-            }
+            // No second check after the spool: the guard above was held
+            // across it, so no wipe could have started in between — a
+            // teardown that marked during the spool waits for this put.
             let store = host_storage::TargetStore {
                 app: &app,
                 env: env.as_ref(),
@@ -1787,11 +1811,13 @@ pub async fn r2_delete(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            if let Some(env) = task_env.as_ref() {
-                if !env_still_live(&task_state, &task_app.id, env).await {
-                    return Err(ApiError::not_found("preview storage is being torn down"));
-                }
-            }
+            let _live = live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
             let deleted = svc::r2_delete_many(
                 &task_state,
                 &task_app.id,
@@ -1856,11 +1882,13 @@ pub async fn r2_delete_many(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            if let Some(env) = task_env.as_ref() {
-                if !env_still_live(&task_state, &task_app.id, env).await {
-                    return Err(ApiError::not_found("preview storage is being torn down"));
-                }
-            }
+            let _live = live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
             let deleted = svc::r2_delete_many(
                 &task_state,
                 &task_app.id,
@@ -2463,8 +2491,16 @@ mod tests {
         (harness, app, production.id, preview.id)
     }
 
+    async fn guard(
+        harness: &Harness,
+        app: &App,
+        env: Option<&Environment>,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApiError> {
+        live_env_guard(&harness.state.procs, &harness.state.pool, &app.id, env).await
+    }
+
     #[tokio::test]
-    async fn env_still_live_fails_closed() {
+    async fn live_env_guard_fails_closed() {
         let (harness, app, _production, _preview) = harness_with_targets().await;
         let env = seed_preview_env(
             &harness.state.pool,
@@ -2474,16 +2510,21 @@ mod tests {
             "refs/heads/feat",
         )
         .await;
-        // Live row, no mark: passes.
-        assert!(env_still_live(&harness.state, &app.id, &env).await);
+        // Live row, no mark: a held guard.
+        assert!(guard(&harness, &app, Some(&env)).await.is_ok());
+        // Production needs no lock.
+        assert!(guard(&harness, &app, None).await.expect("prod").is_none());
         // The teardown mark refuses even with the row present.
         crate::host::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
-        assert!(!env_still_live(&harness.state, &app.id, &env).await);
+        assert!(matches!(
+            guard(&harness, &app, Some(&env)).await,
+            Err(ApiError::NotFound(_))
+        ));
         harness.finish().await;
     }
 
     #[tokio::test]
-    async fn env_still_live_refuses_a_deleted_row() {
+    async fn live_env_guard_refuses_a_deleted_row() {
         let (harness, app, _production, _preview) = harness_with_targets().await;
         let env = seed_preview_env(
             &harness.state.pool,
@@ -2493,11 +2534,14 @@ mod tests {
             "refs/heads/feat",
         )
         .await;
-        assert!(env_still_live(&harness.state, &app.id, &env).await);
+        assert!(guard(&harness, &app, Some(&env)).await.is_ok());
         crate::db::delete_environment_row(&harness.state.pool, &env.id)
             .await
             .expect("delete row");
-        assert!(!env_still_live(&harness.state, &app.id, &env).await);
+        assert!(matches!(
+            guard(&harness, &app, Some(&env)).await,
+            Err(ApiError::NotFound(_))
+        ));
         harness.finish().await;
     }
 
@@ -3562,10 +3606,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_inventory_prefers_its_recorded_env_config() {
+        // A preview's inventory resolves its own `environment.deployed_config`
+        // (written by its last deploy), never production's.
+        let (harness, app, _production, preview) = harness_with_targets().await;
+        let env = seed_preview_env(
+            &harness.state.pool,
+            &harness.state.config,
+            &app,
+            "feat",
+            "refs/heads/feat",
+        )
+        .await;
+        let prod = serde_json::json!({
+            "d1_databases": [{"database_name": "PRODDB"}],
+        });
+        sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
+            .bind(prod.to_string())
+            .bind(&app.id)
+            .execute(&harness.state.pool)
+            .await
+            .expect("deployed config");
+        crate::db::set_environment_deployed_config(
+            &harness.state.pool,
+            &env.id,
+            Some(
+                &serde_json::json!({
+                    "d1_databases": [{"database_name": "PREVIEWDB"}],
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("record preview config");
+        let access = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataRead],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let dbs = list_databases(&harness.state, &access, &app.id, Some(preview.as_str()))
+            .await
+            .expect("preview inventory reads its own config");
+        assert_eq!(dbs.databases, vec!["PREVIEWDB".to_string()]);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn preview_without_a_record_falls_back_to_app_bindings() {
         // A preview deployed before config recording (F3) has no
-        // `noite-deployed-wrangler.json` in its prefix: inventory falls back
-        // to the app's deployed config instead of reading empty.
+        // `environment.deployed_config` yet: inventory falls back to the
+        // app's deployed config instead of reading empty, until its next
+        // deploy records the row.
         let (harness, app, _production, preview) = harness_with_targets().await;
         seed_preview_env(
             &harness.state.pool,
@@ -3592,23 +3686,64 @@ mod tests {
             },
         )
         .await;
+        let env =
+            crate::db::get_environment_by_ref(&harness.state.pool, &app.id, "refs/heads/feat")
+                .await
+                .expect("env read")
+                .expect("env row");
         assert!(
-            crate::host::storage::preview_deployed_config(
-                &harness.state.config,
-                &app,
-                &crate::db::get_environment_by_ref(&harness.state.pool, &app.id, "refs/heads/feat")
-                    .await
-                    .expect("env read")
-                    .expect("env row")
-            )
-            .await
-            .is_none(),
+            env.deployed_config.is_none(),
             "no record without a preview deploy"
         );
         let dbs = list_databases(&harness.state, &access, &app.id, Some(preview.as_str()))
             .await
             .expect("preview inventory falls back");
         assert_eq!(dbs.databases, vec!["PRODDB".to_string()]);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn raw_query_refuses_a_preview_in_teardown() {
+        // The guard refuses before any backend runs: a marked environment
+        // never reaches `cello d1`.
+        let (harness, app, _production, preview) = harness_with_targets().await;
+        seed_preview_env(
+            &harness.state.pool,
+            &harness.state.config,
+            &app,
+            "feat",
+            "refs/heads/feat",
+        )
+        .await;
+        let env =
+            crate::db::get_environment_by_ref(&harness.state.pool, &app.id, "refs/heads/feat")
+                .await
+                .expect("env read")
+                .expect("env row");
+        crate::host::supervisor::mark_env_teardown(&harness.state.procs, &env.id).await;
+        let access = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let err = d1_query(
+            &harness.state,
+            &access,
+            &app.id,
+            Some(preview.as_str()),
+            "maindb",
+            "SELECT 1",
+            None,
+        )
+        .await
+        .expect_err("marked preview refuses");
+        assert!(
+            matches!(err, ApiError::NotFound(_)),
+            "teardown refusal is a 404, got {err:?}"
+        );
         harness.finish().await;
     }
 

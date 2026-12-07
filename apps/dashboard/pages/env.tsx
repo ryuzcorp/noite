@@ -18,7 +18,6 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { nativeSelect } from "coatx/native-select";
 import { atom } from "ilha";
 
 import {
@@ -54,10 +53,30 @@ function targetLabel(target: TargetSummary): string {
   return target.kind === "production" ? "production" : target.sourceRef;
 }
 
+/** Human name for the target an env action addresses: production rows, a
+ * known preview's ref, or the raw id a target-scoped grant typed in. Pure
+ * so the confirm text and the row binding can share it (and tests pin it).
+ */
+export function targetDisplayName(targets: TargetSummary[], targetId: string | undefined): string {
+  if (targetId === undefined || targetId === "") {
+    return "production (project-level rows)";
+  }
+  const known = targets.find((target) => target.id === targetId);
+  if (known === undefined) {
+    return `preview ${targetId}`;
+  }
+  return known.kind === "production" ? "production (project-level rows)" : known.sourceRef;
+}
+
 function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
   const projectInput = atom("");
   const targets = atom<TargetSummary[]>([]);
   const targetInput = atom("");
+  // The target the visible rows were loaded with: every row action binds to
+  // this, never to the live input, so switching the input after Load cannot
+  // retarget a Delete onto another target's variable. `undefined` reads the
+  // production rows; `null` means nothing loaded yet.
+  const loadedTarget = atom<string | undefined | null>(null);
   const nameInput = atom("");
   const valueInput = atom("");
   const pendingName = atom("");
@@ -76,7 +95,13 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
 
   const canMutate = hasScope("project:deploy");
 
-  function targetId(): string | undefined {
+  // The target the next row action addresses: the loaded one once rows
+  // are on screen, the live input before the first Load.
+  function effectiveTarget(): string | undefined {
+    const loaded = loadedTarget();
+    if (loaded !== null) {
+      return loaded;
+    }
     return targetInput() === "" ? undefined : targetInput();
   }
 
@@ -86,15 +111,22 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
       failure.set({ code: "input", message: "Enter a project id.", status: 0 });
       return;
     }
+    const target = targetInput() === "" ? undefined : targetInput();
     working.set(true);
     failure.set(null);
     try {
-      const [vars, targetList] = await Promise.all([
-        listEnv(runnerUrl, id, targetId()),
-        listTargets(runnerUrl, id),
-      ]);
+      const vars = await listEnv(runnerUrl, id, target);
+      // A grant scoped to one target cannot list targets (`project:read`
+      // required): that must not block loading its own variables, which
+      // only need the id it already holds.
+      try {
+        targets.set(await listTargets(runnerUrl, id));
+      } catch {
+        // Keep whatever the last successful load listed (possibly nothing):
+        // the id input below still addresses the grant's own target.
+      }
       rows.set(vars);
-      targets.set(targetList);
+      loadedTarget.set(target);
     } catch (error) {
       fail(error);
     } finally {
@@ -109,12 +141,16 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
       return;
     }
     pendingName.set(name);
-    confirm.set(opsStarted("env.set", `Set ${name} on ${projectInput().trim()}`));
+    const where = targetDisplayName(targets(), effectiveTarget());
+    confirm.set(opsStarted("env.set", `Set ${name} on ${projectInput().trim()} (${where})`));
   }
 
   function reviewDelete(name: string): void {
     pendingName.set(name);
-    confirm.set(opsStarted("env.delete", `Delete ${name} from ${projectInput().trim()}`));
+    const where = targetDisplayName(targets(), effectiveTarget());
+    confirm.set(
+      opsStarted("env.delete", `Delete ${name} from ${projectInput().trim()} (${where})`),
+    );
   }
 
   async function send(): Promise<void> {
@@ -125,16 +161,17 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
       return;
     }
     try {
+      const target = effectiveTarget();
       if (state.action === "env.delete") {
-        await deleteEnv(runnerUrl, id, pendingName(), targetId());
+        await deleteEnv(runnerUrl, id, pendingName(), target);
       } else {
-        await setEnv(runnerUrl, id, { name: pendingName(), value: valueInput() }, targetId());
+        await setEnv(runnerUrl, id, { name: pendingName(), value: valueInput() }, target);
       }
       // The typed value never renders again: clear it, then show the
       // masked rows the runner returns.
       valueInput.set("");
       confirm.set(opsSucceeded(state));
-      rows.set(await listEnv(runnerUrl, id, targetId()));
+      rows.set(await listEnv(runnerUrl, id, effectiveTarget()));
     } catch (error) {
       confirm.set(
         opsFailed(
@@ -174,23 +211,27 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
               oninput={(event) => projectInput.set((event.target as HTMLInputElement).value)}
             />
             <label class={label()} for="env-target">
-              Target (preview overrides are per-target; production rows otherwise)
+              Target id (empty reads production rows; a preview id reads that preview's own
+              overrides — pick from the loaded list or paste the id a target-scoped grant holds)
             </label>
-            <select
+            <input
               id="env-target"
-              class={nativeSelect()}
+              class={input()}
+              type="text"
+              placeholder="target id (empty = production)"
+              autocomplete="off"
+              spellcheck={false}
               value={targetInput()}
-              onchange={(event) => targetInput.set((event.target as HTMLSelectElement).value)}
-            >
-              <option value="">production (project-level rows)</option>
-              {targets()
-                .filter((target) => target.kind !== "production")
-                .map((target) => (
-                  <option key={target.id} value={target.id}>
-                    {targetLabel(target)}
-                  </option>
-                ))}
-            </select>
+              oninput={(event) => targetInput.set((event.target as HTMLInputElement).value)}
+              list="env-target-list"
+            />
+            <datalist id="env-target-list">
+              {targets().map((target) => (
+                <option key={target.id} value={target.id}>
+                  {targetLabel(target)}
+                </option>
+              ))}
+            </datalist>
             <Row>
               <button
                 type="button"
@@ -211,6 +252,15 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
                 message={failureSnapshot.message}
                 scope="project:read"
               />
+            )}
+            {rows().length === 0 ? null : (
+              <Subtle>
+                Showing vars for {targetDisplayName(targets(), loadedTarget() ?? undefined)} — row
+                actions are bound to this target.
+                {loadedTarget() !== null &&
+                  (targetInput() === "" ? undefined : targetInput()) !== loadedTarget() &&
+                  " Target changed — press Load to refresh."}
+              </Subtle>
             )}
             {rows().length === 0 ? null : (
               <div class={tableContainer()}>

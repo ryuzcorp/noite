@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS environment (
   -- Members-only by default (ROADMAP): 1 serves the environment publicly.
   public INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
+  -- The Wrangler config (JSON) the last preview deploy uploaded: the data
+  -- path resolves a preview's bindings from its own row, never production's
+  -- (`app.deployed_config`) and never a tenant-writable bucket object.
+  deployed_config TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (app_id, label)

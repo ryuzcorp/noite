@@ -18,8 +18,8 @@ use crate::models::{
 /// the fleet's local state dir both need it), aliased as `e`/`a`.
 pub(super) const ENV_COLS: &str = r#"e.id, e.app_id, e.label, e.kind, e.git_ref, e.created_by,
     e.fleet_bucket, e.listen_port, e.internal_port, e.status, e.desired_state, e.asleep_since,
-    e.woke_at, e.last_deploy_sha, e.last_deployed_at, e.public, e.last_error, e.created_at,
-    e.updated_at, a.slug AS app_slug"#;
+    e.woke_at, e.last_deploy_sha, e.last_deployed_at, e.public, e.last_error, e.deployed_config,
+    e.created_at, e.updated_at, a.slug AS app_slug"#;
 
 /// SQL predicate matching only the kinds [`EnvironmentKind`] can decode. A
 /// boot teardown that failed leaves retired `kind='workspace'` rows behind, and
@@ -585,6 +585,23 @@ pub async fn environment_tenant_env(
 
 /// Re-point an environment's bucket after an app rename (the prefix is
 /// `envs/<slug>/<label>`, so it moves with the slug).
+/// Record the Wrangler config (JSON) a preview deploy uploaded. Unconditional:
+/// a deploy with no config file clears the row, so a later config removal
+/// cannot resurrect stale bindings.
+pub async fn set_environment_deployed_config(
+    pool: &SqlitePool,
+    id: &str,
+    config: Option<&str>,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE environment SET deployed_config = ?, updated_at = ? WHERE id = ?")
+        .bind(config)
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn set_environment_bucket(pool: &SqlitePool, id: &str, bucket: &str) -> sqlx::Result<()> {
     sqlx::query("UPDATE environment SET fleet_bucket = ?, updated_at = ? WHERE id = ?")
         .bind(bucket)

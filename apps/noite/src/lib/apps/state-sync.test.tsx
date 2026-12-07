@@ -43,6 +43,7 @@ const env = (patch: Partial<RunnerEnvironment> = {}): RunnerEnvironment => ({
   autoDeploy: { state: "eligible" },
   createdAt: "2026-10-20T00:00:00Z",
   createdBy: "u_1",
+  deployedConfig: null,
   desiredState: "running",
   fleetBucket: "noite",
   gitRef: "refs/heads/feature",

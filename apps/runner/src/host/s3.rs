@@ -63,8 +63,12 @@ pub fn aws_env(cfg: &Config) -> Vec<(&'static str, String)> {
 /// Target-addressed version below ([`cello_cli_env_scoped`]) issues scoped
 /// store credentials limited to the addressed prefix instead (SPEC-V2
 /// §4.2, real least privilege — the same issuance the release command
-/// uses): a preview call carries keys that cannot name the production
-/// prefix even with a crafted argv or bucket.
+/// uses): on installs with scoped credential providers (the bundled RustFS
+/// or MinIO) a preview call carries keys that cannot name the production
+/// prefix even with a crafted argv or bucket. Root-key installs
+/// (single-tenant on root credentials, or `Auto` resolving to AWS/R2) mint
+/// no scoped keys: `tenant_process_credentials` returns `None` there and
+/// the call falls back to root keys, exactly like the release command.
 pub async fn cello_cli_env_scoped(
     pool: &sqlx::SqlitePool,
     cfg: &Config,

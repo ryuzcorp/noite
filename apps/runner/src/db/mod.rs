@@ -68,8 +68,8 @@ pub use environments::{
     insert_env_override_provisioned, list_all_environments, list_env_override,
     list_environment_labels, list_environment_routes, list_environments, set_env_override,
     set_env_override_provisioned, set_environment_asleep, set_environment_awake,
-    set_environment_bucket, set_environment_public, write_environment_status, EnvironmentRoute,
-    NewEnvironment,
+    set_environment_bucket, set_environment_deployed_config, set_environment_public,
+    write_environment_status, EnvironmentRoute, NewEnvironment,
 };
 pub use errors::{
     count_error_issues, get_error_issue, insert_error_event, list_error_events, list_error_hours,

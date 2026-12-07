@@ -28,6 +28,12 @@ status: AppStatus, desiredState: DesiredState, asleepSince: string | null, wokeA
  */
 public: boolean, lastError: string | null, 
 /**
+ * The Wrangler config (JSON) the last preview deploy uploaded
+ * (`environment.deployed_config`, like `app.deployed_config`): the data
+ * path resolves the preview's bindings from its own row.
+ */
+deployedConfig: string | null, 
+/**
  * Whether the runner may still deploy this environment's ref head on its
  * own ([`AutoDeploy`], derived from its own deploy rows).
  */

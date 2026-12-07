@@ -748,31 +748,75 @@ fn unopened_database(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("no db for ")
 }
 
-/// Materialize the deployed source into a persistent project dir so Cello's
-/// `d1` can find wrangler.jsonc (resolve_config reads it from the cwd). For
-/// a preview target the recorded preview config wins over the checked-out
-/// (production-rev) file when one was recorded (F3); older previews without
-/// a record keep the production behavior.
+/// Per-target project dir for `cello d1`: production materializes into
+/// `projects/<slug>`, a preview into its own `projects/<slug>.env-<label>`
+/// sibling (the dot is outside the slug grammar, so no app slug can collide
+/// with a preview dir, and no preview dir nests inside another target's).
+/// The split is load-bearing: `checkout_into` (`read-tree -u --reset` on a
+/// fresh index) never removes untracked files, so sharing one dir let a
+/// preview's recorded config linger next to a later production call, and
+/// production's `wrangler.jsonc` linger next to a preview call — each
+/// resolving the other's bindings (F3).
+async fn project_dir(cfg: &Config, store: super::TargetStore<'_>) -> PathBuf {
+    let root = exec::work_root(cfg).join("projects");
+    match store.env {
+        Some(env) => root.join(format!("{}.env-{}", store.app.slug, env.label)),
+        None => root.join(&store.app.slug),
+    }
+}
+
+/// Materialize the deployed source into the target's project dir so Cello's
+/// `d1` can find wrangler.json(c) (resolve_config reads it from the cwd).
+///
+/// Config priority: a preview's own recorded `environment.deployed_config`
+/// (normalized JSON, written by its last deploy) wins outright; a preview
+/// with no record yet (deployed before config recording) falls back to the
+/// checked-out files, then the app's deployed config — the pre-F3 chain its
+/// next deploy repairs. Production keeps its old chain: checked-out files,
+/// then `app.deployed_config`. Both wrangler names are removed before the
+/// chosen bytes are written back under their own name(s), so a config left
+/// by an earlier call for the other target (or the other name) can never
+/// shadow the chosen one; production with both names checked in keeps both,
+/// byte-identical.
 async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::Result<PathBuf> {
     let app = store.app;
     let bare = forge::read_mirror_cfg(cfg, &app.slug).await?;
     let Some(rev) = forge::read_rev(&bare, app, None).await? else {
         bail!("no deployed source — push to main first");
     };
-    let proj = exec::work_root(cfg).join("projects").join(&app.slug);
+    let proj = project_dir(cfg, store).await;
     source::checkout_worktree(cfg, &app.slug, &rev, &proj).await?;
     // Configs generated at deploy time (cloudflare.config.ts, a built
     // dist/wrangler.json) are not in the source tree; write what the last
     // deploy uploaded so Cello can resolve the database bindings.
-    let has_config = ["wrangler.jsonc", "wrangler.json"]
-        .iter()
-        .any(|name| proj.join(name).exists());
-    if !has_config {
-        if let Some(json) = app.deployed_config.as_deref() {
+    let src_jsonc = tokio::fs::read(proj.join("wrangler.jsonc")).await.ok();
+    let src_json = tokio::fs::read(proj.join("wrangler.json")).await.ok();
+    let has_src = src_jsonc.is_some() || src_json.is_some();
+    // Remove both names first: a leftover from an earlier call for the other
+    // target (or the other name) must not shadow the chosen config.
+    let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
+    let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
+    if let Some(env) = store.env {
+        // An unreadable record reads as absent (like the old bucket object):
+        // fall back rather than materializing bytes Cello would choke on.
+        let recorded = env
+            .deployed_config
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .filter(|text| serde_json::from_str::<serde_json::Value>(text).is_ok());
+        if let Some(json) = recorded {
             tokio::fs::write(proj.join("wrangler.json"), json).await?;
+            return Ok(proj);
         }
-    } else if let Some(env) = store.env {
-        if let Some(json) = super::preview_deployed_config(cfg, app, env).await {
+    }
+    if let Some(text) = src_jsonc {
+        tokio::fs::write(proj.join("wrangler.jsonc"), text).await?;
+    }
+    if let Some(text) = src_json {
+        tokio::fs::write(proj.join("wrangler.json"), text).await?;
+    }
+    if !has_src {
+        if let Some(json) = app.deployed_config.as_deref() {
             tokio::fs::write(proj.join("wrangler.json"), json).await?;
         }
     }
@@ -1840,6 +1884,287 @@ mod tests {
         assert!(
             serde_json::from_str::<D1Filter>(r#"{"column":"a","op":"nope","value":""}"#).is_err()
         );
+    }
+
+    /// Per-target project materialization (F3): a scratch mirror with real
+    /// commits, so `ensure_project` checks out exactly like production.
+    struct ProjectHarness {
+        dir: std::path::PathBuf,
+        cfg: Config,
+        pool: sqlx::SqlitePool,
+        app: crate::models::App,
+    }
+
+    impl ProjectHarness {
+        async fn new(slug: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "noite-proj-{}-{}",
+                slug,
+                crate::models::new_id()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let mut cfg = crate::config::config_for_tests();
+            cfg.work_dir = dir.to_string_lossy().into_owned();
+            let pool = crate::db::connect("sqlite::memory:").await.expect("pool");
+            let app = crate::db::create_app(
+                &pool,
+                &cfg,
+                crate::db::NewApp {
+                    name: slug,
+                    slug,
+                    user_id: "local",
+                    subdomain: &format!("{slug}.localhost"),
+                    listen: 32000,
+                    internal: 32001,
+                },
+            )
+            .await
+            .expect("seed app");
+            Self {
+                dir,
+                cfg,
+                pool,
+                app,
+            }
+        }
+
+        async fn git(&self, dir: &std::path::Path, args: &[&str]) -> String {
+            crate::host::exec::run_cmd(
+                "git",
+                args,
+                Some(dir),
+                &[
+                    ("GIT_AUTHOR_NAME", "t"),
+                    ("GIT_AUTHOR_EMAIL", "t@t"),
+                    ("GIT_COMMITTER_NAME", "t"),
+                    ("GIT_COMMITTER_EMAIL", "t@t"),
+                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                    ("HOME", "/nonexistent"),
+                ],
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("git {args:?} in {}: {e:#}", dir.display()))
+            .trim()
+            .to_string()
+        }
+
+        /// Commit `files` on main and publish the tip into both mirrors
+        /// the D1 path reads: the push mirror (`git-http/git/<slug>.git`,
+        /// where `read_rev` resolves the deployed SHA) and the deploy
+        /// mirror (`repos/<slug>.git`, where `checkout_worktree` materializes
+        /// it — Ready state, so no hydration runs).
+        async fn push_main(&mut self, files: &[(&str, &str)]) {
+            let work = self.dir.join("work");
+            std::fs::create_dir_all(&work).expect("work");
+            self.git(&work, &["init", "-q", "--initial-branch=main", "."])
+                .await;
+            for (path, content) in files {
+                let full = work.join(path);
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent).expect("parent");
+                }
+                std::fs::write(&full, content).expect("write");
+            }
+            self.git(&work, &["add", "-A"]).await;
+            self.git(&work, &["commit", "-qm", "seed"]).await;
+            let sha = self.git(&work, &["rev-parse", "HEAD"]).await;
+            for bare in [
+                crate::host::git_store::build_wal(&self.cfg).mirror_path(&self.app.slug),
+                crate::host::source::bare_repo(&self.cfg, &self.app.slug),
+            ] {
+                std::fs::create_dir_all(bare.parent().expect("mirror parent"))
+                    .expect("mirror parent");
+                self.git(
+                    &self.dir,
+                    &["init", "-q", "--bare", bare.to_str().expect("utf8")],
+                )
+                .await;
+                self.git(
+                    &bare,
+                    &[
+                        "fetch",
+                        "-q",
+                        work.to_str().expect("utf8"),
+                        "+refs/heads/main:refs/heads/main",
+                    ],
+                )
+                .await;
+            }
+            // Pin the deployed SHA on the row, like a finished deploy would.
+            sqlx::query("UPDATE app SET last_deploy_sha = ? WHERE id = ?")
+                .bind(&sha)
+                .bind(&self.app.id)
+                .execute(&self.pool)
+                .await
+                .expect("pin sha");
+            self.app = crate::db::get_app(&self.pool, &self.app.id)
+                .await
+                .expect("reread")
+                .expect("app row");
+        }
+
+        async fn seed_env(
+            &self,
+            label: &str,
+            deployed_config: Option<&str>,
+        ) -> crate::models::Environment {
+            let env = crate::db::create_environment(
+                &self.pool,
+                &self.cfg,
+                crate::db::NewEnvironment {
+                    app_id: &self.app.id,
+                    slug: &self.app.slug,
+                    label,
+                    kind: crate::models::EnvironmentKind::Branch,
+                    git_ref: &format!("refs/heads/{label}"),
+                    created_by: "test",
+                    listen: 32010,
+                    internal: 32011,
+                },
+            )
+            .await
+            .expect("seed env");
+            crate::db::set_environment_deployed_config(&self.pool, &env.id, deployed_config)
+                .await
+                .expect("record config");
+            crate::db::get_environment(&self.pool, &env.id)
+                .await
+                .expect("reread")
+                .expect("env row")
+        }
+
+        fn store<'a>(
+            &'a self,
+            env: Option<&'a crate::models::Environment>,
+        ) -> super::super::TargetStore<'a> {
+            super::super::TargetStore {
+                app: &self.app,
+                env,
+            }
+        }
+
+        fn finish(self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn prod_config(db: &str) -> String {
+        serde_json::json!({
+            "d1_databases": [{"binding": "DB", "database_name": db, "database_id": "prod-id"}],
+        })
+        .to_string()
+    }
+
+    /// A preview beside a `wrangler.jsonc` source: the preview resolves its
+    /// own recorded config in its own dir, production keeps the checked-in
+    /// `.jsonc` in its — neither leaks into the other's folder.
+    #[tokio::test]
+    async fn preview_and_production_materialize_into_separate_dirs() {
+        let mut h = ProjectHarness::new("shop").await;
+        let prod_wrangler = prod_config("PRODDB");
+        let preview_wrangler = prod_config("PREVIEWDB");
+        h.push_main(&[("wrangler.jsonc", prod_wrangler.as_str())])
+            .await;
+        let env = h.seed_env("feat", Some(preview_wrangler.as_str())).await;
+
+        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+            .await
+            .expect("preview materializes");
+        assert_eq!(
+            preview_proj.file_name().and_then(|n| n.to_str()),
+            Some("shop.env-feat"),
+            "previews get their own sibling dir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
+            prod_config("PREVIEWDB"),
+        );
+        assert!(
+            !preview_proj.join("wrangler.jsonc").exists(),
+            "production's .jsonc must not linger in the preview dir"
+        );
+
+        let prod_proj = ensure_project(&h.cfg, h.store(None))
+            .await
+            .expect("production materializes");
+        assert_eq!(prod_proj.file_name().and_then(|n| n.to_str()), Some("shop"),);
+        assert_eq!(
+            std::fs::read_to_string(prod_proj.join("wrangler.jsonc")).expect("prod config"),
+            prod_config("PRODDB"),
+        );
+        assert!(
+            !prod_proj.join("wrangler.json").exists(),
+            "the preview's wrangler.json must not linger in the production dir"
+        );
+
+        // Idempotent and non-interfering in both orders.
+        let again = ensure_project(&h.cfg, h.store(Some(&env)))
+            .await
+            .expect("preview re-materializes");
+        assert_eq!(
+            std::fs::read_to_string(again.join("wrangler.json")).expect("preview config"),
+            prod_config("PREVIEWDB"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(prod_proj.join("wrangler.jsonc")).expect("prod config"),
+            prod_config("PRODDB"),
+            "a preview call must not touch production's folder"
+        );
+        h.finish();
+    }
+
+    /// Delta F3(a): a generated-config app has no wrangler file in source, so
+    /// the old code wrote production's recorded config for the preview. The
+    /// preview must resolve its own recorded config instead.
+    #[tokio::test]
+    async fn preview_without_a_source_file_uses_its_record_not_productions() {
+        let mut h = ProjectHarness::new("genapp").await;
+        h.push_main(&[("src/index.ts", "export default {};")]).await;
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("PRODDB")))
+            .await
+            .expect("production config");
+        h.app = crate::db::get_app(&h.pool, &h.app.id)
+            .await
+            .expect("reread")
+            .expect("app row");
+        let env = h.seed_env("feat", Some(&prod_config("PREVIEWDB"))).await;
+
+        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+            .await
+            .expect("preview materializes");
+        assert_eq!(
+            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
+            prod_config("PREVIEWDB"),
+            "generated-config previews resolve their own record"
+        );
+        h.finish();
+    }
+
+    /// A preview deployed before config recording keeps the old chain
+    /// (checked-in files, then the app's config) until its next deploy
+    /// records the row.
+    #[tokio::test]
+    async fn legacy_preview_without_a_record_keeps_the_old_chain() {
+        let mut h = ProjectHarness::new("legacy").await;
+        h.push_main(&[("src/index.ts", "export default {};")]).await;
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("PRODDB")))
+            .await
+            .expect("production config");
+        h.app = crate::db::get_app(&h.pool, &h.app.id)
+            .await
+            .expect("reread")
+            .expect("app row");
+        let env = h.seed_env("feat", None).await;
+
+        let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
+            .await
+            .expect("preview materializes");
+        assert_eq!(
+            std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
+            prod_config("PRODDB"),
+        );
+        h.finish();
     }
 
     /// The database name rides as `cello d1`'s positional, and Cello has

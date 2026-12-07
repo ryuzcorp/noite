@@ -2765,9 +2765,15 @@ async fn deploy_inner_stages(
 
     // Only production records the deployed Wrangler config on the app row:
     // it is what the app's storage views render, and a preview's config
-    // must not overwrite it. A preview records its own config under its
-    // bucket prefix instead, so the data routes resolve the preview's
-    // bindings from the preview's config (F3), never production's.
+    // must not overwrite it. A preview records its own config on its
+    // environment row (`environment.deployed_config`, F3) instead, so the
+    // data routes resolve the preview's bindings from the preview's config,
+    // never production's. The record lives on the row rather than in the
+    // preview's bucket prefix because the prefix is tenant-writable (the
+    // preview's own scoped key and release command can overwrite it) while
+    // the runner reads it back to hand to `cello` as config. Unconditional:
+    // a deploy that drops the config file clears the row instead of
+    // resurrecting stale bindings.
     if environment.is_none() {
         db::set_deployed_config(
             pool,
@@ -2775,14 +2781,12 @@ async fn deploy_inner_stages(
             effective_config(&deploy_root).await.as_deref(),
         )
         .await?;
-    } else if let Some(config) = effective_config(&deploy_root).await {
-        record_preview_deployed_config(RecordPreviewConfig {
-            cfg,
-            app,
-            target,
-            config: &config,
-            progress: &mut *progress,
-        })
+    } else if let Some(env) = target.environment() {
+        db::set_environment_deployed_config(
+            pool,
+            &env.id,
+            effective_config(&deploy_root).await.as_deref(),
+        )
         .await?;
     }
 
@@ -3630,67 +3634,6 @@ async fn tenant_d1_applied_names(
     }
     names.sort();
     Ok(names)
-}
-
-/// Inputs for recording one preview's deployed config (F3).
-struct RecordPreviewConfig<'a, 'b, 'c> {
-    cfg: &'a Config,
-    app: &'a App,
-    target: &'a DeployTarget,
-    config: &'a str,
-    progress: &'b mut Progress<'c>,
-}
-
-/// Record a preview's deployed wrangler config under its own bucket prefix
-/// (`envs/<slug>/<label>/noite-deployed-wrangler.json`), so the data routes
-/// resolve the preview's bindings from the preview's config, never
-/// production's. A record failure warns in the deploy log and the data
-/// path falls back to the app's config (the pre-F3 behavior); the deploy
-/// itself stays green and the next preview deploy repairs the record.
-async fn record_preview_deployed_config(
-    inputs: RecordPreviewConfig<'_, '_, '_>,
-) -> anyhow::Result<()> {
-    let RecordPreviewConfig {
-        cfg,
-        app,
-        target,
-        config,
-        progress,
-    } = inputs;
-    let Some(env) = target.environment() else {
-        return Ok(());
-    };
-    let key = format!(
-        "{}{}/{}",
-        cfg.envs_prefix(&app.slug),
-        env.label,
-        crate::host::storage::PREVIEW_DEPLOYED_CONFIG
-    );
-    let tmp = std::env::temp_dir().join(format!(
-        "noite-preview-config-{}-{}.json",
-        app.slug, env.label
-    ));
-    if let Err(error) = (async {
-        tokio::fs::write(&tmp, config).await?;
-        crate::host::s3::s3_cp_upload(cfg, &tmp, &key).await
-    })
-    .await
-    {
-        progress
-            .log(
-                DeployStatus::Deploying,
-                "config record: preview bindings may resolve from production until the next deploy\n",
-            )
-            .await?;
-        tracing::warn!(
-            slug = %app.slug,
-            label = %env.label,
-            error = %format!("{error:#}"),
-            "preview deployed-config record failed"
-        );
-    }
-    let _ = tokio::fs::remove_file(&tmp).await;
-    Ok(())
 }
 
 /// Largest seed file the preview auto-seed executes inline: `cello d1
@@ -4855,6 +4798,7 @@ mod tests {
             last_deployed_at: None,
             public: false,
             last_error: None,
+            deployed_config: None,
             auto_deploy: crate::models::AutoDeploy::default(),
             created_at: String::new(),
             updated_at: String::new(),

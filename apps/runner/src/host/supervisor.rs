@@ -7,7 +7,7 @@ use futures::stream::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, RwLock};
 
 use crate::config::Config;
 use crate::db;
@@ -83,6 +83,16 @@ pub struct ProcState {
     fleets: HashMap<String, FleetEntry>,
     teardown_envs: HashSet<String>,
     teardown_apps: HashSet<String>,
+    /// One mutation lock per preview environment: data mutations on a
+    /// preview target hold their environment's lock shared across the
+    /// liveness check and the backend call, while teardown takes it
+    /// exclusive right after marking and holds it for the whole wipe. A
+    /// mutation therefore either completes before the wipe starts or refuses
+    /// after it ends — never mid-wipe. Entries are forgotten when their
+    /// teardown finishes; a stale entry (teardown errored before the
+    /// forget) is an unlocked lock, safe to reuse. Production calls take no
+    /// lock: no teardown can take production storage.
+    env_mut: HashMap<String, Arc<RwLock<()>>>,
 }
 
 impl std::ops::Deref for ProcState {
@@ -115,6 +125,26 @@ pub fn new_procs() -> ProcMap {
 /// is gone until the retry removes the row.
 pub async fn mark_env_teardown(procs: &ProcMap, env_id: &str) {
     procs.lock().await.teardown_envs.insert(env_id.to_string());
+}
+
+/// Get (creating) one environment's mutation lock. Lives under the proc-map
+/// lock like the teardown marks: one lock, no ABBA — callers never hold an
+/// environment lock while taking the proc-map lock.
+pub async fn env_mut_lock(procs: &ProcMap, env_id: &str) -> Arc<RwLock<()>> {
+    procs
+        .lock()
+        .await
+        .env_mut
+        .entry(env_id.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Forget one environment's mutation lock: teardown's last step, so the map
+/// cannot grow without bound. Only called with the lock held exclusive (and
+/// the row already gone), so no mutation can be inside.
+pub async fn forget_env_mut(procs: &ProcMap, env_id: &str) {
+    procs.lock().await.env_mut.remove(env_id);
 }
 
 /// Whether the environment's teardown began: every spawn path for its fleet
@@ -1310,7 +1340,8 @@ pub async fn ensure_fleet(
 }
 
 /// Environment fleet: its own Cello on the environment's bucket and ports,
-/// with the app's variables plus the environment's overrides. Nothing here
+/// with the environment's own variables (previews never inherit the app's).
+/// Nothing here
 /// reads or writes the app's bucket, ports or `last_deploy_sha`.
 pub async fn ensure_environment_fleet(
     pool: &SqlitePool,
@@ -2306,6 +2337,34 @@ async fn reload_at(fleet: &str, port: i64, scope_key: &str) -> ReloadOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The F2 contract: a teardown's exclusive acquisition waits for
+    /// in-flight mutations (shared holders), and a second teardown for the
+    /// same environment reuses the same lock.
+    #[tokio::test]
+    async fn env_mut_lock_serializes_teardown_behind_mutations() {
+        let procs = new_procs();
+        let lock = env_mut_lock(&procs, "env-1").await;
+        // Same id, same lock.
+        assert!(Arc::ptr_eq(&lock, &env_mut_lock(&procs, "env-1").await));
+        let _read = lock.clone().read_owned().await;
+        // Teardown's exclusive acquisition pends while a mutation holds it.
+        let write = env_mut_lock(&procs, "env-1").await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), write.clone().write_owned())
+                .await
+                .is_err(),
+            "teardown must wait for the in-flight mutation"
+        );
+        drop(_read);
+        // `write_owned` consumes its Arc; the probe above moved a clone.
+        let _write = tokio::time::timeout(Duration::from_secs(5), write.write_owned())
+            .await
+            .expect("write completes after the mutation drains");
+        // Forgetting drops the entry; the next lock is a fresh one.
+        forget_env_mut(&procs, "env-1").await;
+        assert!(!Arc::ptr_eq(&lock, &env_mut_lock(&procs, "env-1").await));
+    }
 
     #[test]
     fn crash_backoff_doubles_to_the_cap() {
