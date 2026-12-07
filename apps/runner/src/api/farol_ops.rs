@@ -17,21 +17,27 @@
 //!   `project:deploy`. There is deliberately no full-value export: the
 //!   `.dev.vars` pull stays out of v2 entirely.
 //! - settings (safe project fields + domains + limits) read/update, plus
-//!   granular domain and limit routes: reads `project:read`, mutations
+//!   granular domain and limit routes: reads `project:read`. Quotas and
+//!   ingress are `instance:admin` per §4.2 (limit writes, domain
+//!   add/verify/remove); the desired-state flip and error triage stay
 //!   `project:deploy`. Instance-only surfaces (telemetry toggles, update
 //!   status, ingest keys, backups) stay out.
 //!
 //! Scope is verified before any existence lookup: a grant that cannot read
 //! a project gets 403 whether or not the row exists. Every mutation
-//! appends an audit row with no secret or application values (the audit
-//! entry has no value field at all). A grant holding only
-//! `project:preview` — without `project:read` — sees none of this, so
-//! preview grants never reach production secrets (§4.2 credential
-//! separation); target-scoped grants are project-external here and read
-//! as 403 on every route.
+//! attempt appends an audit row with no secret or application values (the
+//! audit entry has no value field at all), carrying the final outcome
+//! (`ok`, `failed`, `denied`). A grant holding only `project:preview` —
+//! without `project:read` — sees none of this API surface, so preview
+//! grants never reach production secrets through v2 (API-level only:
+//! preview environments still inherit production env at build and runtime,
+//! a separate known gap); target-scoped grants are project-external here
+//! and read as 403 on every route.
 
 use axum::{
     extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Extension, Json, Router,
 };
@@ -142,8 +148,10 @@ pub struct SetEnvBody {
     pub value: String,
 }
 
-/// One custom domain as settings serve it: the claim state without the
-/// verification token (a credential that must never reach the browser).
+/// One custom domain as settings serve it: the claim state, plus the
+/// verification token on `pending` claims for grants that can manage
+/// domains (the token proves this app's own claim; rival claims get a
+/// different one). Verified rows and readers never carry it.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDomain {
@@ -151,6 +159,8 @@ pub struct SettingsDomain {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_token: Option<String>,
 }
 
 /// The app's own limit overrides (`None` = platform default).
@@ -175,21 +185,32 @@ pub struct ProjectSettings {
 }
 
 /// `PATCH .../settings` body: every field optional, only present fields
-/// are applied. `desiredState` is `running`|`stopped`; limit fields take
-/// `None` (default) or a value, mirroring the v1 limits contract.
+/// are applied. `desiredState` is `running`|`stopped`; limit fields use an
+/// explicit JSON `null` to reset to the platform default and a missing
+/// field to leave the override alone, mirroring the v1 limits contract.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchSettingsBody {
     #[serde(default)]
     pub desired_state: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_opt")]
     pub client_rpm: Option<Option<i64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_opt")]
     pub app_rpm: Option<Option<i64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_opt")]
     pub memory_mb: Option<Option<i64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_opt")]
     pub sleep_after_s: Option<Option<i64>>,
+}
+
+/// `Option<Option<i64>>` that tells JSON `null` (reset) apart from absent
+/// (leave): serde's derived `Option` maps both to `None`, so without this
+/// PATCH could never reset a limit to its default.
+fn opt_opt<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Option<i64>>::deserialize(deserializer).map(|opt| Some(opt.flatten()))
 }
 
 /// `PATCH .../errors/{fingerprint}` body: triage one issue.
@@ -363,12 +384,92 @@ fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiErro
     }
 }
 
-fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectDeploy, Some(project_id), None) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden("grant does not allow this operation"))
+/// Scope gate for mutations that audits the denial: a refused attempt
+/// leaves a `denied` row under the same action word as the grant of it,
+/// so refused quota/ingress attempts are visible like granted ones.
+/// Returns the trimmed project id the mutation acts on.
+async fn require_mutation(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    scope: Scope,
+    project: &str,
+) -> Result<String, ApiError> {
+    let project = project.trim();
+    if !access.allows(scope, Some(project), None) {
+        audit_mutation(pool, access, action, project, None, None, "denied").await;
+        return Err(ApiError::forbidden("grant does not allow this operation"));
     }
+    Ok(project.to_string())
+}
+
+/// Audit one mutation step's outcome, then hand back its result scrubbed:
+/// failures leave a `failed` row (so partial application is visible) and
+/// never carry runner internals.
+async fn audit_result<T>(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project: &str,
+    result: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    match result {
+        Ok(value) => {
+            audit_mutation(pool, access, action, project, None, None, "ok").await;
+            Ok(value)
+        }
+        Err(error) => {
+            audit_mutation(pool, access, action, project, None, None, "failed").await;
+            Err(scrub(error))
+        }
+    }
+}
+
+/// Scrub runner internals at the ops boundary: a service `Internal` chain
+/// (store paths, subprocess argv, bucket names, stderr) goes to the runner
+/// log, and the client gets one generic word. Client-safe errors
+/// (`BadRequest`, `NotFound`, `Conflict`) pass through with their message
+/// so DNS and validation hints stay informative.
+fn scrub(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Internal(chain) => {
+            tracing::warn!("ops service failure: {chain}");
+            ApiError::internal("runner could not complete the request")
+        }
+        other => other,
+    }
+}
+
+/// Typed JSON error for the DNS mutation handlers: `response_policy` lets
+/// JSON bodies through untouched, so the TXT-record hint the verify path
+/// returns survives the edge instead of collapsing to a generic code.
+fn json_error(error: ApiError) -> Response {
+    let status = match &error {
+        ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        ApiError::Forbidden(_) | ApiError::PreviewDataShared => StatusCode::FORBIDDEN,
+        ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+        ApiError::Conflict(_) => StatusCode::CONFLICT,
+        ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let code = match status {
+        StatusCode::BAD_REQUEST => "invalid_request",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        _ => "runner_error",
+    };
+    let message = match error {
+        ApiError::Internal(_) => {
+            tracing::warn!("ops service failure on a DNS mutation");
+            "runner could not complete the request".to_string()
+        }
+        other => other.to_string(),
+    };
+    (
+        status,
+        Json(serde_json::json!({ "code": code, "message": message })),
+    )
+        .into_response()
 }
 
 /// Best-effort mutation audit: a failure to append never fails the mutation
@@ -615,7 +716,9 @@ pub async fn project_metrics(
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     require_project_read(access, project)?;
-    service::observe::metrics(state, project.trim(), hours, environment).await
+    service::observe::metrics(state, project.trim(), hours, environment)
+        .await
+        .map_err(scrub)
 }
 
 /// MCP/HTTP shared read: per-kind top values over one window, same scope
@@ -628,7 +731,9 @@ pub async fn project_breakdown(
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     require_project_read(access, project)?;
-    service::observe::breakdown(state, project.trim(), hours, environment).await
+    service::observe::breakdown(state, project.trim(), hours, environment)
+        .await
+        .map_err(scrub)
 }
 
 /// MCP/HTTP shared read: the metrics version the dashboard polls before
@@ -640,7 +745,9 @@ pub async fn project_metrics_version(
     environment: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     require_project_read(access, project)?;
-    service::observe::metrics_version(state, project.trim(), environment).await
+    service::observe::metrics_version(state, project.trim(), environment)
+        .await
+        .map_err(scrub)
 }
 
 /// MCP/HTTP shared read: the app's recent log history (non-stream), oldest
@@ -654,7 +761,9 @@ pub async fn app_log_history(
     limit: Option<usize>,
 ) -> Result<Vec<String>, ApiError> {
     require_project_read(access, project)?;
-    let lines = service::observe::logs_lines(state, project.trim(), environment).await?;
+    let lines = service::observe::logs_lines(state, project.trim(), environment)
+        .await
+        .map_err(scrub)?;
     let take = limit.unwrap_or(MAX_LOG_LINES).clamp(1, MAX_LOG_LINES);
     Ok(if lines.len() > take {
         lines[lines.len() - take..].to_vec()
@@ -673,7 +782,9 @@ pub async fn error_list(
     environment: Option<&str>,
 ) -> Result<service::errors::ErrorIssueList, ApiError> {
     require_project_read(access, project)?;
-    service::errors::list_for(state, project.trim(), status.unwrap_or("open"), environment).await
+    service::errors::list_for(state, project.trim(), status.unwrap_or("open"), environment)
+        .await
+        .map_err(scrub)
 }
 
 /// MCP/HTTP shared read: one issue with its occurrences, frames and logs.
@@ -685,7 +796,9 @@ pub async fn error_detail(
     environment: Option<&str>,
 ) -> Result<service::errors::ErrorIssueDetail, ApiError> {
     require_project_read(access, project)?;
-    service::errors::get(state, project.trim(), fingerprint.trim(), environment).await
+    service::errors::get(state, project.trim(), fingerprint.trim(), environment)
+        .await
+        .map_err(scrub)
 }
 
 /// MCP/HTTP shared mutation: triage one issue (`open` | `resolved` |
@@ -698,20 +811,19 @@ pub async fn triage_error(
     fingerprint: &str,
     status: &str,
 ) -> Result<(), ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    service::errors::set_status(state, project, fingerprint.trim(), status.trim(), None).await?;
-    audit_mutation(
+    let project = require_mutation(
         &state.pool,
         access,
         "error.triage",
+        Scope::ProjectDeploy,
         project,
-        None,
-        None,
-        "ok",
     )
-    .await;
-    Ok(())
+    .await?;
+    let outcome =
+        service::errors::set_status(state, &project, fingerprint.trim(), status.trim(), None)
+            .await
+            .map_err(scrub);
+    audit_result(&state.pool, access, "error.triage", &project, outcome).await
 }
 
 /// A `FLAG_*` toggle holding `1`/`0` renders as a switch, so its value
@@ -737,7 +849,9 @@ fn mask_row(row: &crate::models::AppEnv) -> EnvVarView {
 
 /// MCP/HTTP shared read: the project's env names with masked values.
 /// Needs `project:read`; a preview-only grant (no read scope) reads as 403,
-/// so preview grants never reach production secrets.
+/// so preview grants never reach production secrets through this API
+/// (preview environments still inherit production env at runtime — the
+/// masking is an API-level guarantee only).
 pub async fn list_env_masked(
     state: &AppState,
     access: &Access,
@@ -745,7 +859,8 @@ pub async fn list_env_masked(
 ) -> Result<Vec<EnvVarView>, ApiError> {
     require_project_read(access, project)?;
     Ok(service::env::list(state, project.trim())
-        .await?
+        .await
+        .map_err(scrub)?
         .iter()
         .map(mask_row)
         .collect())
@@ -760,10 +875,24 @@ pub async fn set_env_var(
     name: &str,
     value: &str,
 ) -> Result<EnvVarView, ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    let name = service::env::set(state, project, name, value).await?;
-    audit_mutation(&state.pool, access, "env.set", project, None, None, "ok").await;
+    let project = require_mutation(
+        &state.pool,
+        access,
+        "env.set",
+        Scope::ProjectDeploy,
+        project,
+    )
+    .await?;
+    let name = audit_result(
+        &state.pool,
+        access,
+        "env.set",
+        &project,
+        service::env::set(state, &project, name, value)
+            .await
+            .map_err(scrub),
+    )
+    .await?;
     let updated_at = crate::models::now_iso();
     let (value, secret) = mask_value(&name, value);
     Ok(EnvVarView {
@@ -781,14 +910,29 @@ pub async fn delete_env_var(
     project: &str,
     name: &str,
 ) -> Result<(), ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    service::env::delete(state, project, name.trim()).await?;
-    audit_mutation(&state.pool, access, "env.delete", project, None, None, "ok").await;
-    Ok(())
+    let project = require_mutation(
+        &state.pool,
+        access,
+        "env.delete",
+        Scope::ProjectDeploy,
+        project,
+    )
+    .await?;
+    audit_result(
+        &state.pool,
+        access,
+        "env.delete",
+        &project,
+        service::env::delete(state, &project, name.trim())
+            .await
+            .map_err(scrub),
+    )
+    .await
 }
 
-fn settings_domain(row: &crate::models::AppDomain) -> SettingsDomain {
+/// Project one domain row, revealing the verification token only on
+/// `pending` claims to callers that can manage domains.
+fn settings_domain(row: &crate::models::AppDomain, can_manage: bool) -> SettingsDomain {
     SettingsDomain {
         hostname: row.hostname.clone(),
         status: if row.is_verified() {
@@ -797,6 +941,11 @@ fn settings_domain(row: &crate::models::AppDomain) -> SettingsDomain {
             "pending".to_string()
         },
         verified_at: row.verified_at.clone(),
+        verification_token: if !row.is_verified() && can_manage {
+            Some(row.token.clone())
+        } else {
+            None
+        },
     }
 }
 
@@ -810,85 +959,118 @@ fn settings_limits(view: &service::limits::LimitsView) -> SettingsLimits {
 }
 
 /// MCP/HTTP shared read: safe project fields plus domains and limits.
-/// Reads `project:read`; verification tokens and every other credential
-/// stay out of the projection.
+/// Reads `project:read`; every other credential stays out of the
+/// projection (pending-claim tokens only reach grants that can manage
+/// domains).
 pub async fn get_settings(
     state: &AppState,
     access: &Access,
     project: &str,
 ) -> Result<ProjectSettings, ApiError> {
     require_project_read(access, project)?;
-    let project = project.trim();
-    let app = service::apps::get(state, project).await?;
-    let domains = service::domains::list(state, project, Some("view")).await?;
-    let limits = service::limits::get(state, project).await?;
-    Ok(ProjectSettings {
-        project: Project {
-            id: app.id,
-            slug: app.slug,
-            name: app.name,
-            status: app.status.as_str().to_string(),
-            desired_state: app.desired_state.as_str().to_string(),
-            serving_sha: app.last_deploy_sha,
-            created_at: app.created_at,
-            updated_at: app.updated_at,
-        },
-        domains: domains.iter().map(settings_domain).collect(),
-        limits: settings_limits(&limits),
-    })
+    get_settings_inner(state, access, project.trim())
+        .await
+        .map_err(scrub)
 }
 
-/// MCP/HTTP shared mutation: apply the present settings fields. Needs
-/// `project:deploy`. The v2 grant scope is the authorization here; the
-/// legacy per-call role the services still take is satisfied from it.
+/// Whether the caller may see pending-claim verification tokens: only
+/// grants that can manage domains (add/verify/remove).
+fn can_manage_domains(access: &Access, project: &str) -> bool {
+    access.allows(Scope::InstanceAdmin, Some(project), None)
+}
+
+/// MCP/HTTP shared mutation: apply the present settings fields. The
+/// desired-state flip needs `project:deploy`; limit overrides are quotas
+/// (§4.2) and need `instance:admin`. Each applied step audits under its own
+/// action word, so a limits failure after a desired-state flip still leaves
+/// both rows. An explicit JSON `null` resets a limit to the platform
+/// default; an absent field leaves it alone.
 pub async fn patch_settings(
     state: &AppState,
     access: &Access,
     project: &str,
     body: PatchSettingsBody,
 ) -> Result<ProjectSettings, ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    if let Some(desired) = body.desired_state.as_deref() {
-        service::apps::patch(state, project, Some(desired)).await?;
-    }
-    if body.client_rpm.is_some()
+    let limits_touched = body.client_rpm.is_some()
         || body.app_rpm.is_some()
         || body.memory_mb.is_some()
-        || body.sleep_after_s.is_some()
-    {
-        let current = service::limits::get(state, project).await?;
-        let current_view = settings_limits(&current);
-        service::limits::set(
-            state,
-            project,
-            body.client_rpm.unwrap_or(current_view.client_rpm),
-            body.app_rpm.unwrap_or(current_view.app_rpm),
-            body.memory_mb.unwrap_or(current_view.memory_mb),
-            body.sleep_after_s.unwrap_or(current_view.sleep_after_s),
-            Some("admin"),
-        )
-        .await?;
-    }
-    audit_mutation(
+        || body.sleep_after_s.is_some();
+    // The endpoint is a mutation either way: an empty patch still needs a
+    // write scope before it reads anything back.
+    let project = require_mutation(
         &state.pool,
         access,
         "settings.update",
+        Scope::ProjectDeploy,
         project,
-        None,
-        None,
-        "ok",
     )
-    .await;
-    get_settings_inner(state, project).await
+    .await?;
+    if limits_touched {
+        require_mutation(
+            &state.pool,
+            access,
+            "settings.update",
+            Scope::InstanceAdmin,
+            &project,
+        )
+        .await?;
+    }
+    if let Some(desired) = body.desired_state.as_deref() {
+        audit_result(
+            &state.pool,
+            access,
+            "settings.desired_state",
+            &project,
+            service::apps::patch(state, &project, Some(desired))
+                .await
+                .map_err(scrub),
+        )
+        .await?;
+    }
+    if limits_touched {
+        let outcome = apply_limits_patch(state, &project, &body).await;
+        audit_result(&state.pool, access, "settings.limits", &project, outcome).await?;
+    }
+    get_settings_inner(state, access, &project)
+        .await
+        .map_err(scrub)
+}
+
+/// Apply the present limit overrides, keeping untouched fields. `None`
+/// clears back to the platform default. Returns the raw service outcome;
+/// the caller audits it, so a partial patch stays visible.
+async fn apply_limits_patch(
+    state: &AppState,
+    project: &str,
+    body: &PatchSettingsBody,
+) -> Result<(), ApiError> {
+    let current = settings_limits(&service::limits::get(state, project).await?);
+    service::limits::set(
+        state,
+        project,
+        body.client_rpm.unwrap_or(current.client_rpm),
+        body.app_rpm.unwrap_or(current.app_rpm),
+        body.memory_mb.unwrap_or(current.memory_mb),
+        body.sleep_after_s.unwrap_or(current.sleep_after_s),
+        Some("admin"),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Settings read after the scope check already passed (shared by the GET
-/// handler and the PATCH read-back).
-async fn get_settings_inner(state: &AppState, project: &str) -> Result<ProjectSettings, ApiError> {
-    let app = service::apps::get(state, project).await?;
-    let domains = service::domains::list(state, project, Some("view")).await?;
-    let limits = service::limits::get(state, project).await?;
+/// handler and the PATCH read-back). Tokens ride only to domain managers.
+async fn get_settings_inner(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<ProjectSettings, ApiError> {
+    let can_manage = can_manage_domains(access, project);
+    let app = service::apps::get(state, project).await.map_err(scrub)?;
+    let domains = service::domains::list(state, project, Some("view"))
+        .await
+        .map_err(scrub)?;
+    let limits = service::limits::get(state, project).await.map_err(scrub)?;
     Ok(ProjectSettings {
         project: Project {
             id: app.id,
@@ -900,83 +1082,114 @@ async fn get_settings_inner(state: &AppState, project: &str) -> Result<ProjectSe
             created_at: app.created_at,
             updated_at: app.updated_at,
         },
-        domains: domains.iter().map(settings_domain).collect(),
+        domains: domains
+            .iter()
+            .map(|row| settings_domain(row, can_manage))
+            .collect(),
         limits: settings_limits(&limits),
     })
 }
 
-/// MCP/HTTP shared read: the project's domain claims (no tokens).
+/// MCP/HTTP shared read: the project's domain claims (pending-claim
+/// tokens only reach grants that can manage domains).
 pub async fn list_domains_v2(
     state: &AppState,
     access: &Access,
     project: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
     require_project_read(access, project)?;
-    Ok(service::domains::list(state, project.trim(), Some("view"))
-        .await?
+    let project = project.trim();
+    let can_manage = can_manage_domains(access, project);
+    Ok(service::domains::list(state, project, Some("view"))
+        .await
+        .map_err(scrub)?
         .iter()
-        .map(settings_domain)
+        .map(|row| settings_domain(row, can_manage))
         .collect())
 }
 
-/// MCP/HTTP shared mutation: claim a hostname. Needs `project:deploy`.
+/// MCP/HTTP shared mutation: claim a hostname. Ingress (§4.2) needs
+/// `instance:admin`. The caller just proved it, so the projection carries
+/// the pending claim's verification token.
 pub async fn add_domain_v2(
     state: &AppState,
     access: &Access,
     project: &str,
     hostname: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    let domains = service::domains::add(state, project, hostname, Some("admin")).await?;
-    audit_mutation(&state.pool, access, "domain.add", project, None, None, "ok").await;
-    Ok(domains.iter().map(settings_domain).collect())
+    let project = require_mutation(
+        &state.pool,
+        access,
+        "domain.add",
+        Scope::InstanceAdmin,
+        project,
+    )
+    .await?;
+    let outcome = service::domains::add(state, &project, hostname, Some("admin")).await;
+    audit_result(&state.pool, access, "domain.add", &project, outcome)
+        .await
+        .map(|domains| {
+            domains
+                .iter()
+                .map(|row| settings_domain(row, true))
+                .collect()
+        })
 }
 
-/// MCP/HTTP shared mutation: prove a pending claim. Needs `project:deploy`.
+/// MCP/HTTP shared mutation: prove a pending claim. Ingress (§4.2) needs
+/// `instance:admin`. Failures keep the service's hint (which TXT record to
+/// create); the handler wraps them as typed JSON so the hint survives the
+/// edge instead of collapsing to a generic code.
 pub async fn verify_domain_v2(
     state: &AppState,
     access: &Access,
     project: &str,
     hostname: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    let domains = service::domains::verify(state, project, hostname, Some("admin")).await?;
-    audit_mutation(
+    let project = require_mutation(
         &state.pool,
         access,
         "domain.verify",
+        Scope::InstanceAdmin,
         project,
-        None,
-        None,
-        "ok",
     )
-    .await;
-    Ok(domains.iter().map(settings_domain).collect())
+    .await?;
+    let outcome = service::domains::verify(state, &project, hostname, Some("admin")).await;
+    audit_result(&state.pool, access, "domain.verify", &project, outcome)
+        .await
+        .map(|domains| {
+            domains
+                .iter()
+                .map(|row| settings_domain(row, true))
+                .collect()
+        })
 }
 
-/// MCP/HTTP shared mutation: drop a hostname claim. Needs `project:deploy`.
+/// MCP/HTTP shared mutation: drop a hostname claim. Ingress (§4.2) needs
+/// `instance:admin`.
 pub async fn remove_domain_v2(
     state: &AppState,
     access: &Access,
     project: &str,
     hostname: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    let domains = service::domains::remove(state, project, hostname, Some("admin")).await?;
-    audit_mutation(
+    let project = require_mutation(
         &state.pool,
         access,
         "domain.remove",
+        Scope::InstanceAdmin,
         project,
-        None,
-        None,
-        "ok",
     )
-    .await;
-    Ok(domains.iter().map(settings_domain).collect())
+    .await?;
+    let outcome = service::domains::remove(state, &project, hostname, Some("admin")).await;
+    audit_result(&state.pool, access, "domain.remove", &project, outcome)
+        .await
+        .map(|domains| {
+            domains
+                .iter()
+                .map(|row| settings_domain(row, true))
+                .collect()
+        })
 }
 
 /// MCP/HTTP shared read: the app's limit overrides.
@@ -987,41 +1200,42 @@ pub async fn get_limits_v2(
 ) -> Result<SettingsLimits, ApiError> {
     require_project_read(access, project)?;
     Ok(settings_limits(
-        &service::limits::get(state, project.trim()).await?,
+        &service::limits::get(state, project.trim())
+            .await
+            .map_err(scrub)?,
     ))
 }
 
 /// MCP/HTTP shared mutation: replace the app's limit overrides (`None`
-/// clears back to the platform default). Needs `project:deploy`.
+/// clears back to the platform default). Quotas (§4.2) need
+/// `instance:admin`.
 pub async fn put_limits_v2(
     state: &AppState,
     access: &Access,
     project: &str,
     body: PutLimitsBody,
 ) -> Result<SettingsLimits, ApiError> {
-    require_project_deploy(access, project)?;
-    let project = project.trim();
-    let limits = service::limits::set(
-        state,
+    let project = require_mutation(
+        &state.pool,
+        access,
+        "limits.update",
+        Scope::InstanceAdmin,
         project,
+    )
+    .await?;
+    let outcome = service::limits::set(
+        state,
+        &project,
         body.client_rpm,
         body.app_rpm,
         body.memory_mb,
         body.sleep_after_s,
         Some("admin"),
     )
-    .await?;
-    audit_mutation(
-        &state.pool,
-        access,
-        "limits.update",
-        project,
-        None,
-        None,
-        "ok",
-    )
     .await;
-    Ok(settings_limits(&limits))
+    audit_result(&state.pool, access, "limits.update", &project, outcome)
+        .await
+        .map(|limits| settings_limits(&limits))
 }
 
 #[utoipa::path(
@@ -1287,7 +1501,7 @@ async fn patch_settings_handler(
     get,
     path = "/v2/projects/{project_id}/domains",
     params(("project_id" = String, Path, description = "Project id")),
-    responses((status = 200, description = "Domain claims without tokens", body = Vec<SettingsDomain>)),
+    responses((status = 200, description = "Domain claims (pending tokens only for domain managers)", body = Vec<SettingsDomain>)),
     security(("grant" = []))
 )]
 async fn list_domains_handler(
@@ -1313,10 +1527,11 @@ async fn add_domain_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
     Json(body): Json<AddDomainBody>,
-) -> Result<Json<Vec<SettingsDomain>>, ApiError> {
-    add_domain_v2(&state, &access, &project_id, &body.hostname)
-        .await
-        .map(Json)
+) -> Response {
+    match add_domain_v2(&state, &access, &project_id, &body.hostname).await {
+        Ok(domains) => (StatusCode::OK, Json(domains)).into_response(),
+        Err(error) => json_error(error),
+    }
 }
 
 #[utoipa::path(
@@ -1332,10 +1547,11 @@ async fn verify_domain_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
     Json(body): Json<VerifyDomainBody>,
-) -> Result<Json<Vec<SettingsDomain>>, ApiError> {
-    verify_domain_v2(&state, &access, &project_id, &body.hostname)
-        .await
-        .map(Json)
+) -> Response {
+    match verify_domain_v2(&state, &access, &project_id, &body.hostname).await {
+        Ok(domains) => (StatusCode::OK, Json(domains)).into_response(),
+        Err(error) => json_error(error),
+    }
 }
 
 #[utoipa::path(
@@ -1349,10 +1565,11 @@ async fn remove_domain_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path((project_id, hostname)): Path<(String, String)>,
-) -> Result<Json<Vec<SettingsDomain>>, ApiError> {
-    remove_domain_v2(&state, &access, &project_id, &hostname)
-        .await
-        .map(Json)
+) -> Response {
+    match remove_domain_v2(&state, &access, &project_id, &hostname).await {
+        Ok(domains) => (StatusCode::OK, Json(domains)).into_response(),
+        Err(error) => json_error(error),
+    }
 }
 
 #[utoipa::path(
@@ -1407,13 +1624,13 @@ mod tests {
     use crate::deployment_target::TargetDeployStatus;
     use crate::models::new_id;
 
-    /// A real grant minted in runner SQLite, authenticated back to an
-    /// [`Access`] exactly as the bearer middleware resolves it.
-    async fn grant_access(
+    /// A real grant minted in runner SQLite: the bearer for handler-level
+    /// tests plus the [`Access`] the bearer middleware resolves it to.
+    async fn grant_token(
         pool: &sqlx::SqlitePool,
         scopes: &[Scope],
         resource: crate::authority::Resource,
-    ) -> Access {
+    ) -> (String, Access) {
         let principal = new_id();
         authority::create_principal(pool, &principal, "operator", "test")
             .await
@@ -1430,10 +1647,40 @@ mod tests {
         )
         .await
         .expect("mint grant");
-        authority::authenticate(pool, &bearer)
+        let access = authority::authenticate(pool, &bearer)
             .await
             .expect("authenticate")
-            .expect("grant authenticates")
+            .expect("grant authenticates");
+        (bearer, access)
+    }
+
+    /// The [`Access`] half of [`grant_token`], for tests that call the
+    /// shared functions directly.
+    async fn grant_access(
+        pool: &sqlx::SqlitePool,
+        scopes: &[Scope],
+        resource: crate::authority::Resource,
+    ) -> Access {
+        grant_token(pool, scopes, resource).await.1
+    }
+
+    async fn seed_pending_claim(
+        pool: &sqlx::SqlitePool,
+        app_id: &str,
+        hostname: &str,
+        token: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, status, token, verified_at, created_at) \
+             VALUES (?, ?, 'pending', ?, NULL, ?)",
+        )
+        .bind(hostname)
+        .bind(app_id)
+        .bind(token)
+        .bind(crate::models::now_iso())
+        .execute(pool)
+        .await
+        .expect("seed pending claim");
     }
 
     async fn seed_target_with_attempts(
@@ -1789,5 +2036,346 @@ mod tests {
             assert!(!line.contains(&secret), "audit leaks a value: {line}");
         }
         harness.finish().await;
+    }
+
+    async fn outcomes(pool: &sqlx::SqlitePool, action: &str) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT outcome, IFNULL(project_id, '') FROM audit_log WHERE action = ? ORDER BY rowid",
+        )
+        .bind(action)
+        .fetch_all(pool)
+        .await
+        .expect("audit rows")
+    }
+
+    #[tokio::test]
+    async fn quotas_and_ingress_need_instance_admin() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("quota").await;
+        let other = harness.seed_app("quota-other").await;
+        // A deploy grant (no admin scope) is refused on every quota and
+        // ingress mutation, and each refusal leaves a denied row.
+        let deployer = grant_access(
+            pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            put_limits_v2(&harness.state, &deployer, &app.id, PutLimitsBody::default()).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            add_domain_v2(&harness.state, &deployer, &app.id, "ops.example.com").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            verify_domain_v2(&harness.state, &deployer, &app.id, "ops.example.com").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            remove_domain_v2(&harness.state, &deployer, &app.id, "ops.example.com").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            outcomes(pool, "limits.update")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "denied"),
+            "denied quota write audits"
+        );
+        assert!(
+            outcomes(pool, "domain.add")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "denied"),
+            "denied ingress write audits"
+        );
+        // The desired-state flip is not a quota: deploy scope still flips it.
+        let patched = patch_settings(
+            &harness.state,
+            &deployer,
+            &app.id,
+            PatchSettingsBody {
+                desired_state: Some("stopped".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy flips desired state");
+        assert_eq!(patched.project.desired_state, "stopped");
+        // But the same deploy grant may not smuggle limit overrides through
+        // the settings patch.
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &deployer,
+                &app.id,
+                PatchSettingsBody {
+                    client_rpm: Some(Some(10)),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // A project grant carrying instance:admin manages its own project
+        // only: the sibling project still reads 403 (plus a denied row).
+        let scoped_admin = grant_access(
+            pool,
+            &[Scope::InstanceAdmin],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let limits = put_limits_v2(
+            &harness.state,
+            &scoped_admin,
+            &app.id,
+            PutLimitsBody {
+                client_rpm: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("scoped admin sets limits");
+        assert_eq!(limits.client_rpm, Some(100));
+        assert!(matches!(
+            put_limits_v2(
+                &harness.state,
+                &scoped_admin,
+                &other.id,
+                PutLimitsBody::default()
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // An instance grant manages every project.
+        let admin = grant_access(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+        let limits = put_limits_v2(
+            &harness.state,
+            &admin,
+            &other.id,
+            PutLimitsBody {
+                client_rpm: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("instance admin sets limits");
+        assert_eq!(limits.client_rpm, Some(50));
+        let domains = add_domain_v2(&harness.state, &admin, &other.id, "ops.example.com")
+            .await
+            .expect("instance admin claims hostnames");
+        assert!(
+            domains
+                .iter()
+                .any(|domain| domain.hostname == "ops.example.com"
+                    && domain.status == "verified"
+                    && domain.verification_token.is_none()),
+            "single-tenancy claims are born verified with no token"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pending_tokens_reach_only_domain_managers() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("dnstoken").await;
+        seed_pending_claim(pool, &app.id, "pending.example.com", "tok-pending-1").await;
+        let reader = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let admin = grant_access(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+        // Readers see the pending claim but never its token.
+        let listed = list_domains_v2(&harness.state, &reader, &app.id)
+            .await
+            .expect("reader lists claims");
+        let row = listed
+            .iter()
+            .find(|domain| domain.hostname == "pending.example.com")
+            .expect("pending claim");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.verification_token, None);
+        // Grants that can manage domains see the token they must publish.
+        let listed = list_domains_v2(&harness.state, &admin, &app.id)
+            .await
+            .expect("admin lists claims");
+        let row = listed
+            .iter()
+            .find(|domain| domain.hostname == "pending.example.com")
+            .expect("pending claim");
+        assert_eq!(row.verification_token.as_deref(), Some("tok-pending-1"));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn verify_hint_survives_the_edge_as_typed_json() {
+        use crate::authority::Resource;
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("dnshint").await;
+        seed_pending_claim(pool, &app.id, "hint.example.com", "tok-hint-1").await;
+        let (bearer, _) = grant_token(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+        // The fake resolver holds no TXT records, so verification fails —
+        // but the hint must arrive as JSON, not the edge's generic code.
+        let request = Request::post(format!("/v2/projects/{}/domains/verify", app.id))
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"hostname": "hint.example.com"}).to_string(),
+            ))
+            .unwrap();
+        let response = harness.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "invalid_request");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("TXT record")),
+            "verify hint names the TXT record to create: {value}"
+        );
+        // The failed verify left a failed row, not silence.
+        assert!(
+            outcomes(pool, "domain.verify")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "failed"),
+            "failed verify audits"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn failed_mutations_audit_without_values() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("auditfail").await;
+        let deployer = grant_access(
+            pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // An invalid variable name fails validation and audits failed.
+        assert!(matches!(
+            set_env_var(&harness.state, &deployer, &app.id, "BAD NAME", "v").await,
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(
+            outcomes(pool, "env.set")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "failed"),
+            "failed env write audits"
+        );
+        // A bad desired state fails after the scope check and audits the
+        // step as failed, with no success row beside it.
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &deployer,
+                &app.id,
+                PatchSettingsBody {
+                    desired_state: Some("bogus".into()),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::BadRequest(_))
+        ));
+        let desired = outcomes(pool, "settings.desired_state").await;
+        assert!(desired.iter().any(|(outcome, _)| outcome == "failed"));
+        assert!(!desired.iter().any(|(outcome, _)| outcome == "ok"));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn patch_null_resets_limit_absent_leaves_it() {
+        use crate::authority::Resource;
+        use serde_json::json;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("nullpatch").await;
+        let admin = grant_access(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+        // Serde shape first: null resets, absent leaves, value sets.
+        let absent: PatchSettingsBody = serde_json::from_value(json!({})).unwrap();
+        assert!(absent.client_rpm.is_none());
+        let nulled: PatchSettingsBody = serde_json::from_value(json!({"clientRpm": null})).unwrap();
+        assert_eq!(nulled.client_rpm, Some(None));
+        let valued: PatchSettingsBody = serde_json::from_value(json!({"clientRpm": 5})).unwrap();
+        assert_eq!(valued.client_rpm, Some(Some(5)));
+        // Behavior: an explicit null clears the override to the default.
+        put_limits_v2(
+            &harness.state,
+            &admin,
+            &app.id,
+            PutLimitsBody {
+                client_rpm: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed override");
+        let cleared = patch_settings(&harness.state, &admin, &app.id, nulled)
+            .await
+            .expect("null resets");
+        assert_eq!(cleared.limits.client_rpm, None);
+        // And an absent field keeps whatever the override holds.
+        put_limits_v2(
+            &harness.state,
+            &admin,
+            &app.id,
+            PutLimitsBody {
+                client_rpm: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed override again");
+        let kept = patch_settings(&harness.state, &admin, &app.id, absent)
+            .await
+            .expect("absent leaves");
+        assert_eq!(kept.limits.client_rpm, Some(100));
+        harness.finish().await;
+    }
+
+    #[test]
+    fn scrub_hides_internal_chains() {
+        let scrubbed = scrub(ApiError::internal(
+            "bucket s3://secret --endpoint https://x boom",
+        ));
+        assert!(matches!(&scrubbed, ApiError::Internal(_)));
+        assert_eq!(
+            scrubbed.to_string(),
+            "runner could not complete the request"
+        );
+        let passthrough = scrub(ApiError::bad("name must match [A-Za-z_][A-Za-z0-9]*"));
+        assert_eq!(
+            passthrough.to_string(),
+            "name must match [A-Za-z_][A-Za-z0-9]*"
+        );
     }
 }
