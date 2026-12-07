@@ -596,8 +596,9 @@ fn is_single_statement(sql: &str) -> bool {
 }
 
 /// Void's `splitSqlStatements`: top-level `;` split, or `None` when a
-/// compound `BEGIN ... END` body may hide inner semicolons.
-fn split_sql_statements(sql: &str) -> Option<Vec<String>> {
+/// compound `BEGIN ... END` body may hide inner semicolons. Shared with the
+/// Void remote-apply path, which batches one migration file per transaction.
+pub(crate) fn split_sql_statements(sql: &str) -> Option<Vec<String>> {
     let (normalized, ranges, has_compound_body) = scan_statements(sql);
     if has_compound_body {
         return None;
@@ -608,6 +609,136 @@ fn split_sql_statements(sql: &str) -> Option<Vec<String>> {
             .map(|(start, end)| trim_js(&normalized[start..end]).to_string())
             .collect(),
     )
+}
+/// The standalone line comment that authorizes a destructive migration, as
+/// the platform requires (`hasUnauthorizedDestructive`): without it a
+/// structural write fails the apply with the offending names, never
+/// silently. Shared with the Void remote-apply path.
+pub(crate) const DESTRUCTIVE_PRAGMA: &str = "-- void:allow-destructive";
+
+/// Destructive-statement patterns: the platform's `ysr` list. The
+/// initializer is fixed, so the cell and the patterns live together in a
+/// [`std::sync::LazyLock`].
+static DESTRUCTIVE_PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> =
+    std::sync::LazyLock::new(|| {
+        [
+            r"\bDROP\s+TABLE\b",
+            r"\bDROP\s+VIEW\b",
+            r"\bDROP\s+INDEX\b",
+            r"\bDROP\s+TRIGGER\b",
+            r"\bDROP\s+COLUMN\b",
+            r"\bALTER\s+TABLE\b(?s:.*?)\bRENAME\s+(?:TO\b|COLUMN\b|[^\s;]+\s+TO\b)",
+            r"\bTRUNCATE\b",
+            r"\bINSERT\s+OR\s+REPLACE\b",
+        ]
+        .into_iter()
+        .map(|pattern| {
+            regex::Regex::new(&format!("(?i){pattern}")).expect("destructive SQL pattern compiles")
+        })
+        .collect()
+    });
+
+/// Names of the migrations a destructive write touches without the
+/// [`DESTRUCTIVE_PRAGMA`] opt-in: the platform's
+/// `hasUnauthorizedDestructive` (DROP TABLE/VIEW/INDEX/TRIGGER/COLUMN,
+/// `ALTER TABLE ... RENAME ...`, `TRUNCATE`, `INSERT OR REPLACE`, and
+/// `WHERE`-less `DELETE`/`UPDATE`), over the executable SQL (strings,
+/// quoted identifiers and comments blanked, like the reference). Pure, so
+/// the refusal stays unit-testable without a store.
+pub(crate) fn unauthorized_destructive(migrations: &[(&str, &str)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, sql) in migrations {
+        let segments = tokenize_sql(sql);
+        let mut executable = String::new();
+        let mut comments: Vec<(String, bool)> = Vec::new();
+        for segment in &segments {
+            let text = &sql[segment.start..segment.end];
+            match segment.kind {
+                SegmentKind::Sql => executable.push_str(text),
+                SegmentKind::LineComment => {
+                    let mut standalone = true;
+                    for byte in sql[..segment.start].bytes().rev() {
+                        if byte == b'\n' {
+                            break;
+                        }
+                        if byte != b' ' && byte != b'\t' && byte != b'\r' {
+                            standalone = false;
+                            break;
+                        }
+                    }
+                    comments.push((text.to_string(), standalone));
+                    executable.push(' ');
+                }
+                SegmentKind::BlockComment => executable.push(' '),
+                SegmentKind::String | SegmentKind::IdentQuote => executable.push_str("''"),
+            }
+        }
+        let destructive = executable
+            .split(';')
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+            .any(|statement| {
+                DESTRUCTIVE_PATTERNS
+                    .iter()
+                    .any(|pattern| pattern.is_match(statement))
+                    || has_unbounded_write(statement)
+            });
+        if destructive
+            && !comments
+                .iter()
+                .any(|(text, standalone)| *standalone && text.trim() == DESTRUCTIVE_PRAGMA)
+        {
+            out.push((*name).to_string());
+        }
+    }
+    out
+}
+
+/// Whether the statement deletes or updates rows without a top-level
+/// `WHERE`: the platform's `hasUnboundedWrite`. The paren-depth scan keeps
+/// a `WHERE` inside a subquery from excusing the outer write.
+fn has_unbounded_write(statement: &str) -> bool {
+    static DELETE_FROM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bDELETE\s+FROM\b").expect("delete pattern compiles")
+    });
+    static UPDATE_SET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bUPDATE\b(?s:.*)\bSET\b").expect("update pattern compiles")
+    });
+    if !DELETE_FROM.is_match(statement) && !UPDATE_SET.is_match(statement) {
+        return false;
+    }
+    !has_top_level_keyword(statement, "WHERE")
+}
+
+/// Whether `keyword` appears outside parentheses with identifier boundaries:
+/// the platform's `hasTopLevelKeyword`.
+fn has_top_level_keyword(statement: &str, keyword: &str) -> bool {
+    let bytes = statement.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && index + keyword.len() <= bytes.len() {
+            let candidate = &statement[index..index + keyword.len()];
+            if candidate.eq_ignore_ascii_case(keyword) {
+                let before = index.checked_sub(1).and_then(|i| bytes.get(i));
+                let after = bytes.get(index + keyword.len());
+                let boundary =
+                    |b: Option<&u8>| b.is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+                if boundary(before) && boundary(after) {
+                    return true;
+                }
+            }
+        }
+        // Keywords are ASCII, and a match never starts inside a multi-byte
+        // char (its lead byte fails the boundary check).
+        index += 1;
+    }
+    false
 }
 
 /// Blank comments, strings and quoted identifiers to spaces, keeping offsets

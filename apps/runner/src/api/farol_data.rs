@@ -690,6 +690,19 @@ fn validate_sql(sql: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
+/// [`validate_sql`] without the single-statement rule: the Void `d1/query`
+/// proxy runs whatever the CLI sends (the platform forwards multi-statement
+/// SQL to D1 batching), and the char cap plus the row/byte caps still bound
+/// the call. Pure, like the strict version.
+fn validate_sql_lenient(sql: &str) -> Result<(), ApiError> {
+    if sql.len() > MAX_SQL_CHARS {
+        return Err(ApiError::bad("sql exceeds the 16 KiB cap"));
+    }
+    if sql.trim().is_empty() {
+        return Err(ApiError::bad("empty sql"));
+    }
+    Ok(())
+}
 
 /// Resolve the project row and pin the addressed target, gating on `scope`
 /// first: 403 before any existence lookup, so a grant that cannot touch the
@@ -1132,13 +1145,57 @@ pub async fn d1_query(
     max_rows: Option<u64>,
 ) -> Result<host_storage::d1::RawQueryResult, ApiError> {
     validate_sql(sql)?;
+    d1_raw(
+        state,
+        access,
+        D1Access {
+            project,
+            target,
+            scope: Scope::ProjectDataWrite,
+            action: "data.d1.query",
+        },
+        database,
+        sql,
+        max_rows,
+    )
+    .await
+}
+
+/// One D1 call's gate: the project (and optional preview target) it
+/// addresses, the scope it needs, and the audit action it logs under.
+/// Callers with different contracts (the farol data plane, the Void remote
+/// plane) share the engine below but never each other's gate. One struct
+/// instead of four parameters, so the engine stays under the argument
+/// lint without an exception.
+pub struct D1Access<'a> {
+    pub project: &'a str,
+    pub target: Option<&'a str>,
+    pub scope: Scope,
+    pub action: &'static str,
+}
+/// The [`d1_query`] engine with a caller-chosen gate and without the
+/// single-statement rule: the Void `d1/query` proxy runs whatever the CLI
+/// sends (multi-statement included, like the platform, which forwards to
+/// D1 REST batching), and the migration status reads run on a read scope.
+/// The write-scope warning above still applies — callers pick the narrowest
+/// scope their contract allows, and Cello still has no per-statement
+/// deadline, so only the lane and the row/byte caps bound a runaway query.
+pub async fn d1_raw(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    sql: &str,
+    max_rows: Option<u64>,
+) -> Result<host_storage::d1::RawQueryResult, ApiError> {
+    validate_sql_lenient(sql)?;
     let resolved = resolve_scope(
         state,
         access,
-        project,
-        target,
-        Scope::ProjectDataWrite,
-        "data.d1.query",
+        gate.project,
+        gate.target,
+        gate.scope,
+        gate.action,
     )
     .await?;
     let database = segment(database, "database")?.to_string();
@@ -1149,10 +1206,11 @@ pub async fn d1_query(
     let task_state = state.clone();
     let task_app = resolved.app.clone();
     let task_env = resolved.env.clone();
+    let task_action = gate.action;
     run_mutation(
         state,
         access,
-        "data.d1.query",
+        task_action,
         &resolved.app.id,
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
@@ -1180,6 +1238,65 @@ pub async fn d1_query(
                 &database,
                 &sql,
                 limit,
+            )
+            .await
+            .map_err(svc::error)
+            .map_err(scrub_error)
+        },
+    )
+    .await
+}
+/// Run several independent statements in one `cello d1 execute --batch`
+/// call: one subprocess and one transaction. The Void migration apply runs
+/// one migration file per call, so a failed file applies nothing (the
+/// worker's `db.batch()` has the same per-file atomicity). Lane, locks and
+/// audit are the same as [`d1_raw`]; the scope and action are the caller's.
+pub async fn d1_batch(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    stmts: Vec<String>,
+) -> Result<(), ApiError> {
+    let resolved = resolve_scope(
+        state,
+        access,
+        gate.project,
+        gate.target,
+        gate.scope,
+        gate.action,
+    )
+    .await?;
+    let database = segment(database, "database")?.to_string();
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    let task_env = resolved.env.clone();
+    let task_action = gate.action;
+    run_mutation(
+        state,
+        access,
+        task_action,
+        &resolved.app.id,
+        &resolved.app.user_id,
+        resolved.target_id.as_deref(),
+        move || async move {
+            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
+            let _live = svc::live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
+            host_storage::d1_exec_batch_raw(
+                &task_state.config,
+                &task_state.pool,
+                host_storage::TargetStore {
+                    app: &task_app,
+                    env: task_env.as_ref(),
+                },
+                &database,
+                &stmts,
             )
             .await
             .map_err(svc::error)

@@ -15,7 +15,8 @@ pub mod durable;
 pub mod r2;
 
 pub use d1::{
-    d1_delete_rows, d1_query_raw, d1_rows, d1_schema, d1_tables, d1_write, RAW_QUERY_MAX_ROWS,
+    d1_delete_rows, d1_exec_batch_raw, d1_export_dump, d1_query_raw, d1_rows, d1_schema, d1_tables,
+    d1_write, RAW_QUERY_MAX_ROWS,
 };
 pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_get_stream, r2_list, r2_put, r2_raw, R2Stream};
@@ -271,6 +272,47 @@ pub async fn list_storage(
         }
     }
     Ok(items)
+}
+/// The deployed config's `(binding, database_name)` pairs for D1, in
+/// declaration order: the Void remote plane names bindings (what the app
+/// code binds as), while `cello d1` addresses `database_name`. Reads the
+/// same recorded config [`list_storage`] does (the environment's own row
+/// for a preview, the app's production config otherwise). Entries with an
+/// empty `binding` or `database_name` are skipped, like the nameless items
+/// above.
+pub async fn d1_binding_map(
+    cfg: &Config,
+    app: &App,
+    env: Option<&Environment>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let cfg_v = match env {
+        Some(env) => match env.deployed_config.as_deref() {
+            Some(text) => serde_json::from_str(text)?,
+            None => match deployed_wrangler(cfg, app).await? {
+                Some(value) => value,
+                None => return Ok(Vec::new()),
+            },
+        },
+        None => match deployed_wrangler(cfg, app).await? {
+            Some(value) => value,
+            None => return Ok(Vec::new()),
+        },
+    };
+    let mut out = Vec::new();
+    if let Some(Value::Array(dbs)) = cfg_v.get("d1_databases") {
+        for db in dbs {
+            let binding = db.get("binding").and_then(|v| v.as_str()).unwrap_or("");
+            let name = db
+                .get("database_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if binding.is_empty() || name.is_empty() {
+                continue;
+            }
+            out.push((binding.to_string(), name.to_string()));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

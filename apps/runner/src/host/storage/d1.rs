@@ -676,9 +676,20 @@ impl<'a> D1<'a> {
     /// message. The argv names the bucket and the generated SQL, and stderr
     /// can carry paths: both go to the runner log only, never to the client.
     async fn cello(&self, args: &[&str], stdin: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
+        self.cello_timeout(args, stdin, Duration::from_secs(30))
+            .await
+    }
+
+    /// [`Self::cello`] with an explicit deadline: the export dump can scan a
+    /// large database, so it carries the deploy's 300 s timeout.
+    async fn cello_timeout(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
         let env_owned = s3::cello_cli_env_scoped(self.pool, self.cfg, self.store).await?;
         let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let timeout = Duration::from_secs(30);
         let output = match stdin {
             Some(input) => {
                 exec::run_cmd_output_stdin(
@@ -854,6 +865,51 @@ fn build_batch_input(stmts: &[String]) -> String {
         .map(|sql| serde_json::json!({ "sql": sql }))
         .collect();
     Value::Array(items).to_string()
+}
+/// One `cello d1 execute --batch --json` call against the target's fleet:
+/// one subprocess and one transaction for the whole statement list. The
+/// row-sets are discarded — this is the write path (migration apply,
+/// tracking-table writes). Every element must be a single statement (the
+/// batch path prepares each one); callers split first.
+pub async fn d1_exec_batch_raw(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: TargetStore<'_>,
+    database_id: &str,
+    stmts: &[String],
+) -> anyhow::Result<()> {
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
+    d1.exec_batch(stmts).await?;
+    Ok(())
+}
+
+/// One `cello d1 export DATABASE --output PATH` against the target's fleet:
+/// the pre-migration snapshot dump. A dump can scan a large database, so
+/// this carries the deploy's 300 s timeout rather than the 30 s query one.
+pub async fn d1_export_dump(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: TargetStore<'_>,
+    database_id: &str,
+    out: &std::path::Path,
+) -> anyhow::Result<()> {
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
+    let bucket = d1.store.bucket();
+    let out = out
+        .to_str()
+        .with_context(|| "snapshot path is not valid UTF-8")?;
+    let args = [
+        "d1",
+        "export",
+        d1.database_id.as_str(),
+        "--output",
+        out,
+        "--bucket",
+        bucket,
+    ];
+    d1.cello_timeout(&args, None, Duration::from_secs(300))
+        .await?;
+    Ok(())
 }
 
 /// Parse `--batch --json` stdout: one JSON array shaped like the Worker's

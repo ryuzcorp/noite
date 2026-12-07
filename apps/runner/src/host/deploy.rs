@@ -4042,7 +4042,7 @@ async fn seed_preview_after_migrate(
 
 /// How many `pre-<deploy_id>` snapshots one production fleet keeps under
 /// `fleets/<slug>/snapshots/`; older ones are deleted after the new upload.
-const PRE_MIGRATION_SNAPSHOT_KEEP: usize = 5;
+pub(crate) const PRE_MIGRATION_SNAPSHOT_KEEP: usize = 5;
 
 /// Whether the pushed tree carries Void migrations the staged protocol would
 /// apply (`db/migrations/*.sql` beside the source — `seed.sql` excluded, like
@@ -4107,7 +4107,7 @@ async fn refuse_staged_unavailable(
 /// (`fleets/<slug>/snapshots/pre-<deploy_id>/`, SPEC §3.2). The database
 /// name is tenant-controlled, so only identifier characters survive — a `/`
 /// or `..` flattens to `_` instead of escaping the snapshot dir.
-fn snapshot_object_key(slug: &str, deploy_id: &str, database_name: &str) -> String {
+pub(crate) fn snapshot_object_key(slug: &str, deploy_id: &str, database_name: &str) -> String {
     format!(
         "fleets/{slug}/snapshots/pre-{deploy_id}/{}.sql",
         sanitize_snapshot_name(database_name)
@@ -4116,7 +4116,7 @@ fn snapshot_object_key(slug: &str, deploy_id: &str, database_name: &str) -> Stri
 
 /// Identifier characters survive; everything else (including `/` and `..`)
 /// flattens to `_`. Never empty, so the key always names a file.
-fn sanitize_snapshot_name(name: &str) -> String {
+pub(crate) fn sanitize_snapshot_name(name: &str) -> String {
     let safe: String = name
         .chars()
         .map(|c| {
@@ -4360,7 +4360,7 @@ async fn snapshot_production_d1_before_migrate(
 /// Drop snapshot dirs past the retention bound, newest first by latest
 /// object mtime. Best-effort: every failure is a warning, never a deploy
 /// failure — the snapshot it would prune already landed.
-async fn prune_old_pre_migration_snapshots(cfg: &Config, slug: &str) {
+pub(crate) async fn prune_old_pre_migration_snapshots(cfg: &Config, slug: &str) {
     let prefix = format!("fleets/{slug}/snapshots/");
     let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
         Ok(listing) => listing,
