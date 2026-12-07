@@ -486,14 +486,14 @@
         "type": "object"
       },
       "DeploymentLog": {
-        "description": "One unified-target deployment attempt's outcome line. Finished attempts\nnever change, so callers may cache this by attempt id. The text is the\nattempt's own one-line close reason (`ERROR: …`); attempts still in\nflight or closed without one read an empty log.",
+        "description": "One deployment's outcome line. Finished deployments never change, so\ncallers may cache this by deployment id. The text is the stored build\nlog: the v1 row's own log for a v1-served id, the same-SHA production\nrow's log for an attempt id (the attempt rows carry no log text), and\nthe attempt's own close reason only when no stored log exists.",
         "properties": {
           "deploymentId": {
-            "description": "Attempt row id.",
+            "description": "Deployment row id: the attempt id, or the v1 deploy id served.",
             "type": "string"
           },
           "log": {
-            "description": "The attempt's close reason as an `ERROR:` line, or empty.",
+            "description": "The stored build log for a successful deployment, the close reason\nas an `ERROR:` line for a failed one, or empty while in flight.",
             "type": "string"
           },
           "projectId": {
@@ -501,7 +501,7 @@
             "type": "string"
           },
           "status": {
-            "description": "Persisted lifecycle at read time (same vocabulary as\n[`TargetAttempt::status`]).",
+            "description": "Persisted lifecycle at read time (same vocabulary as the served\ndeployment's status).",
             "type": "string"
           }
         },
@@ -2319,7 +2319,7 @@
         "type": "object"
       },
       "TargetAttempt": {
-        "description": "One unified-target deployment attempt: the immutable\n`target_deployment` row `(target, generation, sha, intent)` the\npipeline drives to activation. `desired_sha` (what the target wants)\nand the serving pointer move only through guarded writers.",
+        "description": "One deployment served through the attempt shape: the immutable\n`target_deployment` row `(target, generation, sha, intent)` the pipeline\ndrives to activation, or the v1 production `deploy` row that same\npipeline wrote beside it (served with its own id and `DeployStatus`\nvocabulary). `desired_sha` (what the target wants) and the serving pointer\nmove only through guarded writers.",
         "properties": {
           "createdAt": {
             "description": "Row creation time (ISO-8601 UTC).",
@@ -2338,11 +2338,11 @@
             "type": "integer"
           },
           "id": {
-            "description": "Attempt row id.",
+            "description": "Deployment id: the attempt id, or the v1 deploy id when this serves\na v1 row.",
             "type": "string"
           },
           "intent": {
-            "description": "Why the attempt exists (`deploy` | `rollback` | `resume`).",
+            "description": "Why the deployment exists (`deploy` | `rollback` | `resume` for an\nattempt; `deploy` | `rollback` | `redeploy` | `branch` for a v1 row).",
             "type": "string"
           },
           "projectId": {
@@ -2358,7 +2358,7 @@
             "type": "string"
           },
           "status": {
-            "description": "Persisted lifecycle (`queued`, `building`, `checking`, `staging`,\n`migrating`, `activating`, `serving`, `superseded`, `failed`,\n`cancelled`, `stopped`).",
+            "description": "Persisted lifecycle: the target vocabulary (`queued`, `building`,\n`checking`, `staging`, `migrating`, `activating`, `serving`,\n`superseded`, `failed`, `cancelled`, `stopped`) for an attempt, the\ndeploy vocabulary (`queued`, `building`, `deploying`, `success`,\n`failed`, `cancelled`, `stalled`) when serving a v1 row.",
             "type": "string"
           },
           "targetId": {
@@ -4408,7 +4408,7 @@
             }
           },
           {
-            "description": "Target deployment attempt id",
+            "description": "Target deployment attempt id, or a v1 production deploy id",
             "in": "path",
             "name": "deployment_id",
             "required": true,
@@ -4426,7 +4426,7 @@
                 }
               }
             },
-            "description": "The target deployment attempt"
+            "description": "The deployment (attempt, or v1 row served as one)"
           }
         },
         "security": [
@@ -4451,7 +4451,7 @@
             }
           },
           {
-            "description": "Target deployment attempt id",
+            "description": "Target deployment attempt id, or a v1 production deploy id",
             "in": "path",
             "name": "deployment_id",
             "required": true,
@@ -4469,7 +4469,7 @@
                 }
               }
             },
-            "description": "The target attempt's outcome line"
+            "description": "The deployment's outcome line"
           }
         },
         "security": [

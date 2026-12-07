@@ -206,16 +206,43 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
   // The idempotency key names one attempt, not two.
   expect(repeated.id).toBe(triggered.id);
 
-  // The trigger returns a target-attempt id, but `deploy_status`/`deploy_log`
-  // read the v1 deploy row: the push already recorded one for this SHA (the
-  // trigger→status id round trip 404s — open product question for Main).
+  // The trigger's own attempt id round-trips: status reads the queued
+  // attempt itself, and its log maps onto the push's stored build log for
+  // the same SHA. The v1 deploy id below serves the v1 row instead (its own
+  // id, `success` vocabulary, full log).
+  const triggeredStatus = await callTool<V2Attempt>(
+    request,
+    grant,
+    7,
+    "deploy_status",
+    {
+      deploymentId: triggered.id,
+      projectId: appId,
+    }
+  );
+
+  expect(triggeredStatus.id).toBe(triggered.id);
+
+  const triggeredLog = await callTool<{ log: string }>(
+    request,
+    grant,
+    8,
+    "deploy_log",
+    {
+      deploymentId: triggered.id,
+      projectId: appId,
+    }
+  );
+
+  expect(triggeredLog.log.length).toBeGreaterThan(0);
+
   await expect
     .poll(
       async () => {
         const status = await callTool<V2Attempt>(
           request,
           grant,
-          7,
+          9,
           "deploy_status",
           { deploymentId: second.id, projectId: appId }
         );
@@ -226,10 +253,16 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
     )
     .toBe("success");
 
-  const log = await callTool<{ log: string }>(request, grant, 8, "deploy_log", {
-    deploymentId: second.id,
-    projectId: appId,
-  });
+  const log = await callTool<{ log: string }>(
+    request,
+    grant,
+    10,
+    "deploy_log",
+    {
+      deploymentId: second.id,
+      projectId: appId,
+    }
+  );
 
   expect(log.log.length).toBeGreaterThan(0);
 
@@ -240,7 +273,7 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
   const rolled = await callTool<V2Attempt>(
     request,
     grant,
-    9,
+    11,
     "rollback_target",
     { projectId: appId, sha: firstSha }
   );
@@ -251,7 +284,7 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
     currentGeneration: number;
     projectId: string;
     servingSha?: string;
-  }>(request, grant, 10, "project_sync_status", { projectId: appId });
+  }>(request, grant, 12, "project_sync_status", { projectId: appId });
 
   expect(sync.projectId).toBe(appId);
   expect(sync.currentGeneration).toBeGreaterThan(0);

@@ -144,9 +144,22 @@ test("noite project drives the versioned API with the lane grant", async ({
 
   expect(second.id).toBe(first.id);
 
-  // The trigger returns a target-attempt id, but `deploy-status`/`deploy-log`
-  // read the v1 deploy row: resolve it by SHA (the trigger→status id round
-  // trip 404s — open product question for Main), then follow it to success.
+  // The trigger's own attempt id round-trips: status reads the queued
+  // attempt itself, and its log maps onto the push's stored build log for
+  // the same SHA. The v1 deploy id below serves the v1 row instead (its own
+  // id, `success` vocabulary, full log).
+  const triggeredStatus = parseCli<V2Attempt>(
+    runCli(["project", "deploy-status", first.id, appId], cliEnv)
+  );
+
+  expect(triggeredStatus.id).toBe(first.id);
+
+  const triggeredLog = parseCli<{ log: string }>(
+    runCli(["project", "deploy-log", first.id, appId], cliEnv)
+  );
+
+  expect(triggeredLog.log.length).toBeGreaterThan(0);
+
   await expect
     .poll(
       () =>
