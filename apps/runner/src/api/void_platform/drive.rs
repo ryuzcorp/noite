@@ -143,6 +143,33 @@ pub async fn drive_upload(
     if !validated.deferred_edge.is_empty() {
         tracing::info!(edge = ?validated.deferred_edge, "void deploy carries edge rules in the worker bundle (run_worker_first /**); assetConfig translated into the Cello assets block");
     }
+    // Narrow `run_worker_first` lists need `_redirects`/`_headers` files
+    // in the asset dir (the worker never sees those requests); worker-first
+    // deploys get none (the worker bundle serves the rules itself). A root
+    // `_redirects`/`_headers` upload colliding with a generated file fails
+    // the deploy instead of silently winning or losing.
+    match super::manifest::edge_files(&validated) {
+        Ok(Some(files)) => {
+            for (name, body) in [("redirects", files.redirects), ("headers", files.headers)]
+                .into_iter()
+                .filter_map(|(kind, body)| body.map(|body| (kind, body)))
+            {
+                let staged = if name == "redirects" {
+                    "_redirects"
+                } else {
+                    "_headers"
+                };
+                if assets.iter().any(|(path, _)| path == staged) {
+                    return Err(fail(format!(
+                        "asset {staged:?} collides with the generated edge file; remove it from the upload (its rules already ride in the manifest)"
+                    )));
+                }
+                assets.push((staged.to_string(), body.into_bytes()));
+            }
+        }
+        Ok(None) => {}
+        Err(refusal) => return Err(super::deploy::refusal_response(&refusal)),
+    }
     let config = super::manifest::cello_config(&app.slug, &validated, &entry);
     // A fresh random work directory per deploy: the staging id is client
     // input for uploaded modules, so it must never name the temp tree.

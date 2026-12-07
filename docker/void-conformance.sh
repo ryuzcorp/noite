@@ -244,6 +244,45 @@ echo "project url: $PROJ_URL"
 curl -s -o /dev/null -w "home: %{http_code}\n" "$PROJ_URL/"
 curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "d1check serves real D1 rows: ok"
 
+log "C. edge rules + revalidate (slice C)"
+# Redirect + header rules ship in void.config.ts routing; the uploaded
+# worker serves them (run_worker_first /** routes every request
+# worker-first), assetConfig translates into the Cello assets block, and
+# alwaysUseHttps stays refused (no TLS termination). Timed ISR
+# (revalidate seconds) needs no endpoint: the app worker enforces it
+# against the ISR KV namespace.
+python3 - "$WORK/$APP/void.config.ts" <<'PYEOF'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+anchor = "export default defineConfig({"
+assert anchor in text, "void.config.ts has no defineConfig"
+routing = """  routing: {
+    redirects: { "/old-voidc": { to: "/d1check", status: 308 } },
+    headers: { "/d1check": ["x-voidc-edge: slice-c"] },
+  },
+"""
+text = text.replace(anchor, anchor + "\n" + routing, 1)
+open(path, "w").write(text)
+print("routing appended")
+PYEOF
+"$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -2
+# 308 + Location, the header on the target, and the target serving.
+curl -s -o /dev/null -D - "$PROJ_URL/old-voidc" | grep -qi 'location: /d1check' && echo "redirect 308: ok"
+curl -s -D - -o /dev/null "$PROJ_URL/d1check" | grep -qi 'x-voidc-edge: slice-c' && echo "header rule: ok"
+curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "redirect target serves: ok"
+# alwaysUseHttps:true is refused loudly, never silently dropped.
+HTTPS_CODE=$(curl -s -o "$WORK/https-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
+  -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"manifest":{"version":7,"alwaysUseHttps":true},"assetManifest":{}}')
+[ "$HTTPS_CODE" = 400 ] && grep -q 'alwaysUseHttps is not supported' "$WORK/https-refusal.json" && echo "alwaysUseHttps refused 400: ok"
+# Full purge through the stock CLI, then a path-scoped purge through the API
+# (the CLI only ever sends {all:true}).
+"$VOID_BIN" project purge-cache 2>&1 | tail -2
+curl -s -X POST "$RUNNER/projects/$APP_ID/revalidate" \
+  -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"paths":["/d1check"]}' | tee "$WORK/path-revalidate.json" | grep -q '"ok":true' && echo "path revalidate: ok"
+
 log "6. logs"
 "$VOID_BIN" project logs 2>&1 | tail -5
 

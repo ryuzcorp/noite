@@ -753,7 +753,7 @@ struct StagedWorker {
     modules: Vec<(String, Vec<u8>)>,
 }
 
-fn refusal_response(refusal: &Refusal) -> axum::response::Response {
+pub(super) fn refusal_response(refusal: &Refusal) -> axum::response::Response {
     use axum::response::IntoResponse;
     (refusal.status(), axum::Json(refusal.body())).into_response()
 }
