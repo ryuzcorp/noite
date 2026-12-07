@@ -325,7 +325,7 @@ async function __dispatchFetch(request, env, ctx, callUpstream) {{
 // config declares. Non-fetch handlers (scheduled, queue, tail, RPC
 // methods) pass through untouched either way.
 const __isClass = (fn) =>
-  typeof fn === "function" && /^class[\\s{{]/.test(Function.prototype.toString.call(fn));
+  typeof fn === "function" && /^class[\s{{]/.test(Function.prototype.toString.call(fn));
 const __plainUpstream =
   typeof __def.fetch === "function"
     ? __def.fetch.bind(__def)
@@ -391,5 +391,47 @@ mod tests {
         );
         assert!(source.contains(r#"from "./sub/worker.js""#));
         assert!(source.contains(r#"export * from "./sub/worker.js""#));
+    }
+
+    #[test]
+    fn class_shaped_entries_subclass_and_detect() {
+        let source = wrapper_source(
+            "index.js",
+            &json!({
+                "version": 7,
+                "redirectRules": [{"source": "/o", "destination": "/n", "status": 302}],
+            }),
+        );
+        assert!(
+            source.contains("class extends __def"),
+            "class-shaped entries stay classes (subclass overriding fetch)"
+        );
+        // The shipped `__isClass` predicate must recognise the shapes the
+        // stock platform build emits: a regression here (e.g. an
+        // over-escaped `\s`) silently routes classes into the object branch,
+        // which then calls the entry class as a function and every probe
+        // fails with "cannot be invoked without 'new'".
+        let line = source
+            .lines()
+            .find(|l| l.contains("Function.prototype.toString.call(fn)"))
+            .expect("classifier emitted");
+        let body = &line[line.find('/').expect("regex opens") + 1..];
+        let pattern = &body[..body.find('/').expect("regex closes")];
+        let re = regex::Regex::new(pattern).expect("valid regex");
+        for class_like in [
+            "class entry_default extends WorkerEntrypoint {",
+            "class Foo extends Bar {",
+            "class Min{",
+        ] {
+            assert!(re.is_match(class_like), "detects {class_like:?}");
+        }
+        for callable in [
+            "function fetch(request) {}",
+            "async function fetch(request) {}",
+            "() => fetch(request)",
+            "function() {}",
+        ] {
+            assert!(!re.is_match(callable), "rejects {callable:?}");
+        }
     }
 }
