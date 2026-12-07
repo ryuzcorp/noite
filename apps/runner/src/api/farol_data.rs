@@ -15,17 +15,16 @@
 //!   are never a project oracle. A missing row (or a row owned by another
 //!   project) reads as 404.
 //! - Every route takes an optional `?target=` naming a `deployment_target`
-//!   row of the project (absent = the production default). The check is
-//!   [`Access::allows`] with the resolved target id, so a grant scoped to a
-//!   preview target structurally cannot address production: the ids differ,
-//!   and a target grant must name its own target (absent or foreign reads
-//!   as 403). Cross-project rows read as 404, never as data from another
-//!   project.
+//!   row of the project (absent = the production default). Until per-target
+//!   fleet storage exists, preview targets serve the same backing bytes as
+//!   production — so data routes are production-only: any target-scoped
+//!   grant is refused, and a `?target=` naming a preview row is refused
+//!   too, both as 403 `preview_data_shared` instead of serving production
+//!   data under a preview name. Only a project- or instance-scoped data
+//!   grant addressing production (or its explicit target row) is served.
+//!   Cross-project rows read as 404, never as data from another project.
 //! - The backing store is the project's deployed storage (the same services
-//!   the `/v1` storage routes use — never `/v1` itself). Per-target fleet
-//!   storage does not exist yet, so two targets of one project serve the
-//!   same bytes; the target pin in the grant boundary and the audit row is
-//!   what keeps preview grants from ever naming production.
+//!   the `/v1` storage routes use — never `/v1` itself).
 //!
 //! Caps: row pages clamp to `1..=100`, raw queries to 100 rows plus a
 //! 256 KiB byte budget (`truncated` set when either cuts the tail), R2
@@ -371,10 +370,24 @@ async fn resolve_scope(
         Ok(None) => return Err(ApiError::not_found("project not found")),
         Err(e) => return Err(datastore(e)),
     };
+    // Production-only while storage is shared: a target-scoped grant cannot
+    // be proven production-only, and a preview target row serves the same
+    // backing bytes as production — so both are refused outright
+    // (`preview_data_shared`) instead of serving production data under a
+    // preview name. The target check runs after the scope gate and the
+    // project lookup, so denials stay ordered 403 before 404.
+    if matches!(access.resource, authority::Resource::Target { .. }) {
+        return Err(ApiError::preview_data_shared());
+    }
     let target_id = match target {
         None => None,
         Some(id) => match deployment_target::get_target(&state.pool, id).await {
-            Ok(Some(row)) if row.app_id == app.id => Some(row.id),
+            Ok(Some(row)) if row.app_id == app.id => {
+                if row.kind != deployment_target::TargetKind::Production {
+                    return Err(ApiError::preview_data_shared());
+                }
+                Some(row.id)
+            }
             Ok(_) => return Err(ApiError::not_found("target not found")),
             Err(e) => return Err(datastore(e)),
         },
@@ -1676,7 +1689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_grant_sees_every_target_but_no_sibling() {
+    async fn project_grant_reaches_production_only_but_no_sibling() {
         let (harness, app, production, preview) = harness_with_targets().await;
         let other = seed_app(&harness.state.pool, "other", 31010).await;
         let access = grant_access(
@@ -1688,13 +1701,34 @@ mod tests {
         )
         .await;
         let state = &harness.state;
-        // Production default and both named targets resolve.
-        for target in [None, Some(production.as_str()), Some(preview.as_str())] {
-            let resolved = resolve_scope(state, &access, &app.id, target, Scope::ProjectDataRead)
-                .await
-                .expect("project grant resolves");
-            assert_eq!(resolved.app.id, app.id);
-        }
+        // The production default resolves without a target pin; the explicit
+        // production row resolves pinned to it.
+        let resolved = resolve_scope(state, &access, &app.id, None, Scope::ProjectDataRead)
+            .await
+            .expect("project grant resolves production");
+        assert_eq!(resolved.app.id, app.id);
+        assert_eq!(resolved.target_id, None);
+        let resolved = resolve_scope(
+            state,
+            &access,
+            &app.id,
+            Some(production.as_str()),
+            Scope::ProjectDataRead,
+        )
+        .await
+        .expect("explicit production row resolves");
+        assert_eq!(resolved.target_id.as_deref(), Some(production.as_str()));
+        // A preview row is refused even for a production-capable grant: it
+        // would serve production bytes under a preview name.
+        let denied = resolve_scope(
+            state,
+            &access,
+            &app.id,
+            Some(preview.as_str()),
+            Scope::ProjectDataRead,
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
         // A sibling project is outside this grant's resource: 403, never a
         // scope oracle and never the sibling's data.
         let missing = resolve_scope(state, &access, &other.id, None, Scope::ProjectDataRead).await;
@@ -1717,7 +1751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn target_grant_cannot_reach_production() {
+    async fn target_grants_are_refused_while_storage_is_shared() {
         let (harness, app, production, preview) = harness_with_targets().await;
         let access = grant_access(
             &harness.state.pool,
@@ -1729,34 +1763,35 @@ mod tests {
         )
         .await;
         let state = &harness.state;
-        // Its own preview target resolves.
-        let resolved = resolve_scope(
+        // Even its own preview target is refused: the bytes it would serve
+        // are production's until per-target storage exists.
+        let denied = resolve_scope(
             state,
             &access,
             &app.id,
             Some(preview.as_str()),
             Scope::ProjectDataRead,
         )
-        .await
-        .expect("own target resolves");
-        assert_eq!(resolved.target_id.as_deref(), Some(preview.as_str()));
-        // The production default and the production row are both 403: a
-        // preview grant never inherits production data.
+        .await;
+        assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
+        // Writes are refused the same way.
+        let denied = resolve_scope(
+            state,
+            &access,
+            &app.id,
+            Some(preview.as_str()),
+            Scope::ProjectDataWrite,
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
+        // The production default and the production row never reach the
+        // sharing check: a target grant names neither, so the scope gate
+        // fires first with a plain 403.
         for target in [None, Some(production.as_str())] {
             let denied =
                 resolve_scope(state, &access, &app.id, target, Scope::ProjectDataRead).await;
             assert!(matches!(denied, Err(ApiError::Forbidden(_))));
         }
-        // Writes to production are refused the same way.
-        let denied = resolve_scope(
-            state,
-            &access,
-            &app.id,
-            Some(production.as_str()),
-            Scope::ProjectDataWrite,
-        )
-        .await;
-        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
         // … and naming another project is 403, not a scope oracle.
         let denied = resolve_scope(
             state,
@@ -1910,6 +1945,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_query_refuses_target_grants_while_storage_is_shared() {
+        let (harness, app, _production, preview) = harness_with_targets().await;
+        let access = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataRead],
+            authority::Resource::Target {
+                project_id: app.id.clone(),
+                target_id: preview.clone(),
+            },
+        )
+        .await;
+        // A read-only statement on a target grant is still refused: the
+        // bytes it would read are production's.
+        let denied = mcp::d1_query(
+            &harness.state,
+            &access,
+            mcp::D1QueryArgs {
+                project_id: app.id.clone(),
+                database: "DB".into(),
+                sql: "SELECT * FROM orders".into(),
+                target: Some(preview.clone()),
+                max_rows: None,
+            },
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
+        harness.finish().await;
+    }
+
+    #[test]
+    fn shared_storage_refusal_renders_its_own_code() {
+        let res = ApiError::preview_data_shared().into_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(res.into_body(), 1024);
+        let body = tokio_test_block_on(body).expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["code"], "preview_data_shared");
+        assert_eq!(
+            json["message"],
+            "preview targets share production storage; a production-scoped data grant is required"
+        );
+    }
+
+    #[tokio::test]
     async fn every_data_mutation_writes_its_audit_row() {
         let (harness, app, production, _preview) = harness_with_targets().await;
         let access = grant_access(
@@ -1961,7 +2040,7 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_lists_bindings_per_kind() {
-        let (harness, app, _production, preview) = harness_with_targets().await;
+        let (harness, app, production, preview) = harness_with_targets().await;
         let wrangler = serde_json::json!({
             "d1_databases": [{"database_name": "DB"}],
             "r2_buckets": [{"bucket_name": "files"}],
@@ -1976,28 +2055,28 @@ mod tests {
         let access = grant_access(
             &harness.state.pool,
             &[Scope::ProjectDataRead],
-            authority::Resource::Target {
+            authority::Resource::Project {
                 project_id: app.id.clone(),
-                target_id: preview.clone(),
             },
         )
         .await;
-        // A preview-target grant reads its own target's bindings …
-        let dbs = list_databases(&harness.state, &access, &app.id, Some(preview.as_str()))
+        // A project grant lists the production bindings …
+        let dbs = list_databases(&harness.state, &access, &app.id, None)
             .await
             .expect("databases");
         assert_eq!(dbs.databases, vec!["DB".to_string()]);
-        let buckets = r2_buckets(&harness.state, &access, &app.id, Some(preview.as_str()))
+        let buckets = r2_buckets(&harness.state, &access, &app.id, Some(production.as_str()))
             .await
             .expect("buckets");
         assert_eq!(buckets.buckets, vec!["files".to_string()]);
-        let classes = do_classes(&harness.state, &access, &app.id, Some(preview.as_str()))
+        let classes = do_classes(&harness.state, &access, &app.id, Some(production.as_str()))
             .await
             .expect("classes");
         assert_eq!(classes.classes, vec!["Counter".to_string()]);
-        // … but production without naming it stays 403.
-        let denied = list_databases(&harness.state, &access, &app.id, None).await;
-        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        // … but naming a preview row is refused: it would serve production
+        // bytes under a preview name.
+        let denied = list_databases(&harness.state, &access, &app.id, Some(preview.as_str())).await;
+        assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
         harness.finish().await;
     }
 }

@@ -213,6 +213,9 @@ fn call_error(error: ApiError) -> Value {
     let message = match error {
         ApiError::BadRequest(_) => "Invalid tool arguments",
         ApiError::Forbidden(_) => "Grant does not allow this operation",
+        ApiError::PreviewDataShared => {
+            "Preview targets share production storage; a production-scoped data grant is required"
+        }
         ApiError::NotFound(_) => "Resource not found",
         ApiError::Conflict(_) => "Operation conflicts with current state",
         ApiError::Internal(_) => "Runner could not read the resource",
