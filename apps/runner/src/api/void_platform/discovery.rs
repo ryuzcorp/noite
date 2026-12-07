@@ -69,6 +69,24 @@ pub fn request_origin(host: &str) -> String {
     }
 }
 
+/// Like [`request_origin`], but the `Host` header is never echoed raw: only
+/// a valid `host[:port]` shape (letters, digits, `.` `-` `:` and v6
+/// brackets) is accepted, so a crafted header cannot inject userinfo,
+/// paths, or credentials into `apiUrl` and the upload URLs. Anything else
+/// falls back to loopback, which fails closed on a real edge.
+pub fn sanitized_origin(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    if !valid {
+        return "http://localhost".to_string();
+    }
+    request_origin(host)
+}
+
 pub async fn discovery_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -77,7 +95,7 @@ pub async fn discovery_handler(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
-    let origin = request_origin(host);
+    let origin = sanitized_origin(host);
     let base_domain = state.config.base_domain.clone();
     (
         StatusCode::OK,

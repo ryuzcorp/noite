@@ -30,6 +30,7 @@ pub struct GrantMeta {
     pub scopes: Vec<Scope>,
     pub resource: Resource,
     pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
     pub created_at: String,
 }
 
@@ -39,6 +40,7 @@ type GrantRow = (
     String,
     String,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -55,6 +57,7 @@ fn meta_from_row(row: GrantRow) -> Option<GrantMeta> {
         project_id,
         target_id,
         expires_at,
+        revoked_at,
         created_at,
     ) = row;
     let resource = Resource::read(&resource_type, project_id, target_id)?;
@@ -65,6 +68,7 @@ fn meta_from_row(row: GrantRow) -> Option<GrantMeta> {
         scopes: parse_scopes(&scopes_json),
         resource,
         expires_at,
+        revoked_at,
         created_at,
     })
 }
@@ -110,10 +114,25 @@ where
             scopes: grant.scopes.clone(),
             resource: grant.resource.clone(),
             expires_at: grant.expires_at.clone(),
+            revoked_at: None,
             created_at: now,
         },
         bearer,
     ))
+}
+
+/// One grant row by id, without its digest. The Void token handlers load
+/// the target before revoking or renewing so a credential id can never
+/// address another principal's grant or another project's token.
+pub async fn get_grant(pool: &SqlitePool, id: &str) -> Result<Option<GrantMeta>, sqlx::Error> {
+    let row: Option<GrantRow> = sqlx::query_as(
+        "SELECT id, principal_id, label, scopes, resource_type, project_id, target_id, \
+         expires_at, revoked_at, created_at FROM grant WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(meta_from_row))
 }
 
 /// Revoke a grant: one atomic UPDATE. Returns whether a live grant was
@@ -140,14 +159,14 @@ pub async fn list_grants(
         match principal_id {
             Some(principal) => sqlx::query_as(
                 "SELECT id, principal_id, label, scopes, resource_type, project_id, target_id, \
-                 expires_at, created_at FROM grant WHERE principal_id = ? ORDER BY created_at DESC",
+                 expires_at, revoked_at, created_at FROM grant WHERE principal_id = ? ORDER BY created_at DESC",
             )
             .bind(principal)
             .fetch_all(pool)
             .await?,
             None => sqlx::query_as(
                 "SELECT id, principal_id, label, scopes, resource_type, project_id, target_id, \
-                 expires_at, created_at FROM grant ORDER BY created_at DESC",
+                 expires_at, revoked_at, created_at FROM grant ORDER BY created_at DESC",
             )
             .fetch_all(pool)
             .await?,

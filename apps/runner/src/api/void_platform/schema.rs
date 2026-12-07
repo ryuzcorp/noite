@@ -5,6 +5,17 @@ use sqlx::SqlitePool;
 
 /// Idempotent schema for the Void spike. Safe to run per request next to
 /// the guarded writers.
+/// `duplicate column name` is the expected already-migrated path for the
+/// additive `ALTER`s below; anything else is worth noise but not a failure.
+fn warn_unless_duplicate(e: sqlx::Error, column: &str) {
+    let msg = e.to_string();
+    if !msg.contains("duplicate column") {
+        tracing::warn!(%e, column, "void login migration failed");
+    }
+}
+
+/// Idempotent schema for the Void spike. Safe to run per request next to
+/// the guarded writers.
 pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // One browser-login attempt: the approval request the login page shows,
     // approved once by the operator, then exchanged once for a grant.
@@ -22,11 +33,36 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             target_id TEXT,
             approved INTEGER NOT NULL DEFAULT 0,
             consumed INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL DEFAULT '',
+            parent_grant_id TEXT,
+            grant_expires_at TEXT
         )",
     )
     .execute(pool)
     .await?;
+    // Additive hardening columns for installs created before them. Each
+    // `ALTER` runs once and is a no-op afterwards; the statements are
+    // inline literals so the SQL lint stays happy.
+    if let Err(e) =
+        sqlx::query("ALTER TABLE void_login ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await
+    {
+        warn_unless_duplicate(e, "expires_at");
+    }
+    if let Err(e) = sqlx::query("ALTER TABLE void_login ADD COLUMN parent_grant_id TEXT")
+        .execute(pool)
+        .await
+    {
+        warn_unless_duplicate(e, "parent_grant_id");
+    }
+    if let Err(e) = sqlx::query("ALTER TABLE void_login ADD COLUMN grant_expires_at TEXT")
+        .execute(pool)
+        .await
+    {
+        warn_unless_duplicate(e, "grant_expires_at");
+    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS void_upload (
             token_digest TEXT PRIMARY KEY,

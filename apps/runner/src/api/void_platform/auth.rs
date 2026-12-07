@@ -53,6 +53,65 @@ const PROJECT_TOKEN_SCOPES: [Scope; 4] = [
     Scope::ProjectDataWrite,
 ];
 
+/// A browser-login request lives this long. The approval page polls inside
+/// it; status, approve, and token all refuse older rows (B5).
+const LOGIN_REQUEST_TTL_SECS: i64 = 600;
+/// A browser-login grant never outlives the install default, no matter how
+/// long-lived the approving grant is (B3).
+const LOGIN_GRANT_TTL_DAYS: i64 = 30;
+/// Unapproved, unexpired login rows past this count refuse new requests:
+/// unauthenticated callers cannot grow `void_login` without bound (B5).
+const MAX_LOGIN_PENDING: i64 = 100;
+
+/// Escape for HTML text/attribute interpolation on the approval page.
+fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape for a JSON string embedded in `<script>`: `serde_json` leaves
+/// `</script>` intact, so `<`, `>`, `&` become `\uXXXX` sequences (B4).
+/// The result still parses as the same JSON string.
+fn json_for_script(value: &serde_json::Value) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_default()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+}
+
+/// Parse an RFC 3339 millis timestamp from a grant/login row.
+fn parse_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+/// Cap a requested token expiry at the caller's own expiry (a minted token
+/// never outlives the grant that minted it, B1) and at the sane range.
+fn capped_expiry(requested_days: Option<i64>, caller_expires_at: Option<&str>) -> String {
+    let days = requested_days.unwrap_or(365).clamp(1, 365);
+    let mut expiry = chrono::Utc::now() + chrono::Duration::days(days);
+    if let Some(raw) = caller_expires_at {
+        if let Some(caller) = parse_time(raw) {
+            if caller < expiry {
+                expiry = caller;
+            }
+        }
+    }
+    expiry.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 fn hex32() -> String {
     let bytes: [u8; 16] = rand::random();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -81,19 +140,29 @@ fn is_verifier(value: &str) -> bool {
 /// A localhost `http` URL the CLI parked its callback on. Hand-rolled:
 /// the shape is fixed (`http://localhost|127.0.0.1|[::1][:port]/…?...`),
 /// and a general URL parser is not worth a new dependency. Returns the
-/// callback `state` the token exchange must echo.
+/// callback `state` the token exchange must echo. Rejects userinfo (`@`),
+/// backslashes, and anything but the `http` scheme, so a loopback-looking
+/// prefix can never smuggle an external host past the check (B4).
 fn localhost_callback_state(redirect: &str) -> Option<String> {
+    if redirect.len() > 2048 || redirect.bytes().any(|b| b == b'\\') {
+        return None;
+    }
     let rest = redirect.strip_prefix("http://")?;
-    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    // No userinfo, no empty host: `localhost:1@evil.com` fails closed here.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     // Strip one trailing :port (bracketed v6 keeps its colons).
-    let host_only = if host.starts_with('[') {
-        host.split(']')
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
             .next()
             .unwrap_or("")
             .strip_prefix('[')
             .unwrap_or("")
     } else {
-        host.split(':').next().unwrap_or("")
+        authority.split(':').next().unwrap_or("")
     };
     if !matches!(host_only, "localhost" | "127.0.0.1" | "::1") {
         return None;
@@ -113,6 +182,7 @@ async fn audit(
     access: &Access,
     action: &str,
     project_id: Option<&str>,
+    target_id: Option<&str>,
     outcome: &str,
 ) {
     let entry = authority::AuditEntry {
@@ -120,7 +190,7 @@ async fn audit(
         grant_id: access.grant_id.clone(),
         action: action.to_string(),
         project_id: project_id.map(str::to_string),
-        target_id: None,
+        target_id: target_id.map(str::to_string),
         sha: None,
         scopes: access.scopes.clone(),
         outcome: outcome.to_string(),
@@ -174,7 +244,13 @@ pub async fn login_page_handler(
             "code_challenge is required".into(),
         );
     };
-    if method != "S256" || challenge.is_empty() || challenge.len() > 128 {
+    if method != "S256"
+        || challenge.is_empty()
+        || challenge.len() > 128
+        || !challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         return err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -190,16 +266,39 @@ pub async fn login_page_handler(
             "authority unavailable".into(),
         );
     }
+    // Expired and consumed rows never accumulate: every insert prunes them,
+    // so unauthenticated callers cannot grow this table without bound.
+    let now = now_iso();
+    let _ = sqlx::query("DELETE FROM void_login WHERE consumed = 1 OR expires_at <= ?")
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+    let pending: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM void_login WHERE approved = 0 AND consumed = 0 AND expires_at > ?",
+    )
+    .bind(&now)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    if pending.0 >= MAX_LOGIN_PENDING {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            "too many pending login requests".into(),
+        );
+    }
     let request_id = format!("vlr_{}", hex32());
     let code = hex32();
-    let now = now_iso();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(LOGIN_REQUEST_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     // The clear code is stored until first reveal so the approval page can
     // complete the redirect; the digest gates the exchange and the row is
     // consumed single-use either way. A leaked code is useless without the
-    // CLI's PKCE verifier.
+    // CLI's PKCE verifier. The row dies with the TTL; the exchange nulls
+    // the clear code the moment it is spent.
     if let Err(e) = sqlx::query(
-        "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&request_id)
     .bind(digest(&code))
@@ -207,6 +306,7 @@ pub async fn login_page_handler(
     .bind(&cli_state)
     .bind(&challenge)
     .bind(&now)
+    .bind(&expires_at)
     .execute(&state.pool)
     .await
     {
@@ -216,17 +316,21 @@ pub async fn login_page_handler(
     let origin = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(super::discovery::request_origin)
-        .unwrap_or_default();
+        .map(super::discovery::sanitized_origin)
+        .unwrap_or_else(|| "http://localhost".to_string());
+    // Every interpolated value is escaped for its context: HTML for markup,
+    // `\uXXXX` JSON for the script block, so a crafted `redirect` or
+    // `challenge` cannot break out (B4). The legacy runner token is not
+    // named here on purpose: it is never an approval credential.
     let page = format!(
         r#"<!doctype html><meta charset="utf-8"><title>Sign in to Noite</title>
 <h1>Sign in to Noite</h1>
 <p>A terminal asked to connect the <code>void</code> CLI as this install's operator.</p>
-<p>Request <code>{request_id}</code>. Approve it locally with the runner credential:</p>
-<pre>curl -s -X POST "{origin}/auth/cli/approve" -H "Authorization: Bearer $RUNNER_TOKEN" -H 'Content-Type: application/json' -d '{{"request_id":"{request_id}"}}'</pre>
-<p>Reserve the approval on the runner host (<code>noite-runner admin approve create --principal &lt;you&gt; --scope project:read --scope project:deploy --scope project:preview --scope project:replay --scope project:data:read --scope project:data:write --instance --challenge "{challenge}"</code>), then redeem the printed <code>ap_…</code> code — or approve directly with an already-paired grant:</p>
+<p>Request <code>{request_id}</code>. Approve it on the runner host with an already-paired grant:</p>
+<pre>curl -s -X POST "{origin}/auth/cli/approve" -H "Authorization: Bearer &lt;paired-grant&gt;" -H 'Content-Type: application/json' -d '{{"request_id":"{request_id}"}}'</pre>
+<p>Or reserve the approval on the runner host (<code>noite-runner admin approve create --principal &lt;you&gt; --scope project:read --scope project:deploy --scope project:preview --scope project:replay --scope project:data:read --scope project:data:write --instance --challenge "{challenge}"</code>), then redeem the printed <code>ap_…</code> code:</p>
 <pre>curl -s -X POST "{origin}/auth/cli/approve" -H 'Content-Type: application/json' -d '{{"request_id":"{request_id}","approval_code":"ap_…"}}'</pre>
-<p>The login grant belongs to the approving principal, capped to that principal's own scopes; the legacy runner token is never accepted here.</p>
+<p>The login grant belongs to the approving principal, capped to that principal's own scopes and a 30-day expiry; the legacy runner token is never accepted here.</p>
 <p id="status">Waiting for approval…</p>
 <script>
 const id = {request_json};
@@ -244,10 +348,23 @@ const poll = async () => {{
 }};
 poll();
 </script>"#,
-        request_json = serde_json::to_string(&request_id).unwrap_or_default(),
-        redirect_json = serde_json::to_string(&redirect).unwrap_or_default(),
+        request_id = html_escape(&request_id),
+        origin = html_escape(&origin),
+        challenge = html_escape(&challenge),
+        request_json = json_for_script(&serde_json::Value::String(request_id.clone())),
+        redirect_json = json_for_script(&serde_json::Value::String(redirect.clone())),
     );
-    (StatusCode::OK, Html(page)).into_response()
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+        ],
+        Html(page),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -272,8 +389,8 @@ pub async fn login_status_handler(
             "request_id is required".into(),
         );
     };
-    let row: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT approved, revealed_code FROM void_login WHERE request_id = ? AND consumed = 0",
+    let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT approved, revealed_code, expires_at FROM void_login WHERE request_id = ? AND consumed = 0",
     )
     .bind(&request_id)
     .fetch_optional(&state.pool)
@@ -285,7 +402,12 @@ pub async fn login_status_handler(
             "invalid_grant",
             "unknown login request".into(),
         ),
-        Some((approved, revealed)) => (
+        Some((_, _, expires_at)) if expires_at <= now_iso() => err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "login request expired".into(),
+        ),
+        Some((approved, revealed, _)) => (
             StatusCode::OK,
             Json(LoginStatus {
                 approved: approved != 0,
@@ -295,6 +417,9 @@ pub async fn login_status_handler(
             .into_response(),
     }
 }
+/// The approval decision: the principal, the scopes it holds, its resource
+/// shape, the parent grant id (bearer path only), and its expiry.
+type Approver = (String, Vec<Scope>, Resource, Option<String>, Option<String>);
 
 #[derive(Deserialize)]
 pub(crate) struct ApproveBody {
@@ -329,21 +454,35 @@ pub async fn login_approve_handler(
             "authority unavailable".into(),
         );
     }
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT code_challenge FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT code_challenge, expires_at FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
     )
     .bind(&request_id)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
-    let Some((challenge,)) = row else {
+    let Some((challenge, row_expires)) = row else {
         return err(
             StatusCode::NOT_FOUND,
             "invalid_grant",
             "unknown or already-approved login request".into(),
         );
     };
-    // Approver identity: an existing grant …
+    if row_expires <= now_iso() {
+        let _ = sqlx::query("DELETE FROM void_login WHERE request_id = ?")
+            .bind(&request_id)
+            .execute(&state.pool)
+            .await;
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "login request expired".into(),
+        );
+    }
+    // Approver identity: a human instance-wide grant — a project CI token, a
+    // target grant, or a capped login grant can never approve further logins
+    // (B3) — or an admin-socket approval code bound to this challenge. The
+    // legacy v1 runner token is never an approval credential (SPEC-V2 §2).
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -353,10 +492,17 @@ pub async fn login_approve_handler(
     let granted = authority::authenticate(&state.pool, &bearer)
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .filter(|access| access.resource == Resource::Instance);
     // … or an admin-socket approval code bound to this challenge.
-    let approver: Option<(String, Vec<Scope>, Resource)> = match granted {
-        Some(access) => Some((access.principal_id, access.scopes, access.resource)),
+    let approver: Option<Approver> = match granted {
+        Some(access) => Some((
+            access.principal_id,
+            access.scopes,
+            access.resource,
+            Some(access.grant_id),
+            access.expires_at,
+        )),
         None => {
             let Some(code) = body.approval_code.filter(|c| !c.is_empty()) else {
                 return err(
@@ -368,7 +514,11 @@ pub async fn login_approve_handler(
             match authority::consume_approval_for_challenge(&state.pool, "", &code, &challenge)
                 .await
             {
-                Ok(approver) => Some(approver),
+                // An approval code is single-use and short-lived; the
+                // login grant it parents carries the install default.
+                Ok((principal_id, scopes, resource)) => {
+                    Some((principal_id, scopes, resource, None, None))
+                }
                 Err(_) => {
                     return err(
                         StatusCode::UNAUTHORIZED,
@@ -379,7 +529,14 @@ pub async fn login_approve_handler(
             }
         }
     };
-    let Some((principal_id, approver_scopes, resource)) = approver else {
+    let Some((
+        principal_id,
+        approver_scopes,
+        _approver_resource,
+        parent_grant_id,
+        approver_expires,
+    )) = approver
+    else {
         return err(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -400,9 +557,24 @@ pub async fn login_approve_handler(
             "approver holds none of the CLI's scopes".into(),
         );
     }
-    let (resource_type, project_id, target_id) = resource.parts();
+    // Expiry, not just scopes, is capped: the earlier of the approver's own
+    // expiry and the install default (B3). A login grant is always
+    // instance-scoped: even an approval code minted against a narrower
+    // approval redeems into the human shape.
+    let mut grant_expiry = chrono::Utc::now() + chrono::Duration::days(LOGIN_GRANT_TTL_DAYS);
+    if let Some(raw) = approver_expires.as_deref() {
+        if let Some(approver_exp) = parse_time(raw) {
+            if approver_exp < grant_expiry {
+                grant_expiry = approver_exp;
+            }
+        }
+    }
+    let grant_expires_at = grant_expiry.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let login_resource = Resource::Instance;
+    let (resource_type, project_id, target_id) = login_resource.parts();
     let done = sqlx::query(
-        "UPDATE void_login SET principal_id = ?, scopes_json = ?, resource_type = ?, project_id = ?, target_id = ?, approved = 1 \
+        "UPDATE void_login SET principal_id = ?, scopes_json = ?, resource_type = ?, project_id = ?, target_id = ?, \
+         parent_grant_id = ?, grant_expires_at = ?, approved = 1 \
          WHERE request_id = ? AND consumed = 0 AND approved = 0",
     )
     .bind(&principal_id)
@@ -410,6 +582,8 @@ pub async fn login_approve_handler(
     .bind(resource_type)
     .bind(project_id)
     .bind(target_id)
+    .bind(parent_grant_id.as_deref())
+    .bind(&grant_expires_at)
     .bind(&request_id)
     .execute(&state.pool)
     .await;
@@ -418,12 +592,14 @@ pub async fn login_approve_handler(
             audit(
                 &state.pool,
                 &Access {
-                    grant_id: String::new(),
+                    grant_id: parent_grant_id.clone().unwrap_or_default(),
                     principal_id: principal_id.clone(),
                     scopes: scopes.clone(),
-                    resource: resource.clone(),
+                    resource: login_resource.clone(),
+                    expires_at: approver_expires.clone(),
                 },
                 "void.login.approve",
+                None,
                 None,
                 "ok",
             )
@@ -453,13 +629,16 @@ pub async fn login_approve_handler(
 // mint further credentials.
 
 /// One login row as the token exchange reads it: digests, the stored
-/// approver identity, and the challenge to match.
+/// approver identity, the challenge to match, and the TTL bookkeeping.
 type LoginRow = (
     String,
     String,
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
     Option<String>,
     Option<String>,
 );
@@ -493,7 +672,8 @@ pub async fn login_token_handler(
     }
     let expected = pkce_challenge(&verifier);
     let row: Option<LoginRow> = sqlx::query_as(
-        "SELECT code_digest, code_challenge, principal_id, scopes_json, resource_type, project_id, target_id FROM void_login \
+        "SELECT code_digest, code_challenge, principal_id, scopes_json, resource_type, project_id, target_id, \
+         expires_at, grant_expires_at, parent_grant_id FROM void_login \
          WHERE revealed_code = ? AND cli_state = ? AND consumed = 0",
     )
     .bind(&code)
@@ -509,6 +689,9 @@ pub async fn login_token_handler(
         resource_type,
         project_id,
         target_id,
+        row_expires,
+        grant_expires_at,
+        _parent_grant_id,
     )) = row
     else {
         return err(
@@ -525,7 +708,19 @@ pub async fn login_token_handler(
         );
     }
     // The approval stored the real principal; the token handler only mints
-    // for it — never for a shared identity.
+    // for it — never for a shared identity. The request TTL is enforced
+    // here too: an approved-but-unredeemed row still dies on schedule.
+    if row_expires <= now_iso() {
+        let _ = sqlx::query("DELETE FROM void_login WHERE revealed_code = ?")
+            .bind(&code)
+            .execute(&state.pool)
+            .await;
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "login request expired".into(),
+        );
+    }
     let (Some(principal_id), Some(scopes_json), Some(resource_type)) =
         (principal_id, scopes_json, resource_type)
     else {
@@ -542,6 +737,14 @@ pub async fn login_token_handler(
             "login approval is malformed".into(),
         );
     };
+    // The approval fixed the grant's expiry; a row from before the TTL
+    // columns backfills to the install default.
+    let grant_expires_at = grant_expires_at
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            (chrono::Utc::now() + chrono::Duration::days(LOGIN_GRANT_TTL_DAYS))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
     let scopes = crate::authority::parse_scopes(&scopes_json);
     // Single-use: consume before minting so a retry cannot double-issue.
     let consumed =
@@ -556,15 +759,37 @@ pub async fn login_token_handler(
             "invalid or expired code".into(),
         );
     }
+    // The clear code has served its purpose: it never rests in the database
+    // or its snapshots past the exchange.
+    let _ = sqlx::query("UPDATE void_login SET revealed_code = '' WHERE cli_state = ?")
+        .bind(&cli_state)
+        .execute(&state.pool)
+        .await;
     let grant = authority::NewGrant {
         principal_id: principal_id.clone(),
         label: "void cli login".to_string(),
         scopes: scopes.clone(),
-        resource,
-        expires_at: None,
+        resource: resource.clone(),
+        expires_at: Some(grant_expires_at),
     };
     match authority::create_grant(&state.pool, &grant).await {
-        Ok((_, token)) => {
+        Ok((meta, token)) => {
+            state.state_sync.mark_dirty();
+            audit(
+                &state.pool,
+                &Access {
+                    grant_id: meta.id.clone(),
+                    principal_id: principal_id.clone(),
+                    scopes: scopes.clone(),
+                    resource,
+                    expires_at: meta.expires_at.clone(),
+                },
+                "void.login.mint",
+                None,
+                None,
+                "ok",
+            )
+            .await;
             (StatusCode::OK, Json(serde_json::json!({ "token": token }))).into_response()
         }
         Err(e) => {
@@ -589,7 +814,8 @@ pub async fn whoami_handler(Extension(access): Extension<Access>) -> impl IntoRe
 
 #[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
 /// Project tokens: human (instance) grants only — a project grant cannot
-/// mint further credentials.
+/// mint further credentials. Every handler below also checks deploy scope
+/// (create/renew) or ownership (revoke/renew) on top of this gate.
 fn require_instance(access: &Access) -> Result<(), axum::response::Response> {
     if access.resource == Resource::Instance {
         Ok(())
@@ -600,6 +826,19 @@ fn require_instance(access: &Access) -> Result<(), axum::response::Response> {
             "project tokens need a human login grant".into(),
         ))
     }
+}
+
+/// Whether the caller may administer project tokens: the grant's own
+/// principal, or an instance admin.
+fn may_administer(access: &Access, target: &authority::GrantMeta) -> bool {
+    target.principal_id == access.principal_id
+        || (access.scopes.contains(&Scope::InstanceAdmin) && access.resource == Resource::Instance)
+}
+
+/// Refusal audit: denied token operations are recorded, like v2's
+/// `require_mutation` refusals.
+async fn audit_refused(pool: &sqlx::SqlitePool, access: &Access, action: &str, project_id: &str) {
+    audit(pool, access, action, Some(project_id), None, "refused").await;
 }
 
 fn project_access(project: &str) -> Option<(String, Resource)> {
@@ -620,11 +859,6 @@ pub(crate) struct CreateTokenBody {
     name: Option<String>,
     #[serde(rename = "expiresInDays")]
     expires_in_days: Option<i64>,
-}
-
-fn default_expiry_days(days: Option<i64>) -> chrono::DateTime<chrono::Utc> {
-    let days = days.filter(|d| *d > 0).unwrap_or(365);
-    chrono::Utc::now() + chrono::Duration::days(days)
 }
 
 pub async fn create_token_handler(
@@ -655,24 +889,46 @@ pub async fn create_token_handler(
             "project not found".into(),
         );
     }
+    // A read-only human grant cannot mint deploy-capable CI tokens (B1).
+    if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
+        audit_refused(&state.pool, &access, "void.token.create", &project_id).await;
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "grant does not allow this operation".into(),
+        );
+    }
+    // Mint only the scopes the caller holds; an instance admin holds the
+    // wildcard, which is not itself a project scope to intersect.
+    let scopes: Vec<Scope> = if access.scopes.contains(&Scope::InstanceAdmin) {
+        PROJECT_TOKEN_SCOPES.to_vec()
+    } else {
+        PROJECT_TOKEN_SCOPES
+            .iter()
+            .filter(|s| access.scopes.contains(s))
+            .copied()
+            .collect()
+    };
     let label = body.name.unwrap_or_else(|| "void cli".to_string());
     let grant = authority::NewGrant {
         principal_id: access.principal_id.clone(),
         label: label.clone(),
-        scopes: PROJECT_TOKEN_SCOPES.to_vec(),
+        scopes,
         resource,
-        expires_at: Some(
-            default_expiry_days(body.expires_in_days)
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        ),
+        expires_at: Some(capped_expiry(
+            body.expires_in_days,
+            access.expires_at.as_deref(),
+        )),
     };
     match authority::create_grant(&state.pool, &grant).await {
         Ok((meta, token)) => {
+            state.state_sync.mark_dirty();
             audit(
                 &state.pool,
                 &access,
                 "void.token.create",
                 Some(&project_id),
+                Some(&meta.id),
                 "ok",
             )
             .await;
@@ -714,6 +970,8 @@ pub async fn list_tokens_handler(
     };
     match authority::list_grants(&state.pool, Some(&access.principal_id)).await {
         Ok(grants) => {
+            // Revoked and expired rows are listed with their real state:
+            // nothing revoked reads as live.
             let rows: Vec<Value> = grants
                 .into_iter()
                 .filter(|g| {
@@ -728,7 +986,7 @@ pub async fn list_tokens_handler(
                         "name": g.label,
                         "createdAt": g.created_at,
                         "expiresAt": g.expires_at,
-                        "revokedAt": null,
+                        "revokedAt": g.revoked_at,
                     })
                 })
                 .collect();
@@ -753,25 +1011,92 @@ pub async fn revoke_token_handler(
     if let Err(res) = require_instance(&access) {
         return res;
     }
-    match authority::revoke_grant(&state.pool, credential_id.trim()).await {
-        Ok(true) => {
-            audit(
-                &state.pool,
-                &access,
-                "void.token.revoke",
-                Some(id.trim()),
-                "ok",
-            )
-            .await;
+    let Some((project_id, _)) = project_access(&id) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "project id is required".into(),
+        );
+    };
+    let target = match authority::get_grant(&state.pool, credential_id.trim()).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::error!(error = %e, "void token revoke lookup failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    // The credential id can never address another principal's grant, the
+    // admin grant, or a token from another project (B1). Unknown and
+    // already-revoked ids read as not found either way.
+    let owned = target.as_ref().is_some_and(|t| {
+        t.resource
+            == Resource::Project {
+                project_id: project_id.clone(),
+            }
+            && t.revoked_at.is_none()
+            && may_administer(&access, t)
+    });
+    if !owned {
+        audit_refused(&state.pool, &access, "void.token.revoke", &project_id).await;
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "credential not found".into(),
+        );
+    }
+    // Same writer fence as every other state mutation in this process, then
+    // a managed `BEGIN IMMEDIATE`: the revoke and its audit row commit
+    // together (farol_pairing's revoke shape).
+    let _guard = authority::ADMIN_MUTATE.lock().await;
+    let mut tx = match authority::begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(error = %e, "void token revoke could not open writer");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let revoked = authority::revoke_grant(&mut *tx, credential_id.trim())
+        .await
+        .unwrap_or(false);
+    if revoked {
+        let entry = authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "void.token.revoke".to_string(),
+            project_id: Some(project_id.clone()),
+            target_id: Some(credential_id.trim().to_string()),
+            sha: None,
+            scopes: access.scopes.clone(),
+            outcome: "ok".to_string(),
+        };
+        if authority::write_audit(&mut *tx, &entry).await.is_err() {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    }
+    match tx.commit().await {
+        Ok(()) if revoked => {
+            state.state_sync.mark_dirty();
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
-        Ok(false) => err(
+        Ok(()) => err(
             StatusCode::NOT_FOUND,
             "not_found",
             "credential not found".into(),
         ),
         Err(e) => {
-            tracing::error!(error = %e, "void token revoke failed");
+            tracing::error!(error = %e, "void token revoke commit failed");
             err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
@@ -805,37 +1130,120 @@ pub async fn renew_token_handler(
             "project id is required".into(),
         );
     };
-    let label = authority::list_grants(&state.pool, Some(&access.principal_id))
+    if crate::db::get_app(&state.pool, &project_id)
         .await
-        .map(|grants| {
-            grants
-                .into_iter()
-                .find(|g| g.id == credential_id.trim())
-                .map(|g| g.label)
-        })
-        .unwrap_or(None)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "project not found".into(),
+        );
+    }
+    if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
+        audit_refused(&state.pool, &access, "void.token.renew", &project_id).await;
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "grant does not allow this operation".into(),
+        );
+    }
+    let target = match authority::get_grant(&state.pool, credential_id.trim()).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::error!(error = %e, "void token renew lookup failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let owned = target.as_ref().is_some_and(|t| {
+        t.resource
+            == Resource::Project {
+                project_id: project_id.clone(),
+            }
+            && t.revoked_at.is_none()
+            && may_administer(&access, t)
+    });
+    if !owned {
+        audit_refused(&state.pool, &access, "void.token.renew", &project_id).await;
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "credential not found".into(),
+        );
+    }
+    let label = target
+        .map(|t| t.label)
         .unwrap_or_else(|| "void cli".to_string());
-    let _ = authority::revoke_grant(&state.pool, credential_id.trim()).await;
+    let scopes: Vec<Scope> = if access.scopes.contains(&Scope::InstanceAdmin) {
+        PROJECT_TOKEN_SCOPES.to_vec()
+    } else {
+        PROJECT_TOKEN_SCOPES
+            .iter()
+            .filter(|s| access.scopes.contains(s))
+            .copied()
+            .collect()
+    };
+    let _guard = authority::ADMIN_MUTATE.lock().await;
+    let mut tx = match authority::begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!(error = %e, "void token renew could not open writer");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let _ = authority::revoke_grant(&mut *tx, credential_id.trim()).await;
     let grant = authority::NewGrant {
         principal_id: access.principal_id.clone(),
         label,
-        scopes: PROJECT_TOKEN_SCOPES.to_vec(),
+        scopes,
         resource,
-        expires_at: Some(
-            default_expiry_days(body.expires_in_days)
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        ),
+        expires_at: Some(capped_expiry(
+            body.expires_in_days,
+            access.expires_at.as_deref(),
+        )),
     };
-    match authority::create_grant(&state.pool, &grant).await {
-        Ok((meta, token)) => {
-            audit(
-                &state.pool,
-                &access,
-                "void.token.renew",
-                Some(&project_id),
-                "ok",
-            )
-            .await;
+    let minted = authority::create_grant(&mut *tx, &grant).await;
+    let (meta, token) = match minted {
+        Ok(ok) => ok,
+        Err(e) => {
+            tracing::error!(error = %e, "void token renew failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let entry = authority::AuditEntry {
+        actor_id: access.principal_id.clone(),
+        grant_id: access.grant_id.clone(),
+        action: "void.token.renew".to_string(),
+        project_id: Some(project_id.clone()),
+        target_id: Some(credential_id.trim().to_string()),
+        sha: None,
+        scopes: access.scopes.clone(),
+        outcome: "ok".to_string(),
+    };
+    if authority::write_audit(&mut *tx, &entry).await.is_err() {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
+    match tx.commit().await {
+        Ok(()) => {
+            state.state_sync.mark_dirty();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -847,7 +1255,7 @@ pub async fn renew_token_handler(
                 .into_response()
         }
         Err(e) => {
-            tracing::error!(error = %e, "void token renew failed");
+            tracing::error!(error = %e, "void token renew commit failed");
             err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",

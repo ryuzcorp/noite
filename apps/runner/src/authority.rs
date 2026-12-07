@@ -23,7 +23,7 @@ pub use approve::{consume_approval, consume_approval_for_challenge, ConsumeError
 #[cfg(test)]
 pub use approve::{create_approval, NewApproval};
 pub use audit::{write_audit, AuditEntry};
-pub use grants::{create_grant, list_grants, revoke_grant, GrantMeta, NewGrant};
+pub use grants::{create_grant, get_grant, list_grants, revoke_grant, GrantMeta, NewGrant};
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -141,13 +141,17 @@ impl Resource {
 }
 
 /// What an authenticated bearer may do: the grant's scopes plus its
-/// resource restriction. Built only by [`authenticate`].
+/// resource restriction, plus the grant's own expiry (so a mint capped at
+/// "the caller's expiry" can read it without a second lookup). Built only
+/// by [`authenticate`].
 #[derive(Debug, Clone)]
 pub struct Access {
     pub grant_id: String,
     pub principal_id: String,
     pub scopes: Vec<Scope>,
     pub resource: Resource,
+    /// The granting row's `expires_at` (`None` = never expires).
+    pub expires_at: Option<String>,
 }
 
 impl Access {
@@ -236,6 +240,7 @@ type StoredGrant = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 /// Authenticate one bearer against runner.sqlite, synchronously: unknown,
@@ -250,7 +255,7 @@ pub async fn authenticate(pool: &SqlitePool, bearer: &str) -> Result<Option<Acce
     let digest = bearer_digest(token);
     let now = now_iso();
     let row: Option<StoredGrant> = sqlx::query_as(
-        "SELECT g.id, g.principal_id, g.scopes, g.resource_type, g.project_id, g.target_id \
+        "SELECT g.id, g.principal_id, g.scopes, g.resource_type, g.project_id, g.target_id, g.expires_at \
              FROM grant g JOIN principal p ON p.id = g.principal_id \
              WHERE g.token_digest = ? AND g.revoked_at IS NULL \
              AND (g.expires_at IS NULL OR g.expires_at > ?) AND p.disabled_at IS NULL",
@@ -259,7 +264,9 @@ pub async fn authenticate(pool: &SqlitePool, bearer: &str) -> Result<Option<Acce
     .bind(&now)
     .fetch_optional(pool)
     .await?;
-    let Some((id, principal_id, scopes_json, resource_type, project_id, target_id)) = row else {
+    let Some((id, principal_id, scopes_json, resource_type, project_id, target_id, expires_at)) =
+        row
+    else {
         return Ok(None);
     };
     let resource = Resource::read(&resource_type, project_id, target_id);
@@ -272,6 +279,7 @@ pub async fn authenticate(pool: &SqlitePool, bearer: &str) -> Result<Option<Acce
         principal_id,
         scopes: parse_scopes(&scopes_json),
         resource,
+        expires_at,
     }))
 }
 
