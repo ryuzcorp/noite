@@ -210,6 +210,7 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
     let mut deferred_edge = Vec::new();
     for key in [
         "revalidate",
+        "revalidateQueryAllowlist",
         "pathRevalidate",
         "pages",
         "prerender",
@@ -222,6 +223,31 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
     ] {
         if obj.contains_key(key) {
             deferred_edge.push(key.to_string());
+        }
+    }
+
+    // `limits.cpuMs` is the only limit Cello honours (`limits.cpu_ms`,
+    // whole milliseconds, 1..=300000 — the workerd 5-minute ceiling; see
+    // cello/docs/reference/cloudflare-compat.md). Anything else in
+    // `limits` would die at activation, so refuse it here, loudly.
+    if let Some(limits) = obj.get("limits") {
+        let limits_obj = limits.as_object().ok_or_else(|| {
+            Refusal::Malformed("invalid manifest shape: limits must be an object".into())
+        })?;
+        for key in limits_obj.keys() {
+            if key != "cpuMs" {
+                return Err(Refusal::Malformed(format!(
+                    "manifest limits.{key} is not supported on this platform"
+                )));
+            }
+        }
+        if let Some(cpu_ms) = limits_obj.get("cpuMs") {
+            let valid = cpu_ms.as_u64().is_some_and(|n| (1..=300_000).contains(&n));
+            if !valid {
+                return Err(Refusal::Malformed(
+                    "invalid manifest shape: limits.cpuMs must be whole milliseconds from 1 to 300000".into(),
+                ));
+            }
         }
     }
 
@@ -452,6 +478,15 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
     if !vars.is_empty() {
         config.insert("vars".into(), Value::Object(vars));
     }
+    // Validated above: the only key that can be present is `cpuMs`, in
+    // Cello's 1..=300000 range. Absent `limits` means Cello's default.
+    if let Some(cpu_ms) = manifest
+        .get("limits")
+        .and_then(|limits| limits.get("cpuMs"))
+        .and_then(Value::as_u64)
+    {
+        config.insert("limits".into(), serde_json::json!({ "cpu_ms": cpu_ms }));
+    }
     Value::Object(config)
 }
 
@@ -610,5 +645,61 @@ mod tests {
         let second = validate_manifest(&minimal(7)).unwrap().artifact_digest;
         assert_eq!(first, second);
         assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn revalidate_query_allowlist_is_deferred_not_dropped() {
+        let validated = validate_manifest(&json!({
+            "version": 7,
+            "bindings": {},
+            "revalidate": 60,
+            "revalidateQueryAllowlist": ["page"],
+        }))
+        .unwrap();
+        assert!(validated.deferred_edge.contains(&"revalidate".to_string()));
+        assert!(validated
+            .deferred_edge
+            .contains(&"revalidateQueryAllowlist".to_string()));
+    }
+
+    #[test]
+    fn cpu_ms_validates_and_translates() {
+        let validated = validate_manifest(&json!({
+            "version": 7,
+            "bindings": {},
+            "limits": { "cpuMs": 10_000 },
+        }))
+        .unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(config.get("limits"), Some(&json!({ "cpu_ms": 10_000 })));
+        // Absent limits means Cello's default: no key emitted.
+        let plain = cello_config(
+            "my-app",
+            &validate_manifest(&minimal(7)).unwrap(),
+            "index.js",
+        );
+        assert!(plain.get("limits").is_none());
+    }
+
+    #[test]
+    fn cpu_ms_out_of_range_or_unknown_keys_refused() {
+        for limits in [
+            json!({ "cpuMs": 0 }),
+            json!({ "cpuMs": 300_001 }),
+            json!({ "cpuMs": "lots" }),
+            json!({ "memoryMb": 128 }),
+        ] {
+            let err = validate_manifest(&json!({
+                "version": 7,
+                "bindings": {},
+                "limits": limits,
+            }))
+            .unwrap_err();
+            assert_eq!(
+                err.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{limits}"
+            );
+        }
     }
 }

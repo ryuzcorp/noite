@@ -284,6 +284,34 @@ log "9. project token + CI path (fresh home, env credentials)"
   (cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -2)
 )
 
+### slice A — refusal surface + small manifest fixes
+# Every unsupported stock-CLI command must print a clean sentence, never a
+# raw 404. Runs logged in with the project linked (steps 2/5), before logout.
+log "9a. refusal surface (stock CLI, clean sentences)"
+(cd "$WORK/$APP" && "$VOID_BIN" domain list 2>&1 | grep -q "does not support custom domains") \
+  && echo "domain list: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" project team list 2>&1 | grep -q "project token") \
+  && echo "team list: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" project zero-trust status 2>&1 | grep -q "Zero Trust") \
+  && echo "zero-trust status: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" email usage 2>&1 | grep -q "does not enable email") \
+  && echo "email usage: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" github status 2>&1 | grep -q "GitHub") \
+  && echo "github status: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" env check --remote 2>&1 | tail -2) \
+  && echo "env check --remote: ok"
+# Token lifecycle over the CLI (create is covered by step 9's CI path).
+(cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | tail -3) \
+  && echo "token list: ok"
+TMP_JSON=$("$VOID_BIN" project token create --name conformance-tmp --json 2>&1 | tail -1)
+TMP_ID=$(echo "$TMP_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+(cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | grep -q "conformance-tmp") \
+  && echo "token list shows tmp: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" project token renew "$TMP_ID" --json 2>&1 | tail -1 | grep -q VOID_TOKEN) \
+  && echo "token renew: ok"
+(cd "$WORK/$APP" && "$VOID_BIN" project token revoke "$TMP_ID" 2>&1 | tail -1) \
+  && echo "token revoke: ok"
+
 log "10. unsupported capability refused (direct API, stock CLI shapes)"
 AI_CODE=$(curl -s -o "$WORK/ai-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
   -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \

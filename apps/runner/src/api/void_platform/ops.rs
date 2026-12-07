@@ -77,11 +77,11 @@ pub async fn list_deployments_handler(
     .unwrap_or_default();
     // Scoped to the page: one query for exactly the listed attempts, never
     // the whole table on every request.
-    let mut metas: std::collections::HashMap<String, (Option<String>, String, String)> =
+    let mut metas: std::collections::HashMap<String, (Option<String>, String, String, String)> =
         std::collections::HashMap::new();
     if !rows.is_empty() {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT deployment_id, client_sha, synthetic_sha, artifact_digest FROM void_deployment_meta \
+            "SELECT deployment_id, client_sha, synthetic_sha, artifact_digest, manifest_json FROM void_deployment_meta \
              WHERE deployment_id IN (",
         );
         let mut ids = qb.separated(", ");
@@ -89,11 +89,11 @@ pub async fn list_deployments_handler(
             ids.push_bind(dep_id);
         }
         ids.push_unseparated(")");
-        let query = qb.build_query_as::<(String, Option<String>, String, String)>();
-        for (id, client_sha, synthetic, digest) in
+        let query = qb.build_query_as::<(String, Option<String>, String, String, String)>();
+        for (id, client_sha, synthetic, digest, manifest_json) in
             query.fetch_all(&state.pool).await.unwrap_or_default()
         {
-            metas.insert(id, (client_sha, synthetic, digest));
+            metas.insert(id, (client_sha, synthetic, digest, manifest_json));
         }
     }
     let mut deployments = Vec::new();
@@ -105,11 +105,14 @@ pub async fn list_deployments_handler(
                 .await
                 .unwrap_or(None);
         let _ = sha;
-        let (client_sha, _synthetic, digest) =
+        // The CLI `JSON.parse`s `manifest` for live-binding restore and the
+        // status table (both inside try/catch): emit the stored canonical
+        // manifest JSON string, never a digest prefix that parses to a
+        // number and silently drops every field.
+        let (client_sha, _synthetic, _digest, manifest_json) =
             metas
-                .get(&dep_id)
-                .cloned()
-                .unwrap_or((None, String::new(), String::new()));
+                .remove(&dep_id)
+                .unwrap_or((None, String::new(), String::new(), String::new()));
         let status = status_row
             .and_then(|(s,)| deployment_status_from_str(&s))
             .unwrap_or(TargetDeployStatus::Failed);
@@ -119,7 +122,7 @@ pub async fn list_deployments_handler(
             "status": status_word(status),
             "source": "upload",
             "commit": client_sha,
-            "manifest": if digest.is_empty() { Value::Null } else { Value::String(digest[..12.min(digest.len())].to_string()) },
+            "manifest": if manifest_json.is_empty() { Value::Null } else { Value::String(manifest_json) },
             "error_message": error,
             "retained": true,
             "applied_migrations": null,

@@ -31,10 +31,11 @@ mod ops;
 mod projects;
 mod schema;
 mod secrets;
+mod stubs;
 
 use axum::{
     extract::DefaultBodyLimit,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 
@@ -143,6 +144,72 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/projects/{id}/database",
             post(ops::provision_database_handler),
         )
+        .route(
+            "/projects/{id}/domains",
+            get(stubs::domains_list_handler).post(stubs::domains_add_handler),
+        )
+        .route(
+            "/projects/{id}/domains/{domain_id}",
+            get(stubs::domain_status_handler).delete(stubs::domain_remove_handler),
+        )
+        .route(
+            "/projects/{id}/email/usage",
+            get(stubs::email_usage_handler),
+        )
+        .route("/projects/{id}/email/logs", get(stubs::email_logs_handler))
+        .route(
+            "/projects/{id}/github",
+            get(stubs::github_project_handler)
+                .post(stubs::github_project_handler)
+                .patch(stubs::github_project_handler)
+                .delete(stubs::github_project_handler),
+        )
+        .route("/github/install-url", get(stubs::github_account_handler))
+        .route("/github/installations", get(stubs::github_account_handler))
+        .route(
+            "/github/connect-authorize-url",
+            get(stubs::github_account_handler),
+        )
+        .route("/github/link-url", get(stubs::github_account_handler))
+        .route("/github/link/complete", post(stubs::github_account_handler))
+        .route("/github/join-url", get(stubs::github_account_handler))
+        .route("/github/join/complete", post(stubs::github_account_handler))
+        .route("/projects/{id}/members", get(stubs::team_project_handler))
+        .route(
+            "/projects/{id}/members/{member_id}",
+            patch(stubs::team_project_member_handler).delete(stubs::team_project_member_handler),
+        )
+        .route(
+            "/projects/{id}/invitations",
+            get(stubs::team_project_handler).post(stubs::team_project_handler),
+        )
+        .route(
+            "/projects/{id}/invitations/{invitation_id}",
+            delete(stubs::team_project_invitation_handler),
+        )
+        .route("/projects/{id}/leave", post(stubs::team_leave_handler))
+        .route("/me/project-invitations", get(stubs::team_account_handler))
+        .route(
+            "/project-invitations/{invitation_id}/accept",
+            post(stubs::team_account_handler),
+        )
+        .route(
+            "/project-invitations/{invitation_id}/decline",
+            post(stubs::team_account_handler),
+        )
+        .route(
+            "/projects/{id}/zero-trust",
+            get(stubs::zero_trust_handler).put(stubs::zero_trust_handler),
+        )
+        .route(
+            "/projects/{id}/zero-trust/reconcile",
+            post(stubs::zero_trust_reconcile_handler),
+        )
+        .route(
+            "/projects/{id}/database-url",
+            get(stubs::database_url_handler).put(stubs::database_url_handler),
+        )
+        .route("/auth/link", post(stubs::auth_link_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             grant_middleware,
