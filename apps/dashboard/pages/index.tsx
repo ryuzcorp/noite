@@ -33,6 +33,7 @@ import {
   s256Challenge,
   unpair,
 } from "./_lib/runner.ts";
+import { getSession } from "./_lib/session.ts";
 import { bumpSession, readSession } from "./_lib/store.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle } from "./_ui.tsx";
 
@@ -99,8 +100,10 @@ function PairingFlow() {
   const notice = atom<string | null>(null);
 
   // When the session already holds a grant (paired in this tab), reflect it.
+  // Plain `getSession` here: `readSession` creates render-scoped atoms and
+  // must run exactly once, at the top level of the render below.
   watch.once(() => {
-    const session = readSession();
+    const session = getSession();
     if (session !== null) {
       connection.set({ _tag: "Paired", runnerUrl: session.runnerUrl } as Connection);
       urlInput.set(session.runnerUrl);
@@ -179,7 +182,7 @@ function PairingFlow() {
 
   async function leave(): Promise<void> {
     const state = connection();
-    const url = state._tag === "Paired" ? state.runnerUrl : readSession()?.runnerUrl;
+    const url = state._tag === "Paired" ? state.runnerUrl : getSession()?.runnerUrl;
     if (url === undefined || url === null || url === "") {
       return;
     }
@@ -245,7 +248,8 @@ function PairingFlow() {
           <div class={cardHeader()}>
             <h2 class={cardTitle()}>1. Runner API origin</h2>
             <p class={cardDescription()}>
-              HTTPS required. Plain HTTP is accepted only for loopback (localhost, 127.0.0.1, ::1).
+              HTTPS required. Plain HTTP is accepted only for loopback (localhost, *.localhost,
+              127.0.0.1, ::1).
             </p>
           </div>
           <div class={cardContent()}>
@@ -276,22 +280,18 @@ function PairingFlow() {
                 >
                   Use this runner
                 </button>
-                {state._tag === "Disconnected" || state._tag === "Failed" ? null : (
-                  <Subtle>Runner: {state.runnerUrl}</Subtle>
-                )}
+                {state.runnerUrl === null ? null : <Subtle>Runner: {state.runnerUrl}</Subtle>}
               </Row>
             </div>
           </div>
         </section>
       )}
 
-      {state._tag === "Disconnected" || state._tag === "Failed" ? (
-        state._tag === "Failed" ? (
-          <Note tone="destructive" title="Pairing failed">
-            {state.error}
-          </Note>
-        ) : null
-      ) : state._tag === "Paired" ? null : (
+      {state._tag === "Paired" ? null : state._tag === "Failed" ? (
+        <Note tone="destructive" title="Pairing failed">
+          {state.error}
+        </Note>
+      ) : state._tag === "Disconnected" && state.runnerUrl === null ? null : (
         <section aria-label="Approve" class={card()}>
           <div class={cardHeader()}>
             <h2 class={cardTitle()}>2. Approve the challenge</h2>
@@ -342,7 +342,11 @@ function PairingFlow() {
                   disabled={working()}
                   onclick={() => void makeChallenge()}
                 >
-                  {working() ? "Working…" : "Regenerate challenge"}
+                  {working()
+                    ? "Working…"
+                    : state._tag === "Challenged"
+                      ? "Regenerate challenge"
+                      : "Generate challenge"}
                 </button>
               </Row>
               {state._tag === "Challenged" ? (
