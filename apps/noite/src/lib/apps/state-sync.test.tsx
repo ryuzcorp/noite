@@ -56,6 +56,7 @@ const env = (patch: Partial<RunnerEnvironment> = {}): RunnerEnvironment => ({
   lastError: null,
   listenPort: 31_000,
   public: false,
+  seededAt: null,
   status: "deploying",
   updatedAt: "2026-10-20T00:00:00Z",
   wokeAt: null,

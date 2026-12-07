@@ -24,6 +24,12 @@ gitRef: string, createdBy: string, fleetBucket: string, listenPort: number | nul
  */
 status: AppStatus, desiredState: DesiredState, asleepSince: string | null, wokeAt: string | null, lastDeploySha: string | null, lastDeployedAt: string | null, 
 /**
+ * When the preview auto-seed applied (`None` = never): redeploys skip
+ * the seed while this stamp stands; only a fresh row (new storage)
+ * seeds again.
+ */
+seededAt: string | null, 
+/**
  * Members-only by default; a public environment serves without the gate.
  */
 public: boolean, lastError: string | null, 

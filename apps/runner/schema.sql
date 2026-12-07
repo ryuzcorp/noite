@@ -71,6 +71,10 @@ CREATE TABLE IF NOT EXISTS environment (
   woke_at TEXT,
   last_deploy_sha TEXT,
   last_deployed_at TEXT,
+  -- When the preview auto-seed applied (`noite.seed.sql`, SPEC-V2 §6.1):
+  -- redeploys skip the seed while this stamp stands, and only a fresh
+  -- environment row (new storage) seeds again. Production never seeds.
+  seeded_at TEXT,
   -- Members-only by default (ROADMAP): 1 serves the environment publicly.
   public INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,

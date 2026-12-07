@@ -706,6 +706,10 @@ pub struct Environment {
     pub woke_at: Option<String>,
     pub last_deploy_sha: Option<String>,
     pub last_deployed_at: Option<String>,
+    /// When the preview auto-seed applied (`None` = never): redeploys skip
+    /// the seed while this stamp stands; only a fresh row (new storage)
+    /// seeds again.
+    pub seeded_at: Option<String>,
     /// Members-only by default; a public environment serves without the gate.
     pub public: bool,
     pub last_error: Option<String>,

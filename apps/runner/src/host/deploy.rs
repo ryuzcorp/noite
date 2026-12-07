@@ -3644,7 +3644,9 @@ const PREVIEW_SEED_MAX_BYTES: usize = 1024 * 1024;
 /// Preview auto-seed (SPEC-V2 §6.1): after a preview target's migrations
 /// apply, run the repo-level synthetic seed file (`noite.seed.sql`, or the
 /// configured `seed_sql`) against each of the target's own D1 databases,
-/// so reviewers never land on an empty database. Production targets never
+/// so reviewers never land on an empty database. Seeds once per fresh preview
+/// database (stamped on the environment row): redeploys skip it, so a
+/// fixed-PK seed cannot break the second deploy. Production targets never
 /// seed; a missing seed file (or a target with no D1 bindings) is a quiet
 /// skip with a log line. A seed failure fails the deploy loudly — like a
 /// migration failure — with nothing activated.
@@ -3657,8 +3659,22 @@ async fn seed_preview_after_migrate(
     target: &DeployTarget,
     progress: &mut Progress<'_>,
 ) -> anyhow::Result<()> {
-    if target.environment().is_none() {
+    let Some(target_env) = target.environment() else {
         return Ok(());
+    };
+    // Seed once per fresh preview database: the stamp survives redeploys, so
+    // a fixed-PK seed file cannot break the second deploy. Only a fresh
+    // environment row (new storage) seeds again.
+    if let Some(fresh) = db::get_environment(progress.pool, &target_env.id).await? {
+        if let Some(stamped) = fresh.seeded_at.as_deref() {
+            progress
+                .log(
+                    DeployStatus::Deploying,
+                    &format!("seed: already applied at {stamped}, skipping\n"),
+                )
+                .await?;
+            return Ok(());
+        }
     }
     let Some(seed) = crate::host::reconcile::preview_seed_sql(src_dir, None) else {
         progress
@@ -3749,6 +3765,7 @@ async fn seed_preview_after_migrate(
             )
             .await?;
     }
+    db::environments::mark_environment_seeded(progress.pool, &target_env.id).await?;
     Ok(())
 }
 
@@ -4737,10 +4754,10 @@ mod tests {
         has_pending_tenant_migrations, has_pending_void_migrations, log_migrate_warnings,
         migrate_void_app, migrate_void_app_staged, parse_wrangler_build,
         pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted,
-        refuse_staged_unavailable, sanitize_snapshot_name, snapshot_object_key,
-        snapshot_production_d1_before_migrate, translate_wrangler_config, wipe_worktree,
-        DeployTarget, DeployTrigger, HeavyGate, HeavyPriority, MigrateInputs, Progress,
-        SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
+        refuse_staged_unavailable, sanitize_snapshot_name, seed_preview_after_migrate,
+        snapshot_object_key, snapshot_production_d1_before_migrate, translate_wrangler_config,
+        wipe_worktree, DeployTarget, DeployTrigger, HeavyGate, HeavyPriority, MigrateInputs,
+        Progress, SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
     };
     use crate::models::DeployStatus;
     use serde_json::json;
@@ -4796,6 +4813,7 @@ mod tests {
             woke_at: None,
             last_deploy_sha: None,
             last_deployed_at: None,
+            seeded_at: None,
             public: false,
             last_error: None,
             deployed_config: None,
@@ -8695,5 +8713,137 @@ mod tests {
                 TargetDeployStatus::Serving
             );
         }
+    }
+    /// The preview auto-seed runs once per fresh preview database: a stamped
+    /// environment skips it (even with a fixed-PK seed file present and a
+    /// cello binary that could never run), while a fresh row still discovers
+    /// a missing seed file — and an unapplied seed leaves no stamp.
+    #[tokio::test]
+    async fn preview_seed_runs_once_per_environment_row() {
+        let dir = std::env::temp_dir().join(format!("noite-seed-once-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+        let pool = crate::db::connect(&url).await.expect("connect");
+        let cfg = crate::config::config_for_tests();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "seed-app",
+                slug: "seed-app",
+                user_id: "local",
+                subdomain: "seed-app.localhost",
+                listen: 30000,
+                internal: 30001,
+            },
+        )
+        .await
+        .expect("seed app");
+        let src = dir.join("src");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&src).expect("src");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(
+            src.join("noite.seed.sql"),
+            "INSERT INTO notes (id, body) VALUES (1, 'seed');",
+        )
+        .expect("seed file");
+        let cello = crate::host::void_cohost::CelloDeploy {
+            cello_bin: "cello-test-no-such-binary",
+            env: &[],
+            bucket: "test-bucket",
+            endpoint: "http://localhost:9000",
+            region: "test",
+            timeout: std::time::Duration::from_secs(5),
+            sourcemap: None,
+        };
+        async fn run_seed(
+            pool: &sqlx::SqlitePool,
+            cfg: &crate::config::Config,
+            cello: &crate::host::void_cohost::CelloDeploy<'_>,
+            root: &std::path::Path,
+            src: &std::path::Path,
+            env: &crate::models::Environment,
+        ) -> String {
+            let target = DeployTarget::Environment(Box::new(env.clone()));
+            let mut progress = Progress {
+                pool,
+                app_id: env.app_id.as_str(),
+                cancel: None,
+                environment_id: Some(env.id.clone()),
+                sha: Some("abc123".to_string()),
+                id: None,
+                step: "migrate",
+            };
+            seed_preview_after_migrate(cfg, cello, "scope", root, src, &target, &mut progress)
+                .await
+                .expect("seed");
+            progress.id.clone().expect("deploy row")
+        }
+        // A stamped environment skips before the seed file, the bindings, or
+        // cello are ever touched.
+        let stamped = crate::db::create_environment(
+            &pool,
+            &cfg,
+            crate::db::NewEnvironment {
+                app_id: &app.id,
+                slug: &app.slug,
+                label: "stamped",
+                kind: crate::models::EnvironmentKind::Branch,
+                git_ref: "refs/heads/stamped",
+                created_by: "test",
+                listen: 30010,
+                internal: 30011,
+            },
+        )
+        .await
+        .expect("stamped env");
+        crate::db::environments::mark_environment_seeded(&pool, &stamped.id)
+            .await
+            .expect("stamp");
+        let row_id = run_seed(&pool, &cfg, &cello, &root, &src, &stamped).await;
+        let log: String = sqlx::query_scalar("SELECT log FROM deploy WHERE id = ?")
+            .bind(&row_id)
+            .fetch_one(&pool)
+            .await
+            .expect("log");
+        assert!(log.contains("already applied"), "redeploys skip: {log}");
+        // A fresh row with no seed file discovers it quietly and stamps
+        // nothing; a fresh row with a seed file but no D1 bindings applies
+        // nothing and stamps nothing either.
+        let _ = std::fs::remove_file(src.join("noite.seed.sql"));
+        let fresh = crate::db::create_environment(
+            &pool,
+            &cfg,
+            crate::db::NewEnvironment {
+                app_id: &app.id,
+                slug: &app.slug,
+                label: "fresh",
+                kind: crate::models::EnvironmentKind::Branch,
+                git_ref: "refs/heads/fresh",
+                created_by: "test",
+                listen: 30012,
+                internal: 30013,
+            },
+        )
+        .await
+        .expect("fresh env");
+        let row_id = run_seed(&pool, &cfg, &cello, &root, &src, &fresh).await;
+        let log: String = sqlx::query_scalar("SELECT log FROM deploy WHERE id = ?")
+            .bind(&row_id)
+            .fetch_one(&pool)
+            .await
+            .expect("log");
+        assert!(log.contains("no noite.seed.sql"), "missing seed: {log}");
+        assert_eq!(
+            crate::db::get_environment(&pool, &fresh.id)
+                .await
+                .expect("read back")
+                .expect("row")
+                .seeded_at,
+            None,
+            "no seed file, no stamp"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
