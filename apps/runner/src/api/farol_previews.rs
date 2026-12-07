@@ -709,6 +709,7 @@ mod tests {
             resource: Resource::Project {
                 project_id: project_id.to_string(),
             },
+            expires_at: None,
         }
     }
 
@@ -720,6 +721,7 @@ mod tests {
             resource: Resource::Project {
                 project_id: project_id.to_string(),
             },
+            expires_at: None,
         }
     }
     async fn git(dir: &std::path::Path, args: &[&str]) -> String {
@@ -1022,6 +1024,7 @@ mod tests {
                 project_id: app.id.clone(),
                 target_id: created.target.id.clone(),
             },
+            expires_at: None,
         };
         delete_preview(&harness.state, &scoped, &app.id, &created.target.id)
             .await
