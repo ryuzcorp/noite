@@ -917,19 +917,34 @@ pub async fn resume_target(pool: &SqlitePool, target_id: &str) -> sqlx::Result<b
     .rows_affected();
     Ok(updated == 1)
 }
-/// Delete one target and its attempts. Preview teardown only: the caller
-/// owns the ordering (fleet/env teardown first, row delete last) and the
-/// auth. Returns whether a target row was removed; attempts cascade.
+/// Delete one target, its attempts, and the target-scoped grants naming it.
+/// Preview teardown only: the caller owns the ordering (fleet/env teardown
+/// first, row delete last) and the auth. One transaction: a torn-down
+/// target never comes back with live grants, and revoked grants never
+/// outlive a target that survived. Returns whether a target row was removed;
+/// target ids are never reused, so a revoked grant cannot alias a future row.
 pub async fn delete_target(pool: &SqlitePool, target_id: &str) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM target_deployment WHERE target_id = ?")
         .bind(target_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     let removed = sqlx::query("DELETE FROM deployment_target WHERE id = ?")
         .bind(target_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+    let scoped: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM grant WHERE resource_type = 'target' AND target_id = ? \
+         AND revoked_at IS NULL",
+    )
+    .bind(target_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id,) in &scoped {
+        crate::authority::grants::revoke_grant(&mut *tx, id).await?;
+    }
+    tx.commit().await?;
     Ok(removed == 1)
 }
 

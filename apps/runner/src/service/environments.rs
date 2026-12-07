@@ -84,7 +84,7 @@ pub(crate) async fn env_or_404(
 }
 
 /// How many environments this app (and this install) may still create.
-async fn check_caps(state: &AppState, app_id: &str) -> Result<(), ApiError> {
+pub(crate) async fn check_caps(state: &AppState, app_id: &str) -> Result<(), ApiError> {
     let per_app = db::count_environments_for_app(&state.pool, app_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -110,7 +110,7 @@ async fn check_caps(state: &AppState, app_id: &str) -> Result<(), ApiError> {
 /// input, read before the insert so a collision gets a suffix instead of an
 /// error). Raw, kind-independent: a retired row still holds its label in the
 /// index even though model reads skip it.
-async fn taken_labels(state: &AppState, app_id: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) async fn taken_labels(state: &AppState, app_id: &str) -> Result<Vec<String>, ApiError> {
     db::list_environment_labels(&state.pool, app_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))

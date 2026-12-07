@@ -209,24 +209,98 @@ async fn audit_mutation(
     }
 }
 
-/// Normalize the create body to a canonical preview `source_ref`: a bare
-/// branch name gains the `refs/heads/` prefix; `production` (bare or full)
-/// is refused — production deploys keep their own endpoint.
-fn canonical_source_ref(raw: &str) -> Result<String, ApiError> {
+/// Normalize the create body to a `(branch, source_ref)` pair: a bare branch
+/// name gains the `refs/heads/` prefix. `production` and `main` (bare or
+/// full) are refused — production deploys keep their own endpoint and own
+/// `refs/heads/main`.
+fn normalize_branch(raw: &str) -> Result<(String, String), ApiError> {
     let trimmed = raw.trim();
-    let branch = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
-    match crate::host::reconcile::branch_source_ref(branch) {
-        Some(source_ref) => Ok(source_ref),
+    let branch = trimmed
+        .strip_prefix("refs/heads/")
+        .unwrap_or(trimmed)
+        .to_string();
+    if branch == "main" {
+        return Err(ApiError::bad(
+            "sourceRef must not be main (production owns refs/heads/main)",
+        ));
+    }
+    match crate::host::reconcile::branch_source_ref(&branch) {
+        Some(source_ref) => Ok((branch, source_ref)),
         None => Err(ApiError::bad(
             "sourceRef must be a branch name (refs/heads/<branch>); production is not a preview",
         )),
     }
 }
 
-/// MCP/HTTP shared mutation: get-or-create the unified preview target for
-/// `(project, source_ref)` and queue a deploy of the ref's current tip.
-/// Needs `project:preview` on the project. Repeating the same ref returns
-/// the same target; a repeated SHA coalesces onto the in-flight attempt.
+/// Find-or-create the preview's environment row — the deploy driver drops
+/// preview attempts with no environment (`prepare_attempt` maps the target's
+/// `source_ref` through `get_environment_by_ref`), so the target advance
+/// below only means something once this row exists. Same shape as the v1
+/// environment create (caps, claimed ports, unique label, edge route push),
+/// minus its legacy-path deploy spawn: the unified target advance drives.
+async fn ensure_preview_environment(
+    state: &AppState,
+    access: &Access,
+    app_id: &str,
+    slug: &str,
+    branch: &str,
+    source_ref: &str,
+) -> Result<crate::models::Environment, ApiError> {
+    if let Some(env) = crate::db::get_environment_by_ref(&state.pool, app_id, source_ref)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Ok(env);
+    }
+    let ports = crate::db::alloc::claim_ports_in(
+        &state.pool,
+        state.config.fleet_port_min,
+        state.config.fleet_port_max,
+    )
+    .await
+    .map_err(|e| match e {
+        crate::db::alloc::AllocError::Exhausted { .. } => ApiError::conflict(format!(
+            "fleet port range {}-{} exhausted; raise NOITE_FLEET_PORTS",
+            state.config.fleet_port_min, state.config.fleet_port_max
+        )),
+        other => ApiError::internal(other.to_string()),
+    })?;
+    let label = crate::host::env_label::unique_label(
+        &crate::host::env_label::sanitize_label(branch),
+        &crate::service::environments::taken_labels(state, app_id).await?,
+    );
+    let env = crate::db::create_environment(
+        &state.pool,
+        &state.config,
+        crate::db::NewEnvironment {
+            app_id,
+            slug,
+            label: &label,
+            kind: crate::models::EnvironmentKind::Branch,
+            git_ref: source_ref,
+            created_by: &access.principal_id,
+            listen: ports.listen,
+            internal: ports.internal,
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    drop(ports);
+    // The new site has to exist before the fleet does, so the first request
+    // reaches a route instead of the app's wildcard fallback.
+    if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+        tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after preview environment create");
+    }
+    Ok(env)
+}
+
+/// MCP/HTTP shared mutation: provision (idempotently) the preview's
+/// environment row, get-or-create the unified preview target for
+/// `(project, source_ref)`, and queue a deploy of the ref's current tip.
+/// Needs `project:preview` on the project. The ref is resolved before any
+/// row is created, so unknown refs leave no orphan targets behind; repeating
+/// the same ref returns the same target and coalesces onto the in-flight
+/// attempt.
 pub async fn create_preview(
     state: &AppState,
     access: &Access,
@@ -239,24 +313,35 @@ pub async fn create_preview(
     let project = project.trim();
     require_project_preview(access, project)?;
     let app = project_ref(&state.pool, project).await?;
-    let source_ref = canonical_source_ref(source_ref)?;
+    let (branch, source_ref) = normalize_branch(source_ref)?;
+    // Caps before git: a user at the environment limit hears that rather
+    // than "no such branch".
+    crate::service::environments::check_caps(state, &app.id).await?;
+    // Native-git tip, manifest-exact: the ref must exist before any row does.
+    // A ref nobody pushed is a 404, never an invented SHA.
+    let bare = crate::host::forge::read_mirror(state, &app.slug)
+        .await
+        .map_err(|e| ApiError::internal(format!("preview mirror unavailable: {e:#}")))?;
+    let sha = crate::host::forge::resolve_user_ref(&bare, &branch)
+        .await
+        .map_err(|e| {
+            let msg = format!("{e:#}");
+            if msg.contains("not found") {
+                ApiError::not_found(
+                    "unknown ref (push the branch to the project's git remote first)",
+                )
+            } else {
+                ApiError::bad(msg)
+            }
+        })?;
+    // The driver's preview gate: no environment row, no deploy.
+    ensure_preview_environment(state, access, &app.id, &app.slug, &branch, &source_ref).await?;
     crate::deployment_target::store::apply_schema(&state.pool)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let target = ensure_preview_target(&state.pool, &app.id, &source_ref)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    // Native-git tip: the local push mirror's live ref. A ref nobody pushed
-    // is a 404, never an invented SHA; a git failure is a 500.
-    let bare = crate::host::git_http::http_bare(&state.config, &app.slug);
-    let tips = crate::host::mirror::live_refs(&bare)
-        .await
-        .map_err(|e| ApiError::internal(format!("preview ref listing failed: {e}")))?;
-    let Some(sha) = tips.get(&source_ref).cloned() else {
-        return Err(ApiError::not_found(
-            "unknown ref (push the branch to the project's git remote first)",
-        ));
-    };
     let outcome = advance_desired(&state.pool, &target.id, &sha, TargetIntent::Deploy)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -387,9 +472,11 @@ pub async fn list_previews(
 }
 
 /// MCP/HTTP shared mutation: tear a preview target down — its environment
-/// fleet and `envs/` storage first, then its target row and attempts.
-/// Needs `project:preview` on the project, or a target-scoped preview grant
-/// naming the target. Production targets are refused.
+/// fleet and `envs/` storage first, then its target row, attempts, and
+/// target-scoped grants. Needs `project:preview` on the project, or a
+/// target-scoped preview grant naming the target. Production targets are
+/// refused. The teardown runs detached from the request handler (a dropped
+/// client cannot stop it partway), like the v1 environment delete.
 pub async fn delete_preview(
     state: &AppState,
     access: &Access,
@@ -398,9 +485,15 @@ pub async fn delete_preview(
 ) -> Result<PreviewDeleted, ApiError> {
     let project = project.trim();
     let target_id = target_id.trim();
+    // Scope before existence: a denied grant learns nothing about the
+    // project or its targets (no 403/404 oracle either way).
+    if !can_delete_preview(access, project, target_id) {
+        return Err(ApiError::forbidden(
+            "grant cannot delete previews of this project",
+        ));
+    }
     let app = project_ref(&state.pool, project).await?;
     if !can_delete_preview(access, &app.id, target_id) {
-        // Scope checked before existence: no oracle either way.
         return Err(ApiError::forbidden(
             "grant cannot delete previews of this project",
         ));
@@ -412,17 +505,38 @@ pub async fn delete_preview(
     // Fleet + storage first (same guarded teardown the ref-deleted path
     // uses), target row last. An environment that was never deployed simply
     // has no row to tear down.
-    if let Some(env) = crate::db::get_environment_by_ref(&state.pool, &app.id, &summary.source_ref)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-    {
-        crate::host::env_teardown::teardown_env_by_id(state, &app.id, &env.id)
+    let work_state = state.clone();
+    let work_app = app.id.clone();
+    let work_ref = summary.source_ref.clone();
+    let work_target = target_id.to_string();
+    let outcome = crate::service::detached::run(format!("preview:{work_target}"), async move {
+        if let Some(env) = crate::db::get_environment_by_ref(&work_state.pool, &work_app, &work_ref)
             .await
-            .map_err(|e| ApiError::internal(format!("preview teardown failed: {e:#}")))?;
-    }
-    let removed = crate::deployment_target::delete_target(&state.pool, target_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            crate::host::env_teardown::teardown_env_by_id(&work_state, &work_app, &env.id)
+                .await
+                .map_err(|e| ApiError::internal(format!("preview teardown failed: {e:#}")))?;
+        }
+        if let Err(e) =
+            crate::host::edge_table::push_routes(&work_state.pool, &work_state.config).await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after preview delete");
+        }
+        if !crate::deployment_target::delete_target(&work_state.pool, &work_target)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            return Err(ApiError::not_found("preview target not found"));
+        }
+        Ok(())
+    })
+    .await;
+    let outcome_word = match &outcome {
+        Ok(()) => "ok",
+        Err(ApiError::NotFound(_)) => "missing",
+        Err(_) => "failed",
+    };
     audit_mutation(
         &state.pool,
         access,
@@ -430,12 +544,10 @@ pub async fn delete_preview(
         &app.id,
         Some(target_id),
         None,
-        if removed { "ok" } else { "missing" },
+        outcome_word,
     )
     .await;
-    if !removed {
-        return Err(ApiError::not_found("preview target not found"));
-    }
+    outcome?;
     Ok(PreviewDeleted {
         target_id: target_id.to_string(),
         deleted: true,
@@ -651,13 +763,28 @@ mod tests {
         assert_eq!(first.deployment.sha, tip);
         assert!(first.url.starts_with("https://"));
         assert!(first.url.contains("-p-"), "flat hostname: {}", first.url);
-        // Repeating the ref returns the same target and coalesces onto the
-        // in-flight attempt instead of queueing a second deploy.
+        // The driver's preview gate: the environment row the attempt
+        // driver maps the target through must exist with the same ref.
+        let env =
+            crate::db::get_environment_by_ref(&harness.state.pool, &app.id, "refs/heads/feat")
+                .await
+                .expect("env lookup")
+                .expect("preview environment provisioned");
+        assert_eq!(env.git_ref, "refs/heads/feat");
+        // Repeating the ref returns the same target and environment and
+        // coalesces onto the in-flight attempt instead of queueing a
+        // second deploy.
         let second = create_preview(&harness.state, &access, &app.id, "refs/heads/feat")
             .await
             .expect("recreate");
         assert_eq!(second.target.id, first.target.id);
         assert_eq!(second.deployment.id, first.deployment.id);
+        let env_again =
+            crate::db::get_environment_by_ref(&harness.state.pool, &app.id, "refs/heads/feat")
+                .await
+                .expect("env lookup")
+                .expect("preview environment kept");
+        assert_eq!(env_again.id, env.id, "no duplicate environment row");
         // The detail read carries the same flat URL.
         let detail = get_preview(&harness.state, &access, &app.id, &first.target.id)
             .await
@@ -672,7 +799,14 @@ mod tests {
         let app = harness.seed_app("prev-refs").await;
         seed_branch(&harness, &app.slug, "feat").await;
         let access = project_access(&app.id);
-        for bad in ["production", "refs/heads/production", "", "refs/heads/../x"] {
+        for bad in [
+            "production",
+            "refs/heads/production",
+            "main",
+            "refs/heads/main",
+            "",
+            "refs/heads/../x",
+        ] {
             let denied = create_preview(&harness.state, &access, &app.id, bad).await;
             assert!(
                 matches!(denied, Err(ApiError::BadRequest(_))),
@@ -681,6 +815,25 @@ mod tests {
         }
         let missing = create_preview(&harness.state, &access, &app.id, "never-pushed").await;
         assert!(matches!(missing, Err(ApiError::NotFound(_))), "{missing:?}");
+        // Unknown refs leave no orphan target or environment rows behind.
+        crate::deployment_target::store::apply_schema(&harness.state.pool)
+            .await
+            .expect("targets schema");
+        let targets: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM deployment_target WHERE app_id = ?")
+                .bind(&app.id)
+                .fetch_all(&harness.state.pool)
+                .await
+                .expect("target lookup");
+        assert!(targets.is_empty(), "no orphan targets");
+        let env = crate::db::get_environment_by_ref(
+            &harness.state.pool,
+            &app.id,
+            "refs/heads/never-pushed",
+        )
+        .await
+        .expect("env lookup");
+        assert!(env.is_none(), "no orphan environment");
         harness.finish().await;
     }
 
@@ -695,7 +848,16 @@ mod tests {
             .expect("create");
         assert_eq!(created.deployment.sha, tip);
         // Reader grants and other projects' grants are refused before any
-        // existence check (403, never 404).
+        // existence check (403, never 404) — including for projects and
+        // targets that do not exist at all.
+        let denied = delete_preview(
+            &harness.state,
+            &reader_access("no-such-project"),
+            "no-such-project",
+            "no-such-target",
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))), "{denied:?}");
         let denied = delete_preview(
             &harness.state,
             &reader_access(&app.id),
@@ -751,38 +913,58 @@ mod tests {
                 .expect("production target");
         let denied = delete_preview(&harness.state, &access, &app.id, &production.id).await;
         assert!(matches!(denied, Err(ApiError::BadRequest(_))), "{denied:?}");
-        // A deployed preview tears down its environment row, then its target
-        // row and attempts; a second delete reads 404.
+        // The create provisioned the environment row itself; the delete
+        // tears that row down, then the target row and attempts; a second
+        // delete reads 404.
         let tip = seed_branch(&harness, &app.slug, "feat").await;
         let created = create_preview(&harness.state, &access, &app.id, "feat")
             .await
             .expect("create");
         assert_eq!(created.deployment.sha, tip);
+        // A target-scoped grant naming the preview is revoked by the delete.
+        let now = "2026-12-01T00:00:00.000Z";
+        sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES ('agent-1', 'agent', ?)")
+            .bind(now)
+            .execute(&harness.state.pool)
+            .await
+            .expect("seed principal");
         sqlx::query(
-            "INSERT INTO environment (id, app_id, label, kind, git_ref, created_by, \
-             fleet_bucket, listen_port, internal_port, desired_state, created_at, updated_at) \
-             VALUES ('env-feat', ?, 'feat', 'branch', 'refs/heads/feat', '', \
-             's3://bucket/envs/prev-del-td/feat', 32100, 32101, 'running', \
-             '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+            "INSERT INTO grant (id, principal_id, label, token_digest, scopes, resource_type, \
+             project_id, target_id, expires_at, revoked_at, created_at) \
+             VALUES ('grant-1', 'agent-1', 'preview', 'digest-1', '[\"project:preview\"]', \
+             'target', ?, ?, NULL, NULL, ?)",
         )
         .bind(&app.id)
+        .bind(&created.target.id)
+        .bind(now)
         .execute(&harness.state.pool)
         .await
-        .expect("seed environment");
+        .expect("seed target grant");
         let deleted = delete_preview(&harness.state, &access, &app.id, &created.target.id)
             .await
             .expect("delete");
         assert_eq!(deleted.target_id, created.target.id);
-        let env: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM environment WHERE id = 'env-feat'")
-                .fetch_optional(&harness.state.pool)
-                .await
-                .expect("env lookup");
+        let env: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM environment WHERE app_id = ? AND git_ref = 'refs/heads/feat'",
+        )
+        .bind(&app.id)
+        .fetch_optional(&harness.state.pool)
+        .await
+        .expect("env lookup");
         assert!(env.is_none(), "environment row torn down");
         let target = crate::deployment_target::get_target(&harness.state.pool, &created.target.id)
             .await
             .expect("target lookup");
         assert!(target.is_none(), "target row deleted");
+        let revoked: Option<(String,)> =
+            sqlx::query_as("SELECT revoked_at FROM grant WHERE id = 'grant-1'")
+                .fetch_optional(&harness.state.pool)
+                .await
+                .expect("grant lookup");
+        assert!(
+            revoked.is_some_and(|(at,)| !at.is_empty()),
+            "target-scoped grant revoked"
+        );
         let again = delete_preview(&harness.state, &access, &app.id, &created.target.id).await;
         assert!(matches!(again, Err(ApiError::NotFound(_))), "{again:?}");
         harness.finish().await;
