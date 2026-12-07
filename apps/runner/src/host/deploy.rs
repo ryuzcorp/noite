@@ -498,6 +498,7 @@ impl AttemptExecutor for LegacyPipeline {
             prepared.app,
             prepared.target,
             &prepared.object_key,
+            &prepared.fetch_ref,
             Some(&prepared.sha),
             prepared.trigger,
             None,
@@ -517,6 +518,9 @@ struct PreparedAttempt {
     app: App,
     target: DeployTarget,
     object_key: String,
+    /// The ref the bundle fetches into: the target's git ref, or the
+    /// upload ref for Void artifacts (never a real branch).
+    fetch_ref: String,
     sha: String,
     trigger: DeployTrigger,
     claim: AppClaim,
@@ -582,7 +586,9 @@ async fn prepare_attempt(
     };
     let trigger = match row.intent {
         TargetIntent::Rollback => DeployTrigger::Rollback,
-        TargetIntent::Deploy | TargetIntent::Resume => DeployTrigger::Explicit,
+        TargetIntent::Deploy | TargetIntent::Resume | TargetIntent::Upload => {
+            DeployTrigger::Explicit
+        }
     };
     // The SHA must be drivable before the driver spends a heavy slot:
     // only a bundle the store holds under this ref — or a SHA on this
@@ -605,50 +611,76 @@ async fn prepare_attempt(
     // that already moved the row to `Building` owns the attempt and is
     // never overwritten. A push mirror too cold to judge still never
     // fails a rollback — it stays queued.
-    let object_key = match gate_bundle(cfg, wal, &app.slug, &git_ref, &row.sha).await {
-        BundleGate::Ready(key) => key,
-        BundleGate::StoreUnavailable => return Ok(None),
-        BundleGate::NotFinal if row.intent == TargetIntent::Rollback => {
-            tracing::debug!(
-                slug = %app.slug,
-                sha = %row.sha,
-                git_ref = %git_ref,
-                "target driver: push mirror cannot judge this ref yet; leaving queued",
-            );
-            return Ok(None);
-        }
-        BundleGate::Missing if row.intent == TargetIntent::Rollback => {
-            let detail = format!(
-                "no bundle for {} under {} and the local mirrors cannot serve it \
+    // Upload artifacts (SPEC-V2 §13): Void-created projects drive
+    // content-addressed bundles outside every watched ref prefix. The
+    // store listing is authoritative — no mirror, no pushed history, and
+    // no git ref is ever rewritten. Intent-agnostic, so rollback and
+    // re-drive of an upload serve the same artifact. Non-Void projects
+    // never reach this branch: their bundles live under ref prefixes.
+    let void_marked = crate::api::void_platform::drive::is_void_project(pool, &app.id)
+        .await
+        .unwrap_or(false);
+    let (object_key, fetch_ref) = if void_marked {
+        let key = match gate_upload(cfg, &app.slug, &row.sha).await {
+            UploadGate::Ready(key) => key,
+            UploadGate::StoreUnavailable => return Ok(None),
+            UploadGate::Missing => {
+                let detail = format!(
+                    "no upload artifact {} for this project in the store (upload bundles are never pruned): re-run `void deploy` to upload it again",
+                    row.sha,
+                );
+                close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
+                return Ok(None);
+            }
+        };
+        (key, crate::api::void_platform::drive::upload_ref(&row.sha))
+    } else {
+        let key = match gate_bundle(cfg, wal, &app.slug, &git_ref, &row.sha).await {
+            BundleGate::Ready(key) => key,
+            BundleGate::StoreUnavailable => return Ok(None),
+            BundleGate::NotFinal if row.intent == TargetIntent::Rollback => {
+                tracing::debug!(
+                    slug = %app.slug,
+                    sha = %row.sha,
+                    git_ref = %git_ref,
+                    "target driver: push mirror cannot judge this ref yet; leaving queued",
+                );
+                return Ok(None);
+            }
+            BundleGate::Missing if row.intent == TargetIntent::Rollback => {
+                let detail = format!(
+                    "no bundle for {} under {} and the local mirrors cannot serve it \
                  (tip bundles are pruned on newer pushes, and it is not on {}'s pushed \
                  history or its objects are absent locally): the rollback target is \
                  unavailable; push the commit to {} or land it as a new commit, \
                  then deploy it",
-                row.sha, git_ref, git_ref, git_ref,
-            );
-            close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
-            return Ok(None);
-        }
-        // A deploy or resume outlives the grace with no bundle and no
-        // resolvable ref: the commit provably never reached the runner
-        // (a first mirror push that never arrives, a deleted ref), so
-        // leaving it queued would wedge it silently.
-        BundleGate::Missing | BundleGate::NotFinal
-            if row.intent != TargetIntent::Rollback
-                && row_outlived_grace(&row, cfg.missing_bundle_grace_s) =>
-        {
-            let detail = format!(
-                "commit {} never reached {} (no bundle within {}): push the commit \
+                    row.sha, git_ref, git_ref, git_ref,
+                );
+                close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
+                return Ok(None);
+            }
+            // A deploy or resume outlives the grace with no bundle and no
+            // resolvable ref: the commit provably never reached the runner
+            // (a first mirror push that never arrives, a deleted ref), so
+            // leaving it queued would wedge it silently.
+            BundleGate::Missing | BundleGate::NotFinal
+                if row.intent != TargetIntent::Rollback
+                    && row_outlived_grace(&row, cfg.missing_bundle_grace_s) =>
+            {
+                let detail = format!(
+                    "commit {} never reached {} (no bundle within {}): push the commit \
                  to {} and trigger the deploy again",
-                row.sha,
-                git_ref,
-                render_grace(cfg.missing_bundle_grace_s),
-                git_ref,
-            );
-            close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
-            return Ok(None);
-        }
-        BundleGate::Missing | BundleGate::NotFinal => return Ok(None),
+                    row.sha,
+                    git_ref,
+                    render_grace(cfg.missing_bundle_grace_s),
+                    git_ref,
+                );
+                close_missing(pool, &app.slug, &target_row.id, &row, &detail).await?;
+                return Ok(None);
+            }
+            BundleGate::Missing | BundleGate::NotFinal => return Ok(None),
+        };
+        (key, git_ref.clone())
     };
     // One deploy per app at a time; a busy app keeps its queued row for the
     // next tick instead of failing it.
@@ -686,6 +718,7 @@ async fn prepare_attempt(
         app,
         target,
         object_key,
+        fetch_ref,
         sha: row.sha.clone(),
         trigger,
         claim,
@@ -771,6 +804,41 @@ async fn gate_bundle(
         MirrorProbe::Absent => BundleGate::Missing,
         MirrorProbe::NotFinal => BundleGate::NotFinal,
         MirrorProbe::StoreDown => BundleGate::StoreUnavailable,
+    }
+}
+
+/// What the upload gate decided for one queued attempt on a Void-created
+/// project: the content-addressed bundle the deploy POST laid, the store
+/// being unreadable, or a confirmed absence. The listing is authoritative
+/// for the `noite-uploads/` prefix (nothing prunes it), so a missing key
+/// is final for every intent — never a silent wedge, never a grace wait
+/// for a push that will never come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UploadGate {
+    Ready(String),
+    StoreUnavailable,
+    Missing,
+}
+
+async fn gate_upload(cfg: &Config, slug: &str, sha: &str) -> UploadGate {
+    let key = crate::api::void_platform::drive::upload_bundle_key(slug, sha);
+    let prefix = format!("git/{slug}/noite-uploads/");
+    let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
+        Ok(listing) => listing,
+        Err(_) => return UploadGate::StoreUnavailable,
+    };
+    let present: bool = serde_json::from_str::<serde_json::Value>(&listing)
+        .ok()
+        .and_then(|v| v.get("Contents")?.as_array().cloned())
+        .is_some_and(|contents| {
+            contents
+                .iter()
+                .any(|obj| obj.get("Key").and_then(|k| k.as_str()) == Some(key.as_str()))
+        });
+    if present {
+        UploadGate::Ready(key)
+    } else {
+        UploadGate::Missing
     }
 }
 
@@ -1096,6 +1164,7 @@ pub async fn deploy_app(
         tracing::info!(slug = %app.slug, "deploy skip (cancelled while queued)");
         return;
     }
+    let fetch_ref = target.git_ref().to_string();
     run_pipeline(
         pool,
         cfg,
@@ -1104,6 +1173,7 @@ pub async fn deploy_app(
         app,
         target,
         object_key,
+        &fetch_ref,
         tip_sha,
         trigger,
         deploy_id,
@@ -1140,6 +1210,7 @@ async fn run_pipeline(
     app: App,
     target: DeployTarget,
     object_key: &str,
+    fetch_ref: &str,
     tip_sha: Option<&str>,
     trigger: DeployTrigger,
     deploy_id: Option<&str>,
@@ -1211,6 +1282,7 @@ async fn run_pipeline(
         &app,
         &target,
         object_key,
+        fetch_ref,
         &mut progress,
         trigger,
         enter,
@@ -1492,6 +1564,7 @@ async fn run_entered(
     app: &App,
     target: &DeployTarget,
     object_key: &str,
+    fetch_ref: &str,
     progress: &mut Progress<'_>,
     trigger: DeployTrigger,
     enter: EnterMode,
@@ -1532,7 +1605,7 @@ async fn run_entered(
         }
     };
     let result = deploy_inner_stages(
-        pool, cfg, procs, logs, app, target, object_key, progress, trigger, &fence,
+        pool, cfg, procs, logs, app, target, object_key, fetch_ref, progress, trigger, &fence,
     )
     .await;
     if let Err(e) = &result {
@@ -1553,6 +1626,7 @@ async fn deploy_inner_stages(
     app: &App,
     target: &DeployTarget,
     object_key: &str,
+    fetch_ref: &str,
     progress: &mut Progress<'_>,
     trigger: DeployTrigger,
     fence: &super::target_fence::TargetFence,
@@ -1701,8 +1775,7 @@ async fn deploy_inner_stages(
         bundle_path.clone()
     };
 
-    let src_dir =
-        materialize_bundle(cfg, app, &work, &fetch_from, &commit_sha, target.git_ref()).await?;
+    let src_dir = materialize_bundle(cfg, app, &work, &fetch_from, &commit_sha, fetch_ref).await?;
     // Tenant env (`.dev.vars` model): build + release see the same vars the
     // fleet gets at spawn. Reserved platform names filtered in db (now
     // including RUNNER_*/NOITE_*/BETTER_AUTH_*/CADDY_*/LD_*/NODE_OPTIONS/BUN_*).

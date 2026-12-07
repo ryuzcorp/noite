@@ -171,6 +171,11 @@ pub enum TargetIntent {
     Deploy,
     Rollback,
     Resume,
+    /// A prebuilt upload from the Void platform surface (SPEC-V2 §13): the
+    /// row's SHA is the synthetic mirror commit, not a pushed source SHA.
+    /// Drives exactly like a deploy; recorded distinctly for Replay
+    /// eligibility (only a pushed client SHA replays).
+    Upload,
 }
 
 impl TargetIntent {
@@ -182,6 +187,7 @@ impl TargetIntent {
             Self::Deploy => "deploy",
             Self::Rollback => "rollback",
             Self::Resume => "resume",
+            Self::Upload => "upload",
         }
     }
 }
