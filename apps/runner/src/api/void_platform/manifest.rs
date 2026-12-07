@@ -81,6 +81,123 @@ pub struct Validated {
     pub deferred_edge: Vec<String>,
 }
 
+/// The deploy's shape: a Void Worker (`void`, or the field absent, like
+/// older manifests and the CLI's own default) or a workerless static
+/// target (`static`/`spa`, from `void deploy --dir`/`--spa`).
+pub fn manifest_type(manifest: &Value) -> &str {
+    manifest
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("void")
+}
+
+/// Upstream binding shape: `WORKFLOW_` plus 1–120 `[A-Z0-9_]`.
+fn is_workflow_binding(name: &str) -> bool {
+    let rest = name.strip_prefix("WORKFLOW_").unwrap_or("");
+    !rest.is_empty()
+        && rest.len() <= 120
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Upstream class shape: leading letter, 1–127 alphanumerics.
+fn is_workflow_class(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && name.len() <= 127
+        && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Upstream `isWorkflowSettings`: only provider settings cross the deploy
+/// boundary. Any other key fails the entry.
+fn is_workflow_settings(value: &Value) -> bool {
+    let Some(settings) = value.as_object() else {
+        return false;
+    };
+    settings.iter().all(|(key, setting)| match key.as_str() {
+        "limits" => is_single_limit(setting, "steps", 25_000),
+        "concurrency" => is_single_limit(setting, "limit", 50_000),
+        "jurisdiction" => matches!(setting.as_str(), Some("eu" | "us" | "fedramp")),
+        "default_retention" => setting.as_object().is_some_and(|retention| {
+            retention.iter().all(|(name, duration)| {
+                (name == "error_retention" || name == "success_retention")
+                    && is_duration(duration)
+            })
+        }),
+        "schedules" => setting.as_array().is_some_and(|schedules| {
+            schedules.len() <= 100
+                && schedules.iter().all(|schedule| {
+                    schedule.as_object().is_some_and(|entry| {
+                        entry.len() == 1
+                            && entry.get("cron").and_then(Value::as_str).is_some_and(|cron| {
+                                !cron.trim().is_empty() && cron.len() <= 256
+                            })
+                    })
+                })
+        }),
+        _ => false,
+    })
+}
+
+/// One `{ key: limit }` object with an integer limit in `1..=max`.
+fn is_single_limit(value: &Value, key: &str, max: u64) -> bool {
+    value.as_object().is_some_and(|limits| {
+        limits.len() == 1
+            && limits
+                .get(key)
+                .and_then(Value::as_u64)
+                .is_some_and(|limit| (1..=max).contains(&limit))
+    })
+}
+
+/// Upstream `isDuration`: a positive safe integer, or `<n> <unit>[s]`.
+fn is_duration(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .is_some_and(|n| n > 0 && n <= 9_007_199_254_740_991),
+        Value::String(text) => {
+            if text.len() > 64 {
+                return false;
+            }
+            let mut parts = text.split_whitespace();
+            let (Some(number), Some(unit), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            if !is_duration_number(number) {
+                return false;
+            }
+            let unit = unit.to_ascii_lowercase();
+            let singular = unit.strip_suffix('s').unwrap_or(&unit);
+            matches!(
+                singular,
+                "second" | "minute" | "hour" | "day" | "week" | "month" | "year"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The `<int>[.<frac>]` head of a duration string: digits, one dot at most.
+fn is_duration_number(number: &str) -> bool {
+    let (head, tail) = match number.split_once('.') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (number, None),
+    };
+    !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_digit())
+        && tail.is_none_or(|frac| !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Cello's per-fleet workflow name for a manifest binding. Injective on the
+/// validated `WORKFLOW_*` shape, so unique bindings stay unique names; the
+/// 64-character limit is enforced in validation, keeping this infallible.
+fn workflow_config_name(binding: &str) -> String {
+    binding.to_lowercase().replace('_', "-")
+}
+
 fn canonical(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
@@ -127,6 +244,15 @@ pub fn validate_manifest(
         return Err(Refusal::Version(message));
     }
     let malformed = |detail: &str| Refusal::Malformed(format!("invalid manifest shape: {detail}"));
+
+    if obj.contains_key("type")
+        && !matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("void" | "spa" | "static" | "framework")
+        )
+    {
+        return Err(malformed("type must be one of void, spa, static, framework"));
+    }
 
     if obj.contains_key("storage") {
         return Err(Refusal::Malformed(
@@ -183,10 +309,165 @@ pub fn validate_manifest(
             message: "This Void platform does not enable sandboxes.".into(),
         });
     }
-    if obj.contains_key("workflows") {
-        return Err(Refusal::Malformed(
-            "Workflows are not supported on this platform".into(),
-        ));
+    // Workflows (v7+): validated exactly like upstream (`@void/deploy-core`
+    // `validateDeployManifest`) — unique `WORKFLOW_*` bindings and classes
+    // across every other binding — then checked against what Cello models.
+    // Anything Cello cannot carry (settings) is refused here, never
+    // silently dropped from the translated config.
+    if let Some(workflows) = obj.get("workflows") {
+        let entries_ok = workflows.as_array().is_some_and(|e| !e.is_empty());
+        if version < 7 || !entries_ok || manifest_type(manifest) != "void" {
+            return Err(Refusal::Malformed(
+                "invalid manifest shape: workflows requires a Void Worker and at least one local definition on manifest version 7 or later".into(),
+            ));
+        }
+        let entries = workflows.as_array().cloned().unwrap_or_default();
+        // Every other binding or class name this deploy declares: a
+        // workflow binding/class must be unique across all of them
+        // (upstream `otherBindingNames`, plus durable classes).
+        let mut names: std::collections::HashSet<String> = bindings
+            .iter()
+            .flat_map(|b| b.values())
+            .filter_map(|v| v.as_array())
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if let Some(browser) = bindings.and_then(|b| b.get("browser")).and_then(Value::as_str) {
+            names.insert(browser.to_string());
+        }
+        if let Some(vars) = obj.get("vars").and_then(Value::as_object) {
+            names.extend(vars.keys().cloned());
+        }
+        if let Some(queues) = obj.get("queues").and_then(Value::as_array) {
+            for queue in queues {
+                if let Some(name) = queue.get("bindingName").and_then(Value::as_str) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        if let Some(routes) = obj
+            .get("websocket")
+            .and_then(|w| w.get("routes"))
+            .and_then(Value::as_array)
+        {
+            for route in routes {
+                if let Some(name) = route
+                    .get("bindingName")
+                    .and_then(Value::as_str)
+                    .or_else(|| route.get("className").and_then(Value::as_str))
+                {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        if let Some(name) = obj
+            .get("live")
+            .and_then(|l| l.get("bindingName"))
+            .and_then(Value::as_str)
+        {
+            names.insert(name.to_string());
+        }
+        let mut classes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(declared) = obj
+            .get("durableObjects")
+            .and_then(|d| d.get("bindings"))
+            .and_then(Value::as_array)
+        {
+            for entry in declared {
+                if let Some(name) = entry.get("bindingName").and_then(Value::as_str) {
+                    names.insert(name.to_string());
+                }
+                if let Some(class) = entry.get("className").and_then(Value::as_str) {
+                    classes.insert(class.to_string());
+                }
+            }
+        }
+        let mut declared_bindings = Vec::new();
+        for entry in &entries {
+            let keys_ok = entry.as_object().is_some_and(|o| {
+                o.keys()
+                    .all(|k| k == "bindingName" || k == "className" || k == "settings")
+            });
+            let binding = entry
+                .get("bindingName")
+                .and_then(Value::as_str)
+                .filter(|b| is_workflow_binding(b));
+            let settings_ok = entry
+                .get("settings")
+                .map(is_workflow_settings)
+                .unwrap_or(true);
+            let class = entry
+                .get("className")
+                .and_then(Value::as_str)
+                .filter(|c| is_workflow_class(c));
+            let fresh = binding.is_some_and(|b| !names.contains(b))
+                && class.is_some_and(|c| !classes.contains(c));
+            if !(keys_ok && binding.is_some() && settings_ok && class.is_some() && fresh) {
+                return Err(Refusal::Malformed(
+                    "invalid manifest shape: workflows must declare unique local Workflow bindings and classes".into(),
+                ));
+            }
+            let binding = binding.unwrap_or_default().to_string();
+            names.insert(binding.clone());
+            classes.insert(class.unwrap_or_default().to_string());
+            declared_bindings.push(binding);
+        }
+        for (entry, binding) in entries.iter().zip(declared_bindings.iter()) {
+            if entry
+                .get("settings")
+                .and_then(Value::as_object)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(Refusal::Malformed(
+                    "workflow settings (schedules, limits, retention, jurisdiction) are not supported on this platform; declare the workflow without settings".into(),
+                ));
+            }
+            if workflow_config_name(binding).len() > 64 {
+                return Err(Refusal::Malformed(format!(
+                    "workflow binding {binding:?} derives a config name longer than 64 characters; shorten the binding"
+                )));
+            }
+        }
+    }
+    // Workerless deploys (`void deploy --dir`, `--spa`, `type: static/spa`):
+    // the asset manifest alone finalizes into a static target. Anything
+    // that needs a Worker is refused instead of deploying a site without
+    // it (silent drops are what both contracts forbid).
+    if matches!(manifest_type(manifest), "static" | "spa") {
+        for key in ["durableObjects", "websocket", "live", "migrations"] {
+            if obj.contains_key(key) {
+                return Err(Refusal::Malformed(format!(
+                    "manifest declares `{key}`, which needs a Worker; static/spa deployments carry none"
+                )));
+            }
+        }
+        for key in ["queues", "schedules"] {
+            if obj
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Err(Refusal::Malformed(format!(
+                    "manifest declares `{key}`, which needs a Worker; static/spa deployments carry none"
+                )));
+            }
+        }
+        if obj
+            .get("vars")
+            .and_then(Value::as_object)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(Refusal::Malformed(
+                "manifest declares `vars`, which need a Worker; static/spa deployments carry none".into(),
+            ));
+        }
+        for key in ["d1", "kv", "r2", "hyperdrive"] {
+            if !binding_names(key).is_empty() {
+                return Err(Refusal::Malformed(format!(
+                    "manifest declares a `{key}` binding, which needs a Worker; static/spa deployments carry none"
+                )));
+            }
+        }
     }
     if obj.get("migrationMode").and_then(Value::as_str) == Some("skip") {
         return Err(Refusal::Malformed(
@@ -819,9 +1100,14 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         }
     }
 
-    let mut config = serde_json::Map::new();
-    config.insert("name".into(), Value::String(slug.to_string()));
-    config.insert("main".into(), Value::from(entry));
+    // Workerless deploys carry no Worker module: Cello serves the asset
+    // target alone (`no_bundle` without `main` is refused, and
+    // `run_worker_first` has no worker to run). SPA targets fall back to
+    // the index for unknown paths.
+    let workerless = matches!(manifest_type(manifest), "static" | "spa");
+    if !workerless {
+        config.insert("main".into(), Value::from(entry));
+    }
     config.insert(
         "compatibility_date".into(),
         Value::String(default_compat_date()),
@@ -830,44 +1116,59 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         "compatibility_flags".into(),
         Value::Array(flags.into_iter().map(Value::String).collect()),
     );
-    config.insert("no_bundle".into(), Value::Bool(true));
-    config.insert(
-        "rules".into(),
-        serde_json::json!([{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }]),
-    );
-    // Edge rules that name files: `assetConfig` translates key-for-key into
-    // the Cello assets block (same vocabulary, same meaning; anything else
-    // was refused in `validate_edge`). `run_worker_first` passes through
-    // verbatim — the stock CLI computes it from the app (`["/**"]` for
-    // worker-first apps, narrower API/internal lists otherwise, `true` for
-    // worker-only static deploys) and Cello takes the same shapes — except
-    // under the edge wrapper (rules present): the wrapper is Cello `main`
-    // and must see every request, so `run_worker_first` is forced `["/**"]`.
-    // `html_handling` is only set when the manifest names it; otherwise
-    // Cello's default (`auto-trailing-slash`) applies, as on Cloudflare.
-    // `entry` names the wrapper when one is staged (see `drive_upload`);
-    // otherwise it is the boot module the deploy resolved.
-    let mut assets = serde_json::json!({
-        "binding": "ASSETS",
-        "not_found_handling": "none",
-        "run_worker_first": ["/**"],
-        "directory": "../client",
-    });
-    if let Some(edge) = manifest.get("assetConfig").and_then(Value::as_object) {
-        if let Some(not_found) = edge.get("not_found_handling") {
-            assets["not_found_handling"] = not_found.clone();
+    if !workerless {
+        config.insert("no_bundle".into(), Value::Bool(true));
+        config.insert(
+            "rules".into(),
+            serde_json::json!([{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }]),
+        );
+        // Edge rules that name files: `assetConfig` translates key-for-key into
+        // the Cello assets block (same vocabulary, same meaning; anything else
+        // was refused in `validate_edge`). `run_worker_first` passes through
+        // verbatim — the stock CLI computes it from the app (`["/**"]` for
+        // worker-first apps, narrower API/internal lists otherwise, `true` for
+        // worker-only static deploys) and Cello takes the same shapes — except
+        // under the edge wrapper (rules present): the wrapper is Cello `main`
+        // and must see every request, so `run_worker_first` is forced `["/**"]`.
+        // `html_handling` is only set when the manifest names it; otherwise
+        // Cello's default (`auto-trailing-slash`) applies, as on Cloudflare.
+        // `entry` names the wrapper when one is staged (see `drive_upload`);
+        // otherwise it is the boot module the deploy resolved.
+        let mut assets = serde_json::json!({
+            "binding": "ASSETS",
+            "not_found_handling": "none",
+            "run_worker_first": ["/**"],
+            "directory": "../client",
+        });
+        if let Some(edge) = manifest.get("assetConfig").and_then(Value::as_object) {
+            if let Some(not_found) = edge.get("not_found_handling") {
+                assets["not_found_handling"] = not_found.clone();
+            }
+            if let Some(html) = edge.get("html_handling") {
+                assets["html_handling"] = html.clone();
+            }
+            if let Some(worker_first) = edge.get("run_worker_first") {
+                assets["run_worker_first"] = worker_first.clone();
+            }
         }
-        if let Some(html) = edge.get("html_handling") {
-            assets["html_handling"] = html.clone();
+        if super::edge_wrap::needs_wrapper(manifest) {
+            assets["run_worker_first"] = serde_json::json!(["/**"]);
         }
-        if let Some(worker_first) = edge.get("run_worker_first") {
-            assets["run_worker_first"] = worker_first.clone();
-        }
+        config.insert("assets".into(), assets);
+    } else {
+        config.insert(
+            "assets".into(),
+            serde_json::json!({
+                "binding": "ASSETS",
+                "not_found_handling": if manifest_type(manifest) == "spa" {
+                    "single-page-application"
+                } else {
+                    "none"
+                },
+                "directory": "../client",
+            }),
+        );
     }
-    if super::edge_wrap::needs_wrapper(manifest) {
-        assets["run_worker_first"] = serde_json::json!(["/**"]);
-    }
-    config.insert("assets".into(), assets);
     if !d1.is_empty() {
         config.insert("d1_databases".into(), Value::Array(d1));
     }
@@ -900,6 +1201,27 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
             serde_json::json!([{ "tag": "v1", "new_sqlite_classes": do_classes }]),
         );
     }
+    // Workflows are validated above (unique `WORKFLOW_*` bindings and
+    // classes, no settings Cello cannot model): the name is derived from
+    // the binding, scoped to this fleet like every other resource here.
+    if let Some(entries) = manifest.get("workflows").and_then(Value::as_array) {
+        let workflows: Vec<Value> = entries
+            .iter()
+            .filter_map(|entry| {
+                let binding = entry.get("bindingName").and_then(Value::as_str)?;
+                let class = entry.get("className").and_then(Value::as_str)?;
+                Some(serde_json::json!({
+                    "binding": binding,
+                    "name": workflow_config_name(binding),
+                    "class_name": class,
+                }))
+            })
+            .collect();
+        if !workflows.is_empty() {
+            config.insert("workflows".into(), Value::Array(workflows));
+        }
+    }
+
     if !vars.is_empty() {
         config.insert("vars".into(), Value::Object(vars));
     }
@@ -982,15 +1304,221 @@ mod tests {
     }
 
     #[test]
-    fn hyperdrive_browser_sandbox_workflows_refused() {
+    fn hyperdrive_browser_sandbox_refused() {
         for manifest in [
             json!({ "version": 7, "bindings": { "hyperdrive": ["db"] } }),
             json!({ "version": 6, "bindings": { "browser": "BROWSER" } }),
             json!({ "version": 7, "bindings": {}, "sandbox": {} }),
-            json!({ "version": 7, "bindings": {}, "workflows": [] }),
         ] {
             assert!(validate_manifest(&manifest, false).is_err(), "{manifest}");
         }
+    }
+
+    fn workflow_manifest(entries: Value) -> Value {
+        json!({ "version": 7, "bindings": {}, "workflows": entries })
+    }
+
+    fn one_workflow() -> Value {
+        json!([{ "bindingName": "WORKFLOW_REPORTS", "className": "ReportWorkflow" }])
+    }
+
+    #[test]
+    fn workflows_require_version_type_and_entries() {
+        // Empty, old-version, and non-Worker declarations all fail with
+        // the upstream sentence.
+        for manifest in [
+            workflow_manifest(json!([])),
+            json!({ "version": 6, "bindings": {}, "workflows": one_workflow() }),
+            json!({ "version": 7, "type": "static", "bindings": {}, "workflows": one_workflow() }),
+            json!({
+                "version": 7, "type": "spa", "bindings": {}, "workflows": one_workflow(),
+            }),
+        ] {
+            let err = validate_manifest(&manifest).unwrap_err();
+            assert!(
+                err.body()
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains("requires a Void Worker"),
+                "{manifest}"
+            );
+        }
+        assert!(validate_manifest(&workflow_manifest(one_workflow())).is_ok());
+    }
+
+    #[test]
+    fn workflows_reject_bad_shapes() {
+        // Bad binding, bad class, extra key, duplicate binding, duplicate
+        // class: all fail with the upstream uniqueness sentence.
+        for entries in [
+            json!([{ "bindingName": "REPORTS", "className": "ReportWorkflow" }]),
+            json!([{ "bindingName": "workflow_reports", "className": "ReportWorkflow" }]),
+            json!([{ "bindingName": "WORKFLOW_REPORTS", "className": "1Report" }]),
+            json!([{ "bindingName": "WORKFLOW_REPORTS", "className": "ReportWorkflow", "extra": 1 }]),
+            json!([
+                { "bindingName": "WORKFLOW_A", "className": "AWorkflow" },
+                { "bindingName": "WORKFLOW_A", "className": "BWorkflow" },
+            ]),
+            json!([
+                { "bindingName": "WORKFLOW_A", "className": "SameWorkflow" },
+                { "bindingName": "WORKFLOW_B", "className": "SameWorkflow" },
+            ]),
+        ] {
+            let manifest = workflow_manifest(entries);
+            let err = validate_manifest(&manifest).unwrap_err();
+            assert!(
+                err.body()
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains("unique local Workflow bindings and classes"),
+                "{manifest}"
+            );
+        }
+        // A clash with any other binding (here a KV name) fails the same way.
+        let clash = validate_manifest(&json!({
+            "version": 7,
+            "bindings": { "kv": ["WORKFLOW_DUP"] },
+            "workflows": [{ "bindingName": "WORKFLOW_DUP", "className": "DupWorkflow" }],
+        }))
+        .unwrap_err();
+        assert!(
+            clash
+                .body()
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("unique local Workflow bindings and classes"),
+            "{}",
+            clash.body()
+        );
+    }
+
+    #[test]
+    fn workflows_reject_untranslatable_declarations() {
+        // Settings Cello cannot model, and bindings whose derived name
+        // would overflow Cello's 64-character limit, are refused loudly.
+        let settings = validate_manifest(&workflow_manifest(json!([{
+            "bindingName": "WORKFLOW_REPORTS",
+            "className": "ReportWorkflow",
+            "settings": { "schedules": [{ "cron": "0 0 * * *" }] },
+        }])))
+        .unwrap_err();
+        assert!(
+            settings
+                .body()
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("not supported on this platform"),
+            "{}",
+            settings.body()
+        );
+        let long = format!("WORKFLOW_{}", "A".repeat(120));
+        let too_long = validate_manifest(&workflow_manifest(json!([{
+            "bindingName": long,
+            "className": "LongWorkflow",
+        }])))
+        .unwrap_err();
+        assert!(
+            too_long
+                .body()
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("64 characters"),
+            "{}",
+            too_long.body()
+        );
+        // An empty settings object carries nothing: it deploys.
+        assert!(
+            validate_manifest(&workflow_manifest(json!([{
+                "bindingName": "WORKFLOW_REPORTS",
+                "className": "ReportWorkflow",
+                "settings": {},
+            }])))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn workflows_translate_to_cello_config() {
+        let validated = validate_manifest(&json!({
+            "version": 7,
+            "bindings": { "kv": ["CACHE"] },
+            "workflows": [
+                { "bindingName": "WORKFLOW_REPORTS", "className": "ReportWorkflow" },
+                { "bindingName": "WORKFLOW_MAIL_2", "className": "MailWorkflow" },
+            ],
+        }))
+        .unwrap();
+        let workflows = cello_config("my-app", &validated, "index.js")
+            .get("workflows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            workflows,
+            vec![
+                json!({ "binding": "WORKFLOW_REPORTS", "name": "workflow-reports", "class_name": "ReportWorkflow" }),
+                json!({ "binding": "WORKFLOW_MAIL_2", "name": "workflow-mail-2", "class_name": "MailWorkflow" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn static_refuses_worker_fields() {
+        for manifest in [
+            json!({ "version": 3, "type": "static", "bindings": { "kv": ["CACHE"] } }),
+            json!({ "version": 3, "type": "spa", "bindings": { "d1": ["DB"] } }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "vars": { "A": "b" } }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "queues": [{ "name": "q", "bindingName": "Q" }] }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "schedules": [{ "cron": "* * * * *" }] }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "migrations": { "pending": 1 } }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "durableObjects": { "bindings": [] } }),
+        ] {
+            let err = validate_manifest(&manifest).unwrap_err();
+            assert!(
+                err.body()
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains("static/spa deployments carry none"),
+                "{manifest}"
+            );
+        }
+        for manifest in [
+            json!({ "version": 3, "type": "static", "bindings": {} }),
+            json!({ "version": 3, "type": "spa", "bindings": {} }),
+        ] {
+            assert!(validate_manifest(&manifest).is_ok(), "{manifest}");
+        }
+    }
+
+    #[test]
+    fn static_config_is_workerless_with_spa_fallback() {
+        let validated =
+            validate_manifest(&json!({ "version": 3, "type": "static", "bindings": {} })).unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(config.get("main"), None);
+        assert_eq!(config.get("no_bundle"), None);
+        assert_eq!(config.get("rules"), None);
+        let assets = config.get("assets").unwrap();
+        assert_eq!(assets.get("not_found_handling"), Some(&json!("none")));
+        assert_eq!(assets.get("run_worker_first"), None);
+        assert_eq!(assets.get("directory"), Some(&json!("../client")));
+
+        let validated =
+            validate_manifest(&json!({ "version": 3, "type": "spa", "bindings": {} })).unwrap();
+        let assets = cello_config("my-app", &validated, "index.js")
+            .get("assets")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            assets.get("not_found_handling"),
+            Some(&json!("single-page-application"))
+        );
     }
 
     #[test]

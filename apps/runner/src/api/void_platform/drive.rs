@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use crate::{
     db,
     deployment_target::{
-        advance_desired, ensure_production_target, get_deployment, open_deployment, AdvanceOutcome,
-        TargetDeployStatus, TargetIntent,
+        advance_desired, ensure_production_target, get_deployment, in_flight_deployment,
+        open_deployment, AdvanceOutcome, TargetDeployStatus, TargetIntent,
     },
     host::{exec, s3},
     models::now_iso,
@@ -138,6 +138,39 @@ pub async fn drive_upload(
     // deploy to a non-Void (git-sourced) project fails there no matter how
     // complete the upload is. This stays the single enforcement point.
     debug_assert!(is_void_project(&state.pool, &app.id).await.unwrap_or(false));
+    let target = ensure_production_target(&state.pool, &app.id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "void target ensure failed");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            )
+        })?;
+    // One in-flight deploy at a time per project: a second POST while the
+    // target drives is a 409 naming the winning attempt — exactly the
+    // shape the stock CLI parses (`deployment`), pointing the operator at
+    // `project status` instead of forking a second attempt. The idempotent
+    // retry above already replayed, so anything in flight here is a
+    // genuinely concurrent deploy.
+    if let Some(active) = in_flight_deployment(&state.pool, &target.id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "void conflict check failed");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            )
+        })?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": "deploy in progress", "deployment": active.id })),
+        )
+            .into_response());
+    }
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
     if !validated.deferred_edge.is_empty() {
@@ -198,16 +231,6 @@ pub async fn drive_upload(
         }
     };
     let _ = tokio::fs::remove_dir_all(&work).await;
-    let target = ensure_production_target(&state.pool, &app.id)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "void target ensure failed");
-            err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "authority unavailable".into(),
-            )
-        })?;
     let outcome = advance_desired(&state.pool, &target.id, &sha, TargetIntent::Upload)
         .await
         .map_err(|e| {

@@ -230,6 +230,25 @@ pub async fn get_deployment(
     .await
 }
 
+/// The newest in-flight attempt on one target (`queued`…`activating`), if
+/// any: a second deploy POST while this row drives is a 409 (`deploy in
+/// progress`), never a supersede — the conflict names the winning attempt.
+/// Superseded-but-still-driving rows count: they still own the pipeline.
+pub async fn in_flight_deployment(
+    pool: &SqlitePool,
+    target_id: &str,
+) -> sqlx::Result<Option<TargetDeployment>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment \
+         WHERE target_id = ? \
+         AND status IN ('queued','building','checking','staging','migrating','activating') \
+         ORDER BY generation DESC, rowid DESC LIMIT 1"
+    )))
+    .bind(target_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Read the live attempt for one generation: the newest in-flight row
 /// (`queued`…`activating`) at exactly that generation. The pipeline adopts
 /// this row when [`advance_desired`] coalesces (same SHA already running)
@@ -1957,5 +1976,100 @@ mod tests {
         assert!(!supersede_claim(&pool, &target.id, "no-such-row")
             .await
             .expect("missing"));
+    }
+    /// The deploy-conflict read: the newest in-flight row wins, a closed
+    /// target reads empty, and a superseded-but-driving row still counts.
+    #[tokio::test]
+    async fn in_flight_deployment_names_the_driving_attempt() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "conflict").await;
+        let target = ensure_production_target(&pool, "conflict")
+            .await
+            .expect("prod");
+        assert!(in_flight_deployment(&pool, &target.id)
+            .await
+            .expect("read")
+            .is_none());
+        let AdvanceOutcome::Advanced {
+            deployment_id: first,
+            generation: first_gen,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Upload)
+            .await
+            .expect("advance")
+        else {
+            panic!("must allocate");
+        };
+        assert_eq!(
+            in_flight_deployment(&pool, &target.id)
+                .await
+                .expect("read")
+                .expect("driving")
+                .id,
+            first
+        );
+        // The driver claims the first row before the second deploy lands:
+        // the advance cannot supersede a driving row, so both stay
+        // in-flight and the conflict names the newest.
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &first,
+                first_gen,
+                TargetDeployStatus::Building,
+                None,
+            )
+            .await
+            .expect("claim"),
+            TransitionOutcome::Applied
+        );
+        let AdvanceOutcome::Advanced {
+            deployment_id: second,
+            ..
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Upload)
+            .await
+            .expect("advance again")
+        else {
+            panic!("must allocate again");
+        };
+        assert_eq!(
+            in_flight_deployment(&pool, &target.id)
+                .await
+                .expect("read")
+                .expect("winner")
+                .id,
+            second
+        );
+        // The winner closes terminally: the older driving row still counts.
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &second,
+                first_gen + 1,
+                TargetDeployStatus::Failed,
+                Some("boom"),
+            )
+            .await
+            .expect("fail"),
+            TransitionOutcome::Applied
+        );
+        assert_eq!(
+            in_flight_deployment(&pool, &target.id)
+                .await
+                .expect("read")
+                .expect("older still drives")
+                .id,
+            first
+        );
+        // The older row lost its generation: only the claim cleanup can
+        // close it. Afterwards the target reads empty again.
+        assert!(supersede_claim(&pool, &target.id, &first)
+            .await
+            .expect("supersede"));
+        assert!(in_flight_deployment(&pool, &target.id)
+            .await
+            .expect("read")
+            .is_none());
     }
 }

@@ -754,7 +754,26 @@ async fn resolve_worker(
     app_id: &str,
     payload: &DeployPayload,
 ) -> Result<StagedWorker, axum::response::Response> {
-    let bad = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
+    // Workerless deploys (`type: static/spa`) carry no Worker modules: the
+    // asset manifest alone finalizes. A Worker beside a static manifest is
+    // refused (it has nowhere to run) rather than silently dropped.
+    let workerless = payload.manifest.as_ref().is_some_and(|m| {
+        matches!(
+            m.get("type").and_then(Value::as_str),
+            Some("static" | "spa")
+        )
+    });
+    if workerless {
+        if payload.worker_files.is_some() || payload.worker_input.is_some() {
+            return Err(bad(
+                "static/spa deployments carry no Worker; deploy without worker modules".into(),
+            ));
+        }
+        return Ok(StagedWorker {
+            staging_id: crate::models::new_id(),
+            modules: Vec::new(),
+        });
+    }
     match (&payload.worker_files, &payload.worker_input) {
         (Some(_), Some(_)) => Err(bad(
             "workerFiles and workerInput are mutually exclusive".into()
@@ -995,13 +1014,19 @@ pub async fn deploy_handler(
         Ok(staged) => staged,
         Err(res) => return res,
     };
-    // The entry the pipeline boots: `workerMain` or the Void default.
-    let entry = manifest
-        .get("workerMain")
-        .and_then(Value::as_str)
-        .unwrap_or("index.js")
-        .to_string();
-    if !staged.modules.iter().any(|(name, _)| name == &entry) {
+    // The entry the pipeline boots: `workerMain` or the Void default. A
+    // workerless deploy has no modules, so there is no entry to resolve.
+    let workerless = matches!(super::manifest::manifest_type(&manifest), "static" | "spa");
+    let entry = if workerless {
+        String::new()
+    } else {
+        manifest
+            .get("workerMain")
+            .and_then(Value::as_str)
+            .unwrap_or("index.js")
+            .to_string()
+    };
+    if !workerless && !staged.modules.iter().any(|(name, _)| name == &entry) {
         return err(
             StatusCode::BAD_REQUEST,
             "invalid_manifest",
