@@ -72,8 +72,12 @@ impl Refusal {
 pub struct Validated {
     pub manifest: Value,
     pub artifact_digest: String,
-    /// Manifest sections accepted but deferred to edge-rule translation
-    /// (MVP gap): named in the deploy log, never silently dropped.
+    /// Edge sections the deploy carries (for the deploy log): redirect,
+    /// header and fallback rules ride in the uploaded worker bundle, timed
+    /// ISR rides in the app worker against its ISR KV namespace, and
+    /// `assetConfig` is translated into the Cello assets block (marked
+    /// `(translated)`). Nothing here is silently dropped: anything Cello
+    /// cannot express is refused in `validate_edge`.
     pub deferred_edge: Vec<String>,
 }
 
@@ -207,6 +211,8 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
         }
     }
 
+    validate_edge(obj)?;
+
     let mut deferred_edge = Vec::new();
     for key in [
         "revalidate",
@@ -214,7 +220,6 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
         "pathRevalidate",
         "pages",
         "prerender",
-        "assetConfig",
         "headerRules",
         "redirectRules",
         "fallbackRules",
@@ -224,6 +229,13 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
         if obj.contains_key(key) {
             deferred_edge.push(key.to_string());
         }
+    }
+    // `assetConfig` is not deferred: its two known keys translate into the
+    // Cello assets block in `cello_config` below (same vocabulary, same
+    // meaning). Anything else in it is refused above, so the block below
+    // copies only validated keys.
+    if obj.contains_key("assetConfig") {
+        deferred_edge.push("assetConfig(translated)".to_string());
     }
 
     // `limits.cpuMs` is the only limit Cello honours (`limits.cpu_ms`,
@@ -257,6 +269,285 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
         artifact_digest: digest(&canonical_json),
         deferred_edge,
     })
+}
+
+/// Literal-hostname check mirroring `@void/deploy-core`'s
+/// `LITERAL_HOSTNAME_REGEX` (`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$`):
+/// a scheme, port, path or wildcard never reaches the edge matcher.
+fn is_literal_hostname(host: &str) -> bool {
+    let mut labels = host.split('.');
+    let mut count = 0;
+    let mut last = "";
+    for label in labels.by_ref() {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return false;
+        }
+        last = label;
+        count += 1;
+    }
+    count >= 2 && last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Shape validation for one routing-rules list, with the stock CLI's own
+/// sentences (`@void/deploy-core` `validateRoutingRules`). `host` rules are
+/// accepted: the uploaded worker bundle evaluates them itself (the stock
+/// build compiles edge rules into the worker and this platform routes every
+/// request worker-first), so a host-scoped rule is served, not dropped.
+fn validate_routing_rules(list: &Value, kind: &str) -> Result<(), Refusal> {
+    let malformed = |detail: String| Refusal::Malformed(detail);
+    let Some(rules) = list.as_array() else {
+        return Err(malformed(format!(
+            "invalid manifest shape: {kind} must be an array"
+        )));
+    };
+    if rules.len() > 2000 {
+        return Err(malformed(format!(
+            "invalid manifest shape: {kind} has {} entries, exceeds the 2000 per-list limit",
+            rules.len()
+        )));
+    }
+    let rewrites_only = kind == "fallbackRules";
+    for rule in rules {
+        let Some(rule) = rule.as_object() else {
+            return Err(malformed(format!(
+                "invalid manifest shape: {kind} entries must be objects"
+            )));
+        };
+        let (Some(source), Some(destination), Some(status)) = (
+            rule.get("source").and_then(Value::as_str),
+            rule.get("destination").and_then(Value::as_str),
+            rule.get("status").and_then(Value::as_u64),
+        ) else {
+            return Err(malformed(format!(
+                "invalid manifest shape: {kind} entries must have string source, string destination, and numeric status"
+            )));
+        };
+        let source_ref = serde_json::to_string(&source).unwrap_or_default();
+        if rewrites_only && status != 200 {
+            return Err(malformed(format!(
+                "invalid manifest shape: {kind} entry {source_ref} status must be 200 (fallbacks are rewrites only)"
+            )));
+        }
+        if !rewrites_only && ![200, 301, 302, 303, 307, 308].contains(&status) {
+            return Err(malformed(format!(
+                "invalid manifest shape: {kind} entry {source_ref} status must be one of 200, 301, 302, 303, 307, 308 (200 = rewrite, 3xx = redirect)"
+            )));
+        }
+        if status == 200 {
+            let condition = if rewrites_only {
+                ""
+            } else {
+                " when status is 200"
+            };
+            if destination.contains('?') {
+                return Err(malformed(format!(
+                    "invalid manifest shape: {kind} entry {source_ref} destination must not contain a query string{condition}"
+                )));
+            }
+            if !destination.starts_with('/') {
+                return Err(malformed(format!(
+                    "invalid manifest shape: {kind} entry {source_ref} destination must be path-absolute (start with \"/\"){condition}"
+                )));
+            }
+            if destination.starts_with("//") {
+                return Err(malformed(format!(
+                    "invalid manifest shape: {kind} entry {source_ref} destination must not start with \"//\" (protocol-relative URLs parse cross-origin; use a single-slash path-absolute destination)"
+                )));
+            }
+        }
+        if let Some(host) = rule.get("host") {
+            let Some(host) = host.as_str() else {
+                return Err(malformed(format!(
+                    "invalid manifest shape: {kind} entry {source_ref} host must be a string"
+                )));
+            };
+            if !is_literal_hostname(&host.to_lowercase()) {
+                return Err(malformed(format!(
+                    "invalid manifest shape: {kind} entry {source_ref} host must be a literal hostname (e.g. \"www.example.com\"; no scheme, port, path, or wildcards): {}",
+                    serde_json::to_string(&host).unwrap_or_default()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Edge-field shapes, with the stock CLI's own sentences. Redirect, header
+/// and fallback rules ride in the uploaded worker bundle (the stock build
+/// compiles them into the worker; every request reaches the worker first),
+/// `assetConfig` translates into the Cello assets block, and timed ISR
+/// (`revalidate`, `pathRevalidate`, `pages[].revalidate`) is enforced by
+/// the app worker against its ISR KV namespace. `alwaysUseHttps: true`
+/// cannot be honoured — Cello terminates no TLS, and the worker's own
+/// upgrade would loop on plain-HTTP serving — so it fails the deploy
+/// instead of shipping an app that redirects to an https the fleet never
+/// serves.
+fn validate_edge(obj: &serde_json::Map<String, Value>) -> Result<(), Refusal> {
+    let malformed = |detail: &str| Refusal::Malformed(format!("invalid manifest shape: {detail}"));
+    for key in [
+        "workerMain",
+        "compatibilityDate",
+        "hashedAssetsPrefix",
+        "framework",
+    ] {
+        if obj.get(key).is_some_and(|v| !v.is_string()) {
+            return Err(malformed(&format!("{key} must be a string")));
+        }
+    }
+    for (key, kind) in [
+        ("redirectRules", "redirectRules"),
+        ("fallbackRules", "fallbackRules"),
+    ] {
+        if let Some(list) = obj.get(key) {
+            validate_routing_rules(list, kind)?;
+        }
+    }
+    if let Some(rules) = obj.get("headerRules") {
+        let Some(rules) = rules.as_array() else {
+            return Err(malformed("headerRules must be an array"));
+        };
+        for rule in rules {
+            let Some(rule) = rule.as_object() else {
+                return Err(malformed("headerRules entries must be objects"));
+            };
+            if rule.get("pattern").and_then(Value::as_str).is_none() {
+                return Err(malformed("headerRules entries must have a string pattern"));
+            }
+            let Some(headers) = rule.get("headers").and_then(Value::as_array) else {
+                return Err(malformed("headerRules entries must have a headers array"));
+            };
+            for pair in headers {
+                let ok = pair
+                    .as_array()
+                    .is_some_and(|pair| pair.len() == 2 && pair.iter().all(Value::is_string));
+                if !ok {
+                    return Err(malformed(
+                        "headerRules headers entries must be [name, value] string pairs",
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(asset_config) = obj.get("assetConfig") {
+        let Some(asset_config) = asset_config.as_object() else {
+            return Err(malformed("assetConfig must be an object"));
+        };
+        for (key, value) in asset_config {
+            match key.as_str() {
+                "not_found_handling" => {
+                    let ok = value.as_str().is_some_and(|v| {
+                        ["none", "single-page-application", "404-page"].contains(&v)
+                    });
+                    if !ok {
+                        return Err(malformed("assetConfig.not_found_handling must be one of none, single-page-application, 404-page"));
+                    }
+                }
+                "html_handling" => {
+                    let ok = value.as_str().is_some_and(|v| {
+                        [
+                            "auto-trailing-slash",
+                            "force-trailing-slash",
+                            "drop-trailing-slash",
+                            "none",
+                        ]
+                        .contains(&v)
+                    });
+                    if !ok {
+                        return Err(malformed("assetConfig.html_handling must be one of auto-trailing-slash, force-trailing-slash, drop-trailing-slash, none"));
+                    }
+                }
+                // Cello's assets block takes only directory, binding,
+                // html_handling, not_found_handling and run_worker_first:
+                // any other key stops the deployment, so it fails here
+                // with the field named instead of vanishing below.
+                _ => {
+                    return Err(Refusal::Malformed(format!(
+                        "assetConfig.{key} is not supported on this platform (supported: not_found_handling, html_handling)"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(https) = obj.get("alwaysUseHttps") {
+        if !https.is_boolean() {
+            return Err(malformed("alwaysUseHttps must be a boolean"));
+        }
+        if https == &Value::Bool(true) {
+            return Err(Refusal::Malformed(
+                "alwaysUseHttps is not supported on this platform (Cello terminates no TLS; the worker's own upgrade would loop on plain-HTTP serving). Terminate TLS in front of the runner or leave it off."
+                    .into(),
+            ));
+        }
+    }
+    if let Some(revalidate) = obj.get("revalidate") {
+        let ok = revalidate.as_u64().is_some()
+            || revalidate
+                .as_object()
+                .is_some_and(|map| map.values().all(|v| v.as_u64().is_some()));
+        if !ok {
+            if revalidate.is_object() {
+                return Err(malformed("revalidate values must be numbers"));
+            }
+            return Err(malformed("revalidate must be a number or object"));
+        }
+    }
+    if let Some(path_revalidate) = obj.get("pathRevalidate") {
+        let Some(map) = path_revalidate.as_object() else {
+            return Err(malformed("pathRevalidate must be an object"));
+        };
+        for (pathname, value) in map {
+            if value.as_u64().is_none() {
+                return Err(malformed(&format!(
+                    "pathRevalidate.{pathname} must be a number"
+                )));
+            }
+        }
+    }
+    if let Some(pages) = obj.get("pages") {
+        let Some(pages) = pages.as_array() else {
+            return Err(malformed("pages must be an array"));
+        };
+        if pages.len() > 5000 {
+            return Err(malformed(&format!(
+                "pages has {} entries, exceeds the 5000 entry limit",
+                pages.len()
+            )));
+        }
+        for entry in pages {
+            let Some(entry) = entry.as_object() else {
+                return Err(malformed("each pages entry must be an object"));
+            };
+            if entry
+                .get("pattern")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(malformed("pages entry pattern must be a string"));
+            }
+            if entry
+                .get("revalidate")
+                .is_some_and(|v| v.as_u64().is_none())
+            {
+                return Err(malformed("pages entry revalidate must be a number"));
+            }
+        }
+    }
+    if let Some(prerender) = obj.get("prerender") {
+        if prerender
+            .as_array()
+            .is_none_or(|items| items.iter().any(|item| !item.is_string()))
+        {
+            return Err(malformed("prerender must be an array of strings"));
+        }
+    }
+    Ok(())
 }
 
 /// Build the `dist/ssr/wrangler.json` the stock pipeline consumes, from a
@@ -434,15 +725,29 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         "rules".into(),
         serde_json::json!([{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }]),
     );
-    config.insert(
-        "assets".into(),
-        serde_json::json!({
-            "binding": "ASSETS",
-            "not_found_handling": "none",
-            "run_worker_first": ["/**"],
-            "directory": "../client",
-        }),
-    );
+    // Edge rules that name files: `assetConfig` translates key-for-key into
+    // the Cello assets block (same vocabulary, same meaning; anything else
+    // was refused in `validate_edge`). Redirect, header and fallback rules
+    // need no asset file: the stock build compiles them into the uploaded
+    // worker and every request reaches the worker first (`run_worker_first`
+    // below), so the worker serves them. `html_handling` is only set when
+    // the manifest names it; otherwise Cello's default
+    // (`auto-trailing-slash`) applies, as on Cloudflare static assets.
+    let mut assets = serde_json::json!({
+        "binding": "ASSETS",
+        "not_found_handling": "none",
+        "run_worker_first": ["/**"],
+        "directory": "../client",
+    });
+    if let Some(edge) = manifest.get("assetConfig").and_then(Value::as_object) {
+        if let Some(not_found) = edge.get("not_found_handling") {
+            assets["not_found_handling"] = not_found.clone();
+        }
+        if let Some(html) = edge.get("html_handling") {
+            assets["html_handling"] = html.clone();
+        }
+    }
+    config.insert("assets".into(), assets);
     if !d1.is_empty() {
         config.insert("d1_databases".into(), Value::Array(d1));
     }
@@ -701,5 +1006,142 @@ mod tests {
                 "{limits}"
             );
         }
+    }
+    fn edge_shapes_use_stock_sentences() {
+        // Shape failures carry the stock CLI's own wording.
+        for (manifest, fragment) in [
+            (
+                json!({"version": 7, "redirectRules": [{"source": "/o", "destination": "/n", "status": 302}, {"source": "/o2", "destination": "/n2", "status": 399}]}),
+                "status must be one of",
+            ),
+            (
+                json!({"version": 7, "fallbackRules": [{"source": "/o", "destination": "/n", "status": 301}]}),
+                "status must be 200 (fallbacks are rewrites only)",
+            ),
+            (
+                json!({"version": 7, "redirectRules": [{"source": "/o", "destination": "/n?x=1", "status": 200}]}),
+                "destination must not contain a query string",
+            ),
+            (
+                json!({"version": 7, "redirectRules": [{"source": "/o", "destination": "https://evil.test/x", "status": 200}]}),
+                "destination must be path-absolute",
+            ),
+            (
+                json!({"version": 7, "redirectRules": [{"source": "/o", "destination": "/n", "status": 302, "host": "*.example.com"}]}),
+                "must be a literal hostname",
+            ),
+            (
+                json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": [["x-a", 1]]}]}),
+                "[name, value] string pairs",
+            ),
+            (
+                json!({"version": 7, "assetConfig": {"not_found_handling": "shell"}}),
+                "not_found_handling must be one of",
+            ),
+            (
+                json!({"version": 7, "assetConfig": {"run_worker_first": true}}),
+                "assetConfig.run_worker_first is not supported",
+            ),
+            (
+                json!({"version": 7, "revalidate": "soon"}),
+                "revalidate must be a number or object",
+            ),
+            (
+                json!({"version": 7, "pathRevalidate": {"/a": "soon"}}),
+                "pathRevalidate./a must be a number",
+            ),
+            (
+                json!({"version": 7, "pages": [{"pattern": "", "revalidate": 60}]}),
+                "pattern must be a string",
+            ),
+            (
+                json!({"version": 7, "prerender": ["/ok", 7]}),
+                "prerender must be an array of strings",
+            ),
+        ] {
+            let err = validate_manifest(&manifest).unwrap_err();
+            let body = err.body();
+            assert_eq!(
+                body.get("error"),
+                Some(&Value::from("invalid_manifest")),
+                "{manifest}"
+            );
+            assert!(
+                body.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains(fragment),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn always_use_https_true_is_refused_not_dropped() {
+        let err = validate_manifest(&json!({"version": 7, "alwaysUseHttps": true})).unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.body()
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("alwaysUseHttps is not supported"),
+            "{}",
+            err.body()
+        );
+        // Off (or absent) passes: the worker enforces nothing then.
+        assert!(validate_manifest(&json!({"version": 7, "alwaysUseHttps": false})).is_ok());
+    }
+
+    #[test]
+    fn edge_sections_pass_and_name_the_log() {
+        let validated = validate_manifest(&json!({
+            "version": 7,
+            "assetConfig": {"not_found_handling": "single-page-application", "html_handling": "none"},
+            "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
+            "headerRules": [{"pattern": "/assets/*", "headers": [["cache-control", "public, max-age=31536000, immutable"]]}],
+            "fallbackRules": [{"source": "/app/*", "destination": "/app", "status": 200}],
+            "revalidate": 60,
+            "pathRevalidate": {"/priced": 30},
+            "pages": [{"pattern": "/blog/*", "revalidate": 60}],
+            "prerender": ["/about"],
+            "hashedAssetsPrefix": "assets",
+        }))
+        .unwrap();
+        for key in [
+            "redirectRules",
+            "headerRules",
+            "fallbackRules",
+            "revalidate",
+            "pathRevalidate",
+            "pages",
+            "prerender",
+            "hashedAssetsPrefix",
+            "assetConfig(translated)",
+        ] {
+            assert!(validated.deferred_edge.contains(&key.to_string()), "{key}");
+        }
+        let config = cello_config("my-app", &validated, "index.js");
+        let assets = config.get("assets").unwrap();
+        assert_eq!(
+            assets.get("not_found_handling"),
+            Some(&Value::from("single-page-application"))
+        );
+        assert_eq!(assets.get("html_handling"), Some(&Value::from("none")));
+        assert_eq!(
+            assets.get("run_worker_first"),
+            Some(&json!(["/**"])),
+            "every request still reaches the worker that serves the rules"
+        );
+    }
+
+    #[test]
+    fn asset_defaults_stay_when_unmentioned() {
+        let validated = validate_manifest(&minimal(7)).unwrap();
+        assert!(validated.deferred_edge.is_empty());
+        let config = cello_config("my-app", &validated, "index.js");
+        let assets = config.get("assets").unwrap();
+        assert_eq!(assets.get("not_found_handling"), Some(&Value::from("none")));
+        assert!(assets.get("html_handling").is_none());
     }
 }

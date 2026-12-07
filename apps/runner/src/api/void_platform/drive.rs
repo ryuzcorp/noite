@@ -141,7 +141,7 @@ pub async fn drive_upload(
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
     if !validated.deferred_edge.is_empty() {
-        tracing::info!(edge = ?validated.deferred_edge, "void deploy defers edge translation to the MVP");
+        tracing::info!(edge = ?validated.deferred_edge, "void deploy carries edge rules in the worker bundle (run_worker_first /**); assetConfig translated into the Cello assets block");
     }
     let config = super::manifest::cello_config(&app.slug, &validated, &entry);
     // A fresh random work directory per deploy: the staging id is client

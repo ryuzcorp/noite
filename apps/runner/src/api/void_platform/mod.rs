@@ -31,12 +31,12 @@ mod ops;
 mod projects;
 pub(crate) mod remotedb;
 mod requests;
+mod revalidate;
 #[cfg(test)]
 mod route_tests;
 mod schema;
 mod secrets;
 mod stubs;
-
 use axum::{
     extract::DefaultBodyLimit,
     routing::{delete, get, patch, post, put},
@@ -121,6 +121,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/projects/{id}/deploy", post(deploy::deploy_handler))
         .route("/projects/{id}/rollback", post(ops::rollback_handler))
+        .route(
+            "/projects/{id}/revalidate",
+            post(revalidate::revalidate_handler),
+        )
         .route("/projects/{id}/logs", get(logs::logs_handler))
         .route("/projects/{id}/migrations", get(remotedb::status_handler))
         .route(
