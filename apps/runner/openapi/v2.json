@@ -1,0 +1,3316 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Noite Runner API",
+    "description": "",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "2"
+  },
+  "paths": {
+    "/v2/events/stream": {
+      "get": {
+        "tags": [],
+        "summary": "Project event feed as server-sent events (`project:read` on the project).\nThe `projectId` selector is required: there is no instance-wide feed.\nBrowsers use `fetch`, not `EventSource`: the grant travels in the\n`Authorization` header and is rechecked on every frame.",
+        "operationId": "events_stream",
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "query",
+            "description": "Project id (`project_id` is accepted too)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "description": "Optional channel filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Optional replay limit before the live tail",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project event feed as server-sent events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/pairing/revoke": {
+      "post": {
+        "tags": [],
+        "operationId": "revoke_handler",
+        "responses": {
+          "200": {
+            "description": "Calling grant revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No live pairing grant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Runner authority unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/pairing/token": {
+      "post": {
+        "tags": [],
+        "operationId": "token_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pairing grant minted; bearer shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request or bad/used/expired code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Runner authority unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v2/projects": {
+      "get": {
+        "tags": [],
+        "operationId": "list_projects_handler",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Last slug of the previous page; absent/empty starts from the first\nvisible project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Max projects to return; defaults to 50, clamps to 1–100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Visible projects, keyset-paginated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "get_project_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/ci/migrate": {
+      "post": {
+        "tags": [],
+        "operationId": "migrate_handler",
+        "responses": {
+          "200": {
+            "description": "Migrated noite.ci.yaml plus warnings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MigrateView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/required-checks": {
+      "get": {
+        "tags": [],
+        "operationId": "get_checks_handler",
+        "responses": {
+          "200": {
+            "description": "Runner-side required-check policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequiredChecksView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "set_checks_handler",
+        "responses": {
+          "200": {
+            "description": "Replaced required-check policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequiredChecksView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/runs": {
+      "get": {
+        "tags": [],
+        "operationId": "list_runs_handler",
+        "responses": {
+          "200": {
+            "description": "Newest-first run page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunPage"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "queue_run_handler",
+        "responses": {
+          "200": {
+            "description": "Queued workflow run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/runs/{run_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "run_status_handler",
+        "responses": {
+          "200": {
+            "description": "One run's lifecycle and pins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/runs/{run_id}/cancel": {
+      "post": {
+        "tags": [],
+        "operationId": "cancel_run_handler",
+        "responses": {
+          "200": {
+            "description": "Cancelled run (terminal rows refuse)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/runs/{run_id}/log": {
+      "get": {
+        "tags": [],
+        "operationId": "run_log_handler",
+        "responses": {
+          "200": {
+            "description": "One run's bounded log tail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLogView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/runs/{run_id}/rerun": {
+      "post": {
+        "tags": [],
+        "operationId": "rerun_handler",
+        "responses": {
+          "200": {
+            "description": "Fresh attempt with the same inputs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/ci/runs/{run_id}/statuses": {
+      "get": {
+        "tags": [],
+        "operationId": "run_statuses_handler",
+        "responses": {
+          "200": {
+            "description": "Derived commit-status payloads for the pinned SHA",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CommitStatusView"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/projects/{project_id}/d1/schema": {
+      "get": {
+        "tags": [],
+        "operationId": "dump_schema_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live DDL plus applied migrations, no rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaDump"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/deployments": {
+      "post": {
+        "tags": [],
+        "operationId": "trigger_deployment_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerDeploymentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The queued deployment attempt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetAttempt"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/deployments/{deployment_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "deployment_status_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Target deployment attempt id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The target deployment attempt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetAttempt"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/deployments/{deployment_id}/log": {
+      "get": {
+        "tags": [],
+        "operationId": "deployment_log_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Target deployment attempt id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The target attempt's outcome line",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentLog"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/deployments/{deployment_id}/stream": {
+      "get": {
+        "tags": [],
+        "summary": "One deployment attempt's row as it runs: the distinct path for following\na single build. The row is looked up scoped by the path's project (a\nforeign deployment reads as 404), and the grant must clear\n`project:read` on the deployment's own target — so a target-scoped grant\nfollows only its target's attempts, never production's.",
+        "operationId": "deployment_stream",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "deployment_id",
+            "in": "path",
+            "description": "Deployment attempt id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One deployment attempt as it runs, as server-sent events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/logs/stream": {
+      "get": {
+        "tags": [],
+        "summary": "Live log tail for one project (or one of its targets): the merged\ningested-OTel ring plus the fleet's in-memory tail, woken by the existing\n`log_notify` watch. Every wake resolves a fresh scope and re-checks\nliveness after the read, so a renamed slug or a deleted project never\nserves stale bytes; the grant verdict comes last, at the yield boundary.",
+        "operationId": "logs_stream",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "targetId",
+            "in": "query",
+            "description": "Target id; absent is production",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live log tail as server-sent events",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/rollback": {
+      "post": {
+        "tags": [],
+        "operationId": "rollback_target_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerRollbackBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The queued rollback attempt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetAttempt"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandbox-policy": {
+      "get": {
+        "tags": [],
+        "operationId": "get_policy_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project opt-in state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [],
+        "operationId": "set_policy_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Project opt-in state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes": {
+      "get": {
+        "tags": [],
+        "operationId": "list_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Live workspaces",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SandboxView"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [],
+        "operationId": "open_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Opened workspace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "status_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Workspace lifecycle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/close": {
+      "post": {
+        "tags": [],
+        "operationId": "close_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Closed workspace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/exec": {
+      "post": {
+        "tags": [],
+        "operationId": "exec_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Started exec session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "poll_exec_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "description": "Exec session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exec session output",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}/cancel": {
+      "post": {
+        "tags": [],
+        "operationId": "cancel_exec_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "description": "Exec session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelled exec session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/files": {
+      "get": {
+        "tags": [],
+        "operationId": "read_file_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Contained relative path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File contents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadFileResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [],
+        "operationId": "write_file_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteFileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "File write receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WriteFileResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports": {
+      "get": {
+        "tags": [],
+        "operationId": "list_ports_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Port grants (digests only)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PortView"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [],
+        "operationId": "grant_port_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantPortBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Port grant (bearer shown once)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortGrantView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports/{port}": {
+      "delete": {
+        "tags": [],
+        "operationId": "revoke_port_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sandbox_id",
+            "in": "path",
+            "description": "Sandbox id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "description": "Forwarded port",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/sync-status": {
+      "get": {
+        "tags": [],
+        "operationId": "project_sync_status_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Observe-loop status and committed target pointers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSyncStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/replay-links/{token}": {
+      "get": {
+        "tags": [],
+        "operationId": "link_diff_handler",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Report link bearer",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Immutable redacted diff for the linked report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/replays": {
+      "post": {
+        "tags": [],
+        "operationId": "start_run_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRunBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Queued replay run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartRunResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/replays/{replay_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "run_status_handler",
+        "parameters": [
+          {
+            "name": "replay_id",
+            "in": "path",
+            "description": "Replay run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Run lifecycle and pins",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSummary"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/replays/{replay_id}/cancel": {
+      "post": {
+        "tags": [],
+        "operationId": "cancel_run_handler",
+        "parameters": [
+          {
+            "name": "replay_id",
+            "in": "path",
+            "description": "Replay run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether the run moved to cancelled"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/replays/{replay_id}/diff": {
+      "get": {
+        "tags": [],
+        "operationId": "run_diff_handler",
+        "parameters": [
+          {
+            "name": "replay_id",
+            "in": "path",
+            "description": "Replay run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Immutable redacted diff",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/replays/{replay_id}/display": {
+      "get": {
+        "tags": [],
+        "operationId": "display_handler",
+        "parameters": [
+          {
+            "name": "replay_id",
+            "in": "path",
+            "description": "Replay run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "v2.1 display document: banners, stubs, side-effect diffs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayDisplay"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v2/replays/{replay_id}/links": {
+      "post": {
+        "tags": [],
+        "operationId": "issue_link_handler",
+        "parameters": [
+          {
+            "name": "replay_id",
+            "in": "path",
+            "description": "Replay run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueLinkBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Revocable report link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportLink"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/replays/{replay_id}/links/{link_id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "revoke_link_handler",
+        "parameters": [
+          {
+            "name": "replay_id",
+            "in": "path",
+            "description": "Replay run id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "link_id",
+            "in": "path",
+            "description": "Report link id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether the link revoked"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CancelView": {
+        "type": "object",
+        "description": "One cancelled run.",
+        "required": [
+          "runId",
+          "status"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "CloseBody": {
+        "type": "object",
+        "description": "`POST .../close`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CommitStatusView": {
+        "type": "object",
+        "description": "One derived commit-status payload (names the pinned trigger SHA).",
+        "required": [
+          "state",
+          "context",
+          "description",
+          "sha"
+        ],
+        "properties": {
+          "context": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string",
+            "description": "The SHA every payload in this response names."
+          },
+          "state": {
+            "type": "string"
+          },
+          "targetUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DeploymentLog": {
+        "type": "object",
+        "description": "One unified-target deployment attempt's outcome line. Finished attempts\nnever change, so callers may cache this by attempt id. The text is the\nattempt's own one-line close reason (`ERROR: …`); attempts still in\nflight or closed without one read an empty log.",
+        "required": [
+          "projectId",
+          "deploymentId",
+          "status",
+          "log"
+        ],
+        "properties": {
+          "deploymentId": {
+            "type": "string",
+            "description": "Attempt row id."
+          },
+          "log": {
+            "type": "string",
+            "description": "The attempt's close reason as an `ERROR:` line, or empty."
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Owning project id."
+          },
+          "status": {
+            "type": "string",
+            "description": "Persisted lifecycle at read time (same vocabulary as\n[`TargetAttempt::status`])."
+          }
+        }
+      },
+      "DiffView": {
+        "type": "object",
+        "description": "The immutable redacted comparison, as served to the grant that ran it\nor to a valid report-link bearer.",
+        "required": [
+          "replayId",
+          "verdict",
+          "matched",
+          "stepDiffs",
+          "tableDiffs",
+          "truncated",
+          "baseSchema",
+          "headSchema",
+          "schemasTruncated"
+        ],
+        "properties": {
+          "baseSchema": {
+            "type": "string"
+          },
+          "headSchema": {
+            "type": "string"
+          },
+          "matched": {
+            "type": "boolean"
+          },
+          "replayId": {
+            "type": "string"
+          },
+          "schemasTruncated": {
+            "type": "boolean"
+          },
+          "stepDiffs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepDiff"
+            }
+          },
+          "tableDiffs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TableDiff"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "verdict": {
+            "type": "string"
+          }
+        }
+      },
+      "DisplayBanner": {
+        "type": "object",
+        "description": "One display banner. Kinds are closed: `missing-fixture` (the scenario\nreferences fixture bindings the run stored no seed for),\n`degraded-edge` (truncated diffs, missing artifacts, errored run, or an\nunparseable stored scenario), and `reviewed-against-prod` (an Observe-mode\nsummary retained after artifact expiry: re-run before acting on it).",
+        "required": [
+          "kind",
+          "message"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`missing-fixture` | `degraded-edge` | `reviewed-against-prod`."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "ExecBody": {
+        "type": "object",
+        "description": "`POST .../exec`.",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "pty": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "ExecStatus": {
+        "type": "object",
+        "description": "One exec/file session snapshot.",
+        "required": [
+          "execId",
+          "sandboxId",
+          "generation",
+          "pty",
+          "done",
+          "cancelled",
+          "output",
+          "truncated"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "done": {
+            "type": "boolean"
+          },
+          "execId": {
+            "type": "string"
+          },
+          "exitCode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "output": {
+            "type": "string"
+          },
+          "pty": {
+            "type": "boolean"
+          },
+          "sandboxId": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GrantPortBody": {
+        "type": "object",
+        "description": "`POST .../ports`.",
+        "required": [
+          "port"
+        ],
+        "properties": {
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ttlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "IssueLinkBody": {
+        "type": "object",
+        "description": "Body of a report-link issue: optional TTL in hours (default 12, max 30 days).",
+        "properties": {
+          "ttlHours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MigrateBody": {
+        "type": "object",
+        "description": "`POST .../ci/migrate` body: one GHA workflow document.",
+        "required": [
+          "workflow"
+        ],
+        "properties": {
+          "workflow": {
+            "type": "string"
+          }
+        }
+      },
+      "MigrateDiagnosticView": {
+        "type": "object",
+        "description": "One migration diagnostic.",
+        "required": [
+          "path",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "MigrateView": {
+        "type": "object",
+        "description": "The migrated `noite.ci.yaml` plus non-fatal warnings.",
+        "required": [
+          "yaml",
+          "warnings"
+        ],
+        "properties": {
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MigrateDiagnosticView"
+            }
+          },
+          "yaml": {
+            "type": "string"
+          }
+        }
+      },
+      "OAuthError": {
+        "type": "object",
+        "description": "Standardized OAuth 2.0 error body (RFC 6749 §5.2). Descriptions are fixed\ngeneric strings — they never echo the code, the verifier, or internals.",
+        "required": [
+          "error",
+          "error_description"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_description": {
+            "type": "string"
+          }
+        }
+      },
+      "OpenBody": {
+        "type": "object",
+        "description": "`POST /v2/projects/{project_id}/sandboxes`.",
+        "required": [
+          "sha",
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "ttlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PolicyBody": {
+        "type": "object",
+        "description": "`PUT /v2/projects/{project_id}/sandbox-policy`.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PolicyView": {
+        "type": "object",
+        "description": "Project opt-in state: whether this project may open workspaces (still\nrequiring the instance policy and a `project:sandbox` grant per call).",
+        "required": [
+          "projectId",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "projectId": {
+            "type": "string"
+          }
+        }
+      },
+      "PortGrantView": {
+        "type": "object",
+        "description": "One port grant. `grant` is the bearer, shown exactly once: it is never\nstored and cannot be listed again — only its digest prefix appears in\n[`PortView`].",
+        "required": [
+          "port",
+          "grant",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string"
+          },
+          "grant": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PortView": {
+        "type": "object",
+        "description": "One port grant as listed: digest prefix only, never the bearer.",
+        "required": [
+          "port",
+          "expiresAt",
+          "digestPrefix"
+        ],
+        "properties": {
+          "digestPrefix": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "revokedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Project": {
+        "type": "object",
+        "description": "A project as the v2 API serves it: identity plus the actual persisted\nlifecycle. `serving_sha` is the SHA the production target serves; it is\n`None` before the first successful deploy and whenever the app is\nstopped (desired or observed) — a stopped app's last SHA is history, not\nwhat serves.",
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "status",
+          "desiredState",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "description": "Row creation time (ISO-8601 UTC)."
+          },
+          "desiredState": {
+            "type": "string",
+            "description": "Operator intent (`DesiredState`: `running` or `stopped`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable project id (`app.id`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "servingSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA the production target currently serves; `None` before the first\nsuccessful deploy and while the app is stopped."
+          },
+          "slug": {
+            "type": "string",
+            "description": "DNS-safe handle (`app.slug`); the keyset pagination cursor."
+          },
+          "status": {
+            "type": "string",
+            "description": "Observed lifecycle (`AppStatus`: `pending`, `provisioned`,\n`importing`, `error`, `building`, `deploying`, `running`,\n`sleeping`, `stopped`, `failed`)."
+          },
+          "updatedAt": {
+            "type": "string",
+            "description": "Last row update (ISO-8601 UTC)."
+          }
+        }
+      },
+      "ProjectPage": {
+        "type": "object",
+        "description": "Keyset page of [`Project`]: `next_cursor` carries the next page's\n`cursor`, and is `None` when this page is the last one.",
+        "required": [
+          "projects"
+        ],
+        "properties": {
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Cursor for the next page, if more visible projects remain."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Project"
+            },
+            "description": "Projects in slug order, at most the requested limit."
+          }
+        }
+      },
+      "ProjectSyncStatus": {
+        "type": "object",
+        "description": "`GET /v2/projects/{id}/sync-status`: the GitHub observe loop's own\nread surface — when the tip was last observed through the API, how far\nbehind the mirror is while deliveries wait, the blocking error when\nthe loop is parked, and the production target's committed pointers.",
+        "required": [
+          "projectId",
+          "mirrorLagS",
+          "pendingDeliveries",
+          "currentGeneration"
+        ],
+        "properties": {
+          "blockingError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the loop is parked (missing App credentials, unreachable API),\nif anything."
+          },
+          "currentGeneration": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The target's generation fence."
+          },
+          "desiredSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA the production target wants, if any."
+          },
+          "lastObservedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the tip was last observed through the API; `None` while the\nloop is parked or nothing was ever observed."
+          },
+          "lastTipSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last observed tip SHA, if any."
+          },
+          "mirrorLagS": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds between now and the oldest unreconciled delivery; 0 when\nnothing waits."
+          },
+          "pendingDeliveries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Deliveries still owed reconciliation."
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Project id."
+          },
+          "servingSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA the production target serves; `None` before the first\nactivation."
+          }
+        }
+      },
+      "QueueRunBody": {
+        "type": "object",
+        "description": "`POST /v2/projects/{id}/ci/runs` body.",
+        "required": [
+          "sha"
+        ],
+        "properties": {
+          "idempotencyKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Idempotency key: retrying with the same key returns the same run."
+          },
+          "prNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "PR number for `pull_request` runs (required then, ignored otherwise)."
+          },
+          "sha": {
+            "type": "string",
+            "description": "40-char lowercase hex commit SHA to run at (pinned, never a branch)."
+          },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`push` (default), `local`, `manual`, or `pull_request`."
+          }
+        }
+      },
+      "ReadFileResult": {
+        "type": "object",
+        "description": "One file read.",
+        "required": [
+          "path",
+          "contentBase64"
+        ],
+        "properties": {
+          "contentBase64": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "ReplayDisplay": {
+        "type": "object",
+        "description": "The v2.1 display document: lifecycle + banners + stubs + side effects.",
+        "required": [
+          "replayId",
+          "status",
+          "mode",
+          "reviewedAgainstProd",
+          "banners",
+          "stubs",
+          "truncated",
+          "sideEffects"
+        ],
+        "properties": {
+          "banners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DisplayBanner"
+            }
+          },
+          "matched": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "description": "`run` (fresh execution from pinned SHAs) or `observe` (retained\nsummary after artifact expiry: diffs as recorded, not re-executable)."
+          },
+          "replayId": {
+            "type": "string"
+          },
+          "reviewedAgainstProd": {
+            "type": "boolean"
+          },
+          "sideEffects": {
+            "$ref": "#/components/schemas/SideEffectSummary"
+          },
+          "status": {
+            "type": "string"
+          },
+          "stubs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StubView"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ReportLink": {
+        "type": "object",
+        "description": "A minted report link: the path (with bearer) plus its expiry. Only the\ndigest is stored; the token itself is shown exactly once, here.",
+        "required": [
+          "linkId",
+          "path"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkId": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "RequiredChecksView": {
+        "type": "object",
+        "description": "`GET .../ci/required-checks`.",
+        "required": [
+          "projectId",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "projectId": {
+            "type": "string"
+          }
+        }
+      },
+      "RevokeResponse": {
+        "type": "object",
+        "description": "Revoke success body. Idempotent: revoking an already-revoked grant still\nanswers revoked, since the goal state holds either way.",
+        "required": [
+          "revoked",
+          "grant_id"
+        ],
+        "properties": {
+          "grant_id": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RunLogView": {
+        "type": "object",
+        "description": "`GET .../ci/runs/{id}/log`.",
+        "required": [
+          "runId",
+          "status",
+          "log"
+        ],
+        "properties": {
+          "log": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "RunSummary": {
+        "type": "object",
+        "description": "One run as the API serves it: pins, lifecycle, and failure cause when\nterminal-through-error. Never carries fixtures, bodies, or secrets.",
+        "required": [
+          "replayId",
+          "projectId",
+          "baseSha",
+          "headSha",
+          "status",
+          "inputFingerprint",
+          "scenarioDigest",
+          "fence",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "baseArtifact": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baseSha": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "fence": {
+            "type": "string"
+          },
+          "headArtifact": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "headSha": {
+            "type": "string"
+          },
+          "inputFingerprint": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "replayId": {
+            "type": "string"
+          },
+          "reportId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scenarioDigest": {
+            "type": "string"
+          },
+          "sideError": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SideErrorView"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "SandboxView": {
+        "type": "object",
+        "description": "A sandbox as the API serves it: identity, pins, lifecycle, and lease.\nNever carries paths, digests, or sibling rows.",
+        "required": [
+          "id",
+          "projectId",
+          "sha",
+          "image",
+          "status",
+          "generation",
+          "requestedTtlS",
+          "expiresAt",
+          "lastActivityAt",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "closeReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "closedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "lastActivityAt": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "requestedTtlS": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "SchemaDump": {
+        "type": "object",
+        "description": "A live D1 schema dump: DDL plus applied migration names, zero user\nrows — the text `noite fixture dump-schema` prints.",
+        "required": [
+          "projectId",
+          "database",
+          "tables",
+          "migrationsApplied",
+          "schema"
+        ],
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "migrationsApplied": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "tables": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SetChecksBody": {
+        "type": "object",
+        "description": "`POST .../ci/required-checks` body: comma-separated or array.",
+        "properties": {
+          "checks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "checksCsv": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Comma-separated alternative when the client cannot send arrays."
+          }
+        }
+      },
+      "SideEffectCall": {
+        "type": "object",
+        "description": "One recorded side-effect call: what the app under test *would have*\nwritten (D1 row write, R2/object write) on one side of the comparison.",
+        "required": [
+          "side",
+          "op",
+          "target"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "description": "`d1-write` | `r2-put` | `object-write`."
+          },
+          "side": {
+            "type": "string",
+            "description": "`base` | `head`."
+          },
+          "target": {
+            "type": "string",
+            "description": "Table/binding or bucket/key the write targeted."
+          }
+        }
+      },
+      "SideEffectSummary": {
+        "type": "object",
+        "description": "The side-effect diff: base-vs-head recorded calls, listed and capped.\n`applied` is always false — the display layer never applies anything.",
+        "required": [
+          "recorded",
+          "applied",
+          "added",
+          "removed",
+          "unchanged"
+        ],
+        "properties": {
+          "added": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideEffectCall"
+            }
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "recorded": {
+            "type": "boolean",
+            "description": "Whether the executor recorded side-effect calls for this run. False\nuntil the stub proxy lands: old runs show empty lists, honestly."
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideEffectCall"
+            }
+          },
+          "unchanged": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SideErrorView": {
+        "type": "object",
+        "description": "The recorded failure cause: side, stage, and fixed-word message.",
+        "required": [
+          "stage",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "side": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "type": "string"
+          }
+        }
+      },
+      "StartRunBody": {
+        "type": "object",
+        "description": "One enqueued replay. `scenario` is the raw `noite.replay.yaml` text\n(YAML is a superset of JSON, so the inline JSON twin parses too);\n`fixtures` maps D1 binding names to seed SQL text.",
+        "required": [
+          "projectId",
+          "baseSha",
+          "headSha",
+          "scenario"
+        ],
+        "properties": {
+          "baseSha": {
+            "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "fixtures": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "headSha": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          }
+        }
+      },
+      "StartRunResult": {
+        "type": "object",
+        "description": "The immediate answer to an enqueue: the immutable id plus the queue\nstate. The verdict arrives later via `run_status` / `run_diff` (or the\nsticky PR comment once Delivery lands).",
+        "required": [
+          "replayId",
+          "status"
+        ],
+        "properties": {
+          "replayId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "StepDiff": {
+        "type": "object",
+        "description": "One step-level semantic difference.",
+        "required": [
+          "index",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StepDiffKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "StepDiffKind": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Same index, different step (scenario drift or executor bug).",
+            "required": [
+              "Name"
+            ],
+            "properties": {
+              "Name": {
+                "type": "object",
+                "description": "Same index, different step (scenario drift or executor bug).",
+                "required": [
+                  "base",
+                  "head"
+                ],
+                "properties": {
+                  "base": {
+                    "type": "string"
+                  },
+                  "head": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "Status"
+            ],
+            "properties": {
+              "Status": {
+                "type": "object",
+                "required": [
+                  "base",
+                  "head"
+                ],
+                "properties": {
+                  "base": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  },
+                  "head": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Redacted, capped canonical bodies.",
+            "required": [
+              "Body"
+            ],
+            "properties": {
+              "Body": {
+                "type": "object",
+                "description": "Redacted, capped canonical bodies.",
+                "required": [
+                  "base",
+                  "head"
+                ],
+                "properties": {
+                  "base": {
+                    "type": "string"
+                  },
+                  "head": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One side ran more steps than the other. `only_in` is `\"base\"` or\n`\"head\"`, naming the side that HAS the extra step.",
+            "required": [
+              "Missing"
+            ],
+            "properties": {
+              "Missing": {
+                "type": "object",
+                "description": "One side ran more steps than the other. `only_in` is `\"base\"` or\n`\"head\"`, naming the side that HAS the extra step.",
+                "required": [
+                  "only_in"
+                ],
+                "properties": {
+                  "only_in": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "The shape of one step-level difference."
+      },
+      "StubView": {
+        "type": "object",
+        "description": "One declared outbound stub as the display renders it: method + match URL\nfrom the scenario's `stubs:` block (parsed, never executed here).",
+        "required": [
+          "method",
+          "url"
+        ],
+        "properties": {
+          "method": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "SweepReport": {
+        "type": "object",
+        "description": "What one [`SandboxManager::sweep_once`] pass did.",
+        "required": [
+          "evaluated",
+          "closing",
+          "expired",
+          "closed",
+          "portsRevoked",
+          "staleImages"
+        ],
+        "properties": {
+          "closed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "closing": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "evaluated": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "expired": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "portsRevoked": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "staleImages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TableDiff": {
+        "type": "object",
+        "description": "One table-level semantic difference. `added`/`removed` hold redacted,\ncapped canonical rows (at most [`MAX_RECORDED_ROWS_PER_TABLE`] each);\nthe counts are always exact.",
+        "required": [
+          "binding",
+          "name",
+          "base_rows",
+          "head_rows",
+          "added",
+          "removed",
+          "changed_columns"
+        ],
+        "properties": {
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "base_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "binding": {
+            "type": "string"
+          },
+          "changed_columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sorted columns whose value-multisets differ between sides."
+          },
+          "head_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TargetAttempt": {
+        "type": "object",
+        "description": "One unified-target deployment attempt: the immutable\n`target_deployment` row `(target, generation, sha, intent)` the\npipeline drives to activation. `desired_sha` (what the target wants)\nand the serving pointer move only through guarded writers.",
+        "required": [
+          "id",
+          "projectId",
+          "targetId",
+          "sourceRef",
+          "generation",
+          "sha",
+          "intent",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "description": "Row creation time (ISO-8601 UTC)."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One-line close reason of a terminal attempt; `None` while in flight\nand on success."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The target's generation this attempt runs under; a stale\ncompletion (behind `current_generation`) is refused, never routed."
+          },
+          "id": {
+            "type": "string",
+            "description": "Attempt row id."
+          },
+          "intent": {
+            "type": "string",
+            "description": "Why the attempt exists (`deploy` | `rollback` | `resume`)."
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Owning project id (`app.id`)."
+          },
+          "sha": {
+            "type": "string",
+            "description": "Commit SHA this attempt drives."
+          },
+          "sourceRef": {
+            "type": "string",
+            "description": "Target ref: `production`, or `refs/heads/<branch>` for a preview."
+          },
+          "status": {
+            "type": "string",
+            "description": "Persisted lifecycle (`queued`, `building`, `checking`, `staging`,\n`migrating`, `activating`, `serving`, `superseded`, `failed`,\n`cancelled`, `stopped`)."
+          },
+          "targetId": {
+            "type": "string",
+            "description": "Owning target row id."
+          },
+          "updatedAt": {
+            "type": "string",
+            "description": "Last row update (ISO-8601 UTC)."
+          }
+        }
+      },
+      "TokenRequest": {
+        "type": "object",
+        "description": "Token request body. Every field is optional at the serde layer so a\nmissing field answers with a standardized OAuth `invalid_request`\ninstead of the framework's generic rejection shape.",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code_verifier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Always refused when non-empty: this flow is redirectless by design\n(SPEC-V2 §4.3 has no authorization redirect to bind to)."
+          }
+        }
+      },
+      "TokenResponse": {
+        "type": "object",
+        "description": "Token success body. The bearer appears here exactly once; only its\nSHA-256 digest is ever stored.",
+        "required": [
+          "access_token",
+          "token_type",
+          "scope",
+          "grant_id",
+          "principal_id"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_id": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "description": "Space-joined scope wire names (`project:read …`)."
+          },
+          "token_type": {
+            "type": "string"
+          }
+        }
+      },
+      "TriggerDeploymentBody": {
+        "type": "object",
+        "description": "`POST /v2/projects/{id}/deployments` body: which commit to drive on\nthe production target, why, and the key that makes a retry safe.",
+        "required": [
+          "sha"
+        ],
+        "properties": {
+          "idempotencyKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Idempotency key: retrying with the same key returns the same\nattempt instead of queueing a second one."
+          },
+          "intent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`deploy` (default) or `resume`; `rollback` lives on its own\nendpoint so the rejected tip is always pinned first."
+          },
+          "sha": {
+            "type": "string",
+            "description": "Full 40-char lowercase hex commit SHA."
+          }
+        }
+      },
+      "TriggerRollbackBody": {
+        "type": "object",
+        "description": "`POST /v2/projects/{id}/rollback` body: the SHA to restore. The\ncurrently serving SHA is pinned as the rejected tip first, so\nreconciliation cannot redeploy it while the rollback runs.",
+        "required": [
+          "sha"
+        ],
+        "properties": {
+          "sha": {
+            "type": "string",
+            "description": "Full 40-char lowercase hex commit SHA to serve again."
+          }
+        }
+      },
+      "WorkflowRunPage": {
+        "type": "object",
+        "description": "Keyset page of runs, newest first.",
+        "required": [
+          "runs"
+        ],
+        "properties": {
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowRunView"
+            }
+          }
+        }
+      },
+      "WorkflowRunView": {
+        "type": "object",
+        "description": "One run as the API serves it.",
+        "required": [
+          "runId",
+          "projectId",
+          "sha",
+          "trigger",
+          "commitSha",
+          "jobs",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "commitSha": {
+            "type": "string",
+            "description": "The commit statuses name: the PR head the run observed, pinned."
+          },
+          "conclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "jobs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "prNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "workflowName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WriteFileBody": {
+        "type": "object",
+        "description": "`PUT .../files`.",
+        "required": [
+          "path",
+          "contentBase64"
+        ],
+        "properties": {
+          "contentBase64": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "WriteFileResult": {
+        "type": "object",
+        "description": "One file write's receipt.",
+        "required": [
+          "path",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "grant": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  }
+}

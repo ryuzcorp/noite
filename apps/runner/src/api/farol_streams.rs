@@ -45,6 +45,13 @@ pub fn router() -> Router<AppState> {
         )
 }
 
+/// OpenAPI surface of this module: the three SSE stream routes. The body
+/// is the raw event stream (`text/event-stream`); the parent merges this
+/// into the combined v2 document and supplies the shared security scheme.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(events_stream, logs_stream, deployment_stream))]
+pub(super) struct StreamsApi;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventsStreamQuery {
@@ -302,9 +309,23 @@ where
         .into_response()
 }
 
-/// Combined `{ feed, channels, insights }` event snapshot, scoped to exactly
-/// one project. The feed is project-wide, so a target-scoped grant never
-/// passes: `None` never matches its target.
+/// Project event feed as server-sent events (`project:read` on the project).
+/// The `projectId` selector is required: there is no instance-wide feed.
+/// Browsers use `fetch`, not `EventSource`: the grant travels in the
+/// `Authorization` header and is rechecked on every frame.
+#[utoipa::path(
+    get,
+    path = "/v2/events/stream",
+    params(
+        ("projectId" = Option<String>, Query, description = "Project id (`project_id` is accepted too)"),
+        ("channel" = Option<String>, Query, description = "Optional channel filter"),
+        ("limit" = Option<i64>, Query, description = "Optional replay limit before the live tail")
+    ),
+    responses(
+        (status = 200, description = "Project event feed as server-sent events", content_type = "text/event-stream", body = String),
+    ),
+    security(("grant" = []))
+)]
 async fn events_stream(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -385,6 +406,18 @@ async fn events_stream(
 /// `log_notify` watch. Every wake resolves a fresh scope and re-checks
 /// liveness after the read, so a renamed slug or a deleted project never
 /// serves stale bytes; the grant verdict comes last, at the yield boundary.
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/logs/stream",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("targetId" = Option<String>, Query, description = "Target id; absent is production")
+    ),
+    responses(
+        (status = 200, description = "Live log tail as server-sent events", content_type = "text/event-stream", body = String),
+    ),
+    security(("grant" = []))
+)]
 async fn logs_stream(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -544,6 +577,18 @@ async fn gated_log_frame(
 /// foreign deployment reads as 404), and the grant must clear
 /// `project:read` on the deployment's own target — so a target-scoped grant
 /// follows only its target's attempts, never production's.
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("deployment_id" = String, Path, description = "Deployment attempt id")
+    ),
+    responses(
+        (status = 200, description = "One deployment attempt as it runs, as server-sent events", content_type = "text/event-stream", body = String),
+    ),
+    security(("grant" = []))
+)]
 pub async fn deployment_stream(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,

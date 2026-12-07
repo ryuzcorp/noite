@@ -193,6 +193,7 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
     api.merge(farol_pairing::PairingApi::openapi());
     api.merge(farol_replay::ReplayApi::openapi());
     api.merge(farol_sandbox::SandboxApi::openapi());
+    api.merge(farol_streams::StreamsApi::openapi());
     api.merge(farol_workflows::WorkflowsApi::openapi());
     api.components
         .get_or_insert_with(Default::default)
@@ -370,5 +371,44 @@ mod tests {
             }
         }
         h.finish().await;
+    }
+
+    /// Committed OpenAPI snapshot the browser-direct dashboard types against.
+    ///
+    /// Writes `openapi/v2.json` (crate-relative) from the same `openapi()`
+    /// document the router serves at `GET /v2/openapi.json`, so the file the
+    /// dashboard's `v2.test.ts` pins always matches the served contract.
+    /// Deterministic pretty JSON: re-running with no route changes writes
+    /// byte-identical output. Run `cargo test --locked openapi_snapshot`
+    /// after changing any v2 route or DTO and stage the result.
+    #[tokio::test]
+    async fn openapi_snapshot() {
+        let api = openapi().await.0;
+        let json = serde_json::to_string_pretty(&api).unwrap() + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi/v2.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &json).unwrap();
+        let served = serde_json::to_value(&api).unwrap();
+        for route in [
+            "/v2/projects",
+            "/v2/projects/{project_id}",
+            "/v2/projects/{project_id}/deployments",
+            "/v2/projects/{project_id}/rollback",
+            "/v2/projects/{project_id}/sync-status",
+            "/v2/pairing/token",
+            "/v2/pairing/revoke",
+            "/v2/replays",
+            "/v2/replays/{replay_id}",
+            "/v2/events/stream",
+            "/v2/projects/{project_id}/logs/stream",
+            "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
+        ] {
+            assert!(
+                served
+                    .pointer(&format!("/paths/{}", route.replace('/', "~1")))
+                    .is_some(),
+                "served OpenAPI is missing {route}"
+            );
+        }
     }
 }

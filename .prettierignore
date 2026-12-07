@@ -1,0 +1,6 @@
+# Generated files whose canonical form is written by their generator, not by
+# the formatter. `apps/runner/openapi/v2.json` is byte output of the
+# runner's `openapi_snapshot` test (`serde_json::to_string_pretty`); oxfmt
+# would collapse short arrays and fight the generator on every run. After
+# regenerating, stage the test's output as-is.
+apps/runner/openapi/v2.json
