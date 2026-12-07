@@ -29,6 +29,8 @@ mod logs;
 mod manifest;
 mod ops;
 mod projects;
+pub(crate) mod remotedb;
+mod requests;
 mod schema;
 mod secrets;
 mod stubs;
@@ -118,6 +120,17 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/projects/{id}/deploy", post(deploy::deploy_handler))
         .route("/projects/{id}/rollback", post(ops::rollback_handler))
         .route("/projects/{id}/logs", get(logs::logs_handler))
+        .route("/projects/{id}/migrations", get(remotedb::status_handler))
+        .route(
+            "/projects/{id}/migrations/apply",
+            post(remotedb::apply_handler),
+        )
+        .route(
+            "/projects/{id}/migrations/rename",
+            post(remotedb::rename_handler),
+        )
+        .route("/projects/{id}/requests", get(requests::requests_handler))
+        .route("/d1/query", post(remotedb::d1_query_proxy_handler))
         .route("/projects/{id}/secrets", get(secrets::list_handler))
         .route(
             "/projects/{id}/secrets/{name}",

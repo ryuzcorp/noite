@@ -38,6 +38,45 @@ pub fn check(
         ))
     }
 }
+/// Resolve the addressed project with the scope check first: the grant is
+/// tested against the resolved row id before any row is named, so a grant
+/// that cannot touch the project learns nothing about which rows exist
+/// (403 either way), while an authorized caller still gets a 404 for an
+/// unknown project. The CLI addresses projects by row id; a slug resolves
+/// the same way [`app_or_404`] does so link flows keep working.
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+pub async fn app_scoped(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    scope: Scope,
+    id: &str,
+) -> Result<App, axum::response::Response> {
+    let id = id.trim();
+    let app = if let Ok(Some(app)) = db::get_app(pool, id).await {
+        if app.slug != id {
+            Some(app)
+        } else {
+            db::get_app_by_slug(pool, id).await.ok().flatten()
+        }
+    } else {
+        db::get_app_by_slug(pool, id).await.ok().flatten()
+    };
+    let canonical = app.as_ref().map(|app| app.id.as_str());
+    if !access.allows(scope, canonical, None) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "grant does not allow this operation".into(),
+        ));
+    }
+    app.ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "project not found".into(),
+        )
+    })
+}
 
 /// Refusal audit: denied creates/deletes are recorded with the acting
 /// grant, like v2's `require_mutation` refusals.

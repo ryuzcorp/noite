@@ -1,0 +1,1213 @@
+//! Void remote data plane (`--remote`): out-of-band D1 migrations and the
+//! `d1/query` proxy, over the same Cello D1 apply path the deploy uses.
+//!
+//! Wire (stock `void` 1.13.1, `platform/packages/api` + `runtime/proxy`):
+//!
+//! - `GET /projects/:id/migrations?dialect=` → `{applied: [{name,
+//!   applied_at}]}`. `dialect` must be `sqlite` (or absent); `postgresql`
+//!   and `mysql` fail the deploy too, so status refuses them the same way
+//!   instead of reading the wrong database. Anything else is a 400.
+//! - `POST /projects/:id/migrations/apply {migrations: [{name, sql}],
+//!   executionPlans?}` → `{ok, applied[], skipped[]}` (or `{ok: false,
+//!   error, applied, skipped, failed?}`): pending files apply in order,
+//!   each in one `cello d1 execute --batch` transaction with its tracking
+//!   row — the same per-file atomicity the worker's `db.batch()` has.
+//! - `POST /projects/:id/migrations/rename {renames: [{from, to}]}` →
+//!   `{ok: true}` (or `{ok: false, error, committed?}`): the tracking-table
+//!   rename the CLI needs after renaming local files.
+//! - `POST {proxyUrl}/d1/query {projectId, binding, sql, params?, method?}`
+//!   → `{results, success, meta}` (`first`/`raw`/`run` shapes like the
+//!   platform proxy). `proxyUrl` is the discovery `proxyUrl` — the same
+//!   origin as `apiUrl`, never a per-request Host.
+//!
+//! Every route checks the grant against the addressed project before any
+//! existence lookup, audits mutations, bounds bodies and result sizes, and
+//! refuses loudly instead of silently ignoring input:
+//!
+//! - Status reads need `project:read`; apply/rename ride the deploy gate
+//!   (`project:deploy`, the same gate that runs migrations at deploy
+//!   time); `d1/query` and the migration writes it performs need
+//!   `project:data:write` — Cello has no per-statement engine time limit,
+//!   so there is no read-only raw path (the farol data plane's rule).
+//! - The binding resolves through the deployed config's `d1_databases`
+//!   (`binding` → `database_name`), like the deploy does; an unknown
+//!   binding is a 404, never another database.
+//! - Apply runs the platform's destructive-migration gate
+//!   (`DROP`/`TRUNCATE`/`ALTER ... RENAME`/unbounded writes need the
+//!   standalone `-- void:allow-destructive` pragma line) and snapshots the
+//!   production D1 to `fleets/<slug>/snapshots/pre-<apply_id>/` before
+//!   touching anything, like the deploy's pre-migration snapshot (pruned to
+//!   the same retention bound afterwards). A snapshot failure fails the
+//!   apply with nothing applied.
+//! - The tracking tables are the worker's own: `_void_migrations` (with the
+//!   legacy `_migrations` upgraded on apply/rename exactly like the
+//!   worker's `upgradeTrackingTable`), so deploy-time and out-of-band
+//!   applies share one applied set and never re-apply each other's files.
+
+use axum::{
+    extract::{Extension, Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{
+    api::farol_data,
+    authority::{Access, Scope},
+    host::{
+        deploy, s3,
+        storage::{self as host_storage, TargetStore},
+        void_migrate,
+    },
+    models, AppState,
+};
+
+use super::projects::app_scoped;
+
+/// Largest apply batch the endpoint accepts: every entry is validated and
+/// split before Cello ever sees it, and the router's body cap bounds the
+/// total SQL anyway.
+const MAX_MIGRATIONS_PER_APPLY: usize = 1000;
+/// Largest single migration file the endpoint accepts (the `cello d1`
+/// batch stdin cap is 32 MiB; this stays far below it and the 8 MiB body
+/// cap).
+const MAX_MIGRATION_SQL_BYTES: usize = 1024 * 1024;
+/// Largest rename batch the endpoint accepts.
+const MAX_RENAMES_PER_BATCH: usize = 1000;
+/// `cello d1` positional: the database names it resolves are the deployed
+/// config's, and a dash-led name would parse as a flag.
+fn database_id_ok(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-')
+}
+
+/// Escape a TEXT literal: single quotes double. Names come from the CLI
+/// (validated non-empty) and `applied_at` is runner-generated, but neither
+/// may reach SQL uninterpolated.
+fn lit(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Parse a CLI range (`15m`, `2h`, `3d`) into milliseconds. Shared with the
+/// logs and requests routes, which take the same `since`/`range` the
+/// platform's `ian` parses. Pure, so the contract stays unit-testable
+/// without a store.
+pub(crate) fn parse_range_ms(range: &str) -> Option<i64> {
+    let (num, unit) = range.split_at(range.len().checked_sub(1)?);
+    let num: i64 = num.parse().ok()?;
+    if num <= 0 {
+        return None;
+    }
+    let factor = match unit {
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    num.checked_mul(factor)
+}
+/// Parse the shared `limit` query param: absent reads as `default`, a
+/// positive integer clamps into `1..=1000` like the other bounded reads
+/// (the CLI always sends 200), anything else is a 400. Pure.
+pub(crate) fn parse_limit(raw: Option<&str>, default: i64) -> Option<i64> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(default);
+    };
+    let limit: i64 = raw.parse().ok()?;
+    if limit <= 0 {
+        return None;
+    }
+    Some(limit.clamp(1, 1000))
+}
+/// `since` in milliseconds before now, defaulting to the platform's `"1h"`.
+pub(crate) fn since_ms(since: Option<&str>) -> Option<i64> {
+    parse_range_ms(since.unwrap_or("1h"))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MigrationsQuery {
+    dialect: Option<String>,
+}
+
+/// One CLI-supplied migration file. `sql` must stay a string (not a
+/// pre-parsed value): the classifier hashes the exact text.
+#[derive(Debug, Clone, Deserialize)]
+struct MigrationInput {
+    name: Option<String>,
+    sql: Option<String>,
+}
+
+/// The platform's `executionPlans` entry: the client's view of the plan the
+/// server re-derives. The CLI never sends these today, but a sender that
+/// does must agree with the server classification exactly.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionPlan {
+    name: String,
+    dialect: String,
+    classifier_version: u32,
+    sql_hash: String,
+    kind: String,
+    stability: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ApplyBody {
+    migrations: Option<Vec<MigrationInput>>,
+    #[serde(default, rename = "executionPlans")]
+    execution_plans: Option<Vec<ExecutionPlan>>,
+    /// Accepted and ignored: the CLI never sends it, and the platform only
+    /// echoes legacy-protocol markers for it. Refusing an unknown field the
+    /// CLI may one day send would break applies; silently accepting a field
+    /// that changes semantics would be worse — this one changes nothing.
+    #[serde(default, rename = "migrationProtocolVersion")]
+    _migration_protocol_version: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct RenameInput {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RenameBody {
+    renames: Option<Vec<RenameInput>>,
+}
+
+/// The platform's `Xsn` execution-plan gate, over Noite's own classifier
+/// (same v1 preimage). Returns the refusal message, if any.
+fn validate_execution_plans(
+    migrations: &[(String, String)],
+    plans: &[ExecutionPlan],
+) -> Option<String> {
+    if plans.len() != migrations.len() {
+        return Some("executionPlans must match migrations length".to_string());
+    }
+    for (index, (plan, (name, sql))) in plans.iter().zip(migrations.iter()).enumerate() {
+        if plan.name != *name {
+            return Some(format!(
+                "executionPlans[{index}].name must match migrations[{index}].name"
+            ));
+        }
+        if plan.dialect != "sqlite" {
+            return Some(format!("executionPlans[{index}].dialect must be sqlite"));
+        }
+        if plan.classifier_version != void_migrate::CLASSIFIER_VERSION {
+            return Some(format!(
+                "executionPlans[{index}].classifierVersion is unsupported"
+            ));
+        }
+        let classified = match void_migrate::classify_migration(name, sql) {
+            Ok(classified) => classified,
+            Err(error) => return Some(error),
+        };
+        if plan.sql_hash != classified.sql_hash {
+            return Some(format!(
+                "executionPlans[{index}].sqlHash does not match migration SQL"
+            ));
+        }
+        if plan.kind != "single-statement"
+            && plan.kind != "breakpoint-framed"
+            && plan.kind != "legacy-unsplit-multi-statement"
+        {
+            return Some(format!("executionPlans[{index}].kind is unsupported"));
+        }
+        if plan.kind != classified.kind {
+            return Some(format!(
+                "executionPlans[{index}].kind does not match server classification"
+            ));
+        }
+        if plan.stability.as_deref() != Some(classified.stability) {
+            return Some(format!(
+                "executionPlans[{index}].stability does not match server classification"
+            ));
+        }
+    }
+    None
+}
+
+/// Validate one apply batch the way the platform does, returning the
+/// `(name, sql)` pairs or the refusal body. Pure: no store touched, so the
+/// 400s never audit and never consume a lane slot.
+fn validate_migrations(body: ApplyBody) -> Result<Vec<(String, String)>, Value> {
+    let Some(migrations) = body.migrations else {
+        return Err(json!({"error": "migrations array required"}));
+    };
+    if migrations.len() > MAX_MIGRATIONS_PER_APPLY {
+        return Err(json!({"error":
+            format!("at most {MAX_MIGRATIONS_PER_APPLY} migrations per apply")}));
+    }
+    let mut out = Vec::with_capacity(migrations.len());
+    let mut seen = std::collections::HashSet::new();
+    for migration in &migrations {
+        let (Some(name), Some(sql)) = (migration.name.as_deref(), migration.sql.as_deref()) else {
+            return Err(
+                json!({"error": "each migration must have a non-empty string \"name\" and string \"sql\""}),
+            );
+        };
+        if name.is_empty() {
+            return Err(
+                json!({"error": "each migration must have a non-empty string \"name\" and string \"sql\""}),
+            );
+        }
+        if sql.len() > MAX_MIGRATION_SQL_BYTES {
+            return Err(json!({"error": format!("migration {name:?} exceeds the 1 MiB cap")}));
+        }
+        if !seen.insert(name) {
+            return Err(json!({"error": format!("duplicate migration name: {name}")}));
+        }
+        out.push((name.to_string(), sql.to_string()));
+    }
+    if let Some(plans) = body.execution_plans {
+        if let Some(error) = validate_execution_plans(&out, &plans) {
+            return Err(json!({"error": error}));
+        }
+    }
+    Ok(out)
+}
+
+/// The D1 database the remote plane addresses: the deployed config's first
+/// `d1_databases` entry, like the platform's `resources.find(type ===
+/// "d1")`. The binding map carries declaration order, so the first pair
+/// wins. `None` reads as "no D1 here" (empty status / loud apply refusal),
+/// never as another database.
+async fn first_d1_database(state: &AppState, app: &models::App) -> Option<String> {
+    let map = host_storage::d1_binding_map(&state.config, app, None)
+        .await
+        .unwrap_or_default();
+    let (_, database) = map.into_iter().next()?;
+    if database_id_ok(&database) {
+        Some(database)
+    } else {
+        None
+    }
+}
+/// One D1 call's gate for this module: production target, caller-chosen
+/// scope and audit action. Keeps the per-route contracts (read status,
+/// deploy-gated writes, write-scoped proxy) next to the routes.
+fn gate<'a>(project: &'a str, scope: Scope, action: &'static str) -> farol_data::D1Access<'a> {
+    farol_data::D1Access {
+        project,
+        target: None,
+        scope,
+        action,
+    }
+}
+
+/// Read one tracking table, tolerating a database that never migrated: the
+/// table simply does not exist yet. Existence comes from `sqlite_master`
+/// (which always exists), so a missing table reads as empty instead of
+/// failing the whole status through the scrubbed store error.
+async fn read_tracking_table(
+    state: &AppState,
+    access: &Access,
+    app: &models::App,
+    database: &str,
+    table: &str,
+) -> Result<Vec<(String, String)>, crate::api_error::ApiError> {
+    let master = farol_data::d1_raw(
+        state,
+        access,
+        gate(&app.id, Scope::ProjectRead, "data.d1.migrations"),
+        database,
+        &format!(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = {t}",
+            t = lit(table)
+        ),
+        Some(2),
+    )
+    .await?;
+    if master.rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = farol_data::d1_raw(
+        state,
+        access,
+        gate(&app.id, Scope::ProjectRead, "data.d1.migrations"),
+        database,
+        &format!("SELECT name, applied_at FROM {table} ORDER BY name"),
+        None,
+    )
+    .await?;
+    let mut out = Vec::new();
+    for row in &rows.rows {
+        let name = row.first().and_then(|cell| cell.as_deref()).unwrap_or("");
+        let applied_at = row.get(1).and_then(|cell| cell.as_deref()).unwrap_or("");
+        if !name.is_empty() {
+            out.push((name.to_string(), applied_at.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// The applied set the CLI's `db status` renders: `_void_migrations` over
+/// the legacy `_migrations` on name collisions (the worker's read order),
+/// sorted by name.
+async fn applied_migrations(
+    state: &AppState,
+    access: &Access,
+    app: &models::App,
+    database: &str,
+) -> Result<Vec<(String, String)>, crate::api_error::ApiError> {
+    let mut merged = std::collections::BTreeMap::new();
+    for table in ["_migrations", "_void_migrations"] {
+        for (name, applied_at) in read_tracking_table(state, access, app, database, table).await? {
+            merged.insert(name, applied_at);
+        }
+    }
+    Ok(merged.into_iter().collect())
+}
+
+/// `GET /projects/:id/migrations?dialect=`: the applied set for `db status
+/// --remote`.
+pub async fn status_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Query(query): Query<MigrationsQuery>,
+) -> impl IntoResponse {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if let Some(dialect) = query.dialect.as_deref() {
+        if dialect != "sqlite" {
+            if dialect == "postgresql" || dialect == "mysql" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "this project runs D1; remote migrations for Hyperdrive databases are not supported (move the app to D1)"})),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid dialect, must be sqlite, postgresql, or mysql"})),
+            )
+                .into_response();
+        }
+    }
+    let Some(database) = first_d1_database(&state, &app).await else {
+        return (StatusCode::OK, Json(json!({"applied": []}))).into_response();
+    };
+    match applied_migrations(&state, &access, &app, &database).await {
+        Ok(applied) => (
+            StatusCode::OK,
+            Json(json!({"applied": applied
+                .into_iter()
+                .map(|(name, applied_at)| json!({"name": name, "applied_at": applied_at}))
+                .collect::<Vec<_>>() })),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Ensure `_void_migrations` exists and fold the legacy `_migrations`
+/// table into it (then drop it): the worker's `upgradeTrackingTable`,
+/// which every worker migrate run performs. Runs inside the caller's lane
+/// slot, before any apply or rename.
+async fn ensure_tracking_table(
+    state: &AppState,
+    access: &Access,
+    app: &models::App,
+    database: &str,
+) -> Result<(), crate::api_error::ApiError> {
+    let mut stmts = vec![
+        "CREATE TABLE IF NOT EXISTS _void_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)".to_string(),
+    ];
+    let master = farol_data::d1_raw(
+        state,
+        access,
+        gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+        database,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_migrations'",
+        Some(2),
+    )
+    .await?;
+    if !master.rows.is_empty() {
+        stmts.push(
+            "INSERT OR IGNORE INTO _void_migrations (name, applied_at) SELECT name, applied_at FROM _migrations".to_string(),
+        );
+        stmts.push("DROP TABLE _migrations".to_string());
+    }
+    farol_data::d1_batch(
+        state,
+        access,
+        gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+        database,
+        stmts,
+    )
+    .await
+}
+
+/// Export the production D1 to the pre-apply snapshot dir and prune past
+/// retention, exactly like the deploy's pre-migration snapshot: the export
+/// reads the tenant's own database only, and a snapshot failure fails the
+/// apply with nothing applied.
+async fn snapshot_before_apply(
+    state: &AppState,
+    app: &models::App,
+    database: &str,
+    apply_id: &str,
+) -> Result<(), String> {
+    let tmp = std::env::temp_dir().join(format!("noite-void-apply-{apply_id}"));
+    let out = tmp.join(format!("{}.sql", deploy::sanitize_snapshot_name(database)));
+    let snapshot = async {
+        tokio::fs::create_dir_all(&tmp)
+            .await
+            .map_err(|e| format!("snapshot spool: {e:#}"))?;
+        host_storage::d1_export_dump(
+            &state.config,
+            &state.pool,
+            TargetStore { app, env: None },
+            database,
+            &out,
+        )
+        .await
+        .map_err(|e| format!("snapshot export of D1 `{database}` failed: {e:#}"))?;
+        let key = deploy::snapshot_object_key(&app.slug, apply_id, database);
+        s3::s3_cp_upload(&state.config, &out, &key)
+            .await
+            .map_err(|e| format!("snapshot upload for D1 `{database}` failed: {e:#}"))?;
+        Ok::<(), String>(())
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+    snapshot?;
+    deploy::prune_old_pre_migration_snapshots(&state.config, &app.slug).await;
+    Ok(())
+}
+
+/// Split one pending migration file into its batch statements plus the
+/// tracking insert, mirroring the worker's `executeMigrationPlan` kinds:
+/// single statements and breakpoint-framed files batch their split
+/// statements; legacy multi-statement files batch the top-level split, and
+/// compound bodies the splitter cannot divide run whole through one
+/// `--command` (the worker's `db.exec()` fallback for trigger bodies).
+/// Split one pending migration file into its batch statements, mirroring
+/// the worker's `executeMigrationPlan` kinds. Returns the atomic batch
+/// (statements plus their tracking insert) or, for compound bodies the
+/// splitter cannot divide, the whole SQL plus a separate tracking insert
+/// (the worker's `db.exec()` fallback for trigger bodies, which also
+/// records with `OR IGNORE`).
+///
+/// The tracking insert is plain for single-statement and
+/// breakpoint-framed files (already-applied names are filtered before this
+/// point, so a conflict is a real error) and `OR IGNORE` for legacy files
+/// (the worker's choice for the unsplit path).
+fn migration_statements(
+    name: &str,
+    sql: &str,
+    applied_at: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let classified = void_migrate::classify_migration(name, sql)?;
+    let record = |or_ignore: bool| {
+        format!(
+            "INSERT {ignore}INTO _void_migrations (name, applied_at) VALUES ({n}, {t})",
+            ignore = if or_ignore { "OR IGNORE " } else { "" },
+            n = lit(name),
+            t = lit(applied_at)
+        )
+    };
+    match classified.kind {
+        "single-statement" => Ok((vec![sql.to_string(), record(false)], None)),
+        "breakpoint-framed" => {
+            let mut stmts = classified.statements.unwrap_or_default();
+            stmts.retain(|s| !s.trim().is_empty());
+            if stmts.is_empty() {
+                return Err(format!("migration {name} has no SQL statements"));
+            }
+            stmts.push(record(false));
+            Ok((stmts, None))
+        }
+        _ => match void_migrate::split_sql_statements(sql) {
+            Some(mut stmts) => {
+                stmts.retain(|s| !s.trim().is_empty());
+                if stmts.is_empty() {
+                    return Err(format!("migration {name} has no SQL statements"));
+                }
+                stmts.push(record(true));
+                Ok((stmts, None))
+            }
+            // Compound body (triggers): one `--command`, like the worker's
+            // `db.exec()` fallback. The tracking insert follows separately.
+            None => Ok((vec![sql.to_string()], Some(record(true)))),
+        },
+    }
+}
+
+/// `POST /projects/:id/migrations/apply`: `db migrate --remote`.
+pub async fn apply_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Json(body): Json<ApplyBody>,
+) -> impl IntoResponse {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    let migrations = match validate_migrations(body) {
+        Ok(migrations) => migrations,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+    };
+    let Some(database) = first_d1_database(&state, &app).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "no D1 database found for this project"})),
+        )
+            .into_response();
+    };
+    if let Err(error) = ensure_tracking_table(&state, &access, &app, &database).await {
+        return error.into_response();
+    }
+    let applied = match applied_migrations(&state, &access, &app, &database).await {
+        Ok(applied) => applied,
+        Err(error) => return error.into_response(),
+    };
+    let applied_set: std::collections::HashSet<&str> =
+        applied.iter().map(|(name, _)| name.as_str()).collect();
+    let mut pending = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, sql) in migrations {
+        if applied_set.contains(name.as_str()) {
+            skipped.push(name);
+        } else {
+            pending.push((name, sql));
+        }
+    }
+    if pending.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({"ok": true, "applied": [], "skipped": skipped})),
+        )
+            .into_response();
+    }
+    // The platform's destructive gate: structural writes without the
+    // standalone pragma fail the whole batch before anything runs. The CLI
+    // surfaces the message with the offending names, like the platform.
+    let pairs: Vec<(&str, &str)> = pending
+        .iter()
+        .map(|(name, sql)| (name.as_str(), sql.as_str()))
+        .collect();
+    let destructive = void_migrate::unauthorized_destructive(&pairs);
+    if !destructive.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!(
+                    "Destructive migrations without pragma: {}. Add \"{}\" to allow.",
+                    destructive.join(", "),
+                    void_migrate::DESTRUCTIVE_PRAGMA
+                ),
+                "applied": [],
+                "skipped": skipped,
+            })),
+        )
+            .into_response();
+    }
+    let apply_id = models::new_id();
+    if let Err(error) = snapshot_before_apply(&state, &app, &database, &apply_id).await {
+        tracing::warn!(project = %app.id, error = %error, "remote apply snapshot failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": error, "applied": [], "skipped": skipped})),
+        )
+            .into_response();
+    }
+    let mut applied_now = Vec::new();
+    let mut warnings = Vec::new();
+    for (name, sql) in &pending {
+        // Classification already succeeded in plan validation when plans
+        // ride along; re-derive here so a bare apply gets the same kinds
+        // (and the same warnings) the worker would compute.
+        let classified = match void_migrate::classify_migration(name, sql) {
+            Ok(classified) => classified,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": &error,
+                        "applied": applied_now,
+                        "skipped": skipped,
+                        "failed": {"name": name, "error": &error},
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        warnings.extend(classified.warnings.iter().cloned());
+        let now = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        // The atomic batch plus, for compound bodies the splitter cannot
+        // divide, the separate tracking insert (the worker's `db.exec()`
+        // fallback for trigger bodies). Everything else carries its
+        // tracking row in the batch, so a failed file applies nothing.
+        let (batch, record_separately) = match migration_statements(name, sql, &now) {
+            Ok(statements) => statements,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": &error,
+                        "applied": applied_now,
+                        "skipped": skipped,
+                        "failed": {"name": name, "error": &error},
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        let outcome = farol_data::d1_batch(
+            &state,
+            &access,
+            gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+            &database,
+            batch,
+        )
+        .await;
+        let outcome = match (outcome, record_separately) {
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(record)) => farol_data::d1_raw(
+                &state,
+                &access,
+                gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+                &database,
+                &record,
+                Some(1),
+            )
+            .await
+            .map(|_| ()),
+            (Err(error), _) => Err(error),
+        };
+        if let Err(error) = outcome {
+            let message = error_message(&error);
+            tracing::warn!(project = %app.id, migration = %name, error = %message, "remote apply failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("migration {name} failed: {message}"),
+                    "applied": applied_now,
+                    "skipped": skipped,
+                    "failed": {"name": name, "error": message},
+                })),
+            )
+                .into_response();
+        }
+        applied_now.push(name.clone());
+    }
+    let mut body = json!({"ok": true, "applied": applied_now, "skipped": skipped});
+    if !warnings.is_empty() {
+        body["warnings"] = json!(warnings);
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// The tenant-safe half of an [`crate::api_error::ApiError`]: the status
+/// text the CLI prints, without the runner-log chain.
+fn error_message(error: &crate::api_error::ApiError) -> String {
+    error.to_string()
+}
+/// Validate one rename batch the way the platform does: non-empty renames,
+/// non-empty `from`/`to`, no duplicate ends, no chains (a `to` that is
+/// another entry's `from`). Pure, like the apply validation.
+fn validate_renames(body: RenameBody) -> Result<Vec<(String, String)>, Value> {
+    let Some(renames) = body.renames else {
+        return Err(json!({"ok": false, "error": "renames array required"}));
+    };
+    if renames.is_empty() {
+        return Err(json!({"ok": false, "error": "renames array required"}));
+    }
+    if renames.len() > MAX_RENAMES_PER_BATCH {
+        return Err(
+            json!({"ok": false, "error": format!("at most {MAX_RENAMES_PER_BATCH} renames per batch")}),
+        );
+    }
+    let mut out = Vec::with_capacity(renames.len());
+    let mut froms = std::collections::HashSet::new();
+    let mut tos = std::collections::HashSet::new();
+    for rename in &renames {
+        let (Some(from), Some(to)) = (rename.from.as_deref(), rename.to.as_deref()) else {
+            return Err(
+                json!({"ok": false, "error": "each rename must have non-empty string \"from\" and \"to\""}),
+            );
+        };
+        if from.is_empty() || to.is_empty() {
+            return Err(
+                json!({"ok": false, "error": "each rename must have non-empty string \"from\" and \"to\""}),
+            );
+        }
+        if !froms.insert(from) {
+            return Err(json!({"ok": false, "error": "duplicate \"from\" in rename batch"}));
+        }
+        if !tos.insert(to) {
+            return Err(json!({"ok": false, "error": "duplicate \"to\" in rename batch"}));
+        }
+        out.push((from.to_string(), to.to_string()));
+    }
+    let to_set: std::collections::HashSet<&str> = out.iter().map(|(_, to)| to.as_str()).collect();
+    for (from, _) in &out {
+        if to_set.contains(from.as_str()) {
+            return Err(
+                json!({"ok": false, "error": "rename \"to\" conflicts with another rename \"from\" in batch — chains not supported"}),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// `POST /projects/:id/migrations/rename`: `db rename-migrations --remote`.
+///
+/// Mirrors the platform's partition: renames whose `from` is entirely
+/// unknown fail the batch, renames whose `to` already exists fail the
+/// batch, and a `from` missing while its `to` is applied is ambiguous (the
+/// platform consults deployment metadata we do not keep out-of-band, so
+/// this refuses instead of guessing). The deploy log is immutable history
+/// and is never rewritten — only the live tracking row moves.
+pub async fn rename_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> impl IntoResponse {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    let renames = match validate_renames(body) {
+        Ok(renames) => renames,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+    };
+    let Some(database) = first_d1_database(&state, &app).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "no D1 database found for this project"})),
+        )
+            .into_response();
+    };
+    if let Err(error) = ensure_tracking_table(&state, &access, &app, &database).await {
+        return error.into_response();
+    }
+    let applied = match applied_migrations(&state, &access, &app, &database).await {
+        Ok(applied) => applied,
+        Err(error) => return error.into_response(),
+    };
+    let applied_set: std::collections::HashSet<&str> =
+        applied.iter().map(|(name, _)| name.as_str()).collect();
+    let mut unknown = Vec::new();
+    let mut existing = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut work = Vec::new();
+    for (from, to) in &renames {
+        let has_from = applied_set.contains(from.as_str());
+        let has_to = applied_set.contains(to.as_str());
+        if !has_from && !has_to {
+            unknown.push(from.clone());
+        } else if has_from && has_to {
+            existing.push(to.clone());
+        } else if !has_from {
+            ambiguous.push((from.clone(), to.clone()));
+        } else {
+            work.push((from.clone(), to.clone()));
+        }
+    }
+    if !unknown.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": format!("unknown \"from\" migration(s): {}", unknown.join(", "))})),
+        )
+            .into_response();
+    }
+    if !existing.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": format!("\"to\" migration(s) already exist: {}", existing.join(", "))})),
+        )
+            .into_response();
+    }
+    if !ambiguous.is_empty() {
+        let (from, to) = &ambiguous[0];
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": format!("rename \"{from}\" → \"{to}\" is ambiguous: D1 already has \"{to}\" and no deployment metadata references \"{from}\". Refusing to rewrite metadata without corroboration.")})),
+        )
+            .into_response();
+    }
+    let mut committed = Vec::new();
+    for (from, to) in &work {
+        let updated = farol_data::d1_raw(
+            &state,
+            &access,
+            gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+            &database,
+            &format!(
+                "UPDATE _void_migrations SET name = {to} WHERE name = {from}",
+                to = lit(to),
+                from = lit(from)
+            ),
+            Some(1),
+        )
+        .await;
+        match updated {
+            Ok(_) => committed.push(json!({"from": from, "to": to})),
+            Err(error) => {
+                let message = error_message(&error);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": format!("rename \"{from}\" → \"{to}\" failed: {message}"), "committed": committed})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct D1QueryBody {
+    #[serde(rename = "projectId")]
+    project_id: Option<String>,
+    binding: Option<String>,
+    sql: Option<String>,
+    #[serde(default)]
+    params: Vec<Value>,
+    #[serde(default)]
+    method: Option<String>,
+}
+
+/// Turn one raw-query page into the platform proxy's row objects: each row
+/// zipped with its columns (`None` reads as JSON null, like the platform's
+/// `results`).
+fn result_objects(columns: &[String], rows: &[Vec<Option<String>>]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            let mut map = serde_json::Map::with_capacity(columns.len());
+            for (index, column) in columns.iter().enumerate() {
+                let value = row
+                    .get(index)
+                    .and_then(|cell| cell.as_deref())
+                    .map(|s| Value::String(s.to_owned()))
+                    .unwrap_or(Value::Null);
+                map.insert(column.clone(), value);
+            }
+            Value::Object(map)
+        })
+        .collect()
+}
+
+/// `POST /d1/query` on the discovery `proxyUrl` (same origin as `apiUrl`):
+/// `db execute --remote` and the runtime remote bindings. The bearer is
+/// checked by the granted router; the body `projectId` scopes the grant
+/// (scope first, then existence), the `binding` resolves through the
+/// deployed config, and the SQL runs through the farol D1 lane with its
+/// row/byte caps and audit lifecycle.
+///
+/// `params` must be empty — `cello d1 execute --command` takes no bind
+/// parameters, and interpolating caller values into SQL would be a second
+/// query path. The CLI always sends `[]`.
+pub async fn d1_query_proxy_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Json(body): Json<D1QueryBody>,
+) -> impl IntoResponse {
+    let (Some(project_id), Some(binding), Some(sql)) = (
+        body.project_id.clone(),
+        body.binding.clone(),
+        body.sql.clone(),
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "binding and sql required"})),
+        )
+            .into_response();
+    };
+    if project_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "projectId required"})),
+        )
+            .into_response();
+    }
+    if !body.params.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "query params are not supported; inline the values into sql"})),
+        )
+            .into_response();
+    }
+    let method = body.method.as_deref().unwrap_or("all");
+    if !matches!(method, "all" | "first" | "raw" | "run") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid method, must be one of: all, first, raw, run"})),
+        )
+            .into_response();
+    }
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDataWrite, &project_id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    let map = host_storage::d1_binding_map(&state.config, &app, None)
+        .await
+        .unwrap_or_default();
+    let Some((_, database)) = map.into_iter().find(|(name, _)| *name == binding) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown binding \"{binding}\"")})),
+        )
+            .into_response();
+    };
+    if !database_id_ok(&database) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown binding \"{binding}\"")})),
+        )
+            .into_response();
+    }
+    let page = match farol_data::d1_raw(
+        &state,
+        &access,
+        gate(&app.id, Scope::ProjectDataWrite, "data.d1.query"),
+        &database,
+        &sql,
+        None,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(error) => return error.into_response(),
+    };
+    let meta = json!({"truncated": page.truncated});
+    match method {
+        "first" => {
+            let first = page
+                .rows
+                .first()
+                .map(|row| {
+                    let mut map = serde_json::Map::with_capacity(page.columns.len());
+                    for (index, column) in page.columns.iter().enumerate() {
+                        let value = row
+                            .get(index)
+                            .and_then(|cell| cell.as_deref())
+                            .map(|s| Value::String(s.to_owned()))
+                            .unwrap_or(Value::Null);
+                        map.insert(column.clone(), value);
+                    }
+                    Value::Object(map)
+                })
+                .unwrap_or(Value::Null);
+            (StatusCode::OK, Json(first)).into_response()
+        }
+        "raw" => (
+            StatusCode::OK,
+            Json(json!({
+                "columns": page.columns,
+                "results": page.rows.into_iter().map(|row| {
+                    row.into_iter().map(|cell| {
+                        cell.map(Value::String).unwrap_or(Value::Null)
+                    }).collect::<Vec<_>>()
+                }).collect::<Vec<_>>(),
+                "meta": meta,
+            })),
+        )
+            .into_response(),
+        "run" => (StatusCode::OK, Json(json!({"success": true, "meta": meta}))).into_response(),
+        _ => (
+            StatusCode::OK,
+            Json(json!({
+                "results": result_objects(&page.columns, &page.rows),
+                "success": true,
+                "meta": meta,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_body(value: Value) -> ApplyBody {
+        serde_json::from_value(value).expect("test apply body parses")
+    }
+
+    #[test]
+    fn range_parses_cli_windows() {
+        assert_eq!(parse_range_ms("15m"), Some(15 * 60_000));
+        assert_eq!(parse_range_ms("2h"), Some(2 * 3_600_000));
+        assert_eq!(parse_range_ms("3d"), Some(3 * 86_400_000));
+        assert_eq!(parse_range_ms("1x"), None);
+        assert_eq!(parse_range_ms("0h"), None);
+        assert_eq!(parse_range_ms("-5m"), None);
+        assert_eq!(parse_range_ms("h"), None);
+        assert_eq!(parse_range_ms(""), None);
+    }
+
+    #[test]
+    fn limit_parses_and_clamps() {
+        assert_eq!(parse_limit(None, 200), Some(200));
+        assert_eq!(parse_limit(Some("200"), 200), Some(200));
+        assert_eq!(parse_limit(Some("0"), 200), None);
+        assert_eq!(parse_limit(Some("-3"), 200), None);
+        assert_eq!(parse_limit(Some("abc"), 200), None);
+        assert_eq!(parse_limit(Some("5000"), 200), Some(1000));
+    }
+
+    #[test]
+    fn migrations_validation_mirrors_platform_messages() {
+        // Missing array.
+        let err = validate_migrations(apply_body(json!({}))).unwrap_err();
+        assert_eq!(err["error"], "migrations array required");
+        // Empty name / missing sql.
+        let err = validate_migrations(apply_body(
+            json!({"migrations": [{"name": "", "sql": "SELECT 1"}]}),
+        ))
+        .unwrap_err();
+        assert!(err["error"].as_str().unwrap().contains("non-empty string"));
+        let err = validate_migrations(apply_body(json!({"migrations": [{"name": "a.sql"}]})))
+            .unwrap_err();
+        assert!(err["error"].as_str().unwrap().contains("non-empty string"));
+        // Duplicate names.
+        let err = validate_migrations(apply_body(
+            json!({"migrations": [{"name": "a.sql", "sql": "SELECT 1"}, {"name": "a.sql", "sql": "SELECT 2"}]}),
+        ))
+        .unwrap_err();
+        assert_eq!(err["error"], "duplicate migration name: a.sql");
+        // Happy path keeps order.
+        let ok = validate_migrations(apply_body(
+            json!({"migrations": [{"name": "a.sql", "sql": "SELECT 1"}]}),
+        ))
+        .unwrap();
+        assert_eq!(ok, vec![("a.sql".to_string(), "SELECT 1".to_string())]);
+    }
+
+    #[test]
+    fn execution_plans_must_agree_with_server_classification() {
+        let migrations = vec![(
+            "a.sql".to_string(),
+            "CREATE TABLE t (id INTEGER);".to_string(),
+        )];
+        // Length mismatch.
+        let err = validate_execution_plans(&migrations, &[]).unwrap();
+        assert!(err.contains("must match migrations length"));
+        // Wrong dialect.
+        let plan = ExecutionPlan {
+            name: "a.sql".into(),
+            dialect: "postgresql".into(),
+            classifier_version: 1,
+            sql_hash: "x".into(),
+            kind: "single-statement".into(),
+            stability: Some("stable".into()),
+        };
+        let err = validate_execution_plans(&migrations, std::slice::from_ref(&plan)).unwrap();
+        assert!(err.contains("must be sqlite"));
+    }
+
+    #[test]
+    fn renames_validation_rejects_chains_and_dupes() {
+        fn body(value: Value) -> RenameBody {
+            serde_json::from_value(value).expect("test rename body parses")
+        }
+        assert!(validate_renames(body(json!({}))).is_err());
+        assert!(validate_renames(body(json!({"renames": []}))).is_err());
+        let err = validate_renames(body(
+            json!({"renames": [{"from": "a.sql", "to": "b.sql"}, {"from": "a.sql", "to": "c.sql"}]}),
+        ))
+        .unwrap_err();
+        assert!(err["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate \"from\""));
+        let err = validate_renames(body(
+            json!({"renames": [{"from": "a.sql", "to": "b.sql"}, {"from": "c.sql", "to": "b.sql"}]}),
+        ))
+        .unwrap_err();
+        assert!(err["error"].as_str().unwrap().contains("duplicate \"to\""));
+        // A `to` that is another entry's `from` is a chain.
+        let err = validate_renames(body(
+            json!({"renames": [{"from": "a.sql", "to": "b.sql"}, {"from": "b.sql", "to": "c.sql"}]}),
+        ))
+        .unwrap_err();
+        assert!(err["error"]
+            .as_str()
+            .unwrap()
+            .contains("chains not supported"));
+        let ok =
+            validate_renames(body(json!({"renames": [{"from": "a.sql", "to": "b.sql"}]}))).unwrap();
+        assert_eq!(ok, vec![("a.sql".to_string(), "b.sql".to_string())]);
+    }
+
+    #[test]
+    fn single_statement_batches_with_its_tracking_row() {
+        let (batch, separate) = migration_statements(
+            "0001.sql",
+            "CREATE TABLE t (id INTEGER);",
+            "2026-12-07T00:00:00.000Z",
+        )
+        .unwrap();
+        assert!(separate.is_none());
+        assert_eq!(batch.len(), 2);
+        assert!(batch[1].starts_with("INSERT INTO _void_migrations"));
+    }
+
+    #[test]
+    fn breakpoint_framed_files_split_first() {
+        let sql =
+            "CREATE TABLE t (id INTEGER);\n--> statement-breakpoint\nCREATE TABLE u (id INTEGER);";
+        let (batch, separate) =
+            migration_statements("0001.sql", sql, "2026-12-07T00:00:00.000Z").unwrap();
+        assert!(separate.is_none());
+        assert_eq!(batch.len(), 3);
+    }
+
+    #[test]
+    fn destructive_migrations_need_the_pragma_line() {
+        // Structural writes without the opt-out fail.
+        let flagged = void_migrate::unauthorized_destructive(&[("d.sql", "DROP TABLE t;")]);
+        assert_eq!(flagged, vec!["d.sql".to_string()]);
+        // The standalone pragma line authorizes.
+        let clean = void_migrate::unauthorized_destructive(&[(
+            "d.sql",
+            "-- void:allow-destructive\nDROP TABLE t;",
+        )]);
+        assert!(clean.is_empty());
+        // An indented (non-standalone) pragma does not authorize.
+        let flagged = void_migrate::unauthorized_destructive(&[(
+            "d.sql",
+            "SELECT 1; -- void:allow-destructive\nDROP TABLE t;",
+        )]);
+        assert_eq!(flagged, vec!["d.sql".to_string()]);
+        // WHERE-less writes are destructive; guarded ones are not.
+        let flagged = void_migrate::unauthorized_destructive(&[("d.sql", "DELETE FROM t;")]);
+        assert_eq!(flagged, vec!["d.sql".to_string()]);
+        let clean =
+            void_migrate::unauthorized_destructive(&[("s.sql", "DELETE FROM t WHERE id = 1;")]);
+        assert!(clean.is_empty());
+        // Keywords inside strings and comments do not count.
+        let clean = void_migrate::unauthorized_destructive(&[(
+            "s.sql",
+            "CREATE TABLE t (note TEXT DEFAULT 'DROP TABLE x'); -- DROP TABLE y",
+        )]);
+        assert!(clean.is_empty());
+    }
+
+    #[test]
+    fn proxy_results_zip_columns_with_rows() {
+        let columns = vec!["id".to_string(), "name".to_string()];
+        let rows = vec![
+            vec![Some("1".to_string()), Some("a".to_string())],
+            vec![Some("2".to_string()), None],
+        ];
+        let results = result_objects(&columns, &rows);
+        assert_eq!(results[0]["id"], "1");
+        assert_eq!(results[1]["name"], Value::Null);
+    }
+}
