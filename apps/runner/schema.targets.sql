@@ -71,6 +71,12 @@ CREATE TABLE IF NOT EXISTS target_deployment (
   -- The one-line reason a terminal row closed with. A terminal row is never
   -- written again.
   error TEXT,
+  -- The v1 `deploy` row this attempt drives: the pipeline records the row it
+  -- creates or continues, so the v2 log read serves exactly that row's text
+  -- instead of borrowing a same-SHA row from another target or run. NULL
+  -- until the driver (or the legacy pipeline under an adopted fence) starts
+  -- the run; first writer wins.
+  deploy_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (target_id, generation)
@@ -80,3 +86,5 @@ CREATE INDEX IF NOT EXISTS idx_target_deployment_target
   ON target_deployment(target_id, generation DESC);
 CREATE INDEX IF NOT EXISTS idx_target_deployment_status
   ON target_deployment(target_id, status);
+CREATE INDEX IF NOT EXISTS idx_target_deployment_deploy
+  ON target_deployment(deploy_id);

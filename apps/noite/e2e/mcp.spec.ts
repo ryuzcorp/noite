@@ -206,10 +206,11 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
   // The idempotency key names one attempt, not two.
   expect(repeated.id).toBe(triggered.id);
 
-  // The trigger's own attempt id round-trips: status reads the queued
-  // attempt itself, and its log maps onto the push's stored build log for
-  // the same SHA. The v1 deploy id below serves the v1 row instead (its own
-  // id, `success` vocabulary, full log).
+  // The trigger's own attempt id round-trips: status reads the attempt
+  // itself, and once the driver claims it the log serves that run's own
+  // linked row (a queued attempt reads empty). The v1 deploy id below
+  // serves the v1 row instead (its own id, `success` vocabulary, full
+  // log).
   const triggeredStatus = await callTool<V2Attempt>(
     request,
     grant,
@@ -223,18 +224,22 @@ test("an MCP client lists, reads, triggers, follows and queues a rollback", asyn
 
   expect(triggeredStatus.id).toBe(triggered.id);
 
-  const triggeredLog = await callTool<{ log: string }>(
-    request,
-    grant,
-    8,
-    "deploy_log",
-    {
-      deploymentId: triggered.id,
-      projectId: appId,
-    }
-  );
+  await expect
+    .poll(
+      async () => {
+        const log = await callTool<{ log: string }>(
+          request,
+          grant,
+          8,
+          "deploy_log",
+          { deploymentId: triggered.id, projectId: appId }
+        );
 
-  expect(triggeredLog.log.length).toBeGreaterThan(0);
+        return log.log.length;
+      },
+      { intervals: [DEPLOY_POLL_MS], timeout: 60_000 }
+    )
+    .toBeGreaterThan(0);
 
   await expect
     .poll(

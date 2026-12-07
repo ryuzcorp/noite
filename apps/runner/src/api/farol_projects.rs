@@ -10,11 +10,12 @@
 //!
 //! A `{deployment_id}` names a target attempt or a v1 production deploy
 //! row. Attempt ids read the attempt itself; v1 ids serve the v1 row (its
-//! own id, `DeployStatus` vocabulary and stored build log), borrowing the
-//! attempt's target coordinates for the same app/SHA when one exists. The
-//! push pipeline writes both rows for one SHA, so a client polling the id
-//! `waitForDeploy` handed back (`success` + full log) and a client polling
-//! the trigger's attempt id (`serving` + mapped log) both resolve.
+//! own id, `DeployStatus` vocabulary and stored build log), reporting the
+//! coordinates of the attempt that drove the row where one exists. The push
+//! pipeline writes both rows for one run and links them, so a client polling
+//! the id `waitForDeploy` handed back (`success` + full log) and a client
+//! polling the trigger's attempt id (`serving` + its own run's log) both
+//! resolve to the run that actually drove them.
 //!
 //! The same typed reads back the MCP tools (`list_projects`, `get_project`,
 //! `deploy_status`, `deploy_log`): the REST handlers below are thin adapters
@@ -43,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Resource, Scope};
+use crate::deployment_target::TargetDeployStatus;
 use crate::models::{AppStatus, DesiredState};
 use crate::AppState;
 
@@ -100,10 +102,12 @@ pub struct Project {
 }
 
 /// One deployment's outcome line. Finished deployments never change, so
-/// callers may cache this by deployment id. The text is the stored build
-/// log: the v1 row's own log for a v1-served id, the same-SHA production
-/// row's log for an attempt id (the attempt rows carry no log text), and
-/// the attempt's own close reason only when no stored log exists.
+/// callers may cache this by deployment id. The text is the linked run's own
+/// stored build log: the v1 row's own log for a v1-served id, the attempt's
+/// own linked row for an attempt id (a queued attempt reads empty, a failed
+/// or cancelled one carries its close reason, appended to its own log where
+/// one exists). An attempt never borrows another target's or another run's
+/// log.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentLog {
@@ -384,10 +388,10 @@ pub async fn deployment_status(
     }
 }
 
-/// MCP/HTTP shared read: one deployment's outcome line — the stored build
-/// log for a successful deployment (the v1 row's own log, or the same-SHA
-/// production row's log for an attempt id), the close reason for a failed
-/// one, or empty while in flight.
+/// MCP/HTTP shared read: one deployment's outcome line — the linked run's
+/// own stored build log. A queued attempt reads empty; a failed or cancelled
+/// attempt carries its close reason (appended to its own log where one
+/// exists); any other past-queued attempt serves its own linked row's log.
 pub async fn deployment_log(
     state: &AppState,
     access: &Access,
@@ -399,19 +403,37 @@ pub async fn deployment_log(
     let app = project_lookup(&state.pool, project).await?;
     match resolve_deployment(&state.pool, &app.id, deployment).await? {
         ResolvedDeployment::Attempt(attempt) => {
-            let log = stored_log_for_sha(&state.pool, &app.id, &attempt.sha).await?;
+            let stored = correlated_log_for_attempt(&state.pool, &app.id, &attempt).await?;
+            let status = attempt.status.as_str();
+            let reason = attempt
+                .error
+                .clone()
+                .map(|error| format!("ERROR: {error}\n"))
+                .unwrap_or_default();
+            // Queued attempts have no run yet, so they read empty even when
+            // an older run of the same SHA left a stored log behind. A failed
+            // or cancelled attempt's close reason always wins; past-queued
+            // attempts otherwise serve their own linked row.
+            let log = if status == TargetDeployStatus::Queued.as_str() {
+                String::new()
+            } else if status == TargetDeployStatus::Failed.as_str()
+                || status == TargetDeployStatus::Cancelled.as_str()
+            {
+                match stored {
+                    Some(text) if !text.is_empty() => format!("{text}{reason}"),
+                    _ => reason,
+                }
+            } else {
+                match stored {
+                    Some(text) if !text.is_empty() => text,
+                    _ => reason,
+                }
+            };
             Ok(DeploymentLog {
                 project_id: attempt.project_id.clone(),
                 deployment_id: attempt.id.clone(),
                 status: attempt.status.clone(),
-                log: match log {
-                    Some(stored) if !stored.is_empty() => stored,
-                    _ => attempt
-                        .error
-                        .clone()
-                        .map(|error| format!("ERROR: {error}\n"))
-                        .unwrap_or_default(),
-                },
+                log,
             })
         }
         ResolvedDeployment::V1(row) => {
@@ -424,6 +446,47 @@ pub async fn deployment_log(
             })
         }
     }
+}
+
+/// The stored build log of the exact v1 row one attempt drives: the row the
+/// pipeline linked to the attempt when the run started. A production attempt
+/// matches only a production row; a preview attempt only the row of its own
+/// environment — never another target's or another run's text. `None` while
+/// the run has not started (or on rows that predate the link).
+async fn correlated_log_for_attempt(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    attempt: &TargetAttempt,
+) -> Result<Option<String>, ApiError> {
+    let link: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT deploy_id FROM target_deployment WHERE id = ?")
+            .bind(&attempt.id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    let Some((Some(deploy_id),)) = link else {
+        return Ok(None);
+    };
+    let Some(row) = crate::db::get_deploy(pool, project_id, &deploy_id)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    if attempt.source_ref == "production" {
+        if row.environment_id.is_some() {
+            return Ok(None);
+        }
+    } else {
+        let matched = crate::db::get_environment_by_ref(pool, project_id, &attempt.source_ref)
+            .await
+            .map_err(internal)?
+            .is_some_and(|env| row.environment_id.as_deref() == Some(env.id.as_str()));
+        if !matched {
+            return Ok(None);
+        }
+    }
+    Ok(Some(row.log))
 }
 
 /// What a `{deployment_id}` named: a target attempt, or a v1 production
@@ -474,20 +537,20 @@ async fn resolve_deployment(
 }
 
 /// Serve one v1 production deploy row through the attempt shape: its own
-/// id, SHA, intent, status, error and timestamps, on the production
-/// target's coordinates — the generation (and target id) of the same-SHA
-/// attempt where one exists, so the row points at the fence that drove it.
-/// A row with no recorded SHA names no deployment: it reads as not found.
+/// id, SHA, intent, status, error and timestamps, on the coordinates of the
+/// attempt that drove it — the pipeline links each run's row to its attempt
+/// when the run starts, so the row reports the fence that actually drove it
+/// instead of borrowing a later same-SHA attempt's. A row no attempt drove
+/// yet names the production target at generation zero. A row with no
+/// recorded SHA yet still serves its own status, with an empty SHA.
 async fn attempt_from_v1(
     pool: &sqlx::SqlitePool,
     project_id: &str,
     row: &crate::models::Deploy,
 ) -> Result<TargetAttempt, ApiError> {
-    let Some(sha) = row.sha.clone() else {
-        return Err(ApiError::not_found("deployment not found"));
-    };
-    let (target_id, generation) = match production_attempt_for_sha(pool, project_id, &sha).await? {
-        Some((target_id, generation, _)) => (target_id, generation),
+    let sha = row.sha.clone().unwrap_or_default();
+    let (target_id, generation) = match driving_attempt(pool, &row.id).await? {
+        Some((target_id, generation)) => (target_id, generation),
         None => match production_target_id(pool, project_id).await? {
             Some(target_id) => (target_id, 0),
             None => (project_id.to_string(), 0),
@@ -523,47 +586,22 @@ async fn production_target_id(
     Ok(row.map(|(id,)| id))
 }
 
-/// The newest production-target attempt for one SHA: `(target_id,
-/// generation, source_ref)`. The push pipeline fences every production run,
-/// so a v1 row's SHA usually names its attempt here.
-async fn production_attempt_for_sha(
+/// The attempt that drove one v1 row: `(target_id, generation)` of the row
+/// linked to this deploy id when its run started. `None` while no run has
+/// linked it — the row then reports no attempt's coordinates.
+async fn driving_attempt(
     pool: &sqlx::SqlitePool,
-    project_id: &str,
-    sha: &str,
-) -> Result<Option<(String, i64, String)>, ApiError> {
-    let row: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT d.target_id, d.generation, t.source_ref FROM target_deployment d \
-         JOIN deployment_target t ON t.id = d.target_id \
-         WHERE t.app_id = ? AND t.source_ref = 'production' AND d.sha = ? \
-         ORDER BY d.generation DESC, d.rowid DESC LIMIT 1",
+    deploy_id: &str,
+) -> Result<Option<(String, i64)>, ApiError> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT target_id, generation FROM target_deployment WHERE deploy_id = ? \
+         ORDER BY generation DESC, rowid DESC LIMIT 1",
     )
-    .bind(project_id)
-    .bind(sha)
+    .bind(deploy_id)
     .fetch_optional(pool)
     .await
     .map_err(internal)?;
     Ok(row)
-}
-
-/// The stored build log for one SHA: the newest production deploy row's own
-/// text. The pipeline writes the full log onto the v1 row while the attempt
-/// rows carry no log text, so an attempt id reads its run's log through the
-/// same-SHA row.
-async fn stored_log_for_sha(
-    pool: &sqlx::SqlitePool,
-    project_id: &str,
-    sha: &str,
-) -> Result<Option<String>, ApiError> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT log FROM deploy WHERE app_id = ? AND environment_id IS NULL AND sha = ? \
-         ORDER BY rowid DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(sha)
-    .fetch_optional(pool)
-    .await
-    .map_err(internal)?;
-    Ok(row.map(|(log,)| log))
 }
 
 /// DDL for the deploy idempotency keys (`POST /v2/projects/{id}/deployments`
@@ -1502,6 +1540,7 @@ mod tests {
                 intent: crate::deployment_target::TargetIntent::Deploy,
                 status: crate::deployment_target::TargetDeployStatus::Building,
                 error: None,
+                deploy_id: None,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -1631,7 +1670,9 @@ mod tests {
     /// (its own id, `DeployStatus` vocabulary, stored build log): a client
     /// polling the id the push pipeline handed back keeps reading `success`.
     /// An attempt id keeps reading the attempt itself (trigger ids
-    /// round-trip), with its log mapped from the same-SHA v1 row.
+    /// round-trip): a queued attempt reads empty even when an older same-SHA
+    /// row holds a log, and a v1 row reports the attempt that actually drove
+    /// it — never a later same-SHA attempt's coordinates.
     #[tokio::test]
     async fn v1_deploy_ids_serve_the_v1_row() {
         let harness = Harness::new().await;
@@ -1693,8 +1734,9 @@ mod tests {
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
         let denied_log = deployment_log(&harness.state, &scoped, &app.id, &v1.id).await;
         assert!(matches!(denied_log, Err(ApiError::Forbidden(_))));
-        // A trigger's attempt id round-trips with the attempt vocabulary,
-        // and its log maps onto the same-SHA v1 row while still queued.
+        // A trigger's attempt id round-trips with the attempt vocabulary.
+        // While queued it reads empty: the older same-SHA row's log never
+        // leaks into a run that has not started.
         let deployer = deploy_access(pool).await;
         let queued = trigger_deployment(&harness.state, &deployer, &app.id, trigger_body(SHA_A))
             .await
@@ -1709,13 +1751,306 @@ mod tests {
             .expect("mapped log reads");
         assert_eq!(mapped.deployment_id, queued.id);
         assert_eq!(mapped.status, "queued");
-        assert!(mapped.log.contains("all good"), "got {:?}", mapped.log);
-        // The v1 row now borrows the fenced attempt's coordinates.
+        assert!(mapped.log.is_empty(), "got {:?}", mapped.log);
+        // The v1 row borrows no coordinates: no attempt drove it, so it
+        // reports the production target at generation zero — not the queued
+        // same-SHA attempt's generation.
         let pointed = deployment_status(&harness.state, &reader, &app.id, &v1.id)
             .await
             .expect("v1 status again");
         assert_eq!(pointed.target_id, queued.target_id);
-        assert_eq!(pointed.generation, queued.generation);
+        assert_eq!(pointed.generation, 0);
+        assert_ne!(pointed.generation, queued.generation);
+    }
+
+    /// A failed attempt never borrows an older same-SHA success row's log:
+    /// the close reason wins, even when the earlier run left `all good`.
+    #[tokio::test]
+    async fn failed_attempt_keeps_its_reason_next_to_older_success() {
+        use crate::deployment_target::{transition, TargetDeployStatus};
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = seed_app(pool, "failedlog", 30128).await;
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        // The earlier run's v1 row: success with a stored build log.
+        let v1 = db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Success,
+            Some(SHA_A),
+            "▸ build ok\nall good\n",
+        )
+        .await
+        .expect("seed v1 row");
+        // A redeploy of the same SHA fails before linking any row.
+        let deployer = deploy_access(pool).await;
+        let queued = trigger_deployment(&harness.state, &deployer, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("trigger");
+        transition(
+            pool,
+            &queued.target_id,
+            &queued.id,
+            queued.generation,
+            TargetDeployStatus::Building,
+            None,
+        )
+        .await
+        .expect("building");
+        transition(
+            pool,
+            &queued.target_id,
+            &queued.id,
+            queued.generation,
+            TargetDeployStatus::Failed,
+            Some("build boom"),
+        )
+        .await
+        .expect("failed");
+        let log = deployment_log(&harness.state, &reader, &app.id, &queued.id)
+            .await
+            .expect("failed log reads");
+        assert_eq!(log.status, "failed");
+        assert!(log.log.contains("build boom"), "got {:?}", log.log);
+        assert!(!log.log.contains("all good"), "got {:?}", log.log);
+        // The older row still serves its own log under its own id.
+        let own = deployment_log(&harness.state, &reader, &app.id, &v1.id)
+            .await
+            .expect("v1 log reads");
+        assert!(own.log.contains("all good"), "got {:?}", own.log);
+    }
+
+    /// A preview attempt serves its own environment's row, never the
+    /// production same-SHA row: queued reads empty, past-queued reads the
+    /// linked environment row, and a failure carries the close reason.
+    #[tokio::test]
+    async fn preview_attempt_serves_its_own_environment_row() {
+        use crate::deployment_target::{
+            advance_desired, ensure_preview_target, record_attempt_deploy_id, transition,
+            AdvanceOutcome, TargetDeployStatus, TargetIntent,
+        };
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = seed_app(pool, "previewlog", 30130).await;
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        // A production success for this SHA must never leak into the preview.
+        db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Success,
+            Some(SHA_A),
+            "▸ build ok\nproduction log\n",
+        )
+        .await
+        .expect("seed production row");
+        let env = db::create_environment(
+            pool,
+            &crate::config::config_for_tests(),
+            db::NewEnvironment {
+                app_id: &app.id,
+                slug: &app.slug,
+                label: "feat",
+                kind: crate::models::EnvironmentKind::Branch,
+                git_ref: "refs/heads/feat",
+                created_by: "test",
+                listen: 30132,
+                internal: 30133,
+            },
+        )
+        .await
+        .expect("seed preview environment");
+        let target = ensure_preview_target(pool, &app.id, "refs/heads/feat")
+            .await
+            .expect("preview target");
+        let (generation, attempt_id) =
+            match advance_desired(pool, &target.id, SHA_A, TargetIntent::Deploy)
+                .await
+                .expect("advance preview")
+            {
+                AdvanceOutcome::Advanced {
+                    generation,
+                    deployment_id,
+                } => (generation, deployment_id),
+                other => panic!("must allocate, got {other:?}"),
+            };
+        // Queued: no production text, even for a SHA production built.
+        let queued = deployment_log(&harness.state, &reader, &app.id, &attempt_id)
+            .await
+            .expect("queued preview log reads");
+        assert!(queued.log.is_empty(), "got {:?}", queued.log);
+        // Past queued with its own linked environment row: the preview's log.
+        let own = db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            Some(&env.id),
+            DeployStatus::Building,
+            Some(SHA_A),
+            "preview log\n",
+        )
+        .await
+        .expect("seed preview row");
+        record_attempt_deploy_id(pool, &target.id, &attempt_id, generation, &own.id)
+            .await
+            .expect("link preview row");
+        transition(
+            pool,
+            &target.id,
+            &attempt_id,
+            generation,
+            TargetDeployStatus::Building,
+            None,
+        )
+        .await
+        .expect("building");
+        let log = deployment_log(&harness.state, &reader, &app.id, &attempt_id)
+            .await
+            .expect("preview log reads");
+        assert!(log.log.contains("preview log"), "got {:?}", log.log);
+        assert!(!log.log.contains("production log"), "got {:?}", log.log);
+        // Failed: the close reason wins, appended to the preview's own log.
+        transition(
+            pool,
+            &target.id,
+            &attempt_id,
+            generation,
+            TargetDeployStatus::Failed,
+            Some("preview boom"),
+        )
+        .await
+        .expect("failed");
+        let failed = deployment_log(&harness.state, &reader, &app.id, &attempt_id)
+            .await
+            .expect("failed preview log reads");
+        assert_eq!(failed.status, "failed");
+        assert!(failed.log.contains("preview boom"), "got {:?}", failed.log);
+        assert!(failed.log.contains("preview log"), "got {:?}", failed.log);
+        assert!(
+            !failed.log.contains("production log"),
+            "got {:?}",
+            failed.log
+        );
+    }
+
+    /// A v1 row reports the attempt that actually drove it: linking the
+    /// first attempt pins its coordinates, and a later same-SHA attempt
+    /// never moves them.
+    #[tokio::test]
+    async fn v1_row_reports_its_driver_not_a_later_attempt() {
+        use crate::deployment_target::{record_attempt_deploy_id, transition, TargetDeployStatus};
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = seed_app(pool, "v1driver", 30134).await;
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let v1 = db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Success,
+            Some(SHA_A),
+            "▸ build ok\nall good\n",
+        )
+        .await
+        .expect("seed v1 row");
+        let deployer = deploy_access(pool).await;
+        let first = trigger_deployment(&harness.state, &deployer, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("first trigger");
+        // Undriven: generation zero, no borrowed coordinates.
+        let unlinked = deployment_status(&harness.state, &reader, &app.id, &v1.id)
+            .await
+            .expect("v1 status reads");
+        assert_eq!(unlinked.generation, 0);
+        // The driver links the row it wrote: the v1 row now names it.
+        record_attempt_deploy_id(pool, &first.target_id, &first.id, first.generation, &v1.id)
+            .await
+            .expect("link driver row");
+        let pointed = deployment_status(&harness.state, &reader, &app.id, &v1.id)
+            .await
+            .expect("v1 status again");
+        assert_eq!(pointed.target_id, first.target_id);
+        assert_eq!(pointed.generation, first.generation);
+        // A later same-SHA attempt (the first failed without driving)
+        // never moves the row's coordinates.
+        transition(
+            pool,
+            &first.target_id,
+            &first.id,
+            first.generation,
+            TargetDeployStatus::Building,
+            None,
+        )
+        .await
+        .expect("building");
+        transition(
+            pool,
+            &first.target_id,
+            &first.id,
+            first.generation,
+            TargetDeployStatus::Failed,
+            Some("first boom"),
+        )
+        .await
+        .expect("failed");
+        let second = trigger_deployment(&harness.state, &deployer, &app.id, trigger_body(SHA_A))
+            .await
+            .expect("second trigger");
+        assert_ne!(second.id, first.id);
+        let steady = deployment_status(&harness.state, &reader, &app.id, &v1.id)
+            .await
+            .expect("v1 status steady");
+        assert_eq!(steady.target_id, first.target_id);
+        assert_eq!(steady.generation, first.generation);
+    }
+
+    /// A v1 row whose SHA has not arrived yet still serves its own status
+    /// instead of 404: the client polling the handed-back id keeps reading
+    /// until the SHA lands.
+    #[tokio::test]
+    async fn v1_row_without_sha_serves_its_status() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        crate::deployment_target::store::apply_schema(pool)
+            .await
+            .expect("targets schema");
+        let app = seed_app(pool, "v1nosha", 30136).await;
+        let reader = grant_access(pool, &[Scope::ProjectRead], Resource::Instance).await;
+        let v1 = db::upsert_deploy(
+            pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Queued,
+            None,
+            "▸ queued\n",
+        )
+        .await
+        .expect("seed sha-less row");
+        let status = deployment_status(&harness.state, &reader, &app.id, &v1.id)
+            .await
+            .expect("sha-less status reads");
+        assert_eq!(status.id, v1.id);
+        assert_eq!(status.sha, "");
+        assert_eq!(status.status, "queued");
+        assert_eq!(status.generation, 0);
+        let log = deployment_log(&harness.state, &reader, &app.id, &v1.id)
+            .await
+            .expect("sha-less log reads");
+        assert!(log.log.contains("queued"), "got {:?}", log.log);
     }
 
     /// Preview v1 rows never widen into the v2 deployment surface, and

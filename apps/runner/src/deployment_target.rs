@@ -76,7 +76,7 @@ pub use status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};
 pub use store::{
     advance_desired, delete_target, ensure_preview_target, ensure_production_target,
     fail_if_queued, get_deployment, get_target, next_queued, open_deployment, queued_attempts,
-    record_pin, resume_target, routable_state, supersede_claim, transition, try_activate,
-    ActivationOutcome, AdvanceOutcome, DeploymentTarget, FailQueuedOutcome, PinRecord,
-    RoutableState, TargetDeployment, TransitionOutcome,
+    record_attempt_deploy_id, record_pin, resume_target, routable_state, supersede_claim,
+    transition, try_activate, ActivationOutcome, AdvanceOutcome, DeploymentTarget,
+    FailQueuedOutcome, PinRecord, RoutableState, TargetDeployment, TransitionOutcome,
 };

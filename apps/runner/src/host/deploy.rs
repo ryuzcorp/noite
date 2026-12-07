@@ -8,9 +8,9 @@ use anyhow::Context;
 use crate::config::{Config, Tenancy};
 use crate::db;
 use crate::deployment_target::{
-    fail_if_queued, get_deployment, get_target, queued_attempts, supersede_claim, transition,
-    FailQueuedOutcome, TargetDeployStatus, TargetDeployment, TargetIntent, TargetKind,
-    TransitionOutcome,
+    fail_if_queued, get_deployment, get_target, queued_attempts, record_attempt_deploy_id,
+    supersede_claim, transition, FailQueuedOutcome, TargetDeployStatus, TargetDeployment,
+    TargetIntent, TargetKind, TransitionOutcome,
 };
 use crate::host::build_output;
 use crate::host::cancel::CANCELLED;
@@ -501,7 +501,7 @@ impl AttemptExecutor for LegacyPipeline {
             &prepared.fetch_ref,
             Some(&prepared.sha),
             prepared.trigger,
-            None,
+            prepared.deploy_id.as_deref(),
             None,
             prepared.claim,
             EnterMode::Adopted(prepared.fence),
@@ -512,7 +512,8 @@ impl AttemptExecutor for LegacyPipeline {
 }
 
 /// One claimed attempt ready for the pipeline: the app, where it lands, the
-/// proven bundle key, and the exact fence the stages run under.
+/// proven bundle key, the v1 row the run writes, and the exact fence the
+/// stages run under.
 #[cfg_attr(test, allow(dead_code))] // the fake reads sha/trigger/fence; the pipeline reads the rest
 struct PreparedAttempt {
     app: App,
@@ -525,6 +526,9 @@ struct PreparedAttempt {
     trigger: DeployTrigger,
     claim: AppClaim,
     fence: super::target_fence::TargetFence,
+    /// The v1 row pre-created at claim time and linked to the attempt, so
+    /// the pipeline continues this row instead of minting a second one.
+    deploy_id: Option<String>,
 }
 
 /// Claim one queued attempt for this tick, or return `None` (the row stays
@@ -714,6 +718,46 @@ async fn prepare_attempt(
         let _ = supersede_claim(pool, &target_row.id, &row.id).await;
         return Ok(None);
     }
+    // The v1 row this run writes, pre-created at claim time and linked to the
+    // attempt before the pipeline starts: the log read serves exactly this
+    // row, and a past-queued attempt always has one. Same shape as the row
+    // `run_pipeline` mints for a caller-less run (`Building` + the queued
+    // line), so the pipeline continues it instead of minting a second row.
+    // Best-effort link: a missed write only degrades the read back to the
+    // close reason, and the pipeline's own record below retries it.
+    let deploy_id = match db::upsert_deploy(
+        pool,
+        None,
+        &app.id,
+        target.environment_id(),
+        DeployStatus::Building,
+        Some(&row.sha),
+        "▸ queued\n",
+    )
+    .await
+    {
+        Ok(written) => {
+            if let Err(e) =
+                record_attempt_deploy_id(pool, &target_row.id, &row.id, row.generation, &written.id)
+                    .await
+            {
+                tracing::warn!(
+                    slug = %app.slug,
+                    error = %format!("{e:#}"),
+                    "target driver: attempt/deploy link write failed"
+                );
+            }
+            Some(written.id)
+        }
+        Err(e) => {
+            tracing::warn!(
+                slug = %app.slug,
+                error = %format!("{e:#}"),
+                "target driver: deploy row pre-create failed; the pipeline mints one"
+            );
+            None
+        }
+    };
     Ok(Some(PreparedAttempt {
         app,
         target,
@@ -727,6 +771,7 @@ async fn prepare_attempt(
             deployment_id: row.id.clone(),
             generation: row.generation,
         },
+        deploy_id,
     }))
 }
 
@@ -1606,6 +1651,27 @@ async fn run_entered(
             }
         }
     };
+    // Link this run's v1 row to the attempt it drives, so the v2 log read
+    // serves exactly this row. The driver pre-creates and links the row at
+    // claim time; the legacy entry links here. Best-effort like the fence
+    // close below: a missed link degrades the read, never the deploy.
+    if let Some(deploy_id) = progress.id.clone() {
+        if let Err(e) = record_attempt_deploy_id(
+            pool,
+            &fence.target_id,
+            &fence.deployment_id,
+            fence.generation,
+            &deploy_id,
+        )
+        .await
+        {
+            tracing::warn!(
+                slug = %fleet_label(app, target),
+                error = %format!("{e:#}"),
+                "deploy: attempt/deploy link write failed"
+            );
+        }
+    }
     let result = deploy_inner_stages(
         pool, cfg, procs, logs, app, target, object_key, fetch_ref, progress, trigger, &fence,
     )

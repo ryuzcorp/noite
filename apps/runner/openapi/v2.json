@@ -486,7 +486,7 @@
         "type": "object"
       },
       "DeploymentLog": {
-        "description": "One deployment's outcome line. Finished deployments never change, so\ncallers may cache this by deployment id. The text is the stored build\nlog: the v1 row's own log for a v1-served id, the same-SHA production\nrow's log for an attempt id (the attempt rows carry no log text), and\nthe attempt's own close reason only when no stored log exists.",
+        "description": "One deployment's outcome line. Finished deployments never change, so\ncallers may cache this by deployment id. The text is the linked run's own\nstored build log: the v1 row's own log for a v1-served id, the attempt's\nown linked row for an attempt id (a queued attempt reads empty, a failed\nor cancelled one carries its close reason, appended to its own log where\none exists). An attempt never borrows another target's or another run's\nlog.",
         "properties": {
           "deploymentId": {
             "description": "Deployment row id: the attempt id, or the v1 deploy id served.",

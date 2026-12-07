@@ -143,6 +143,9 @@ pub struct TargetDeployment {
     pub intent: TargetIntent,
     pub status: TargetDeployStatus,
     pub error: Option<String>,
+    /// The v1 `deploy` row this attempt drives, recorded when the run starts.
+    /// `None` while queued (or on rows that predate the link).
+    pub deploy_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -151,7 +154,7 @@ const TARGET_COLS: &str = "id, app_id, kind, source_ref, desired_sha, current_ge
      serving_sha, serving_deployment_id, pinned_sha, pinned_reason, created_at, updated_at";
 
 const DEPLOYMENT_COLS: &str =
-    "id, target_id, generation, sha, intent, status, error, created_at, updated_at";
+    "id, target_id, generation, sha, intent, status, error, deploy_id, created_at, updated_at";
 
 /// Get-or-create the app's single production target
 /// (`source_ref = 'production'`). Concurrent callers converge on one row via
@@ -310,6 +313,35 @@ pub async fn supersede_claim(
     .bind(now_iso())
     .bind(deployment_id)
     .bind(target_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Remember which v1 `deploy` row drives one attempt: the pipeline records
+/// the row it creates or continues when the run starts, so the v2 log read
+/// serves exactly that row's text instead of borrowing a same-SHA row from
+/// another target or run. First writer wins: a retry records the same id,
+/// and a concurrent run for another row can never overwrite the link. The
+/// generation must still match, so a stale completion cannot pin a row to a
+/// superseded attempt. `true` = the link landed.
+pub async fn record_attempt_deploy_id(
+    pool: &SqlitePool,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+    deploy_id: &str,
+) -> sqlx::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE target_deployment SET deploy_id = ?, updated_at = ? \
+         WHERE id = ? AND target_id = ? AND generation = ? AND deploy_id IS NULL",
+    )
+    .bind(deploy_id)
+    .bind(now_iso())
+    .bind(deployment_id)
+    .bind(target_id)
+    .bind(expected_generation)
     .execute(pool)
     .await?
     .rows_affected();

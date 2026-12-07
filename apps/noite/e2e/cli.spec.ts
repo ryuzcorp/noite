@@ -131,7 +131,7 @@ test("noite project drives the versioned API with the lane grant", async ({
   expect(project.servingSha).toBe(sha);
 
   // ...and `project deploy` names one attempt for the same SHA twice (the
-  // idempotency key), which serves and carries a stored build log.
+  // idempotency key), which serves and carries its own run's build log.
   const key = `cli-e2e-${sha.slice(0, 12)}`;
 
   const first = parseCli<V2Attempt>(
@@ -144,21 +144,26 @@ test("noite project drives the versioned API with the lane grant", async ({
 
   expect(second.id).toBe(first.id);
 
-  // The trigger's own attempt id round-trips: status reads the queued
-  // attempt itself, and its log maps onto the push's stored build log for
-  // the same SHA. The v1 deploy id below serves the v1 row instead (its own
-  // id, `success` vocabulary, full log).
+  // The trigger's own attempt id round-trips: status reads the attempt
+  // itself, and once the driver claims it the log serves that run's own
+  // linked row (a queued attempt reads empty). The v1 deploy id below
+  // serves the v1 row instead (its own id, `success` vocabulary, full
+  // log).
   const triggeredStatus = parseCli<V2Attempt>(
     runCli(["project", "deploy-status", first.id, appId], cliEnv)
   );
 
   expect(triggeredStatus.id).toBe(first.id);
 
-  const triggeredLog = parseCli<{ log: string }>(
-    runCli(["project", "deploy-log", first.id, appId], cliEnv)
-  );
-
-  expect(triggeredLog.log.length).toBeGreaterThan(0);
+  await expect
+    .poll(
+      () =>
+        parseCli<{ log: string }>(
+          runCli(["project", "deploy-log", first.id, appId], cliEnv)
+        ).log.length,
+      { timeout: 60_000 }
+    )
+    .toBeGreaterThan(0);
 
   await expect
     .poll(
