@@ -368,7 +368,11 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
       return;
     }
     try {
-      await d1DeleteRows(runnerUrl, projectId, db, { keys: [key], table: tbl });
+      // The runner only accepts the PK columns as a delete key
+      // (`key must match the primary key`); the full row 500s on any
+      // table with non-key columns. Same `rowKey` reduction as updates.
+      const keyColumns = schema()?.columns ?? [];
+      await d1DeleteRows(runnerUrl, projectId, db, { keys: [rowKey(keyColumns, key)], table: tbl });
       confirm.set(opsSucceeded(state));
       pendingKey.set(null);
       await loadTables();

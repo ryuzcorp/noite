@@ -2,6 +2,8 @@
 // distinct from `""`, row identity follows the PK, and the client-side
 // upload guard mirrors the runner's default cap.
 
+import { describe, expect, test } from "bun:test";
+
 import {
   challengeName,
   formatCell,

@@ -35,6 +35,7 @@ export const NAV: readonly NavItem[] = [
   { href: "/errors", label: "Errors", icon: TriangleAlert },
   { href: "/env", label: "Env", icon: KeyRound },
   { href: "/data", label: "Data", icon: Database },
+  { href: "/project-settings", label: "Project", icon: SlidersHorizontal },
   // vice:nav-items — add_example inserts pages above this line
   { href: "/settings", label: "Settings", icon: Settings },
 ];
