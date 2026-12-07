@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::{
-    bearer_digest, begin_immediate, create_grant, scopes_json, write_audit, AuditEntry, GrantMeta,
-    NewGrant, Resource, Scope, ADMIN_MUTATE,
+    bearer_digest, begin_immediate, create_grant, parse_scopes, scopes_json, write_audit,
+    AuditEntry, GrantMeta, NewGrant, Resource, Scope, ADMIN_MUTATE,
 };
 use crate::models::now_iso;
 
@@ -336,6 +336,112 @@ pub async fn consume_approval(
     Ok((meta, bearer))
 }
 
+/// Redeem an approval for a Void browser login (SPEC-V2 §13). The operator
+/// pastes the `ap_…` code minted by `noite-runner admin approve create …
+/// --challenge <the login page's challenge>`; matching is on challenge
+/// equality, never a verifier (the operator never held one — the CLI does,
+/// and it redeems the login code, not this one). Claims single-use under the
+/// same fence and returns the reserved principal/scopes/resource; the caller
+/// mints, capped to its own needs. Anything off fails closed like the
+/// pairing path.
+pub async fn consume_approval_for_challenge(
+    pool: &SqlitePool,
+    actor: &str,
+    code: &str,
+    challenge: &str,
+) -> Result<(String, Vec<Scope>, Resource), ConsumeError> {
+    if challenge.len() != 43 || code.is_empty() {
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::NotFound);
+    }
+    let digest = bearer_digest(code);
+    let row: Option<ApprovalView> = sqlx::query_as(
+        "SELECT a.principal_id, a.scopes, a.resource_type, a.project_id, a.target_id, \
+         a.code_challenge, a.consumed_at, a.expires_at, p.kind, p.disabled_at \
+         FROM approval a JOIN principal p ON p.id = a.principal_id \
+         WHERE a.code_digest = ?",
+    )
+    .bind(&digest)
+    .fetch_optional(pool)
+    .await?;
+    let Some(view) = row else {
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::NotFound);
+    };
+    let (
+        principal_id,
+        scopes_json,
+        resource_type,
+        project_id,
+        target_id,
+        code_challenge,
+        consumed_at,
+        expires_at,
+        kind,
+        disabled_at,
+    ) = &view;
+    if kind.as_deref() != Some("operator") || disabled_at.is_some() {
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::NotFound);
+    }
+    if consumed_at.is_some() {
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::Consumed);
+    }
+    if expires_at.clone().unwrap_or_default() <= now_iso() {
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::Expired);
+    }
+    if code_challenge.as_deref().unwrap_or("") != challenge {
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::VerifierMismatch);
+    }
+    let resource = Resource::read(
+        resource_type.as_deref().unwrap_or(""),
+        project_id.clone(),
+        target_id.clone(),
+    )
+    .ok_or_else(|| ConsumeError::NotFound)?;
+    let scopes = parse_scopes(scopes_json.as_deref().unwrap_or(""));
+    let _guard = ADMIN_MUTATE.lock().await;
+    let mut tx = begin_immediate(pool).await?;
+    let claimed = sqlx::query(
+        "UPDATE approval SET consumed_at = ? \
+         WHERE code_digest = ? AND consumed_at IS NULL AND expires_at > ?",
+    )
+    .bind(now_iso())
+    .bind(&digest)
+    .bind(now_iso())
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        drop(tx);
+        refused_audit(pool, actor).await;
+        return Err(ConsumeError::Consumed);
+    }
+    let (_, project_id_out, target_id_out) = resource.parts();
+    write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: if actor.is_empty() {
+                principal_id.clone()
+            } else {
+                actor.to_string()
+            },
+            grant_id: String::new(),
+            action: "approval.consume".to_string(),
+            project_id: project_id_out.map(str::to_owned),
+            target_id: target_id_out.map(str::to_owned),
+            sha: None,
+            scopes: scopes.clone(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((principal_id.clone(), scopes, resource))
+}
+
 /// Best-effort `refused` audit for a rejected redemption, written outside
 /// the rolled-back transaction. Shared with the pairing-route entry point.
 /// Anonymous refusals (empty actor: the public pairing route) never reach
@@ -569,5 +675,49 @@ mod tests {
         .await
         .expect("row");
         assert_eq!(actor, meta.principal_id);
+    }
+
+    #[tokio::test]
+    async fn challenge_redemption_returns_the_reservation() {
+        let (pool, _guard) = pool().await;
+        seed_operator(&pool, "p1").await;
+        let code = create_approval(&pool, &approval("p1"), &challenge())
+            .await
+            .expect("approve");
+        let (principal, scopes, resource) =
+            consume_approval_for_challenge(&pool, "", &code, &challenge())
+                .await
+                .expect("redeem");
+        assert_eq!(principal, "p1");
+        assert_eq!(scopes, vec![Scope::ProjectRead]);
+        assert_eq!(
+            resource,
+            Resource::Project {
+                project_id: "proj-a".to_string()
+            }
+        );
+        // Single-use: the same code never redeems twice.
+        assert!(matches!(
+            consume_approval_for_challenge(&pool, "", &code, &challenge()).await,
+            Err(ConsumeError::Consumed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn challenge_redemption_needs_the_exact_challenge() {
+        let (pool, _guard) = pool().await;
+        seed_operator(&pool, "p1").await;
+        let code = create_approval(&pool, &approval("p1"), &challenge())
+            .await
+            .expect("approve");
+        let other = pkce_challenge("another-verifier-that-is-long-enough-0123456789");
+        assert!(matches!(
+            consume_approval_for_challenge(&pool, "", &code, &other).await,
+            Err(ConsumeError::VerifierMismatch)
+        ));
+        // The failed attempt did not spend the code.
+        consume_approval_for_challenge(&pool, "", &code, &challenge())
+            .await
+            .expect("redeem after mismatch");
     }
 }
