@@ -824,6 +824,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Upload bundles live under `git/{slug}/noite-uploads/{app_id}/`, so a
+    /// slug purge takes them with everything else — and a new app reusing
+    /// the slug never matches the old app's `{app_id}` segment.
+    #[tokio::test]
+    async fn a_purge_takes_the_slug_upload_bundles_with_it() {
+        let (endpoint, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let base =
+            std::env::temp_dir().join(format!("noite-purge-bundles-{}", crate::models::new_id()));
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = base.join("work").to_string_lossy().into_owned();
+        cfg.s3_endpoint = endpoint;
+        let pool = db::connect("sqlite::memory:").await.expect("memory db");
+        let app = db::create_app(
+            &pool,
+            &cfg,
+            db::NewApp {
+                name: "pin",
+                slug: "pin",
+                user_id: "local",
+                subdomain: "pin.localhost",
+                listen: 30220,
+                internal: 30221,
+            },
+        )
+        .await
+        .expect("app");
+        let bundle =
+            crate::api::void_platform::drive::upload_bundle_key("pin", &app.id, "deadbeef");
+        assert!(
+            bundle.starts_with("git/pin/"),
+            "bundle key lives under the slug prefix"
+        );
+        {
+            let mut store = objects.lock().unwrap_or_else(|p| p.into_inner());
+            store.insert(bundle.clone(), "bundle".into());
+            store.insert(
+                "git/neighbour/noite-uploads/other/deadbeef.bundle".into(),
+                "bundle".into(),
+            );
+        }
+        let git_sync = ryuz_git::GitSync::default();
+        let _push = git_sync.lock("pin").await;
+        let ended = purge_slug(
+            &cfg,
+            &crate::host::supervisor::new_procs(),
+            &crate::host::logs::new_state(),
+            &git_sync,
+            "pin",
+            crate::host::supervisor::StopGrace::NORMAL,
+            None,
+            false,
+        )
+        .await
+        .expect("purge");
+        assert_eq!(ended, Purged::Done);
+        {
+            let store = objects.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(!store.contains_key(&bundle), "the slug's bundles are wiped");
+            assert!(
+                store.contains_key("git/neighbour/noite-uploads/other/deadbeef.bundle"),
+                "a neighbouring slug's bundles survive"
+            );
+        }
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A wipe that a reused slug asks to stop ends before it touches the
     /// prefix: the create that asked then wipes from scratch itself, so the
     /// two never fight over the same keys.

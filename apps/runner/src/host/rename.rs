@@ -499,7 +499,7 @@ async fn write_marker(cfg: &Config, marker: &PendingRename) -> anyhow::Result<()
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => {
             return Err(e)
-                .with_context(|| format!("create rename marker directory {}", parent.display()))
+                .with_context(|| format!("create rename marker directory {}", parent.display()));
         }
     };
     if created {
@@ -1683,6 +1683,36 @@ mod tests {
             "the cancel/commit stays resolved"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Upload bundles move with the slug prefix on rename: the commit path
+    /// walks `git/{old}/` → `git/{new}/`, so a bundle keyed under the old
+    /// slug lands under the new one with its `{app_id}` segment intact.
+    #[tokio::test]
+    async fn a_rename_moves_the_slug_upload_bundles_with_it() {
+        let (endpoint, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.s3_endpoint = endpoint;
+        let before =
+            crate::api::void_platform::drive::upload_bundle_key("old", "app_1", "deadbeef");
+        let after = crate::api::void_platform::drive::upload_bundle_key("new", "app_1", "deadbeef");
+        {
+            let mut store = objects.lock().unwrap_or_else(|p| p.into_inner());
+            store.insert(before.clone(), "bundle".into());
+        }
+        super::move_s3_prefix(&cfg, "s3://noite/git/old/", "s3://noite/git/new/")
+            .await
+            .expect("prefix move");
+        let store = objects.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            !store.contains_key(&before),
+            "no bundle stays under the old slug"
+        );
+        assert_eq!(
+            store.get(&after).map(String::as_str),
+            Some("bundle"),
+            "the bundle lands under the new slug with its app id"
+        );
     }
 
     /// A cancel moves the target's objects back over an app that kept serving
