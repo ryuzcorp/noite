@@ -453,13 +453,33 @@ pub struct R2Stream {
 }
 
 /// Stream one object's bytes (refusing past `cap`): the head decides the
-/// size, one `cello r2 get` child supplies the bytes.
+/// size, one `cello r2 get` child supplies the bytes. Chunks must keep
+/// arriving: past [`STREAM_IDLE_TIMEOUT`] without progress the child is
+/// killed and the stream errors, so a stalled backend cannot hold the
+/// transfer slot forever.
 pub async fn r2_get_stream(
     cfg: &Config,
     app: &App,
     bucket: &str,
     key: &str,
     cap: i64,
+) -> anyhow::Result<R2Stream> {
+    r2_get_stream_with_idle(cfg, app, bucket, key, cap, STREAM_IDLE_TIMEOUT).await
+}
+
+/// Inactivity budget for one download chunk: long enough for a slow disk,
+/// short of any client wait budget.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`r2_get_stream`] with an explicit chunk deadline (tests stall the
+/// backend on purpose).
+pub async fn r2_get_stream_with_idle(
+    cfg: &Config,
+    app: &App,
+    bucket: &str,
+    key: &str,
+    cap: i64,
+    idle: std::time::Duration,
 ) -> anyhow::Result<R2Stream> {
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
@@ -481,17 +501,26 @@ pub async fn r2_get_stream(
     let mut child = exec::RawChildStream::spawn(&cfg.cello_bin, &refs, None, &env)?;
     // Verdict window: past 1 KiB without EOF the key exists (absence
     // prints only the tiny verdict, then EOF), so large bodies stream on
-    // the first chunk while small ones buffer whole.
+    // the first chunk while small ones buffer whole. The window has the
+    // same idle deadline as every later chunk.
     let mut prefix = Vec::new();
     let mut eof = false;
     while prefix.len() <= 1024 && !eof {
-        match child.next_chunk(64 * 1024).await? {
-            Some(chunk) => prefix.extend_from_slice(&chunk),
-            None => eof = true,
+        match tokio::time::timeout(idle, child.next_chunk(64 * 1024)).await {
+            Ok(Ok(Some(chunk))) => prefix.extend_from_slice(&chunk),
+            Ok(Ok(None)) => eof = true,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                child.abort().await;
+                anyhow::bail!("download stalled")
+            }
         }
     }
     let slot = if eof {
-        let (status, err) = child.finish().await?;
+        let (status, err) = match tokio::time::timeout(idle, child.finish()).await {
+            Ok(finished) => finished?,
+            Err(_) => anyhow::bail!("download stalled"),
+        };
         if is_not_found(&prefix) {
             anyhow::bail!("object not found")
         }
@@ -509,7 +538,7 @@ pub async fn r2_get_stream(
     };
     let remaining = cap.max(0) as u64 - prefix.len().min(cap.max(0) as usize) as u64;
     let first = Some(bytes::Bytes::from(prefix));
-    let rest = futures::stream::unfold((slot, remaining, first), |state| async move {
+    let rest = futures::stream::unfold((slot, remaining, first), move |state| async move {
         let (mut slot, mut rem, first) = state;
         if let Some(bytes) = first {
             return Some((Ok(bytes), (slot, rem, None)));
@@ -521,27 +550,41 @@ pub async fn r2_get_stream(
             child.abort().await;
             return None;
         }
-        match child.next_chunk(rem.min(64 * 1024) as usize).await {
-            Ok(Some(bytes)) => {
+        // Idle deadline per chunk: a stalled backend errors the stream
+        // (killing the child and, upstream, freeing the transfer slot)
+        // instead of holding it open.
+        match tokio::time::timeout(idle, child.next_chunk(rem.min(64 * 1024) as usize)).await {
+            Ok(Ok(Some(bytes))) => {
                 rem -= bytes.len() as u64;
                 Some((Ok(bytes), (Some(child), rem, None)))
             }
-            Ok(None) => {
-                let finished = child.finish().await;
+            Ok(Ok(None)) => {
+                let finished = tokio::time::timeout(idle, child.finish()).await;
                 match finished {
-                    Ok((status, err)) if !status.success() => {
+                    Ok(Ok((status, err))) if !status.success() => {
                         tracing::warn!(
                             code = status.code(),
                             err = %String::from_utf8_lossy(&err),
                             "cello r2 get failed after streaming started"
                         );
                     }
-                    Err(err) => tracing::warn!(%err, "cello r2 get reap failed"),
-                    Ok(_) => {}
+                    Ok(Err(err)) => tracing::warn!(%err, "cello r2 get reap failed"),
+                    Ok(Ok(_)) => {}
+                    Err(_) => tracing::warn!("cello r2 get reap timed out"),
                 }
                 None
             }
-            Err(err) => Some((Err(std::io::Error::other(err)), (None, 0, None))),
+            Ok(Err(err)) => Some((Err(std::io::Error::other(err)), (None, 0, None))),
+            Err(_) => {
+                child.abort().await;
+                Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "download stalled",
+                    )),
+                    (None, 0, None),
+                ))
+            }
         }
     });
     Ok(R2Stream {
@@ -1016,6 +1059,44 @@ mod tests {
         assert!(
             format!("{error:#}").contains("object not found"),
             "{error:#}"
+        );
+    }
+
+    /// A backend that stalls mid-body errors the stream with a timeout:
+    /// the first 1500 bytes arrive (past the verdict window), then the
+    /// idle deadline fires, the child is killed, and the stream ends.
+    #[tokio::test]
+    async fn stalled_stream_errors_and_kills_the_child() {
+        use futures::StreamExt as _;
+        use std::io::ErrorKind;
+        let fake = FakeCello::spawn();
+        fake.write("head.json", br#"{"key":"big.bin","size":2000,"http":{}}"#);
+        fake.write("body.bin", &vec![b'x'; 2000]);
+        fake.write("slow-get", b"30");
+        let idle = std::time::Duration::from_millis(200);
+        let mut streamed = r2_get_stream_with_idle(
+            &fake.cfg(),
+            &test_app(),
+            "uploads",
+            "big.bin",
+            R2_RAW_CAP,
+            idle,
+        )
+        .await
+        .expect("stream opens on the prompt head");
+        assert_eq!(streamed.size, 2000);
+        let first = streamed.stream.next().await.expect("item").expect("bytes");
+        assert_eq!(first.len(), 1500, "prompt prefix streams first");
+        let err = streamed
+            .stream
+            .next()
+            .await
+            .expect("item")
+            .expect_err("stall errors");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(
+            streamed.stream.next().await.is_none(),
+            "stream ends after the stall"
         );
     }
 

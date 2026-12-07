@@ -397,7 +397,18 @@ async fn require_mutation(
 ) -> Result<String, ApiError> {
     let project = project.trim();
     if !access.allows(scope, Some(project), None) {
-        audit_mutation(pool, access, action, project, None, None, "denied").await;
+        // Denials audit only for the grant's own project with a
+        // well-formed id — the data-route rule (`farol_data::auditable_id`
+        // plus the resource check) — so a refused attempt cannot mint rows
+        // against arbitrary project strings.
+        let own = match &access.resource {
+            crate::authority::Resource::Instance => true,
+            crate::authority::Resource::Project { project_id } => project_id == project,
+            crate::authority::Resource::Target { project_id, .. } => project_id == project,
+        };
+        if own && super::farol_data::auditable_id(project) {
+            audit_mutation(pool, access, action, project, None, None, "denied").await;
+        }
         return Err(ApiError::forbidden("grant does not allow this operation"));
     }
     Ok(project.to_string())

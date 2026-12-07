@@ -42,12 +42,18 @@
 //!
 //! Concurrency lanes: at most 8 concurrent R2 transfers (uploads plus
 //! streaming downloads — the download holds its slot until the body is
-//! fully sent or dropped) and 16 concurrent data mutations; past that the
-//! route sheds with 503 `transfer_busy` / `mutation_busy` plus
-//! `Retry-After: 5`. There is no `Idempotency-Key` deduplication: a retried
-//! POST/PUT/DELETE after a 503 replays the whole backend call, so
-//! `data.d1.write` callers must make their own retries idempotent (curated
-//! writes keyed on stable row keys, raw SQL guarded by preconditions).
+//! fully sent or dropped) and 16 concurrent data mutations, each with a
+//! per-project share (2 transfers, 4 mutations) so one tenant cannot fill
+//! the global lane; past either the route sheds with 503 `transfer_busy`
+//! / `mutation_busy` plus `Retry-After: 5`. Uploads take only the transfer
+//! lane. Chunks must keep flowing: a stalled download errors its body
+//! stream after 60 s idle (killing the child and freeing the slot), and a
+//! stalled upload body is cut after 120 s with a `failed` audit row and
+//! the partial spool removed. There is no `Idempotency-Key` deduplication:
+//! a retried POST/PUT/DELETE after a 503 replays the whole backend call,
+//! so `data.d1.write` callers must make their own retries idempotent
+//! (curated writes keyed on stable row keys, raw SQL guarded by
+//! preconditions).
 //!
 //! Every mutation runs with its audit lifecycle: `attempted` is recorded
 //! before the backend runs, `ok` / `failed` after — in a spawned task that
@@ -84,25 +90,130 @@ use crate::service::storage as svc;
 use crate::AppState;
 
 /// Concurrent R2 transfers (uploads plus streaming downloads) before 503.
-/// The download holds its permit inside the body stream, so the lane bound
+/// The download holds its slot inside the body stream, so the lane bound
 /// covers the slow send — not just the handler.
 pub(crate) const TRANSFER_CONCURRENCY: usize = 8;
 static TRANSFER_LANE: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(TRANSFER_CONCURRENCY);
-/// Concurrent data mutations (D1 writes, raw queries, R2 deletes/uploads)
-/// before 503.
+/// One project's share of the transfer lane: no single tenant can fill the
+/// global lane with stalled downloads or trickled uploads.
+pub(crate) const TRANSFER_PER_PROJECT: usize = 2;
+/// Concurrent data mutations (D1 writes, raw queries, R2 deletes) before
+/// 503. Uploads take only the transfer lane, never this one.
 pub(crate) const MUTATION_CONCURRENCY: usize = 16;
 static MUTATION_LANE: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MUTATION_CONCURRENCY);
+/// One project's share of the mutation lane.
+pub(crate) const MUTATION_PER_PROJECT: usize = 4;
 
-/// Take a transfer slot or shed with 503 `transfer_busy`.
-fn take_transfer_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
-    TRANSFER_LANE.try_acquire().map_err(|_| {
-        ApiError::busy(
-            "transfer_busy",
-            "R2 transfer concurrency exhausted; retry shortly",
-        )
-    })
+/// Per-project in-use counts, enforcing the share of each lane. A plain
+/// mutex is enough: the critical sections never await.
+static TRANSFER_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+static MUTATION_COUNTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+
+fn lane_counts(
+    global: &'static std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    >,
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    global.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A held lane slot: the global semaphore permit plus this project's share
+/// count, released together on drop — so an errored, timed-out, or dropped
+/// transfer always frees both.
+pub(crate) struct LaneGuard {
+    project: String,
+    transfer: bool,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl Drop for LaneGuard {
+    fn drop(&mut self) {
+        let counts = lane_counts(if self.transfer {
+            &TRANSFER_COUNTS
+        } else {
+            &MUTATION_COUNTS
+        });
+        let mut counts = counts.lock().expect("lane counts");
+        if let Some(n) = counts.get_mut(&self.project) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(&self.project);
+            }
+        }
+    }
+}
+
+/// Take a transfer slot for `project`: the per-project share first, then
+/// the global lane. Sheds with 503 `transfer_busy` when either is full —
+/// the share keeps one tenant's stalled bodies from blocking the rest.
+fn take_transfer_slot(project: &str) -> Result<LaneGuard, ApiError> {
+    take_lane_slot(
+        project,
+        true,
+        TRANSFER_PER_PROJECT,
+        &TRANSFER_LANE,
+        &TRANSFER_COUNTS,
+        "transfer_busy",
+        "R2 transfer concurrency exhausted; retry shortly",
+    )
+}
+
+/// Take a mutation slot for `project`, shedding with 503 `mutation_busy`.
+fn take_mutation_slot(project: &str) -> Result<LaneGuard, ApiError> {
+    take_lane_slot(
+        project,
+        false,
+        MUTATION_PER_PROJECT,
+        &MUTATION_LANE,
+        &MUTATION_COUNTS,
+        "mutation_busy",
+        "data mutation concurrency exhausted; retry shortly",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_lane_slot(
+    project: &str,
+    transfer: bool,
+    share: usize,
+    lane: &'static tokio::sync::Semaphore,
+    counts: &'static std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    >,
+    code: &'static str,
+    message: &'static str,
+) -> Result<LaneGuard, ApiError> {
+    {
+        let mut counts = lane_counts(counts).lock().expect("lane counts");
+        let n = counts.get(project).copied().unwrap_or(0);
+        if n >= share {
+            return Err(ApiError::busy(code, message));
+        }
+        counts.insert(project.to_string(), n + 1);
+    }
+    match lane.try_acquire() {
+        Ok(permit) => Ok(LaneGuard {
+            project: project.to_string(),
+            transfer,
+            _permit: permit,
+        }),
+        Err(_) => {
+            let mut counts = lane_counts(counts).lock().expect("lane counts");
+            if let Some(n) = counts.get_mut(project) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.remove(project);
+                }
+            }
+            Err(ApiError::busy(code, message))
+        }
+    }
 }
 
 /// `?target=` (alias `?target_id=`): the addressed `deployment_target` row.
@@ -596,7 +707,7 @@ async fn audit_data(
 /// whitespace-trimmed padding), so only identifier-shaped values audit, and
 /// only against the grant's own project. Covers real [`Access`] ids (UUIDs)
 /// with room to spare.
-fn auditable_id(id: &str) -> bool {
+pub(crate) fn auditable_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -654,18 +765,13 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, ApiError>> + Send,
 {
-    let permit = MUTATION_LANE.try_acquire().map_err(|_| {
-        ApiError::busy(
-            "mutation_busy",
-            "data mutation concurrency exhausted; retry shortly",
-        )
-    })?;
+    let guard = take_mutation_slot(project)?;
     let pool = state.pool.clone();
     let access = access.clone();
     let project = project.to_string();
     let target_id = target_id.map(str::to_string);
     let task = tokio::spawn(async move {
-        let _permit = permit;
+        let _guard = guard;
         audit_data(
             &pool,
             &access,
@@ -1170,8 +1276,8 @@ pub async fn r2_download(
     if !r2_host::r2_key_ok(key) {
         return ApiError::bad("invalid key").into_response();
     }
-    let permit = match take_transfer_slot() {
-        Ok(permit) => permit,
+    let guard = match take_transfer_slot(&resolved.app.id) {
+        Ok(guard) => guard,
         Err(e) => return e.into_response(),
     };
     let cap = (state.config.farol_r2_upload_cap as i64).max(host_storage::r2::R2_RAW_CAP);
@@ -1184,13 +1290,13 @@ pub async fn r2_download(
         .filter(|v| header::HeaderValue::from_str(v).is_ok())
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let filename = safe_filename(key);
-    // The slot rides inside the body: it frees when the send completes or
+    // The guard rides inside the body: it frees when the send completes or
     // the client goes away, and the stream's drop kills the backend child.
     let body = Body::from_stream(futures::stream::unfold(
-        (permit, streamed.stream),
-        |(permit, mut inner)| async move {
+        (guard, streamed.stream),
+        |(guard, mut inner)| async move {
             let item = futures::StreamExt::next(&mut inner).await?;
-            Some((item, (permit, inner)))
+            Some((item, (guard, inner)))
         },
     ));
     let builder = Response::builder()
@@ -1211,7 +1317,12 @@ pub async fn r2_download(
 /// Why a body could not be spooled.
 #[derive(Debug)]
 enum SpoolError {
-    TooLarge { cap: usize },
+    TooLarge {
+        cap: usize,
+    },
+    /// The body did not arrive within the spool deadline: the transfer slot
+    /// is freed and the partial spool deleted by the caller.
+    Stalled,
     Failed(String),
 }
 
@@ -1221,6 +1332,11 @@ impl SpoolError {
             Self::TooLarge { cap } => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("upload exceeds the {cap} byte cap"),
+            )
+                .into_response(),
+            Self::Stalled => (
+                StatusCode::REQUEST_TIMEOUT,
+                "upload body stalled; retry with a faster connection",
             )
                 .into_response(),
             Self::Failed(message) => ApiError::internal(message).into_response(),
@@ -1311,21 +1427,53 @@ pub async fn r2_upload(
         }
         value => value.map(str::to_string),
     };
-    let permit = match take_transfer_slot() {
-        Ok(permit) => permit,
+    let project = resolved.app.id.clone();
+    let guard = match take_transfer_slot(&project) {
+        Ok(guard) => guard,
         Err(e) => return e.into_response(),
     };
+    upload_inner(
+        state,
+        access,
+        resolved.app,
+        resolved.target_id,
+        bucket,
+        key,
+        content_type,
+        body,
+        UPLOAD_SPOOL_TIMEOUT,
+        guard,
+    )
+    .await
+}
+
+/// Client-wait budget for spooling one upload body: a trickling client is
+/// cut here instead of holding its transfer slot past the edge timeout.
+/// Short of the upload cap, because the put itself still needs headroom.
+const UPLOAD_SPOOL_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_inner(
+    state: &AppState,
+    access: &Access,
+    app: App,
+    target_id: Option<String>,
+    bucket: String,
+    key: String,
+    content_type: Option<String>,
+    body: Body,
+    spool_timeout: Duration,
+    guard: LaneGuard,
+) -> Response {
     let cap = state.config.farol_r2_upload_cap;
     let pool = state.pool.clone();
     let access = access.clone();
     let state = state.clone();
-    let app = resolved.app.clone();
     let project = app.id.clone();
-    let target_id = resolved.target_id.clone();
     let dir = exec::work_root(&state.config).join("r2-upload");
-    let task_key = key.clone();
+    let res_key = key.clone();
     let task = tokio::spawn(async move {
-        let _permit = permit;
+        let _guard = guard;
         audit_data(
             &pool,
             &access,
@@ -1342,16 +1490,21 @@ pub async fn r2_upload(
             }
             let dest = dir.join(format!("{}-{}", app.slug, uuid::Uuid::new_v4()));
             // Owned by the task: a dropped handler no longer strands the
-            // spool, and every early return below still deletes it.
-            let _guard = SpoolGuard::new(dest.clone());
-            let bytes = spool_capped(body, &dest, cap)
-                .await
-                .map_err(SpoolError::into_response)?;
+            // spool, and every early return below still deletes it. The
+            // spool read has its own deadline: a trickling client is cut
+            // here with a failed audit instead of holding the slot.
+            let _spool_guard = SpoolGuard::new(dest.clone());
+            let bytes =
+                match tokio::time::timeout(spool_timeout, spool_capped(body, &dest, cap)).await {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(error)) => return Err(error.into_response()),
+                    Err(_) => return Err(SpoolError::Stalled.into_response()),
+                };
             let stored = AssertUnwindSafe(host_storage::r2_put(
                 &state.config,
                 &app,
                 &bucket,
-                &task_key,
+                &key,
                 content_type.as_deref(),
                 &dest,
             ))
@@ -1384,7 +1537,7 @@ pub async fn r2_upload(
             StatusCode::OK,
             Json(UploadResult {
                 ok: true,
-                key,
+                key: res_key,
                 bytes,
             }),
         )
@@ -2653,11 +2806,24 @@ mod tests {
             },
         )
         .await;
-        // Hold every transfer slot: the download sheds before any backend
-        // is touched (no cello in tests — the gate must fire first).
+        // One project holds its whole share (2): a third transfer for the
+        // same project sheds, while a second project still gets a slot.
         let mut held = Vec::new();
-        for _ in 0..TRANSFER_CONCURRENCY {
-            held.push(TRANSFER_LANE.try_acquire().expect("lane slot"));
+        for _ in 0..TRANSFER_PER_PROJECT {
+            held.push(take_transfer_slot(&app.id).expect("share slot"));
+        }
+        assert!(take_transfer_slot(&app.id).is_err(), "share sheds");
+        assert!(
+            take_transfer_slot("other-project").is_ok(),
+            "a second project still gets a slot"
+        );
+        // Fill the global lane across projects: the next project sheds on
+        // the global cap, and the download reports it before any backend
+        // is touched (no cello in tests — the gate must fire first).
+        for project in ["p3", "p4", "p5"] {
+            for _ in 0..TRANSFER_PER_PROJECT {
+                held.push(take_transfer_slot(project).expect("global slot"));
+            }
         }
         let res = r2_download(&harness.state, &reader, &app.id, None, "files", "a.txt").await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2667,7 +2833,10 @@ mod tests {
             .expect("body");
         let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(json["code"], "transfer_busy");
+        // Dropping every guard frees both the global and the per-project
+        // counts: the lane is fully reusable afterwards.
         drop(held);
+        assert!(take_transfer_slot(&app.id).is_ok(), "slot freed on drop");
         harness.finish().await;
     }
 
@@ -2683,9 +2852,11 @@ mod tests {
             },
         )
         .await;
+        // Same shape as the transfer lane: per-project share first, then
+        // the global cap across projects.
         let mut held = Vec::new();
-        for _ in 0..MUTATION_CONCURRENCY {
-            held.push(MUTATION_LANE.try_acquire().expect("lane slot"));
+        for _ in 0..MUTATION_PER_PROJECT {
+            held.push(take_mutation_slot(&app.id).expect("share slot"));
         }
         let shed: Result<u64, ApiError> = run_mutation(
             &harness.state,
@@ -2700,7 +2871,61 @@ mod tests {
             Err(ApiError::Busy { code, .. }) => assert_eq!(code, "mutation_busy"),
             other => panic!("expected 503 shed, got {other:?}"),
         }
+        for project in ["q2", "q3", "q4"] {
+            for _ in 0..MUTATION_PER_PROJECT {
+                held.push(take_mutation_slot(project).expect("global slot"));
+            }
+        }
+        assert!(take_mutation_slot("q5").is_err(), "global lane sheds");
         drop(held);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn trickled_upload_fails_and_removes_the_spool() {
+        let _serial = LANE_SERIAL.lock().await;
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let access = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // A body that never yields: the spool deadline cuts it, the audit
+        // lands `failed`, and the partial spool is removed.
+        let guard = take_transfer_slot(&app.id).expect("slot");
+        let hanging = Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let res = upload_inner(
+            &harness.state,
+            &access,
+            app.clone(),
+            None,
+            "files".to_string(),
+            "trickle.bin".to_string(),
+            None,
+            hanging,
+            Duration::from_millis(200),
+            guard,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
+        let outcomes: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM audit_log WHERE action = 'data.r2.put' ORDER BY rowid",
+        )
+        .fetch_all(&harness.state.pool)
+        .await
+        .expect("audit rows");
+        assert_eq!(
+            outcomes,
+            vec!["attempted".to_string(), "failed".to_string()]
+        );
+        let dir = exec::work_root(&harness.state.config).join("r2-upload");
+        let leftovers = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(leftovers, 0, "partial spool removed");
         harness.finish().await;
     }
 

@@ -192,11 +192,14 @@ async fn check_origin(
 )]
 struct RunnerApi;
 
-/// The merged v2 contract, built once: every `/v2/openapi.json` read would
-/// otherwise re-merge eight module documents per request. The schema only
-/// changes with a new build, so a process-lifetime cache is exact.
-static OPENAPI_DOC: std::sync::LazyLock<serde_json::Value> =
-    std::sync::LazyLock::new(|| serde_json::to_value(build_openapi()).expect("openapi serializes"));
+/// The merged v2 contract, serialized once: every `/v2/openapi.json` read
+/// would otherwise re-merge eight module documents and re-serialize the
+/// whole value per request — and the route needs no grant, so anyone can
+/// trigger that work. The schema only changes with a new build, so a
+/// process-lifetime cache is exact.
+static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::new(|| {
+    bytes::Bytes::from(serde_json::to_vec(&build_openapi()).expect("openapi serializes"))
+});
 
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
@@ -217,8 +220,12 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api
 }
 
-async fn openapi() -> Json<serde_json::Value> {
-    Json(OPENAPI_DOC.clone())
+async fn openapi() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from(OPENAPI_JSON.clone()),
+    )
+        .into_response()
 }
 
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
@@ -425,7 +432,7 @@ mod tests {
     /// being silently rewritten.
     #[tokio::test]
     async fn openapi_snapshot() {
-        let api = openapi().await.0;
+        let api = serde_json::to_value(build_openapi()).unwrap();
         let json = serde_json::to_string_pretty(&api).unwrap() + "\n";
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi/v2.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

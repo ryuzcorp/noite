@@ -13,6 +13,10 @@ if [ -f "$dir/fail-next-stdout" ]; then cat "$dir/fail-next-stdout"; rm "$dir/fa
 case "$2" in
   list) cat "$dir/list.json";;
   head) cat "$dir/head.json";;
-  get) cat "$dir/body.bin";;
+  # A `slow-get` file holds the number of seconds to stall mid-body: the
+  # first 1500 bytes arrive at once (past the 1 KiB verdict window), then
+  # nothing until the sleep ends — the download idle-deadline tests stall
+  # the backend on purpose.
+  get) if [ -f "$dir/slow-get" ]; then head -c 1500 "$dir/body.bin"; sleep "$(cat "$dir/slow-get")"; tail -c +1501 "$dir/body.bin"; else cat "$dir/body.bin"; fi;;
   *) echo "unexpected: $*" >&2; exit 1;;
 esac

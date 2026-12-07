@@ -729,33 +729,60 @@ async fn finish_bounded(
     writer: Option<tokio::task::JoinHandle<()>>,
 ) -> anyhow::Result<std::process::Output> {
     use tokio::io::AsyncReadExt;
+    // One deadline for the whole wait: the old `wait_with_output` ran
+    // entirely under the timeout, so the post-exit pipe reads share it
+    // instead of hanging on a grandchild that kept a pipe. The readers
+    // drain concurrently (a large answer must flow while the child still
+    // runs) and expire themselves at the same deadline, so no abort or
+    // detached task is ever needed.
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut stdout = child.stdout.take().context("stdout pipe")?;
     let mut stderr = child.stderr.take().context("stderr pipe")?;
     let stdout_task = tokio::spawn(async move {
         let mut out = Vec::new();
-        let read = (&mut stdout)
-            .take(EXEC_STDOUT_CAP + 1)
-            .read_to_end(&mut out)
-            .await;
-        (read, out)
+        match tokio::time::timeout_at(
+            deadline,
+            (&mut stdout)
+                .take(EXEC_STDOUT_CAP + 1)
+                .read_to_end(&mut out),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(out),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timeout",
+            )),
+        }
     });
     let stderr_task = tokio::spawn(async move {
         let mut err = Vec::new();
-        let read = (&mut stderr)
-            .take(EXEC_STDERR_CAP + 1)
-            .read_to_end(&mut err)
-            .await;
-        (read, err)
+        match tokio::time::timeout_at(
+            deadline,
+            (&mut stderr)
+                .take(EXEC_STDERR_CAP + 1)
+                .read_to_end(&mut err),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(err),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timeout",
+            )),
+        }
     });
     let (result, stopped) = match super::cancel::current() {
         Some(token) => tokio::select! {
-            r = tokio::time::timeout(timeout, child.wait()) => (r, false),
+            r = tokio::time::timeout_at(deadline, child.wait()) => (r, false),
             () = token.cancelled() => (
                 Ok(Err(std::io::Error::from(std::io::ErrorKind::Interrupted))),
                 true,
             ),
         },
-        None => (tokio::time::timeout(timeout, child.wait()).await, false),
+        None => (tokio::time::timeout_at(deadline, child.wait()).await, false),
     };
     #[cfg(unix)]
     if let Some(pid) = pid {
@@ -763,8 +790,6 @@ async fn finish_bounded(
     }
     let _ = child.wait().await;
     if stopped {
-        stdout_task.abort();
-        stderr_task.abort();
         if let Some(writer) = writer {
             writer.abort();
         }
@@ -774,12 +799,22 @@ async fn finish_bounded(
     if let Some(writer) = writer {
         let _ = writer.await;
     }
-    let (read_out, stdout) = stdout_task.await.context("stdout read")?;
-    read_out.context("stdout read")?;
-    let (read_err, mut stderr) = stderr_task.await.context("stderr read")?;
-    let _ = read_err;
+    let stdout = stdout_task
+        .await
+        .context("stdout read")?
+        .context("stdout read")?;
+    let mut stderr = stderr_task
+        .await
+        .context("stderr read")?
+        .context("stderr read")?;
     stderr.truncate(EXEC_STDERR_CAP as usize);
     if stdout.len() as u64 > EXEC_STDOUT_CAP {
+        // Over the cap with the group already killed above: kill again —
+        // a grandchild spawned between the kill and the read still dies.
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            kill_group(pid);
+        }
         bail!("command output exceeded 64 MiB");
     }
     Ok(std::process::Output {
