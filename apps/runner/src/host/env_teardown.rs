@@ -159,9 +159,13 @@ pub async fn teardown(
 
 /// Empty one environment's bucket prefix (`envs/<slug>/<label>/`). Idempotent:
 /// an empty listing is a no-op, so a retry after a partial delete is safe.
+/// Verified: the wipe re-lists and retries while keys remain, and bails loud
+/// (failing the teardown, so the target row is kept and the next delete
+/// retries) instead of reporting success over a dirty prefix — a write that
+/// lands mid-wipe must never survive silently.
 pub async fn clear_env_prefix(cfg: &Config, slug: &str, label: &str) -> anyhow::Result<()> {
     let prefix = cfg.envs_prefix(slug);
-    s3::s3_rm_prefix(cfg, &cfg.s3_bucket, &format!("{prefix}{label}/"))
+    s3::s3_rm_prefix_verified(cfg, &cfg.s3_bucket, &format!("{prefix}{label}/"))
         .await
         .with_context(|| format!("clear S3 prefix {prefix}{label}/"))
 }

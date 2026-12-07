@@ -1330,6 +1330,40 @@ pub async fn s3_rm_prefix(cfg: &Config, bucket: &str, prefix: &str) -> anyhow::R
     Ok(())
 }
 
+/// Empty `prefix`, then prove it: re-list and retry while keys remain, so a
+/// write that lands mid-wipe (a dying fleet flushing on its way out) is
+/// caught by the next pass instead of surviving silently. Bounded: after the
+/// retries residue bails with the remaining keys, failing the caller closed
+/// (the row stays, the next delete retries) instead of reporting a clean
+/// wipe over a dirty prefix.
+pub async fn s3_rm_prefix_verified(cfg: &Config, bucket: &str, prefix: &str) -> anyhow::Result<()> {
+    rm_prefix_loop(cfg, bucket, prefix, &|| false, None).await?;
+    for _ in 0..3 {
+        let (objects, _, _) = with_s3_retry("list", prefix, || {
+            list_page(cfg, bucket, prefix, None, None)
+        })
+        .await?;
+        if objects.is_empty() {
+            return Ok(());
+        }
+        rm_prefix_loop(cfg, bucket, prefix, &|| false, None).await?;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let (objects, _, _) = with_s3_retry("list", prefix, || {
+        list_page(cfg, bucket, prefix, None, None)
+    })
+    .await?;
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let sample: Vec<&str> = objects.iter().take(5).map(|o| o.key.as_str()).collect();
+    anyhow::bail!(
+        "s3 clear prefix {prefix} incomplete after retries: {} object(s) remain (e.g. {})",
+        objects.len(),
+        sample.join(", ")
+    );
+}
+
 /// [`s3_rm_prefix`] for a **background** purge: paced (see
 /// [`WIPE_BATCH_GAP`] and [`WipePace`] — the pace is process-wide, so N
 /// concurrent wipes cannot multiply the store's load), batches capped at
