@@ -83,15 +83,19 @@ pub struct ProcState {
     fleets: HashMap<String, FleetEntry>,
     teardown_envs: HashSet<String>,
     teardown_apps: HashSet<String>,
-    /// One mutation lock per preview environment: data mutations on a
-    /// preview target hold their environment's lock shared across the
-    /// liveness check and the backend call, while teardown takes it
-    /// exclusive right after marking and holds it for the whole wipe. A
-    /// mutation therefore either completes before the wipe starts or refuses
-    /// after it ends — never mid-wipe. Entries are forgotten when their
-    /// teardown finishes; a stale entry (teardown errored before the
-    /// forget) is an unlocked lock, safe to reuse. Production calls take no
-    /// lock: no teardown can take production storage.
+    /// One mutation lock per preview environment. Lock order is slug lock
+    /// first, environment lock second, everywhere: mutations hold the
+    /// per-slug `wal` mutex across the liveness check and the backend (the
+    /// D1 service calls take it at entry; R2 takes no slug lock) and only
+    /// then take this lock shared, while teardown holds that same slug guard
+    /// from `guarded_teardown_row` and takes this lock exclusive for the
+    /// wipe. A mutation therefore either completes before the wipe starts or
+    /// refuses after it ends — never mid-wipe — and the two orders can never
+    /// deadlock (`Wal::lock` and `Wal::sync().lock` are the same per-slug
+    /// mutex). Entries are forgotten when their teardown finishes; a stale
+    /// entry (teardown errored before the forget) is an unlocked lock, safe
+    /// to reuse. Production calls take no lock: no teardown can take
+    /// production storage.
     env_mut: HashMap<String, Arc<RwLock<()>>>,
 }
 

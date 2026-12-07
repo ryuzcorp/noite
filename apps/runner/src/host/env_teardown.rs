@@ -68,12 +68,15 @@ pub async fn teardown(
     // supervisor entry, and without the mark a tick landing between the stop
     // and the row delete would respawn onto ports about to be reused.
     supervisor::mark_env_teardown(procs, env.id).await;
-    // Exclusive before the wipe: in-flight preview mutations drain first
-    // (their shared guard spans check + backend, so one inside the backend
-    // delays us here instead of racing the prefix clear below), and new ones
-    // queue behind us until the row is gone — then their check refuses.
-    // Held for the whole wipe including the row delete, so no backend can
-    // recreate the prefix mid-wipe even on root-key installs.
+    // Exclusive before the wipe, after the slug guard
+    // (`guarded_teardown_row` holds it for the whole wipe): the mandated
+    // slug-first order — mutations take the slug mutex before this lock, so
+    // taking it here can never deadlock. In-flight preview mutations drain
+    // first (their shared guard spans check + backend, so one inside the
+    // backend delays us here instead of racing the prefix clear below), and
+    // new ones queue behind us until the row is gone — then their check
+    // refuses. Held for the whole wipe including the row delete, so no
+    // backend can recreate the prefix mid-wipe even on root-key installs.
     let _env_mut = supervisor::env_mut_lock(procs, env.id)
         .await
         .write_owned()

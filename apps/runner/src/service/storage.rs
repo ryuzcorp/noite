@@ -34,6 +34,56 @@ pub fn error(e: anyhow::Error) -> ApiError {
     }
 }
 
+/// Fail-fast liveness probe for a preview's storage: no lock is taken, so
+/// callers use it only to refuse early (before a spool) or after they already
+/// hold the locks in the mandated order. The decisive check always runs
+/// under [`live_env_guard`].
+pub(crate) async fn env_live_check(
+    procs: &crate::host::supervisor::ProcMap,
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    env: Option<&Environment>,
+) -> Result<(), ApiError> {
+    let Some(env) = env else {
+        return Ok(());
+    };
+    if crate::host::supervisor::env_teardown_began(procs, &env.id).await {
+        return Err(ApiError::not_found("preview storage is being torn down"));
+    }
+    match crate::db::get_environment(pool, &env.id).await {
+        Ok(Some(row)) if row.app_id == app_id => Ok(()),
+        _ => Err(ApiError::not_found("preview storage is being torn down")),
+    }
+}
+
+/// Hold a preview's mutation lock across one backend call. Lock order is
+/// slug lock first, environment lock second — the same order teardown uses
+/// (it holds the slug guard from `guarded_teardown_row` while taking this
+/// lock exclusive for the wipe) — so a mutation either completes before the
+/// wipe starts or refuses after it ends, never mid-wipe, and the two orders
+/// can never deadlock. Callers that hold the slug lock (the `d1_*` service
+/// calls below take it at entry) take this guard after it; callers with no
+/// slug lock (R2) take only this one. Production calls (no environment) need
+/// no guard — no teardown can take production storage. The guard is an owned
+/// (`'static`) permit, so `run_mutation` closures can move it into their
+/// spawned tasks.
+pub(crate) async fn live_env_guard(
+    procs: &crate::host::supervisor::ProcMap,
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    env: Option<&Environment>,
+) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApiError> {
+    let Some(env) = env else {
+        return Ok(None);
+    };
+    let guard = crate::host::supervisor::env_mut_lock(procs, &env.id)
+        .await
+        .read_owned()
+        .await;
+    env_live_check(procs, pool, app_id, Some(env)).await?;
+    Ok(Some(guard))
+}
+
 pub async fn list(
     state: &AppState,
     id: &str,
@@ -107,6 +157,8 @@ pub async fn d1_write(
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
+    // Slug lock first, environment lock second (see `live_env_guard`).
+    let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::d1_write(
         &state.config,
         &state.pool,
@@ -132,6 +184,8 @@ pub async fn d1_delete_rows(
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
+    // Slug lock first, environment lock second (see `live_env_guard`).
+    let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::d1_delete_rows(&state.config, &state.pool, store, database_id, table, keys)
         .await
         .map_err(error)
@@ -204,6 +258,9 @@ pub async fn r2_delete_many(
 ) -> Result<usize, ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
+    // R2 takes no slug lock, so the environment lock alone orders this
+    // against teardown (which takes slug first, then this lock exclusive).
+    let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::r2_delete_many(&state.config, &state.pool, store, bucket, keys)
         .await
         .map_err(error)

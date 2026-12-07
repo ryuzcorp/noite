@@ -785,6 +785,13 @@ async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::
         bail!("no deployed source — push to main first");
     };
     let proj = project_dir(cfg, store).await;
+    // Remove both names before checkout: `checkout_into` never removes
+    // untracked files, so a config an earlier call wrote here would otherwise
+    // survive the checkout and be misread below as a checked-in source file
+    // (e.g. a stale app-config `wrangler.json` shadowing a freshly added
+    // source `wrangler.jsonc`).
+    let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
+    let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
     source::checkout_worktree(cfg, &app.slug, &rev, &proj).await?;
     // Configs generated at deploy time (cloudflare.config.ts, a built
     // dist/wrangler.json) are not in the source tree; write what the last
@@ -792,8 +799,10 @@ async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::
     let src_jsonc = tokio::fs::read(proj.join("wrangler.jsonc")).await.ok();
     let src_json = tokio::fs::read(proj.join("wrangler.json")).await.ok();
     let has_src = src_jsonc.is_some() || src_json.is_some();
-    // Remove both names first: a leftover from an earlier call for the other
-    // target (or the other name) must not shadow the chosen config.
+    // Remove both names again before writing the chosen bytes back (the
+    // names present now are exactly the tracked ones — the pre-checkout
+    // removal took any leftovers), so a config for the other name cannot
+    // shadow the chosen one.
     let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
     let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
     if let Some(env) = store.env {

@@ -891,36 +891,6 @@ where
 /// recreated cell) that the next environment to reuse the label inherits.
 /// Fails closed on row absence, app mismatch, or the in-memory teardown
 /// mark. Production (no environment) always passes.
-/// Hold a preview's mutation lock across one backend call. The shared guard
-/// is taken before the liveness check and held by the caller for the whole
-/// call, while teardown takes the same lock exclusive right after marking
-/// and holds it for the whole wipe: a mutation either completes before the
-/// wipe starts or refuses after it ends, never mid-wipe. Production calls
-/// (no environment) need no guard — no teardown can take their storage.
-/// The guard is an owned (`'static`) permit, so `run_mutation` closures can
-/// move it into their spawned task.
-async fn live_env_guard(
-    procs: &crate::host::supervisor::ProcMap,
-    pool: &sqlx::SqlitePool,
-    app_id: &str,
-    env: Option<&Environment>,
-) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApiError> {
-    let Some(env) = env else {
-        return Ok(None);
-    };
-    let guard = crate::host::supervisor::env_mut_lock(procs, &env.id)
-        .await
-        .read_owned()
-        .await;
-    if crate::host::supervisor::env_teardown_began(procs, &env.id).await {
-        return Err(ApiError::not_found("preview storage is being torn down"));
-    }
-    match crate::db::get_environment(pool, &env.id).await {
-        Ok(Some(row)) if row.app_id == app_id => Ok(Some(guard)),
-        _ => Err(ApiError::not_found("preview storage is being torn down")),
-    }
-}
-
 /// D1 database names bound in the project's deployed config. Needs
 /// `project:data:read` on the addressed target.
 pub async fn list_databases(
@@ -1077,13 +1047,6 @@ pub async fn d1_write_op(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let _live = live_env_guard(
-                &task_state.procs,
-                &task_state.pool,
-                &task_app.id,
-                task_env.as_ref(),
-            )
-            .await?;
             svc::d1_write(
                 &task_state,
                 &task_app.id,
@@ -1138,13 +1101,6 @@ pub async fn d1_delete_rows(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let _live = live_env_guard(
-                &task_state.procs,
-                &task_state.pool,
-                &task_app.id,
-                task_env.as_ref(),
-            )
-            .await?;
             let deleted = svc::d1_delete_rows(
                 &task_state,
                 &task_app.id,
@@ -1201,18 +1157,19 @@ pub async fn d1_query(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let _live = live_env_guard(
+            // Slug lock first, environment lock second (see
+            // `svc::live_env_guard`): the same order teardown uses. The sync
+            // guard also serializes the per-target project materialization
+            // against the `svc::d1_*` calls (two concurrent checkouts race on
+            // the mirror's index.lock).
+            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
+            let _live = svc::live_env_guard(
                 &task_state.procs,
                 &task_state.pool,
                 &task_app.id,
                 task_env.as_ref(),
             )
             .await?;
-            // Serialized with every other D1 materialization for this slug
-            // (the `svc::d1_*` service calls hold the same guard): the
-            // per-target project dir is checked out and written here, and two
-            // concurrent checkouts race on the mirror's index.lock.
-            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
             host_storage::d1_query_raw(
                 &task_state.config,
                 &task_state.pool,
@@ -1694,11 +1651,10 @@ async fn upload_inner(
         .await;
         let outcome: Result<u64, Response> = async {
             // A teardown that landed after resolve refuses before anything
-            // spools, so a marked environment never even stages bytes. The
-            // guard stays held across the spool and the put: teardown's
-            // exclusive lock queues behind it, so the wipe can only start
-            // once this upload has landed (and is then wiped) or refused.
-            let _live = live_env_guard(&state.procs, &state.pool, &app.id, env.as_ref())
+            // spools, so a marked environment never even stages bytes. No
+            // guard is held across the spool (up to the client-wait budget):
+            // the decisive check runs again under the guard around the put.
+            svc::env_live_check(&state.procs, &state.pool, &app.id, env.as_ref())
                 .await
                 .map_err(|e| e.into_response())?;
             if let Err(e) = tokio::fs::create_dir_all(&dir).await {
@@ -1717,9 +1673,13 @@ async fn upload_inner(
                     Ok(Err(error)) => return Err(error.into_response()),
                     Err(_) => return Err(SpoolError::Stalled.into_response()),
                 };
-            // No second check after the spool: the guard above was held
-            // across it, so no wipe could have started in between — a
-            // teardown that marked during the spool waits for this put.
+            // The guard is taken only around the backend put: holding
+            // it shared across the whole spool would stall a queued teardown
+            // for the client-wait budget. R2 takes no slug lock, so the
+            // environment lock alone orders the put against the wipe.
+            let _live = svc::live_env_guard(&state.procs, &state.pool, &app.id, env.as_ref())
+                .await
+                .map_err(|e| e.into_response())?;
             let store = host_storage::TargetStore {
                 app: &app,
                 env: env.as_ref(),
@@ -1811,13 +1771,6 @@ pub async fn r2_delete(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let _live = live_env_guard(
-                &task_state.procs,
-                &task_state.pool,
-                &task_app.id,
-                task_env.as_ref(),
-            )
-            .await?;
             let deleted = svc::r2_delete_many(
                 &task_state,
                 &task_app.id,
@@ -1882,13 +1835,6 @@ pub async fn r2_delete_many(
         &resolved.app.user_id,
         resolved.target_id.as_deref(),
         move || async move {
-            let _live = live_env_guard(
-                &task_state.procs,
-                &task_state.pool,
-                &task_app.id,
-                task_env.as_ref(),
-            )
-            .await?;
             let deleted = svc::r2_delete_many(
                 &task_state,
                 &task_app.id,
@@ -2496,7 +2442,7 @@ mod tests {
         app: &App,
         env: Option<&Environment>,
     ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApiError> {
-        live_env_guard(&harness.state.procs, &harness.state.pool, &app.id, env).await
+        svc::live_env_guard(&harness.state.procs, &harness.state.pool, &app.id, env).await
     }
 
     #[tokio::test]
@@ -3699,6 +3645,79 @@ mod tests {
             .await
             .expect("preview inventory falls back");
         assert_eq!(dbs.databases, vec!["PRODDB".to_string()]);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn teardown_and_mutation_take_slug_then_env_in_the_same_order() {
+        // B1: `Wal::lock` and `Wal::sync().lock` are the same per-slug mutex,
+        // so slug-first everywhere is what keeps teardown and mutations from
+        // deadlocking. The mutation side below follows the exact `svc::d1_*`
+        // sequence (slug, then the env guard); the teardown side follows the
+        // exact `guarded_teardown_row`-into-`teardown` sequence (slug guard,
+        // then the env lock exclusive). A regression to env-first on either
+        // side would hang here, and the timeouts turn that hang into a
+        // failure — no wall-clock sleeps, only barriers.
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let env = seed_preview_env(
+            &harness.state.pool,
+            &harness.state.config,
+            &app,
+            "feat",
+            "refs/heads/feat",
+        )
+        .await;
+        let slug = app.slug.clone();
+        // The two spellings contend at all: holding one blocks the other.
+        let held = harness.state.wal.lock(&slug).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                harness.state.wal.sync().lock(&slug)
+            )
+            .await
+            .is_err(),
+            "wal and sync locks must be the same mutex"
+        );
+        drop(held);
+        // Teardown mid-wipe: the env lock held exclusive (the slug guard it
+        // also holds is irrelevant here — nothing else runs yet).
+        let write = crate::host::supervisor::env_mut_lock(&harness.state.procs, &env.id).await;
+        let _held_write = write.write_owned().await;
+        // The mutation side must pend on the env lock, never sail through:
+        // that pending is what serializes it behind the wipe.
+        let progress = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mutation = tokio::spawn({
+            let state = harness.state.clone();
+            let (app_id, slug, env_id) = (app.id.clone(), slug.clone(), env.id.clone());
+            let progress = progress.clone();
+            async move {
+                let _sync = state.wal.sync().lock(&slug).await;
+                let row = crate::db::get_environment(&state.pool, &env_id)
+                    .await
+                    .expect("row")
+                    .expect("present");
+                let _live = svc::live_env_guard(&state.procs, &state.pool, &app_id, Some(&row))
+                    .await
+                    .expect("guard");
+                progress.notify_one();
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), progress.notified())
+                .await
+                .is_err(),
+            "mutation must wait for the teardown-held env lock"
+        );
+        // The wipe ends: the mutation side proceeds.
+        drop(_held_write);
+        tokio::time::timeout(std::time::Duration::from_secs(10), progress.notified())
+            .await
+            .expect("mutation side proceeds after the wipe");
+        tokio::time::timeout(std::time::Duration::from_secs(10), mutation)
+            .await
+            .expect("mutation side joins")
+            .expect("join");
         harness.finish().await;
     }
 

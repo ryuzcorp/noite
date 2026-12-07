@@ -77,6 +77,9 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
   // retarget a Delete onto another target's variable. `undefined` reads the
   // production rows; `null` means nothing loaded yet.
   const loadedTarget = atom<string | undefined | null>(null);
+  // Same for the project: changing the id after Load must not retarget the
+  // pending actions onto another project's variables.
+  const loadedProject = atom<string | null>(null);
   const nameInput = atom("");
   const valueInput = atom("");
   const pendingName = atom("");
@@ -97,6 +100,10 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
 
   // The target the next row action addresses: the loaded one once rows
   // are on screen, the live input before the first Load.
+  function effectiveProject(): string {
+    return loadedProject() ?? projectInput().trim();
+  }
+
   function effectiveTarget(): string | undefined {
     const loaded = loadedTarget();
     if (loaded !== null) {
@@ -127,6 +134,7 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
       }
       rows.set(vars);
       loadedTarget.set(target);
+      loadedProject.set(id);
     } catch (error) {
       fail(error);
     } finally {
@@ -142,19 +150,17 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
     }
     pendingName.set(name);
     const where = targetDisplayName(targets(), effectiveTarget());
-    confirm.set(opsStarted("env.set", `Set ${name} on ${projectInput().trim()} (${where})`));
+    confirm.set(opsStarted("env.set", `Set ${name} on ${effectiveProject()} (${where})`));
   }
 
   function reviewDelete(name: string): void {
     pendingName.set(name);
     const where = targetDisplayName(targets(), effectiveTarget());
-    confirm.set(
-      opsStarted("env.delete", `Delete ${name} from ${projectInput().trim()} (${where})`),
-    );
+    confirm.set(opsStarted("env.delete", `Delete ${name} from ${effectiveProject()} (${where})`));
   }
 
   async function send(): Promise<void> {
-    const id = projectInput().trim();
+    const id = effectiveProject();
     const state = opsConfirmed(confirm());
     confirm.set(state);
     if (state._tag !== "Sending") {
@@ -255,11 +261,17 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
             )}
             {rows().length === 0 ? null : (
               <Subtle>
-                Showing vars for {targetDisplayName(targets(), loadedTarget() ?? undefined)} — row
-                actions are bound to this target.
+                Showing vars for{" "}
+                {(loadedProject() ?? "") +
+                  " / " +
+                  targetDisplayName(targets(), loadedTarget() ?? undefined)}{" "}
+                — row actions are bound to this project and target.
                 {loadedTarget() !== null &&
                   (targetInput() === "" ? undefined : targetInput()) !== loadedTarget() &&
                   " Target changed — press Load to refresh."}
+                {loadedProject() !== null &&
+                  projectInput().trim() !== loadedProject() &&
+                  " Project changed — press Load to refresh."}
               </Subtle>
             )}
             {rows().length === 0 ? null : (
