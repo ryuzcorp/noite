@@ -12,10 +12,9 @@ runner's `/v2` API with the pairing grant in the `Authorization` header.
 - The grant lives in memory only (`pages/_lib/session.ts`) — never
   `localStorage`, `sessionStorage`, cookies, or URLs. Reload = re-pair.
 - Types in `pages/_lib/v2.ts` are hand-maintained and pinned to the
-  committed OpenAPI snapshot (`apps/runner/openapi/v2.json`, dumped by the
-  runner's `openapi_snapshot` test) by `pages/_lib/v2.test.ts`. After a
-  runner change: `cargo test --locked openapi_snapshot` in `apps/runner`,
-  then update `v2.ts` to match.
+  committed OpenAPI snapshot (`apps/runner/openapi/v2.json`, compared — never rewritten — by the runner's `openapi_snapshot` test) by `pages/_lib/v2.test.ts`. After a
+  runner change: `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot` in
+  `apps/runner`, then update `v2.ts` to match.
 - Lifecycles (pairing, deploy request, stream connection) are closed
   `Data.TaggedEnum` machines with guarded transitions in
   `pages/_lib/machines.ts`, table-tested in `machines.test.ts`.

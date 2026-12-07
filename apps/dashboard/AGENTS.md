@@ -8,8 +8,9 @@ or action that calls the runner, and NO page may persist the grant
 ## Start here
 
 - Runner contract: `pages/_lib/v2.ts` mirrors `apps/runner/openapi/v2.json`
-  (dumped by the runner's `openapi_snapshot` test). After a runner change,
-  regenerate the snapshot and update `v2.ts` — `v2.test.ts` fails otherwise.
+  (compared by the runner's `openapi_snapshot` test — it never rewrites the
+  file; regen with `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot`).
+  After a runner change, regen the snapshot and update `v2.ts` — `v2.test.ts` fails otherwise.
 - Lifecycles are closed `Data.TaggedEnum` machines (`pages/_lib/machines.ts`)
   with table tests; adding a variant updates its table first.
 - Adding a page is one route file plus one line in `pages/_nav.ts`.

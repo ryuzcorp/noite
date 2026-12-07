@@ -375,19 +375,29 @@ mod tests {
 
     /// Committed OpenAPI snapshot the browser-direct dashboard types against.
     ///
-    /// Writes `openapi/v2.json` (crate-relative) from the same `openapi()`
-    /// document the router serves at `GET /v2/openapi.json`, so the file the
-    /// dashboard's `v2.test.ts` pins always matches the served contract.
-    /// Deterministic pretty JSON: re-running with no route changes writes
-    /// byte-identical output. Run `cargo test --locked openapi_snapshot`
-    /// after changing any v2 route or DTO and stage the result.
+    /// Compares `openapi/v2.json` (crate-relative) against the same
+    /// `openapi()` document the router serves at `GET /v2/openapi.json`, so
+    /// the file the dashboard's `v2.test.ts` pins always matches the served
+    /// contract. Deterministic pretty JSON: re-running with no route changes
+    /// compares byte-identical output. After changing any v2 route or DTO,
+    /// run `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot` and stage
+    /// the result; without that env var a stale snapshot fails instead of
+    /// being silently rewritten.
     #[tokio::test]
     async fn openapi_snapshot() {
         let api = openapi().await.0;
         let json = serde_json::to_string_pretty(&api).unwrap() + "\n";
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi/v2.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &json).unwrap();
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if std::env::var("UPDATE_OPENAPI").is_ok_and(|v| v == "1") {
+            std::fs::write(&path, &json).unwrap();
+        } else {
+            assert_eq!(
+                current, json,
+                "openapi/v2.json is stale: re-run with UPDATE_OPENAPI=1 and stage the result"
+            );
+        }
         let served = serde_json::to_value(&api).unwrap();
         for route in [
             "/v2/projects",
