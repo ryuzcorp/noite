@@ -1495,6 +1495,12 @@ pub struct Config {
     pub control_bundle_dir: String,
     /// Better-auth origin for boot validation (host must be served).
     pub better_auth_url: String,
+    /// Cloudflare Tunnel ingress (`NOITE_INGRESS=tunnel`): `cloudflared`
+    /// reaches the loopback edge from 127/8 or ::1 carrying Cloudflare's
+    /// `CF-Connecting-IP`. The Caddy render trusts that hop and reads the
+    /// header even with no `NOITE_TRUSTED_PROXIES`, and the edge counts as
+    /// seeing clients.
+    pub tunnel_ingress: bool,
     /// Edge rate limits, request bounds and trusted proxies.
     pub edge: EdgeLimits,
     /// Operator config for Noite's Void platform proxy: email relay and AI
@@ -1929,6 +1935,10 @@ impl Config {
             control_bundle_dir: env::var("CONTROL_BUNDLE_DIR")
                 .unwrap_or_else(|_| "/opt/noite/control/dist".into()),
             better_auth_url: env::var("BETTER_AUTH_URL").unwrap_or_default(),
+            tunnel_ingress: crate::host::tunnel::ingress_enabled(
+                std::env::var("NOITE_INGRESS").ok().as_deref(),
+            )
+            .unwrap_or(false),
             edge: EdgeLimits::from_env(&mut env_problems)?,
             void_proxy: VoidProxyConfig::from_env(&mut env_problems),
             void_sandbox_max_concurrent: env_num(
@@ -2269,10 +2279,13 @@ impl Config {
     /// Behind a terminating proxy (`CADDY_AUTO_HTTPS=off` on a real domain:
     /// Coolify, Railway) every request arrives from the proxy, and without
     /// `NOITE_TRUSTED_PROXIES` a per-client limit would throttle the whole
-    /// install as one client.
+    /// install as one client. A tunnel install sees clients: the render
+    /// trusts the loopback `cloudflared` hop and reads `CF-Connecting-IP`,
+    /// so no `NOITE_TRUSTED_PROXIES` is needed for the tunnel path.
     pub fn edge_sees_clients(&self) -> bool {
         is_localhost_domain(&self.base_domain)
             || self.auto_https
+            || self.tunnel_ingress
             || !self.edge.trusted_proxies.is_empty()
     }
 
@@ -2513,6 +2526,7 @@ pub(crate) fn config_for_tests() -> Config {
         fleet_gid: None,
         control_bundle_dir: "/opt/noite/control/dist".into(),
         better_auth_url: "".into(),
+        tunnel_ingress: false,
         edge: EdgeLimits::default(),
         void_proxy: VoidProxyConfig::default(),
         void_sandbox_max_concurrent: 4,
@@ -2661,6 +2675,11 @@ mod tests {
         assert!(cfg.edge_sees_clients(), "TLS terminated here");
         cfg.auto_https = false;
         assert!(!cfg.edge_sees_clients(), "behind a proxy, no trusted list");
+        cfg.tunnel_ingress = true;
+        assert!(
+            cfg.edge_sees_clients(),
+            "tunnel install: the render trusts the loopback hop and reads CF-Connecting-IP"
+        );
     }
 
     /// Every numeric env var `from_env` parses strictly. Kept next to the

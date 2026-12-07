@@ -85,9 +85,10 @@ const LOGIN_IP_WINDOW: Duration = Duration::from_secs(600);
 static LOGIN_IP_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(LOGIN_IP_BUDGET, LOGIN_IP_WINDOW));
 
-/// The client address a login request is keyed by. Caddy always reaches the
-/// runner over loopback (`API_UPSTREAM` is `127.0.0.1:8080`), so a loopback
-/// peer is Caddy itself: the `X-Noite-Client-Ip` header it set (overwriting
+/// The client address a login request is keyed by, or `None` when there is
+/// no address worth its own bucket. Caddy always reaches the runner over
+/// loopback (`API_UPSTREAM` is `127.0.0.1:8080`), so a loopback peer is
+/// Caddy itself: the `X-Noite-Client-Ip` header it set (overwriting
 /// anything the client sent) from its own `{client_ip}` is the visitor a
 /// flood must be keyed by. Any other peer is a client talking to the runner
 /// directly, and its own address is the only thing it cannot lie about.
@@ -95,7 +96,12 @@ static LOGIN_IP_LIMITER: LazyLock<KeyRateLimiter> =
 /// passes the latter through untouched, so either would be a self-asserted
 /// bucket key. With no peer address (router unit tests driving handlers via
 /// `oneshot`), the header is all there is.
-fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+///
+/// A header holding a loopback or private address means Caddy could not
+/// resolve a real client (an unlisted proxy in front, a direct loopback
+/// hit): keying by it would throttle the whole install as one client, so
+/// there is no bucket and the global pending cap below is the only bound.
+fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<String> {
     fn header_ip(headers: &HeaderMap) -> Option<String> {
         headers
             .get("x-noite-client-ip")
@@ -105,12 +111,33 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
             .map(str::to_string)
     }
     match peer {
-        Some(addr) if addr.ip().is_loopback() => {
-            header_ip(headers).unwrap_or_else(|| addr.ip().to_string())
-        }
-        Some(addr) => addr.ip().to_string(),
+        Some(addr) if addr.ip().is_loopback() => header_ip(headers).filter(|ip| is_visitor_ip(ip)),
+        Some(addr) => Some(addr.ip().to_string()),
         // No peer (tests): the header is the only client signal.
-        None => header_ip(headers).unwrap_or_else(|| "unknown".to_string()),
+        None => header_ip(headers).filter(|ip| is_visitor_ip(ip)),
+    }
+}
+
+/// Whether a header address can be a real visitor. Loopback and private
+/// (and link-local/unspecified) addresses are where Caddy's `{client_ip}`
+/// lands when no trusted proxy or forwarding header resolved one — its own
+/// peer, not a client — so they must not share one bucket. Documentation
+/// and other reserved ranges still key normally: they are syntactically
+/// remote, and tests use them as visitor stand-ins.
+fn is_visitor_ip(raw: &str) -> bool {
+    let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
+        }
+        std::net::IpAddr::V6(v6) => {
+            !(v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified())
+        }
     }
 }
 
@@ -340,21 +367,25 @@ pub async fn login_page_handler(
     // from one address spends only its own budget and never the install's.
     // Behind an unlisted proxy every request shares one peer address, so
     // the per-IP bound stays off there and only the global cap applies.
+    // Even where the edge sees clients, a loopback/private header means
+    // Caddy resolved no real visitor: no per-IP bucket (one shared bucket
+    // would throttle the whole install as one client), just the global cap.
     if state.config.edge_sees_clients() {
-        let ip = client_ip(&headers, peer.0);
-        if let Err(retry_after) = LOGIN_IP_LIMITER.decision(&ip, Instant::now()) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(
-                    axum::http::header::RETRY_AFTER,
-                    retry_after.as_secs().max(1).to_string(),
-                )],
-                Json(serde_json::json!({
-                    "error": "temporarily_unavailable",
-                    "message": "too many login requests from this address",
-                })),
-            )
-                .into_response();
+        if let Some(ip) = client_ip(&headers, peer.0) {
+            if let Err(retry_after) = LOGIN_IP_LIMITER.decision(&ip, Instant::now()) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(
+                        axum::http::header::RETRY_AFTER,
+                        retry_after.as_secs().max(1).to_string(),
+                    )],
+                    Json(serde_json::json!({
+                        "error": "temporarily_unavailable",
+                        "message": "too many login requests from this address",
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -2083,7 +2114,10 @@ mod tests {
     /// A flood of login requests from one IP spends only that IP's budget:
     /// past 30 opens in ten minutes its own requests 429 while another
     /// address still opens fine. The peer is Caddy (loopback), the production
-    /// path: the limiter keys by the header Caddy set.
+    /// path: the limiter keys by the header Caddy set. Documentation ranges
+    /// stand in for visitors: a loopback/private header would skip the
+    /// per-IP bucket entirely (see below), so the flood must carry a
+    /// remotely-routable address.
     #[tokio::test]
     async fn login_flood_from_one_ip_does_not_block_another() {
         let state = void_test_state().await;
@@ -2095,7 +2129,7 @@ mod tests {
                 .oneshot(get_with_peer(
                     uri,
                     None,
-                    Some("10.240.9.9"),
+                    Some("198.51.100.9"),
                     Some("127.0.0.1:4123"),
                 ))
                 .await
@@ -2105,14 +2139,14 @@ mod tests {
         let (_, _, _, uri) = login_uri_parts();
         let (status, _, _) = roundtrip(
             app.clone(),
-            get_with_peer(uri, None, Some("10.240.9.9"), Some("127.0.0.1:4123")),
+            get_with_peer(uri, None, Some("198.51.100.9"), Some("127.0.0.1:4123")),
         )
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         let (_, _, _, uri) = login_uri_parts();
         let (status, _, _) = roundtrip(
             app,
-            get_with_peer(uri, None, Some("10.240.9.10"), Some("127.0.0.1:4123")),
+            get_with_peer(uri, None, Some("198.51.100.10"), Some("127.0.0.1:4123")),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -2128,7 +2162,7 @@ mod tests {
         let app = router_app(&state);
         for i in 0..30 {
             let (_, _, _, uri) = login_uri_parts();
-            let mut req = get_with_peer(uri, None, Some("10.240.10.20"), Some("127.0.0.1:4123"));
+            let mut req = get_with_peer(uri, None, Some("192.0.2.20"), Some("127.0.0.1:4123"));
             req.headers_mut().insert(
                 "x-forwarded-for",
                 format!("198.51.100.{i}").parse().expect("header"),
@@ -2142,7 +2176,7 @@ mod tests {
         }
         // Same edge header, fresh forged values: still the same bucket.
         let (_, _, _, uri) = login_uri_parts();
-        let mut req = get_with_peer(uri, None, Some("10.240.10.20"), Some("127.0.0.1:4123"));
+        let mut req = get_with_peer(uri, None, Some("192.0.2.20"), Some("127.0.0.1:4123"));
         req.headers_mut()
             .insert("x-forwarded-for", "198.51.100.200".parse().expect("header"));
         req.headers_mut()
@@ -2152,7 +2186,7 @@ mod tests {
         // A different edge header is a different bucket even when the
         // forged headers match: they contribute nothing to the key.
         let (_, _, _, uri) = login_uri_parts();
-        let mut req = get_with_peer(uri, None, Some("10.240.10.21"), Some("127.0.0.1:4123"));
+        let mut req = get_with_peer(uri, None, Some("192.0.2.21"), Some("127.0.0.1:4123"));
         req.headers_mut()
             .insert("x-forwarded-for", "198.51.100.200".parse().expect("header"));
         let (status, _, _) = roundtrip(app, req).await;
@@ -2196,6 +2230,44 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A loopback or private edge header skips the per-IP bucket: Caddy
+    /// resolved no real visitor (an unlisted proxy in front, a direct
+    /// loopback hit), so keying by it would throttle the whole install as
+    /// one client. Past the 30-per-ten-minutes budget every request still
+    /// opens; only the global pending cap bounds the flood.
+    #[tokio::test]
+    async fn login_limiter_skips_loopback_and_private_headers() {
+        let state = void_test_state().await;
+        let app = router_app(&state);
+        for header in ["127.0.0.1", "10.240.99.9", "fd00::99"] {
+            for _ in 0..40 {
+                let (_, _, _, uri) = login_uri_parts();
+                let res = app
+                    .clone()
+                    .oneshot(get_with_peer(
+                        uri,
+                        None,
+                        Some(header),
+                        Some("127.0.0.1:4123"),
+                    ))
+                    .await
+                    .expect("oneshot");
+                assert_eq!(res.status(), StatusCode::OK, "header {header}");
+            }
+        }
+        // A missing header is the same unresolved client, not an "unknown"
+        // bucket every direct hit would share.
+        for _ in 0..40 {
+            let (_, _, _, uri) = login_uri_parts();
+            let (status, _, _) = roundtrip(
+                app.clone(),
+                get_with_peer(uri, None, None, Some("127.0.0.1:4123")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
     }
 
     /// Expired login rows are refused in status, approve, and token alike

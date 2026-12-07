@@ -119,7 +119,10 @@ pub struct TunnelConfig {
 
 /// Whether `NOITE_INGRESS` enables the tunnel. Anything unrecognised is an
 /// error (fail closed); unset or anything else leaves direct mode alone.
-fn ingress_enabled(raw: Option<&str>) -> Result<bool, String> {
+/// `Config::from_env` reads this as off on error: the boot still runs
+/// [`TunnelConfig::from_env`], which refuses the unknown value before
+/// serving, so an operator typo cannot silently run direct.
+pub(crate) fn ingress_enabled(raw: Option<&str>) -> Result<bool, String> {
     match raw {
         None => Ok(false),
         Some(v) if v.trim().is_empty() => Ok(false),

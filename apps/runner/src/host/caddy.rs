@@ -435,13 +435,30 @@ fn static_caddyfile(cfg: &Config) -> String {
     lines.push("\t\t\tread_header 10s".into());
     lines.push("\t\t\tidle 2m".into());
     lines.push("\t\t}".into());
+    // The visitor address behind a proxy: `trusted_proxies` makes
+    // `{client_ip}` (the rate-limit key) the visitor, not the proxy. A
+    // tunnel install always carries one proxy the operator never lists:
+    // `cloudflared` reaches the loopback edge from 127/8 or ::1, forwarding
+    // Cloudflare's `CF-Connecting-IP`. Trust that hop and read the header
+    // even with no `NOITE_TRUSTED_PROXIES`, or every visitor would share
+    // the tunnel's address in `{client_ip}` (and in `X-Noite-Client-Ip`).
+    // `private_ranges` already covers loopback, so it is not repeated.
     let proxies = &cfg.edge.trusted_proxies;
-    if !proxies.is_empty() {
-        lines.push(format!(
-            "\t\ttrusted_proxies static {}",
-            proxies.ranges.join(" ")
-        ));
-        if proxies.cloudflare {
+    let mut ranges: Vec<&str> = proxies.ranges.iter().map(String::as_str).collect();
+    let mut cf_header = proxies.cloudflare;
+    if cfg.tunnel_ingress {
+        if !ranges.contains(&"private_ranges") {
+            for hop in ["127.0.0.0/8", "::1/128"] {
+                if !ranges.contains(&hop) {
+                    ranges.push(hop);
+                }
+            }
+        }
+        cf_header = true;
+    }
+    if !ranges.is_empty() {
+        lines.push(format!("\t\ttrusted_proxies static {}", ranges.join(" ")));
+        if cf_header {
             lines.push("\t\tclient_ip_headers CF-Connecting-IP X-Forwarded-For".into());
         }
         lines.push("\t\ttrusted_proxies_strict".into());
@@ -747,6 +764,51 @@ mod tests {
         // Farol serves no local control UI, so no branch rewrites the
         // visitor header anymore: every upstream keeps Caddy's default.
         assert!(!out.contains("header_up X-Forwarded-For"), "{out}");
+    }
+
+    #[test]
+    fn tunnel_ingress_trusts_the_local_hop_and_reads_cf_connecting_ip() {
+        // A tunnel install carries one proxy the operator never lists:
+        // cloudflared on loopback, forwarding CF-Connecting-IP. With no
+        // NOITE_TRUSTED_PROXIES the render still trusts the hop, or every
+        // visitor would share the tunnel's address in {client_ip}.
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        let out = static_caddyfile(&cfg);
+        assert!(
+            out.contains("trusted_proxies static 127.0.0.0/8 ::1/128"),
+            "{out}"
+        );
+        assert!(
+            out.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
+            "{out}"
+        );
+        assert!(out.contains("trusted_proxies_strict"), "{out}");
+    }
+
+    #[test]
+    fn tunnel_ingress_keeps_operator_ranges_without_repeating_loopback() {
+        // private_ranges already covers loopback: the tunnel hop adds
+        // nothing there, and the operator's cloudflare ranges stay intact.
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        cfg.edge.trusted_proxies = TrustedProxies {
+            cloudflare: true,
+            ranges: crate::config::CLOUDFLARE_RANGES
+                .iter()
+                .map(|r| (*r).to_string())
+                .chain(["private_ranges".into()])
+                .collect(),
+        };
+        let out = static_caddyfile(&cfg);
+        assert!(out.contains("private_ranges"), "{out}");
+        assert!(!out.contains("127.0.0.0/8"), "{out}");
+        assert!(
+            out.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
+            "{out}"
+        );
+        // One static list, not one per source.
+        assert_eq!(out.matches("trusted_proxies static").count(), 1, "{out}");
     }
 
     #[test]

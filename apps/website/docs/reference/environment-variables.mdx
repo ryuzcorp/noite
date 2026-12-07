@@ -139,7 +139,7 @@ See [Limits](/reference/limits) for the sleep mechanism.
 | `NOITE_EDGE_RPM` | `1800` | Edge limit per client IP, per site (control, API, fallback page, each app across its hostnames); `0` disables | runner-owned (Caddy) |
 | `NOITE_EDGE_GIT_RPM` | `120` | Edge limit per client IP on `git.`; `0` disables | runner-owned (Caddy) |
 | `NOITE_EDGE_APP_RPM` | `0` | Edge ceiling per app across every client; `0` = none | runner-owned (Caddy) |
-| `NOITE_TRUSTED_PROXIES` | unset | Proxies whose forwarded client address the edge believes: `cloudflare`, `private_ranges`, IPs/CIDRs | runner-owned (Caddy) |
+| `NOITE_TRUSTED_PROXIES` | unset | Proxies whose forwarded client address the edge believes: `cloudflare`, `private_ranges`, IPs/CIDRs. Not needed for the tunnel itself: with `NOITE_INGRESS=tunnel` the edge already trusts the loopback `cloudflared` hop and reads `CF-Connecting-IP` | runner-owned (Caddy) |
 
 See [Edge protection](/self-hosting/protection) for how these fit together.
 

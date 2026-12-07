@@ -41,7 +41,9 @@ Rate limits count per visitor, so the edge must see each visitor's address. Behi
 
 Separate several values with commas. Only list proxies that are actually in front of Noite: a trusted address can claim to be any visitor.
 
-With `CADDY_AUTO_HTTPS=off` on a real domain (Coolify, Railway) and no `NOITE_TRUSTED_PROXIES`, Noite turns per-visitor limits off rather than count every visitor as one. Per-app ceilings still apply, and the runner logs a warning at startup.
+With `NOITE_INGRESS=tunnel` (Cloudflare Tunnel), no entry is needed for the tunnel itself: `cloudflared` connects from the loopback address carrying Cloudflare's `CF-Connecting-IP`, and the edge trusts that hop and reads the header on its own. List only proxies in front of the tunnel path itself, if any — for example `NOITE_TRUSTED_PROXIES=cloudflare` when the same install also serves direct traffic through Cloudflare's proxy.
+
+With `CADDY_AUTO_HTTPS=off` on a real domain (Coolify, Railway) and no `NOITE_TRUSTED_PROXIES`, Noite turns per-visitor limits off rather than count every visitor as one. Per-app ceilings still apply, and the runner logs a warning at startup. Where the edge does count per visitor, a request whose resolved address is still loopback or private (an unlisted proxy Caddy could not see past) skips the per-visitor bucket instead of sharing one: the platform-wide ceilings and the login-request cap still bound it, but one unresolved address can no longer throttle the whole install as a single visitor.
 
 ## Headers in front of the control UI
 
