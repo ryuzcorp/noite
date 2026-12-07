@@ -117,8 +117,10 @@ jobs:
       # same Dockerfile the `image` job ships (same CADDY_VERSION pin, same
       # edge module), exported to a scratch dir. Without it the adapt tests
       # would skip and the gate would prove nothing — under `CI` they fail
-      # instead of skipping.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      # instead of skipping. The runner image's preinstalled buildx (default
+      # docker driver) is enough for one `--load`; a second
+      # `docker/setup-buildx-action` in this workflow made GitHub refuse to
+      # start it (startup_failure, no jobs).
       - name: build image-built caddy
         working-directory: .
         run: |
