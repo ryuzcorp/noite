@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    deploy::{asset_key, cas_has, cas_read, is_hex32},
+    deploy::{asset_ext, asset_key, cas_has, cas_read, is_hex32, wrangler_asset_hash},
     events::append,
     manifest::Validated,
 };
@@ -75,14 +75,16 @@ pub async fn drive_upload(
     use axum::http::StatusCode;
     let fail = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
     let mut assets: Vec<(String, Vec<u8>)> = Vec::new();
-    for (path, meta) in &asset_manifest {
+    for (raw_path, meta) in &asset_manifest {
+        // The CLI keys its asset manifest with a leading `/`; the staged
+        // tree wants repo-relative paths.
+        let path = raw_path.strip_prefix('/').unwrap_or(raw_path);
         if path.is_empty()
-            || path.starts_with('/')
             || path
                 .split('/')
                 .any(|s| s.is_empty() || s == "." || s == "..")
         {
-            return Err(fail(format!("asset {path:?} is not a safe relative path")));
+            return Err(fail(format!("asset {raw_path:?} is not a safe relative path")));
         }
         let blake3 = meta
             .get("blake3")
@@ -93,11 +95,22 @@ pub async fn drive_upload(
         if !is_hex32(&blake3) {
             return Err(fail(format!("asset {path:?} needs a blake3")));
         }
-        if !cas_has(&state.config, &asset_key(&blake3)).await {
+        if !cas_has(&state.config, &asset_key(&app.id, &blake3)).await {
             continue;
         }
-        match cas_read(&state.config, &asset_key(&blake3)).await {
-            Ok(bytes) => assets.push((path.clone(), bytes)),
+        match cas_read(&state.config, &asset_key(&app.id, &blake3)).await {
+            Ok(bytes) => {
+                // The PUT only checks size + MD5 (raw-content digests); the
+                // `blake3` label is BLAKE3 over `base64(content) + ext`,
+                // checked here where the asset path is known. A mismatch
+                // means the label does not name these bytes.
+                if wrangler_asset_hash(&bytes, asset_ext(path)) != blake3 {
+                    return Err(fail(format!(
+                        "asset {path:?} bytes do not match its blake3"
+                    )));
+                }
+                assets.push((path.to_string(), bytes))
+            }
             Err(e) => {
                 tracing::error!(error = %e, "void CAS read failed");
                 return Err(err(

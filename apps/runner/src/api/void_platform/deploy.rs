@@ -63,15 +63,41 @@ fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `void-uploads/cas/a/{blake3}` and `…/w/{sha256}` live in the runner's
-/// bucket next to the git mirrors: content-addressed, shared across
-/// deployments (preflight dedupe), never rewritten.
-pub(super) fn asset_key(blake3: &str) -> String {
-    format!("void-uploads/cas/a/{blake3}")
+/// `void-uploads/cas/a/{project_id}/{blake3}` and `…/w/{sha256}` live in
+/// the runner's bucket next to the git mirrors: content-addressed, never
+/// rewritten. Asset keys are project-scoped (the Void contract's
+/// `assets/{projectId}/{blake3}` shape): a `blake3` is only the truncated
+/// Wrangler hash below, so one project's label must never resolve another
+/// project's bytes. Worker keys are global: their sha256 is the full
+/// content hash, verified at PUT, so key and bytes cannot disagree.
+pub(super) fn asset_key(project_id: &str, blake3: &str) -> String {
+    format!("void-uploads/cas/a/{project_id}/{blake3}")
 }
 
 fn worker_key(sha256: &str) -> String {
     format!("void-uploads/cas/w/{sha256}")
+}
+
+/// The CLI's asset identity (its `computeAssetHash`, matching Wrangler's
+/// `hashFile`): BLAKE3 over `base64(content) + ext`, first 32 hex chars.
+/// `ext` is the path extension without the dot. Raw-content BLAKE3 never
+/// matches: verify uploads with size + MD5 (both raw-content digests) and
+/// check this label at finalize, where the asset path is known.
+pub(super) fn wrangler_asset_hash(bytes: &[u8], ext: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut input = Vec::with_capacity(b64.len() + ext.len());
+    input.extend_from_slice(b64.as_bytes());
+    input.extend_from_slice(ext.as_bytes());
+    blake3::hash(&input).to_hex().to_string()[..32].to_string()
+}
+
+/// Extension for [`wrangler_asset_hash`]: node's `path.extname(path).slice(1)`.
+pub(super) fn asset_ext(path: &str) -> &str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    match base.rfind('.') {
+        Some(0) | None => "",
+        Some(i) => &base[i + 1..],
+    }
 }
 
 pub(super) async fn cas_has(cfg: &crate::config::Config, key: &str) -> bool {
@@ -458,6 +484,7 @@ pub async fn worker_upload_urls_handler(
 // ---------------------------------------------------------------------------
 
 struct UploadExpectation {
+    project_id: String,
     blake3: Option<String>,
     md5: Option<String>,
     sha256: Option<String>,
@@ -492,7 +519,7 @@ async fn take_expectation(
     .fetch_optional(pool)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((_project_id, _kind, _staging_id, _name, blake3, md5, sha256, size, received)) = row
+    let Some((project_id, _kind, _staging_id, _name, blake3, md5, sha256, size, received)) = row
     else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -500,6 +527,7 @@ async fn take_expectation(
         return Err(StatusCode::GONE);
     }
     Ok(UploadExpectation {
+        project_id,
         blake3,
         md5,
         sha256,
@@ -547,22 +575,24 @@ async fn receive_upload(
         ));
     }
     let (key, received_digest) = if kind == "asset" {
-        // Both content digests are rechecked: a mismatch keeps the URL
-        // unspent so the CLI can retry the PUT; finalize refuses bytes
-        // whose digests never matched.
-        let received_blake3 = blake3::hash(&body).to_hex().to_string();
+        // Size + MD5 are raw-content digests, rechecked here; a mismatch
+        // keeps the URL unspent so the CLI can retry the PUT. The `blake3`
+        // label is NOT a raw-content hash (it is BLAKE3 over
+        // `base64(content) + ext`), so it is checked at finalize in
+        // `drive_upload`, where the asset path — and hence the ext — is
+        // known. Keys stay project-scoped regardless.
         let received_md5 = format!("{:x}", md5::compute(&body));
-        if body.len() as i64 != exp.size
-            || Some(received_blake3.as_str()) != exp.blake3.as_deref()
-            || Some(received_md5.as_str()) != exp.md5.as_deref()
-        {
+        if body.len() as i64 != exp.size || Some(received_md5.as_str()) != exp.md5.as_deref() {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "uploaded bytes do not match the declared size or digest".into(),
             ));
         }
-        (asset_key(exp.blake3.as_deref().unwrap_or("")), received_md5)
+        (
+            asset_key(&exp.project_id, exp.blake3.as_deref().unwrap_or("")),
+            received_md5,
+        )
     } else {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -865,7 +895,7 @@ pub async fn deploy_handler(
                 format!("asset {path:?} needs a blake3"),
             );
         };
-        if cas_has(&state.config, &asset_key(&blake3)).await {
+        if cas_has(&state.config, &asset_key(&app.id, &blake3)).await {
             continue;
         }
         let carried = active
@@ -941,4 +971,48 @@ async fn stream_existing(
         axum::body::Body::from_stream(body),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vectors from the stock CLI's `computeAssetHash`
+    /// (BLAKE3 over `base64(content) + ext`, 32 hex chars).
+    #[test]
+    fn wrangler_asset_hash_matches_cli() {
+        assert_eq!(
+            wrangler_asset_hash(b"hello void", "js"),
+            "ef356a7a17ea778659ce76de58d7d925"
+        );
+        assert_eq!(
+            wrangler_asset_hash(b"hello void", ""),
+            "6d19e2009dd6c90ca75cc6a148691c5e"
+        );
+        assert_eq!(wrangler_asset_hash(b"x", "map"), "32e42566e76d6c519f449f0a3dd1f263");
+        // Raw-content BLAKE3 never matches the label.
+        assert_ne!(
+            &blake3::hash(b"hello void").to_hex().to_string()[..32],
+            "ef356a7a17ea778659ce76de58d7d925"
+        );
+    }
+
+    #[test]
+    fn asset_ext_matches_node_extname() {
+        assert_eq!(asset_ext("/assets/app.js"), "js");
+        assert_eq!(asset_ext("/assets/pages-client-CnCe6k_b.js.map"), "map");
+        assert_eq!(asset_ext("/favicon.svg"), "svg");
+        assert_eq!(asset_ext("/noext"), "");
+        assert_eq!(asset_ext("/.wellknown"), "");
+    }
+
+    #[test]
+    fn asset_keys_are_project_scoped() {
+        let key = asset_key("some-app-id", &"a".repeat(32));
+        assert!(key.contains("some-app-id"), "{key}");
+        assert_ne!(
+            asset_key("app-one", &"a".repeat(32)),
+            asset_key("app-two", &"a".repeat(32))
+        );
+    }
 }
