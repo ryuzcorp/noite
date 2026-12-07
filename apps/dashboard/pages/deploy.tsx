@@ -114,6 +114,22 @@ function DeployPanel({ runnerUrl, kind }: { runnerUrl: string; kind: "deploy" | 
       working.set(false);
     }
   }
+  // In-flight attempt statuses (farol_projects.rs `status`). Terminal ones
+  // (`serving`, `superseded`, `failed`, `cancelled`, `stopped`) have no
+  // `/stream` anymore — it 404s — so the panel offers no tail for them.
+  const BUILD_LIVE: Record<string, true> = {
+    queued: true,
+    building: true,
+    checking: true,
+    staging: true,
+    migrating: true,
+    activating: true,
+  };
+
+  function buildLive(): boolean {
+    const status = attempt()?.status;
+    return status !== undefined && BUILD_LIVE[status] === true;
+  }
 
   async function refreshStatus(): Promise<void> {
     const made = attempt();
@@ -144,7 +160,10 @@ function DeployPanel({ runnerUrl, kind }: { runnerUrl: string; kind: "deploy" | 
         push(`[${frame.event}] ${frame.data}`);
       }
     } catch (error) {
-      if (!next.signal.aborted) {
+      // A finished attempt has no `/stream` (404). Swallow that race: the
+      // refresh below renders the terminal state, which already links the
+      // close reason. Genuine mid-build failures still surface.
+      if (!next.signal.aborted && buildLive()) {
         problem.set(
           error instanceof RunnerError ? `${error.code}: ${error.message}` : String(error),
         );
@@ -298,13 +317,15 @@ function DeployPanel({ runnerUrl, kind }: { runnerUrl: string; kind: "deploy" | 
                       Refresh status
                     </button>
                     {controller() === null ? (
-                      <button
-                        type="button"
-                        class={button({ variant: "outline" })}
-                        onclick={() => void followBuild()}
-                      >
-                        Follow build
-                      </button>
+                      buildLive() ? (
+                        <button
+                          type="button"
+                          class={button({ variant: "outline" })}
+                          onclick={() => void followBuild()}
+                        >
+                          Follow build
+                        </button>
+                      ) : null
                     ) : (
                       <button
                         type="button"
