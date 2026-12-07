@@ -265,13 +265,18 @@ pub async fn upload_urls_handler(
             "authority unavailable".into(),
         );
     }
-    let origin = super::discovery::request_origin(
+    // Expired upload rows never accumulate: every batch mints prune them.
+    let now = now_iso();
+    let _ = sqlx::query("DELETE FROM void_upload WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+    let origin = super::discovery::sanitized_origin(
         headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("localhost"),
     );
-    let now = now_iso();
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(UPLOAD_TTL_SECS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut urls = serde_json::Map::new();
@@ -410,9 +415,9 @@ pub async fn worker_upload_urls_handler(
                 format!("modules[{index}].sha256 must be 64 lowercase hex characters"),
             );
         }
-        if !name.to_lowercase().ends_with(".map") {
-            code_bytes = code_bytes.saturating_add(size as u64);
-        }
+        // Source maps count toward the cap too: uncapped `.map` uploads
+        // are the same memory/disk exhaustion vector as code.
+        code_bytes = code_bytes.saturating_add(size as u64);
     }
     if code_bytes > MAX_WORKER_CODE_BYTES {
         return (
@@ -435,13 +440,17 @@ pub async fn worker_upload_urls_handler(
     // The staging id must be a UUID: the CLI validates `workerInput.id`
     // against the UUID shape when it finalizes.
     let staging_id = crate::models::new_id();
-    let origin = super::discovery::request_origin(
+    let now = now_iso();
+    let _ = sqlx::query("DELETE FROM void_upload WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+    let origin = super::discovery::sanitized_origin(
         headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("localhost"),
     );
-    let now = now_iso();
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(UPLOAD_TTL_SECS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut urls = Vec::new();
@@ -534,44 +543,23 @@ async fn take_expectation(
         size,
     })
 }
+
+/// Digest/size checks, CAS write, and the single-use mark for one uploaded
+/// body. The bound on the body comes from the looked-up expectation, so the
+/// caller enforces it while streaming.
 #[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
-async fn receive_upload(
+async fn receive_verified(
     state: &AppState,
     token: &str,
     kind: &str,
+    exp: &UploadExpectation,
     body: Bytes,
 ) -> Result<(), axum::response::Response> {
-    let exp = match take_expectation(&state.pool, token, kind).await {
-        Ok(exp) => exp,
-        Err(StatusCode::NOT_FOUND) => {
-            return Err(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "unknown or expired upload URL".into(),
-            ))
-        }
-        Err(StatusCode::GONE) => {
-            return Err(err(
-                StatusCode::GONE,
-                "gone",
-                "upload URL already spent".into(),
-            ))
-        }
-        Err(_) => {
-            return Err(err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "authority unavailable".into(),
-            ))
-        }
-    };
-    // One MiB of slack for framing; the declared size still has to match
-    // exactly, so a wrong-sized body fails the deploy, not the PUT.
-    if body.len() as u64 > exp.size as u64 + 1024 * 1024 {
+    if body.len() as i64 != exp.size {
         return Err(err(
-            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::BAD_REQUEST,
             "invalid_request",
-            "uploaded bytes exceed the declared size".into(),
+            "uploaded bytes do not match the declared size or digest".into(),
         ));
     }
     let (key, received_digest) = if kind == "asset" {
@@ -582,7 +570,7 @@ async fn receive_upload(
         // `drive_upload`, where the asset path — and hence the ext — is
         // known. Keys stay project-scoped regardless.
         let received_md5 = format!("{:x}", md5::compute(&body));
-        if body.len() as i64 != exp.size || Some(received_md5.as_str()) != exp.md5.as_deref() {
+        if Some(received_md5.as_str()) != exp.md5.as_deref() {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -598,7 +586,7 @@ async fn receive_upload(
         let mut hasher = Sha256::new();
         hasher.update(&body);
         let received_sha = super::hex(hasher.finalize().as_slice());
-        if body.len() as i64 != exp.size || Some(received_sha.clone()) != exp.sha256 {
+        if Some(received_sha.clone()) != exp.sha256 {
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -637,26 +625,68 @@ async fn receive_upload(
     }
 }
 
-pub async fn put_asset_handler(
-    State(state): State<AppState>,
-    AxPath(token): AxPath<String>,
-    body: Bytes,
-) -> impl IntoResponse {
-    match receive_upload(&state, token.trim(), "asset", body).await {
+/// Token-first PUT: the upload token is looked up *before* a byte of the
+/// body is read, and the body is bounded by the declared size (+1 MiB of
+/// framing slack). Anonymous callers can no longer buffer 64 MiB per
+/// request before any check runs.
+async fn put_bounded(
+    state: &AppState,
+    token: &str,
+    kind: &str,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let exp = match take_expectation(&state.pool, token, kind).await {
+        Ok(exp) => exp,
+        Err(StatusCode::GONE) => {
+            return err(StatusCode::GONE, "gone", "upload URL already spent".into());
+        }
+        Err(StatusCode::SERVICE_UNAVAILABLE) => {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+        Err(_) => {
+            return err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "unknown or expired upload URL".into(),
+            );
+        }
+    };
+    let limit = exp.size.max(0) as u64 + 1024 * 1024;
+    let body = match axum::body::to_bytes(request.into_body(), limit as usize).await {
+        Ok(body) => body,
+        Err(_) => {
+            return err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request",
+                "uploaded bytes exceed the declared size".into(),
+            );
+        }
+    };
+    match receive_verified(state, token, kind, &exp, body).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(res) => res,
     }
 }
 
+pub async fn put_asset_handler(
+    State(state): State<AppState>,
+    AxPath(token): AxPath<String>,
+    request: axum::extract::Request,
+) -> impl IntoResponse {
+    put_bounded(&state, token.trim(), "asset", request).await
+}
+
 pub async fn put_worker_handler(
     State(state): State<AppState>,
     AxPath(token): AxPath<String>,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> impl IntoResponse {
-    match receive_upload(&state, token.trim(), "worker", body).await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
-        Err(res) => res,
-    }
+    put_bounded(&state, token.trim(), "worker", request).await
 }
 
 // ---------------------------------------------------------------------------
