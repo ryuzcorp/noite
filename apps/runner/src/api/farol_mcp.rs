@@ -39,6 +39,8 @@ const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 #[serde(rename_all = "camelCase")]
 struct ProjectArgs {
     project_id: String,
+    #[serde(default)]
+    target_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +100,8 @@ struct EnvSetArgs {
     project_id: String,
     name: String,
     value: String,
+    #[serde(default)]
+    target_id: Option<String>,
 }
 
 fn tools() -> Value {
@@ -175,15 +179,16 @@ fn tools() -> Value {
               "status": {"type": "string"}, "environmentId": {"type": "string"}},
             "additionalProperties": false},
           "annotations": {"readOnlyHint": true} },
-        { "name": "env_list", "description": "List env var names with masked values (secret values never returned). Needs project:read.",
+        { "name": "env_list", "description": "List env var names with masked values (secret values never returned). Needs project:read. Optional targetId addresses one preview target's own overrides (absent or production = project-level rows).",
           "inputSchema": {"type": "object", "required": ["projectId"],
-            "properties": {"projectId": {"type": "string"}}, "additionalProperties": false},
+            "properties": {"projectId": {"type": "string"}, "targetId": {"type": "string"}}, "additionalProperties": false},
           "annotations": {"readOnlyHint": true} },
-        { "name": "env_set", "description": "Write one env var; the audit row names the variable, never its value. Needs project:deploy.",
+        { "name": "env_set", "description": "Write one env var; the audit row names the variable, never its value. Needs project:deploy. Optional targetId writes one preview target's own overrides.",
           "inputSchema": {"type": "object", "required": ["projectId", "name", "value"],
-            "properties": {"projectId": {"type": "string"}, "name": {"type": "string"}, "value": {"type": "string"}},
+            "properties": {"projectId": {"type": "string"}, "name": {"type": "string"}, "value": {"type": "string"},
+              "targetId": {"type": "string"}},
             "additionalProperties": false} },
-        { "name": "d1_query", "description": "Run one SQL statement (SELECT/VALUES wrapped to a row cap; everything else runs as-is) against a project's production D1 database. Always needs project:data:write and is audited. Production only: target-scoped grants and preview targets are refused while storage is shared.",
+        { "name": "d1_query", "description": "Run one SQL statement (SELECT/VALUES wrapped to a row cap; everything else runs as-is) against a project's D1 database. Always needs project:data:write and is audited. Optional target addresses one preview target's own isolated storage (absent or production = production storage).",
           "inputSchema": {"type": "object", "required": ["projectId", "database", "sql"],
             "properties": {"projectId": {"type": "string"}, "database": {"type": "string"}, "sql": {"type": "string"},
               "target": {"type": "string"}, "maxRows": {"type": "integer"}},
@@ -213,9 +218,6 @@ fn call_error(error: ApiError) -> Value {
     let message = match error {
         ApiError::BadRequest(_) => "Invalid tool arguments",
         ApiError::Forbidden(_) => "Grant does not allow this operation",
-        ApiError::PreviewDataShared => {
-            "Preview targets share production storage; a production-scoped data grant is required"
-        }
         ApiError::NotFound(_) => "Resource not found",
         ApiError::Conflict(_) => "Operation conflicts with current state",
         ApiError::Busy { .. } => "Runner is busy; retry shortly",
@@ -418,15 +420,30 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             let Ok(args) = serde_json::from_value::<ProjectArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId");
             };
-            call_result(farol_ops::list_env_masked(state, access, &args.project_id).await)
+            call_result(
+                farol_ops::list_env_masked(
+                    state,
+                    access,
+                    &args.project_id,
+                    args.target_id.as_deref(),
+                )
+                .await,
+            )
         }
         "env_set" => {
             let Ok(args) = serde_json::from_value::<EnvSetArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId, name and value");
             };
             call_result(
-                farol_ops::set_env_var(state, access, &args.project_id, &args.name, &args.value)
-                    .await,
+                farol_ops::set_env_var(
+                    state,
+                    access,
+                    &args.project_id,
+                    args.target_id.as_deref(),
+                    &args.name,
+                    &args.value,
+                )
+                .await,
             )
         }
         "d1_query" => {

@@ -6,9 +6,9 @@ use futures::StreamExt as _;
 use serde::Serialize;
 use ts_rs::TS;
 
+use super::TargetStore;
 use crate::config::Config;
 use crate::host::{exec, s3};
-use crate::models::App;
 
 #[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -58,20 +58,20 @@ const DO_PROBE_CONCURRENCY: usize = 8;
 /// convention.
 pub async fn do_instances(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     class_name: &str,
     limit: usize,
 ) -> anyhow::Result<(DoPreview, bool)> {
     if !class_name_ok(class_name) {
         anyhow::bail!("invalid class");
     }
-    let bucket = app.fleet_bucket.clone();
-    let scope_key = crate::host::credentials::Scope::app(app).key();
+    let bucket = store.bucket();
+    let scope_key = store.scope().key();
     let env_owned = s3::cello_cli_env(cfg, &scope_key);
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let out = exec::run_cmd(
         &cfg.cello_bin,
-        &["cell", "list", class_name, "--json", "--bucket", &bucket],
+        &["cell", "list", class_name, "--json", "--bucket", bucket],
         None,
         &env,
         Duration::from_secs(30),
@@ -107,17 +107,16 @@ pub async fn do_instances(
     // Cut before probing: each probe runs app code once per instance, so
     // the cap bounds fetches, not just the served list.
     let truncated = instances.len() > limit;
-    instances.truncate(limit);
-    // Probe concurrently but bounded: one slow instance must not serialize
-    // hundreds of 5 s timeouts behind it. `buffered` keeps instance order.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .context("do probe client")?;
     let client = &client;
     let scopes: Vec<String> = instances.iter().map(|i| i.scope.clone()).collect();
+    // Probe concurrently but bounded: one slow instance must not serialize
+    // hundreds of 5 s timeouts behind it. `buffered` keeps instance order.
     let probes: Vec<DoProbe> = futures::stream::iter(scopes)
-        .map(|scope| async move { probe_instance(client, app, &scope).await })
+        .map(|scope| async move { probe_instance(client, &store, &scope).await })
         .buffered(DO_PROBE_CONCURRENCY)
         .collect()
         .await;
@@ -126,8 +125,8 @@ pub async fn do_instances(
     }
     Ok((
         DoPreview {
-            app_id: app.id.clone(),
-            app_slug: app.slug.clone(),
+            app_id: store.app.id.clone(),
+            app_slug: store.app.slug.clone(),
             class_name: class_name.to_string(),
             instances,
         },
@@ -183,12 +182,12 @@ impl DoProbe {
 /// every internal route); without a cached token the probe goes out bare and
 /// a 401 is a `Refused(401)` — the same blank cell on the wire, but no longer
 /// indistinguishable from a dead fleet in the probe's own state.
-async fn probe_instance(client: &reqwest::Client, app: &App, scope: &str) -> DoProbe {
-    let Some(port) = app.internal_port else {
+async fn probe_instance(client: &reqwest::Client, store: &TargetStore<'_>, scope: &str) -> DoProbe {
+    let Some(port) = store.internal_port() else {
         return DoProbe::NoPort;
     };
     let url = format!("http://127.0.0.1:{port}/do/{scope}?read=1");
-    let scope_key = crate::host::credentials::Scope::app(app).key();
+    let scope_key = store.scope().key();
     let mut request = client.get(&url);
     if let Some(token) = crate::host::credentials::cached_operator_token(&scope_key) {
         request = request.bearer_auth(token);
@@ -225,6 +224,7 @@ async fn probe_instance(client: &reqwest::Client, app: &App, scope: &str) -> DoP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::App;
 
     /// Minimal Cello `/do/` stand-in: one canned status and body.
     async fn serve_status(listener: tokio::net::TcpListener, status: &'static str, body: String) {
@@ -301,9 +301,16 @@ mod tests {
             let app = seed_app_on(&pool, port).await;
             let client = probe_client();
             assert_eq!(
-                probe_instance(&client, &app, "scope")
-                    .await
-                    .into_preview("scope"),
+                probe_instance(
+                    &client,
+                    &crate::host::storage::TargetStore {
+                        app: &app,
+                        env: None
+                    },
+                    "scope"
+                )
+                .await
+                .into_preview("scope"),
                 None,
                 "{status} is missing"
             );
@@ -316,7 +323,15 @@ mod tests {
         let app = seed_app_on(&pool, port).await;
         let client = probe_client();
         assert_eq!(
-            probe_instance(&client, &app, "scope").await,
+            probe_instance(
+                &client,
+                &crate::host::storage::TargetStore {
+                    app: &app,
+                    env: None
+                },
+                "scope"
+            )
+            .await,
             DoProbe::Preview(r#"{"n":1}"#.to_string()),
             "a 200 previews"
         );
@@ -338,7 +353,15 @@ mod tests {
         let app = seed_app_on(&pool, port).await;
         let client = probe_client();
         assert_eq!(
-            probe_instance(&client, &app, "scope").await,
+            probe_instance(
+                &client,
+                &crate::host::storage::TargetStore {
+                    app: &app,
+                    env: None
+                },
+                "scope"
+            )
+            .await,
             DoProbe::Preview("x".repeat(2000)),
             "only the window previews"
         );

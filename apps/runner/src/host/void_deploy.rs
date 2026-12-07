@@ -134,13 +134,10 @@ pub fn mint_auth_secret() -> String {
 
 /// Ensure this fleet's `BETTER_AUTH_SECRET`: the app-level row for
 /// production, the environment's own override row for a preview (per-fleet,
-/// like the proxy token — never inherited from the app's auto-provisioned
-/// row, and a preview deploy never writes the app row). Minted once, reused
-/// on later deploys; any existing value wins and is never overwritten, and
-/// a user-written app value still flows to previews through the ordinary
-/// settings load unless the environment overrides it (only the
-/// auto-provisioned app row is filtered from the env input — see
-/// `db::environment_worker_settings`). Returns whether this call inserted
+/// like the proxy token — never inherited from the app row, and a preview
+/// deploy never writes the app row; SPEC-V2 §4.2). Minted once, reused
+/// on later deploys; any existing value wins and is never overwritten.
+/// Returns whether this call inserted
 /// the row: a raced loser reuses the winner's row through the settings load
 /// that follows, without reporting a mint.
 pub async fn ensure_auth_secret(
@@ -172,14 +169,9 @@ pub async fn ensure_auth_secret(
             {
                 return Ok(false);
             }
-            // A user-written app value still wins for previews through normal
-            // inheritance; only the auto-provisioned app row is per-fleet, so
-            // only then does the preview mint its own override.
-            if let Some(row) = db::get_env(pool, app_id, AUTH_SECRET_NAME).await? {
-                if row.source != EnvSource::AuthDefault {
-                    return Ok(false);
-                }
-            }
+            // Previews never inherit the app row (SPEC-V2 §4.2), so the
+            // preview always mints its own override when none exists —
+            // even when the app carries a user-written value.
             let inserted = db::insert_env_override_provisioned(
                 pool,
                 env_id,
@@ -1161,28 +1153,30 @@ mod tests {
             .is_some());
     }
 
-    /// User-written values always win and are never overwritten: an app row —
-    /// which still applies to previews through normal inheritance — or an
-    /// environment override skips the mint.
+    /// User-written values always win and are never overwritten: a user app
+    /// row wins for production, while a preview (SPEC-V2 §4.2: no
+    /// inheritance) mints its own override; a user override wins for its
+    /// preview without touching the app.
     #[tokio::test]
     async fn user_written_auth_values_win_for_every_fleet() {
         let pool = crate::db::connect("sqlite::memory:").await.expect("boot");
         let app = seed(&pool).await;
         let env = seed_env(&pool, &app.id).await;
 
-        // A user app row wins for production and is inherited by previews:
-        // nothing is minted anywhere.
+        // A user app row wins for production; the preview mints its own
+        // override instead of inheriting it.
         db::set_env(&pool, &app.id, AUTH_SECRET_NAME, "mine")
             .await
             .unwrap();
         assert!(!ensure_auth_secret(&pool, &app.id, None).await.unwrap());
-        assert!(!ensure_auth_secret(&pool, &app.id, Some(&env.id))
+        assert!(ensure_auth_secret(&pool, &app.id, Some(&env.id))
             .await
             .unwrap());
-        assert!(db::get_env_override(&pool, &env.id, AUTH_SECRET_NAME)
+        let preview_row = db::get_env_override(&pool, &env.id, AUTH_SECRET_NAME)
             .await
             .unwrap()
-            .is_none());
+            .expect("preview minted its own secret");
+        assert_ne!(preview_row.value, "mine");
         let row = db::get_env(&pool, &app.id, AUTH_SECRET_NAME)
             .await
             .unwrap()
@@ -1206,9 +1200,9 @@ mod tests {
             .is_none());
     }
 
-    /// Only the auto-provisioned app row is per-fleet: it is filtered from
-    /// the preview's Worker-vars input (the preview mints its own instead),
-    /// while a user-written app value flows through as before.
+    /// No app row is ever inherited (SPEC-V2 §4.2): the auto-provisioned app
+    /// row stays out of the preview's Worker-vars input, the preview mints
+    /// its own instead — and a user-written app value stays out too.
     #[tokio::test]
     async fn auto_provisioned_app_secret_is_not_inherited() {
         let pool = crate::db::connect("sqlite::memory:").await.expect("boot");
@@ -1240,7 +1234,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_ne!(found[0].1, prod.value);
 
-        // A user-written app value still flows into the preview's vars.
+        // A user-written app value stays out of the preview's vars too: the
+        // preview mints its own on deploy.
         let pool = crate::db::connect("sqlite::memory:").await.expect("boot");
         let app = seed(&pool).await;
         let env = seed_env(&pool, &app.id).await;
@@ -1250,9 +1245,19 @@ mod tests {
         let vars = db::environment_worker_settings(&pool, &app.id, &env.id)
             .await
             .unwrap();
-        assert!(vars
+        assert!(!vars.iter().any(|pair| pair.0 == AUTH_SECRET_NAME));
+        assert!(ensure_auth_secret(&pool, &app.id, Some(&env.id))
+            .await
+            .unwrap());
+        let vars = db::environment_worker_settings(&pool, &app.id, &env.id)
+            .await
+            .unwrap();
+        let found: Vec<&(String, String)> = vars
             .iter()
-            .any(|pair| pair.0 == AUTH_SECRET_NAME && pair.1 == "mine"));
+            .filter(|pair| pair.0 == AUTH_SECRET_NAME)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0].1, "mine");
     }
 
     /// Raced deploys mint once: exactly one concurrent ensure reports a mint,

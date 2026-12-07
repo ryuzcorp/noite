@@ -6,8 +6,9 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::config::Config;
+use crate::host::credentials::Scope;
 use crate::host::{forge, source};
-use crate::models::App;
+use crate::models::{App, Environment};
 
 pub mod d1;
 pub mod durable;
@@ -18,6 +19,46 @@ pub use d1::{
 };
 pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_get_stream, r2_list, r2_put, r2_raw, R2Stream};
+/// Where one storage call reads or writes: production (the app's own fleet
+/// bucket plus app-scoped credentials) or one preview environment (its own
+/// `envs/<slug>/<label>` bucket prefix plus environment-scoped
+/// credentials, SPEC-V2 §4.2). The Durable Object probe ports and the
+/// token it presents come from the same side, so a preview inspection can
+/// never touch the production fleet. `Copy` so call sites and tests pass
+/// it by value.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetStore<'a> {
+    pub app: &'a App,
+    pub env: Option<&'a Environment>,
+}
+
+impl<'a> TargetStore<'a> {
+    /// The fleet bucket the call addresses.
+    pub fn bucket(self) -> &'a str {
+        match self.env {
+            Some(env) => env.fleet_bucket.as_str(),
+            None => self.app.fleet_bucket.as_str(),
+        }
+    }
+
+    /// The least-privilege credentials for the call: environment-scoped
+    /// keys reach only the preview's own prefix, never production's.
+    pub fn scope(self) -> Scope {
+        match self.env {
+            Some(env) => Scope::environment(env),
+            None => Scope::app(self.app),
+        }
+    }
+
+    /// The internal port the Durable Object probe dials: the preview
+    /// fleet's own listener when one is addressed.
+    pub fn internal_port(self) -> Option<i64> {
+        match self.env {
+            Some(env) => env.internal_port,
+            None => self.app.internal_port,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]

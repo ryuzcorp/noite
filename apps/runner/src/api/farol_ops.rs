@@ -15,7 +15,13 @@
 //!   control worker's `redactEnv` applies, so values never reach a
 //!   browser. List needs `project:read`; set/delete need
 //!   `project:deploy`. There is deliberately no full-value export: the
-//!   `.dev.vars` pull stays out of v2 entirely.
+//!   `.dev.vars` pull stays out of v2 entirely. Every env route takes an
+//!   optional `?target=`: absent (or the production target) addresses the
+//!   project-level rows; naming a preview target addresses that preview's
+//!   own overrides only (SPEC-V2 §4.2 — previews never inherit production
+//!   values, so their rows start empty). A grant scoped to the named target
+//!   may read/manage its own preview's overrides with the same scopes; a
+//!   preview grant without read scope still sees nothing.
 //! - settings (safe project fields + domains + limits) read/update, plus
 //!   granular domain and limit routes: reads `project:read`. Quotas and
 //!   ingress are `instance:admin` per §4.2 (limit writes, domain
@@ -28,11 +34,10 @@
 //! attempt appends an audit row with no secret or application values (the
 //! audit entry has no value field at all), carrying the final outcome
 //! (`ok`, `failed`, `denied`). A grant holding only `project:preview` —
-//! without `project:read` — sees none of this API surface, so preview
-//! grants never reach production secrets through v2 (API-level only:
-//! preview environments still inherit production env at build and runtime,
-//! a separate known gap); target-scoped grants are project-external here
-//! and read as 403 on every route.
+//! without `project:read` — sees none of this API surface except its own
+//! preview's env rows via `?target=`, so preview grants never reach
+//! production secrets through v2; other target-scoped grants stay
+//! project-external here and read as 403 on every other route.
 
 use axum::{
     extract::{Path, Query, State},
@@ -467,7 +472,7 @@ fn json_error(error: ApiError) -> Response {
     }
     let status = match &error {
         ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
-        ApiError::Forbidden(_) | ApiError::PreviewDataShared => StatusCode::FORBIDDEN,
+        ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
         ApiError::NotFound(_) => StatusCode::NOT_FOUND,
         ApiError::Conflict(_) => StatusCode::CONFLICT,
         ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -869,87 +874,305 @@ fn mask_row(row: &crate::models::AppEnv) -> EnvVarView {
     }
 }
 
-/// MCP/HTTP shared read: the project's env names with masked values.
-/// Needs `project:read`; a preview-only grant (no read scope) reads as 403,
-/// so preview grants never reach production secrets through this API
-/// (preview environments still inherit production env at runtime — the
-/// masking is an API-level guarantee only).
+/// `?target=` (alias `?target_id=`) on the env routes: absent addresses the
+/// project-level rows; a value names the `deployment_target` row whose
+/// overrides are addressed (the production target behaves like absent).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvTargetQuery {
+    #[serde(default, alias = "targetId", alias = "target_id")]
+    target: Option<String>,
+}
+
+/// Which rows one env-route call addresses: the project-level `app_env`
+/// rows, or one preview environment's own `environment_env` overrides
+/// (SPEC-V2 §4.2 — previews never inherit production values).
+enum EnvAddress {
+    Project { target_id: Option<String> },
+    Preview { target_id: String, env_id: String },
+}
+
+/// Resolve the env rows addressed by one call: scope gate (403) before any
+/// existence lookup (404), so a grant that cannot touch the address learns
+/// nothing about which rows exist. A preview target without a deployed
+/// environment row has no overrides yet and reads as 404.
+async fn resolve_env_address(
+    state: &AppState,
+    access: &Access,
+    action: &'static str,
+    scope: Scope,
+    project: &str,
+    target: Option<&str>,
+) -> Result<(String, EnvAddress), ApiError> {
+    let project = project.trim();
+    let target = match target {
+        None => None,
+        Some(t) if t.trim().is_empty() => None,
+        Some(t) => Some(t),
+    };
+    if !access.allows(scope, Some(project), target) {
+        let own = match &access.resource {
+            crate::authority::Resource::Instance => true,
+            crate::authority::Resource::Project { project_id } => project_id == project,
+            crate::authority::Resource::Target { project_id, .. } => project_id == project,
+        };
+        if own && super::farol_data::auditable_id(project) {
+            audit_mutation(&state.pool, access, action, project, target, None, "denied").await;
+        }
+        return Err(ApiError::forbidden("grant does not allow this operation"));
+    }
+    let app = crate::service::apps::app_or_404(state, project).await?;
+    let Some(tid) = target else {
+        return Ok((app.id, EnvAddress::Project { target_id: None }));
+    };
+    let row = match crate::deployment_target::get_target(&state.pool, tid).await {
+        Ok(Some(row)) if row.app_id == app.id => row,
+        Ok(_) => return Err(ApiError::not_found("target not found")),
+        Err(e) => {
+            return Err(scrub(ApiError::internal(format!(
+                "target lookup failed: {e:#}"
+            ))));
+        }
+    };
+    if row.kind != TargetKind::Preview {
+        return Ok((
+            app.id,
+            EnvAddress::Project {
+                target_id: Some(row.id),
+            },
+        ));
+    }
+    let env = crate::db::get_environment_by_ref(&state.pool, &app.id, &row.source_ref)
+        .await
+        .map_err(|e| {
+            scrub(ApiError::internal(format!(
+                "environment lookup failed: {e:#}"
+            )))
+        })?;
+    match env {
+        Some(env) => Ok((
+            app.id,
+            EnvAddress::Preview {
+                target_id: row.id,
+                env_id: env.id,
+            },
+        )),
+        None => Err(ApiError::not_found("preview environment not deployed")),
+    }
+}
+
+/// MCP/HTTP shared read: the addressed env names with masked values.
+/// Needs `project:read` on the project, or on the named target for a
+/// target-scoped grant; a preview-only grant (no read scope) reads as 403,
+/// so preview grants never reach production secrets through this API.
 pub async fn list_env_masked(
     state: &AppState,
     access: &Access,
     project: &str,
+    target: Option<&str>,
 ) -> Result<Vec<EnvVarView>, ApiError> {
-    require_project_read(access, project)?;
-    Ok(service::env::list(state, project.trim())
-        .await
-        .map_err(scrub)?
-        .iter()
-        .map(mask_row)
-        .collect())
+    let (_, address) = resolve_env_address(
+        state,
+        access,
+        "env.list",
+        Scope::ProjectRead,
+        project,
+        target,
+    )
+    .await?;
+    let rows = match address {
+        EnvAddress::Project { .. } => service::env::list(state, project.trim())
+            .await
+            .map_err(scrub)?,
+        EnvAddress::Preview { env_id, .. } => crate::db::list_env_override(&state.pool, &env_id)
+            .await
+            .map_err(|e| scrub(ApiError::internal(format!("override list failed: {e:#}"))))?,
+    };
+    Ok(rows.iter().map(mask_row).collect())
 }
 
-/// MCP/HTTP shared mutation: write one variable. Needs `project:deploy`.
-/// The audit row names the variable, never its value.
+/// MCP/HTTP shared mutation: write one variable on the addressed rows
+/// (project-level, or one preview's overrides via `?target=`). Needs
+/// `project:deploy` on the project, or on the named target for a
+/// target-scoped grant. The audit row names the variable, never its value.
 pub async fn set_env_var(
     state: &AppState,
     access: &Access,
     project: &str,
+    target: Option<&str>,
     name: &str,
     value: &str,
 ) -> Result<EnvVarView, ApiError> {
-    let project = require_mutation(
-        &state.pool,
+    let (project_id, address) = resolve_env_address(
+        state,
         access,
         "env.set",
         Scope::ProjectDeploy,
         project,
+        target,
     )
     .await?;
-    let name = audit_result(
-        &state.pool,
-        access,
-        "env.set",
-        &project,
-        service::env::set(state, &project, name, value)
+    let outcome_target = match &address {
+        EnvAddress::Project { target_id } => target_id.clone(),
+        EnvAddress::Preview { target_id, .. } => Some(target_id.clone()),
+    };
+    let outcome_target = outcome_target.as_deref();
+    // Validation runs after the scope gate so a failed write audits like
+    // any other failed mutation, under the addressed target.
+    let name = name.trim().to_string();
+    if !crate::service::env::name_valid(&name) {
+        let error = ApiError::bad("name must match [A-Za-z_][A-Za-z0-9_]* (≤64)");
+        audit_mutation(
+            &state.pool,
+            access,
+            "env.set",
+            &project_id,
+            outcome_target,
+            None,
+            "failed",
+        )
+        .await;
+        return Err(error);
+    }
+    if value.len() > 32 * 1024 {
+        let error = ApiError::bad("value exceeds 32 KiB");
+        audit_mutation(
+            &state.pool,
+            access,
+            "env.set",
+            &project_id,
+            outcome_target,
+            None,
+            "failed",
+        )
+        .await;
+        return Err(error);
+    }
+    let write = match address {
+        EnvAddress::Project { .. } => service::env::set(state, &project_id, &name, value)
             .await
             .map_err(scrub),
-    )
-    .await?;
-    let updated_at = crate::models::now_iso();
-    let (value, secret) = mask_value(&name, value);
-    Ok(EnvVarView {
-        name,
-        value,
-        secret,
-        updated_at,
-    })
+        EnvAddress::Preview { env_id, .. } => {
+            crate::db::set_env_override(&state.pool, &env_id, &name, value)
+                .await
+                .map_err(|e| scrub(ApiError::internal(format!("override write failed: {e:#}"))))?;
+            Ok(name.clone())
+        }
+    };
+    match write {
+        Ok(name) => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "env.set",
+                &project_id,
+                outcome_target,
+                None,
+                "ok",
+            )
+            .await;
+            let updated_at = crate::models::now_iso();
+            let (value, secret) = mask_value(&name, value);
+            Ok(EnvVarView {
+                name,
+                value,
+                secret,
+                updated_at,
+            })
+        }
+        Err(error) => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "env.set",
+                &project_id,
+                outcome_target,
+                None,
+                "failed",
+            )
+            .await;
+            Err(error)
+        }
+    }
 }
 
-/// HTTP shared mutation: delete one variable. Needs `project:deploy`.
+/// HTTP shared mutation: delete one variable on the addressed rows. Needs
+/// `project:deploy` on the project, or on the named target for a
+/// target-scoped grant.
 pub async fn delete_env_var(
     state: &AppState,
     access: &Access,
     project: &str,
+    target: Option<&str>,
     name: &str,
 ) -> Result<(), ApiError> {
-    let project = require_mutation(
-        &state.pool,
+    let (project_id, address) = resolve_env_address(
+        state,
         access,
         "env.delete",
         Scope::ProjectDeploy,
         project,
+        target,
     )
     .await?;
-    audit_result(
-        &state.pool,
-        access,
-        "env.delete",
-        &project,
-        service::env::delete(state, &project, name.trim())
+    let outcome_target = match &address {
+        EnvAddress::Project { target_id } => target_id.clone(),
+        EnvAddress::Preview { target_id, .. } => Some(target_id.clone()),
+    };
+    let outcome_target = outcome_target.as_deref();
+    let name = name.trim();
+    if !crate::service::env::name_valid(name) {
+        let error = ApiError::bad("invalid name");
+        audit_mutation(
+            &state.pool,
+            access,
+            "env.delete",
+            &project_id,
+            outcome_target,
+            None,
+            "failed",
+        )
+        .await;
+        return Err(error);
+    }
+    let write = match address {
+        EnvAddress::Project { .. } => service::env::delete(state, &project_id, name)
             .await
             .map_err(scrub),
-    )
-    .await
+        EnvAddress::Preview { env_id, .. } => {
+            crate::db::delete_env_override(&state.pool, &env_id, name)
+                .await
+                .map_err(|e| scrub(ApiError::internal(format!("override delete failed: {e:#}"))))
+        }
+    };
+    match write {
+        Ok(()) => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "env.delete",
+                &project_id,
+                outcome_target,
+                None,
+                "ok",
+            )
+            .await;
+            Ok(())
+        }
+        Err(error) => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "env.delete",
+                &project_id,
+                outcome_target,
+                None,
+                "failed",
+            )
+            .await;
+            Err(error)
+        }
+    }
 }
 
 /// Project one domain row, revealing the verification token only on
@@ -1443,8 +1666,9 @@ async fn list_env_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
+    Query(query): Query<EnvTargetQuery>,
 ) -> Result<Json<Vec<EnvVarView>>, ApiError> {
-    list_env_masked(&state, &access, &project_id)
+    list_env_masked(&state, &access, &project_id, query.target.as_deref())
         .await
         .map(Json)
 }
@@ -1461,11 +1685,19 @@ async fn set_env_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
+    Query(query): Query<EnvTargetQuery>,
     Json(body): Json<SetEnvBody>,
 ) -> Result<Json<EnvVarView>, ApiError> {
-    set_env_var(&state, &access, &project_id, &body.name, &body.value)
-        .await
-        .map(Json)
+    set_env_var(
+        &state,
+        &access,
+        &project_id,
+        query.target.as_deref(),
+        &body.name,
+        &body.value,
+    )
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -1479,8 +1711,9 @@ async fn delete_env_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path((project_id, name)): Path<(String, String)>,
+    Query(query): Query<EnvTargetQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    delete_env_var(&state, &access, &project_id, &name)
+    delete_env_var(&state, &access, &project_id, query.target.as_deref(), &name)
         .await
         .map(|()| Json(serde_json::json!({ "ok": true })))
 }
@@ -1781,7 +2014,7 @@ mod tests {
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
-            list_env_masked(&harness.state, &deploy_only, &app.id).await,
+            list_env_masked(&harness.state, &deploy_only, &app.id, None).await,
             Err(ApiError::Forbidden(_))
         ));
         // And a read grant cannot mutate.
@@ -1794,7 +2027,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            set_env_var(&harness.state, &reader, &app.id, "A", "b").await,
+            set_env_var(&harness.state, &reader, &app.id, None, "A", "b").await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
@@ -1830,7 +2063,7 @@ mod tests {
             list_targets(&harness.state, &reader, &other.id)
                 .await
                 .map(|_| ()),
-            list_env_masked(&harness.state, &reader, &other.id)
+            list_env_masked(&harness.state, &reader, &other.id, None)
                 .await
                 .map(|_| ()),
             get_settings(&harness.state, &reader, &other.id)
@@ -2011,7 +2244,7 @@ mod tests {
             },
         )
         .await;
-        let vars = list_env_masked(&harness.state, &reader, &app.id)
+        let vars = list_env_masked(&harness.state, &reader, &app.id, None)
             .await
             .expect("env list");
         assert_eq!(vars.len(), 2);
@@ -2037,7 +2270,7 @@ mod tests {
             },
         )
         .await;
-        let written = set_env_var(&harness.state, &deployer, &app.id, "ROTATED", &secret)
+        let written = set_env_var(&harness.state, &deployer, &app.id, None, "ROTATED", &secret)
             .await
             .expect("set env");
         assert!(written.secret);
@@ -2057,6 +2290,201 @@ mod tests {
         for (line,) in raw {
             assert!(!line.contains(&secret), "audit leaks a value: {line}");
         }
+        harness.finish().await;
+    }
+
+    /// SPEC-V2 §4.2: `?target=` addresses one preview's own overrides —
+    /// production values never flow down, preview values never flow up, and
+    /// a target-scoped grant reaches only its own target.
+    #[tokio::test]
+    async fn preview_env_overrides_are_target_scoped() {
+        use crate::authority::Resource;
+        use crate::models::EnvironmentKind;
+        let harness = Harness::new().await;
+        let app = harness.seed_app("previewed").await;
+        let prod_target = seed_target_with_attempts(
+            &harness.state.pool,
+            &app.id,
+            "production",
+            TargetKind::Production,
+            &["2026-12-01T00:00:00Z"],
+        )
+        .await;
+        let preview_target = seed_target_with_attempts(
+            &harness.state.pool,
+            &app.id,
+            "refs/heads/feature",
+            TargetKind::Preview,
+            &["2026-12-01T00:00:00Z"],
+        )
+        .await;
+        let other_target = seed_target_with_attempts(
+            &harness.state.pool,
+            &app.id,
+            "refs/heads/other",
+            TargetKind::Preview,
+            &["2026-12-01T00:00:00Z"],
+        )
+        .await;
+        // The preview's fleet row: without it the target has no overrides
+        // yet (404); the other preview target stays rowless on purpose.
+        crate::db::create_environment(
+            &harness.state.pool,
+            &harness.state.config,
+            crate::db::NewEnvironment {
+                app_id: &app.id,
+                slug: &app.slug,
+                label: "feature",
+                kind: EnvironmentKind::Branch,
+                git_ref: "refs/heads/feature",
+                created_by: "test",
+                listen: 30020,
+                internal: 30021,
+            },
+        )
+        .await
+        .expect("preview environment");
+        let deployer = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // Production secret at project level.
+        set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "SECRET_TOKEN",
+            "prod-secret",
+        )
+        .await
+        .expect("project var");
+        // A preview override via the preview target.
+        let written = set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            Some(&preview_target),
+            "PREVIEW_ONLY",
+            "1",
+        )
+        .await
+        .expect("preview override");
+        assert_eq!(written.name, "PREVIEW_ONLY");
+        // The preview address serves only its own overrides: the production
+        // secret never flows down.
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let preview_vars = list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
+            .await
+            .expect("preview list");
+        assert_eq!(
+            preview_vars
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["PREVIEW_ONLY"]
+        );
+        // And the project address is unchanged: no preview value flows up.
+        let project_vars = list_env_masked(&harness.state, &reader, &app.id, None)
+            .await
+            .expect("project list");
+        assert!(project_vars.iter().any(|v| v.name == "SECRET_TOKEN"));
+        assert!(!project_vars.iter().any(|v| v.name == "PREVIEW_ONLY"));
+        // Naming the production target behaves like absent.
+        let via_prod = list_env_masked(&harness.state, &reader, &app.id, Some(&prod_target))
+            .await
+            .expect("production target list");
+        assert_eq!(via_prod.len(), project_vars.len());
+        // A preview target with no environment row has no overrides (404,
+        // not an empty echo of production).
+        assert!(matches!(
+            list_env_masked(&harness.state, &reader, &app.id, Some(&other_target)).await,
+            Err(ApiError::NotFound(_))
+        ));
+        // A target-scoped grant reads and manages its own preview only.
+        let scoped_read = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            Resource::Target {
+                project_id: app.id.clone(),
+                target_id: preview_target.clone(),
+            },
+        )
+        .await;
+        assert_eq!(
+            list_env_masked(&harness.state, &scoped_read, &app.id, Some(&preview_target))
+                .await
+                .expect("scoped preview list")
+                .len(),
+            1
+        );
+        assert!(matches!(
+            list_env_masked(&harness.state, &scoped_read, &app.id, None).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            list_env_masked(&harness.state, &scoped_read, &app.id, Some(&other_target)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let scoped_deploy = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDeploy],
+            Resource::Target {
+                project_id: app.id.clone(),
+                target_id: preview_target.clone(),
+            },
+        )
+        .await;
+        set_env_var(
+            &harness.state,
+            &scoped_deploy,
+            &app.id,
+            Some(&preview_target),
+            "SCOPED_WRITE",
+            "yes",
+        )
+        .await
+        .expect("scoped preview write");
+        assert!(matches!(
+            set_env_var(&harness.state, &scoped_deploy, &app.id, None, "ESCAPE", "x").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            delete_env_var(
+                &harness.state,
+                &scoped_deploy,
+                &app.id,
+                Some(&other_target),
+                "X"
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // A target id from another project is a 404, never a leak.
+        let alien = harness.seed_app("alien").await;
+        let alien_target = seed_target_with_attempts(
+            &harness.state.pool,
+            &alien.id,
+            "refs/heads/alien-feature",
+            TargetKind::Preview,
+            &["2026-12-01T00:00:00Z"],
+        )
+        .await;
+        assert!(matches!(
+            list_env_masked(&harness.state, &reader, &app.id, Some(&alien_target)).await,
+            Err(ApiError::NotFound(_))
+        ));
         harness.finish().await;
     }
 
@@ -2303,7 +2731,7 @@ mod tests {
         .await;
         // An invalid variable name fails validation and audits failed.
         assert!(matches!(
-            set_env_var(&harness.state, &deployer, &app.id, "BAD NAME", "v").await,
+            set_env_var(&harness.state, &deployer, &app.id, None, "BAD NAME", "v").await,
             Err(ApiError::BadRequest(_))
         ));
         assert!(

@@ -525,28 +525,22 @@ pub async fn delete_env_override(
     Ok(())
 }
 
-/// The app's settings with this environment's overrides applied — the
-/// Worker-vars merge input. Unfiltered, like `db::env::worker_settings`:
-/// an override wins over the app's value, and reserved names are refused
-/// loudly by the merge, never dropped here. The filters are the
-/// runner-provisioned app rows, which are per-fleet, never inherited: the
-/// token and admission-name rows (as in `worker_settings`) and the
-/// auto-provisioned `BETTER_AUTH_SECRET` (each preview mints its own
-/// override instead). A user-written app value still flows through; the
-/// environment's own provisioned auth row rides the merge like any override.
+/// The environment's own overrides — the Worker-vars merge input (SPEC-V2
+/// §4.2: previews never inherit production credentials). Unfiltered, like
+/// `db::env::worker_settings`: reserved names are refused loudly by the
+/// merge, never dropped here. The app's rows never enter: a preview sees
+/// only what an operator set explicitly on it (plus its own provisioned
+/// rows below). The filters are the runner-provisioned override rows,
+/// which are per-fleet, never inherited: the token and admission-name
+/// rows (as in `worker_settings`). The auto-provisioned
+/// `BETTER_AUTH_SECRET` is minted per environment (`ensure_auth_secret`),
+/// so each preview's own override rides the merge like any override.
 pub async fn environment_worker_settings(
     pool: &SqlitePool,
-    app_id: &str,
+    _app_id: &str,
     environment_id: &str,
 ) -> sqlx::Result<Vec<(String, String)>> {
     let mut merged = std::collections::BTreeMap::new();
-    for row in crate::db::env::list_env(pool, app_id).await? {
-        // Every runner-provisioned app row is per-fleet and never inherited.
-        if row.source.is_provisioned() {
-            continue;
-        }
-        merged.insert(row.name, row.value);
-    }
     for row in list_env_override(pool, environment_id).await? {
         if row.source.is_runner_owned() {
             continue;
@@ -556,20 +550,19 @@ pub async fn environment_worker_settings(
     Ok(merged.into_iter().collect())
 }
 
-/// The app's variables with this environment's overrides applied — what the
-/// fleet, the build and the release command see. Reserved names are filtered
+/// The environment's own overrides — what the fleet, the build and the
+/// release command see (SPEC-V2 §4.2: previews never inherit production
+/// credentials or data). The app's rows never enter: a preview sees only
+/// what an operator set explicitly on it. Reserved names are filtered
 /// exactly as `db::tenant_env` does, overrides included, and provisioned
-/// rows never reach process env at either level. Worker `vars` come from
+/// rows never reach process env. Worker `vars` come from
 /// [`environment_worker_settings`] instead.
 pub async fn environment_tenant_env(
     pool: &SqlitePool,
-    app_id: &str,
+    _app_id: &str,
     environment_id: &str,
 ) -> Vec<(String, String)> {
     let mut merged = std::collections::BTreeMap::new();
-    for (name, value) in crate::db::env::tenant_env(pool, app_id).await {
-        merged.insert(name, value);
-    }
     for row in list_env_override(pool, environment_id)
         .await
         .unwrap_or_default()
@@ -810,8 +803,12 @@ mod tests {
         pool.close().await;
     }
 
+    /// SPEC-V2 §4.2: a preview never inherits production credentials or
+    /// config — the fleet, the build and the release command see only the
+    /// preview's own overrides. The app rows below exist to prove they stay
+    /// out.
     #[tokio::test]
-    async fn overrides_win_over_app_variables_and_delete_with_the_row() {
+    async fn previews_see_only_their_own_overrides() {
         let pool = connect("sqlite::memory:").await.expect("boot");
         let cfg = crate::config::config_for_tests();
         let app = seed(&pool).await;
@@ -819,6 +816,9 @@ mod tests {
             .await
             .unwrap();
         crate::db::set_env(&pool, &app.id, "ONLY_APP", "yes")
+            .await
+            .unwrap();
+        crate::db::set_env(&pool, &app.id, "SECRET_TOKEN", "prod-secret")
             .await
             .unwrap();
         let env = create_environment(&pool, &cfg, new(&app.id, "staging", "refs/heads/staging"))
@@ -838,7 +838,6 @@ mod tests {
         assert_eq!(
             vars,
             vec![
-                ("ONLY_APP".to_string(), "yes".to_string()),
                 ("ONLY_ENV".to_string(), "here".to_string()),
                 ("SHARED".to_string(), "env".to_string()),
             ]
@@ -853,12 +852,17 @@ mod tests {
         assert!(list_env_override(&pool, &env.id).await.unwrap().is_empty());
     }
 
+    /// SPEC-V2 §4.2: Worker vars come only from the preview's own overrides —
+    /// the app's rows (production secrets included) never enter the merge.
     #[tokio::test]
-    async fn worker_settings_merge_overrides_unfiltered() {
+    async fn worker_settings_see_only_preview_overrides() {
         let pool = connect("sqlite::memory:").await.expect("boot");
         let cfg = crate::config::config_for_tests();
         let app = seed(&pool).await;
         crate::db::set_env(&pool, &app.id, "SHARED", "app")
+            .await
+            .unwrap();
+        crate::db::set_env(&pool, &app.id, "SECRET_TOKEN", "prod-secret")
             .await
             .unwrap();
         let env = create_environment(&pool, &cfg, new(&app.id, "staging", "refs/heads/staging"))
@@ -885,9 +889,9 @@ mod tests {
     /// Provisioned rows route by marker: the per-fleet provisioned
     /// overrides stay out of both merges (the runner-owned merge injects
     /// the token, the controller render the admission name), the app's
-    /// auto-provisioned auth secret is not inherited (the preview mints
-    /// its own override, which rides the merge), and a user-written app
-    /// value still flows through.
+    /// rows are never inherited (the preview mints its own auth override,
+    /// which rides the merge), and only user-written preview overrides flow
+    /// through.
     #[tokio::test]
     async fn provisioned_override_rows_route_by_source_marker() {
         let pool = connect("sqlite::memory:").await.expect("boot");
@@ -940,16 +944,13 @@ mod tests {
         .await
         .unwrap());
 
-        // The app's auto-provisioned secret is filtered from the env input;
-        // the user-written app value flows through.
+        // The app's rows never enter either merge — only the preview's own
+        // overrides do.
         assert_eq!(
             environment_worker_settings(&pool, &app.id, &env.id)
                 .await
                 .unwrap(),
-            vec![
-                ("MODEL".to_string(), "x".to_string()),
-                ("SHARED".to_string(), "app".to_string()),
-            ]
+            vec![("MODEL".to_string(), "x".to_string()),]
         );
 
         // The preview's own provisioned auth row rides the merge.
@@ -969,15 +970,11 @@ mod tests {
             vec![
                 ("BETTER_AUTH_SECRET".to_string(), "env-mint".to_string()),
                 ("MODEL".to_string(), "x".to_string()),
-                ("SHARED".to_string(), "app".to_string()),
             ]
         );
         assert_eq!(
             environment_tenant_env(&pool, &app.id, &env.id).await,
-            vec![
-                ("MODEL".to_string(), "x".to_string()),
-                ("SHARED".to_string(), "app".to_string()),
-            ]
+            vec![("MODEL".to_string(), "x".to_string()),]
         );
         assert_eq!(
             get_env_override(&pool, &env.id, "__VOID_PROXY_TOKEN")

@@ -42,7 +42,7 @@ pub async fn app_d1_tables(
     State(state): State<AppState>,
     Path((id, database_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    service::storage::d1_tables(&state, &id, &database_id)
+    service::storage::d1_tables(&state, &id, None, &database_id)
         .await
         .map(Json)
 }
@@ -51,7 +51,7 @@ pub async fn app_d1_schema(
     State(state): State<AppState>,
     Path((id, database_id, table)): Path<(String, String, String)>,
 ) -> impl IntoResponse {
-    service::storage::d1_schema(&state, &id, &database_id, &table)
+    service::storage::d1_schema(&state, &id, None, &database_id, &table)
         .await
         .map(Json)
 }
@@ -69,7 +69,7 @@ pub async fn app_d1_rows(
         filters: body.filters,
         search: body.search,
     };
-    service::storage::d1_rows(&state, &id, &database_id, &query)
+    service::storage::d1_rows(&state, &id, None, &database_id, &query)
         .await
         .map(Json)
 }
@@ -82,6 +82,7 @@ pub async fn app_d1_write(
     service::storage::d1_write(
         &state,
         &id,
+        None,
         &database_id,
         body.op.as_str(),
         &body.table,
@@ -97,7 +98,7 @@ pub async fn app_d1_delete_rows(
     Path((id, database_id)): Path<(String, String)>,
     Json(body): Json<storage::d1::D1DeleteRowsBody>,
 ) -> impl IntoResponse {
-    service::storage::d1_delete_rows(&state, &id, &database_id, &body.table, &body.keys)
+    service::storage::d1_delete_rows(&state, &id, None, &database_id, &body.table, &body.keys)
         .await
         .map(|deleted| Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -106,7 +107,7 @@ pub async fn app_do(
     State(state): State<AppState>,
     Path((id, class_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    service::storage::do_instances(&state, &id, &class_name)
+    service::storage::do_instances(&state, &id, None, &class_name)
         .await
         .map(Json)
 }
@@ -120,6 +121,7 @@ pub async fn app_r2(
     service::storage::r2_list(
         &state,
         &id,
+        None,
         &bucket,
         q.prefix.as_deref().unwrap_or(""),
         q.cursor.as_deref(),
@@ -134,7 +136,7 @@ pub async fn app_r2_object(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> impl IntoResponse {
-    service::storage::r2_get(&state, &id, &bucket, &q.key)
+    service::storage::r2_get(&state, &id, None, &bucket, &q.key)
         .await
         .map(Json)
 }
@@ -224,7 +226,10 @@ pub async fn app_r2_put(
     }
     let result = storage::r2_put(
         &state.config,
-        &app,
+        storage::TargetStore {
+            app: &app,
+            env: None,
+        },
         &bucket,
         &q.key,
         content_type.as_deref(),
@@ -251,12 +256,13 @@ pub async fn app_r2_raw(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> Response {
-    let raw = match service::storage::r2_raw(&state, &id, &bucket, &q.key, storage::r2::R2_RAW_CAP)
-        .await
-    {
-        Ok(raw) => raw,
-        Err(e) => return e.into_response(),
-    };
+    let raw =
+        match service::storage::r2_raw(&state, &id, None, &bucket, &q.key, storage::r2::R2_RAW_CAP)
+            .await
+        {
+            Ok(raw) => raw,
+            Err(e) => return e.into_response(),
+        };
     let content_type = raw
         .content_type
         .unwrap_or_else(|| "application/octet-stream".to_string());
@@ -280,7 +286,7 @@ pub async fn app_r2_delete(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> impl IntoResponse {
-    service::storage::r2_delete_many(&state, &id, &bucket, std::slice::from_ref(&q.key))
+    service::storage::r2_delete_many(&state, &id, None, &bucket, std::slice::from_ref(&q.key))
         .await
         .map(|deleted| Json(json!({ "ok": true, "deleted": deleted })))
 }
@@ -297,7 +303,7 @@ pub async fn app_r2_delete_many(
     Path((id, bucket)): Path<(String, String)>,
     Json(body): Json<R2DeleteBody>,
 ) -> impl IntoResponse {
-    service::storage::r2_delete_many(&state, &id, &bucket, &body.keys)
+    service::storage::r2_delete_many(&state, &id, None, &bucket, &body.keys)
         .await
         .map(|deleted| Json(json!({ "ok": true, "deleted": deleted })))
 }

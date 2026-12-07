@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use super::apps::app_or_404;
 use crate::api_error::ApiError;
 use crate::host::storage::{
     self,
@@ -15,9 +16,8 @@ use crate::host::storage::{
     r2::{R2File, R2Preview, R2Raw},
     StorageItem,
 };
+use crate::models::Environment;
 use crate::AppState;
-
-use super::apps::app_or_404;
 
 /// Map a cello/S3 failure onto HTTP semantics. "Missing" is the only client
 /// distinction the messages carry: a missing object, a missing D1 table and a
@@ -44,15 +44,17 @@ pub async fn list(state: &AppState, id: &str) -> Result<Vec<StorageItem>, ApiErr
 pub async fn d1_tables(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     database_id: &str,
 ) -> Result<D1Tables, ApiError> {
     let app = app_or_404(state, id).await?;
+    let store = crate::host::storage::TargetStore { app: &app, env };
     // Serialized per app: materializing the project runs `git checkout -f`
     // on the shared bare repo, and two concurrent checkouts race on its
     // index.lock (one fails with 32603). The same guard a purge holds, so a
     // wipe cannot empty the project out from under a running `cello d1`.
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_tables(&state.config, &app, database_id)
+    storage::d1_tables(&state.config, store, database_id)
         .await
         .map_err(error)
 }
@@ -60,12 +62,14 @@ pub async fn d1_tables(
 pub async fn d1_schema(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     database_id: &str,
     table: &str,
 ) -> Result<D1TableSchemaRaw, ApiError> {
     let app = app_or_404(state, id).await?;
+    let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_schema(&state.config, &app, database_id, table)
+    storage::d1_schema(&state.config, store, database_id, table)
         .await
         .map_err(error)
 }
@@ -73,12 +77,14 @@ pub async fn d1_schema(
 pub async fn d1_rows(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     database_id: &str,
     query: &D1RowsQuery,
 ) -> Result<D1Rows, ApiError> {
     let app = app_or_404(state, id).await?;
+    let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_rows(&state.config, &app, database_id, query)
+    storage::d1_rows(&state.config, store, database_id, query)
         .await
         .map_err(error)
 }
@@ -87,6 +93,7 @@ pub async fn d1_rows(
 pub async fn d1_write(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     database_id: &str,
     op: &str,
     table: &str,
@@ -94,8 +101,9 @@ pub async fn d1_write(
     key: &BTreeMap<String, Option<String>>,
 ) -> Result<(), ApiError> {
     let app = app_or_404(state, id).await?;
+    let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_write(&state.config, &app, database_id, op, table, values, key)
+    storage::d1_write(&state.config, store, database_id, op, table, values, key)
         .await
         .map_err(error)
 }
@@ -103,13 +111,15 @@ pub async fn d1_write(
 pub async fn d1_delete_rows(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     database_id: &str,
     table: &str,
     keys: &[BTreeMap<String, Option<String>>],
 ) -> Result<u64, ApiError> {
     let app = app_or_404(state, id).await?;
+    let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_delete_rows(&state.config, &app, database_id, table, keys)
+    storage::d1_delete_rows(&state.config, store, database_id, table, keys)
         .await
         .map_err(error)
 }
@@ -117,12 +127,14 @@ pub async fn d1_delete_rows(
 pub async fn do_instances(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     class_name: &str,
 ) -> Result<DoPreview, ApiError> {
     let app = app_or_404(state, id).await?;
+    let store = crate::host::storage::TargetStore { app: &app, env };
     storage::do_instances(
         &state.config,
-        &app,
+        store,
         class_name,
         storage::durable::DO_PROBE_CAP,
     )
@@ -134,13 +146,15 @@ pub async fn do_instances(
 pub async fn r2_list(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     bucket: &str,
     prefix: &str,
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<R2Preview, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::r2_list(&state.config, &app, bucket, prefix, cursor, limit)
+    let store = crate::host::storage::TargetStore { app: &app, env };
+    storage::r2_list(&state.config, store, bucket, prefix, cursor, limit)
         .await
         .map_err(error)
 }
@@ -148,11 +162,13 @@ pub async fn r2_list(
 pub async fn r2_get(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     bucket: &str,
     key: &str,
 ) -> Result<R2File, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::r2_get(&state.config, &app, bucket, key)
+    let store = crate::host::storage::TargetStore { app: &app, env };
+    storage::r2_get(&state.config, store, bucket, key)
         .await
         .map_err(error)
 }
@@ -160,11 +176,13 @@ pub async fn r2_get(
 pub async fn r2_delete_many(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     bucket: &str,
     keys: &[String],
 ) -> Result<usize, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::r2_delete_many(&state.config, &app, bucket, keys)
+    let store = crate::host::storage::TargetStore { app: &app, env };
+    storage::r2_delete_many(&state.config, store, bucket, keys)
         .await
         .map_err(error)
 }
@@ -174,12 +192,14 @@ pub async fn r2_delete_many(
 pub async fn r2_raw(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     bucket: &str,
     key: &str,
     cap: i64,
 ) -> Result<R2Raw, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::r2_raw(&state.config, &app, bucket, key, cap)
+    let store = crate::host::storage::TargetStore { app: &app, env };
+    storage::r2_raw(&state.config, store, bucket, key, cap)
         .await
         .map_err(error)
 }
@@ -189,12 +209,14 @@ pub async fn r2_raw(
 pub async fn r2_raw_stream(
     state: &AppState,
     id: &str,
+    env: Option<&Environment>,
     bucket: &str,
     key: &str,
     cap: i64,
 ) -> Result<storage::R2Stream, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::r2_get_stream(&state.config, &app, bucket, key, cap)
+    let store = crate::host::storage::TargetStore { app: &app, env };
+    storage::r2_get_stream(&state.config, store, bucket, key, cap)
         .await
         .map_err(error)
 }

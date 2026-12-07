@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use super::TargetStore;
 use crate::config::Config;
 use crate::host::source;
 use crate::host::{exec, forge, s3};
@@ -594,11 +595,11 @@ pub fn build_table_counts(tables: &[String]) -> Vec<String> {
 // Cello plumbing
 // ---------------------------------------------------------------------------
 
-/// `cello d1 execute` against one app's fleet. Holds the materialized project
+/// `cello d1 execute` against one target's fleet. Holds the materialized project
 /// so a multi-exec operation pays the checkout once.
 struct D1<'a> {
     cfg: &'a Config,
-    app: &'a App,
+    store: TargetStore<'a>,
     database_id: String,
     proj: PathBuf,
 }
@@ -613,29 +614,33 @@ fn database_id_ok(id: &str) -> bool {
 }
 
 impl<'a> D1<'a> {
-    async fn connect(cfg: &'a Config, app: &'a App, database_id: &str) -> anyhow::Result<D1<'a>> {
+    async fn connect(
+        cfg: &'a Config,
+        store: TargetStore<'a>,
+        database_id: &str,
+    ) -> anyhow::Result<D1<'a>> {
         if !database_id_ok(database_id) {
             anyhow::bail!("invalid database");
         }
-        let proj = ensure_project(cfg, app).await?;
+        let proj = ensure_project(cfg, store.app).await?;
         Ok(D1 {
             cfg,
-            app,
+            store,
             database_id: database_id.to_string(),
             proj,
         })
     }
 
-    /// One `cello d1 execute` statement (or several) against the app's fleet.
+    /// One `cello d1 execute` statement (or several) against the target's fleet.
     /// Single place where tenant-DB SQL meets the shell: callers pass
     /// validated SQL only — never raw browser input.
     async fn exec(&self, sql: &str, json: bool) -> anyhow::Result<String> {
-        let bucket = self.app.fleet_bucket.clone();
+        let bucket = self.store.bucket();
         let mut args = vec!["d1", "execute", self.database_id.as_str(), "--command", sql];
         if json {
             args.push("--json");
         }
-        args.extend(["--bucket", bucket.as_str()]);
+        args.extend(["--bucket", bucket]);
         let out = self.cello(&args, None).await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
@@ -648,7 +653,7 @@ impl<'a> D1<'a> {
         &self,
         stmts: &[String],
     ) -> anyhow::Result<Vec<Vec<serde_json::Map<String, Value>>>> {
-        let bucket = self.app.fleet_bucket.clone();
+        let bucket = self.store.bucket();
         let args = [
             "d1",
             "execute",
@@ -656,7 +661,7 @@ impl<'a> D1<'a> {
             "--batch",
             "--json",
             "--bucket",
-            bucket.as_str(),
+            bucket,
         ];
         let out = self
             .cello(&args, Some(build_batch_input(stmts).as_bytes()))
@@ -668,7 +673,7 @@ impl<'a> D1<'a> {
     /// message. The argv names the bucket and the generated SQL, and stderr
     /// can carry paths: both go to the runner log only, never to the client.
     async fn cello(&self, args: &[&str], stdin: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
-        let scope_key = crate::host::credentials::Scope::app(self.app).key();
+        let scope_key = self.store.scope().key();
         let env_owned = s3::cello_cli_env(self.cfg, &scope_key);
         let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let timeout = Duration::from_secs(30);
@@ -704,7 +709,7 @@ impl<'a> D1<'a> {
         );
         bail!(
             "{}",
-            scrub_bucket(cello_failure(&stderr), &self.app.fleet_bucket)
+            scrub_bucket(cello_failure(&stderr), self.store.bucket())
         )
     }
 }
@@ -1011,8 +1016,12 @@ async fn load_schema(d1: &D1<'_>, table: &str) -> anyhow::Result<D1TableSchemaRa
 // ---------------------------------------------------------------------------
 
 /// Tables plus row counts, one count statement per table in one batch.
-pub async fn d1_tables(cfg: &Config, app: &App, database_id: &str) -> anyhow::Result<D1Tables> {
-    let d1 = D1::connect(cfg, app, database_id).await?;
+pub async fn d1_tables(
+    cfg: &Config,
+    store: TargetStore<'_>,
+    database_id: &str,
+) -> anyhow::Result<D1Tables> {
+    let d1 = D1::connect(cfg, store, database_id).await?;
     // A declared database whose cell has never been opened has no tables
     // yet, and Cello says so as `no db for <scope>`. That is the same empty
     // view as a created-but-empty database, not a failed listing.
@@ -1045,14 +1054,14 @@ pub async fn d1_tables(cfg: &Config, app: &App, database_id: &str) -> anyhow::Re
 /// One table's schema (the caller adds caps/locked/redacted/rowAction).
 pub async fn d1_schema(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     database_id: &str,
     table: &str,
 ) -> anyhow::Result<D1TableSchemaRaw> {
     if !visible_table(table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, app, database_id).await?;
+    let d1 = D1::connect(cfg, store, database_id).await?;
     load_schema(&d1, table).await
 }
 
@@ -1064,10 +1073,10 @@ pub async fn d1_schema(
 /// statement: both the table and the column are fixed.
 pub async fn d1_migration_names(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     database_id: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let d1 = D1::connect(cfg, app, database_id).await?;
+    let d1 = D1::connect(cfg, store, database_id).await?;
     let out = match d1
         .exec("SELECT name FROM d1_migrations ORDER BY name", true)
         .await
@@ -1096,14 +1105,14 @@ fn missing_table(error: &anyhow::Error) -> bool {
 /// One server-side page of rows plus the total under the same filters/search.
 pub async fn d1_rows(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     database_id: &str,
     query: &D1RowsQuery,
 ) -> anyhow::Result<D1Rows> {
     if !visible_table(&query.table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, app, database_id).await?;
+    let d1 = D1::connect(cfg, store, database_id).await?;
     let schema = load_table(&d1, &query.table).await?;
     let redacted: BTreeSet<String> = BTreeSet::new();
     let page_size = query.page_size.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE);
@@ -1148,7 +1157,7 @@ pub async fn d1_rows(
 /// Curated single-statement write (insert/update/delete).
 pub async fn d1_write(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     database_id: &str,
     op: &str,
     table: &str,
@@ -1158,7 +1167,7 @@ pub async fn d1_write(
     if !visible_table(table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, app, database_id).await?;
+    let d1 = D1::connect(cfg, store, database_id).await?;
     let schema = load_table(&d1, table).await?;
     let sql = match op {
         "insert" => build_insert(&schema, values)?,
@@ -1173,7 +1182,7 @@ pub async fn d1_write(
 /// Delete 1..100 rows by key. One exec = one transaction: all-or-nothing.
 pub async fn d1_delete_rows(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     database_id: &str,
     table: &str,
     keys: &[BTreeMap<String, Option<String>>],
@@ -1181,7 +1190,7 @@ pub async fn d1_delete_rows(
     if !visible_table(table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, app, database_id).await?;
+    let d1 = D1::connect(cfg, store, database_id).await?;
     let schema = load_table(&d1, table).await?;
     let sql = build_delete_keys(&schema, keys)?;
     let out = d1.exec(&sql, true).await?;
@@ -1274,12 +1283,12 @@ pub fn wrap_limited(sql: &str, limit: usize) -> Option<String> {
 /// [`RAW_QUERY_MAX_BYTES`].
 pub async fn d1_query_raw(
     cfg: &Config,
-    app: &App,
+    store: TargetStore<'_>,
     database_id: &str,
     sql: &str,
     max_rows: usize,
 ) -> anyhow::Result<RawQueryResult> {
-    let d1 = D1::connect(cfg, app, database_id).await?;
+    let d1 = D1::connect(cfg, store, database_id).await?;
     let limit = max_rows.clamp(1, RAW_QUERY_MAX_ROWS);
     let exec_sql;
     let sql = match wrap_limited(sql, limit) {
