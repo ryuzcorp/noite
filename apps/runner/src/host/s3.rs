@@ -8,6 +8,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use instant_xml::FromXml;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 use crate::config::Config;
@@ -1251,6 +1252,227 @@ pub async fn s3_rm_dir_except(
     s3_delete_keys(cfg, bucket, &victims).await
 }
 
+/// The store's S3 XML namespace, matching rusty-s3's own derives.
+const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+/// One version (or delete marker) listed under a prefix: the key plus the
+/// version id a versioned delete must name to remove it for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct S3Version {
+    pub(crate) key: String,
+    pub(crate) version_id: String,
+}
+
+/// The `Version`/`DeleteMarker` entries of one `ListVersionsResult` page.
+#[derive(instant_xml::FromXml)]
+#[xml(rename = "Version", ns(S3_XMLNS))]
+struct VersionEntry {
+    #[xml(rename = "Key")]
+    key: String,
+    #[xml(rename = "VersionId")]
+    version_id: String,
+}
+
+/// One `ListObjectVersions` page: live versions plus delete markers. Only
+/// the entries and no pagination state are kept — every wipe pass re-lists
+/// from the start and deletes what it sees, so a pass always makes progress
+/// and a retry never re-walks anything (same shape as [`rm_prefix_loop`]).
+#[derive(instant_xml::FromXml)]
+#[xml(rename = "ListVersionsResult", ns(S3_XMLNS))]
+struct VersionsResponse {
+    #[xml(rename = "Version")]
+    versions: Vec<VersionEntry>,
+    #[xml(rename = "DeleteMarker")]
+    markers: Vec<VersionEntry>,
+}
+
+/// Percent-encode one query value (RFC 3986 unreserved set): the versions
+/// list is header-signed, so the canonical query string and the request URL
+/// must carry byte-identical encoding.
+fn encode_qs_value(value: &str) -> String {
+    const UNRESERVED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if UNRESERVED.contains(byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// One `ListObjectVersions` page (up to 1000 entries) under `prefix`: every
+/// live version plus every delete marker. Markers are the residue an
+/// unversioned `DeleteObjects` leaves on the bundled store: versioning is
+/// suspended there, yet each deleted key keeps a null-version marker (and
+/// its `xl.meta`) on disk while `ListObjectsV2` already reads empty — so a
+/// wipe that only deletes keys reports success over a dirty prefix. The
+/// marker breakup is invisible to reads (GET 404s, lists stay empty) but
+/// leaks disk per preview lifecycle, and only a versioned delete clears it.
+///
+/// A store without versions support (a 4xx on `?versions`, e.g.
+/// `NotImplemented`) answers `Ok(vec![])`: the key list stays the
+/// authority there, exactly like before. Transport and 5xx failures retry
+/// like every other listing; a persistent failure also degrades to empty
+/// (with a warning) instead of failing a wipe the key list proves clean.
+async fn list_versions_page(
+    cfg: &Config,
+    bucket_name: &str,
+    prefix: &str,
+) -> Result<Vec<S3Version>, S3Fail> {
+    let now = chrono::Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let canonical_qs = format!("max-keys=1000&prefix={}&versions=", encode_qs_value(prefix));
+    let endpoint: reqwest::Url = cfg
+        .s3_endpoint
+        .parse()
+        .map_err(|_| S3Fail::Final(anyhow::anyhow!("S3_ENDPOINT is not a URL")))?;
+    let host = endpoint
+        .host_str()
+        .ok_or_else(|| S3Fail::Final(anyhow::anyhow!("S3_ENDPOINT has no host")))?;
+    let host_header = match endpoint.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    // Empty-body SHA-256, matching the bucket-config PUTs.
+    let payload_hash =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string();
+    let canonical_headers =
+        format!("host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let auth = sigv4_authorization(
+        "GET",
+        &format!("/{}", cfg.s3_bucket),
+        &canonical_qs,
+        &canonical_headers,
+        "host;x-amz-content-sha256;x-amz-date",
+        &amz_date,
+        &date_stamp,
+        &cfg.aws_region,
+        "s3",
+        &payload_hash,
+        &cfg.aws_access_key_id,
+        &cfg.aws_secret_access_key,
+    );
+    let url = format!(
+        "{}/{}?{}",
+        cfg.s3_endpoint.trim_end_matches('/'),
+        bucket_name,
+        canonical_qs
+    );
+    let resp = http_client()
+        .get(url)
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", payload_hash)
+        .header("Authorization", auth)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| {
+            S3Fail::Retryable(anyhow::anyhow!(
+                "s3 list-versions {prefix} transport: {e:#}"
+            ))
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = bounded_text_or_empty(resp, Duration::from_secs(20)).await;
+        // No versions support, no versions residue: a store that cannot
+        // list versions cannot report any, so the key list stays the
+        // authority instead of failing a provably clean wipe.
+        if status.is_client_error() {
+            tracing::warn!(prefix, status = %status.as_u16(), "s3 list-versions unsupported; trusting the key list");
+            return Ok(Vec::new());
+        }
+        return Err(classify_status("list-versions", prefix, status, &body));
+    }
+    let text = bounded_text(resp, Duration::from_secs(20), "s3 versions body")
+        .await
+        .map_err(S3Fail::Final)?;
+    let parsed: VersionsResponse = instant_xml::from_str(&text)
+        .map_err(|e| S3Fail::Final(anyhow::anyhow!("s3 versions XML parse: {e:#}")))?;
+    let mut out = Vec::with_capacity(parsed.versions.len() + parsed.markers.len());
+    out.extend(parsed.versions.into_iter().map(|e| S3Version {
+        key: e.key,
+        version_id: e.version_id,
+    }));
+    out.extend(parsed.markers.into_iter().map(|e| S3Version {
+        key: e.key,
+        version_id: e.version_id,
+    }));
+    super::stats::count_s3("list", 0, 0);
+    Ok(out)
+}
+
+/// One versioned `DeleteObjects` POST for a single ≤1000-entry chunk: every
+/// entry names its version id, so the store removes the version (or marker)
+/// itself instead of layering another marker over it. A 200 with per-key
+/// `Error` entries is a failure, like the unversioned chunk delete.
+async fn s3_delete_versioned_chunk(
+    handle: &rusty_s3::Bucket,
+    creds: &rusty_s3::Credentials,
+    bucket_name: &str,
+    chunk: Vec<S3Version>,
+) -> anyhow::Result<()> {
+    use rusty_s3::actions::{DeleteObjectsResponse, ObjectIdentifier};
+    let ids: Vec<ObjectIdentifier> = chunk
+        .into_iter()
+        .map(|v| ObjectIdentifier {
+            key: v.key,
+            version_id: Some(v.version_id),
+        })
+        .collect();
+    let action = handle.delete_objects(Some(creds), ids.iter());
+    let url = action.sign(Duration::from_secs(300));
+    let (body, md5) = action.body_with_md5();
+    let resp = http_client()
+        .post(url)
+        .header("Content-MD5", md5)
+        .body(body)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .context("s3 DeleteObjects")?;
+    if !resp.status().is_success() {
+        return Err(s3_err(
+            "delete-versions",
+            bucket_name,
+            resp,
+            Duration::from_secs(60),
+        )
+        .await);
+    }
+    let text = bounded_text(resp, Duration::from_secs(60), "s3 DeleteObjects body").await?;
+    let parsed =
+        DeleteObjectsResponse::parse(&text).with_context(|| "s3 DeleteObjects XML parse")?;
+    if let Some(first) = parsed.errors.first() {
+        anyhow::bail!(
+            "s3 delete-versions {bucket_name} failed: {} {}",
+            first.code,
+            first.message
+        );
+    }
+    Ok(())
+}
+
+/// Versioned delete of every listed version/marker (chunked ≤1000). Empty
+/// input is a no-op, like the unversioned batch delete.
+async fn s3_delete_versioned(
+    cfg: &Config,
+    bucket_name: &str,
+    versions: &[S3Version],
+) -> anyhow::Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    super::stats::count_s3("delete", 0, 0);
+    let (handle, creds) = s3_bucket(cfg, bucket_name)?;
+    for chunk in versions.chunks(1000) {
+        s3_delete_versioned_chunk(&handle, &creds, bucket_name, chunk.to_vec()).await?;
+    }
+    Ok(())
+}
+
 /// The smallest gap between two batches of a **background** wipe. A
 /// `DeleteObjects` is the heaviest request this process sends; back-to-back
 /// batches kept a bundled RustFS busy enough on a 2 GB host that a tenant
@@ -1276,17 +1498,9 @@ const WIPE_BATCH_KEYS: usize = 250;
 struct WipePace;
 
 impl WipePace {
-    /// Run one background-wipe batch under the process-wide pace. `false`:
-    /// `stop` was asked while this batch waited for the pace, so it was not
-    /// sent — a create that wants the slug must not queue behind unrelated
-    /// wipes, and a stopped wipe must not add one more batch.
-    async fn run_batch(
-        &self,
-        cfg: &Config,
-        bucket: &str,
-        keys: &[String],
-        stop: &(dyn Fn() -> bool + Send + Sync),
-    ) -> anyhow::Result<bool> {
+    /// Wait out the process-wide gap between background-wipe batches.
+    /// `false`: `stop` was asked while waiting, so the batch was not sent.
+    async fn wait_pace(stop: &(dyn Fn() -> bool + Send + Sync)) -> bool {
         static PACE: std::sync::LazyLock<tokio::sync::Mutex<Option<tokio::time::Instant>>> =
             std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
         let mut last = PACE.lock().await;
@@ -1298,7 +1512,7 @@ impl WipePace {
                 let deadline = tokio::time::Instant::now() + (WIPE_BATCH_GAP - elapsed);
                 loop {
                     if stop() {
-                        return Ok(false);
+                        return false;
                     }
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
@@ -1311,12 +1525,45 @@ impl WipePace {
         // Checked *after* the wait and immediately before sending: the pause
         // is exactly where a create's stop arrives.
         if stop() {
-            return Ok(false);
+            return false;
         }
         *last = Some(tokio::time::Instant::now());
         // Held across the request: releasing it first would let N wipes send
         // their batches concurrently, which is the load this exists to cap.
+        true
+    }
+
+    /// Run one background-wipe batch under the process-wide pace. `false`:
+    /// `stop` was asked while this batch waited for the pace, so it was not
+    /// sent — a create that wants the slug must not queue behind unrelated
+    /// wipes, and a stopped wipe must not add one more batch.
+    async fn run_batch(
+        &self,
+        cfg: &Config,
+        bucket: &str,
+        keys: &[String],
+        stop: &(dyn Fn() -> bool + Send + Sync),
+    ) -> anyhow::Result<bool> {
+        if !Self::wait_pace(stop).await {
+            return Ok(false);
+        }
         s3_delete_keys(cfg, bucket, keys).await?;
+        Ok(true)
+    }
+
+    /// The versioned twin of [`WipePace::run_batch`]: one paced batch of
+    /// version-id deletes (markers included), same stop semantics.
+    async fn run_batch_versioned(
+        &self,
+        cfg: &Config,
+        bucket: &str,
+        versions: &[S3Version],
+        stop: &(dyn Fn() -> bool + Send + Sync),
+    ) -> anyhow::Result<bool> {
+        if !Self::wait_pace(stop).await {
+            return Ok(false);
+        }
+        s3_delete_versioned(cfg, bucket, versions).await?;
         Ok(true)
     }
 }
@@ -1330,20 +1577,27 @@ pub async fn s3_rm_prefix(cfg: &Config, bucket: &str, prefix: &str) -> anyhow::R
     Ok(())
 }
 
-/// Empty `prefix`, then prove it: re-list and retry while keys remain, so a
-/// write that lands mid-wipe (a dying fleet flushing on its way out) is
-/// caught by the next pass instead of surviving silently. Bounded: after the
-/// retries residue bails with the remaining keys, failing the caller closed
-/// (the row stays, the next delete retries) instead of reporting a clean
-/// wipe over a dirty prefix.
+/// Empty `prefix`, then prove it: re-list keys **and versions** and retry
+/// while either remains, so a write that lands mid-wipe (a dying fleet
+/// flushing on its way out) is caught by the next pass instead of surviving
+/// silently. Bounded: after the retries residue bails naming what remains,
+/// failing the caller closed (the row stays, the next delete retries)
+/// instead of reporting a clean wipe over a dirty prefix.
+///
+/// The versions half matters on the bundled store: its suspended versioning
+/// still records a null delete marker (plus the on-disk remnant) for every
+/// key an unversioned delete removes. The key list reads empty past that
+/// point, so only the versions list proves the prefix truly empty.
 pub async fn s3_rm_prefix_verified(cfg: &Config, bucket: &str, prefix: &str) -> anyhow::Result<()> {
     rm_prefix_loop(cfg, bucket, prefix, &|| false, None).await?;
+    let mut warned = false;
     for _ in 0..3 {
         let (objects, _, _) = with_s3_retry("list", prefix, || {
             list_page(cfg, bucket, prefix, None, None)
         })
         .await?;
-        if objects.is_empty() {
+        let versions = list_versions_lenient(cfg, bucket, prefix, &mut warned).await;
+        if objects.is_empty() && versions.is_empty() {
             return Ok(());
         }
         rm_prefix_loop(cfg, bucket, prefix, &|| false, None).await?;
@@ -1353,15 +1607,47 @@ pub async fn s3_rm_prefix_verified(cfg: &Config, bucket: &str, prefix: &str) -> 
         list_page(cfg, bucket, prefix, None, None)
     })
     .await?;
-    if objects.is_empty() {
+    let versions = list_versions_lenient(cfg, bucket, prefix, &mut warned).await;
+    if objects.is_empty() && versions.is_empty() {
         return Ok(());
     }
     let sample: Vec<&str> = objects.iter().take(5).map(|o| o.key.as_str()).collect();
+    let version_sample: Vec<String> = versions
+        .iter()
+        .take(5)
+        .map(|v| format!("{}#{}", v.key.as_str(), v.version_id.as_str()))
+        .collect();
     anyhow::bail!(
-        "s3 clear prefix {prefix} incomplete after retries: {} object(s) remain (e.g. {})",
+        "s3 clear prefix {prefix} incomplete after retries: {} object(s) and {} version(s) remain (e.g. {}; versions e.g. {})",
         objects.len(),
-        sample.join(", ")
+        versions.len(),
+        sample.join(", "),
+        version_sample.join(", ")
     );
+}
+
+/// List one versions page, degrading to empty (once warned) when the store
+/// cannot list versions: the key list stays the authority there.
+async fn list_versions_lenient(
+    cfg: &Config,
+    bucket: &str,
+    prefix: &str,
+    warned: &mut bool,
+) -> Vec<S3Version> {
+    match with_s3_retry("list-versions", prefix, || {
+        list_versions_page(cfg, bucket, prefix)
+    })
+    .await
+    {
+        Ok(versions) => versions,
+        Err(e) => {
+            if !*warned {
+                *warned = true;
+                tracing::warn!(prefix, error = %format!("{e:#}"), "s3 list-versions failed; trusting the key list");
+            }
+            Vec::new()
+        }
+    }
 }
 
 /// [`s3_rm_prefix`] for a **background** purge: paced (see
@@ -1391,6 +1677,7 @@ async fn rm_prefix_loop(
     stop: &(dyn Fn() -> bool + Send + Sync),
     pace: Option<WipePace>,
 ) -> anyhow::Result<bool> {
+    let mut warned = false;
     loop {
         if stop() {
             return Ok(false);
@@ -1399,14 +1686,15 @@ async fn rm_prefix_loop(
             list_page(cfg, bucket, prefix, None, None)
         })
         .await?;
-        if page.0.is_empty() {
+        let versions = list_versions_lenient(cfg, bucket, prefix, &mut warned).await;
+        if page.0.is_empty() && versions.is_empty() {
             return Ok(true);
         }
-        let keys: Vec<String> = page.0.into_iter().map(|o| o.key).collect();
         let batch = match &pace {
             Some(_) => WIPE_BATCH_KEYS,
             None => 1000,
         };
+        let keys: Vec<String> = page.0.into_iter().map(|o| o.key).collect();
         for chunk in keys.chunks(batch) {
             if stop() {
                 return Ok(false);
@@ -1418,6 +1706,22 @@ async fn rm_prefix_loop(
                     }
                 }
                 None => s3_delete_keys(cfg, bucket, chunk).await?,
+            }
+        }
+        // Markers the unversioned deletes just layered (plus any a dying
+        // writer left): a key list alone reads empty past them, so the wipe
+        // is not done until these versioned deletes land too.
+        for chunk in versions.chunks(batch) {
+            if stop() {
+                return Ok(false);
+            }
+            match &pace {
+                Some(pace) => {
+                    if !pace.run_batch_versioned(cfg, bucket, chunk, stop).await? {
+                        return Ok(false);
+                    }
+                }
+                None => s3_delete_versioned(cfg, bucket, chunk).await?,
             }
         }
     }
@@ -1835,6 +2139,64 @@ mod tests {
                 .await
                 .expect("delivered body"),
             "<Error/>ok!"
+        );
+    }
+
+    /// The bundled store layers a null delete marker over every key an
+    /// unversioned delete removes (versioning suspended): the key list then
+    /// reads empty while the markers — and the on-disk remnants — keep the
+    /// prefix dirty. The wipe must delete versions too, or a disk-level
+    /// check still finds the "emptied" prefix full.
+    #[tokio::test]
+    async fn wipe_removes_version_markers_not_just_keys() {
+        let (endpoint, live, markers) = crate::testutil::spawn_versioned_s3_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.s3_endpoint = endpoint;
+        cfg.s3_bucket = "noite".into();
+        let prefix = "envs/wipetest/feat/";
+        for key in [
+            "cells/a.ltx",
+            "deploy/current.json",
+            "wake/waker.json",
+            "probe/cas-1",
+            "drain/token.json",
+        ] {
+            live.lock()
+                .unwrap()
+                .insert(format!("{prefix}{key}"), "body".into());
+        }
+        live.lock()
+            .unwrap()
+            .insert("envs/wipetest/other.json".into(), "body".into());
+        s3_rm_prefix_verified(&cfg, "noite", prefix)
+            .await
+            .expect("wipe");
+        // The key list the old verify trusted reads empty either way.
+        let (objects, _) = s3_list_raw(&cfg, "noite", prefix, None)
+            .await
+            .expect("relist");
+        assert!(objects.is_empty(), "keys remain: {}", objects.len());
+        // The markers the old wipe never touched must be gone too.
+        let versions = match list_versions_page(&cfg, "noite", prefix).await {
+            Ok(versions) => versions,
+            Err(_) => panic!("versions list failed"),
+        };
+        assert!(versions.is_empty(), "markers remain: {versions:?}");
+        assert!(
+            markers.lock().unwrap().is_empty(),
+            "stub disk keeps markers"
+        );
+        assert!(
+            live.lock()
+                .unwrap()
+                .keys()
+                .all(|key| !key.starts_with(prefix)),
+            "stub disk keeps objects"
+        );
+        assert_eq!(
+            live.lock().unwrap().get("envs/wipetest/other.json"),
+            Some(&"body".to_string()),
+            "the decoy outside the prefix survives"
         );
     }
 }

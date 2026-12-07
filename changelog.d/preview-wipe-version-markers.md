@@ -1,0 +1,3 @@
+### Fixed
+
+- Preview teardown now empties the `envs/<slug>/<label>/` prefix all the way down: the wipe deletes version markers as well as keys and the verified pass re-checks both listings before reporting success. The bundled store records a null delete marker (plus the on-disk remnant) for every key an unversioned delete removes even with versioning suspended, so the old key-only wipe reported success over a dirty prefix — the S3 list read empty while `?versions` and the disk still held every marker. A wipe that still finds residue after retries fails loudly naming the remaining keys and keeps the target row, so the next delete retries instead of dropping it silently.
