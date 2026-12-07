@@ -754,6 +754,7 @@ async fn resolve_worker(
     app_id: &str,
     payload: &DeployPayload,
 ) -> Result<StagedWorker, axum::response::Response> {
+    let bad = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
     // Workerless deploys (`type: static/spa`) carry no Worker modules: the
     // asset manifest alone finalizes. A Worker beside a static manifest is
     // refused (it has nowhere to run) rather than silently dropped.

@@ -222,6 +222,20 @@ impl Cancels {
             None => CancelOutcome::Missing,
         }
     }
+    /// Alias one run's token under a second key: the Void driver adopts the
+    /// target attempt, but the pipeline registers its token under its own
+    /// legacy row id, so a stop naming the attempt id must trip the same
+    /// token. No-op when nothing is registered under `from` (or both keys
+    /// already name the same run).
+    pub fn alias(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let token = self.guard_map().get(from).cloned();
+        if let Some(token) = token {
+            self.guard_map().insert(to.to_string(), token);
+        }
+    }
 }
 
 /// Releases a deploy's token when the run ends, however it ends (a panic
@@ -336,9 +350,26 @@ mod tests {
         assert!(!token.commit(), "a stopped run cannot commit afterwards");
         cancels.release("d1");
         assert_eq!(cancels.cancel("d1"), CancelOutcome::Missing);
-
         let committed = cancels.register("d2");
         assert!(committed.commit());
         assert_eq!(cancels.cancel("d2"), CancelOutcome::Committed);
+    }
+
+    /// The Void driver adopts the target attempt while the pipeline
+    /// registers under its legacy row id: aliasing lets a stop naming the
+    /// attempt id trip the run.
+    #[test]
+    fn an_alias_trips_the_same_run_under_both_ids() {
+        let cancels = Cancels::default();
+        let token = cancels.register("legacy-row");
+        cancels.alias("legacy-row", "attempt-id");
+        assert_eq!(cancels.cancel("attempt-id"), CancelOutcome::Signalled);
+        assert!(token.is_cancelled());
+        assert_eq!(cancels.cancel("legacy-row"), CancelOutcome::Signalled);
+        // Unknown source changes nothing; self-alias is a no-op.
+        cancels.alias("nope", "other");
+        assert_eq!(cancels.cancel("other"), CancelOutcome::Missing);
+        cancels.alias("legacy-row", "legacy-row");
+        assert_eq!(cancels.cancel("legacy-row"), CancelOutcome::Signalled);
     }
 }

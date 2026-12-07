@@ -121,8 +121,7 @@ fn is_workflow_settings(value: &Value) -> bool {
         "jurisdiction" => matches!(setting.as_str(), Some("eu" | "us" | "fedramp")),
         "default_retention" => setting.as_object().is_some_and(|retention| {
             retention.iter().all(|(name, duration)| {
-                (name == "error_retention" || name == "success_retention")
-                    && is_duration(duration)
+                (name == "error_retention" || name == "success_retention") && is_duration(duration)
             })
         }),
         "schedules" => setting.as_array().is_some_and(|schedules| {
@@ -130,9 +129,10 @@ fn is_workflow_settings(value: &Value) -> bool {
                 && schedules.iter().all(|schedule| {
                     schedule.as_object().is_some_and(|entry| {
                         entry.len() == 1
-                            && entry.get("cron").and_then(Value::as_str).is_some_and(|cron| {
-                                !cron.trim().is_empty() && cron.len() <= 256
-                            })
+                            && entry
+                                .get("cron")
+                                .and_then(Value::as_str)
+                                .is_some_and(|cron| !cron.trim().is_empty() && cron.len() <= 256)
                     })
                 })
         }),
@@ -251,7 +251,9 @@ pub fn validate_manifest(
             Some("void" | "spa" | "static" | "framework")
         )
     {
-        return Err(malformed("type must be one of void, spa, static, framework"));
+        return Err(malformed(
+            "type must be one of void, spa, static, framework",
+        ));
     }
 
     if obj.contains_key("storage") {
@@ -332,7 +334,10 @@ pub fn validate_manifest(
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
-        if let Some(browser) = bindings.and_then(|b| b.get("browser")).and_then(Value::as_str) {
+        if let Some(browser) = bindings
+            .and_then(|b| b.get("browser"))
+            .and_then(Value::as_str)
+        {
             names.insert(browser.to_string());
         }
         if let Some(vars) = obj.get("vars").and_then(Value::as_object) {
@@ -458,7 +463,8 @@ pub fn validate_manifest(
             .is_some_and(|v| !v.is_empty())
         {
             return Err(Refusal::Malformed(
-                "manifest declares `vars`, which need a Worker; static/spa deployments carry none".into(),
+                "manifest declares `vars`, which need a Worker; static/spa deployments carry none"
+                    .into(),
             ));
         }
         for key in ["d1", "kv", "r2", "hyperdrive"] {
@@ -1100,6 +1106,8 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         }
     }
 
+    let mut config = serde_json::Map::new();
+    config.insert("name".into(), Value::String(slug.to_string()));
     // Workerless deploys carry no Worker module: Cello serves the asset
     // target alone (`no_bundle` without `main` is refused, and
     // `run_worker_first` has no worker to run). SPA targets fall back to
@@ -1432,14 +1440,12 @@ mod tests {
             too_long.body()
         );
         // An empty settings object carries nothing: it deploys.
-        assert!(
-            validate_manifest(&workflow_manifest(json!([{
-                "bindingName": "WORKFLOW_REPORTS",
-                "className": "ReportWorkflow",
-                "settings": {},
-            }])))
-            .is_ok()
-        );
+        assert!(validate_manifest(&workflow_manifest(json!([{
+            "bindingName": "WORKFLOW_REPORTS",
+            "className": "ReportWorkflow",
+            "settings": {},
+        }])))
+        .is_ok());
     }
 
     #[test]

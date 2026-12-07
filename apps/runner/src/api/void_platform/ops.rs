@@ -1,8 +1,10 @@
 //! Deployments listing, cancel, rollback, and the deploy-gate stubs.
 //!
-//! Statuses are the target row's own words (`queued`…`serving`, `failed`);
-//! the active deployment rides alongside as `activeDeploymentId`, which is
-//! what `void project status` highlights.
+//! Statuses speak the stock CLI's words (`pending`, `uploading`,
+//! `migrating`, `prerendering`, `live`, `failed`, `canceled`): the cancel
+//! and rollback pickers only offer those, so the target row's own words are
+//! translated on the way out. The active deployment rides alongside as
+//! `activeDeploymentId`, which is what `void project status` highlights.
 
 use axum::{
     extract::{Extension, Path, State},
@@ -24,14 +26,23 @@ use crate::{
 
 use super::{err, projects::app_scoped, schema::apply_schema};
 
+/// The stock CLI's status words: its cancel picker only offers `pending`,
+/// `uploading`, `migrating` and `prerendering`, and its rollback picker only
+/// `live`. In-flight rows map onto the picker's words; a superseded
+/// deployment went live and its bundle stays reactivatable, so it reads
+/// `live` too (told apart by `activeDeploymentId`).
 fn status_word(status: TargetDeployStatus) -> &'static str {
     match status {
-        // The CLI's rollback picker only offers `retained` deployments with
-        // status `live` (excluding the active one): a superseded deployment
-        // went live and its bundle stays reactivatable, so it reads `live`
-        // too. The active one is told apart by `activeDeploymentId`.
+        TargetDeployStatus::Queued => "pending",
+        TargetDeployStatus::Building
+        | TargetDeployStatus::Checking
+        | TargetDeployStatus::Staging => "uploading",
+        TargetDeployStatus::Migrating => "migrating",
+        TargetDeployStatus::Activating => "prerendering",
         TargetDeployStatus::Serving | TargetDeployStatus::Superseded => "live",
-        other => other.as_str(),
+        TargetDeployStatus::Failed => "failed",
+        TargetDeployStatus::Cancelled => "canceled",
+        TargetDeployStatus::Stopped => "stopped",
     }
 }
 
@@ -177,10 +188,46 @@ fn deployment_status_from_str(s: &str) -> Option<TargetDeployStatus> {
         _ => return None,
     })
 }
+/// Why a cancel stops before the pipeline, in the stock CLI's refusal shape
+/// (`{error: "deployment already completed", status}` plus an explanatory
+/// `message`). Pure: the handler and the tests share this table, so a new
+/// state can never add a silent path.
+fn cancel_refusal(status: TargetDeployStatus) -> Option<(&'static str, String)> {
+    let message = match status {
+        // Still stoppable: the token trip plus the row write below.
+        TargetDeployStatus::Queued
+        | TargetDeployStatus::Building
+        | TargetDeployStatus::Checking
+        | TargetDeployStatus::Staging => return None,
+        // The D1 migrations already applied, and they only move forward:
+        // stopping now would leave the bundle half-migrated.
+        TargetDeployStatus::Migrating => {
+            "the deployment's migrations already applied (D1 moves forward only); \
+             wait for it to finish"
+        }
+        // The route flip already started: the new generation is about to
+        // serve, so only a fresh deploy (or a rollback) replaces it now.
+        TargetDeployStatus::Activating => {
+            "the deployment is already activating; wait for it to finish"
+        }
+        // Closed rows: nothing is left to stop.
+        TargetDeployStatus::Serving
+        | TargetDeployStatus::Superseded
+        | TargetDeployStatus::Failed
+        | TargetDeployStatus::Cancelled
+        | TargetDeployStatus::Stopped => "the deployment already finished",
+    };
+    Some((status_word(status), message.to_string()))
+}
 
-/// Cancel a deployment that has not started driving yet. Past `queued` the
-/// pipeline owns the attempt; refusing beats leaving a running deploy in a
-/// cancelled row that then activates anyway.
+/// Cancel an in-flight deployment. Up to and including staging the stop trips
+/// the pipeline's token (the run aborts before it activates) and closes the
+/// row as cancelled; past that the attempt owns its outcome and the stop is
+/// refused in the stock CLI's shape, so the CLI prints "already completed"
+/// instead of hanging a running deploy in a cancelled row that then
+/// activates anyway. The row write below is the activation backstop:
+/// `try_activate` requires `Activating`, and the pipeline's `step()` aborts
+/// on a closed row.
 pub async fn cancel_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -210,12 +257,29 @@ pub async fn cancel_handler(
             )
         }
     };
-    if row.status != TargetDeployStatus::Queued {
-        return err(
+    if let Some((word, message)) = cancel_refusal(row.status) {
+        return (
             StatusCode::CONFLICT,
-            "conflict",
-            "deployment already driving; wait for it to finish".into(),
-        );
+            Json(
+                json!({ "error": "deployment already completed", "status": word, "message": message }),
+            ),
+        )
+            .into_response();
+    }
+    // Past the point of no return the run owns the row: a committed
+    // activation is already routing, so the stop loses like the states
+    // above. A missing token means the run has not registered yet (a queued
+    // row the driver has not claimed) or already ended: the guarded row
+    // write below decides, not the registry.
+    if matches!(
+        crate::host::cancel::CANCELS.cancel(&row.id),
+        crate::host::cancel::CancelOutcome::Committed
+    ) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "deployment already completed", "status": status_word(row.status), "message": "the deployment is already activating; wait for it to finish" })),
+        )
+            .into_response();
     }
     match transition(
         &state.pool,
@@ -223,20 +287,30 @@ pub async fn cancel_handler(
         &row.id,
         row.generation,
         TargetDeployStatus::Cancelled,
-        None,
+        Some("Deployment was canceled"),
     )
     .await
     {
         Ok(TransitionOutcome::Applied) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "deploymentId": row.id, "status": "cancelled" })),
+            Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
         )
             .into_response(),
-        Ok(_) => err(
-            StatusCode::CONFLICT,
-            "conflict",
-            "deployment already driving; wait for it to finish".into(),
-        ),
+        // Lost the race with the pipeline (or a second stop): answer from
+        // the row, which is the newer truth.
+        Ok(_) => {
+            let current = get_deployment(&state.pool, &row.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| status_word(row.status))
+                .unwrap_or("canceled");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "deployment already completed", "status": current })),
+            )
+                .into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "void cancel failed");
             err(
@@ -386,14 +460,58 @@ pub async fn provision_database_handler(
 mod tests {
     use super::*;
 
+    /// Every row state speaks the stock CLI's word: the cancel picker only
+    /// offers `pending`/`uploading`/`migrating`/`prerendering`, the rollback
+    /// picker only `live`.
     #[test]
     fn status_words_match_cli_table() {
-        assert_eq!(status_word(TargetDeployStatus::Serving), "live");
-        // Superseded bundles stay rollback-eligible: the CLI only offers
-        // retained `live` deployments, so they read `live` too.
-        assert_eq!(status_word(TargetDeployStatus::Superseded), "live");
-        assert_eq!(status_word(TargetDeployStatus::Queued), "queued");
-        assert_eq!(status_word(TargetDeployStatus::Failed), "failed");
+        for (status, word) in [
+            (TargetDeployStatus::Queued, "pending"),
+            (TargetDeployStatus::Building, "uploading"),
+            (TargetDeployStatus::Checking, "uploading"),
+            (TargetDeployStatus::Staging, "uploading"),
+            (TargetDeployStatus::Migrating, "migrating"),
+            (TargetDeployStatus::Activating, "prerendering"),
+            (TargetDeployStatus::Serving, "live"),
+            // Superseded bundles stay rollback-eligible: the CLI only offers
+            // retained `live` deployments, so they read `live` too.
+            (TargetDeployStatus::Superseded, "live"),
+            (TargetDeployStatus::Failed, "failed"),
+            (TargetDeployStatus::Cancelled, "canceled"),
+            (TargetDeployStatus::Stopped, "stopped"),
+        ] {
+            assert_eq!(status_word(status), word, "{status:?}");
+        }
+    }
+
+    /// The stoppable set and the refusal set partition the states: up to and
+    /// including staging the stop trips the pipeline, past that (or once
+    /// closed) it answers the CLI's `already completed` shape with the
+    /// picker's word.
+    #[test]
+    fn cancel_refusals_cover_every_state() {
+        for status in [
+            TargetDeployStatus::Queued,
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+        ] {
+            assert!(cancel_refusal(status).is_none(), "{status:?} stops");
+        }
+        for (status, word) in [
+            (TargetDeployStatus::Migrating, "migrating"),
+            (TargetDeployStatus::Activating, "prerendering"),
+            (TargetDeployStatus::Serving, "live"),
+            (TargetDeployStatus::Superseded, "live"),
+            (TargetDeployStatus::Failed, "failed"),
+            (TargetDeployStatus::Cancelled, "canceled"),
+            (TargetDeployStatus::Stopped, "stopped"),
+        ] {
+            let (refused_word, message) =
+                cancel_refusal(status).unwrap_or_else(|| panic!("{status:?} refuses"));
+            assert_eq!(refused_word, word, "{status:?}");
+            assert!(!message.is_empty(), "{status:?}");
+        }
     }
 
     #[test]

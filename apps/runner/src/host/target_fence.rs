@@ -232,6 +232,14 @@ pub async fn activate_for_route(pool: &SqlitePool, fence: &TargetFence) -> sqlx:
 /// Close this run's attempt row after a failure. Best-effort: a fence write
 /// must never mask the pipeline error it reports.
 pub async fn fail(pool: &SqlitePool, fence: &TargetFence, cancelled: bool, detail: &str) {
+    // A stop already closed this row: the endpoint wrote "Deployment was
+    // canceled" as its story, and a later pipeline failure must not rewrite
+    // it to failed (the row is the operator's receipt).
+    if let Ok(Some(row)) = get_deployment(pool, &fence.deployment_id).await {
+        if row.status == TargetDeployStatus::Cancelled {
+            return;
+        }
+    }
     let next = if cancelled {
         TargetDeployStatus::Cancelled
     } else {

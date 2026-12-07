@@ -1491,6 +1491,20 @@ async fn run_pipeline(
     let _release = deploy_id
         .as_deref()
         .map(|id| crate::host::cancel::CANCELS.guard(id));
+    // An adopted run drives the target attempt, but the token above is filed
+    // under the pipeline's own legacy row id: alias it under the attempt id
+    // so a Void stop naming the attempt trips the same run (and releases
+    // with it — each guard only frees its own token).
+    let _release_attempt = match &enter {
+        EnterMode::Adopted(fence) => match (&deploy_id, &cancel) {
+            (Some(id), Some(_)) => {
+                crate::host::cancel::CANCELS.alias(id, &fence.deployment_id);
+                Some(crate::host::cancel::CANCELS.guard(&fence.deployment_id))
+            }
+            _ => None,
+        },
+        EnterMode::Auto => None,
+    };
     progress.id = deploy_id.clone();
     progress.cancel = cancel.clone();
     let run = run_entered(

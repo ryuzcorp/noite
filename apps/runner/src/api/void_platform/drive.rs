@@ -167,7 +167,9 @@ pub async fn drive_upload(
     {
         return Err((
             StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({ "error": "deploy in progress", "deployment": active.id })),
+            axum::Json(
+                serde_json::json!({ "error": "deploy in progress", "deployment": active.id }),
+            ),
         )
             .into_response());
     }
