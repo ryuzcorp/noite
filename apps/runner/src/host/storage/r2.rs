@@ -450,6 +450,9 @@ pub struct R2Stream {
     pub content_type: Option<String>,
     pub size: u64,
     pub stream: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
+    /// The backend child's pid (its process group id): a watchdog can kill
+    /// the group when the stream is never polled again.
+    pub pid: Option<u32>,
 }
 
 /// Stream one object's bytes (refusing past `cap`): the head decides the
@@ -499,6 +502,7 @@ pub async fn r2_get_stream_with_idle(
         .map(|(key, value)| (*key, value.as_str()))
         .collect();
     let mut child = exec::RawChildStream::spawn(&cfg.cello_bin, &refs, None, &env)?;
+    let slot_pid = child.pid();
     // Verdict window: past 1 KiB without EOF the key exists (absence
     // prints only the tiny verdict, then EOF), so large bodies stream on
     // the first chunk while small ones buffer whole. The window has the
@@ -591,6 +595,7 @@ pub async fn r2_get_stream_with_idle(
         content_type: head.content_type,
         size: head.size,
         stream: Box::pin(rest),
+        pid: slot_pid,
     })
 }
 

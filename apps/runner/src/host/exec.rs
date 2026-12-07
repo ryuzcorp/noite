@@ -875,6 +875,11 @@ impl RawChildStream {
             pid,
         })
     }
+    /// The child's pid: the process group id a watchdog can kill when the
+    /// stream that owns the child is never polled again.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
 
     /// One read of up to `max` bytes (`None` on EOF). A single syscall read
     /// per call: short chunks stream out promptly instead of waiting to
