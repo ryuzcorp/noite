@@ -129,10 +129,58 @@ pub fn find_flat_preview<'a>(
     }
     None
 }
+/// Whether a computed flat preview hostname is already taken by a tenant
+/// slug host or a verified custom domain. Tenants win every host collision
+/// on the edge, so a preview whose flat host is taken would bounce its grant
+/// token at a tenant-owned host: the preview create is refused instead, and
+/// the resolvers below skip such hosts (matching the edge).
+pub async fn flat_host_shadowed(
+    pool: &sqlx::SqlitePool,
+    bases: &[String],
+    host: &str,
+) -> sqlx::Result<bool> {
+    let bare = host
+        .split_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim()
+        .trim_end_matches('.')
+        .to_lowercase();
+    if bare.is_empty() {
+        return Ok(false);
+    }
+    if crate::db::verified_domain_owner(pool, &bare)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    for base in bases {
+        let base = base.trim().trim_matches('.').to_lowercase();
+        if base.is_empty() {
+            continue;
+        }
+        let Some(label) = bare.strip_suffix(base.as_str()) else {
+            continue;
+        };
+        let Some(label) = label.strip_suffix('.') else {
+            continue;
+        };
+        if label.is_empty() || label.contains('.') {
+            continue;
+        }
+        if crate::db::get_app_by_slug(pool, label).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// Resolve a request host to its environment route: the legacy two-level
 /// host (`<label>.<slug>.<base>`) first, then the flat single-label hostname
 /// by exact lookup. `None` when no environment owns the host — whether the
-/// shape is unknown or the label simply names nothing.
+/// shape is unknown, the label simply names nothing, or the flat host lost
+/// to a tenant slug host or a verified custom domain (the edge serves the
+/// tenant there, so the resolver must not hand it to the preview).
 pub async fn resolve_environment_route(
     pool: &sqlx::SqlitePool,
     bases: &[String],
@@ -140,11 +188,21 @@ pub async fn resolve_environment_route(
 ) -> Option<db::EnvironmentRoute> {
     if let Some((slug, label)) = super::edge::parse_env_host(host, bases) {
         if let Ok(Some(route)) = db::environment_route(pool, &slug, &label).await {
+            // A legacy host spelling a verified custom domain belongs to
+            // that domain's app on the edge (same fail-closed skip).
+            if flat_host_shadowed(pool, bases, host).await.unwrap_or(true) {
+                return None;
+            }
             return Some(route);
         }
     }
     if let Ok(envs) = db::list_environment_routes(pool).await {
         if let Some((route, _)) = find_flat_preview(&envs, host, bases) {
+            // A shadowed flat host belongs to a tenant or custom domain: a
+            // database error skips the route (fail closed, like the edge).
+            if flat_host_shadowed(pool, bases, host).await.unwrap_or(true) {
+                return None;
+            }
             return Some(route.clone());
         }
     }
@@ -197,6 +255,16 @@ async fn preview_auth(
         }
     }
     if !ok {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The matched host must still belong to the preview: a flat host taken
+    // by a tenant slug host or a verified custom domain serves the tenant
+    // on the edge, so bouncing the grant there would hand a preview token
+    // to a tenant-owned host. A database error refuses the bounce.
+    if flat_host_shadowed(&state.pool, &bases, &host)
+        .await
+        .unwrap_or(true)
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     let scheme = if is_localhost_domain(&cfg.base_domain) {

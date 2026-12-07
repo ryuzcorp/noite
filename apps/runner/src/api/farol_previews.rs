@@ -335,6 +335,31 @@ pub async fn create_preview(
         // than "no such branch".
         crate::service::environments::check_caps(state, &app.id).await?;
     }
+    if existing.is_none() {
+        // A flat hostname taken by a tenant slug host or a verified custom
+        // domain serves the tenant on the edge — the preview row would keep
+        // the host but lose it, and a grant bounce could land on the tenant.
+        // Refuse before any row exists (re-creating an existing preview
+        // stays idempotent: the collision postdates the row there, and the
+        // resolvers already skip the lost host).
+        for base in state.config.tenant_bases() {
+            let flat = crate::host::preview_auth::flat_preview_hostname(
+                &app.slug,
+                &app.id,
+                &source_ref,
+                &base,
+            );
+            let taken =
+                crate::host::preview_auth::flat_host_shadowed(&state.pool, &state.config.tenant_bases(), &flat)
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            if taken {
+                return Err(ApiError::conflict(format!(
+                    "preview hostname {flat} is taken by an existing site (app slug or custom domain); rename the app or remove the domain first"
+                )));
+            }
+        }
+    }
     // Native-git tip, manifest-exact: the ref must exist before any row does.
     // A ref nobody pushed is a 404, never an invented SHA.
     let bare = crate::host::forge::read_mirror(state, &app.slug)

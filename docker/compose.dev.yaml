@@ -38,6 +38,9 @@ services:
       RUST_LOG: ${RUST_LOG:-noite_runner=debug,tower_http=info}
       # Dev stacks never report (SPEC, telemetry).
       NOITE_TELEMETRY: "0"
+      # The dev dashboard (vite on :5731) is a trusted origin by default, so
+      # it works without manual env.
+      NOITE_DASHBOARD_ORIGINS: ${NOITE_DASHBOARD_ORIGINS:-http://localhost:5731}
       # Where dev.sh publishes the compiled controller bundle (`dev-sandbox.sh`
       # owns the path and keeps it a symlink to the current build). Same path
       # the release image bakes, so dev deploys read exactly what prod does.

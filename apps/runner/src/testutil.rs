@@ -48,6 +48,21 @@ pub async fn spawn_s3_stub() -> String {
     spawn_s3_stub_recording().await.0
 }
 
+/// Whether the request line carries a `?versions` (ListObjectVersions)
+/// operation: test stubs answer it with an empty `ListVersionsResult`, like
+/// a store with no versions under the prefix — never with a key listing.
+fn stub_query_has_versions(request_line: &str) -> bool {
+    let Some(query) = request_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split_once('?').map(|(_, query)| query))
+    else {
+        return false;
+    };
+    query
+        .split('&')
+        .any(|pair| pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versions")
+}
 /// [`spawn_s3_stub`] plus the request lines it saw (`GET /noite?list-type=2…`),
 /// so a test can prove which prefix a purge walked.
 pub async fn spawn_s3_stub_recording() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -99,7 +114,14 @@ pub async fn spawn_s3_stub_recording() -> (String, std::sync::Arc<std::sync::Mut
                         .unwrap_or_else(|p| p.into_inner())
                         .push(request_line.clone());
                 }
-                let body = if is_object_op(&buf).unwrap_or(false) {
+                let body = if stub_query_has_versions(&request_line) {
+                    concat!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                        "<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                        "<Name>noite</Name><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>",
+                        "</ListVersionsResult>"
+                    )
+                } else if is_object_op(&buf).unwrap_or(false) {
                     if is_read(&buf) {
                         concat!(
                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
@@ -234,7 +256,19 @@ pub async fn spawn_stateful_s3_stub() -> (
                     .unwrap_or(request.len());
                 let body = text.get(body_start..).unwrap_or("").to_string();
                 let is_list = query_param(query, "list-type").as_deref() == Some("2");
-                let (status, body) = if is_list {
+                let is_versions = query.split('&').any(|pair| {
+                    pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versions"
+                });
+                let (status, body) = if is_versions {
+                    (
+                        "200 OK",
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                         <ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                         <Name>noite</Name><MaxKeys>1000</MaxKeys>\
+                         <IsTruncated>false</IsTruncated></ListVersionsResult>"
+                            .to_string(),
+                    )
+                } else if is_list {
                     let prefix = query_param(query, "prefix").unwrap_or_default();
                     let mut contents = String::new();
                     let mut count = 0_usize;
@@ -313,7 +347,6 @@ pub async fn spawn_stateful_s3_stub() -> (
     });
     (format!("http://{addr}"), objects)
 }
-
 /// A stateful S3 stand-in with the bundled store's delete-marker semantics:
 /// an unversioned delete hides the key (LIST/GET miss from then on) but
 /// keeps a null delete marker, and only a versioned delete (`VersionId`)
@@ -321,10 +354,16 @@ pub async fn spawn_stateful_s3_stub() -> (
 /// markers, so a test can prove a wipe cleared the prefix all the way down
 /// instead of only past the key list. Returns the endpoint plus the live
 /// objects and the markers; both maps are keyed by object key.
+///
+/// The fourth map models noncurrent versions on a versioning-enabled bucket
+/// (keyed by object key, valued by the real non-null version id): invisible
+/// to the key listing, visible to `?versions`. The wipe must never touch
+/// them — history survives while the null-id residue is cleared.
 pub async fn spawn_versioned_s3_stub() -> (
     String,
     std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
 ) {
     use std::collections::{BTreeMap, BTreeSet};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -422,8 +461,11 @@ pub async fn spawn_versioned_s3_stub() -> (
     let objects: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>> =
         std::sync::Arc::default();
     let markers: std::sync::Arc<std::sync::Mutex<BTreeSet<String>>> = std::sync::Arc::default();
+    let history: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>> =
+        std::sync::Arc::default();
     let live = objects.clone();
     let dead = markers.clone();
+    let past = history.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -431,6 +473,7 @@ pub async fn spawn_versioned_s3_stub() -> (
             };
             let live = live.clone();
             let dead = dead.clone();
+            let past = past.clone();
             tokio::spawn(async move {
                 let request = read_request(&mut sock).await;
                 let text = String::from_utf8_lossy(&request);
@@ -450,6 +493,7 @@ pub async fn spawn_versioned_s3_stub() -> (
                 let (status, body) = {
                     let mut live = live.lock().unwrap_or_else(|p| p.into_inner());
                     let mut dead = dead.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut past = past.lock().unwrap_or_else(|p| p.into_inner());
                     if query_has(query, "versions") {
                         let prefix = query_param(query, "prefix").unwrap_or_default();
                         let mut contents = String::new();
@@ -463,6 +507,12 @@ pub async fn spawn_versioned_s3_stub() -> (
                             contents.push_str(&format!(
                                 "<DeleteMarker><Key>{key}</Key><VersionId>null</VersionId>\
                                  <IsLatest>true</IsLatest></DeleteMarker>"
+                            ));
+                        }
+                        for (key, version_id) in past.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                            contents.push_str(&format!(
+                                "<Version><Key>{key}</Key><VersionId>{version_id}</VersionId>\
+                                 <IsLatest>false</IsLatest></Version>"
                             ));
                         }
                         (
@@ -504,8 +554,18 @@ pub async fn spawn_versioned_s3_stub() -> (
                         for (key, version) in delete_pairs(&body) {
                             match version {
                                 Some(version) => {
-                                    live.remove(&key);
-                                    dead.remove(&key);
+                                    // A versioned delete names its version:
+                                    // `null` clears the live null version and
+                                    // its marker, a real id clears only the
+                                    // matching noncurrent version. A wrong id
+                                    // removes nothing (the regression test
+                                    // stays red while markers don't parse).
+                                    if version == "null" {
+                                        live.remove(&key);
+                                        dead.remove(&key);
+                                    } else if past.get(&key).is_some_and(|v| *v == version) {
+                                        past.remove(&key);
+                                    }
                                     deleted.push_str(&format!(
                                         "<Deleted><Key>{key}</Key><VersionId>{version}</VersionId></Deleted>"
                                     ));
@@ -562,7 +622,67 @@ pub async fn spawn_versioned_s3_stub() -> (
             });
         }
     });
-    (format!("http://{addr}"), objects, markers)
+    (format!("http://{addr}"), objects, markers, history)
+}
+
+/// A minimal S3 stand-in whose `?versions` answers every call with `status`
+/// and `body`, while the key listing stays empty: proves what a wipe does
+/// when the versions list is refused (403) or unimplemented (501). Returns
+/// the endpoint plus a counter of `?versions` calls received, so a test can
+/// prove the unsupported answer is cached per process instead of re-fetched
+/// on every pass.
+pub async fn spawn_versions_status_stub(
+    status: &'static str,
+    body: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind versions status stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let calls: std::sync::Arc<std::sync::Mutex<usize>> = std::sync::Arc::default();
+    let seen = calls.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let read = sock.read(&mut buf).await.unwrap_or(0);
+                let request_line = String::from_utf8_lossy(&buf[..read])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let is_versions = stub_query_has_versions(&request_line);
+                if is_versions {
+                    *seen.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                }
+                let (status, body) = if is_versions {
+                    (status, body.to_string())
+                } else {
+                    (
+                        "200 OK",
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                         <Name>noite</Name><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>\
+                         </ListBucketResult>"
+                            .to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), calls)
 }
 
 /// [`spawn_s3_stub_recording`] where a read whose target mentions `fragment`
@@ -621,7 +741,14 @@ pub async fn spawn_s3_stub_recording_corrupt(
                 let corrupt = is_object_op(&buf).unwrap_or(false)
                     && is_read(&buf)
                     && line.contains(&fragment);
-                let body = if corrupt {
+                let body = if stub_query_has_versions(&line) {
+                    concat!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                        "<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                        "<Name>noite</Name><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>",
+                        "</ListVersionsResult>"
+                    )
+                } else if corrupt {
                     "{\"version\":\"garbage\""
                 } else if is_object_op(&buf).unwrap_or(false) && is_read(&buf) {
                     concat!(
