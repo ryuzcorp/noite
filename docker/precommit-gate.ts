@@ -61,6 +61,7 @@ import path from "node:path";
 
 export type GateArea =
   | "cli"
+  | "dashboard"
   | "other"
   | "runner"
   | "scripts"
@@ -80,6 +81,10 @@ export const areaOf = (file: string): GateArea => {
 
   if (file.startsWith("apps/noite/")) {
     return "ui";
+  }
+
+  if (file.startsWith("apps/dashboard/")) {
+    return "dashboard";
   }
 
   if (file.startsWith("packages/cli/")) {
@@ -1141,6 +1146,44 @@ const runCliGates = (ctx: SectionContext): void => {
   }
 };
 
+const runDashboardGates = (ctx: SectionContext): void => {
+  const { fail, gate, has, skip, tmp, tools } = ctx;
+
+  if (!has("dashboard")) {
+    skip(
+      "dashboard gates",
+      "no apps/dashboard/** staged (main CI covers test/build/typecheck)"
+    );
+
+    return;
+  }
+
+  const { bunx } = tools;
+
+  if (bunx === undefined) {
+    fail(
+      "dashboard gates",
+      "bunx not found on PATH: refusing to skip the dashboard typecheck silently"
+    );
+
+    return;
+  }
+
+  const dashboard = path.join(tmp, "apps/dashboard");
+
+  const steps: [string, string[], string][] = [
+    ["dashboard test", [tools.bun, "run", "test"], dashboard],
+    ["dashboard build", [tools.bun, "run", "build"], dashboard],
+    ["dashboard typecheck", [bunx, "tsc", "--noEmit"], dashboard],
+  ];
+
+  for (const [name, command, cwd] of steps) {
+    if (!gate(name, command, cwd)) {
+      break;
+    }
+  }
+};
+
 /** A failed frozen install poisons every gate below (missing
  * node_modules): record the rest as explicit skips instead of piling
  * missing-dependency noise onto the real failure. */
@@ -1186,6 +1229,10 @@ const skipAbortedInstall = (
 
   if (has("cli")) {
     skip("cli gates", "aborted: root install failed");
+  }
+
+  if (has("dashboard")) {
+    skip("dashboard gates", "aborted: root install failed");
   }
 };
 
@@ -1406,6 +1453,8 @@ export const runGate = (options: GateOptions): GateReport => {
     runUiGates(ctx);
 
     runCliGates(ctx);
+
+    runDashboardGates(ctx);
 
     if (has("workflows")) {
       skip(

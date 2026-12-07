@@ -232,10 +232,12 @@ describe("parseNameStatus", () => {
 });
 
 describe("areaOf", () => {
-  test("maps the runner/ui/cli prefixes", () => {
+  test("maps the runner/ui/cli/dashboard prefixes", () => {
     expect(areaOf("apps/runner/src/x.rs")).toBe("runner");
     expect(areaOf("apps/noite/src/x.ts")).toBe("ui");
     expect(areaOf("packages/cli/src/x.ts")).toBe("cli");
+    expect(areaOf("apps/dashboard/pages/index.tsx")).toBe("dashboard");
+    expect(areaOf("apps/dashboard/bun.lock")).toBe("dashboard");
   });
 
   test("maps scripts, workflows, and lockfiles", () => {
