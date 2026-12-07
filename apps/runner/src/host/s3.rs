@@ -58,9 +58,40 @@ pub fn aws_env(cfg: &Config) -> Vec<(&'static str, String)> {
 /// Env for one `cello` CLI subprocess against `scope_key`'s fleet: the
 /// store credentials plus `S3_ENDPOINT`, plus the fleet's operator token
 /// when this process ensured it. The in-tree CLIs that dial the node read
-/// the token from their own env; bucket-only subcommands ignore it. Every
-/// `cello` subprocess builds its env here, so no call site can forget the
-/// token once the fleet it targets is guarded.
+/// the token from their own env; bucket-only subcommands ignore it.
+///
+/// Target-addressed version below ([`cello_cli_env_scoped`]) issues scoped
+/// store credentials limited to the addressed prefix instead (SPEC-V2
+/// §4.2, real least privilege — the same issuance the release command
+/// uses): a preview call carries keys that cannot name the production
+/// prefix even with a crafted argv or bucket.
+pub async fn cello_cli_env_scoped(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    store: crate::host::storage::TargetStore<'_>,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    let scope = store.scope();
+    let mut env =
+        match crate::host::credentials::tenant_process_credentials(pool, cfg, &scope).await? {
+            Some(creds) => vec![
+                ("AWS_ACCESS_KEY_ID", creds.access_key),
+                ("AWS_SECRET_ACCESS_KEY", creds.secret_key),
+                ("AWS_REGION", cfg.aws_region.clone()),
+                ("AWS_DEFAULT_REGION", cfg.aws_region.clone()),
+                ("AWS_EC2_METADATA_DISABLED", "true".into()),
+                ("AWS_MAX_ATTEMPTS", "2".into()),
+            ],
+            None => aws_env(cfg),
+        };
+    env.push(("S3_ENDPOINT", cfg.s3_endpoint.clone()));
+    if let Some(token) = crate::host::credentials::cached_operator_token(&scope.key()) {
+        env.push((crate::host::credentials::OPERATOR_TOKEN_ENV, token));
+    }
+    Ok(env)
+}
+
+/// Root-key version of the call above (deploy-plane callers that already
+/// scope through their own prefix arguments keep using this).
 pub fn cello_cli_env(cfg: &Config, scope_key: &str) -> Vec<(&'static str, String)> {
     let mut env = aws_env(cfg);
     env.push(("S3_ENDPOINT", cfg.s3_endpoint.clone()));

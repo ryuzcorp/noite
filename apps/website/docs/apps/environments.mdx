@@ -27,7 +27,7 @@ An environment is its own Cello fleet with its own bucket prefix, so its first d
 
 ## Variables
 
-An environment inherits the app's variables ([Configure](/apps/configure#environment-variables)) and can override any of them for itself: **Variable overrides** in the environment's group adds `NAME=value` rows that win for that environment alone. Removing an override falls back to the app's value.
+An environment never inherits the app's variables ([Configure](/apps/configure#environment-variables)): it starts empty, and **Variable overrides** in the environment's group adds the `NAME=value` rows the environment alone sees. Removing an override unsets the name for that environment — nothing falls back to the app's value.
 
 ## Access
 

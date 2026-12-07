@@ -229,6 +229,61 @@ async fn fleet_and_environment_keys_are_scoped_apart() {
     pool.close().await;
 }
 
+/// Data-route CLI env for a preview carries the environment-scoped key,
+/// never the runner root keys: even a crafted bucket argv cannot name the
+/// production prefix with these credentials. Production calls carry the
+/// app-scoped key instead.
+#[tokio::test]
+async fn data_cli_env_is_scoped_to_the_addressed_prefix() {
+    let pool = memory_db().await;
+    let (cfg, _) = test_config(FakeProvider::new());
+    let app = db::get_app(&pool, "app-1")
+        .await
+        .expect("read app")
+        .expect("app row");
+    let env = db::get_environment(&pool, "env-1")
+        .await
+        .expect("read env")
+        .expect("env row");
+    let prod_env = crate::host::s3::cello_cli_env_scoped(
+        &pool,
+        &cfg,
+        crate::host::storage::TargetStore {
+            app: &app,
+            env: None,
+        },
+    )
+    .await
+    .expect("production cli env");
+    let preview_env = crate::host::s3::cello_cli_env_scoped(
+        &pool,
+        &cfg,
+        crate::host::storage::TargetStore {
+            app: &app,
+            env: Some(&env),
+        },
+    )
+    .await
+    .expect("preview cli env");
+    let value = |env: &[(&str, String)], name: &str| {
+        env.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, v)| v.clone())
+            .expect("key present")
+    };
+    let prod_key = value(&prod_env, "AWS_ACCESS_KEY_ID");
+    let preview_key = value(&preview_env, "AWS_ACCESS_KEY_ID");
+    // Neither call carries the runner root keys.
+    assert_ne!(prod_key, cfg.aws_access_key_id);
+    assert_ne!(preview_key, cfg.aws_access_key_id);
+    // The two sides hold different keys, each naming only its own prefix.
+    assert_ne!(prod_key, preview_key);
+    assert!(prod_key.contains("fleets/shop/"));
+    assert!(preview_key.contains("envs/shop/preview/"));
+    assert!(!preview_key.contains("fleets/shop/"));
+    pool.close().await;
+}
+
 /// Rename (prefix moved) supersedes the row: the next call mints a fresh
 /// key and the old one is revoked at the provider.
 #[tokio::test]

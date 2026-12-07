@@ -20,12 +20,15 @@ pub use d1::{
 pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_get_stream, r2_list, r2_put, r2_raw, R2Stream};
 /// Where one storage call reads or writes: production (the app's own fleet
-/// bucket plus app-scoped credentials) or one preview environment (its own
-/// `envs/<slug>/<label>` bucket prefix plus environment-scoped
-/// credentials, SPEC-V2 §4.2). The Durable Object probe ports and the
-/// token it presents come from the same side, so a preview inspection can
-/// never touch the production fleet. `Copy` so call sites and tests pass
-/// it by value.
+/// bucket) or one preview environment (its own `envs/<slug>/<label>` bucket
+/// prefix, SPEC-V2 §4.2). [`TargetStore::scope`] names the credential scope
+/// for the call; the CLI env is built scoped to that prefix by
+/// [`crate::host::s3::cello_cli_env_scoped`] (same issuance as the release
+/// command), so a preview call carries keys that cannot name the
+/// production prefix even with a crafted bucket. The Durable Object probe
+/// ports and the token it presents come from the same side, so a preview
+/// inspection can never touch the production fleet. `Copy` so call sites
+/// and tests pass it by value.
 #[derive(Debug, Clone, Copy)]
 pub struct TargetStore<'a> {
     pub app: &'a App,
@@ -41,8 +44,9 @@ impl<'a> TargetStore<'a> {
         }
     }
 
-    /// The least-privilege credentials for the call: environment-scoped
-    /// keys reach only the preview's own prefix, never production's.
+    /// The credential scope for the call: [`Scope::environment`] for a
+    /// preview (keys minted for the preview's own prefix only, never
+    /// production's), [`Scope::app`] for production.
     pub fn scope(self) -> Scope {
         match self.env {
             Some(env) => Scope::environment(env),
@@ -154,6 +158,33 @@ fn strip_trailing_commas(text: &str) -> String {
     clean
 }
 
+/// File in a preview's own bucket prefix recording the wrangler config its
+/// last successful deploy uploaded (`envs/<slug>/<label>/…`). Written by the
+/// deploy pipeline (F3); read by the data path so a preview's bindings
+/// resolve from its own config, never production's.
+pub const PREVIEW_DEPLOYED_CONFIG: &str = "noite-deployed-wrangler.json";
+
+/// The preview's own recorded wrangler config text, or `None` when no
+/// preview deploy has recorded one yet (older previews fall back to the
+/// app's config). Never errors: an unreadable or invalid object reads as
+/// absent, exactly like a missing one.
+pub async fn preview_deployed_config(cfg: &Config, app: &App, env: &Environment) -> Option<String> {
+    let key = format!(
+        "{}/{}{}/{}",
+        cfg.s3_bucket,
+        cfg.envs_prefix(&app.slug),
+        env.label,
+        PREVIEW_DEPLOYED_CONFIG
+    );
+    let bytes = crate::host::s3::s3_get_bytes(cfg, &key).await.ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    Some(text)
+}
+
 /// The deployed wrangler config, or `None` when there is none to read yet
 /// (nothing pushed, or no wrangler.json(c)): such an app has no storage.
 pub async fn deployed_wrangler(
@@ -184,9 +215,23 @@ pub async fn deployed_wrangler(
     Ok(None)
 }
 
-pub async fn list_storage(cfg: &Config, app: &App) -> anyhow::Result<Vec<StorageItem>> {
-    let Some(cfg_v) = deployed_wrangler(cfg, app).await? else {
-        return Ok(Vec::new());
+pub async fn list_storage(
+    cfg: &Config,
+    app: &App,
+    env: Option<&Environment>,
+) -> anyhow::Result<Vec<StorageItem>> {
+    let cfg_v = match env {
+        Some(env) => match preview_deployed_config(cfg, app, env).await {
+            Some(text) => serde_json::from_str(&text)?,
+            None => match deployed_wrangler(cfg, app).await? {
+                Some(value) => value,
+                None => return Ok(Vec::new()),
+            },
+        },
+        None => match deployed_wrangler(cfg, app).await? {
+            Some(value) => value,
+            None => return Ok(Vec::new()),
+        },
     };
     let mut items = Vec::new();
     if let Some(Value::Array(dbs)) = cfg_v.get("d1_databases") {

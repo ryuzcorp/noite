@@ -35,7 +35,7 @@ pub async fn app_storage(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    service::storage::list(&state, &id).await.map(Json)
+    service::storage::list(&state, &id, None).await.map(Json)
 }
 
 pub async fn app_d1_tables(
@@ -226,6 +226,7 @@ pub async fn app_r2_put(
     }
     let result = storage::r2_put(
         &state.config,
+        &state.pool,
         storage::TargetStore {
             app: &app,
             env: None,

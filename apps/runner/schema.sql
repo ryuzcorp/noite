@@ -137,9 +137,10 @@ CREATE TABLE IF NOT EXISTS app_env (
   PRIMARY KEY (app_id, name)
 );
 
--- Per-environment overrides on top of the app's variables (ROADMAP: an
--- environment inherits the app's variables, with optional per-environment
--- overrides). Same reserved-name filtering as `app_env` at inject time.
+-- Per-environment variables (SPEC-V2 §4.2): a preview never inherits
+-- the app's variables, so its rows are the whole environment for the fleet,
+-- the build and the release command. Same reserved-name filtering as
+-- `app_env` at inject time.
 CREATE TABLE IF NOT EXISTS environment_env (
   environment_id TEXT NOT NULL REFERENCES environment(id) ON DELETE CASCADE,
   name TEXT NOT NULL,

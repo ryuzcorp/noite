@@ -911,12 +911,18 @@ async fn resolve_env_address(
         Some(t) => Some(t),
     };
     if !access.allows(scope, Some(project), target) {
+        // Denials audit only for well-formed ids on the grant's own
+        // project (the data-route rule): a refused attempt cannot mint
+        // rows against arbitrary project or target strings.
         let own = match &access.resource {
             crate::authority::Resource::Instance => true,
             crate::authority::Resource::Project { project_id } => project_id == project,
             crate::authority::Resource::Target { project_id, .. } => project_id == project,
         };
-        if own && super::farol_data::auditable_id(project) {
+        if own
+            && super::farol_data::auditable_id(project)
+            && !target.is_some_and(|t| !super::farol_data::auditable_id(t))
+        {
             audit_mutation(&state.pool, access, action, project, target, None, "denied").await;
         }
         return Err(ApiError::forbidden("grant does not allow this operation"));
@@ -2401,6 +2407,31 @@ mod tests {
             .expect("project list");
         assert!(project_vars.iter().any(|v| v.name == "SECRET_TOKEN"));
         assert!(!project_vars.iter().any(|v| v.name == "PREVIEW_ONLY"));
+        // F7: a grant scoped to the production target manages project-level
+        // rows through it, exactly like an untargeted project grant.
+        let scoped_prod = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDeploy],
+            Resource::Target {
+                project_id: app.id.clone(),
+                target_id: prod_target.clone(),
+            },
+        )
+        .await;
+        set_env_var(
+            &harness.state,
+            &scoped_prod,
+            &app.id,
+            Some(&prod_target),
+            "VIA_PROD_TARGET",
+            "1",
+        )
+        .await
+        .expect("production-target grant writes project rows");
+        let project_vars = list_env_masked(&harness.state, &reader, &app.id, None)
+            .await
+            .expect("project list");
+        assert!(project_vars.iter().any(|v| v.name == "VIA_PROD_TARGET"));
         // Naming the production target behaves like absent.
         let via_prod = list_env_masked(&harness.state, &reader, &app.id, Some(&prod_target))
             .await
@@ -2471,6 +2502,19 @@ mod tests {
             .await,
             Err(ApiError::Forbidden(_))
         ));
+        // A malformed target id is refused without minting an audit row
+        // against it (a target-scoped grant never matches it, so it lands
+        // in the denial path with the raw string).
+        assert!(matches!(
+            list_env_masked(&harness.state, &scoped_read, &app.id, Some("!!!")).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let wild: Vec<(String,)> =
+            sqlx::query_as("SELECT action FROM audit_log WHERE target_id = '!!!'")
+                .fetch_all(&harness.state.pool)
+                .await
+                .expect("audit rows");
+        assert!(wild.is_empty(), "no audit row against a malformed target");
         // A target id from another project is a 404, never a leak.
         let alien = harness.seed_app("alien").await;
         let alien_target = seed_target_with_attempts(

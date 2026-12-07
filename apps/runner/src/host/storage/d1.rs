@@ -20,7 +20,7 @@ use super::TargetStore;
 use crate::config::Config;
 use crate::host::source;
 use crate::host::{exec, forge, s3};
-use crate::models::App;
+use sqlx::SqlitePool;
 
 /// Filters are AND-ed and bounded so a query can't grow without limit.
 pub const MAX_FILTERS: usize = 10;
@@ -599,6 +599,7 @@ pub fn build_table_counts(tables: &[String]) -> Vec<String> {
 /// so a multi-exec operation pays the checkout once.
 struct D1<'a> {
     cfg: &'a Config,
+    pool: &'a SqlitePool,
     store: TargetStore<'a>,
     database_id: String,
     proj: PathBuf,
@@ -616,15 +617,17 @@ fn database_id_ok(id: &str) -> bool {
 impl<'a> D1<'a> {
     async fn connect(
         cfg: &'a Config,
+        pool: &'a SqlitePool,
         store: TargetStore<'a>,
         database_id: &str,
     ) -> anyhow::Result<D1<'a>> {
         if !database_id_ok(database_id) {
             anyhow::bail!("invalid database");
         }
-        let proj = ensure_project(cfg, store.app).await?;
+        let proj = ensure_project(cfg, store).await?;
         Ok(D1 {
             cfg,
+            pool,
             store,
             database_id: database_id.to_string(),
             proj,
@@ -673,8 +676,7 @@ impl<'a> D1<'a> {
     /// message. The argv names the bucket and the generated SQL, and stderr
     /// can carry paths: both go to the runner log only, never to the client.
     async fn cello(&self, args: &[&str], stdin: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
-        let scope_key = self.store.scope().key();
-        let env_owned = s3::cello_cli_env(self.cfg, &scope_key);
+        let env_owned = s3::cello_cli_env_scoped(self.pool, self.cfg, self.store).await?;
         let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let timeout = Duration::from_secs(30);
         let output = match stdin {
@@ -747,8 +749,12 @@ fn unopened_database(error: &anyhow::Error) -> bool {
 }
 
 /// Materialize the deployed source into a persistent project dir so Cello's
-/// `d1` can find wrangler.jsonc (resolve_config reads it from the cwd).
-async fn ensure_project(cfg: &Config, app: &App) -> anyhow::Result<PathBuf> {
+/// `d1` can find wrangler.jsonc (resolve_config reads it from the cwd). For
+/// a preview target the recorded preview config wins over the checked-out
+/// (production-rev) file when one was recorded (F3); older previews without
+/// a record keep the production behavior.
+async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::Result<PathBuf> {
+    let app = store.app;
     let bare = forge::read_mirror_cfg(cfg, &app.slug).await?;
     let Some(rev) = forge::read_rev(&bare, app, None).await? else {
         bail!("no deployed source — push to main first");
@@ -763,6 +769,10 @@ async fn ensure_project(cfg: &Config, app: &App) -> anyhow::Result<PathBuf> {
         .any(|name| proj.join(name).exists());
     if !has_config {
         if let Some(json) = app.deployed_config.as_deref() {
+            tokio::fs::write(proj.join("wrangler.json"), json).await?;
+        }
+    } else if let Some(env) = store.env {
+        if let Some(json) = super::preview_deployed_config(cfg, app, env).await {
             tokio::fs::write(proj.join("wrangler.json"), json).await?;
         }
     }
@@ -1018,10 +1028,11 @@ async fn load_schema(d1: &D1<'_>, table: &str) -> anyhow::Result<D1TableSchemaRa
 /// Tables plus row counts, one count statement per table in one batch.
 pub async fn d1_tables(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
 ) -> anyhow::Result<D1Tables> {
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     // A declared database whose cell has never been opened has no tables
     // yet, and Cello says so as `no db for <scope>`. That is the same empty
     // view as a created-but-empty database, not a failed listing.
@@ -1054,6 +1065,7 @@ pub async fn d1_tables(
 /// One table's schema (the caller adds caps/locked/redacted/rowAction).
 pub async fn d1_schema(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
     table: &str,
@@ -1061,7 +1073,7 @@ pub async fn d1_schema(
     if !visible_table(table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     load_schema(&d1, table).await
 }
 
@@ -1073,10 +1085,11 @@ pub async fn d1_schema(
 /// statement: both the table and the column are fixed.
 pub async fn d1_migration_names(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     let out = match d1
         .exec("SELECT name FROM d1_migrations ORDER BY name", true)
         .await
@@ -1105,6 +1118,7 @@ fn missing_table(error: &anyhow::Error) -> bool {
 /// One server-side page of rows plus the total under the same filters/search.
 pub async fn d1_rows(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
     query: &D1RowsQuery,
@@ -1112,7 +1126,7 @@ pub async fn d1_rows(
     if !visible_table(&query.table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     let schema = load_table(&d1, &query.table).await?;
     let redacted: BTreeSet<String> = BTreeSet::new();
     let page_size = query.page_size.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE);
@@ -1155,8 +1169,10 @@ pub async fn d1_rows(
 }
 
 /// Curated single-statement write (insert/update/delete).
+#[allow(clippy::too_many_arguments)]
 pub async fn d1_write(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
     op: &str,
@@ -1167,7 +1183,7 @@ pub async fn d1_write(
     if !visible_table(table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     let schema = load_table(&d1, table).await?;
     let sql = match op {
         "insert" => build_insert(&schema, values)?,
@@ -1182,6 +1198,7 @@ pub async fn d1_write(
 /// Delete 1..100 rows by key. One exec = one transaction: all-or-nothing.
 pub async fn d1_delete_rows(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
     table: &str,
@@ -1190,7 +1207,7 @@ pub async fn d1_delete_rows(
     if !visible_table(table) {
         bail!("unknown table");
     }
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     let schema = load_table(&d1, table).await?;
     let sql = build_delete_keys(&schema, keys)?;
     let out = d1.exec(&sql, true).await?;
@@ -1283,12 +1300,13 @@ pub fn wrap_limited(sql: &str, limit: usize) -> Option<String> {
 /// [`RAW_QUERY_MAX_BYTES`].
 pub async fn d1_query_raw(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     database_id: &str,
     sql: &str,
     max_rows: usize,
 ) -> anyhow::Result<RawQueryResult> {
-    let d1 = D1::connect(cfg, store, database_id).await?;
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
     let limit = max_rows.clamp(1, RAW_QUERY_MAX_ROWS);
     let exec_sql;
     let sql = match wrap_limited(sql, limit) {

@@ -359,8 +359,7 @@ async fn spawn_deploy(
     Ok(deploy_id)
 }
 
-/// One environment's variable overrides (the app's variables are inherited on
-/// top).
+/// One environment's own variables (previews never inherit the app's).
 pub async fn vars(
     state: &AppState,
     id: &str,

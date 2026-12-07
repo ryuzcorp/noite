@@ -1144,7 +1144,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         text:
           env2.length === 0
-            ? `${app.slug}/${env.label}: no overrides (it inherits the app's variables).`
+            ? `${app.slug}/${env.label}: no variables (previews never inherit the app's).`
             : env2
                 .map(
                   (row) =>
@@ -1156,7 +1156,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   }),
   defineTool({
     description:
-      "Set a variable override on one preview environment (needs the push role). The environment inherits the app's variables; this name wins for it alone.",
+      "Set a variable on one preview environment (needs the push role). Previews never inherit the app's variables; this row is the environment's whole value for the name.",
     name: "environment_env_set",
     params: appParams({
       environment: EnvironmentRef,
@@ -1185,7 +1185,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   }),
   defineTool({
     description:
-      "Remove a variable override from one preview environment, so the name falls back to the app's value (needs the push role).",
+      "Remove a variable from one preview environment (needs the push role). Previews never inherit the app's variables, so the name is unset for the environment afterwards.",
     name: "environment_env_unset",
     params: appParams({
       environment: EnvironmentRef,

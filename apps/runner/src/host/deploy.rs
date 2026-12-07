@@ -1706,8 +1706,8 @@ async fn deploy_inner_stages(
     // Tenant env (`.dev.vars` model): build + release see the same vars the
     // fleet gets at spawn. Reserved platform names filtered in db (now
     // including RUNNER_*/NOITE_*/BETTER_AUTH_*/CADDY_*/LD_*/NODE_OPTIONS/BUN_*).
-    // An environment inherits the app's variables with its own overrides on
-    // top.
+    // A preview never inherits the app's variables (SPEC-V2 §4.2): the
+    // fleet, the build and the release command see only its own overrides.
     let tenant = match target.environment() {
         Some(env) => db::environment_tenant_env(pool, &app.id, &env.id).await,
         None => db::tenant_env(pool, &app.id).await,
@@ -2763,14 +2763,26 @@ async fn deploy_inner_stages(
         .await
         .map_err(|e| format!("{e:#}"));
 
-    // Only production records the deployed Wrangler config: it is what the
-    // app's storage views render, and a preview's config must not overwrite it.
+    // Only production records the deployed Wrangler config on the app row:
+    // it is what the app's storage views render, and a preview's config
+    // must not overwrite it. A preview records its own config under its
+    // bucket prefix instead, so the data routes resolve the preview's
+    // bindings from the preview's config (F3), never production's.
     if environment.is_none() {
         db::set_deployed_config(
             pool,
             &app.id,
             effective_config(&deploy_root).await.as_deref(),
         )
+        .await?;
+    } else if let Some(config) = effective_config(&deploy_root).await {
+        record_preview_deployed_config(RecordPreviewConfig {
+            cfg,
+            app,
+            target,
+            config: &config,
+            progress: &mut *progress,
+        })
         .await?;
     }
 
@@ -3618,6 +3630,67 @@ async fn tenant_d1_applied_names(
     }
     names.sort();
     Ok(names)
+}
+
+/// Inputs for recording one preview's deployed config (F3).
+struct RecordPreviewConfig<'a, 'b, 'c> {
+    cfg: &'a Config,
+    app: &'a App,
+    target: &'a DeployTarget,
+    config: &'a str,
+    progress: &'b mut Progress<'c>,
+}
+
+/// Record a preview's deployed wrangler config under its own bucket prefix
+/// (`envs/<slug>/<label>/noite-deployed-wrangler.json`), so the data routes
+/// resolve the preview's bindings from the preview's config, never
+/// production's. A record failure warns in the deploy log and the data
+/// path falls back to the app's config (the pre-F3 behavior); the deploy
+/// itself stays green and the next preview deploy repairs the record.
+async fn record_preview_deployed_config(
+    inputs: RecordPreviewConfig<'_, '_, '_>,
+) -> anyhow::Result<()> {
+    let RecordPreviewConfig {
+        cfg,
+        app,
+        target,
+        config,
+        progress,
+    } = inputs;
+    let Some(env) = target.environment() else {
+        return Ok(());
+    };
+    let key = format!(
+        "{}{}/{}",
+        cfg.envs_prefix(&app.slug),
+        env.label,
+        crate::host::storage::PREVIEW_DEPLOYED_CONFIG
+    );
+    let tmp = std::env::temp_dir().join(format!(
+        "noite-preview-config-{}-{}.json",
+        app.slug, env.label
+    ));
+    if let Err(error) = (async {
+        tokio::fs::write(&tmp, config).await?;
+        crate::host::s3::s3_cp_upload(cfg, &tmp, &key).await
+    })
+    .await
+    {
+        progress
+            .log(
+                DeployStatus::Deploying,
+                "config record: preview bindings may resolve from production until the next deploy\n",
+            )
+            .await?;
+        tracing::warn!(
+            slug = %app.slug,
+            label = %env.label,
+            error = %format!("{error:#}"),
+            "preview deployed-config record failed"
+        );
+    }
+    let _ = tokio::fs::remove_file(&tmp).await;
+    Ok(())
 }
 
 /// Largest seed file the preview auto-seed executes inline: `cello d1

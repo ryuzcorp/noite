@@ -784,6 +784,7 @@ async fn live_schema_dump(
     }
     let applied = crate::host::storage::d1::d1_migration_names(
         &state.config,
+        &state.pool,
         crate::host::storage::TargetStore {
             app: &app,
             env: None,

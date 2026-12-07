@@ -9,6 +9,7 @@ use ts_rs::TS;
 use super::TargetStore;
 use crate::config::Config;
 use crate::host::{exec, s3};
+use sqlx::SqlitePool;
 
 #[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +59,7 @@ const DO_PROBE_CONCURRENCY: usize = 8;
 /// convention.
 pub async fn do_instances(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     class_name: &str,
     limit: usize,
@@ -66,8 +68,7 @@ pub async fn do_instances(
         anyhow::bail!("invalid class");
     }
     let bucket = store.bucket();
-    let scope_key = store.scope().key();
-    let env_owned = s3::cello_cli_env(cfg, &scope_key);
+    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let out = exec::run_cmd(
         &cfg.cello_bin,

@@ -34,9 +34,13 @@ pub fn error(e: anyhow::Error) -> ApiError {
     }
 }
 
-pub async fn list(state: &AppState, id: &str) -> Result<Vec<StorageItem>, ApiError> {
+pub async fn list(
+    state: &AppState,
+    id: &str,
+    env: Option<&Environment>,
+) -> Result<Vec<StorageItem>, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::list_storage(&state.config, &app)
+    storage::list_storage(&state.config, &app, env)
         .await
         .map_err(error)
 }
@@ -54,7 +58,7 @@ pub async fn d1_tables(
     // index.lock (one fails with 32603). The same guard a purge holds, so a
     // wipe cannot empty the project out from under a running `cello d1`.
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_tables(&state.config, store, database_id)
+    storage::d1_tables(&state.config, &state.pool, store, database_id)
         .await
         .map_err(error)
 }
@@ -69,7 +73,7 @@ pub async fn d1_schema(
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_schema(&state.config, store, database_id, table)
+    storage::d1_schema(&state.config, &state.pool, store, database_id, table)
         .await
         .map_err(error)
 }
@@ -84,7 +88,7 @@ pub async fn d1_rows(
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_rows(&state.config, store, database_id, query)
+    storage::d1_rows(&state.config, &state.pool, store, database_id, query)
         .await
         .map_err(error)
 }
@@ -103,9 +107,18 @@ pub async fn d1_write(
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_write(&state.config, store, database_id, op, table, values, key)
-        .await
-        .map_err(error)
+    storage::d1_write(
+        &state.config,
+        &state.pool,
+        store,
+        database_id,
+        op,
+        table,
+        values,
+        key,
+    )
+    .await
+    .map_err(error)
 }
 
 pub async fn d1_delete_rows(
@@ -119,7 +132,7 @@ pub async fn d1_delete_rows(
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
-    storage::d1_delete_rows(&state.config, store, database_id, table, keys)
+    storage::d1_delete_rows(&state.config, &state.pool, store, database_id, table, keys)
         .await
         .map_err(error)
 }
@@ -134,6 +147,7 @@ pub async fn do_instances(
     let store = crate::host::storage::TargetStore { app: &app, env };
     storage::do_instances(
         &state.config,
+        &state.pool,
         store,
         class_name,
         storage::durable::DO_PROBE_CAP,
@@ -154,9 +168,17 @@ pub async fn r2_list(
 ) -> Result<R2Preview, ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    storage::r2_list(&state.config, store, bucket, prefix, cursor, limit)
-        .await
-        .map_err(error)
+    storage::r2_list(
+        &state.config,
+        &state.pool,
+        store,
+        bucket,
+        prefix,
+        cursor,
+        limit,
+    )
+    .await
+    .map_err(error)
 }
 
 pub async fn r2_get(
@@ -168,7 +190,7 @@ pub async fn r2_get(
 ) -> Result<R2File, ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    storage::r2_get(&state.config, store, bucket, key)
+    storage::r2_get(&state.config, &state.pool, store, bucket, key)
         .await
         .map_err(error)
 }
@@ -182,7 +204,7 @@ pub async fn r2_delete_many(
 ) -> Result<usize, ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    storage::r2_delete_many(&state.config, store, bucket, keys)
+    storage::r2_delete_many(&state.config, &state.pool, store, bucket, keys)
         .await
         .map_err(error)
 }
@@ -199,7 +221,7 @@ pub async fn r2_raw(
 ) -> Result<R2Raw, ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    storage::r2_raw(&state.config, store, bucket, key, cap)
+    storage::r2_raw(&state.config, &state.pool, store, bucket, key, cap)
         .await
         .map_err(error)
 }
@@ -216,7 +238,7 @@ pub async fn r2_raw_stream(
 ) -> Result<storage::R2Stream, ApiError> {
     let app = app_or_404(state, id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    storage::r2_get_stream(&state.config, store, bucket, key, cap)
+    storage::r2_get_stream(&state.config, &state.pool, store, bucket, key, cap)
         .await
         .map_err(error)
 }

@@ -20,6 +20,7 @@ use super::TargetStore;
 use crate::config::Config;
 use crate::host::{exec, s3};
 use crate::models::App;
+use sqlx::SqlitePool;
 
 /// R2's own key bound (1..=1024 bytes).
 const R2_MAX_KEY_BYTES: usize = 1024;
@@ -162,12 +163,12 @@ fn normalize_prefix(prefix: &str) -> String {
 /// Run one `cello` subcommand against the fleet's own bucket.
 async fn run_cello(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     args: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let scope_key = store.scope().key();
-    let env_owned = s3::cello_cli_env(cfg, &scope_key);
+    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
     let env: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
@@ -183,13 +184,13 @@ async fn run_cello(
 /// `None` leaves stdin inherited.
 async fn run_cello_output(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     args: &[&str],
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> anyhow::Result<exec::CmdOutput> {
-    let scope_key = store.scope().key();
-    let env_owned = s3::cello_cli_env(cfg, &scope_key);
+    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
     let env: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
@@ -343,6 +344,7 @@ fn shape_page(app: &App, bucket: &str, prefix: &str, page: CelloPage) -> anyhow:
 /// what it consumed.
 pub async fn r2_list(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     prefix: &str,
@@ -365,7 +367,7 @@ pub async fn r2_list(
         options.push(token);
     }
     let args = r2_argv("list", bucket, &[], &options, &fleet)?;
-    let out = run_cello(cfg, store, &args, CELD_TIMEOUT).await?;
+    let out = run_cello(cfg, pool, store, &args, CELD_TIMEOUT).await?;
     let page: CelloPage = serde_json::from_str(&out).context("parse cello r2 list --page")?;
     shape_page(store.app, bucket, &prefix, page)
 }
@@ -391,13 +393,14 @@ struct CelloHead {
 /// object's error field instead of the English stderr.
 async fn r2_head(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
 ) -> anyhow::Result<R2Head> {
     let fleet = fleet_args(store, cfg);
     let args = r2_argv("head", bucket, &[key], &["--json"], &fleet)?;
-    let output = run_cello_output(cfg, store, &args, None, CELD_TIMEOUT).await?;
+    let output = run_cello_output(cfg, pool, store, &args, None, CELD_TIMEOUT).await?;
     if output.status.success() {
         let out = String::from_utf8_lossy(&output.stdout);
         let head: CelloHead = serde_json::from_str(&out).context("parse cello r2 head --json")?;
@@ -424,13 +427,14 @@ async fn r2_head(
 /// bytes untouched; a missing key prints the not-found object instead.
 async fn r2_get_bytes(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let fleet = fleet_args(store, cfg);
     let args = r2_argv("get", bucket, &[key], &["--json"], &fleet)?;
-    let output = run_cello_output(cfg, store, &args, Some(&[]), CELD_UPLOAD_TIMEOUT).await?;
+    let output = run_cello_output(cfg, pool, store, &args, Some(&[]), CELD_UPLOAD_TIMEOUT).await?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -468,12 +472,13 @@ pub struct R2Stream {
 /// transfer slot forever.
 pub async fn r2_get_stream(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
     cap: i64,
 ) -> anyhow::Result<R2Stream> {
-    r2_get_stream_with_idle(cfg, store, bucket, key, cap, STREAM_IDLE_TIMEOUT).await
+    r2_get_stream_with_idle(cfg, pool, store, bucket, key, cap, STREAM_IDLE_TIMEOUT).await
 }
 
 /// Inactivity budget for one download chunk: long enough for a slow disk,
@@ -484,6 +489,7 @@ pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// backend on purpose).
 pub async fn r2_get_stream_with_idle(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
@@ -493,7 +499,7 @@ pub async fn r2_get_stream_with_idle(
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
-    let head = r2_head(cfg, store, bucket, key).await?;
+    let head = r2_head(cfg, pool, store, bucket, key).await?;
     if head.size > cap.max(0) as u64 {
         anyhow::bail!("object too large to download");
     }
@@ -501,8 +507,7 @@ pub async fn r2_get_stream_with_idle(
     let args = r2_argv("get", bucket, &[key], &["--json"], &fleet)?;
     let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let scope_key = store.scope().key();
-    let env_owned = s3::cello_cli_env(cfg, &scope_key);
+    let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
     let env: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
@@ -611,6 +616,7 @@ pub async fn r2_get_stream_with_idle(
 /// re-serve it.
 pub async fn r2_raw(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
@@ -619,11 +625,11 @@ pub async fn r2_raw(
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
-    let head = r2_head(cfg, store, bucket, key).await?;
+    let head = r2_head(cfg, pool, store, bucket, key).await?;
     if head.size > cap.max(0) as u64 {
         anyhow::bail!("object too large to download");
     }
-    let bytes = r2_get_bytes(cfg, store, bucket, key).await?;
+    let bytes = r2_get_bytes(cfg, pool, store, bucket, key).await?;
     Ok(R2Raw {
         bytes,
         content_type: head.content_type,
@@ -642,6 +648,7 @@ fn preview_fetch(size: u64) -> bool {
 /// reported with `truncated` set).
 pub async fn r2_get(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
@@ -649,7 +656,7 @@ pub async fn r2_get(
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
-    let head = r2_head(cfg, store, bucket, key).await?;
+    let head = r2_head(cfg, pool, store, bucket, key).await?;
     let size = i64::try_from(head.size).unwrap_or(i64::MAX);
     if !preview_fetch(head.size) {
         return Ok(R2File {
@@ -660,7 +667,7 @@ pub async fn r2_get(
             text: None,
         });
     }
-    let bytes = r2_get_bytes(cfg, store, bucket, key).await?;
+    let bytes = r2_get_bytes(cfg, pool, store, bucket, key).await?;
     let truncated = bytes.len() > R2_PREVIEW_CAP;
     let preview = &bytes[..bytes.len().min(R2_PREVIEW_CAP)];
     Ok(R2File {
@@ -677,6 +684,7 @@ pub async fn r2_get(
 /// A folder marker is the same call with an empty body and a `/` key.
 pub async fn r2_put(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     key: &str,
@@ -698,13 +706,14 @@ pub async fn r2_put(
         options.push(value);
     }
     let args = r2_argv("put", bucket, &[key], &options, &fleet)?;
-    run_cello(cfg, store, &args, CELD_UPLOAD_TIMEOUT).await?;
+    run_cello(cfg, pool, store, &args, CELD_UPLOAD_TIMEOUT).await?;
     Ok(())
 }
 
 /// Delete 1..=100 objects in one `cello r2 delete` call.
 pub async fn r2_delete_many(
     cfg: &Config,
+    pool: &SqlitePool,
     store: TargetStore<'_>,
     bucket: &str,
     keys: &[String],
@@ -715,7 +724,7 @@ pub async fn r2_delete_many(
     let fleet = fleet_args(store, cfg);
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let args = r2_argv("delete", bucket, &key_refs, &[], &fleet)?;
-    run_cello(cfg, store, &args, CELD_TIMEOUT).await?;
+    run_cello(cfg, pool, store, &args, CELD_TIMEOUT).await?;
     Ok(keys.len())
 }
 
@@ -728,6 +737,22 @@ mod tests {
 
     fn test_store(app: &App) -> TargetStore<'_> {
         TargetStore { app, env: None }
+    }
+
+    /// Memory pool carrying the `test_app` row, so the scoped env builder
+    /// resolves the app prefix (root keys, never the store).
+    async fn test_pool() -> sqlx::SqlitePool {
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app-r2', 'r2app', 'r2app', 'r2app.localhost', 'git/r2app', 's3://noite/fleets/r2app', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("app row");
+        pool
     }
 
     fn test_app() -> App {
@@ -806,6 +831,9 @@ mod tests {
         fn cfg(&self) -> Config {
             let mut cfg = crate::config::config_for_tests();
             cfg.cello_bin = self.dir.join("cello").to_string_lossy().into_owned();
+            cfg.credentials = crate::host::credentials::Credentials::Root {
+                reason: "r2 seam tests never touch the store".into(),
+            };
             cfg
         }
 
@@ -917,6 +945,7 @@ mod tests {
         );
         let preview = r2_list(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "",
@@ -955,6 +984,7 @@ mod tests {
         );
         let first = r2_list(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "dir/",
@@ -971,6 +1001,7 @@ mod tests {
         );
         let second = r2_list(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "dir/",
@@ -993,6 +1024,7 @@ mod tests {
         let fake = FakeCello::spawn();
         let error = r2_list(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "../",
@@ -1014,9 +1046,15 @@ mod tests {
             br#"{"key":"dir/a.txt","size":6,"etag":"\"abc\"","uploaded":1767225600000,"http":{"contentType":"text/plain"},"custom":{}}"#,
         );
         fake.write("body.bin", b"hello\n");
-        let file = r2_get(&fake.cfg(), test_store(&test_app()), "uploads", "dir/a.txt")
-            .await
-            .unwrap();
+        let file = r2_get(
+            &fake.cfg(),
+            &test_pool().await,
+            test_store(&test_app()),
+            "uploads",
+            "dir/a.txt",
+        )
+        .await
+        .unwrap();
         assert_eq!(file.size, 6);
         assert_eq!(file.content_type.as_deref(), Some("text/plain"));
         assert_eq!(file.text.as_deref(), Some("hello\n"));
@@ -1042,9 +1080,15 @@ mod tests {
         let fake = FakeCello::spawn();
         fake.write("head.json", br#"{"key":"bin.dat","size":3,"http":{}}"#);
         fake.write("body.bin", &[0xff, 0xfe, 0x00]);
-        let file = r2_get(&fake.cfg(), test_store(&test_app()), "uploads", "bin.dat")
-            .await
-            .unwrap();
+        let file = r2_get(
+            &fake.cfg(),
+            &test_pool().await,
+            test_store(&test_app()),
+            "uploads",
+            "bin.dat",
+        )
+        .await
+        .unwrap();
         assert_eq!(file.size, 3);
         assert_eq!(file.text, None);
         assert_eq!(file.content_type, None);
@@ -1060,6 +1104,7 @@ mod tests {
         fake.write("body.bin", &[0x89, b'P', b'N', b'G']);
         let raw = r2_raw(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "logo.png",
@@ -1080,6 +1125,7 @@ mod tests {
         );
         let error = r2_raw(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "huge.bin",
@@ -1100,9 +1146,15 @@ mod tests {
     async fn missing_keys_read_as_not_found() {
         let fake = FakeCello::spawn();
         fake.fail_next_stdout(br#"{"error":"not_found","bucket":"uploads","key":"gone.txt"}"#);
-        let error = r2_get(&fake.cfg(), test_store(&test_app()), "uploads", "gone.txt")
-            .await
-            .unwrap_err();
+        let error = r2_get(
+            &fake.cfg(),
+            &test_pool().await,
+            test_store(&test_app()),
+            "uploads",
+            "gone.txt",
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("object not found"),
             "{error:#}"
@@ -1110,6 +1162,7 @@ mod tests {
         fake.fail_next_stdout(br#"{"error":"not_found","bucket":"uploads","key":"gone.txt"}"#);
         let error = r2_raw(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "gone.txt",
@@ -1137,6 +1190,7 @@ mod tests {
         let idle = std::time::Duration::from_millis(200);
         let mut streamed = r2_get_stream_with_idle(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "uploads",
             "big.bin",
@@ -1168,9 +1222,15 @@ mod tests {
     async fn non_not_found_failures_propagate() {
         let fake = FakeCello::spawn();
         fake.fail_next("Error: transport blew up");
-        let error = r2_get(&fake.cfg(), test_store(&test_app()), "uploads", "gone.txt")
-            .await
-            .unwrap_err();
+        let error = r2_get(
+            &fake.cfg(),
+            &test_pool().await,
+            test_store(&test_app()),
+            "uploads",
+            "gone.txt",
+        )
+        .await
+        .unwrap_err();
         assert!(
             !format!("{error:#}").contains("object not found"),
             "{error:#}"
@@ -1180,9 +1240,15 @@ mod tests {
             "{error:#}"
         );
         fake.fail_next_stdout(br#"{"error":"forbidden","bucket":"uploads","key":"gone.txt"}"#);
-        let error = r2_get(&fake.cfg(), test_store(&test_app()), "uploads", "gone.txt")
-            .await
-            .unwrap_err();
+        let error = r2_get(
+            &fake.cfg(),
+            &test_pool().await,
+            test_store(&test_app()),
+            "uploads",
+            "gone.txt",
+        )
+        .await
+        .unwrap_err();
         assert!(
             !format!("{error:#}").contains("object not found"),
             "{error:#}"
@@ -1261,9 +1327,15 @@ mod tests {
                 "http://127.0.0.1:9".to_string(),
             ],
         ] {
-            let error = r2_delete_many(&fake.cfg(), test_store(&test_app()), "uploads", &keys)
-                .await
-                .unwrap_err();
+            let error = r2_delete_many(
+                &fake.cfg(),
+                &test_pool().await,
+                test_store(&test_app()),
+                "uploads",
+                &keys,
+            )
+            .await
+            .unwrap_err();
             assert!(format!("{error:#}").contains("invalid key"), "{error:#}");
         }
         assert!(fake.invocations().is_empty());
@@ -1277,6 +1349,7 @@ mod tests {
         let fake = FakeCello::spawn();
         let error = r2_list(
             &fake.cfg(),
+            &test_pool().await,
             test_store(&test_app()),
             "--bucket",
             "",
@@ -1286,9 +1359,15 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
-        let error = r2_get(&fake.cfg(), test_store(&test_app()), "--endpoint", "a.txt")
-            .await
-            .unwrap_err();
+        let error = r2_get(
+            &fake.cfg(),
+            &test_pool().await,
+            test_store(&test_app()),
+            "--endpoint",
+            "a.txt",
+        )
+        .await
+        .unwrap_err();
         assert!(format!("{error:#}").contains("invalid bucket"), "{error:#}");
         assert!(fake.invocations().is_empty());
     }
