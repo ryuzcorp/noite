@@ -279,7 +279,7 @@ function __rewriteUrl(url, destination) {{
   rewritten.search = dest.search || url.search;
   return rewritten;
 }}
-async function __dispatchFetch(request, env, ctx) {{
+async function __dispatchFetch(request, env, ctx, callUpstream) {{
   const originalUrl = new URL(request.url);
   if (__cfg.https) {{
     const upgrade = __redirectToHttps(request);
@@ -303,33 +303,48 @@ async function __dispatchFetch(request, env, ctx) {{
     effectiveRequest = new Request(effectiveUrl.toString(), request);
     effectiveRequest.headers.set("X-Void-Original-URL", originalUrl.toString());
   }}
-  // The stock platform build exports its handler as a bare function
-  // (`export default Pn`), not always as `{{ fetch }}`: call whichever shape
-  // answers. Anything else (workerless static entry) falls back to the
-  // asset tree the generated config declares.
-  const upstream =
-    typeof __def.fetch === "function"
-      ? __def.fetch
-      : typeof __def === "function"
-        ? __def
-        : null;
-  if (typeof upstream !== "function") {{
-    return env.ASSETS.fetch(effectiveRequest);
-  }}
-  let response = await upstream(effectiveRequest, env, ctx);
+  let response = await callUpstream(effectiveRequest, env, ctx);
   if (response.status === 404) {{
     const fallback = __applyRouting(effectiveUrl.pathname, __fallbacks, effectiveUrl.hostname);
     if (fallback?.type === "rewrite") {{
       effectiveUrl = __rewriteUrl(effectiveUrl, fallback.destination);
       effectiveRequest = new Request(effectiveUrl.toString(), request);
       effectiveRequest.headers.set("X-Void-Original-URL", originalUrl.toString());
-      response = await upstream(effectiveRequest, env, ctx);
+      response = await callUpstream(effectiveRequest, env, ctx);
     }}
   }}
   return __applyHeaders(response, effectiveUrl.pathname, __headers);
 }}
 
-export default {{ ...__def, fetch: __dispatchFetch }};
+// The stock platform build exports its entrypoint as a class
+// (`export default entry_default`: a WorkerEntrypoint-style handler the
+// platform constructs), as a `{{ fetch }}` object, or as a bare fetch
+// function. A class cannot be called — subclass it and override fetch;
+// other shapes wrap in an object. Anything without fetch at all
+// (workerless static entry) falls back to the asset tree the generated
+// config declares. Non-fetch handlers (scheduled, queue, tail, RPC
+// methods) pass through untouched either way.
+const __isClass = (fn) =>
+  typeof fn === "function" && /^class[\\s{{]/.test(Function.prototype.toString.call(fn));
+const __plainUpstream =
+  typeof __def.fetch === "function"
+    ? __def.fetch.bind(__def)
+    : typeof __def === "function" && !__isClass(__def)
+      ? __def
+      : null;
+const __assetFallback = (request, env) => env.ASSETS.fetch(request);
+export default __isClass(__def)
+  ? class extends __def {{
+      fetch(request, env, ctx) {{
+        const up = super.fetch ? super.fetch.bind(this) : __assetFallback;
+        return __dispatchFetch(request, env, ctx, up);
+      }}
+    }}
+  : {{
+      ...__def,
+      fetch: (request, env, ctx) =>
+        __dispatchFetch(request, env, ctx, __plainUpstream ?? __assetFallback),
+    }};
 export * from "./{entry}";
 "##,
         entry = entry,
