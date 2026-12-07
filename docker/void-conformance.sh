@@ -2,19 +2,31 @@
 # Void platform conformance replay (SPEC-V2 §13): drives the STOCK `void`
 # CLI against a runner and checks the whole contract end to end.
 #
-#   RUNNER=http://localhost:9173 APP=x APPROVE_TOKEN=<operator grant> RUNNER_TOKEN=<dev runner token>
+#   RUNNER=http://localhost:9273 APP=vc APPROVE_TOKEN=<operator grant> RUNNER_TOKEN=<dev runner token>
 #   [VICE_CREATE="bun ~/Developer/vice/packages/create-vice/dist/cli.js"]
-#   PROJECT=voidspike sh docker/void-conformance.sh 2>&1 | tee /tmp/voidaccept.log
+#   PROJECT=voidsec sh docker/void-conformance.sh 2>&1 | tee /tmp/voidconform.log
 #
-# Prerequisites: the dev stack is up (`PROJECT=voidspike make dev`), and
-# APPROVE_TOKEN is a grant of an existing operator principal (mint over the
-# admin socket: `noite-runner admin grant create`). The script never touches
-# another PROJECT's stack. Every step runs non-interactively: stdin is closed
-# for `void deploy`, so the project-creation prompt auto-answers (upstream
+# Prerequisites: the dev stack is up (`PROJECT=voidsec make dev`, with
+# RUNNER_PORT/HTTP_PORT/HTTPS_PORT/RUSTFS_API_PORT offset when another stack
+# holds the defaults), and APPROVE_TOKEN is an instance-scoped grant of an
+# existing operator principal (mint over the admin socket, e.g.
+# `docker compose -p <project> exec -T noite noite-runner admin grant create`).
+# RUNNER defaults to http://localhost:$RUNNER_PORT; point it at the Caddy api
+# host (e.g. http://api.noite.localhost:<caddy port>) when the runner API is
+# only reachable through the edge. The script never touches another
+# PROJECT's stack. Every step runs non-interactively: the browser login runs
+# the real CLI callback flow under a pty, stdin is closed for `void deploy`,
+# so the project-creation prompt auto-answers (upstream
 # `createProjectFromSlug` on non-TTY).
+#
+# Hermetic on a clean machine: no stored `void` credential is needed (a fake
+# `xdg-open` performs the operator approval through the runner API), every
+# CLI home/registry path is redirected into $WORK, the keychain entry is
+# origin-scoped and deleted again in the last step, and the script asserts
+# the real ~/.void is byte-identical afterwards.
 set -eu
 
-RUNNER="${RUNNER:-http://localhost:9173}"
+RUNNER="${RUNNER:-http://localhost:${RUNNER_PORT:-9173}}"
 APP="${APP:-x}"
 export RUNNER APP
 VOID_BIN="${VOID_BIN:-void}"
@@ -26,7 +38,7 @@ WORK="${WORK:-/tmp/voidaccept-$$}"
 
 log() { printf '\n### %s\n' "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing: $1" >&2; exit 1; }; }
-need curl; need python3; need "$VOID_BIN"
+need curl; need python3; need script; need git; need "$VOID_BIN"
 # The scaffold command's first word must resolve; the rest are its args.
 set -- $VICE_CREATE
 command -v "$1" >/dev/null 2>&1 || { echo "scaffold command not found: $1 (set VICE_CREATE)" >&2; exit 1; }
@@ -37,38 +49,98 @@ command -v "$1" >/dev/null 2>&1 || { echo "scaffold command not found: $1 (set V
 [ -z "${VOID_TOKEN:-}" ] || { echo "VOID_TOKEN is set; unset it first" >&2; exit 1; }
 
 mkdir -p "$WORK"
-export VOID_HOME="$WORK/voidhome"
-mkdir -p "$VOID_HOME"
 
-# Fake browser: completes the operator approval instead of opening a window.
+# Credential isolation: the stock CLI keeps its connection registry under
+# $VOID_PLATFORM_REGISTRY_DIR (default ~/.void/platforms) and its tokens in
+# the system keychain (origin-scoped account) with a ~/.void/config.json
+# fallback. Redirect every file path into $WORK, so a clean machine stays
+# clean and the real ~/.void is never read or written. The keychain entry
+# cannot collide with another stack's (the account hashes the origin URL,
+# so a port-offset RUNNER is a different account) and the last step deletes
+# it again and proves the real registry is untouched. (The CLI reads no
+# VOID_HOME; HOME is the isolation that matters.)
+REAL_HOME="$HOME"
+export HOME="$WORK/home" && mkdir -p "$HOME"
+export VOID_PLATFORM_REGISTRY_DIR="$WORK/platforms" && mkdir -p "$VOID_PLATFORM_REGISTRY_DIR"
+REAL_REG="$REAL_HOME/.void/platforms/registry.json"
+REAL_CFG="$REAL_HOME/.void/config.json"
+# The scaffolder commits the new app; a clean machine has no git identity,
+# so seed the throwaway HOME (never the real ~/.gitconfig).
+git config --global user.email "void-conformance@example.invalid"
+git config --global user.name "void-conformance"
+if [ -f "$REAL_REG" ]; then REAL_REG_SUM="$(sha256sum "$REAL_REG" | cut -d' ' -f1)"; else REAL_REG_SUM="absent"; fi
+if [ -f "$REAL_CFG" ]; then REAL_CFG_SUM="$(sha256sum "$REAL_CFG" | cut -d' ' -f1)"; else REAL_CFG_SUM="absent"; fi
+
+# Fake browser: performs the operator approval instead of opening a window.
+# The stock CLI opens the runner's /auth/login page with xdg-open (it honors
+# no BROWSER variable) and parks a localhost callback; this script approves
+# the request through the runner API, polls for the code, then completes the
+# callback exactly like an approved browser would. Any failure is delivered
+# to the callback as ?error=, so the CLI exits at once instead of waiting
+# out its 5-minute login timeout.
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/xdg-open" <<'FAKE'
 #!/bin/sh
+# usage: xdg-open <login-url>
 exec python3 - "$@" <<'PY'
-import json, os, sys, urllib.parse, urllib.request
+import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 url = sys.argv[-1]
-q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+parts = urllib.parse.urlsplit(url)
+q = dict(urllib.parse.parse_qsl(parts.query))
 redirect = q.get("redirect", "")
-page = urllib.request.urlopen(url, timeout=30).read().decode()
-import re
-m = re.search(r'Request <code>(vlr_[0-9a-f]+)</code>', page)
+
+def die(msg):
+    print("fake-browser: " + msg, file=sys.stderr)
+    if redirect:
+        sep = "&" if "?" in redirect else "?"
+        try:
+            urllib.request.urlopen(redirect + sep + "error=harness_failed", timeout=15).read()
+        except Exception as e:
+            print("fake-browser error callback failed: %r" % (e,), file=sys.stderr)
+    sys.exit(1)
+
+if not redirect:
+    die("login url carries no redirect: " + url[:160])
+try:
+    page = urllib.request.urlopen(url, timeout=30).read().decode()
+except Exception as e:
+    die("GET login page failed: %r" % (e,))
+m = re.search(r"Request <code>(vlr_[0-9a-f]+)</code>", page)
+if not m:
+    die("no request id in login page; first 200 chars: %r" % page[:200])
 request_id = m.group(1)
-origin = "{u.scheme}://{u.netloc}".format(u=urllib.parse.urlsplit(url))
+origin = "{u.scheme}://{u.netloc}".format(u=parts)
 approve_token = os.environ.get("APPROVE_TOKEN", "")
+if not approve_token:
+    die("APPROVE_TOKEN is empty")
 body = json.dumps({"request_id": request_id}).encode()
 req = urllib.request.Request(origin + "/auth/cli/approve", data=body,
                              headers={"Content-Type": "application/json",
                                       "Authorization": "Bearer " + approve_token})
-print("approve:", urllib.request.urlopen(req, timeout=30).read().decode()[:120])
-for _ in range(40):
-    st = json.load(urllib.request.urlopen(origin + "/auth/cli/status?request_id=" + request_id, timeout=30))
+try:
+    print("approve:", urllib.request.urlopen(req, timeout=30).read().decode()[:120])
+except urllib.error.HTTPError as e:
+    die("approve HTTP %s: %s" % (e.code, e.read().decode()[:200]))
+except Exception as e:
+    die("approve failed: %r" % (e,))
+code = None
+for _ in range(60):
+    try:
+        st = json.load(urllib.request.urlopen(origin + "/auth/cli/status?request_id=" + request_id, timeout=30))
+    except Exception as e:
+        die("status failed: %r" % (e,))
     if st.get("approved") and st.get("code"):
-        target = redirect + ("&" if "?" in redirect else "?") + "code=" + st["code"]
-        print("callback:", urllib.request.urlopen(target, timeout=30).status)
+        code = st["code"]
         break
-    __import__("time").sleep(1.5)
-else:
-    sys.exit("approval never completed")
+    time.sleep(1.5)
+if not code:
+    die("approval never completed")
+sep = "&" if "?" in redirect else "?"
+try:
+    urllib.request.urlopen(redirect + sep + "code=" + urllib.parse.quote(code), timeout=30).read()
+except Exception as e:
+    die("callback failed: %r" % (e,))
+print("callback: ok")
 PY
 FAKE
 chmod +x "$WORK/bin/xdg-open"
@@ -95,11 +167,17 @@ print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| d
 "
 
 log "2. connect + browser login (fake browser completes approval)"
-"$VOID_BIN" connect "$RUNNER" 2>&1 | tail -2
+# The CLI only attempts the browser flow on a TTY (otherwise it bails with
+# a --no-login hint), so this step runs under a pty; the fake xdg-open on
+# PATH performs the approval, exactly like an operator would.
+script -qfec "$VOID_BIN connect $RUNNER" /dev/null >"$WORK/connect.log" 2>&1
+tail -2 "$WORK/connect.log"
+grep -q "Connected to" "$WORK/connect.log" || { echo "connect failed"; cat "$WORK/connect.log"; exit 1; }
 
 log "3. scaffold the stock VICE app template"
 # shellcheck disable=SC2086: VICE_CREATE is a word-split command + args.
-[ -d "$WORK/$APP" ] || $VICE_CREATE "$APP" --template app --yes >/dev/null 2>&1
+[ -d "$WORK/$APP" ] || $VICE_CREATE "$APP" --template app --yes >"$WORK/scaffold.log" 2>&1 \
+  || { echo "scaffold failed:"; tail -20 "$WORK/scaffold.log"; exit 1; }
 # The stock CLI's deploy-time prerender boots Miniflare, which needs a
 # database_id on every D1 binding (fixed in the template; fail loudly if it
 # regresses — the ID never reaches our manifest, we read binding names only).
@@ -194,12 +272,14 @@ curl -s -X DELETE "$RUNNER/projects/$APP_ID/secrets/$SECRET_NAME" \
 log "9. project token + CI path (fresh home, env credentials)"
 # CI credentials live only inside this subshell: nothing persists in the
 # environment past this step (a stale VOID_TOKEN would shadow the human
-# login and trip the human-grant checks in later steps).
+# login and trip the human-grant checks in later steps). The fresh HOME
+# proves env-only auth: no login can be picked up from step 2.
 (
   TOK_JSON=$("$VOID_BIN" project token create --json 2>&1 | tail -1)
   export VOID_TOKEN="$(echo "$TOK_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")"
   export VOID_API_URL="$(echo "$TOK_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['apiUrl'])")"
-  export VOID_HOME="$WORK/cihome" && mkdir -p "$VOID_HOME"
+  export HOME="$WORK/cihome" && mkdir -p "$HOME"
+  export VOID_PLATFORM_REGISTRY_DIR="$WORK/ciregistry" && mkdir -p "$VOID_PLATFORM_REGISTRY_DIR"
   (cd "$WORK/$APP" && env -u APPROVE_TOKEN "$VOID_BIN" connect --no-login "$VOID_API_URL" 2>&1 | tail -1)
   (cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -2)
 )
@@ -233,5 +313,26 @@ GIT_CODE=$(curl -s -o "$WORK/git-refusal.json" -w "%{http_code}" -X POST "$RUNNE
  # git-sourced probe.
  curl -s -o /dev/null -w "%{http_code}" -X DELETE "$RUNNER/v1/apps/$PROBE_ID" \
    -H "Authorization: Bearer $RUNNER_TOKEN" | grep -q "^20" && echo "probe deleted: ok"
+
+log "12. logout + no-trace check (real ~/.void and keychain keep nothing)"
+"$VOID_BIN" account logout 2>&1 | tail -1
+if "$VOID_BIN" account whoami 2>&1 | grep -q "Not logged in"; then
+  echo "logged out, no usable credential remains: ok"
+else
+  echo "FAIL: credential survived logout"; exit 1
+fi
+# The test connection lives only under $WORK; the real registry and legacy
+# token file must be exactly as before (proves HOME/registry isolation).
+if [ "$REAL_REG_SUM" = "absent" ]; then
+  [ ! -e "$REAL_REG" ] || { echo "FAIL: real registry created"; exit 1; }
+else
+  [ "$(sha256sum "$REAL_REG" | cut -d' ' -f1)" = "$REAL_REG_SUM" ] || { echo "FAIL: real registry changed"; exit 1; }
+fi
+if [ "$REAL_CFG_SUM" = "absent" ]; then
+  [ ! -e "$REAL_CFG" ] || { echo "FAIL: real legacy token file created"; exit 1; }
+else
+  [ "$(sha256sum "$REAL_CFG" | cut -d' ' -f1)" = "$REAL_CFG_SUM" ] || { echo "FAIL: real legacy token file changed"; exit 1; }
+fi
+echo "real ~/.void untouched: ok"
 
 log "DONE"
