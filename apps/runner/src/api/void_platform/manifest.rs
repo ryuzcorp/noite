@@ -121,10 +121,14 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
             "manifest storage (R2 creation preferences / location hints) is not supported on this platform".into(),
         ));
     }
-    if let Some(protocol) = obj.get("emailProtocolVersion") {
-        if protocol != &Value::from(1) {
-            return Err(malformed("emailProtocolVersion must be 1"));
-        }
+    // The stock CLI sets `emailProtocolVersion: 1` exactly when the app has
+    // email handlers, so its presence IS the email declaration (there is no
+    // separate email binding). This platform has email off: refuse clearly.
+    if obj.contains_key("emailProtocolVersion") {
+        return Err(Refusal::Capability {
+            capability: "email",
+            message: "This Void platform does not enable email.".into(),
+        });
     }
     if obj.get("auth") == Some(&Value::Bool(true)) {
         return Err(Refusal::Capability {

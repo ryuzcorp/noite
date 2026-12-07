@@ -30,7 +30,11 @@ use super::{
 
 fn status_word(status: TargetDeployStatus) -> &'static str {
     match status {
-        TargetDeployStatus::Serving => "live",
+        // The CLI's rollback picker only offers `retained` deployments with
+        // status `live` (excluding the active one): a superseded deployment
+        // went live and its bundle stays reactivatable, so it reads `live`
+        // too. The active one is told apart by `activeDeploymentId`.
+        TargetDeployStatus::Serving | TargetDeployStatus::Superseded => "live",
         other => other.as_str(),
     }
 }
@@ -358,6 +362,9 @@ mod tests {
     #[test]
     fn status_words_match_cli_table() {
         assert_eq!(status_word(TargetDeployStatus::Serving), "live");
+        // Superseded bundles stay rollback-eligible: the CLI only offers
+        // retained `live` deployments, so they read `live` too.
+        assert_eq!(status_word(TargetDeployStatus::Superseded), "live");
         assert_eq!(status_word(TargetDeployStatus::Queued), "queued");
         assert_eq!(status_word(TargetDeployStatus::Failed), "failed");
     }
