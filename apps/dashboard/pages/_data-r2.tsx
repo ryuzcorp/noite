@@ -95,7 +95,15 @@ function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId: string }) {
+export function R2Panel({
+  runnerUrl,
+  projectId,
+  targetId,
+}: {
+  runnerUrl: string;
+  projectId: string;
+  targetId?: string;
+}) {
   const buckets = atom<string[]>([]);
   const bucket = atom("");
   const prefix = atom("");
@@ -135,7 +143,7 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      const next = await listBuckets(runnerUrl, projectId);
+      const next = await listBuckets(runnerUrl, projectId, targetId);
       buckets.set(next.buckets);
       if (next.buckets.length === 1 && bucket() === "") {
         bucket.set(next.buckets[0] ?? "");
@@ -164,11 +172,17 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     try {
       const cursor = nextCursors.length > 0 ? nextCursors[nextCursors.length - 1] : undefined;
       listing.set(
-        await listObjects(runnerUrl, projectId, bkt, {
-          cursor,
-          limit: LIST_LIMIT,
-          prefix: nextPrefix === "" ? undefined : nextPrefix,
-        }),
+        await listObjects(
+          runnerUrl,
+          projectId,
+          bkt,
+          {
+            cursor,
+            limit: LIST_LIMIT,
+            prefix: nextPrefix === "" ? undefined : nextPrefix,
+          },
+          targetId,
+        ),
       );
       prefix.set(nextPrefix);
       cursors.set(nextCursors);
@@ -186,7 +200,7 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      preview.set(await objectPreview(runnerUrl, projectId, bucket().trim(), key));
+      preview.set(await objectPreview(runnerUrl, projectId, bucket().trim(), key, targetId));
       previewKey.set(key);
     } catch (error) {
       fail("project:data:read", error);
@@ -199,7 +213,14 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      const blob = await downloadObject(runnerUrl, projectId, bucket().trim(), key);
+      const blob = await downloadObject(
+        runnerUrl,
+        projectId,
+        bucket().trim(),
+        key,
+        undefined,
+        targetId,
+      );
       const previous = downloadUrl();
       if (previous !== null) {
         URL.revokeObjectURL(previous);
@@ -256,7 +277,15 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
       // The `File` itself is the fetch body and the browser streams it
       // from disk; there are no byte events, so the bar stays
       // indeterminate until the runner answers.
-      const result = await uploadObject(runnerUrl, projectId, bucket().trim(), key, file);
+      const result = await uploadObject(
+        runnerUrl,
+        projectId,
+        bucket().trim(),
+        key,
+        file,
+        {},
+        targetId,
+      );
       upload.set(uploadSucceeded(started, result.bytes));
       pickedFile.set(null);
       uploadKey.set("");
@@ -301,9 +330,9 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     }
     try {
       if (state.action === "r2.deleteMany") {
-        await deleteManyObjects(runnerUrl, projectId, bkt, { keys });
+        await deleteManyObjects(runnerUrl, projectId, bkt, { keys }, targetId);
       } else {
-        await deleteObject(runnerUrl, projectId, bkt, keys[0] ?? "");
+        await deleteObject(runnerUrl, projectId, bkt, keys[0] ?? "", targetId);
       }
       confirm.set(opsSucceeded(state));
       pendingKeys.set([]);

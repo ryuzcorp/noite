@@ -664,16 +664,31 @@ export function triageError(
   );
 }
 
-export function listEnv(runnerUrl: string, projectId: string): Promise<EnvVarView[]> {
-  return call<EnvVarView[]>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/env`);
+export function listEnv(
+  runnerUrl: string,
+  projectId: string,
+  targetId?: string,
+): Promise<EnvVarView[]> {
+  const base = `/v2/projects/${encodeURIComponent(projectId)}/env`;
+  const path =
+    targetId === undefined || targetId === ""
+      ? base
+      : `${base}?target=${encodeURIComponent(targetId)}`;
+  return call<EnvVarView[]>(runnerUrl, path);
 }
 
 export function setEnv(
   runnerUrl: string,
   projectId: string,
   body: SetEnvBody,
+  targetId?: string,
 ): Promise<EnvVarView> {
-  return call<EnvVarView>(runnerUrl, `/v2/projects/${encodeURIComponent(projectId)}/env`, {
+  const base = `/v2/projects/${encodeURIComponent(projectId)}/env`;
+  const path =
+    targetId === undefined || targetId === ""
+      ? base
+      : `${base}?target=${encodeURIComponent(targetId)}`;
+  return call<EnvVarView>(runnerUrl, path, {
     body,
     method: "POST",
   });
@@ -683,12 +698,14 @@ export function deleteEnv(
   runnerUrl: string,
   projectId: string,
   name: string,
+  targetId?: string,
 ): Promise<{ ok: boolean }> {
-  return call(
-    runnerUrl,
-    `/v2/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(name)}`,
-    { method: "DELETE" },
-  );
+  const base = `/v2/projects/${encodeURIComponent(projectId)}/env/${encodeURIComponent(name)}`;
+  const path =
+    targetId === undefined || targetId === ""
+      ? base
+      : `${base}?target=${encodeURIComponent(targetId)}`;
+  return call(runnerUrl, path, { method: "DELETE" });
 }
 
 export function getSettings(runnerUrl: string, projectId: string): Promise<ProjectSettings> {
@@ -764,28 +781,36 @@ export function putLimits(
 // --- Data: D1 / Durable Objects / R2 -------------------------------------------
 //
 // Reads need `project:data:read`; every mutation — including every raw
-// query — needs `project:data:write`. Data is production-only while
-// per-target fleet storage is absent, so the client never sends `?target=`
-// and a target-scoped grant (or a `?target=` naming a preview) answers 403
-// `preview_data_shared`. That code, like every other `{code, message}`
-// envelope, maps to `RunnerError` in `readError`.
+// query — needs `project:data:write`. Every data call takes an optional
+// `targetId` naming a `deployment_target` row (absent = production): each
+// target serves its own isolated storage, and a target-scoped grant may
+// address only its own target. `{code, message}` envelopes map to
+// `RunnerError` in `readError`.
 
-function dataPath(projectId: string, suffix: string): string {
-  return `/v2/projects/${encodeURIComponent(projectId)}/data${suffix}`;
+function dataPath(projectId: string, suffix: string, targetId?: string): string {
+  const base = `/v2/projects/${encodeURIComponent(projectId)}/data${suffix}`;
+  return targetId === undefined || targetId === ""
+    ? base
+    : `${base}?target=${encodeURIComponent(targetId)}`;
 }
 
-export function listDatabases(runnerUrl: string, projectId: string): Promise<D1Databases> {
-  return call<D1Databases>(runnerUrl, dataPath(projectId, "/d1"));
+export function listDatabases(
+  runnerUrl: string,
+  projectId: string,
+  targetId?: string,
+): Promise<D1Databases> {
+  return call<D1Databases>(runnerUrl, dataPath(projectId, "/d1", targetId));
 }
 
 export function listTables(
   runnerUrl: string,
   projectId: string,
   database: string,
+  targetId?: string,
 ): Promise<D1Tables> {
   return call<D1Tables>(
     runnerUrl,
-    dataPath(projectId, `/d1/${encodeURIComponent(database)}/tables`),
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/tables`, targetId),
   );
 }
 
@@ -794,12 +819,14 @@ export function tableSchema(
   projectId: string,
   database: string,
   table: string,
+  targetId?: string,
 ): Promise<D1TableSchema> {
   return call<D1TableSchema>(
     runnerUrl,
     dataPath(
       projectId,
       `/d1/${encodeURIComponent(database)}/tables/${encodeURIComponent(table)}/schema`,
+      targetId,
     ),
   );
 }
@@ -810,12 +837,14 @@ export function tableRows(
   database: string,
   table: string,
   body: D1RowsBody,
+  targetId?: string,
 ): Promise<D1Rows> {
   return call<D1Rows>(
     runnerUrl,
     dataPath(
       projectId,
       `/d1/${encodeURIComponent(database)}/tables/${encodeURIComponent(table)}/rows`,
+      targetId,
     ),
     { body, method: "POST" },
   );
@@ -826,10 +855,11 @@ export function d1Write(
   projectId: string,
   database: string,
   body: D1WriteBody,
+  targetId?: string,
 ): Promise<MutationResult> {
   return call<MutationResult>(
     runnerUrl,
-    dataPath(projectId, `/d1/${encodeURIComponent(database)}/write`),
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/write`, targetId),
     {
       body,
       method: "POST",
@@ -842,10 +872,11 @@ export function d1DeleteRows(
   projectId: string,
   database: string,
   body: D1DeleteRowsBody,
+  targetId?: string,
 ): Promise<MutationResult> {
   return call<MutationResult>(
     runnerUrl,
-    dataPath(projectId, `/d1/${encodeURIComponent(database)}/delete-rows`),
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/delete-rows`, targetId),
     { body, method: "POST" },
   );
 }
@@ -855,10 +886,11 @@ export function d1Query(
   projectId: string,
   database: string,
   body: D1QueryBody,
+  targetId?: string,
 ): Promise<RawQueryResult> {
   return call<RawQueryResult>(
     runnerUrl,
-    dataPath(projectId, `/d1/${encodeURIComponent(database)}/query`),
+    dataPath(projectId, `/d1/${encodeURIComponent(database)}/query`, targetId),
     {
       body,
       method: "POST",
@@ -866,20 +898,32 @@ export function d1Query(
   );
 }
 
-export function listDoClasses(runnerUrl: string, projectId: string): Promise<DoClasses> {
-  return call<DoClasses>(runnerUrl, dataPath(projectId, "/do"));
+export function listDoClasses(
+  runnerUrl: string,
+  projectId: string,
+  targetId?: string,
+): Promise<DoClasses> {
+  return call<DoClasses>(runnerUrl, dataPath(projectId, "/do", targetId));
 }
 
 export function inspectDoClass(
   runnerUrl: string,
   projectId: string,
   className: string,
+  targetId?: string,
 ): Promise<DoInspect> {
-  return call<DoInspect>(runnerUrl, dataPath(projectId, `/do/${encodeURIComponent(className)}`));
+  return call<DoInspect>(
+    runnerUrl,
+    dataPath(projectId, `/do/${encodeURIComponent(className)}`, targetId),
+  );
 }
 
-export function listBuckets(runnerUrl: string, projectId: string): Promise<R2Buckets> {
-  return call<R2Buckets>(runnerUrl, dataPath(projectId, "/r2"));
+export function listBuckets(
+  runnerUrl: string,
+  projectId: string,
+  targetId?: string,
+): Promise<R2Buckets> {
+  return call<R2Buckets>(runnerUrl, dataPath(projectId, "/r2", targetId));
 }
 
 export interface ListObjectsInput {
@@ -893,8 +937,12 @@ export function listObjects(
   projectId: string,
   bucket: string,
   input: ListObjectsInput = {},
+  targetId?: string,
 ): Promise<R2Preview> {
   const params = new URLSearchParams();
+  if (targetId !== undefined && targetId !== "") {
+    params.set("target", targetId);
+  }
   if (input.prefix !== undefined) {
     params.set("prefix", input.prefix);
   }
@@ -916,8 +964,12 @@ export function objectPreview(
   projectId: string,
   bucket: string,
   key: string,
+  targetId?: string,
 ): Promise<R2File> {
   const params = new URLSearchParams({ key });
+  if (targetId !== undefined && targetId !== "") {
+    params.set("target", targetId);
+  }
   return call<R2File>(
     runnerUrl,
     `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
@@ -933,12 +985,16 @@ export async function downloadObject(
   bucket: string,
   key: string,
   signal?: AbortSignal,
+  targetId?: string,
 ): Promise<Blob> {
   const grant = getGrant();
   if (grant === null || grant === "") {
     throw new RunnerError(401, "not_paired", "Pair with the runner first.");
   }
   const params = new URLSearchParams({ key });
+  if (targetId !== undefined && targetId !== "") {
+    params.set("target", targetId);
+  }
   let res: Response;
   try {
     res = await fetch(
@@ -998,12 +1054,16 @@ export async function uploadObject(
   key: string,
   file: Blob,
   input: UploadInput = {},
+  targetId?: string,
 ): Promise<UploadResult> {
   const grant = getGrant();
   if (grant === null || grant === "") {
     throw new RunnerError(401, "not_paired", "Pair with the runner first.");
   }
   const params = new URLSearchParams({ key });
+  if (targetId !== undefined && targetId !== "") {
+    params.set("target", targetId);
+  }
   const contentType = input.contentType ?? file.type;
   const headers: Record<string, string> = { authorization: `Bearer ${grant}` };
   if (contentType !== "") {
@@ -1043,8 +1103,12 @@ export function deleteObject(
   projectId: string,
   bucket: string,
   key: string,
+  targetId?: string,
 ): Promise<MutationResult> {
   const params = new URLSearchParams({ key });
+  if (targetId !== undefined && targetId !== "") {
+    params.set("target", targetId);
+  }
   return call<MutationResult>(
     runnerUrl,
     `${dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/object`)}?${params.toString()}`,
@@ -1057,10 +1121,11 @@ export function deleteManyObjects(
   projectId: string,
   bucket: string,
   body: R2DeleteManyBody,
+  targetId?: string,
 ): Promise<MutationResult> {
   return call<MutationResult>(
     runnerUrl,
-    dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/delete`),
+    dataPath(projectId, `/r2/${encodeURIComponent(bucket)}/delete`, targetId),
     {
       body,
       method: "POST",

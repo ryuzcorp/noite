@@ -18,6 +18,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
+import { nativeSelect } from "coatx/native-select";
 import { atom } from "ilha";
 
 import {
@@ -29,10 +30,10 @@ import {
   opsSucceeded,
   type OpsConfirm,
 } from "./_lib/machines.ts";
-import { deleteEnv, listEnv, RunnerError, setEnv } from "./_lib/runner.ts";
+import { deleteEnv, listEnv, listTargets, RunnerError, setEnv } from "./_lib/runner.ts";
 import { hasScope } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
-import type { EnvVarView } from "./_lib/v2.ts";
+import type { EnvVarView, TargetSummary } from "./_lib/v2.ts";
 import { NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({
@@ -49,8 +50,14 @@ interface Failure {
   message: string;
 }
 
+function targetLabel(target: TargetSummary): string {
+  return target.kind === "production" ? "production" : target.sourceRef;
+}
+
 function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
   const projectInput = atom("");
+  const targets = atom<TargetSummary[]>([]);
+  const targetInput = atom("");
   const nameInput = atom("");
   const valueInput = atom("");
   const pendingName = atom("");
@@ -69,6 +76,10 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
 
   const canMutate = hasScope("project:deploy");
 
+  function targetId(): string | undefined {
+    return targetInput() === "" ? undefined : targetInput();
+  }
+
   async function load(): Promise<void> {
     const id = projectInput().trim();
     if (id === "") {
@@ -78,7 +89,12 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
     working.set(true);
     failure.set(null);
     try {
-      rows.set(await listEnv(runnerUrl, id));
+      const [vars, targetList] = await Promise.all([
+        listEnv(runnerUrl, id, targetId()),
+        listTargets(runnerUrl, id),
+      ]);
+      rows.set(vars);
+      targets.set(targetList);
     } catch (error) {
       fail(error);
     } finally {
@@ -110,15 +126,15 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
     }
     try {
       if (state.action === "env.delete") {
-        await deleteEnv(runnerUrl, id, pendingName());
+        await deleteEnv(runnerUrl, id, pendingName(), targetId());
       } else {
-        await setEnv(runnerUrl, id, { name: pendingName(), value: valueInput() });
+        await setEnv(runnerUrl, id, { name: pendingName(), value: valueInput() }, targetId());
       }
       // The typed value never renders again: clear it, then show the
       // masked rows the runner returns.
       valueInput.set("");
       confirm.set(opsSucceeded(state));
-      rows.set(await listEnv(runnerUrl, id));
+      rows.set(await listEnv(runnerUrl, id, targetId()));
     } catch (error) {
       confirm.set(
         opsFailed(
@@ -137,7 +153,9 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
         <div class={cardHeader()}>
           <h2 class={cardTitle()}>Env vars</h2>
           <p class={cardDescription()}>
-            Secrets stay masked — a secret row reads empty with its badge, never its value.
+            Secrets stay masked — a secret row reads empty with its badge, never its value. Previews
+            never inherit production values: pick a preview target to read and manage its own
+            overrides (they start empty).
           </p>
         </div>
         <div class={cardContent()}>
@@ -155,6 +173,24 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
               value={projectInput()}
               oninput={(event) => projectInput.set((event.target as HTMLInputElement).value)}
             />
+            <label class={label()} for="env-target">
+              Target (preview overrides are per-target; production rows otherwise)
+            </label>
+            <select
+              id="env-target"
+              class={nativeSelect()}
+              value={targetInput()}
+              onchange={(event) => targetInput.set((event.target as HTMLSelectElement).value)}
+            >
+              <option value="">production (project-level rows)</option>
+              {targets()
+                .filter((target) => target.kind !== "production")
+                .map((target) => (
+                  <option key={target.id} value={target.id}>
+                    {targetLabel(target)}
+                  </option>
+                ))}
+            </select>
             <Row>
               <button
                 type="button"

@@ -1,19 +1,21 @@
 // Data: D1 browsing/editing, read-only Durable Object inspection, and
-// R2 browsing/upload/delete against production storage. Data views are
-// production-only while per-target fleet storage is absent: preview grants
-// and preview targets answer 403 `preview_data_shared`, rendered as the
-// production-only notice, never as rows.
+// R2 browsing/upload/delete against the selected target's own isolated
+// storage (SPEC-V2 §4.2). A target-scoped grant sees only its own target.
 
 import * as stylex from "@stylexjs/stylex";
+import { button } from "coatx/button";
 import { card, cardContent } from "coatx/card";
 import { input } from "coatx/input";
 import { label } from "coatx/label";
+import { nativeSelect } from "coatx/native-select";
 import { atom } from "ilha";
 
 import { DoPanel } from "./_data-do.tsx";
 import { D1Panel } from "./_data-d1.tsx";
 import { R2Panel } from "./_data-r2.tsx";
+import { listTargets, RunnerError } from "./_lib/runner.ts";
 import { readSession } from "./_lib/store.ts";
+import type { TargetSummary } from "./_lib/v2.ts";
 import { Note, PageHeader, Subtle, Unpaired } from "./_ui.tsx";
 
 const styles = stylex.create({
@@ -24,13 +26,45 @@ const styles = stylex.create({
   },
 });
 
+function targetLabel(target: TargetSummary): string {
+  return target.kind === "production" ? "production" : target.sourceRef;
+}
+
 function DataPanels({ runnerUrl }: { runnerUrl: string }) {
   const projectInput = atom("");
+  const targets = atom<TargetSummary[]>([]);
+  const targetInput = atom("");
+  const failure = atom<string | null>(null);
+  const working = atom(false);
+
+  async function loadTargets(): Promise<void> {
+    const id = projectInput().trim();
+    if (id === "") {
+      failure.set("Enter a project id.");
+      return;
+    }
+    working.set(true);
+    failure.set(null);
+    try {
+      targets.set(await listTargets(runnerUrl, id));
+      targetInput.set("");
+    } catch (error) {
+      failure.set(error instanceof RunnerError ? `${error.code}: ${error.message}` : String(error));
+    } finally {
+      working.set(false);
+    }
+  }
+
+  const projectId = projectInput().trim();
+  const targetId = targetInput() === "" ? undefined : targetInput();
+  const panelKey = `${projectId}::${targetInput()}`;
+  const failureSnapshot = failure();
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <Note title="Production data only">
-        Data views address production storage. Until per-target fleet storage lands, preview grants
-        and preview targets are refused — pair a production data grant to browse and edit.
+      <Note title="One target's own storage">
+        Data views address the selected target's isolated storage — production or one preview —
+        never another target's bytes. A target-scoped grant sees only its own target; a preview
+        target with no deploy yet reads as not found.
       </Note>
       <section aria-label="Project" class={card()}>
         <div class={cardContent()}>
@@ -48,28 +82,58 @@ function DataPanels({ runnerUrl }: { runnerUrl: string }) {
               value={projectInput()}
               oninput={(event) => projectInput.set((event.target as HTMLInputElement).value)}
             />
-            {projectInput().trim() === "" ? (
+            <div>
+              <button class={button()} onclick={() => void loadTargets()} type="button">
+                {working() ? "Loading…" : "Load targets"}
+              </button>
+            </div>
+            {failureSnapshot !== null ? <Subtle>{failureSnapshot}</Subtle> : null}
+            {projectId === "" ? (
               <Subtle>Enter a project id — every section below reads it.</Subtle>
-            ) : null}
+            ) : (
+              <div class={stylex.attrs(styles.stack).class}>
+                <label class={label()} for="data-target">
+                  Target
+                </label>
+                <select
+                  id="data-target"
+                  class={nativeSelect()}
+                  value={targetInput()}
+                  onchange={(event) => targetInput.set((event.target as HTMLSelectElement).value)}
+                >
+                  <option value="">production (default)</option>
+                  {targets()
+                    .filter((target) => target.kind !== "production")
+                    .map((target) => (
+                      <option key={target.id} value={target.id}>
+                        {targetLabel(target)}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
           </div>
         </div>
       </section>
-      {projectInput().trim() === "" ? null : (
+      {projectId === "" ? null : (
         <div class={stylex.attrs(styles.stack).class}>
           <D1Panel
-            key={`d1-${projectInput().trim()}`}
+            key={`d1-${panelKey}`}
             runnerUrl={runnerUrl}
-            projectId={projectInput().trim()}
+            projectId={projectId}
+            targetId={targetId}
           />
           <DoPanel
-            key={`do-${projectInput().trim()}`}
+            key={`do-${panelKey}`}
             runnerUrl={runnerUrl}
-            projectId={projectInput().trim()}
+            projectId={projectId}
+            targetId={targetId}
           />
           <R2Panel
-            key={`r2-${projectInput().trim()}`}
+            key={`r2-${panelKey}`}
             runnerUrl={runnerUrl}
-            projectId={projectInput().trim()}
+            projectId={projectId}
+            targetId={targetId}
           />
         </div>
       )}
@@ -82,7 +146,10 @@ export default function DataPage() {
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
-        <PageHeader title="Data" description="D1, Durable Objects, and R2 on production storage." />
+        <PageHeader
+          title="Data"
+          description="D1, Durable Objects, and R2 on the selected target\u2019s storage."
+        />
         <Unpaired what="Data views" />
       </div>
     );

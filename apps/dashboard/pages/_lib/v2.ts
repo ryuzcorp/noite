@@ -403,11 +403,12 @@ export interface SettingsDomain {
 
 // --- Farol data (D1 / Durable Objects / R2) ---------------------------------
 //
-// Every data route is production-only while per-target fleet storage is
-// absent: any `?target=` naming a preview row, and any target-scoped grant,
-// is refused as typed 403 `preview_data_shared`. Reads need
-// `project:data:read`; every mutation — including every raw query, which has
-// no per-statement engine time limit — needs `project:data:write`.
+// Every data route takes an optional `?target=` naming a
+// `deployment_target` row (absent = production): each target addresses its
+// own isolated storage, and a target-scoped grant may address only its own
+// target. Reads need `project:data:read`; every mutation — including every
+// raw query, which has no per-statement engine time limit — needs
+// `project:data:write`.
 
 /** `GET .../data/d1`: D1 database names bound in the deployed config. */
 export interface D1Databases {

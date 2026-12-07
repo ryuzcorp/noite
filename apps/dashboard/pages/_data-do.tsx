@@ -46,7 +46,15 @@ interface Failure {
   retryAfterMs?: number | null;
 }
 
-export function DoPanel({ runnerUrl, projectId }: { runnerUrl: string; projectId: string }) {
+export function DoPanel({
+  runnerUrl,
+  projectId,
+  targetId,
+}: {
+  runnerUrl: string;
+  projectId: string;
+  targetId?: string;
+}) {
   const classes = atom<string[]>([]);
   const className = atom("");
   const inspection = atom<DoInspect | null>(null);
@@ -79,7 +87,7 @@ export function DoPanel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      const next = await listDoClasses(runnerUrl, projectId);
+      const next = await listDoClasses(runnerUrl, projectId, targetId);
       classes.set(next.classes);
       if (next.classes.length === 1 && className() === "") {
         className.set(next.classes[0] ?? "");
@@ -106,7 +114,7 @@ export function DoPanel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      inspection.set(await inspectDoClass(runnerUrl, projectId, name));
+      inspection.set(await inspectDoClass(runnerUrl, projectId, name, targetId));
     } catch (error) {
       fail(error);
     } finally {

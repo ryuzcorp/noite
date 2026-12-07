@@ -26,20 +26,20 @@ test("a non-403 keeps the runner code and message", async () => {
   expect(html).not.toContain("Needs scope");
 });
 
-test("a preview-shared denial renders the production-only notice", async () => {
+test("a data 404 keeps the runner code and message (undeployed preview storage)", async () => {
   const html = await renderHtml(
     () => (
       <DataDenied
-        status={403}
-        code="preview_data_shared"
-        message="preview targets share production storage"
+        status={404}
+        code="not_found"
+        message="preview storage not deployed"
         scope="project:data:read"
       />
     ),
     { markers: false, snapshot: false },
   );
-  expect(html).toContain("Production data only");
-  expect(html).toContain("preview targets share production storage");
+  expect(html).toContain("not_found");
+  expect(html).toContain("preview storage not deployed");
   expect(html).not.toContain("Needs scope");
 });
 

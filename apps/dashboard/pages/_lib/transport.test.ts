@@ -20,6 +20,7 @@ import {
   listDatabases,
   listDeployments,
   listDoClasses,
+  listEnv,
   listObjects,
   listProjects,
   listTables,
@@ -235,6 +236,20 @@ test("DO inspection and bucket listing hit the data paths", async () => {
   expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/data/do/C");
   await listBuckets("https://runner.example", "p1");
   expect(seen[3]?.url).toBe("https://runner.example/v2/projects/p1/data/r2");
+});
+
+test("data calls address a preview target with ?target=", async () => {
+  globalThis.fetch = stubFetch as typeof fetch;
+  pair();
+  nextBody = { databases: [] };
+  await listDatabases("https://runner.example", "p1", "t-preview");
+  expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/d1?target=t-preview");
+  nextBody = { classes: [] };
+  await listDoClasses("https://runner.example", "p1", "t-preview");
+  expect(seen[1]?.url).toBe("https://runner.example/v2/projects/p1/data/do?target=t-preview");
+  nextBody = [] as unknown as Record<string, unknown>;
+  await listEnv("https://runner.example", "p1", "t-preview");
+  expect(seen[2]?.url).toBe("https://runner.example/v2/projects/p1/env?target=t-preview");
 });
 
 test("object listing carries prefix, cursor, and limit", async () => {

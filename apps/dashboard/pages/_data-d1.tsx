@@ -122,7 +122,15 @@ function emptyDrafts(
   return drafts;
 }
 
-export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId: string }) {
+export function D1Panel({
+  runnerUrl,
+  projectId,
+  targetId,
+}: {
+  runnerUrl: string;
+  projectId: string;
+  targetId?: string;
+}) {
   const databases = atom<string[]>([]);
   const database = atom("");
   const tables = atom<D1TableInfo[]>([]);
@@ -164,7 +172,7 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      const next = await listDatabases(runnerUrl, projectId);
+      const next = await listDatabases(runnerUrl, projectId, targetId);
       databases.set(next.databases);
       if (next.databases.length === 1 && database() === "") {
         database.set(next.databases[0] ?? "");
@@ -191,7 +199,7 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     working.set(true);
     failure.set(null);
     try {
-      const next = await listTables(runnerUrl, projectId, db);
+      const next = await listTables(runnerUrl, projectId, db, targetId);
       tables.set(next.tables);
       rows.set(null);
       schema.set(null);
@@ -212,16 +220,23 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     failure.set(null);
     try {
       const [nextSchema, nextRows] = await Promise.all([
-        tableSchema(runnerUrl, projectId, db, tbl),
-        tableRows(runnerUrl, projectId, db, tbl, {
-          page: nextPage,
-          pageSize: PAGE_SIZE,
-          search: search().trim() === "" ? undefined : search().trim(),
-          sort:
-            sortColumn().trim() === ""
-              ? undefined
-              : { column: sortColumn().trim(), desc: sortDesc() },
-        }),
+        tableSchema(runnerUrl, projectId, db, tbl, targetId),
+        tableRows(
+          runnerUrl,
+          projectId,
+          db,
+          tbl,
+          {
+            page: nextPage,
+            pageSize: PAGE_SIZE,
+            search: search().trim() === "" ? undefined : search().trim(),
+            sort:
+              sortColumn().trim() === ""
+                ? undefined
+                : { column: sortColumn().trim(), desc: sortDesc() },
+          },
+          targetId,
+        ),
       ]);
       schema.set(nextSchema);
       rows.set(nextRows);
@@ -327,16 +342,28 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
         return;
       }
       if (state.op === "insert") {
-        await d1Write(runnerUrl, projectId, db, { op: "insert", table: state.table, values });
+        await d1Write(
+          runnerUrl,
+          projectId,
+          db,
+          { op: "insert", table: state.table, values },
+          targetId,
+        );
       } else {
         const original = editOriginal();
         const keyColumns = schema()?.columns ?? [];
-        await d1Write(runnerUrl, projectId, db, {
-          key: original === null ? {} : rowKey(keyColumns, original),
-          op: "update",
-          table: state.table,
-          values,
-        });
+        await d1Write(
+          runnerUrl,
+          projectId,
+          db,
+          {
+            key: original === null ? {} : rowKey(keyColumns, original),
+            op: "update",
+            table: state.table,
+            values,
+          },
+          targetId,
+        );
       }
       edit.set(rowEditSucceeded(state));
       await loadTables();
@@ -372,7 +399,13 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
       // (`key must match the primary key`); the full row 500s on any
       // table with non-key columns. Same `rowKey` reduction as updates.
       const keyColumns = schema()?.columns ?? [];
-      await d1DeleteRows(runnerUrl, projectId, db, { keys: [rowKey(keyColumns, key)], table: tbl });
+      await d1DeleteRows(
+        runnerUrl,
+        projectId,
+        db,
+        { keys: [rowKey(keyColumns, key)], table: tbl },
+        targetId,
+      );
       confirm.set(opsSucceeded(state));
       pendingKey.set(null);
       await loadTables();
@@ -413,10 +446,16 @@ export function D1Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     try {
       const parsed = Number.parseInt(maxRows().trim(), 10);
       queryResult.set(
-        await d1Query(runnerUrl, projectId, db, {
-          maxRows: maxRows().trim() === "" || Number.isNaN(parsed) ? undefined : parsed,
-          sql: statement,
-        }),
+        await d1Query(
+          runnerUrl,
+          projectId,
+          db,
+          {
+            maxRows: maxRows().trim() === "" || Number.isNaN(parsed) ? undefined : parsed,
+            sql: statement,
+          },
+          targetId,
+        ),
       );
     } catch (error) {
       fail("project:data:write", error);
