@@ -84,7 +84,9 @@ pub async fn drive_upload(
                 .split('/')
                 .any(|s| s.is_empty() || s == "." || s == "..")
         {
-            return Err(fail(format!("asset {raw_path:?} is not a safe relative path")));
+            return Err(fail(format!(
+                "asset {raw_path:?} is not a safe relative path"
+            )));
         }
         let blake3 = meta
             .get("blake3")

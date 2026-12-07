@@ -711,7 +711,7 @@ async fn resolve_worker(
     let bad = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
     match (&payload.worker_files, &payload.worker_input) {
         (Some(_), Some(_)) => Err(bad(
-            "workerFiles and workerInput are mutually exclusive".into(),
+            "workerFiles and workerInput are mutually exclusive".into()
         )),
         (None, None) => Err(bad("a Worker is required: upload modules first".into())),
         (Some(files), None) => {
@@ -989,7 +989,10 @@ mod tests {
             wrangler_asset_hash(b"hello void", ""),
             "6d19e2009dd6c90ca75cc6a148691c5e"
         );
-        assert_eq!(wrangler_asset_hash(b"x", "map"), "32e42566e76d6c519f449f0a3dd1f263");
+        assert_eq!(
+            wrangler_asset_hash(b"x", "map"),
+            "32e42566e76d6c519f449f0a3dd1f263"
+        );
         // Raw-content BLAKE3 never matches the label.
         assert_ne!(
             &blake3::hash(b"hello void").to_hex().to_string()[..32],
