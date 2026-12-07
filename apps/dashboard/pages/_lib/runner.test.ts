@@ -8,6 +8,7 @@ import {
   newIdempotencyKey,
   newVerifier,
   normalizeApiBase,
+  RunnerError,
   runnerUrlError,
   s256Challenge,
   shaError,
@@ -32,6 +33,8 @@ describe("runnerUrlError", () => {
       expect(runnerUrlError(raw)).toBe(expected);
       if (expected === null) {
         expect(normalizeApiBase(raw)).toBe(new URL(raw).origin);
+      } else {
+        expect(() => normalizeApiBase(raw)).toThrow(RunnerError);
       }
     });
   }
@@ -65,10 +68,24 @@ describe("PKCE", () => {
   });
 
   test("the approve command pins scopes and the challenge", () => {
-    const command = approveCommand("challenge-abc", ["project:read", "project:deploy"]);
+    const command = approveCommand(
+      "challenge-abc",
+      ["project:read", "project:deploy"],
+      "proj_01-abc",
+    );
     expect(command).toContain("--challenge challenge-abc");
     expect(command).toContain("--scope project:read");
     expect(command).toContain("--scope project:deploy");
+    expect(command).toContain("--project proj_01-abc");
     expect(command).toContain("noite-runner admin approve create");
+  });
+
+  test("the approve command drops a hostile project id instead of quoting it", () => {
+    for (const hostile of ["a; rm -rf /", "$(evil)", "a`b`", "a\n--principal x", "a b", ""]) {
+      const command = approveCommand("challenge-abc", ["project:read"], hostile);
+      expect(command).not.toContain("--project");
+      expect(command).not.toContain(hostile === "" ? "PLACEHOLDER-NEVER-MATCHES" : hostile);
+      expect(command).toContain("--challenge challenge-abc");
+    }
   });
 });
