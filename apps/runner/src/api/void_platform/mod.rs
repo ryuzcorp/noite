@@ -164,14 +164,28 @@ async fn grant_middleware(
         .filter_map(|v| v.to_str().ok())
         .find_map(|v| v.strip_prefix("Bearer ").map(str::to_string));
     let Some(token) = token else {
-        return (StatusCode::UNAUTHORIZED, "bearer token required").into_response();
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "missing token",
+            "bearer token required".into(),
+        );
     };
     match crate::authority::authenticate(&state.pool, &token).await {
         Ok(Some(access)) => {
             req.extensions_mut().insert(access);
             next.run(req).await
         }
-        Ok(None) => (StatusCode::UNAUTHORIZED, "unknown or revoked token").into_response(),
+        // The stock CLI decides "re-login" vs "fatal" on this exact code
+        // (`isExpiredTokenError` needs status 401 + `error:
+        // "invalid or expired token"` parsed from a JSON body): a dead
+        // stored credential must read as expired so `void connect` starts
+        // a fresh browser login instead of aborting. Plaintext here made
+        // every stale keyring token a fatal connect failure.
+        Ok(None) => err(
+            StatusCode::UNAUTHORIZED,
+            "invalid or expired token",
+            "unknown or revoked token".into(),
+        ),
         Err(err) => {
             tracing::error!(error = %err, "void grant lookup failed");
             (StatusCode::SERVICE_UNAVAILABLE, "authority unavailable").into_response()

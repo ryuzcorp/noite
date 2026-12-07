@@ -39,6 +39,14 @@ pub(crate) fn upload_bundle_key(app_id: &str, sha: &str) -> String {
     format!("git/{app_id}/noite-uploads/{sha}.bundle")
 }
 
+/// S3 prefix listing one app's upload tip bundles. The driver's gate lists
+/// this prefix and matches [`upload_bundle_key`]: both derive from the app
+/// id in this one place so the writer and the gate cannot drift apart
+/// (a slug here would miss every bundle the upload laid).
+pub(crate) fn upload_bundle_prefix(app_id: &str) -> String {
+    format!("git/{app_id}/noite-uploads/")
+}
+
 /// Mirror ref one upload artifact fetches into. Never a real branch: the
 /// target's serving SHA/artifact digest come from the upload, and no git
 /// history is rewritten.
@@ -738,6 +746,11 @@ mod tests {
             upload_bundle_key("app-one", "abc"),
             upload_bundle_key("app-two", "abc")
         );
+        // The driver's gate lists this prefix and matches the key: a slug
+        // in either position would miss every bundle the upload laid.
+        let prefix = upload_bundle_prefix("app_123");
+        assert!(key.starts_with(&prefix), "{key} vs {prefix}");
+        assert!(!upload_bundle_key("vc", "abc").starts_with(&upload_bundle_prefix("vc-id")));
     }
 
     #[tokio::test]

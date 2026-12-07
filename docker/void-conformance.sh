@@ -228,7 +228,10 @@ GIT_CODE=$(curl -s -o "$WORK/git-refusal.json" -w "%{http_code}" -X POST "$RUNNE
   -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
   -d '{"manifest":{"version":7},"assetManifest":{}}')
 [ "$GIT_CODE" = 400 ] && grep -q "created from git" "$WORK/git-refusal.json" && echo "git refusal 400: ok"
-curl -s -X DELETE "$RUNNER/projects/$PROBE_ID" \
-  -H "Authorization: Bearer $APPROVE_TOKEN" | grep -q '"ok":true' && echo "probe deleted: ok"
+ # Cleanup runs on the plane that created the probe: the Void delete path is
+ # instance-admin-only and refuses non-Void apps (B2), so it can never take a
+ # git-sourced probe.
+ curl -s -o /dev/null -w "%{http_code}" -X DELETE "$RUNNER/v1/apps/$PROBE_ID" \
+   -H "Authorization: Bearer $RUNNER_TOKEN" | grep -q "^20" && echo "probe deleted: ok"
 
 log "DONE"

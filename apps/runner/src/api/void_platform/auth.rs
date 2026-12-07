@@ -1675,4 +1675,140 @@ mod tests {
                 .expect("row");
         assert!(row.0.is_empty(), "cleartext code nulled after exchange");
     }
+
+    /// The stock CLI's exact login sequence through the real router, plus
+    /// the stale-credential probe every `void connect` starts with: a dead
+    /// stored bearer must read as `invalid or expired token` — the code the
+    /// CLI's `isExpiredTokenError` keys on — so connect starts a fresh
+    /// browser login instead of aborting on a plaintext 401 it cannot
+    /// classify.
+    #[tokio::test]
+    async fn cli_login_sequence_through_router() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        fn pct(s: &str) -> String {
+            let mut out = String::new();
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }
+
+        async fn roundtrip(
+            app: axum::Router,
+            req: Request<Body>,
+        ) -> (StatusCode, serde_json::Value, String) {
+            let res = app.oneshot(req).await.expect("oneshot");
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, json, text)
+        }
+
+        fn get(uri: String, token: Option<&str>) -> Request<Body> {
+            let mut builder = Request::builder().method("GET").uri(uri);
+            if let Some(t) = token {
+                builder = builder.header("authorization", format!("Bearer {t}"));
+            }
+            builder.body(Body::empty()).expect("request")
+        }
+
+        fn post(uri: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json");
+            if let Some(t) = token {
+                builder = builder.header("authorization", format!("Bearer {t}"));
+            }
+            builder.body(Body::from(body.to_string())).expect("request")
+        }
+
+        let state = void_test_state().await;
+        let app = || {
+            super::super::public_router()
+                .merge(super::super::router(&state))
+                .with_state(state.clone())
+        };
+
+        // The CLI's discovery probe and stored-credential check come first:
+        // a dead bearer must carry the code its expiry matcher reads.
+        let (status, json, _) = roundtrip(app(), get("/me".to_string(), Some("nt_dead"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["error"], "invalid or expired token");
+        let (status, json, _) = roundtrip(app(), get("/me".to_string(), None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["error"], "missing token");
+
+        // `runPlatformLogin`: PKCE pair plus the localhost callback state.
+        let verifier = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+        };
+        let challenge = pkce_challenge(&verifier);
+        let cli_state = hex32();
+        let redirect = format!("http://localhost:9/callback?state={cli_state}");
+        let login_uri = format!(
+            "/auth/login?redirect={}&provider=noite&code_challenge={}&code_challenge_method=S256",
+            pct(&redirect),
+            challenge,
+        );
+        let (status, _, page) = roundtrip(app(), get(login_uri, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let marker = "Request <code>";
+        let start = page.find(marker).expect("request id") + marker.len();
+        let end = page[start..].find("</code>").expect("request id end") + start;
+        let request_id = page[start..end].to_string();
+
+        // The fake browser: approve with the operator grant, poll status.
+        let (_, approver_bearer) =
+            mint_access(&state, "tester", HUMAN_SCOPES.to_vec(), Resource::Instance).await;
+        let (status, _, _) = roundtrip(
+            app(),
+            post(
+                "/auth/cli/approve",
+                Some(&approver_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json, _) = roundtrip(
+            app(),
+            get(format!("/auth/cli/status?request_id={request_id}"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["approved"], true);
+        let code = json["code"].as_str().expect("code").to_string();
+
+        // `exchangeLoginCode`: single POST, no credential, verifier in body.
+        let (status, json, _) = roundtrip(
+            app(),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({ "code": code, "state": cli_state, "code_verifier": verifier }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let token = json["token"].as_str().expect("token").to_string();
+        assert!(token.starts_with("nt_"));
+
+        // `whoami` with the stored bearer: the operator's own identity.
+        let (status, json, _) = roundtrip(app(), get("/me".to_string(), Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["id"], "tester");
+        assert_eq!(json["login"], "operator");
+    }
 }

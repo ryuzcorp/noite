@@ -621,7 +621,7 @@ async fn prepare_attempt(
         .await
         .unwrap_or(false);
     let (object_key, fetch_ref) = if void_marked {
-        let key = match gate_upload(cfg, &app.slug, &row.sha).await {
+        let key = match gate_upload(cfg, &app.id, &row.sha).await {
             UploadGate::Ready(key) => key,
             UploadGate::StoreUnavailable => return Ok(None),
             UploadGate::Missing => {
@@ -820,9 +820,9 @@ enum UploadGate {
     Missing,
 }
 
-async fn gate_upload(cfg: &Config, slug: &str, sha: &str) -> UploadGate {
-    let key = crate::api::void_platform::drive::upload_bundle_key(slug, sha);
-    let prefix = format!("git/{slug}/noite-uploads/");
+async fn gate_upload(cfg: &Config, app_id: &str, sha: &str) -> UploadGate {
+    let key = crate::api::void_platform::drive::upload_bundle_key(app_id, sha);
+    let prefix = crate::api::void_platform::drive::upload_bundle_prefix(app_id);
     let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
         Ok(listing) => listing,
         Err(_) => return UploadGate::StoreUnavailable,
