@@ -43,14 +43,111 @@ use std::path::{Path, PathBuf};
 
 use crate::host::children::Supervised;
 
-/// Loopback-only edge listener the tunnel forwards to. Plain HTTP on
+/// Default loopback edge listener the tunnel forwards to. Plain HTTP on
 /// purpose: Cloudflare terminates visitor TLS, exactly like the
 /// behind-proxy `:80` site. Fixed (not derived from app rows) so the tunnel
-/// target can never be steered at a tenant-chosen address; an override must
-/// still be loopback (see [`is_loopback_authority`]).
+/// target can never be steered at a tenant-chosen address; an override via
+/// `NOITE_TUNNEL_EDGE_UPSTREAM` must still be loopback (see [`parse_edge_bind`]).
 pub const TUNNEL_EDGE_BIND: &str = "127.0.0.1:8091";
-/// URL form of [`TUNNEL_EDGE_BIND`] for cloudflared `service` entries.
-pub const TUNNEL_EDGE_URL: &str = "http://127.0.0.1:8091";
+
+/// The one tunnel edge address: the Caddy listener (`host::caddy` renders
+/// its site `bind` and scoped `servers` block from this) and the cloudflared
+/// target (`TunnelConfig::edge_upstream`) share the parse below, so the two
+/// can never diverge — a `NOITE_TUNNEL_EDGE_UPSTREAM` the Caddy render does
+/// not bind is a boot error, never a tunnel forwarding into the void.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeBind {
+    /// Unbracketed host for Caddy's `bind` directive (`127.0.0.1`, `::1`).
+    /// `localhost` canonicalizes to `127.0.0.1` so the address compares
+    /// equal without a DNS lookup.
+    pub host: String,
+    pub port: u16,
+}
+
+impl EdgeBind {
+    /// `host:port` authority (`[::1]:8091` for v6): the `servers` block
+    /// address and the cloudflared target share this one string.
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// URL form of [`EdgeBind::authority`] for cloudflared `service` entries.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.authority())
+    }
+}
+
+/// Parse `NOITE_TUNNEL_EDGE_UPSTREAM` (or its absence) into the canonical
+/// edge bind. Accepts a bare `ip:port` authority or an `http(s)://` URL
+/// with an optional path; anything non-loopback — or without an explicit
+/// port — is an error, since the tunnel target must be exactly what Caddy
+/// binds.
+pub fn parse_edge_bind(raw: Option<&str>) -> Result<EdgeBind, String> {
+    let raw = raw
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(TUNNEL_EDGE_BIND);
+    if !is_loopback_authority(raw) {
+        return Err(format!(
+            "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} must stay loopback (e.g. {TUNNEL_EDGE_BIND})"
+        ));
+    }
+    let mut rest = raw.trim();
+    if let Some((_, after)) = rest.rsplit_once("://") {
+        rest = after;
+    }
+    rest = rest.split(['/', '?']).next().unwrap_or(rest);
+    let (host, port) = if let Some(stripped) = rest.strip_prefix('[') {
+        let (host, port) = stripped.rsplit_once("]:").ok_or_else(|| {
+            format!(
+                "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} must be [ip]:port (e.g. {TUNNEL_EDGE_BIND})"
+            )
+        })?;
+        (host.to_string(), port)
+    } else if rest.matches(':').count() > 1 {
+        return Err(format!(
+            "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} must be [ip]:port for IPv6 (e.g. [::1]:8091)"
+        ));
+    } else {
+        let (host, port) = rest.rsplit_once(':').ok_or_else(|| {
+            format!(
+                "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} needs an explicit port (e.g. {TUNNEL_EDGE_BIND})"
+            )
+        })?;
+        (host.to_string(), port)
+    };
+    let port: u16 = port.parse().map_err(|_| {
+        format!(
+            "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} needs an explicit port (e.g. {TUNNEL_EDGE_BIND})"
+        )
+    })?;
+    if port == 0 {
+        return Err(format!(
+            "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} needs an explicit port (e.g. {TUNNEL_EDGE_BIND})"
+        ));
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(EdgeBind {
+            host: "127.0.0.1".to_string(),
+            port,
+        });
+    }
+    let host = host.trim_matches(['[', ']']).to_string();
+    if host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+    {
+        Ok(EdgeBind { host, port })
+    } else {
+        Err(format!(
+            "NOITE_TUNNEL_EDGE_UPSTREAM={raw:?} must stay loopback (e.g. {TUNNEL_EDGE_BIND})"
+        ))
+    }
+}
 
 const TUNNEL_BIN_DEFAULT: &str = "cloudflared";
 
@@ -103,8 +200,11 @@ pub enum TunnelCredentials {
 /// than `tunnel`, or unset), so existing installs are unaffected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
-    /// Loopback authority `cloudflared` forwards to. Always loopback;
-    /// defaults to [`TUNNEL_EDGE_BIND`].
+    /// Loopback authority `cloudflared` forwards to, as the canonical
+    /// [`EdgeBind::authority`]. Always loopback; defaults to
+    /// [`TUNNEL_EDGE_BIND`]. Parsed by [`parse_edge_bind`], the same parse
+    /// `host::caddy` renders its listener from, so the tunnel target and the
+    /// Caddy bind cannot diverge.
     pub edge_upstream: String,
     pub credentials: TunnelCredentials,
     pub cloudflared_bin: String,
@@ -206,13 +306,8 @@ impl TunnelConfig {
                 );
             }
         };
-        let edge_upstream = read_env(env, "NOITE_TUNNEL_EDGE_UPSTREAM")
-            .unwrap_or_else(|| TUNNEL_EDGE_BIND.to_string());
-        if !is_loopback_authority(&edge_upstream) {
-            return Err(format!(
-                "NOITE_TUNNEL_EDGE_UPSTREAM={edge_upstream:?} must stay loopback (e.g. {TUNNEL_EDGE_BIND})"
-            ));
-        }
+        let edge_upstream =
+            parse_edge_bind(read_env(env, "NOITE_TUNNEL_EDGE_UPSTREAM").as_deref())?.authority();
         let metrics_bind = read_env(env, "NOITE_TUNNEL_METRICS");
         if let Some(bind) = &metrics_bind {
             if !is_loopback_authority(bind) {
@@ -318,6 +413,9 @@ fn read_token_file(path: &Path) -> anyhow::Result<String> {
 /// after a crash never re-read secrets and never fail halfway.
 struct SpawnPlan {
     bin: String,
+    /// URL form of the canonical edge bind: the address `cloudflared`
+    /// forwards to, identical to the Caddy listener by construction.
+    edge_url: String,
     metrics_bind: Option<String>,
     credentials: TunnelCredentials,
     ingress_path: Option<PathBuf>,
@@ -338,6 +436,9 @@ fn plan(cfg: &TunnelConfig, ingress_path: Option<&Path>) -> anyhow::Result<Spawn
     }
     Ok(SpawnPlan {
         bin: cfg.cloudflared_bin.clone(),
+        edge_url: parse_edge_bind(Some(&cfg.edge_upstream))
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .url(),
         metrics_bind: cfg.metrics_bind.clone(),
         credentials: cfg.credentials.clone(),
         ingress_path: ingress_path.map(Path::to_path_buf),
@@ -386,8 +487,10 @@ fn command_of(plan: &SpawnPlan) -> tokio::process::Command {
     }
     // The child inherits no management sockets: it only dials Cloudflare
     // outbound and forwards to the loopback edge. stdio stays inherited so
-    // its log lines reach the container log like Caddy's.
-    cmd.env("TUNNEL_EDGE", TUNNEL_EDGE_URL);
+    // its log lines reach the container log like Caddy's. The edge address
+    // is the canonical bind Caddy renders, not the default constant, so a
+    // custom `NOITE_TUNNEL_EDGE_UPSTREAM` reaches the child too.
+    cmd.env("TUNNEL_EDGE", &plan.edge_url);
     cmd
 }
 
@@ -450,6 +553,93 @@ mod tests {
         let path = dir.join("token");
         std::fs::write(&path, token).unwrap();
         path
+    }
+
+    #[test]
+    fn edge_bind_defaults_and_canonicalizes() {
+        let _g = LOCK.lock().unwrap();
+        // Unset means the default bind, byte-identical to the constant.
+        assert_eq!(parse_edge_bind(None).unwrap().authority(), TUNNEL_EDGE_BIND);
+        assert_eq!(
+            parse_edge_bind(Some("")).unwrap().authority(),
+            TUNNEL_EDGE_BIND
+        );
+        // `localhost` canonicalizes so the Caddy bind, the `servers` block
+        // and the cloudflared target compare equal without a DNS lookup.
+        for raw in [
+            "127.0.0.1:8091",
+            "localhost:8091",
+            "http://127.0.0.1:8091",
+            "http://localhost:8091/",
+            "http://127.0.0.1:8091/ingress",
+        ] {
+            assert_eq!(
+                parse_edge_bind(Some(raw)).unwrap(),
+                EdgeBind {
+                    host: "127.0.0.1".into(),
+                    port: 8091
+                },
+                "{raw}"
+            );
+        }
+        // A custom loopback port survives end to end as one value.
+        let bind = parse_edge_bind(Some("127.0.0.1:18091")).unwrap();
+        assert_eq!(bind.authority(), "127.0.0.1:18091");
+        assert_eq!(bind.url(), "http://127.0.0.1:18091");
+        // IPv6 loopback keeps its brackets in the authority form.
+        let bind = parse_edge_bind(Some("[::1]:18091")).unwrap();
+        assert_eq!(bind.host, "::1");
+        assert_eq!(bind.port, 18091);
+        assert_eq!(bind.authority(), "[::1]:18091");
+        assert_eq!(bind.url(), "http://[::1]:18091");
+    }
+
+    #[test]
+    fn edge_bind_refuses_non_loopback_or_portless_values() {
+        let _g = LOCK.lock().unwrap();
+        // Off-box and port-less values fail naming the var: the tunnel
+        // target must be exactly what the Caddy render binds.
+        for raw in [
+            "10.0.0.8:8091",
+            "192.168.1.2:8091",
+            "0.0.0.0:8091",
+            "example.com:8091",
+            "127.0.0.1",
+            "localhost",
+            "127.0.0.1:http",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "::1",
+        ] {
+            let err = parse_edge_bind(Some(raw)).unwrap_err();
+            assert!(err.contains("NOITE_TUNNEL_EDGE_UPSTREAM"), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn edge_upstream_and_caddy_bind_share_one_parse() {
+        let _g = LOCK.lock().unwrap();
+        // The cloudflared target and the Caddy listener derive from the
+        // same env var through the same parse: assert the equality the
+        // render depends on, at a non-default port.
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = token_file(&dir, "tok");
+        let cfg = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", token.to_str().unwrap()),
+            ("NOITE_TUNNEL_EDGE_UPSTREAM", "localhost:18091"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.edge_upstream, "127.0.0.1:18091");
+        assert_eq!(
+            cfg.edge_upstream,
+            parse_edge_bind(Some("localhost:18091"))
+                .unwrap()
+                .authority()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -664,7 +854,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("noite-tunnel-ingress-{}", std::process::id()));
         let path = write_ingress_file(&dir, TUNNEL_EDGE_BIND).await.unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(body.contains(TUNNEL_EDGE_URL), "{body}");
+        assert!(
+            body.contains(&parse_edge_bind(None).unwrap().url()),
+            "{body}"
+        );
         assert!(body.contains("http_status:404"), "{body}");
         for forbidden in [
             "2019",

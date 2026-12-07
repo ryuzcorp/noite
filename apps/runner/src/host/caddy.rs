@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use super::tunnel::TUNNEL_EDGE_BIND;
+use super::tunnel::parse_edge_bind;
 use crate::config::{is_localhost_domain, Config};
 use crate::host::env_gate;
 
@@ -482,7 +482,7 @@ fn static_caddyfile(cfg: &Config) -> String {
     // `private_ranges` stays the operator's explicit choice there and is
     // never injected.
     if cfg.tunnel_ingress {
-        lines.push(format!("\tservers {TUNNEL_EDGE_BIND} {{"));
+        lines.push(format!("\tservers {} {{", cfg.tunnel_edge_bind));
         lines.extend(server_timeouts());
         lines.push("\t\ttrusted_proxies static 127.0.0.0/8 ::1/128".into());
         lines.push("\t\tclient_ip_headers CF-Connecting-IP X-Forwarded-For".into());
@@ -536,14 +536,13 @@ fn static_caddyfile(cfg: &Config) -> String {
     // alone never does. Always present; `cloudflared --url` points here,
     // raw runner/RustFS/SSH sockets are never tunnel targets (see
     // `host::tunnel::ingress_yaml`), and no inbound port is required.
-    let (tunnel_ip, tunnel_port) = TUNNEL_EDGE_BIND
-        .rsplit_once(':')
-        .expect("TUNNEL_EDGE_BIND is ip:port");
+    let edge = parse_edge_bind(Some(&cfg.tunnel_edge_bind))
+        .expect("Config::tunnel_edge_bind is validated at boot");
     lines.push(String::new());
     lines.extend(serving_site(
-        &format!("http://:{tunnel_port}"),
+        &format!("http://:{}", edge.port),
         false,
-        Some(tunnel_ip),
+        Some(&edge.host),
         cfg,
     ));
     lines.join("\n")
@@ -571,6 +570,7 @@ pub async fn write_static_caddyfile(cfg: &Config) -> anyhow::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tunnel::TUNNEL_EDGE_BIND;
     use super::*;
     use crate::config::{config_for_tests, TrustedProxies};
 
@@ -944,8 +944,7 @@ mod tests {
     /// The `caddy` binary that can adapt the rendered Caddyfile:
     /// `NOITE_CADDY_BIN` first, then `caddy` on PATH. The binary must be
     /// the image-built one (`docker/Dockerfile` caddy-build stage): stock
-    /// releases lack the `edge_routes` module and fail the adapt. Test
-    /// envs without it skip with a message instead of failing.
+    /// releases lack the `edge_routes` module and fail the adapt.
     fn caddy_bin() -> Option<String> {
         if let Ok(bin) = std::env::var("NOITE_CADDY_BIN") {
             if !bin.is_empty() {
@@ -959,6 +958,26 @@ mod tests {
             .status()
             .is_ok_and(|status| status.success())
             .then(|| "caddy".to_string())
+    }
+
+    /// Resolve the adapt binary or decide the test's fate: CI provisions the
+    /// image-built caddy (see the `rust` job), so a missing binary there is
+    /// a red gate, not a skip. Local runs without one still skip with a
+    /// message instead of failing.
+    fn adapt_gate() -> Option<String> {
+        if let Some(bin) = caddy_bin() {
+            return Some(bin);
+        }
+        if std::env::var("CI").is_ok() {
+            panic!(
+                "caddy adapt check needs the image-built caddy: CI provisions it via the \
+                 Dockerfile caddy-build stage (NOITE_CADDY_BIN); refusing to skip the gate"
+            );
+        }
+        eprintln!(
+            "SKIP caddy adapt check: no caddy binary (set NOITE_CADDY_BIN to the image-built caddy)"
+        );
+        None
     }
 
     /// Collect every `host` matcher value under a server's routes,
@@ -982,24 +1001,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tunnel_listener_adapts_to_loopback_with_scoped_trust() {
-        // String tests above pin the rendered Caddyfile; this one pins
-        // what Caddy actually builds from it: the scoped `servers` block
-        // must land on the tunnel server (address match, not merge), the
-        // tunnel listener must be loopback-only, and any Host must route.
-        let Some(bin) = caddy_bin() else {
-            eprintln!(
-                "SKIP caddy adapt check: no caddy binary (set NOITE_CADDY_BIN to the image-built caddy)"
-            );
-            return;
-        };
-        let mut cfg = prod_config();
-        cfg.tunnel_ingress = true;
-        let dir = std::env::temp_dir().join(format!("noite-caddy-adapt-{}", std::process::id()));
+    /// Adapt `cfg`'s render through the image-built caddy. `tag` keeps the
+    /// scratch dir unique across parallel tests in one process.
+    fn adapt_caddyfile(cfg: &Config, tag: &str) -> serde_json::Value {
+        let bin = adapt_gate().expect("adapt gate decided skip-or-fail above");
+        let dir = std::env::temp_dir().join(format!(
+            "noite-caddy-adapt-{tag}-{}-{}",
+            std::process::id(),
+            format!("{:?}", std::thread::current().id()).replace(['(', ')', ' '], "")
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Caddyfile");
-        std::fs::write(&file, static_caddyfile(&cfg)).unwrap();
+        std::fs::write(&file, static_caddyfile(cfg)).unwrap();
         let adapted = std::process::Command::new(&bin)
             .args(["adapt", "--adapter", "caddyfile", "--config"])
             .arg(&file)
@@ -1011,15 +1024,22 @@ mod tests {
             "caddy adapt failed: {}",
             String::from_utf8_lossy(&adapted.stderr)
         );
-        let json: serde_json::Value =
-            serde_json::from_slice(&adapted.stdout).expect("adapt emits JSON");
+        serde_json::from_slice(&adapted.stdout).expect("adapt emits JSON")
+    }
+
+    /// Pin what Caddy builds from the render for the tunnel server at
+    /// `bind`: the scoped `servers` block must land on that server (address
+    /// match, not merge), the listener must be loopback-only, and any Host
+    /// must route.
+    fn assert_tunnel_server(json: &serde_json::Value, bind: &str) {
+        let port = bind.rsplit_once(':').expect("bind is ip:port").1;
         let servers = json
             .pointer("/apps/http/servers")
             .and_then(|servers| servers.as_object())
             .expect("adapted servers");
         let tunnel: Vec<(&String, &serde_json::Value)> = servers
             .iter()
-            .filter(|(_, server)| server["listen"] == serde_json::json!(["127.0.0.1:8091"]))
+            .filter(|(_, server)| server["listen"] == serde_json::json!([bind]))
             .collect();
         assert_eq!(tunnel.len(), 1, "one loopback tunnel server:\n{json:#}");
         let (_, tunnel) = tunnel[0];
@@ -1058,10 +1078,11 @@ mod tests {
         assert!(hosts.is_empty(), "tunnel routes match hosts: {hosts:?}");
         // The public listeners keep no proxy trust, and nothing listens
         // on the tunnel port outside loopback.
+        let loopback = format!("127.0.0.1:{port}");
         for (name, server) in servers {
             let listen = server["listen"].to_string();
             assert!(
-                !listen.contains(":8091") || listen.contains("127.0.0.1:8091"),
+                !listen.contains(&format!(":{port}")) || listen.contains(&loopback),
                 "server {name} on a non-loopback tunnel port: {listen}"
             );
             if server["listen"] == serde_json::json!([":80"])
@@ -1080,5 +1101,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tunnel_listener_adapts_to_loopback_with_scoped_trust() {
+        // String tests above pin the rendered Caddyfile; this one pins
+        // what Caddy actually builds from it at the default bind.
+        if adapt_gate().is_none() {
+            return;
+        }
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        let json = adapt_caddyfile(&cfg, "default");
+        assert_tunnel_server(&json, &cfg.tunnel_edge_bind);
+    }
+
+    #[test]
+    fn tunnel_site_follows_the_configured_bind() {
+        // The one edge address: a custom `NOITE_TUNNEL_EDGE_UPSTREAM` moves
+        // the Caddy site, its `bind` and the scoped `servers` block, so the
+        // cloudflared target (same value) cannot miss the listener.
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        cfg.tunnel_edge_bind = "127.0.0.1:18091".into();
+        let out = static_caddyfile(&cfg);
+        assert!(out.contains("\tservers 127.0.0.1:18091 {"), "{out}");
+        assert!(out.contains("http://:18091 {"), "{out}");
+        assert!(out.contains("\tbind 127.0.0.1"), "{out}");
+        assert!(
+            !out.contains("127.0.0.1:8091"),
+            "stale default bind:\n{out}"
+        );
+    }
+
+    #[test]
+    fn tunnel_listener_adapts_on_a_non_default_port() {
+        // The adapt half of the bind move: the scoped trust and the
+        // loopback-only listener land on the custom port too.
+        if adapt_gate().is_none() {
+            return;
+        }
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        cfg.tunnel_edge_bind = "127.0.0.1:18091".into();
+        let json = adapt_caddyfile(&cfg, "custom-port");
+        assert_tunnel_server(&json, "127.0.0.1:18091");
     }
 }

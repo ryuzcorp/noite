@@ -561,7 +561,22 @@ async fn main() -> anyhow::Result<()> {
             return Err(anyhow::anyhow!("tunnel ingress misconfigured: {e}"));
         }
         Ok(None) => None,
-        Ok(Some(cfg)) => Some(host::tunnel::supervise_tunnel(&cfg).await?),
+        Ok(Some(cfg)) => {
+            // The one edge address: the cloudflared target and the Caddy
+            // listener Caddy just booted from must agree. Both derive from
+            // `NOITE_TUNNEL_EDGE_UPSTREAM` through the same parse, so a
+            // mismatch means the two paths drifted apart — refuse the boot
+            // rather than forwarding the tunnel into a listener that is not
+            // there (or binding a listener the tunnel never reaches).
+            if cfg.edge_upstream != config.tunnel_edge_bind {
+                return Err(anyhow::anyhow!(
+                    "tunnel edge mismatch: cloudflared forwards to {} but Caddy binds {}",
+                    cfg.edge_upstream,
+                    config.tunnel_edge_bind
+                ));
+            }
+            Some(host::tunnel::supervise_tunnel(&cfg).await?)
+        }
     };
 
     let procs = host::supervisor::new_procs();

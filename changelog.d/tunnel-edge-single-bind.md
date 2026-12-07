@@ -1,0 +1,3 @@
+### Fixed
+
+- `NOITE_TUNNEL_EDGE_UPSTREAM` and the Caddy tunnel listener can no longer diverge: both the `cloudflared` target and the edge site (`bind` plus the scoped `servers` block carrying the loopback trust) derive from the one parsed value, and the boot refuses a mismatch instead of forwarding the tunnel into a listener that is not there. A non-loopback or port-less value is a boot error naming the variable. CI now builds the image's own Caddy (`Dockerfile` `caddy-build` stage) for the `rust` job, so the `caddy adapt` regression tests run for real instead of skipping — including a non-default-port lane.

@@ -1501,6 +1501,14 @@ pub struct Config {
     /// header even with no `NOITE_TRUSTED_PROXIES`, and the edge counts as
     /// seeing clients.
     pub tunnel_ingress: bool,
+    /// Loopback edge Caddy binds for the tunnel (and any loopback sidecar),
+    /// from `NOITE_TUNNEL_EDGE_UPSTREAM` (default `127.0.0.1:8091`). The one
+    /// value the Caddy listener (`servers` block, site `bind`) and the
+    /// cloudflared target (`TunnelConfig::edge_upstream`) share: the render
+    /// cannot bind one address while the tunnel forwards to another. Checked
+    /// even when the tunnel is off (a typo'd value must fail loudly, never
+    /// arm a wider bind on a later enable).
+    pub tunnel_edge_bind: String,
     /// Edge rate limits, request bounds and trusted proxies.
     pub edge: EdgeLimits,
     /// Operator config for Noite's Void platform proxy: email relay and AI
@@ -1666,6 +1674,23 @@ impl Config {
             ci_allowed_images.push(ci_default_image.clone());
         }
         let ci_network = env_or(&["RUNNER_CI_NETWORK"], "bridge");
+        let tunnel_ingress =
+            crate::host::tunnel::ingress_enabled(std::env::var("NOITE_INGRESS").ok().as_deref())
+                .unwrap_or(false);
+        // The one tunnel edge address (see `tunnel_edge_bind`): parsed here
+        // for the Caddy listener and by `TunnelConfig::from_map` for the
+        // cloudflared target, from the same env var through the same parse.
+        // Recorded as an env problem (never a silent default) so `validate`
+        // refuses the boot naming the var.
+        let tunnel_edge_bind = match crate::host::tunnel::parse_edge_bind(
+            std::env::var("NOITE_TUNNEL_EDGE_UPSTREAM").ok().as_deref(),
+        ) {
+            Ok(bind) => bind.authority(),
+            Err(e) => {
+                env_problems.push(e);
+                crate::host::tunnel::TUNNEL_EDGE_BIND.to_string()
+            }
+        };
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
@@ -1935,10 +1960,8 @@ impl Config {
             control_bundle_dir: env::var("CONTROL_BUNDLE_DIR")
                 .unwrap_or_else(|_| "/opt/noite/control/dist".into()),
             better_auth_url: env::var("BETTER_AUTH_URL").unwrap_or_default(),
-            tunnel_ingress: crate::host::tunnel::ingress_enabled(
-                std::env::var("NOITE_INGRESS").ok().as_deref(),
-            )
-            .unwrap_or(false),
+            tunnel_ingress,
+            tunnel_edge_bind,
             edge: EdgeLimits::from_env(&mut env_problems)?,
             void_proxy: VoidProxyConfig::from_env(&mut env_problems),
             void_sandbox_max_concurrent: env_num(
@@ -2527,6 +2550,7 @@ pub(crate) fn config_for_tests() -> Config {
         control_bundle_dir: "/opt/noite/control/dist".into(),
         better_auth_url: "".into(),
         tunnel_ingress: false,
+        tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
         edge: EdgeLimits::default(),
         void_proxy: VoidProxyConfig::default(),
         void_sandbox_max_concurrent: 4,

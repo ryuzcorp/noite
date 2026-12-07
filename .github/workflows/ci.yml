@@ -112,7 +112,27 @@ jobs:
       - run: cargo fmt --check
       - run: cargo check --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # The adapt tests pin what the image-built Caddy makes of the render,
+      # so this job builds that exact binary: the `caddy-build` stage of the
+      # same Dockerfile the `image` job ships (same CADDY_VERSION pin, same
+      # edge module), exported to a scratch dir. Without it the adapt tests
+      # would skip and the gate would prove nothing — under `CI` they fail
+      # instead of skipping.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8df9637bfbc97413f497069 # v4
+      - name: build image-built caddy
+        working-directory: .
+        run: |
+          docker buildx build --target caddy-build --tag noite-caddy-build --load --file docker/Dockerfile .
+          id=$(docker create noite-caddy-build)
+          mkdir -p /tmp/noite-caddy
+          docker cp "$id:/out/caddy" /tmp/noite-caddy/caddy
+          docker rm "$id" >/dev/null
+          test -x /tmp/noite-caddy/caddy
+          /tmp/noite-caddy/caddy version
+          /tmp/noite-caddy/caddy list-modules | grep -qx 'http.handlers.edge_routes'
       - run: cargo test --locked
+        env:
+          NOITE_CADDY_BIN: /tmp/noite-caddy/caddy
       # The storage contract the runner depends on: Cello fences cells with
       # conditional writes and restores from listings and ranges, so the
       # pinned store is re-qualified here on every PR — a RustFS bump that
