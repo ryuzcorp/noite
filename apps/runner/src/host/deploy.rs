@@ -2891,36 +2891,68 @@ async fn deploy_inner_stages(
                         },
                     )
                     .await?;
-                    migrate_void_app_staged(
-                        MigrateInputs {
-                            pool,
-                            cfg,
-                            app,
-                            target,
-                            src_dir: &src_dir,
-                            deploy_root: &deploy_root,
-                            commit_sha: &commit_sha,
-                            progress: &mut *progress,
-                        },
-                        &cello,
-                        &staged,
-                    )
-                    .await?;
-                    migrated_staged = true;
-                    // Preview auto-seed: the synthetic seed lands right after
-                    // the staged migrations, before any traffic can reach the
-                    // candidate. Production never seeds; a missing seed file is
-                    // a quiet skip.
-                    seed_preview_after_migrate(
-                        cfg,
-                        &cello,
-                        &scope_key,
-                        &deploy_root,
-                        &src_dir,
-                        target,
-                        &mut *progress,
-                    )
-                    .await?;
+                    // Staged migrations invoke the new worker on the live
+                    // node — but only when the serving version can run
+                    // them. A static/asset-only live version (or one that
+                    // never bound the database being migrated) has no
+                    // worker runtime and no D1 route for the invoke, which
+                    // fails the deploy at `migrate` (`D1_ERROR: route RPC
+                    // __D1Database …: RestoreFailed`). Those deploys use
+                    // first-deploy ordering instead: activate below, then
+                    // the post-activation delivery migrates against the
+                    // adopted fleet while the edge still serves the old
+                    // generation (Starting/503 with no prior version)
+                    // until the serving pointer flips after the migrate.
+                    let live_json: Option<&str> = match target.environment() {
+                        Some(env) => env.deployed_config.as_deref(),
+                        None => app.deployed_config.as_deref(),
+                    };
+                    let migrating = migrating_d1_databases(&deploy_root).await?;
+                    match staged_migrate_blocker(live_json, &migrating) {
+                        None => {
+                            migrate_void_app_staged(
+                                MigrateInputs {
+                                    pool,
+                                    cfg,
+                                    app,
+                                    target,
+                                    src_dir: &src_dir,
+                                    deploy_root: &deploy_root,
+                                    commit_sha: &commit_sha,
+                                    progress: &mut *progress,
+                                },
+                                &cello,
+                                &staged,
+                            )
+                            .await?;
+                            migrated_staged = true;
+                            // Preview auto-seed: the synthetic seed lands
+                            // right after the staged migrations, before any
+                            // traffic can reach the candidate. Production
+                            // never seeds; a missing seed file is a quiet
+                            // skip.
+                            seed_preview_after_migrate(
+                                cfg,
+                                &cello,
+                                &scope_key,
+                                &deploy_root,
+                                &src_dir,
+                                target,
+                                &mut *progress,
+                            )
+                            .await?;
+                        }
+                        Some(blocker) => {
+                            progress
+                                .log(
+                                    DeployStatus::Deploying,
+                                    &format!(
+                                        "migrate: {blocker}; activating first, migrating after activation\n"
+                                    ),
+                                )
+                                .await?;
+                        }
+                    }
                 }
                 Err(error) => {
                     refuse_staged_unavailable(
@@ -4236,6 +4268,83 @@ fn plan_snapshot_bindings(
     }
     Ok(bindings)
 }
+/// Whether the serving version can run this deploy's staged D1 migrations:
+/// `None` when it can (the staged delivery runs), otherwise why it cannot
+/// (the deploy uses first-deploy ordering instead). The staged migrate
+/// invokes the new worker on the live node, so the live deployed config
+/// must name a Worker (`main`) and declare every database about to be
+/// migrated. A static/asset-only live version — or one that never bound
+/// the database — has no worker runtime and no D1 route for the invoke,
+/// which fails the deploy at `migrate` (`D1_ERROR: route RPC
+/// __D1Database …: RestoreFailed`). Missing or unreadable live state fails
+/// closed toward post-activation: the serving pointer flips only after the
+/// migrate there, so traffic stays safe either way. An empty database list
+/// (no D1 declared) never blocks: the staged delivery is a no-op log.
+fn staged_migrate_blocker(
+    live_config_json: Option<&str>,
+    migrating_dbs: &[String],
+) -> Option<String> {
+    if migrating_dbs.is_empty() {
+        return None;
+    }
+    let Some(raw) = live_config_json else {
+        return Some("no recorded live config proves a worker/D1 route".to_string());
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Some("the recorded live config does not parse".to_string());
+    };
+    if value
+        .get("main")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return Some("the live version is static/asset-only (no worker)".to_string());
+    }
+    let live_dbs: HashSet<&str> = value
+        .get("d1_databases")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("database_name")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let missing: Vec<&str> = migrating_dbs
+        .iter()
+        .map(String::as_str)
+        .filter(|db| !live_dbs.contains(db))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!("the live version never bound {}", quoted(&missing)))
+}
+
+/// The D1 databases the new generation declares. Activation provisions
+/// them, so a database the live version never bound does not exist until
+/// the activate below — and the staged invoke has no D1 route for it
+/// (`D1_ERROR: route RPC __D1Database …: RestoreFailed`). Upload-sourced
+/// trees never carry migration files beside the worker (they ride inside
+/// the bundle the worker itself applies), so the pending-files plan would
+/// stay empty here and never divert: declaration is the signal. Blocking
+/// I/O, off the async workers like the other tree reads in this pipeline.
+async fn migrating_d1_databases(deploy_root: &Path) -> anyhow::Result<Vec<String>> {
+    let root = deploy_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>(
+            tenant_d1::collect_d1_bindings(&root)?
+                .iter()
+                .map(|binding| binding.database_name.clone())
+                .collect(),
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("migration planning failed: {}", e))?
+}
 
 /// One `cello d1 export DATABASE --output PATH PROJECT` against this
 /// target's own fleet: the same bucket/endpoint/region invocation shape as
@@ -5100,9 +5209,9 @@ mod tests {
         migrate_void_app, migrate_void_app_staged, parse_wrangler_build,
         pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted, refuse_probe_miss,
         refuse_staged_unavailable, sanitize_snapshot_name, seed_preview_after_migrate,
-        snapshot_object_key, snapshot_production_d1_before_migrate, translate_wrangler_config,
-        wipe_worktree, DeployTarget, DeployTrigger, HeavyGate, HeavyPriority, MigrateInputs,
-        Progress, SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
+        snapshot_object_key, snapshot_production_d1_before_migrate, staged_migrate_blocker,
+        translate_wrangler_config, wipe_worktree, DeployTarget, DeployTrigger, HeavyGate,
+        HeavyPriority, MigrateInputs, Progress, SnapshotInputs, PRE_MIGRATION_SNAPSHOT_KEEP,
     };
     use crate::models::DeployStatus;
     use serde_json::json;
@@ -7295,6 +7404,36 @@ mod tests {
             PRE_MIGRATION_SNAPSHOT_KEEP
         )
         .is_empty());
+    }
+    /// A worker deploy onto a static/asset-only live version — or one that
+    /// never bound the database being migrated — cannot run its staged
+    /// migrations: the staged invoke has no worker runtime / D1 route on
+    /// the live node (`D1_ERROR: route RPC __D1Database …: RestoreFailed`).
+    /// Those deploys use first-deploy ordering instead (activate, then
+    /// migrate against the adopted fleet) rather than failing at `migrate`.
+    #[test]
+    fn staged_migrate_defers_when_live_cannot_run_it() {
+        let dbs = vec!["appdb".to_string()];
+        // No recorded live config: fail closed toward post-activation.
+        assert!(staged_migrate_blocker(None, &dbs).is_some());
+        // Static/asset-only live version (no `main`): no worker to invoke.
+        assert!(staged_migrate_blocker(Some(r#"{"name":"a"}"#), &dbs).is_some());
+        // A worker live version that never bound the database either.
+        assert!(staged_migrate_blocker(
+            Some(r#"{"name":"a","main":"w.js","d1_databases":[{"binding":"DB","database_name":"other"}]}"#),
+            &dbs
+        )
+        .is_some());
+        // A worker live version binding the same database: staged runs.
+        assert!(staged_migrate_blocker(
+            Some(r#"{"name":"a","main":"w.js","d1_databases":[{"binding":"DB","database_name":"appdb"}]}"#),
+            &dbs
+        )
+        .is_none());
+        // Nothing to migrate: nothing blocks the staged delivery.
+        assert!(staged_migrate_blocker(Some(r#"{"name":"a"}"#), &[]).is_none());
+        // An unreadable live config fails closed toward post-activation.
+        assert!(staged_migrate_blocker(Some("not json"), &dbs).is_some());
     }
 
     /// The snapshot export reads the tenant's own D1 through the same
