@@ -571,6 +571,84 @@ async fn transition_inner(
     Ok(TransitionOutcome::Applied)
 }
 
+/// What one fail-if-still-queued close did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailQueuedOutcome {
+    /// The row was still `queued` at this generation: it now reads
+    /// `Failed` with the given detail.
+    Applied,
+    /// The target moved on (stale generation) or the row left `queued`
+    /// underneath the caller (adopted to `Building` by a concurrent
+    /// fence entry, superseded, cancelled): no row changed.
+    Ignored,
+}
+
+impl FailQueuedOutcome {
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied)
+    }
+}
+
+/// Close one attempt as failed only while it is still `queued` at the
+/// expected generation. Unlike [`transition`] — whose `Failed`
+/// predecessors admit in-flight rows — this is the single-edge subset
+/// `Queued → Failed`, so a driver verdict computed over a slow gate
+/// (S3 listing, mirror reads) can never overwrite a row a concurrent
+/// fence adoption already moved to `Building`: that run owns the
+/// attempt and reports its own outcome.
+pub async fn fail_if_queued(
+    pool: &SqlitePool,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+    detail: &str,
+) -> sqlx::Result<FailQueuedOutcome> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = fail_if_queued_inner(
+        tx.conn(),
+        target_id,
+        deployment_id,
+        expected_generation,
+        detail,
+    )
+    .await;
+    finish(tx, outcome).await
+}
+
+async fn fail_if_queued_inner(
+    conn: &mut Conn<'_>,
+    target_id: &str,
+    deployment_id: &str,
+    expected_generation: i64,
+    detail: &str,
+) -> sqlx::Result<FailQueuedOutcome> {
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT current_generation FROM deployment_target WHERE id = ?")
+            .bind(target_id)
+            .fetch_optional(&mut **conn)
+            .await?;
+    if current != Some(expected_generation) {
+        return Ok(FailQueuedOutcome::Ignored);
+    }
+    let updated = sqlx::query(
+        "UPDATE target_deployment SET status = 'failed', error = ?, updated_at = ? \
+         WHERE id = ? AND target_id = ? AND status = 'queued' AND generation = ?",
+    )
+    .bind(detail)
+    .bind(now_iso())
+    .bind(deployment_id)
+    .bind(target_id)
+    .bind(expected_generation)
+    .execute(&mut **conn)
+    .await?
+    .rows_affected();
+    Ok(if updated == 1 {
+        FailQueuedOutcome::Applied
+    } else {
+        FailQueuedOutcome::Ignored
+    })
+}
+
 /// What one route-flip attempt did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationOutcome {
@@ -1401,6 +1479,105 @@ mod tests {
             .await
             .expect("missing")
             .is_none());
+    }
+
+    /// `fail_if_queued` is the single-edge subset `Queued → Failed`: it
+    /// closes a still-queued row at this generation, and ignores a stale
+    /// generation or a row a concurrent fence adoption already moved to
+    /// `Building` — that run owns the attempt and reports its own
+    /// outcome.
+    #[tokio::test]
+    async fn fail_if_queued_only_closes_still_queued_rows() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "fq").await;
+        let target = ensure_production_target(&pool, "fq").await.expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Rollback)
+            .await
+            .expect("advance")
+        else {
+            panic!("must allocate");
+        };
+        assert_eq!(
+            fail_if_queued(&pool, &target.id, &deployment_id, generation, "gone")
+                .await
+                .expect("close"),
+            FailQueuedOutcome::Applied
+        );
+        let row = get_deployment(&pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.status, TargetDeployStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("gone"));
+        // A second close is not a second transition: the row already left
+        // `queued`, so it is ignored instead of rewritten.
+        assert_eq!(
+            fail_if_queued(&pool, &target.id, &deployment_id, generation, "again")
+                .await
+                .expect("reclose"),
+            FailQueuedOutcome::Ignored
+        );
+        // A row a concurrent fence adoption moved to `Building` is owned
+        // by that run: the close is ignored and the row is untouched.
+        let AdvanceOutcome::Advanced {
+            generation: g2,
+            deployment_id: live_id,
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Rollback)
+            .await
+            .expect("advance live")
+        else {
+            panic!("must allocate");
+        };
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &live_id,
+                g2,
+                TargetDeployStatus::Building,
+                None
+            )
+            .await
+            .expect("adopt"),
+            TransitionOutcome::Applied
+        );
+        assert_eq!(
+            fail_if_queued(&pool, &target.id, &live_id, g2, "late")
+                .await
+                .expect("close adopted"),
+            FailQueuedOutcome::Ignored
+        );
+        let live = get_deployment(&pool, &live_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(live.status, TargetDeployStatus::Building);
+        assert_eq!(live.error, None);
+        // A stale generation never writes, even when the row is queued:
+        // the newer advance below superseded nothing here (the live row
+        // is `Building`, not `queued`), so the close must refuse on the
+        // generation fence alone.
+        let AdvanceOutcome::Advanced { .. } =
+            advance_desired(&pool, &target.id, "ccc", TargetIntent::Deploy)
+                .await
+                .expect("advance newer")
+        else {
+            panic!("must allocate");
+        };
+        assert_eq!(
+            fail_if_queued(&pool, &target.id, &live_id, g2, "stale")
+                .await
+                .expect("close stale"),
+            FailQueuedOutcome::Ignored
+        );
+        let live = get_deployment(&pool, &live_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(live.status, TargetDeployStatus::Building);
     }
 
     /// Queued rows coalesce forward: only the newest SHA keeps a live queue
