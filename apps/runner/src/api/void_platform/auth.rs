@@ -17,7 +17,7 @@
 //! Human grants are instance-scoped (the operator's own box);
 //! `void project token create` mints project-scoped CI grants. One
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     Json,
@@ -25,14 +25,22 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::{net::SocketAddr, sync::LazyLock, time::Duration, time::Instant};
 
 use crate::{
+    api::farol_ingest::KeyRateLimiter,
     authority::{self, Access, Resource, Scope},
     models::now_iso,
     AppState,
 };
 
 use super::{err, schema::apply_schema};
+
+/// Label of the grant a successful `POST /auth/cli/token` mints. Login
+/// grants are instance-wide by design — which is why they must never
+/// approve further logins (a leaked login grant would otherwise mint its
+/// own replacements): approval needs a grant minted anywhere else.
+pub(crate) const LOGIN_GRANT_LABEL: &str = "void cli login";
 
 /// Scopes a human (browser-login) grant carries: everything the CLI needs
 /// on the operator's own install, nothing instance-admin.
@@ -52,16 +60,98 @@ const PROJECT_TOKEN_SCOPES: [Scope; 4] = [
     Scope::ProjectDataRead,
     Scope::ProjectDataWrite,
 ];
-
-/// A browser-login request lives this long. The approval page polls inside
-/// it; status, approve, and token all refuse older rows (B5).
+/// A browser-login request lives this long: the approval page polls inside
+/// it, and status, approve, and token all refuse older rows (B5).
 const LOGIN_REQUEST_TTL_SECS: i64 = 600;
-/// A browser-login grant never outlives the install default, no matter how
+/// A login grant never outlives the install default, no matter how
 /// long-lived the approving grant is (B3).
 const LOGIN_GRANT_TTL_DAYS: i64 = 30;
-/// Unapproved, unexpired login rows past this count refuse new requests:
-/// unauthenticated callers cannot grow `void_login` without bound (B5).
-const MAX_LOGIN_PENDING: i64 = 100;
+/// Unapproved, unexpired login rows past this count refuse new requests.
+/// Rows are tiny and every insert prunes the expired and consumed ones, so
+/// the global bound is high: it caps storage, not callers. Caller abuse is
+/// stopped per client IP below, so one flooder cannot spend the install's
+/// whole budget (B5).
+const MAX_LOGIN_PENDING: i64 = 10_000;
+/// One client IP may open this many login requests per ten minutes. The
+/// browser flow needs one `GET /auth/login` per `void connect`; anything
+/// past this is a flood or a bug. Applies only where the edge can tell
+/// clients apart (see `edge_sees_clients`): behind an unlisted proxy every
+/// request arrives from one address and a per-IP bound would throttle the
+/// whole install as one client.
+const LOGIN_IP_BUDGET: u32 = 30;
+const LOGIN_IP_WINDOW: Duration = Duration::from_secs(600);
+/// Per-IP login-request bound, shared by every worker thread: one bucket per
+/// client IP, so a flood from one address spends only its own budget.
+static LOGIN_IP_LIMITER: LazyLock<KeyRateLimiter> =
+    LazyLock::new(|| KeyRateLimiter::with_budget(LOGIN_IP_BUDGET, LOGIN_IP_WINDOW));
+
+/// The client address a login request is keyed by: the forwarded address,
+/// but only from a peer the edge believes. `X-Forwarded-For` arrives
+/// leftmost-first (`client, proxy, …`); Caddy appends the peer it saw, so
+/// the leftmost valid IP is the client — unless the peer is no trusted
+/// proxy, in which case the header is self-asserted and the peer address
+/// is the only thing the request cannot lie about. With no peer address
+/// (tests), the header is all there is.
+fn client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted: &crate::config::TrustedProxies,
+) -> String {
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .find(|s| s.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string);
+    match peer {
+        Some(addr) if trusted.trusts(addr.ip()) => {
+            if trusted.cloudflare {
+                if let Some(cf) = headers
+                    .get("cf-connecting-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+                {
+                    return cf.to_string();
+                }
+            }
+            forwarded.unwrap_or_else(|| addr.ip().to_string())
+        }
+        Some(addr) => addr.ip().to_string(),
+        // No peer (tests): the header is the only client signal.
+        None => forwarded.unwrap_or_else(|| "unknown".to_string()),
+    }
+}
+
+/// The direct peer address, when the server provides it. Production serves
+/// with `into_make_service_with_connect_info`, so `ConnectInfo` is present;
+/// router unit tests driving handlers via `oneshot` carry no peer, and a
+/// bare `ConnectInfo` extractor would reject those requests outright.
+/// (`Option<ConnectInfo<_>>` is not a valid extractor in axum 0.8: only
+/// `OptionalFromRequestParts` extractors compose with `Option`.)
+pub(crate) struct MaybePeer(pub(crate) Option<SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for MaybePeer
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
+}
 
 /// Escape for HTML text/attribute interpolation on the approval page.
 fn html_escape(value: &str) -> String {
@@ -213,6 +303,7 @@ pub struct LoginQuery {
 pub async fn login_page_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: MaybePeer,
     Query(query): Query<LoginQuery>,
 ) -> impl IntoResponse {
     let Some(redirect) = query.redirect.filter(|r| !r.is_empty()) else {
@@ -256,6 +347,27 @@ pub async fn login_page_handler(
             "invalid_request",
             "code_challenge_method must be S256".into(),
         );
+    }
+    // Per-IP bound first: where the edge can tell clients apart, a flood
+    // from one address spends only its own budget and never the install's.
+    // Behind an unlisted proxy every request shares one peer address, so
+    // the per-IP bound stays off there and only the global cap applies.
+    if state.config.edge_sees_clients() {
+        let ip = client_ip(&headers, peer.0, &state.config.edge.trusted_proxies);
+        if let Err(retry_after) = LOGIN_IP_LIMITER.decision(&ip, Instant::now()) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    retry_after.as_secs().max(1).to_string(),
+                )],
+                Json(serde_json::json!({
+                    "error": "temporarily_unavailable",
+                    "message": "too many login requests from this address",
+                })),
+            )
+                .into_response();
+        }
     }
 
     if let Err(e) = apply_schema(&state.pool).await {
@@ -313,11 +425,13 @@ pub async fn login_page_handler(
         tracing::error!(error = %e, "void login record failed");
         return err(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "authority unavailable".into());
     }
-    let origin = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(super::discovery::sanitized_origin)
-        .unwrap_or_else(|| "http://localhost".to_string());
+    let origin = super::discovery::api_origin(
+        &state.config,
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost"),
+    );
     // Every interpolated value is escaped for its context: HTML for markup,
     // `\uXXXX` JSON for the script block, so a crafted `redirect` or
     // `challenge` cannot break out (B4). The legacy runner token is not
@@ -479,10 +593,13 @@ pub async fn login_approve_handler(
             "login request expired".into(),
         );
     }
-    // Approver identity: a human instance-wide grant — a project CI token, a
-    // target grant, or a capped login grant can never approve further logins
-    // (B3) — or an admin-socket approval code bound to this challenge. The
-    // legacy v1 runner token is never an approval credential (SPEC-V2 §2).
+    // Approver identity: a human instance-wide grant — never a project CI
+    // token, a target grant, or a login grant minted by an earlier
+    // `POST /auth/cli/token` (a leaked login grant must not mint its own
+    // replacements; approve with the grant that paired the install, or with
+    // an approval code) — or an admin-socket approval code bound to this
+    // challenge. The legacy v1 runner token is never an approval credential
+    // (SPEC-V2 §2).
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -494,6 +611,35 @@ pub async fn login_approve_handler(
         .ok()
         .flatten()
         .filter(|access| access.resource == Resource::Instance);
+    // A login grant is instance-wide but still not an approver: its label
+    // is fixed at mint, so the bearer path checks the granting row.
+    let granted = match granted {
+        Some(access) => {
+            let login_grant = authority::get_grant(&state.pool, &access.grant_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|meta| meta.label == LOGIN_GRANT_LABEL);
+            if login_grant {
+                audit(
+                    &state.pool,
+                    &access,
+                    "void.login.approve",
+                    None,
+                    None,
+                    "refused",
+                )
+                .await;
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "a login grant cannot approve further logins".into(),
+                );
+            }
+            Some(access)
+        }
+        None => None,
+    };
     // … or an admin-socket approval code bound to this challenge.
     let approver: Option<Approver> = match granted {
         Some(access) => Some((
@@ -514,9 +660,17 @@ pub async fn login_approve_handler(
             match authority::consume_approval_for_challenge(&state.pool, "", &code, &challenge)
                 .await
             {
-                // An approval code is single-use and short-lived; the
-                // login grant it parents carries the install default.
+                // The code's resource rides along from `admin approve create`:
+                // a code reserved for one project redeems into that project,
+                // never into an install-wide login grant.
                 Ok((principal_id, scopes, resource)) => {
+                    if resource != Resource::Instance {
+                        return err(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "this approval code is reserved for one project; redeem it with `void project token create`, not a browser login".into(),
+                        );
+                    }
                     Some((principal_id, scopes, resource, None, None))
                 }
                 Err(_) => {
@@ -571,9 +725,8 @@ pub async fn login_approve_handler(
         );
     }
     // Expiry, not just scopes, is capped: the earlier of the approver's own
-    // expiry and the install default (B3). A login grant is always
-    // instance-scoped: even an approval code minted against a narrower
-    // approval redeems into the human shape.
+    // expiry and the install default (B3). Approval codes reserved for a
+    // narrower resource never reach this point (refused above).
     let mut grant_expiry = chrono::Utc::now() + chrono::Duration::days(LOGIN_GRANT_TTL_DAYS);
     if let Some(raw) = approver_expires.as_deref() {
         if let Some(approver_exp) = parse_time(raw) {
@@ -646,6 +799,7 @@ pub async fn login_approve_handler(
 type LoginRow = (
     String,
     String,
+    String,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -685,7 +839,7 @@ pub async fn login_token_handler(
     }
     let expected = pkce_challenge(&verifier);
     let row: Option<LoginRow> = sqlx::query_as(
-        "SELECT code_digest, code_challenge, principal_id, scopes_json, resource_type, project_id, target_id, \
+        "SELECT request_id, code_digest, code_challenge, principal_id, scopes_json, resource_type, project_id, target_id, \
          expires_at, grant_expires_at, parent_grant_id FROM void_login \
          WHERE revealed_code = ? AND cli_state = ? AND consumed = 0",
     )
@@ -695,6 +849,7 @@ pub async fn login_token_handler(
     .await
     .unwrap_or(None);
     let Some((
+        request_id,
         code_digest,
         challenge,
         principal_id,
@@ -773,14 +928,16 @@ pub async fn login_token_handler(
         );
     }
     // The clear code has served its purpose: it never rests in the database
-    // or its snapshots past the exchange.
-    let _ = sqlx::query("UPDATE void_login SET revealed_code = '' WHERE cli_state = ?")
-        .bind(&cli_state)
+    // or its snapshots past the exchange. Blanked by `request_id` — the
+    // row's stable key — not by `cli_state`, which the CLI parks per
+    // callback and could theoretically share across requests.
+    let _ = sqlx::query("UPDATE void_login SET revealed_code = '' WHERE request_id = ?")
+        .bind(&request_id)
         .execute(&state.pool)
         .await;
     let grant = authority::NewGrant {
         principal_id: principal_id.clone(),
-        label: "void cli login".to_string(),
+        label: LOGIN_GRANT_LABEL.to_string(),
         scopes: scopes.clone(),
         resource: resource.clone(),
         expires_at: Some(grant_expires_at),
@@ -1031,6 +1188,16 @@ pub async fn revoke_token_handler(
             "project id is required".into(),
         );
     };
+    // A read-only grant revokes nothing: revoking a credential is a
+    // deploy-shaped mutation on the project (B1).
+    if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
+        audit_refused(&state.pool, &access, "void.token.revoke", &project_id).await;
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "grant does not allow this operation".into(),
+        );
+    }
     let target = match authority::get_grant(&state.pool, credential_id.trim()).await {
         Ok(target) => target,
         Err(e) => {
@@ -1465,30 +1632,150 @@ mod tests {
         .expect("app row");
     }
 
+    // Router-level regression tests: every test below drives
+    // `public_router()` + `router()` with `grant_middleware`, the way the
+    // stock CLI does — handler-level tests skip the middleware and prove
+    // nothing about the real auth shape.
+    use axum::body::Body;
+    use axum::http::Request;
+    use base64::Engine as _;
+    use tower::ServiceExt;
+
+    fn router_app(state: &AppState) -> axum::Router {
+        super::super::public_router()
+            .merge(super::super::router(state))
+            .with_state(state.clone())
+    }
+
+    async fn roundtrip(
+        app: axum::Router,
+        req: Request<Body>,
+    ) -> (StatusCode, serde_json::Value, String) {
+        let res = app.oneshot(req).await.expect("oneshot");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json, text)
+    }
+
+    fn pct(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// `GET` with an optional bearer and an optional client IP. The IP rides
+    /// `X-Forwarded-For`: oneshot requests carry no peer address, so the
+    /// limiter keys by the header — and every test uses its own IP, so the
+    /// shared per-IP limiter never leaks budget between tests.
+    fn get(uri: String, token: Option<&str>, xff: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(ip) = xff {
+            builder = builder.header("x-forwarded-for", ip);
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    fn post(uri: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        builder.body(Body::from(body.to_string())).expect("request")
+    }
+
+    fn delete(uri: String, token: &str) -> Request<Body> {
+        Request::builder()
+            .method("DELETE")
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    fn put_bytes(uri: String, bytes: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(bytes))
+            .expect("request")
+    }
+
+    /// One browser-login attempt's client-side values: the PKCE pair, the
+    /// callback state, and the login page URI carrying them.
+    fn login_uri_parts() -> (String, String, String, String) {
+        let verifier: String =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        let challenge = pkce_challenge(&verifier);
+        let cli_state = hex32();
+        let redirect = format!("http://localhost:9/callback?state={cli_state}");
+        let uri = format!(
+            "/auth/login?redirect={}&provider=noite&code_challenge={}&code_challenge_method=S256",
+            pct(&redirect),
+            challenge,
+        );
+        (verifier, challenge, cli_state, uri)
+    }
+
+    /// Open a login request through the router: (request id, verifier,
+    /// callback state, challenge).
+    async fn open_login(state: &AppState, xff: &str) -> (String, String, String, String) {
+        let (verifier, challenge, cli_state, uri) = login_uri_parts();
+        let (status, _, page) = roundtrip(router_app(state), get(uri, None, Some(xff))).await;
+        assert_eq!(status, StatusCode::OK);
+        let marker = "Request <code>";
+        let start = page.find(marker).expect("request id") + marker.len();
+        let end = page[start..].find("</code>").expect("request id end") + start;
+        (page[start..end].to_string(), verifier, cli_state, challenge)
+    }
+
+    async fn insert_void_marker(state: &AppState, app_id: &str) {
+        sqlx::query("INSERT OR IGNORE INTO void_project (app_id, created_at) VALUES (?, ?)")
+            .bind(app_id)
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("void marker");
+    }
+
     /// A read-only instance grant cannot mint project tokens (B1).
     #[tokio::test]
     async fn read_only_grant_cannot_mint() {
         let state = void_test_state().await;
         insert_app(&state).await;
-        let (access, _) = mint_access(
+        let (_, bearer) = mint_access(
             &state,
             "tester",
             vec![Scope::ProjectRead],
             Resource::Instance,
         )
         .await;
-        let resp = create_token_handler(
-            State(state),
-            Extension(access),
-            Path("app_1".to_string()),
-            Json(CreateTokenBody {
-                name: None,
-                expires_in_days: None,
-            }),
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/tokens",
+                Some(&bearer),
+                serde_json::json!({}),
+            ),
         )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// A read-only instance grant cannot revoke another principal's token:
@@ -1519,7 +1806,7 @@ mod tests {
         )
         .await
         .into_response();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let live = authority::get_grant(&state.pool, &victim.grant_id)
             .await
             .expect("lookup")
@@ -1527,23 +1814,13 @@ mod tests {
         assert!(live.revoked_at.is_none(), "victim grant stays live");
     }
 
-    /// A project CI token cannot approve a login: only human
-    /// instance-wide grants can. An instance grant approves fine (B3).
+    /// A project CI token cannot approve a login through the real router:
+    /// only human instance-wide grants can. An instance grant approves
+    /// fine (B3).
     #[tokio::test]
     async fn project_token_cannot_approve_login() {
         let state = void_test_state().await;
-        for request_id in ["req_proj", "req_human"] {
-            sqlx::query(
-                "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, created_at, expires_at, approved, consumed) \
-                 VALUES (?, 'd', 'c', 's', 'challenge', ?, ?, 0, 0)",
-            )
-            .bind(request_id)
-            .bind(now_iso())
-            .bind(future_iso())
-            .execute(&state.pool)
-            .await
-            .expect("login row");
-        }
+        let (request_id, _, _, _) = open_login(&state, "10.240.1.1").await;
         let (_, project_bearer) = mint_access(
             &state,
             "ci-bot",
@@ -1553,44 +1830,239 @@ mod tests {
             },
         )
         .await;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            format!("Bearer {project_bearer}").parse().expect("bearer"),
-        );
-        let resp = login_approve_handler(
-            State(state.clone()),
-            headers,
-            Json(ApproveBody {
-                request_id: Some("req_proj".to_string()),
-                approval_code: None,
-            }),
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                Some(&project_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
         )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         // Control: a human instance grant with the CLI scopes approves.
         let (_, human_bearer) =
             mint_access(&state, "tester", HUMAN_SCOPES.to_vec(), Resource::Instance).await;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            format!("Bearer {human_bearer}").parse().expect("bearer"),
-        );
-        let resp = login_approve_handler(
-            State(state.clone()),
-            headers,
-            Json(ApproveBody {
-                request_id: Some("req_human".to_string()),
-                approval_code: None,
-            }),
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                Some(&human_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
         )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
-    /// Expired login rows are refused in status, approve, and token alike (B5).
+    /// A login grant minted by an earlier `POST /auth/cli/token` cannot
+    /// approve further logins through the router: the bearer path checks
+    /// the granting row's label and refuses with 403 (B3).
+    #[tokio::test]
+    async fn login_grant_cannot_approve_further_logins() {
+        let state = void_test_state().await;
+        let (_, approver_bearer) =
+            mint_access(&state, "tester", HUMAN_SCOPES.to_vec(), Resource::Instance).await;
+        // First login: full browser flow mints the login grant bearer.
+        let (request_id, verifier, cli_state, _) = open_login(&state, "10.240.1.2").await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                Some(&approver_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                Some("10.240.1.2"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let code = json["code"].as_str().expect("code").to_string();
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({ "code": code, "state": cli_state, "code_verifier": verifier }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let login_bearer = json["token"].as_str().expect("token").to_string();
+        // Second login: the login grant bearer is refused as an approver.
+        let (request_id, _, _, _) = open_login(&state, "10.240.1.3").await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                Some(&login_bearer),
+                serde_json::json!({ "request_id": request_id }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The admin-socket approval-code path through the real router: a code
+    /// bound to this login's challenge redeems without any bearer, and the
+    /// minted login grant completes the CLI exchange.
+    #[tokio::test]
+    async fn approval_code_path_through_router() {
+        let state = void_test_state().await;
+        sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES ('op1', 'operator', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (verifier, _, cli_state, uri) = login_uri_parts();
+        let challenge = pkce_challenge(&verifier);
+        let code = authority::create_approval(
+            &state.pool,
+            &authority::NewApproval {
+                principal_id: "op1".to_string(),
+                scopes: HUMAN_SCOPES.to_vec(),
+                resource: Resource::Instance,
+                ttl_secs: 600,
+            },
+            &challenge,
+        )
+        .await
+        .expect("approval code");
+        let (status, _, page) =
+            roundtrip(router_app(&state), get(uri, None, Some("10.240.1.4"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let marker = "Request <code>";
+        let start = page.find(marker).expect("request id") + marker.len();
+        let end = page[start..].find("</code>").expect("request id end") + start;
+        let request_id = page[start..end].to_string();
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                None,
+                serde_json::json!({ "request_id": request_id, "approval_code": code }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                Some("10.240.1.4"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["approved"], true);
+        let code = json["code"].as_str().expect("code").to_string();
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({ "code": code, "state": cli_state, "code_verifier": verifier }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["token"].as_str().expect("token").starts_with("nt_"));
+    }
+
+    /// An approval code reserved for one project cannot mint an
+    /// install-wide login grant: the redeem refuses with 403 and the login
+    /// stays unapproved (blocker 1).
+    #[tokio::test]
+    async fn scoped_approval_code_cannot_mint_login_grant() {
+        let state = void_test_state().await;
+        sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES ('op2', 'operator', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (verifier, _, _, uri) = login_uri_parts();
+        let challenge = pkce_challenge(&verifier);
+        let code = authority::create_approval(
+            &state.pool,
+            &authority::NewApproval {
+                principal_id: "op2".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Project {
+                    project_id: "app_1".to_string(),
+                },
+                ttl_secs: 600,
+            },
+            &challenge,
+        )
+        .await
+        .expect("approval code");
+        let (status, _, page) =
+            roundtrip(router_app(&state), get(uri, None, Some("10.240.1.5"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let marker = "Request <code>";
+        let start = page.find(marker).expect("request id") + marker.len();
+        let end = page[start..].find("</code>").expect("request id end") + start;
+        let request_id = page[start..end].to_string();
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                None,
+                serde_json::json!({ "request_id": request_id, "approval_code": code }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                Some("10.240.1.5"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["approved"], false);
+    }
+
+    /// A flood of login requests from one IP spends only that IP's budget:
+    /// past 30 opens in ten minutes its own requests 429 while another
+    /// address still opens fine (blocker 2).
+    #[tokio::test]
+    async fn login_flood_from_one_ip_does_not_block_another() {
+        let state = void_test_state().await;
+        let app = router_app(&state);
+        for _ in 0..30 {
+            let (_, _, _, uri) = login_uri_parts();
+            let res = app
+                .clone()
+                .oneshot(get(uri, None, Some("10.240.9.9")))
+                .await
+                .expect("oneshot");
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let (_, _, _, uri) = login_uri_parts();
+        let (status, _, _) = roundtrip(app.clone(), get(uri, None, Some("10.240.9.9"))).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (_, _, _, uri) = login_uri_parts();
+        let (status, _, _) = roundtrip(app, get(uri, None, Some("10.240.9.10"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Expired login rows are refused in status, approve, and token alike
+    /// through the real router (B5): status 400s, approve 400s on the dead
+    /// row even without a bearer, and an approved-but-unredeemed row past
+    /// its TTL cannot be exchanged at `/auth/cli/token`.
     #[tokio::test]
     async fn expired_login_rows_are_refused() {
         let state = void_test_state().await;
@@ -1603,34 +2075,65 @@ mod tests {
         .execute(&state.pool)
         .await
         .expect("login row");
-        let resp = login_status_handler(
-            State(state.clone()),
-            Query(StatusQuery {
-                request_id: Some("req_old".to_string()),
-            }),
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            get(
+                "/auth/cli/status?request_id=req_old".to_string(),
+                None,
+                Some("10.240.1.6"),
+            ),
         )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let (_access, _) =
-            mint_access(&state, "tester", HUMAN_SCOPES.to_vec(), Resource::Instance).await;
-        let headers = HeaderMap::new();
-        let resp = login_approve_handler(
-            State(state.clone()),
-            headers,
-            Json(ApproveBody {
-                request_id: Some("req_old".to_string()),
-                approval_code: None,
-            }),
-        )
-        .await
-        .into_response();
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         // No bearer either: the row is gone before identity matters.
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                None,
+                serde_json::json!({ "request_id": "req_old" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The token leg: an approved row past its TTL refuses the exchange.
+        sqlx::query("INSERT INTO principal (id, created_at) VALUES ('tester', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        sqlx::query(
+            "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, \
+             principal_id, scopes_json, resource_type, approved, consumed, created_at, expires_at, grant_expires_at) \
+             VALUES ('req_stale', ?, 'code_stale', 's', 'challenge', 'tester', ?, 'instance', 1, 0, ?, ?, ?)",
+        )
+        .bind(digest("code_stale"))
+        .bind(crate::authority::scopes_json(&HUMAN_SCOPES))
+        .bind(now_iso())
+        .bind(past_iso())
+        .bind(past_iso())
+        .execute(&state.pool)
+        .await
+        .expect("login row");
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({
+                    "code": "code_stale",
+                    "state": "s",
+                    "code_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
-    /// An approved-but-expired code cannot be exchanged, and a successful
-    /// exchange nulls the cleartext code (B5).
+    /// A successful exchange through the real router nulls the cleartext
+    /// code by request id, and the spent code cannot be exchanged twice
+    /// (B5).
     #[tokio::test]
     async fn token_exchange_nulls_revealed_code() {
         let state = void_test_state().await;
@@ -1657,23 +2160,354 @@ mod tests {
         .execute(&state.pool)
         .await
         .expect("login row");
-        let resp = login_token_handler(
-            State(state.clone()),
-            Json(TokenBody {
-                code: Some(code.to_string()),
-                state: Some("st_live".to_string()),
-                code_verifier: Some(verifier.to_string()),
-            }),
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({ "code": code, "state": "st_live", "code_verifier": verifier }),
+            ),
         )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let row: (String,) =
             sqlx::query_as("SELECT revealed_code FROM void_login WHERE request_id = 'req_live'")
                 .fetch_one(&state.pool)
                 .await
                 .expect("row");
         assert!(row.0.is_empty(), "cleartext code nulled after exchange");
+        // The spent code is single-use.
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({ "code": code, "state": "st_live", "code_verifier": verifier }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Project creation needs `project:deploy` on an instance grant: a
+    /// read-only grant is refused, a project-scoped grant is refused, and
+    /// a deploy grant reaches the idempotent create (B2).
+    #[tokio::test]
+    async fn project_create_needs_deploy() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, read_only) = mint_access(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects",
+                Some(&read_only),
+                serde_json::json!({ "slug": "void-test" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, project_scoped) = mint_access(
+            &state,
+            "ci-bot",
+            PROJECT_TOKEN_SCOPES.to_vec(),
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects",
+                Some(&project_scoped),
+                serde_json::json!({ "slug": "void-test" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Control: a deploy grant reaches the idempotent create, which
+        // returns the existing slug without creating anything new.
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectRead, Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects",
+                Some(&deploy),
+                serde_json::json!({ "slug": "void-test" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["id"], "app_1");
+    }
+
+    /// Project deletion needs an instance admin grant on a Void-created
+    /// project: deploy-only grants, project-scoped grants, and non-Void
+    /// apps are all refused (B2).
+    #[tokio::test]
+    async fn project_delete_authorization() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            delete("/projects/app_1".to_string(), &deploy),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, admin) = mint_access(
+            &state,
+            "root",
+            vec![Scope::InstanceAdmin],
+            Resource::Instance,
+        )
+        .await;
+        // app_1 has no Void marker: even an admin cannot delete it here.
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            delete("/projects/app_1".to_string(), &admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Renew through the router rotates the bearer: the new token works,
+    /// the old one reads as expired, and a read-only grant cannot renew.
+    #[tokio::test]
+    async fn renew_rotates_bearer() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/tokens",
+                Some(&deploy),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let credential_id = json["id"].as_str().expect("id").to_string();
+        let old_token = json["token"].as_str().expect("token").to_string();
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                &format!("/projects/app_1/tokens/{credential_id}/renew"),
+                Some(&deploy),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_token = json["token"].as_str().expect("token").to_string();
+        assert_ne!(new_token, old_token);
+        // Renew is revoke + reissue: the receipt carries the new row id.
+        assert_ne!(json["id"].as_str().expect("id"), credential_id);
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            get("/me".to_string(), Some(&new_token), Some("10.240.1.8")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            get("/me".to_string(), Some(&old_token), Some("10.240.1.8")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["error"], "invalid or expired token");
+        // A read-only grant cannot renew someone else's credential.
+        let (_, read_only) = mint_access(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                &format!("/projects/app_1/tokens/{credential_id}/renew"),
+                Some(&read_only),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The upload size bound holds through the router: a declared asset
+    /// past 64 MiB is refused at URL minting, and PUT bytes past the
+    /// declared size are refused at the PUT (#1).
+    #[tokio::test]
+    async fn upload_size_bound_through_router() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let hex = "ab".repeat(16);
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/deploy/upload-urls",
+                Some(&deploy),
+                serde_json::json!({ "assets": [{
+                    "blake3": hex, "md5": hex,
+                    "size": 65 * 1024 * 1024, "contentType": "application/octet-stream",
+                }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A 10-byte declaration mints fine; a 2 MiB PUT against it 413s
+        // before anything touches the store.
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/deploy/upload-urls",
+                Some(&deploy),
+                serde_json::json!({ "assets": [{
+                    "blake3": hex, "md5": hex,
+                    "size": 10, "contentType": "application/octet-stream",
+                }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let url = json["urls"][hex]["url"].as_str().expect("url").to_string();
+        let path = url
+            .split_at(url.find("/void-upload/").expect("path"))
+            .1
+            .to_string();
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            put_bytes(path, vec![0u8; 2 * 1024 * 1024]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// A deploy's `workerInput` cannot borrow another project's uploaded
+    /// modules: the finalize only matches received rows for its own
+    /// project and staging id (#3).
+    #[tokio::test]
+    async fn worker_input_cannot_borrow_another_projects_uploads() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app_2', 'void-other', 'o', 'void-other', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+        insert_void_marker(&state, "app_1").await;
+        insert_void_marker(&state, "app_2").await;
+        // Project B uploads one module and receives it.
+        let staging_b = "123e4567-e89b-12d3-a456-426614174000";
+        sqlx::query(
+            "INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, sha256, size, received, created_at, expires_at) \
+             VALUES ('tok', 'app_2', 'worker', ?, 'index.js', ?, 12, 1, ?, ?)",
+        )
+        .bind(staging_b)
+        .bind("aa".to_string().repeat(32))
+        .bind(now_iso())
+        .bind(future_iso())
+        .execute(&state.pool)
+        .await
+        .expect("upload row");
+        let (_, deploy) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        // Project A finalizes naming B's staging id: no rows match under
+        // (staging_b, app_1), so the deploy is refused.
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/deploy",
+                Some(&deploy),
+                serde_json::json!({
+                    "manifest": { "version": 8 },
+                    "workerInput": {
+                        "id": staging_b,
+                        "modules": [{ "name": "index.js", "sha256": "aa".repeat(32) }],
+                    },
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A crafted `redirect` carrying markup cannot break out of the login
+    /// page: the script block carries it `\uXXXX`-escaped and the page
+    /// holds no raw copy of the payload (B4).
+    #[tokio::test]
+    async fn login_page_escapes_injected_markup() {
+        let state = void_test_state().await;
+        // Raw markup in the callback state: `pct` does the single encoding
+        // the query parser undoes, so the page must escape the real `<`.
+        let payload = "</script><script>alert(1)</script>";
+        let redirect = format!("http://localhost:9/callback?state=x{payload}");
+        let (verifier, challenge) = {
+            use base64::Engine as _;
+            let v: String =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+            let c = pkce_challenge(&v);
+            (v, c)
+        };
+        let uri = format!(
+            "/auth/login?redirect={}&provider=noite&code_challenge={}&code_challenge_method=S256",
+            pct(&redirect),
+            challenge,
+        );
+        let (status, _, page) =
+            roundtrip(router_app(&state), get(uri, None, Some("10.240.1.9"))).await;
+        assert_eq!(status, StatusCode::OK);
+        // The template owns the single `<script>` element; the payload's
+        // tags arrive `\u`-escaped inside the JSON string, where the
+        // parens are inert string content, never markup.
+        assert_eq!(page.matches("<script").count(), 1);
+        assert!(!page.contains("</script><script>"));
+        assert!(page.contains("\\u003c/script\\u003e\\u003cscript\\u003e"));
+        let _ = verifier;
     }
 
     /// The stock CLI's exact login sequence through the real router, plus
@@ -1684,85 +2518,21 @@ mod tests {
     /// classify.
     #[tokio::test]
     async fn cli_login_sequence_through_router() {
-        use axum::body::Body;
-        use axum::http::Request;
-        use tower::ServiceExt;
-
-        fn pct(s: &str) -> String {
-            let mut out = String::new();
-            for b in s.bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    out.push(b as char);
-                } else {
-                    out.push_str(&format!("%{b:02X}"));
-                }
-            }
-            out
-        }
-
-        async fn roundtrip(
-            app: axum::Router,
-            req: Request<Body>,
-        ) -> (StatusCode, serde_json::Value, String) {
-            let res = app.oneshot(req).await.expect("oneshot");
-            let status = res.status();
-            let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
-                .await
-                .expect("body");
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-            (status, json, text)
-        }
-
-        fn get(uri: String, token: Option<&str>) -> Request<Body> {
-            let mut builder = Request::builder().method("GET").uri(uri);
-            if let Some(t) = token {
-                builder = builder.header("authorization", format!("Bearer {t}"));
-            }
-            builder.body(Body::empty()).expect("request")
-        }
-
-        fn post(uri: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
-            let mut builder = Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header("content-type", "application/json");
-            if let Some(t) = token {
-                builder = builder.header("authorization", format!("Bearer {t}"));
-            }
-            builder.body(Body::from(body.to_string())).expect("request")
-        }
-
         let state = void_test_state().await;
-        let app = || {
-            super::super::public_router()
-                .merge(super::super::router(&state))
-                .with_state(state.clone())
-        };
-
+        let app = || router_app(&state);
+        let ip = Some("10.240.1.7");
         // The CLI's discovery probe and stored-credential check come first:
         // a dead bearer must carry the code its expiry matcher reads.
-        let (status, json, _) = roundtrip(app(), get("/me".to_string(), Some("nt_dead"))).await;
+        let (status, json, _) = roundtrip(app(), get("/me".to_string(), Some("nt_dead"), ip)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(json["error"], "invalid or expired token");
-        let (status, json, _) = roundtrip(app(), get("/me".to_string(), None)).await;
+        let (status, json, _) = roundtrip(app(), get("/me".to_string(), None, ip)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(json["error"], "missing token");
 
         // `runPlatformLogin`: PKCE pair plus the localhost callback state.
-        let verifier = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
-        };
-        let challenge = pkce_challenge(&verifier);
-        let cli_state = hex32();
-        let redirect = format!("http://localhost:9/callback?state={cli_state}");
-        let login_uri = format!(
-            "/auth/login?redirect={}&provider=noite&code_challenge={}&code_challenge_method=S256",
-            pct(&redirect),
-            challenge,
-        );
-        let (status, _, page) = roundtrip(app(), get(login_uri, None)).await;
+        let (verifier, _, cli_state, login_uri) = login_uri_parts();
+        let (status, _, page) = roundtrip(app(), get(login_uri, None, ip)).await;
         assert_eq!(status, StatusCode::OK);
         let marker = "Request <code>";
         let start = page.find(marker).expect("request id") + marker.len();
@@ -1784,7 +2554,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (status, json, _) = roundtrip(
             app(),
-            get(format!("/auth/cli/status?request_id={request_id}"), None),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                ip,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1806,7 +2580,7 @@ mod tests {
         assert!(token.starts_with("nt_"));
 
         // `whoami` with the stored bearer: the operator's own identity.
-        let (status, json, _) = roundtrip(app(), get("/me".to_string(), Some(&token))).await;
+        let (status, json, _) = roundtrip(app(), get("/me".to_string(), Some(&token), ip)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["id"], "tester");
         assert_eq!(json["login"], "operator");
