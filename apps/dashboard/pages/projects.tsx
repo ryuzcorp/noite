@@ -117,7 +117,11 @@ function ProjectDetail({
     }
   }
 
-  void load();
+  // Mount-only: render-phase `load()` re-ran on every atom set (its own
+  // `loading`/`project` writes), spawning an unbounded fetch loop.
+  watch.once(() => {
+    void load();
+  });
 
   // Stopping every stream when this detail unmounts (project switch/close).
   watch.once(() => () => {
@@ -370,7 +374,10 @@ function ProjectList({ runnerUrl }: { runnerUrl: string }) {
     }
   }
 
-  void load();
+  // Mount-only: see the detail panel above — render-phase `load()` looped.
+  watch.once(() => {
+    void load();
+  });
 
   function more(): void {
     const next = cursor();
