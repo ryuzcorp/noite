@@ -407,23 +407,144 @@ pub(crate) async fn delete_ref_prefix(cfg: &Config, slug: &str, refname: &str) {
     let _ = s3::s3_rm_prefix(cfg, &bucket, &prefix).await;
 }
 
-/// `old` must be an ancestor of `new` for a fast-forward update.
-async fn is_fast_forward(bare: &Path, old: &str, new: &str) -> bool {
+/// Prefix for the throwaway quarantine dirs a fast-forward probe indexes a
+/// push's pack into. Removed after the probe; the boot sweep clears leftovers
+/// from a killed probe the same way it clears orphaned spools.
+const FF_QUARANTINE_PREFIX: &str = "ff-";
+
+/// `old` must be an ancestor of `new` for a fast-forward update. `alternates`
+/// adds a quarantine object dir to the lookup, so objects the bare mirror has
+/// not seen yet (the push's own pack) resolve without touching the live repo.
+async fn is_fast_forward_in(bare: &Path, old: &str, new: &str, alternates: Option<&str>) -> bool {
+    let git_dir = format!("--git-dir={}", bare.display());
+    let mut env: Vec<(&str, &str)> = Vec::new();
+    if let Some(dir) = alternates {
+        env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", dir));
+    }
     exec::run_cmd(
         "git",
-        &[
-            &format!("--git-dir={}", bare.display()),
-            "merge-base",
-            "--is-ancestor",
-            old,
-            new,
-        ],
+        &[git_dir.as_str(), "merge-base", "--is-ancestor", old, new],
         None,
-        &[],
+        &env,
         Duration::from_secs(15),
     )
     .await
     .is_ok()
+}
+
+/// The first update in `updates` that is not a fast-forward, evaluated
+/// against the received objects (`None` when every update fast-forwards).
+///
+/// The bare mirror does not contain the pushed commits yet — they arrive in
+/// the spooled request — so `merge-base --is-ancestor` on the bare repo alone
+/// refuses every genuine update (every non-admin push looked like a
+/// force-push). The pack section of the spooled body (everything past the
+/// command head) is indexed into a throwaway quarantine dir, and the ancestry
+/// probe reads the bare repo with that dir as an alternate object store.
+/// Nothing is written to the live repo and no ref moves; the quarantine dir is
+/// removed before returning, and the boot sweep clears leftovers from a kill.
+/// Any failure — a missing pack, corrupt objects, an unknown revision —
+/// refuses: fail closed, never open.
+async fn ff_updates_allowed(
+    bare: &Path,
+    updates: &[(&str, &str, &str)],
+    spooled: &SpooledPush,
+    spool_dir: &Path,
+) -> Option<String> {
+    // No-op updates (`old == new`) resolve without any objects.
+    let pending: Vec<(&str, &str, &str)> = updates
+        .iter()
+        .copied()
+        .filter(|(_, old, new)| old != new)
+        .collect();
+    if pending.is_empty() {
+        return None;
+    }
+    // The file is the head followed by the raw pack: the head is exactly the
+    // prefix the pump walked through the first flush.
+    let file = match std::fs::read(&spooled.path) {
+        Ok(file) => file,
+        Err(_) => return Some(pending[0].0.to_string()),
+    };
+    if file.len() < spooled.head.len() || file[..spooled.head.len()] != spooled.head[..] {
+        return Some(pending[0].0.to_string());
+    }
+    let quarantine = spool_dir.join(format!(
+        "{FF_QUARANTINE_PREFIX}{}-{:016x}.quarantine",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    if std::fs::create_dir_all(&quarantine).is_err() {
+        return Some(pending[0].0.to_string());
+    }
+    let refused = ff_probe(&quarantine, bare, &file[spooled.head.len()..], &pending).await;
+    let _ = std::fs::remove_dir_all(&quarantine);
+    refused
+}
+
+/// Index `pack` into the quarantine dir and run the ancestry probe for every
+/// update, returning the first ref the probe cannot prove fast-forward (an
+/// unevaluable pack refuses on the first pending ref). The quarantine is a
+/// throwaway bare repo whose objects stay out of the live mirror:
+/// `index-pack --fix-thin` resolves thin deltas against the live repo through
+/// alternates, and the probe reads the live repo with the quarantine as its
+/// alternate.
+async fn ff_probe(
+    quarantine: &Path,
+    bare: &Path,
+    pack: &[u8],
+    pending: &[(&str, &str, &str)],
+) -> Option<String> {
+    let (Some(quarantine_str), Some(bare_objects), Some(quarantine_objects)) = (
+        quarantine.to_str(),
+        bare.join("objects").to_str().map(str::to_string),
+        quarantine.join("objects").to_str().map(str::to_string),
+    ) else {
+        return Some(pending[0].0.to_string());
+    };
+    if exec::run_cmd(
+        "git",
+        &["init", "--bare", "--quiet", quarantine_str],
+        None,
+        &[],
+        Duration::from_secs(60),
+    )
+    .await
+    .is_err()
+    {
+        return Some(pending[0].0.to_string());
+    }
+    let pack_file = quarantine.join("received.pack");
+    if tokio::fs::write(&pack_file, pack).await.is_err() {
+        return Some(pending[0].0.to_string());
+    }
+    let index = [
+        "--git-dir",
+        quarantine_str,
+        "index-pack",
+        "--stdin",
+        "--fix-thin",
+    ];
+    if exec::run_cmd_file_stdin(
+        "git",
+        &index,
+        &pack_file,
+        None,
+        &[("GIT_ALTERNATE_OBJECT_DIRECTORIES", bare_objects.as_str())],
+        Duration::from_secs(300),
+    )
+    .await
+    .is_err()
+    {
+        return Some(pending[0].0.to_string());
+    }
+    let _ = tokio::fs::remove_file(&pack_file).await;
+    for (refname, old, new) in pending {
+        if !is_fast_forward_in(bare, old, new, Some(quarantine_objects.as_str())).await {
+            return Some(refname.to_string());
+        }
+    }
+    None
 }
 
 /// What one `after_receive` landed: the moved refs' tip bundles, and the refs
@@ -684,9 +805,9 @@ pub(crate) fn spool_dir(cfg: &Config) -> PathBuf {
     exec::work_root(cfg).join(SPOOL_SUBDIR)
 }
 
-/// Remove `push-*.pack` files a killed runner left in the spool dir
-/// (SIGKILL skips every `Drop`). Runs once at boot; anything else in the
-/// directory is left alone.
+/// Remove `push-*.pack` files (and `ff-*.quarantine` dirs) a killed runner left
+/// in the spool dir (SIGKILL skips every `Drop`). Runs once at boot; anything
+/// else in the directory is left alone.
 pub(crate) async fn sweep_orphaned_spools(dir: &Path) -> usize {
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
@@ -698,6 +819,12 @@ pub(crate) async fn sweep_orphaned_spools(dir: &Path) -> usize {
         if name.starts_with("push-")
             && name.ends_with(".pack")
             && tokio::fs::remove_file(entry.path()).await.is_ok()
+        {
+            swept += 1;
+        }
+        if name.starts_with(FF_QUARANTINE_PREFIX)
+            && name.ends_with(".quarantine")
+            && tokio::fs::remove_dir_all(entry.path()).await.is_ok()
         {
             swept += 1;
         }
@@ -1112,8 +1239,11 @@ pub async fn receive_pack(
             .map(|(r, o, n)| (r.to_string(), o.to_string(), n.to_string()))
             .collect();
         match crate::host::mirror::check_local_push(&flags, updates) {
-            crate::host::mirror::LocalPush::Allow => {}
-            crate::host::mirror::LocalPush::NeedsFfCheck(_) => {}
+            // `NeedsFfCheck` falls through to the shared ancestry probe below:
+            // the outage gate already constrained the refs to `local/*`, and
+            // git's own deny flags stay on as the second enforcement.
+            crate::host::mirror::LocalPush::Allow
+            | crate::host::mirror::LocalPush::NeedsFfCheck(_) => {}
             crate::host::mirror::LocalPush::Deny(msg) => {
                 audit_push(&state.pool, &access, &app.id, None, "refused").await;
                 return (StatusCode::FORBIDDEN, msg).into_response();
@@ -1133,15 +1263,18 @@ pub async fn receive_pack(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
     };
     if role != "admin" {
-        for (refname, old, new) in git_policy::updates_needing_ff(&parsed) {
-            if !is_fast_forward(&bare, old, new).await {
-                audit_push(&state.pool, &access, &app.id, None, "refused").await;
-                return (
-                    StatusCode::FORBIDDEN,
-                    format!("rule push-policy: 'push' may not force-push {refname} (admin only)"),
-                )
-                    .into_response();
-            }
+        // Evaluated against the received objects (quarantine), not the bare
+        // mirror alone: a genuine update's commits only arrive in this push.
+        let updates = git_policy::updates_needing_ff(&parsed);
+        if let Some(refname) =
+            ff_updates_allowed(&bare, &updates, &spooled, &spool_dir(&state.config)).await
+        {
+            audit_push(&state.pool, &access, &app.id, None, "refused").await;
+            return (
+                StatusCode::FORBIDDEN,
+                format!("rule push-policy: 'push' may not force-push {refname} (admin only)"),
+            )
+                .into_response();
         }
     }
     let before = match list_refs(&bare).await {
@@ -2114,8 +2247,8 @@ mod tests {
         assert!(spool_files(&spool_dir(&config)).is_empty());
         let _ = std::fs::remove_dir_all(guard.path());
     }
-    /// The boot sweep removes only crash leftovers: `push-*.pack` files go,
-    /// anything else stays.
+    /// The boot sweep removes only crash leftovers: `push-*.pack` files and
+    /// `ff-*.quarantine` dirs go, anything else stays.
     #[tokio::test]
     async fn boot_sweep_removes_only_orphaned_spools() {
         let guard = temp_dir("spool-sweep");
@@ -2123,9 +2256,12 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("spool dir");
         std::fs::write(dir.join("push-1-2-0000000000000000.pack"), b"x").expect("orphan");
         std::fs::write(dir.join("push-3-4-ffffffffffffffff.pack"), b"y").expect("orphan");
+        std::fs::create_dir(dir.join("ff-5-0000000000000000.quarantine")).expect("quarantine");
         std::fs::write(dir.join("keep.txt"), b"z").expect("keeper");
-        assert_eq!(sweep_orphaned_spools(&dir).await, 2);
+        std::fs::create_dir(dir.join("ff-keep")).expect("keeper dir");
+        assert_eq!(sweep_orphaned_spools(&dir).await, 3);
         assert!(dir.join("keep.txt").exists(), "non-spool files stay");
+        assert!(dir.join("ff-keep").exists(), "unmatched dirs stay");
         assert!(spool_files(&dir).is_empty());
         // Missing directory sweeps zero, not an error.
         assert_eq!(sweep_orphaned_spools(&dir.join("nope")).await, 0);
@@ -2167,5 +2303,134 @@ mod tests {
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert!(spool_files(&spool_dir(&config)).is_empty());
         let _ = std::fs::remove_dir_all(guard.path());
+    }
+    /// Non-admin updates evaluate fast-forward against the received objects,
+    /// not the bare mirror alone: a genuine child commit is accepted where the
+    /// bare-only probe refused everything, a diverged tip is still refused,
+    /// and an unevaluable pack refuses (fail closed). The live mirror gains
+    /// no objects and the quarantine dir is gone afterwards.
+    #[tokio::test]
+    async fn fast_forward_evaluated_against_received_objects() {
+        let guard = temp_dir("ff-quarantine");
+        let dir = guard.path().to_path_buf();
+        let bare = dir.join("t.git");
+        init_bare(&bare).await.expect("init");
+        let work = dir.join("w");
+        std::fs::create_dir_all(&work).expect("work");
+        git_in(&work, &["init", "-b", "main"]).await;
+        git_in(&work, &["commit", "--allow-empty", "-m", "one"]).await;
+        let a = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        // The mirror tracks `main` at A; the push's own objects are not there.
+        git_in(
+            &dir,
+            &[
+                &format!("--git-dir={}", bare.display()),
+                "fetch",
+                work.to_str().expect("work path"),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        )
+        .await;
+        // A child commit B, packed the way send-pack ships a push: a thin
+        // pack of exactly the new objects.
+        git_in(&work, &["commit", "--allow-empty", "-m", "two"]).await;
+        let b = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let pack_obj = |revs: String| {
+            let work = work.clone();
+            async move {
+                exec::run_cmd_stdin(
+                    "git",
+                    &["pack-objects", "--revs", "--thin", "--stdout"],
+                    revs.as_bytes(),
+                    Some(&work),
+                    &[],
+                    Duration::from_secs(60),
+                )
+                .await
+                .expect("pack")
+            }
+        };
+        let pack_b = pack_obj(format!("{b}\n^{a}\n")).await;
+        let spooled = |tag: &str, old: &str, new: &str, pack: &[u8]| {
+            let mut head =
+                pkt_line_bytes(format!("{old} {new} refs/heads/main\0report-status\n").as_bytes());
+            head.extend_from_slice(b"0000");
+            let path = dir.join(format!("push-{tag}.pack"));
+            std::fs::write(&path, [head.clone(), pack.to_vec()].concat()).expect("spool");
+            SpooledPush { path, head }
+        };
+        let spooled_b = spooled("b", &a, &b, &pack_b);
+        let updates = vec![("refs/heads/main", a.as_str(), b.as_str())];
+        // The bare-only probe cannot see B: this refusal is the bug (every
+        // non-admin update looked like a force-push).
+        assert!(!is_fast_forward_in(&bare, &a, &b, None).await);
+        // Against the received objects the child is accepted...
+        assert_eq!(
+            ff_updates_allowed(&bare, &updates, &spooled_b, &dir).await,
+            None
+        );
+        // ...the quarantine dir is gone, and the live mirror gained no refs.
+        assert!(
+            std::fs::read_dir(&dir).expect("read").all(|entry| !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(FF_QUARANTINE_PREFIX)),
+            "quarantine removed"
+        );
+        let refs = list_refs(&bare).await.expect("refs");
+        assert_eq!(
+            refs.get("refs/heads/main").map(String::as_str),
+            Some(a.as_str())
+        );
+        // A sibling commit C is not a descendant of B: the same probe refuses
+        // it, so the fix cannot become a force-push.
+        git_in(&work, &["checkout", "-b", "side", &a]).await;
+        git_in(&work, &["commit", "--allow-empty", "-m", "side"]).await;
+        let c = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let pack_bc = pack_obj(format!("{c}\n{b}\n^{a}\n")).await;
+        let spooled_c = spooled("c", &b, &c, &pack_bc);
+        let updates = vec![("refs/heads/main", b.as_str(), c.as_str())];
+        assert_eq!(
+            ff_updates_allowed(&bare, &updates, &spooled_c, &dir).await,
+            Some("refs/heads/main".to_string())
+        );
+        // A no-op update (`old == new`) needs no objects at all.
+        let missing = SpooledPush {
+            path: dir.join("push-missing.pack"),
+            head: b"0000".to_vec(),
+        };
+        assert_eq!(
+            ff_updates_allowed(
+                &bare,
+                &[("refs/heads/main", a.as_str(), a.as_str())],
+                &missing,
+                &dir
+            )
+            .await,
+            None
+        );
+        // An unevaluable pack refuses instead of skipping the check.
+        let junk = spooled("junk", &a, &b, b"junk");
+        assert_eq!(
+            ff_updates_allowed(
+                &bare,
+                &[("refs/heads/main", a.as_str(), b.as_str())],
+                &junk,
+                &dir
+            )
+            .await,
+            Some("refs/heads/main".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
