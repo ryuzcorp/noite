@@ -18,6 +18,7 @@ pub mod events;
 pub(crate) mod farol;
 mod farol_ingest;
 mod farol_mcp;
+mod farol_ops;
 mod farol_pairing;
 mod farol_projects;
 mod farol_replay;

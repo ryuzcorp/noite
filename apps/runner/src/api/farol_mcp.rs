@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::{api_error::ApiError, authority::Access, replay_scenario::service as replay, AppState};
 
 use super::farol_projects::PageRequest;
-use super::{farol_projects, farol_sandbox};
+use super::{farol_ops, farol_projects, farol_sandbox};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +68,36 @@ struct RollbackTargetArgs {
 #[serde(rename_all = "camelCase")]
 struct SyncStatusArgs {
     project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppLogsArgs {
+    project_id: String,
+    #[serde(default)]
+    environment_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppErrorsArgs {
+    project_id: String,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    environment_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvSetArgs {
+    project_id: String,
+    name: String,
+    value: String,
 }
 
 fn tools() -> Value {
@@ -133,6 +163,25 @@ fn tools() -> Value {
           "inputSchema": {"type": "object", "required": ["projectId", "sandboxId", "op"],
             "properties": {"projectId": {"type": "string"}, "sandboxId": {"type": "string"}, "op": {"type": "string"},
               "port": {"type": "integer"}, "ttlSeconds": {"type": "integer"}},
+            "additionalProperties": false} },
+        { "name": "app_logs", "description": "Read recent app log history (non-stream), oldest first. Needs project:read.",
+          "inputSchema": {"type": "object", "required": ["projectId"],
+            "properties": {"projectId": {"type": "string"}, "environmentId": {"type": "string"}, "limit": {"type": "integer"}},
+            "additionalProperties": false},
+          "annotations": {"readOnlyHint": true} },
+        { "name": "app_errors", "description": "Read error issues (optional status) or one issue with occurrences (fingerprint). Needs project:read.",
+          "inputSchema": {"type": "object", "required": ["projectId"],
+            "properties": {"projectId": {"type": "string"}, "fingerprint": {"type": "string"},
+              "status": {"type": "string"}, "environmentId": {"type": "string"}},
+            "additionalProperties": false},
+          "annotations": {"readOnlyHint": true} },
+        { "name": "env_list", "description": "List env var names with masked values (secret values never returned). Needs project:read.",
+          "inputSchema": {"type": "object", "required": ["projectId"],
+            "properties": {"projectId": {"type": "string"}}, "additionalProperties": false},
+          "annotations": {"readOnlyHint": true} },
+        { "name": "env_set", "description": "Write one env var; the audit row names the variable, never its value. Needs project:deploy.",
+          "inputSchema": {"type": "object", "required": ["projectId", "name", "value"],
+            "properties": {"projectId": {"type": "string"}, "name": {"type": "string"}, "value": {"type": "string"}},
             "additionalProperties": false} },
     ])
 }
@@ -313,6 +362,63 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId, sandboxId and op");
             };
             call_result(farol_sandbox::mcp::sandbox_ports(state, access, args).await)
+        }
+        "app_logs" => {
+            let Ok(args) = serde_json::from_value::<AppLogsArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId");
+            };
+            call_result(
+                farol_ops::app_log_history(
+                    state,
+                    access,
+                    &args.project_id,
+                    args.environment_id.as_deref(),
+                    args.limit,
+                )
+                .await,
+            )
+        }
+        "app_errors" => {
+            let Ok(args) = serde_json::from_value::<AppErrorsArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId");
+            };
+            match args.fingerprint {
+                Some(fingerprint) => call_result(
+                    farol_ops::error_detail(
+                        state,
+                        access,
+                        &args.project_id,
+                        &fingerprint,
+                        args.environment_id.as_deref(),
+                    )
+                    .await,
+                ),
+                None => call_result(
+                    farol_ops::error_list(
+                        state,
+                        access,
+                        &args.project_id,
+                        args.status.as_deref(),
+                        args.environment_id.as_deref(),
+                    )
+                    .await,
+                ),
+            }
+        }
+        "env_list" => {
+            let Ok(args) = serde_json::from_value::<ProjectArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId");
+            };
+            call_result(farol_ops::list_env_masked(state, access, &args.project_id).await)
+        }
+        "env_set" => {
+            let Ok(args) = serde_json::from_value::<EnvSetArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId, name and value");
+            };
+            call_result(
+                farol_ops::set_env_var(state, access, &args.project_id, &args.name, &args.value)
+                    .await,
+            )
         }
         _ => return rpc_error(id, -32602, "Unknown tool"),
     };

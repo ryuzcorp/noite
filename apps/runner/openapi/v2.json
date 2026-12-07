@@ -460,6 +460,72 @@
       }
     },
     "/v2/projects/{project_id}/deployments": {
+      "get": {
+        "tags": [],
+        "operationId": "list_deployments_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "targetId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deploy history, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentPage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
       "post": {
         "tags": [],
         "operationId": "trigger_deployment_handler",
@@ -633,6 +699,612 @@
         ]
       }
     },
+    "/v2/projects/{project_id}/domains": {
+      "get": {
+        "tags": [],
+        "operationId": "list_domains_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Domain claims without tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SettingsDomain"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [],
+        "operationId": "add_domain_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddDomainBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated domain claims",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SettingsDomain"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/domains/verify": {
+      "post": {
+        "tags": [],
+        "operationId": "verify_domain_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyDomainBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated domain claims",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SettingsDomain"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/domains/{hostname}": {
+      "delete": {
+        "tags": [],
+        "operationId": "remove_domain_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hostname",
+            "in": "path",
+            "description": "Claimed hostname",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated domain claims",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SettingsDomain"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/env": {
+      "get": {
+        "tags": [],
+        "operationId": "list_env_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Env names with masked values",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EnvVarView"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [],
+        "operationId": "set_env_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetEnvBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The written variable, masked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvVarView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/env/{name}": {
+      "delete": {
+        "tags": [],
+        "operationId": "delete_env_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Variable name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Variable deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/errors": {
+      "get": {
+        "tags": [],
+        "operationId": "error_list_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One status's error issues with counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/errors/{fingerprint}": {
+      "get": {
+        "tags": [],
+        "operationId": "error_detail_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fingerprint",
+            "in": "path",
+            "description": "Error issue fingerprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One error issue with occurrences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "triage_error_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fingerprint",
+            "in": "path",
+            "description": "Error issue fingerprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriageErrorBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Triage applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/limits": {
+      "get": {
+        "tags": [],
+        "operationId": "get_limits_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "App limit overrides",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsLimits"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [],
+        "operationId": "put_limits_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutLimitsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated limit overrides",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsLimits"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/logs": {
+      "get": {
+        "tags": [],
+        "operationId": "log_history_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent app log history, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
     "/v2/projects/{project_id}/logs/stream": {
       "get": {
         "tags": [],
@@ -665,6 +1337,186 @@
               "text/event-stream": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/metrics": {
+      "get": {
+        "tags": [],
+        "operationId": "metrics_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hourly request/latency/CPU counters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/metrics/breakdown": {
+      "get": {
+        "tags": [],
+        "operationId": "breakdown_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-kind top values over one window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/metrics/version": {
+      "get": {
+        "tags": [],
+        "operationId": "metrics_version_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "environmentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metrics version for window-query polling",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
                 }
               }
             }
@@ -1376,6 +2228,82 @@
         ]
       }
     },
+    "/v2/projects/{project_id}/settings": {
+      "get": {
+        "tags": [],
+        "operationId": "get_settings_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Safe project settings with domains and limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSettings"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "patch_settings_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchSettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated project settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSettings"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
     "/v2/projects/{project_id}/sync-status": {
       "get": {
         "tags": [],
@@ -1398,6 +2326,43 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectSyncStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/targets": {
+      "get": {
+        "tags": [],
+        "operationId": "list_targets_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Production plus preview targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TargetSummary"
+                  }
                 }
               }
             }
@@ -1679,6 +2644,18 @@
   },
   "components": {
     "schemas": {
+      "AddDomainBody": {
+        "type": "object",
+        "description": "`POST .../domains` body: which hostname to claim.",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string"
+          }
+        }
+      },
       "CancelView": {
         "type": "object",
         "description": "One cancelled run.",
@@ -1766,6 +2743,27 @@
           }
         }
       },
+      "DeploymentPage": {
+        "type": "object",
+        "description": "Keyset page over one project's deployment attempts, newest first.\n`next_cursor` carries the next page's `cursor`, `None` on the last page.",
+        "required": [
+          "deployments"
+        ],
+        "properties": {
+          "deployments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetAttempt"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "DiffView": {
         "type": "object",
         "description": "The immutable redacted comparison, as served to the grant that ran it\nor to a valid report-link bearer.",
@@ -1829,6 +2827,30 @@
             "description": "`missing-fixture` | `degraded-edge` | `reviewed-against-prod`."
           },
           "message": {
+            "type": "string"
+          }
+        }
+      },
+      "EnvVarView": {
+        "type": "object",
+        "description": "One env row as v2 serves it: the name always travels, the value only\nwhen it is not a secret. Masked rows carry `value: \"\"` with\n`secret: true`, so a missing value and a redacted one read the same.",
+        "required": [
+          "name",
+          "value",
+          "secret",
+          "updatedAt"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "value": {
             "type": "string"
           }
         }
@@ -2037,6 +3059,46 @@
           }
         }
       },
+      "PatchSettingsBody": {
+        "type": "object",
+        "description": "`PATCH .../settings` body: every field optional, only present fields\nare applied. `desiredState` is `running`|`stopped`; limit fields take\n`None` (default) or a value, mirroring the v1 limits contract.",
+        "properties": {
+          "appRpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "clientRpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "desiredState": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memoryMb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "sleepAfterS": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
       "PolicyBody": {
         "type": "object",
         "description": "`PUT /v2/projects/{project_id}/sandbox-policy`.",
@@ -2186,6 +3248,29 @@
           }
         }
       },
+      "ProjectSettings": {
+        "type": "object",
+        "description": "Project settings as v2 serves them: safe identity fields plus the\ndomains and limits the settings panel edits. Buckets, prefixes, ports,\nkeys, configs, and import sources are never projected.",
+        "required": [
+          "project",
+          "domains",
+          "limits"
+        ],
+        "properties": {
+          "domains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsDomain"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/SettingsLimits"
+          },
+          "project": {
+            "$ref": "#/components/schemas/Project"
+          }
+        }
+      },
       "ProjectSyncStatus": {
         "type": "object",
         "description": "`GET /v2/projects/{id}/sync-status`: the GitHub observe loop's own\nread surface — when the tip was last observed through the API, how far\nbehind the mirror is while deliveries wait, the blocking error when\nthe loop is parked, and the production target's committed pointers.",
@@ -2249,6 +3334,40 @@
               "null"
             ],
             "description": "SHA the production target serves; `None` before the first\nactivation."
+          }
+        }
+      },
+      "PutLimitsBody": {
+        "type": "object",
+        "description": "`PUT .../limits` body: per-app overrides, `None` = platform default.",
+        "properties": {
+          "appRpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "clientRpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "memoryMb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "sleepAfterS": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -2630,6 +3749,78 @@
               "null"
             ],
             "description": "Comma-separated alternative when the client cannot send arrays."
+          }
+        }
+      },
+      "SetEnvBody": {
+        "type": "object",
+        "description": "`POST .../env` body: which variable to write.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "SettingsDomain": {
+        "type": "object",
+        "description": "One custom domain as settings serve it: the claim state without the\nverification token (a credential that must never reach the browser).",
+        "required": [
+          "hostname",
+          "status"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SettingsLimits": {
+        "type": "object",
+        "description": "The app's own limit overrides (`None` = platform default).",
+        "properties": {
+          "appRpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "clientRpm": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "memoryMb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "sleepAfterS": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -3077,6 +4268,96 @@
           }
         }
       },
+      "TargetSummary": {
+        "type": "object",
+        "description": "One routable target as the v2 API serves it: the committed pointers\nplus the newest attempt's outcome, so the dashboard can render\nproduction + preview branches with status in one fetch.",
+        "required": [
+          "id",
+          "projectId",
+          "kind",
+          "sourceRef",
+          "currentGeneration",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "currentGeneration": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic generation fencing stale completions."
+          },
+          "desiredSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the target wants; `None` before the first deploy."
+          },
+          "id": {
+            "type": "string",
+            "description": "Target row id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`production` or `preview`."
+          },
+          "lastDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Newest attempt's row id, when the target has attempts."
+          },
+          "lastStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Newest attempt's lifecycle, when the target has attempts."
+          },
+          "pinnedReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinnedSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operator stop/rollback pin, when recorded."
+          },
+          "projectId": {
+            "type": "string",
+            "description": "Owning project id."
+          },
+          "servingDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attempt that produced `serving_sha`, when any."
+          },
+          "servingSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What serves traffic; `None` when never routed."
+          },
+          "sourceRef": {
+            "type": "string",
+            "description": "`production`, or `refs/heads/<branch>` for a preview."
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
       "TokenRequest": {
         "type": "object",
         "description": "Token request body. Every field is optional at the serde layer so a\nmissing field answers with a standardized OAuth `invalid_request`\ninstead of the framework's generic rejection shape.",
@@ -3143,6 +4424,18 @@
           }
         }
       },
+      "TriageErrorBody": {
+        "type": "object",
+        "description": "`PATCH .../errors/{fingerprint}` body: triage one issue.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "TriggerDeploymentBody": {
         "type": "object",
         "description": "`POST /v2/projects/{id}/deployments` body: which commit to drive on\nthe production target, why, and the key that makes a retry safe.",
@@ -3180,6 +4473,18 @@
           "sha": {
             "type": "string",
             "description": "Full 40-char lowercase hex commit SHA to serve again."
+          }
+        }
+      },
+      "VerifyDomainBody": {
+        "type": "object",
+        "description": "`POST .../domains/verify` body: which claim to prove.",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string"
           }
         }
       },

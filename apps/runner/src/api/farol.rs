@@ -21,8 +21,8 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_mcp, farol_pairing, farol_projects, farol_replay, farol_sandbox, farol_streams,
-    farol_workflows,
+    farol_mcp, farol_ops, farol_pairing, farol_projects, farol_replay, farol_sandbox,
+    farol_streams, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -190,6 +190,7 @@ struct RunnerApi;
 async fn openapi() -> Json<utoipa::openapi::OpenApi> {
     let mut api = RunnerApi::openapi();
     api.merge(farol_projects::ProjectApi::openapi());
+    api.merge(farol_ops::OpsApi::openapi());
     api.merge(farol_pairing::PairingApi::openapi());
     api.merge(farol_replay::ReplayApi::openapi());
     api.merge(farol_sandbox::SandboxApi::openapi());
@@ -207,6 +208,7 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
     Router::new()
         .merge(farol_projects::router())
+        .merge(farol_ops::router())
         .merge(farol_replay::router())
         .merge(farol_sandbox::router())
         .merge(farol_streams::router())
@@ -403,6 +405,21 @@ mod tests {
             "/v2/projects",
             "/v2/projects/{project_id}",
             "/v2/projects/{project_id}/deployments",
+            "/v2/projects/{project_id}/deployments/{deployment_id}",
+            "/v2/projects/{project_id}/targets",
+            "/v2/projects/{project_id}/metrics",
+            "/v2/projects/{project_id}/metrics/breakdown",
+            "/v2/projects/{project_id}/metrics/version",
+            "/v2/projects/{project_id}/logs",
+            "/v2/projects/{project_id}/errors",
+            "/v2/projects/{project_id}/errors/{fingerprint}",
+            "/v2/projects/{project_id}/env",
+            "/v2/projects/{project_id}/env/{name}",
+            "/v2/projects/{project_id}/settings",
+            "/v2/projects/{project_id}/domains",
+            "/v2/projects/{project_id}/domains/verify",
+            "/v2/projects/{project_id}/domains/{hostname}",
+            "/v2/projects/{project_id}/limits",
             "/v2/projects/{project_id}/rollback",
             "/v2/projects/{project_id}/sync-status",
             "/v2/pairing/token",
