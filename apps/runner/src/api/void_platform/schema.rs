@@ -1,18 +1,9 @@
-//! Module-owned tables. All `CREATE TABLE IF NOT EXISTS`, additive to the
-//! runner schema; nothing here touches app, deploy, or target tables.
-
+//! The complete shape of these tables lives in `schema.sql` (applied at
+//! boot); these `CREATE TABLE IF NOT EXISTS` statements only keep request
+//! paths and in-memory test pools independent of boot ordering. Nothing
+//! here ALTERs: 0.3 is unreleased, so tables take their final shape on a
+//! fresh install.
 use sqlx::SqlitePool;
-
-/// Idempotent schema for the Void spike. Safe to run per request next to
-/// the guarded writers.
-/// `duplicate column name` is the expected already-migrated path for the
-/// additive `ALTER`s below; anything else is worth noise but not a failure.
-fn warn_unless_duplicate(e: sqlx::Error, column: &str) {
-    let msg = e.to_string();
-    if !msg.contains("duplicate column") {
-        tracing::warn!(%e, column, "void login migration failed");
-    }
-}
 
 /// Idempotent schema for the Void spike. Safe to run per request next to
 /// the guarded writers.
@@ -41,28 +32,6 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
-    // Additive hardening columns for installs created before them. Each
-    // `ALTER` runs once and is a no-op afterwards; the statements are
-    // inline literals so the SQL lint stays happy.
-    if let Err(e) =
-        sqlx::query("ALTER TABLE void_login ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
-            .execute(pool)
-            .await
-    {
-        warn_unless_duplicate(e, "expires_at");
-    }
-    if let Err(e) = sqlx::query("ALTER TABLE void_login ADD COLUMN parent_grant_id TEXT")
-        .execute(pool)
-        .await
-    {
-        warn_unless_duplicate(e, "parent_grant_id");
-    }
-    if let Err(e) = sqlx::query("ALTER TABLE void_login ADD COLUMN grant_expires_at TEXT")
-        .execute(pool)
-        .await
-    {
-        warn_unless_duplicate(e, "grant_expires_at");
-    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS void_upload (
             token_digest TEXT PRIMARY KEY,
@@ -144,9 +113,9 @@ mod tests {
     use super::*;
 
     /// The void path owns `deployment_idempotency` too (the farol trigger
-    /// path is not guaranteed to have run first), and every placeholder
-    /// binds: a short bind silently skips the `NOT NULL` row and every
-    /// retry redeploys.
+    /// path is not guaranteed to have run first), and the receipt goes
+    /// through `drive_upload`'s own record path: a short bind would silently
+    /// skip the `NOT NULL` row and every retry would redeploy.
     #[tokio::test]
     async fn idempotency_receipt_records() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -158,17 +127,9 @@ mod tests {
         apply_schema(&pool)
             .await
             .expect("void schema is idempotent");
-        sqlx::query(
-            "INSERT OR IGNORE INTO deployment_idempotency (project_id, idem_key, deployment_id, created_at) \
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind("app_1")
-        .bind("key-1")
-        .bind("dep_1")
-        .bind("2026-12-07T00:00:00.000Z")
-        .execute(&pool)
-        .await
-        .expect("receipt insert");
+        super::super::drive::record_idempotency(&pool, "app_1", "key-1", "dep_1").await;
+        // A retry with the same key keeps the first receipt.
+        super::super::drive::record_idempotency(&pool, "app_1", "key-1", "dep_2").await;
         let row: (String,) = sqlx::query_as(
             "SELECT deployment_id FROM deployment_idempotency WHERE project_id = ? AND idem_key = ?",
         )

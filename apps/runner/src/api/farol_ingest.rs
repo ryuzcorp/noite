@@ -406,21 +406,29 @@ struct Bucket {
 /// Per-key intake bound: decisions never touch another key's counter, and the
 /// map is capped so attacker-chosen keys cannot grow it without bound.
 /// Bucket keys are key digests, never attacker bytes.
-struct KeyRateLimiter {
+pub(crate) struct KeyRateLimiter {
     buckets: Mutex<HashMap<[u8; 32], Bucket>>,
+    budget: u32,
+    window: Duration,
 }
 
 impl KeyRateLimiter {
     fn new() -> Self {
+        Self::with_budget(INGEST_RPM, RATE_WINDOW)
+    }
+
+    pub(crate) fn with_budget(budget: u32, window: Duration) -> Self {
         Self {
             buckets: Mutex::new(HashMap::new()),
+            budget,
+            window,
         }
     }
 
     /// `Ok(remaining)` when the request may proceed, `Err(retry_after)` when
     /// the key is over budget. A poisoned lock fails open (the bound is an
     /// abuse backstop, not an auth decision); auth stays fail-closed.
-    fn decision(&self, key: &str, now: Instant) -> Result<u32, Duration> {
+    pub(crate) fn decision(&self, key: &str, now: Instant) -> Result<u32, Duration> {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(key.as_bytes());
         let mut id = [0u8; 32];
@@ -429,10 +437,10 @@ impl KeyRateLimiter {
         if let Some(b) = buckets.get_mut(&id) {
             if b.reset_at > now {
                 b.count += 1;
-                if b.count > INGEST_RPM {
+                if b.count > self.budget {
                     return Err(b.reset_at.saturating_duration_since(now));
                 }
-                return Ok(INGEST_RPM - b.count);
+                return Ok(self.budget - b.count);
             }
         }
         if buckets.len() >= MAX_BUCKETS {
@@ -447,10 +455,10 @@ impl KeyRateLimiter {
             id,
             Bucket {
                 count: 1,
-                reset_at: now + RATE_WINDOW,
+                reset_at: now + self.window,
             },
         );
-        Ok(INGEST_RPM - 1)
+        Ok(self.budget - 1)
     }
 }
 

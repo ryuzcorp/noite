@@ -429,3 +429,91 @@ CREATE TABLE IF NOT EXISTS approval (
   consumed_at TEXT,
   created_at TEXT NOT NULL
 );
+
+-- Void platform spike tables (SPEC-V2 §13): browser-login requests, upload
+-- staging rows, the deploy event stream, Void-created project markers, and
+-- uploaded-deployment metadata. Complete shape, like every table here: no
+-- ALTERs, no migrations (0.3 is unreleased; fresh installs build this file).
+-- One browser-login attempt: the login page shows the request, the operator
+-- approves it once, the CLI exchanges it once for a grant.
+CREATE TABLE IF NOT EXISTS void_login (
+  request_id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL,
+  revealed_code TEXT NOT NULL,
+  cli_state TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  principal_id TEXT,
+  scopes_json TEXT,
+  resource_type TEXT,
+  project_id TEXT,
+  target_id TEXT,
+  approved INTEGER NOT NULL DEFAULT 0,
+  consumed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL DEFAULT '',
+  parent_grant_id TEXT,
+  grant_expires_at TEXT
+);
+
+-- Single-use upload URL rows: the declared digest/size the PUT must
+-- reproduce before the bytes land in the content-addressed store.
+CREATE TABLE IF NOT EXISTS void_upload (
+  token_digest TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  staging_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  blake3 TEXT,
+  md5 TEXT,
+  sha256 TEXT,
+  size INTEGER NOT NULL,
+  received INTEGER NOT NULL DEFAULT 0,
+  received_size INTEGER,
+  received_md5 TEXT,
+  received_sha256 TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+-- The deploy event stream per deployment: the POST handler streams new rows
+-- live, the poll endpoint pages them. 1-based `seq` per deployment,
+-- matching the CLI's observation contract.
+CREATE TABLE IF NOT EXISTS void_deploy_event (
+  deployment_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  event_json TEXT NOT NULL,
+  PRIMARY KEY (deployment_id, seq)
+);
+
+-- Projects created through the Void contract: upload-sourced, no git
+-- remote. Only these accept Void uploads; git-sourced projects are refused
+-- with a clear message.
+CREATE TABLE IF NOT EXISTS void_project (
+  app_id TEXT PRIMARY KEY NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Uploaded-deployment metadata the target row cannot carry: the
+-- client-reported SHA (null when the tree was dirty), the canonical
+-- manifest, its digest, and the asset manifest for preflight dedupe.
+CREATE TABLE IF NOT EXISTS void_deployment_meta (
+  deployment_id TEXT PRIMARY KEY NOT NULL,
+  client_sha TEXT,
+  synthetic_sha TEXT NOT NULL,
+  manifest_json TEXT NOT NULL,
+  artifact_digest TEXT NOT NULL,
+  asset_manifest_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Deploy idempotency receipts (`x-void-deploy-idempotency-key`): one row
+-- per `(project_id, key)` naming the attempt the first request queued. The
+-- farol trigger path owns the same table; `IF NOT EXISTS` keeps both
+-- writers independent of boot ordering.
+CREATE TABLE IF NOT EXISTS deployment_idempotency (
+  project_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  deployment_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, idem_key)
+);

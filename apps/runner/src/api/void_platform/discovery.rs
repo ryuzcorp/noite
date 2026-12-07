@@ -1,11 +1,9 @@
 //! `/.well-known/void-platform` (schema 3: custom `noite` login method) and
 //! the deploy-gate `GET /capabilities` probe surface.
 //!
-//! `apiUrl`/`proxyUrl` echo the request origin: the runner cannot know the
-//! externally mapped port (dev publishes the runner raw port on loopback),
-//! and the CLI pins exactly what discovery says. Localhost-family origins
-//! stay `http` (the CLI only accepts those over plaintext); anything else
-//! is assumed TLS-terminated at the edge.
+//! `apiUrl`/`proxyUrl` name the configured control origin: the request's
+//! `Host` is caller-controlled and must never steer the CLI. The exception
+//! is a loopback `Host`, where dev talks straight to the runner's own port.
 
 use axum::{
     extract::State,
@@ -86,6 +84,18 @@ pub fn sanitized_origin(host: &str) -> String {
     }
     request_origin(host)
 }
+/// The origin discovery advertises (`apiUrl`/`proxyUrl`) and upload-URL
+/// minting builds on: the configured control origin, never the
+/// caller-controlled `Host` header. A poisoned `Host` (or one the edge
+/// rewrote) cannot redirect the CLI at another origin. The exception is a
+/// loopback `Host`: dev connects straight at the runner's own port, which
+/// no configured edge origin names, so loopback keeps its sanitized self.
+pub fn api_origin(cfg: &crate::config::Config, host: &str) -> String {
+    if is_localhost_family(host) {
+        return sanitized_origin(host);
+    }
+    cfg.public_control_origin()
+}
 
 pub async fn discovery_handler(
     State(state): State<AppState>,
@@ -95,7 +105,7 @@ pub async fn discovery_handler(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
-    let origin = sanitized_origin(host);
+    let origin = api_origin(&state.config, host);
     let base_domain = state.config.base_domain.clone();
     (
         StatusCode::OK,
@@ -145,6 +155,23 @@ mod tests {
     #[test]
     fn public_origins_assume_edge_tls() {
         assert_eq!(request_origin("api.example.com"), "https://api.example.com");
+    }
+    #[test]
+    fn api_origin_ignores_non_loopback_host() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.base_domain = "noite.now".into();
+        cfg.control_subdomain = "app".into();
+        cfg.auto_https = false;
+        cfg.http_port = 9080;
+        // A hostile or rewritten Host never steers the CLI.
+        assert_eq!(
+            api_origin(&cfg, "evil.example.com"),
+            "http://app.noite.now:9080"
+        );
+        // Loopback keeps its sanitized self: dev talks straight to the
+        // runner's own port, which no configured origin names.
+        assert_eq!(api_origin(&cfg, "localhost:9173"), "http://localhost:9173");
+        assert_eq!(api_origin(&cfg, "localhost:1@evil.com"), "http://localhost");
     }
 
     #[test]

@@ -175,6 +175,7 @@ jobs:
           approval
           audit_log
           deploy
+          deployment_idempotency
           environment
           environment_env
           fleet_operator_token
@@ -184,6 +185,11 @@ jobs:
           scoped_credential
           telemetry_replay
           void_cohost_hash
+          void_deploy_event
+          void_deployment_meta
+          void_login
+          void_project
+          void_upload
           EOF
 
   # The UI's runner contract is generated from the Rust structs (apps/runner

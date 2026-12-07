@@ -30,21 +30,21 @@ use super::{
 };
 use axum::response::IntoResponse;
 
-/// S3 key of one upload artifact's tip bundle. Content-addressed, keyed by
-/// the app id (never the slug: after a delete or rename a new app reusing
-/// the slug must not reach the old app's bundles through a rollback by
-/// sha), and outside every watched ref prefix, so the tip sweep never sees
-/// it.
-pub(crate) fn upload_bundle_key(app_id: &str, sha: &str) -> String {
-    format!("git/{app_id}/noite-uploads/{sha}.bundle")
+/// S3 key of one upload artifact's tip bundle. Content-addressed, under the
+/// app's slug prefix (so app purge and slug rename move it with everything
+/// else) with the app id as one more segment: after a delete or rename, a
+/// new app reusing the slug never matches the old app's `{app_id}` segment,
+/// and outside every watched ref prefix, so the tip sweep never sees it.
+pub(crate) fn upload_bundle_key(app_slug: &str, app_id: &str, sha: &str) -> String {
+    format!("git/{app_slug}/noite-uploads/{app_id}/{sha}.bundle")
 }
 
 /// S3 prefix listing one app's upload tip bundles. The driver's gate lists
-/// this prefix and matches [`upload_bundle_key`]: both derive from the app
-/// id in this one place so the writer and the gate cannot drift apart
-/// (a slug here would miss every bundle the upload laid).
-pub(crate) fn upload_bundle_prefix(app_id: &str) -> String {
-    format!("git/{app_id}/noite-uploads/")
+/// this prefix and matches [`upload_bundle_key`]: both derive from the same
+/// helper inputs in this one place so the writer and the gate cannot drift
+/// apart (a slug here would miss every bundle the upload laid).
+pub(crate) fn upload_bundle_prefix(app_slug: &str, app_id: &str) -> String {
+    format!("git/{app_slug}/noite-uploads/{app_id}/")
 }
 
 /// Mirror ref one upload artifact fetches into. Never a real branch: the
@@ -200,7 +200,7 @@ pub async fn drive_upload(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "temporarily_unavailable",
                         "deploy coalesced but vanished".into(),
-                    ))
+                    ));
                 }
             }
         }
@@ -228,18 +228,7 @@ pub async fn drive_upload(
     .execute(&state.pool)
     .await;
     if let Some(key) = idempotency_key {
-        // All four placeholders bound: `created_at` is `NOT NULL`, so a
-        // short bind silently skips the row and every retry redeploys.
-        let _ = sqlx::query(
-            "INSERT OR IGNORE INTO deployment_idempotency (project_id, idem_key, deployment_id, created_at) \
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(&app.id)
-        .bind(&key)
-        .bind(&deployment_id)
-        .bind(&now)
-        .execute(&state.pool)
-        .await;
+        record_idempotency(&state.pool, &app.id, &key, &deployment_id).await;
     }
     // The target row moved: sync it out like every other authority write,
     // and prune the upload tables so anonymous deploy traffic cannot grow
@@ -282,6 +271,29 @@ async fn prune_void_tables(pool: &sqlx::SqlitePool) {
     let _ = sqlx::query(
         "DELETE FROM void_deployment_meta WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
     )
+    .execute(pool)
+    .await;
+}
+
+/// The deploy POST's idempotency receipt: one row per `(project_id, key)`
+/// naming the attempt the first request queued, so a retried POST replays
+/// the receipt instead of starting a second deployment. All four
+/// placeholders bound: `created_at` is `NOT NULL`, so a short bind silently
+/// skips the row and every retry redeploys.
+pub(super) async fn record_idempotency(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    key: &str,
+    deployment_id: &str,
+) {
+    let _ = sqlx::query(
+        "INSERT OR IGNORE INTO deployment_idempotency (project_id, idem_key, deployment_id, created_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(project_id)
+    .bind(key)
+    .bind(deployment_id)
+    .bind(now_iso())
     .execute(pool)
     .await;
 }
@@ -436,7 +448,7 @@ async fn commit_bundle(
         Duration::from_secs(120),
     )
     .await?;
-    let key = upload_bundle_key(&app.id, &sha);
+    let key = upload_bundle_key(&app.slug, &app.id, &sha);
     s3::s3_cp_upload(&state.config, &bundle_path, &key).await?;
     Ok(sha)
 }
@@ -710,7 +722,9 @@ pub fn replay_then_live(
                 }
             }
             if last_heartbeat.elapsed() > std::time::Duration::from_secs(10) {
-                let beat = format!("{{\"event\":\"heartbeat\",\"deploymentId\":{deployment_id:?},\"step\":\"deploy\",\"status\":\"running\"}}\n");
+                let beat = format!(
+                    "{{\"event\":\"heartbeat\",\"deploymentId\":{deployment_id:?},\"step\":\"deploy\",\"status\":\"running\"}}\n"
+                );
                 if tx.send(Ok(Bytes::from(beat))).await.is_err() {
                     return;
                 }
@@ -739,18 +753,23 @@ mod tests {
     }
 
     #[test]
-    fn bundle_keys_use_app_id_not_slug() {
-        let key = upload_bundle_key("app_123", "abc");
-        assert!(key.contains("app_123"), "{key}");
+    fn bundle_keys_live_under_the_slug_with_the_app_id() {
+        let key = upload_bundle_key("blog", "app_123", "abc");
+        assert_eq!(key, "git/blog/noite-uploads/app_123/abc.bundle", "{key}");
+        // The app-id segment still separates tenants sharing nothing else.
         assert_ne!(
-            upload_bundle_key("app-one", "abc"),
-            upload_bundle_key("app-two", "abc")
+            upload_bundle_key("blog", "app-one", "abc"),
+            upload_bundle_key("blog", "app-two", "abc")
         );
-        // The driver's gate lists this prefix and matches the key: a slug
-        // in either position would miss every bundle the upload laid.
-        let prefix = upload_bundle_prefix("app_123");
+        // Purge and rename move `git/{slug}/` wholesale, so the bundles
+        // travel with the app automatically — no per-key handling.
+        let prefix = upload_bundle_prefix("blog", "app_123");
+        assert_eq!(prefix, "git/blog/noite-uploads/app_123/", "{prefix}");
         assert!(key.starts_with(&prefix), "{key} vs {prefix}");
-        assert!(!upload_bundle_key("vc", "abc").starts_with(&upload_bundle_prefix("vc-id")));
+        // A slug collision cannot reach another app's bundles: the app-id
+        // segment pins every key to the app that laid it.
+        assert!(!upload_bundle_key("blog", "vc", "abc")
+            .starts_with(&upload_bundle_prefix("blog", "vc-id")));
     }
 
     #[tokio::test]

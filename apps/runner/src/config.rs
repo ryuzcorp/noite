@@ -926,6 +926,62 @@ impl TrustedProxies {
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
+
+    /// Whether the direct peer is a proxy whose forwarded client address the
+    /// edge believes: an exact entry, a CIDR containing it, or
+    /// `private_ranges` covering a private/loopback/link-local peer. The
+    /// runner only believes `X-Forwarded-For` (and `CF-Connecting-IP` when
+    /// the `cloudflare` preset is on) from such a peer; anyone else is keyed
+    /// by the peer address itself, so a spoofed header cannot pose as
+    /// another client.
+    pub fn trusts(&self, peer: std::net::IpAddr) -> bool {
+        self.ranges
+            .iter()
+            .any(|range| proxy_range_covers(range, peer))
+    }
+}
+
+/// One `NOITE_TRUSTED_PROXIES` entry against a peer address. No `ipnet`
+/// dependency: exact matches compare directly, CIDRs mask the address bits
+/// by hand, and `private_ranges` mirrors Caddy's own set.
+fn proxy_range_covers(range: &str, peer: std::net::IpAddr) -> bool {
+    if range == "private_ranges" {
+        return match peer {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        };
+    }
+    let (net, prefix) = match range.split_once('/') {
+        Some((net, prefix)) => (net, prefix.parse::<u32>().ok()),
+        None => (range, None),
+    };
+    let Ok(net) = net.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Some(prefix) = prefix else {
+        return net == peer;
+    };
+    fn bits(ip: &std::net::IpAddr) -> Option<(u128, u32)> {
+        match ip {
+            std::net::IpAddr::V4(v4) => Some((u128::from(u32::from(*v4)), 32)),
+            std::net::IpAddr::V6(v6) => Some((u128::from_be_bytes(v6.octets()), 128)),
+        }
+    }
+    let (net_bits, max) = match bits(&net) {
+        Some(b) => b,
+        None => return false,
+    };
+    let (peer_bits, peer_max) = match bits(&peer) {
+        Some(b) => b,
+        None => return false,
+    };
+    if max != peer_max || prefix > max {
+        return false;
+    }
+    let shift = max - prefix;
+    (net_bits >> shift) == (peer_bits >> shift)
 }
 
 /// An IP or CIDR as Caddy's `trusted_proxies static` accepts it.
@@ -2259,6 +2315,31 @@ impl Config {
             format!("https://{}", host)
         } else {
             format!("https://{}:{}", host, self.https_port)
+        }
+    }
+
+    /// The install's own origin for machine clients: scheme and port follow
+    /// the edge exactly like [`public_app_url`], on the first control host.
+    /// Discovery advertises this as `apiUrl`/`proxyUrl` instead of echoing
+    /// the request's `Host` header, so a poisoned `Host` (or a `Host` the
+    /// edge rewrote) cannot redirect the CLI at another origin.
+    pub fn public_control_origin(&self) -> String {
+        let host = self
+            .control_hosts()
+            .into_iter()
+            .next()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| self.base_domain.clone());
+        if is_localhost_domain(&self.base_domain) || !self.auto_https {
+            if self.http_port == 80 {
+                format!("http://{host}")
+            } else {
+                format!("http://{host}:{}", self.http_port)
+            }
+        } else if self.https_port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{}", self.https_port)
         }
     }
 

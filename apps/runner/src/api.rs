@@ -17,7 +17,7 @@ pub mod errors;
 pub mod events;
 pub(crate) mod farol;
 mod farol_data;
-mod farol_ingest;
+pub(crate) mod farol_ingest;
 mod farol_mcp;
 mod farol_ops;
 mod farol_pairing;

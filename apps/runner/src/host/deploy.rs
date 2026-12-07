@@ -621,7 +621,7 @@ async fn prepare_attempt(
         .await
         .unwrap_or(false);
     let (object_key, fetch_ref) = if void_marked {
-        let key = match gate_upload(cfg, &app.id, &row.sha).await {
+        let key = match gate_upload(cfg, &app.slug, &app.id, &row.sha).await {
             UploadGate::Ready(key) => key,
             UploadGate::StoreUnavailable => return Ok(None),
             UploadGate::Missing => {
@@ -820,9 +820,9 @@ enum UploadGate {
     Missing,
 }
 
-async fn gate_upload(cfg: &Config, app_id: &str, sha: &str) -> UploadGate {
-    let key = crate::api::void_platform::drive::upload_bundle_key(app_id, sha);
-    let prefix = crate::api::void_platform::drive::upload_bundle_prefix(app_id);
+async fn gate_upload(cfg: &Config, app_slug: &str, app_id: &str, sha: &str) -> UploadGate {
+    let key = crate::api::void_platform::drive::upload_bundle_key(app_slug, app_id, sha);
+    let prefix = crate::api::void_platform::drive::upload_bundle_prefix(app_slug, app_id);
     let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
         Ok(listing) => listing,
         Err(_) => return UploadGate::StoreUnavailable,
@@ -1597,9 +1597,11 @@ async fn run_entered(
                 }
                 super::target_fence::FenceEnter::RefusedPinned { pinned_sha } => {
                     anyhow::bail!(
-                    "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
-                    pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default(),
-                );
+                        "target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
+                        pinned_sha
+                            .map(|s| format!(" (pinned: {s})"))
+                            .unwrap_or_default(),
+                    );
                 }
             }
         }
@@ -1795,7 +1797,9 @@ async fn deploy_inner_stages(
     // than running tenant scripts as itself with platform secrets in reach.
     let multi = cfg.tenancy == Tenancy::Multi;
     if multi && cfg.build_uid_base.is_none() {
-        anyhow::bail!("build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode");
+        anyhow::bail!(
+            "build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode"
+        );
     }
     // One uid per app (db::ensure_app_build_uid): builds of two different
     // apps never share an identity, so neither can read the other's worktree
@@ -1813,7 +1817,9 @@ async fn deploy_inner_stages(
         );
     }
     if multi && !sandbox_ok {
-        anyhow::bail!("build sandbox unavailable (no CAP_SETUID/SETGID for build uid); refusing build in multi-tenant mode");
+        anyhow::bail!(
+            "build sandbox unavailable (no CAP_SETUID/SETGID for build uid); refusing build in multi-tenant mode"
+        );
     }
     let sandbox_id = build_uid.filter(|_| sandbox_ok);
 

@@ -156,7 +156,6 @@ async fn grant_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::{header, StatusCode};
-    use axum::response::IntoResponse;
     let token = req
         .headers()
         .get_all(header::AUTHORIZATION)
@@ -186,9 +185,13 @@ async fn grant_middleware(
             "invalid or expired token",
             "unknown or revoked token".into(),
         ),
-        Err(err) => {
-            tracing::error!(error = %err, "void grant lookup failed");
-            (StatusCode::SERVICE_UNAVAILABLE, "authority unavailable").into_response()
+        Err(failure) => {
+            tracing::error!(error = %failure, "void grant lookup failed");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            )
         }
     }
 }

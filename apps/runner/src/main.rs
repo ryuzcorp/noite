@@ -865,16 +865,22 @@ async fn main() -> anyhow::Result<()> {
     let app = api::router::router_with_github(state, webhook_secret, reconcile_waker);
 
     let budget = std::time::Duration::from_millis(config.stop_budget_ms);
-    axum::serve(listener, app)
-        .with_graceful_shutdown({
-            let shutdown = shutdown.clone();
-            async move {
-                while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
+    // Peer addresses for per-client bounds (the Void login limiter keys by
+    // client IP behind the trusted-proxy check): without this every
+    // `ConnectInfo` extractor would reject and login pages would 500.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown({
+        let shutdown = shutdown.clone();
+        async move {
+            while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-        })
-        .await?;
+        }
+    })
+    .await?;
     admin.abort();
     // Stop the sandbox refresh loop before removing the relay. The loop
     // shares the shutdown flag (already set: the server future above only

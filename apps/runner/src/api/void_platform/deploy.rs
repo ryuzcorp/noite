@@ -36,6 +36,10 @@ use super::{
 
 const MAX_UPLOAD_URLS_BATCH: usize = 5000;
 const MAX_WORKER_CODE_BYTES: u64 = 64 * 1024 * 1024;
+/// One declared asset may not exceed this: the PUT reads the whole body
+/// into memory, so an unbounded declared size is an unbounded allocation
+/// on a deploy-scoped credential. Matches the route body cap.
+const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_TTL_SECS: i64 = 1800;
 
 fn hex32_token(prefix: &str) -> String {
@@ -224,6 +228,12 @@ fn validate_upload_asset(
         .size
         .filter(|s| *s >= 0)
         .ok_or_else(|| bad("size must be a non-negative integer"))?;
+    if size as u64 > MAX_ASSET_BYTES {
+        return Err(bad(&format!(
+            "size must not exceed {} MiB",
+            MAX_ASSET_BYTES / 1024 / 1024
+        )));
+    }
     if asset
         .content_type
         .as_deref()
@@ -271,7 +281,8 @@ pub async fn upload_urls_handler(
         .bind(&now)
         .execute(&state.pool)
         .await;
-    let origin = super::discovery::sanitized_origin(
+    let origin = super::discovery::api_origin(
+        &state.config,
         headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
@@ -451,7 +462,8 @@ pub async fn worker_upload_urls_handler(
         .bind(&now)
         .execute(&state.pool)
         .await;
-    let origin = super::discovery::sanitized_origin(
+    let origin = super::discovery::api_origin(
+        &state.config,
         headers
             .get(axum::http::header::HOST)
             .and_then(|v| v.to_str().ok())
@@ -632,9 +644,11 @@ async fn receive_verified(
 }
 
 /// Token-first PUT: the upload token is looked up *before* a byte of the
-/// body is read, and the body is bounded by the declared size (+1 MiB of
-/// framing slack). Anonymous callers can no longer buffer 64 MiB per
-/// request before any check runs.
+/// body is read, and the body is bounded by the declared size (1 MiB of
+/// framing slack, never more than the asset cap + slack even if the row
+/// predates the declared-size cap). Anonymous callers can no longer buffer
+/// 64 MiB per request before any check runs — and a deploy-scoped client
+/// cannot buffer more than the cap at all.
 async fn put_bounded(
     state: &AppState,
     token: &str,
@@ -662,7 +676,7 @@ async fn put_bounded(
             );
         }
     };
-    let limit = exp.size.max(0) as u64 + 1024 * 1024;
+    let limit = (exp.size.max(0) as u64 + 1024 * 1024).min(MAX_ASSET_BYTES + 1024 * 1024);
     let body = match axum::body::to_bytes(request.into_body(), limit as usize).await {
         Ok(body) => body,
         Err(_) => {
