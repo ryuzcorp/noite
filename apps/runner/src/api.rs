@@ -37,6 +37,7 @@ pub mod sse;
 pub mod storage;
 pub mod telemetry;
 pub mod update_check;
+pub mod void_platform;
 
 #[cfg(test)]
 mod cancel_tests;

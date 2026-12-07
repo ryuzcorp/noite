@@ -1,0 +1,147 @@
+//! `/.well-known/void-platform` (schema 3: custom `noite` login method) and
+//! the deploy-gate `GET /capabilities` probe surface.
+//!
+//! `apiUrl`/`proxyUrl` echo the request origin: the runner cannot know the
+//! externally mapped port (dev publishes the runner raw port on loopback),
+//! and the CLI pins exactly what discovery says. Localhost-family origins
+//! stay `http` (the CLI only accepts those over plaintext); anything else
+//! is assumed TLS-terminated at the edge.
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+/// The CLI this spike tracks. Discovery's `platformVersion` must stay
+/// `>= 1.13.0` (the CLI's `MIN_PLATFORM_VERSION`) and is the CLI's own
+/// release: the spike implements the 1.13 contract, nothing older.
+pub const PLATFORM_VERSION: &str = "1.13.1";
+
+/// Every capability Cello-backed Noite cannot serve stays off; each route
+/// behind one answers the standard 501 instead of silently ignoring it.
+pub const CAPABILITIES: &[(&str, bool)] = &[
+    ("ai", false),
+    ("customDomains", false),
+    ("email", false),
+    ("githubActions", false),
+    ("githubOAuth", false),
+    ("googleOAuth", false),
+    ("managedBuilds", false),
+    ("sandbox", false),
+    ("securityAudits", false),
+    ("flagship", false),
+];
+
+fn capabilities_json() -> Value {
+    let mut map = serde_json::Map::new();
+    for (name, on) in CAPABILITIES {
+        map.insert((*name).to_string(), Value::Bool(*on));
+    }
+    Value::Object(map)
+}
+
+fn host_only(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    match host.split_once(':') {
+        Some((bare, _)) => bare,
+        None => host,
+    }
+}
+
+fn is_localhost_family(host: &str) -> bool {
+    matches!(host_only(host), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// The externally reachable origin of this request. Never the runner's raw
+/// bind address: the CLI sends every later call here.
+pub fn request_origin(host: &str) -> String {
+    if is_localhost_family(host) {
+        format!("http://{host}")
+    } else {
+        format!("https://{host}")
+    }
+}
+
+pub async fn discovery_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let origin = request_origin(host);
+    let base_domain = state.config.base_domain.clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "apiUrl": origin,
+            "applicationDomain": base_domain,
+            "authenticationProviders": ["noite"],
+            "authentication": {
+                "methods": [
+                    { "id": "noite", "label": "Noite operator approval" }
+                ],
+                "protectedByAccess": false,
+            },
+            "capabilities": capabilities_json(),
+            "displayName": "Noite",
+            "directWorkerUpload": true,
+            "installationId": null,
+            "platformVersion": PLATFORM_VERSION,
+            "proxyUrl": origin,
+            "schemaVersion": 3,
+            "usageProtocolVersion": 0,
+        })),
+    )
+}
+
+/// Deploy-gate probes (`--skip-migrations`, read replication, Browser Run,
+/// feature flags). All off: the CLI refuses those deploys client-side with
+/// its own upgrade message before any byte is uploaded.
+pub async fn capabilities_handler() -> impl IntoResponse {
+    Json(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localhost_origins_stay_plaintext() {
+        assert_eq!(request_origin("localhost:9173"), "http://localhost:9173");
+        assert_eq!(request_origin("127.0.0.1:9173"), "http://127.0.0.1:9173");
+        assert_eq!(request_origin("[::1]:9173"), "http://[::1]:9173");
+    }
+
+    #[test]
+    fn public_origins_assume_edge_tls() {
+        assert_eq!(request_origin("api.example.com"), "https://api.example.com");
+    }
+
+    #[test]
+    fn discovery_advertises_noite_login_schema_3() {
+        let caps = capabilities_json();
+        for (name, on) in CAPABILITIES {
+            assert_eq!(caps.get(*name), Some(&Value::Bool(*on)), "{name}");
+        }
+        assert!(caps.get("flagship").is_some());
+    }
+
+    #[test]
+    fn platform_version_clears_cli_minimum() {
+        let parts: Vec<u64> = PLATFORM_VERSION
+            .split('.')
+            .map(|p| p.parse().expect("semver"))
+            .collect();
+        assert!(parts.len() == 3);
+        assert!((parts[0], parts[1]) >= (1, 13));
+    }
+}

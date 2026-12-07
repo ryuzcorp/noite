@@ -1,0 +1,944 @@
+//! The deploy handshake: preflight, direct-to-runner asset/Worker
+//! uploads, manifest-only finalize, SSE progress, cancel, rollback.
+//!
+//! Bytes land content-addressed in the runner's store
+//! (`void-uploads/cas/…`); finalize stages them into a synthetic Void build
+//! tree, commits it to the app's mirror, lays the tip bundle, and advances
+//! the production target with the `upload` intent. The stock driver +
+//! pipeline then run it (staged fleet, D1 migrate, activate, publish) while
+//! this module translates attempt states into Void deploy events.
+
+use axum::{
+    body::Bytes,
+    extract::{Extension, Path as AxPath, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use base64::Engine as _;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{
+    authority::{Access, Scope},
+    host::s3,
+    models::now_iso,
+    AppState,
+};
+
+use super::{
+    err,
+    events::last_seq,
+    manifest::{validate_manifest, Refusal},
+    projects::{app_or_404, check},
+    schema::apply_schema,
+};
+
+const MAX_UPLOAD_URLS_BATCH: usize = 5000;
+const MAX_WORKER_CODE_BYTES: u64 = 64 * 1024 * 1024;
+const UPLOAD_TTL_SECS: i64 = 1800;
+
+fn hex32_token(prefix: &str) -> String {
+    let bytes: [u8; 32] = rand::random();
+    let mut out = String::with_capacity(prefix.len() + 64);
+    out.push_str(prefix);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    super::hex(hasher.finalize().as_slice())
+}
+
+pub(super) fn is_hex32(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `void-uploads/cas/a/{blake3}` and `…/w/{sha256}` live in the runner's
+/// bucket next to the git mirrors: content-addressed, shared across
+/// deployments (preflight dedupe), never rewritten.
+pub(super) fn asset_key(blake3: &str) -> String {
+    format!("void-uploads/cas/a/{blake3}")
+}
+
+fn worker_key(sha256: &str) -> String {
+    format!("void-uploads/cas/w/{sha256}")
+}
+
+pub(super) async fn cas_has(cfg: &crate::config::Config, key: &str) -> bool {
+    s3::s3_object_exists(cfg, &cfg.s3_bucket, key).await
+}
+
+pub(super) async fn cas_read(cfg: &crate::config::Config, key: &str) -> anyhow::Result<Vec<u8>> {
+    let dest = std::env::temp_dir().join(format!("void-cas-{}.bin", digest(key)));
+    s3::s3_cp_download(cfg, &format!("s3://{}/{}", cfg.s3_bucket, key), &dest).await?;
+    let bytes = tokio::fs::read(&dest).await?;
+    let _ = tokio::fs::remove_file(&dest).await;
+    Ok(bytes)
+}
+
+async fn cas_write(cfg: &crate::config::Config, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let dest = std::env::temp_dir().join(format!("void-cas-{}.bin", digest(key)));
+    tokio::fs::write(&dest, bytes).await?;
+    let result = s3::s3_cp_upload(cfg, &dest, key).await;
+    let _ = tokio::fs::remove_file(&dest).await;
+    result.map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+// ---------------------------------------------------------------------------
+// preflight + upload URLs
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub(crate) struct AssetEntry {
+    hash: Option<String>,
+    size: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PreflightBody {
+    #[serde(rename = "assetManifest")]
+    asset_manifest: Option<std::collections::HashMap<String, AssetEntry>>,
+}
+
+pub async fn preflight_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<PreflightBody>,
+) -> impl IntoResponse {
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
+        return res;
+    }
+    let manifest = body.asset_manifest.unwrap_or_default();
+    let total = manifest.len();
+    let active = active_asset_manifest(&state, &app.id).await;
+    let mut needed = Vec::new();
+    for (path, entry) in &manifest {
+        let hit = active
+            .as_ref()
+            .and_then(|m| m.get(path))
+            .and_then(|v| v.as_object());
+        let same = hit.is_some_and(|obj| {
+            obj.get("blake3")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("hash").and_then(Value::as_str))
+                == entry.hash.as_deref()
+                && obj.get("size").and_then(Value::as_i64) == entry.size
+        });
+        if !same {
+            needed.push(path.clone());
+        }
+    }
+    let skipped = total.saturating_sub(needed.len());
+    (
+        StatusCode::OK,
+        Json(json!({ "needed": needed, "total": total, "skipped": skipped })),
+    )
+        .into_response()
+}
+
+async fn active_asset_manifest(state: &AppState, app_id: &str) -> Option<Value> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT asset_manifest_json FROM void_deployment_meta WHERE deployment_id = (
+            SELECT serving_deployment_id FROM deployment_target
+            WHERE app_id = ? AND source_ref = 'production'
+        )",
+    )
+    .bind(app_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    row.and_then(|(raw,)| serde_json::from_str(&raw).ok())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UploadAsset {
+    blake3: Option<String>,
+    md5: Option<String>,
+    size: Option<i64>,
+    #[serde(rename = "contentType")]
+    content_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UploadUrlsBody {
+    assets: Option<Vec<UploadAsset>>,
+}
+
+fn validate_upload_asset(
+    asset: &UploadAsset,
+    index: usize,
+) -> Result<(String, String, i64), String> {
+    let bad = |detail: &str| format!("invalid assets[{index}]: {detail}");
+    let blake3 = asset
+        .blake3
+        .as_deref()
+        .filter(|s| is_hex32(s))
+        .ok_or_else(|| bad("blake3 must be 32 lowercase hex characters"))?;
+    let md5 = asset
+        .md5
+        .as_deref()
+        .filter(|s| is_hex32(s))
+        .ok_or_else(|| bad("md5 must be 32 lowercase hex characters"))?;
+    let size = asset
+        .size
+        .filter(|s| *s >= 0)
+        .ok_or_else(|| bad("size must be a non-negative integer"))?;
+    if asset
+        .content_type
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err(bad("contentType must be a non-empty string"));
+    }
+    Ok((blake3.to_lowercase(), md5.to_lowercase(), size))
+}
+
+pub async fn upload_urls_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<UploadUrlsBody>,
+) -> impl IntoResponse {
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
+        return res;
+    }
+    let assets = body.assets.unwrap_or_default();
+    if assets.len() > MAX_UPLOAD_URLS_BATCH {
+        return err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            format!("at most {MAX_UPLOAD_URLS_BATCH} assets per batch"),
+        );
+    }
+    if let Err(e) = apply_schema(&state.pool).await {
+        tracing::error!(error = %e, "void schema failed");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
+    let origin = super::discovery::request_origin(
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost"),
+    );
+    let now = now_iso();
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(UPLOAD_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut urls = serde_json::Map::new();
+    for (index, asset) in assets.iter().enumerate() {
+        let (blake3, md5, size) = match validate_upload_asset(asset, index) {
+            Ok(valid) => valid,
+            Err(detail) => return err(StatusCode::BAD_REQUEST, "invalid_request", detail),
+        };
+        let token = hex32_token("vu_a");
+        if sqlx::query(
+            "INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, blake3, md5, size, created_at, expires_at) \
+             VALUES (?, ?, 'asset', '', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(digest(&token))
+        .bind(&app.id)
+        .bind(&blake3)
+        .bind(&blake3)
+        .bind(&md5)
+        .bind(size)
+        .bind(&now)
+        .bind(&expires)
+        .execute(&state.pool)
+        .await
+        .is_err()
+        {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "authority unavailable".into());
+        }
+        urls.insert(
+            blake3,
+            json!({ "url": format!("{origin}/void-upload/asset/{token}"), "headers": {} }),
+        );
+    }
+    (StatusCode::OK, Json(json!({ "urls": urls }))).into_response()
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct WorkerModule {
+    name: Option<String>,
+    size: Option<i64>,
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WorkerUploadBody {
+    modules: Option<Vec<WorkerModule>>,
+}
+
+fn module_name_error(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("must not be empty");
+    }
+    if name.bytes().any(|b| b.is_ascii_control()) {
+        return Some("must not contain control characters");
+    }
+    if name.contains('\\') {
+        return Some("must use forward slashes");
+    }
+    if name.starts_with('/') {
+        return Some("must be a relative path");
+    }
+    if name
+        .split('/')
+        .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Some("must not contain empty, \".\" or \"..\" path segments");
+    }
+    if name.eq_ignore_ascii_case("metadata") {
+        return Some("is reserved");
+    }
+    let lower = name.to_lowercase();
+    if !(lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".map")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".json"))
+    {
+        return Some("must end in .js, .mjs, .cjs, .wasm, .map, .txt or .json");
+    }
+    None
+}
+
+pub async fn worker_upload_urls_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<WorkerUploadBody>,
+) -> impl IntoResponse {
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
+        return res;
+    }
+    let modules = body.modules.unwrap_or_default();
+    if modules.is_empty() || modules.len() > MAX_UPLOAD_URLS_BATCH {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("modules must be an array of 1 to {MAX_UPLOAD_URLS_BATCH} modules"),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut code_bytes: u64 = 0;
+    for (index, module) in modules.iter().enumerate() {
+        let name = module.name.as_deref().unwrap_or("");
+        if let Some(problem) = module_name_error(name) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("modules[{index}].name {name:?} {problem}"),
+            );
+        }
+        if !seen.insert(name) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("modules[{index}].name {name:?} is listed twice"),
+            );
+        }
+        let size = module.size.unwrap_or(-1);
+        if size < 0 {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("modules[{index}].size must be a non-negative integer"),
+            );
+        }
+        if module.sha256.as_deref().filter(|s| is_sha256(s)).is_none() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("modules[{index}].sha256 must be 64 lowercase hex characters"),
+            );
+        }
+        if !name.to_lowercase().ends_with(".map") {
+            code_bytes = code_bytes.saturating_add(size as u64);
+        }
+    }
+    if code_bytes > MAX_WORKER_CODE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "worker_too_large",
+                "message": format!("The Worker is {} MiB without source maps, and this platform allows 64 MiB.", code_bytes / 1024 / 1024),
+            })),
+        )
+            .into_response();
+    }
+    if let Err(e) = apply_schema(&state.pool).await {
+        tracing::error!(error = %e, "void schema failed");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
+    // The staging id must be a UUID: the CLI validates `workerInput.id`
+    // against the UUID shape when it finalizes.
+    let staging_id = crate::models::new_id();
+    let origin = super::discovery::request_origin(
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost"),
+    );
+    let now = now_iso();
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(UPLOAD_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut urls = Vec::new();
+    for module in &modules {
+        let (name, size, sha256) = (
+            module.name.clone().unwrap_or_default(),
+            module.size.unwrap_or(0),
+            module.sha256.clone().unwrap_or_default().to_lowercase(),
+        );
+        let token = hex32_token("vu_w");
+        if sqlx::query(
+            "INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, sha256, size, created_at, expires_at) \
+             VALUES (?, ?, 'worker', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(digest(&token))
+        .bind(&app.id)
+        .bind(&staging_id)
+        .bind(&name)
+        .bind(&sha256)
+        .bind(size)
+        .bind(&now)
+        .bind(&expires)
+        .execute(&state.pool)
+        .await
+        .is_err()
+        {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "authority unavailable".into());
+        }
+        urls.push(json!({ "url": format!("{origin}/void-upload/worker/{token}"), "headers": {} }));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "id": staging_id, "urls": urls })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// upload PUTs (public router: the token in the path is the credential)
+// ---------------------------------------------------------------------------
+
+struct UploadExpectation {
+    blake3: Option<String>,
+    md5: Option<String>,
+    sha256: Option<String>,
+    size: i64,
+}
+/// One upload URL row: the declared digest/size the PUT must reproduce.
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+type UploadRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
+
+async fn take_expectation(
+    pool: &sqlx::SqlitePool,
+    token: &str,
+    kind: &str,
+) -> Result<UploadExpectation, StatusCode> {
+    let row: Option<UploadRow> = sqlx::query_as(
+        "SELECT project_id, kind, staging_id, name, blake3, md5, sha256, size, received \
+         FROM void_upload WHERE token_digest = ? AND kind = ? AND expires_at > ?",
+    )
+    .bind(digest(token))
+    .bind(kind)
+    .bind(now_iso())
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some((_project_id, _kind, _staging_id, _name, blake3, md5, sha256, size, received)) = row
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if received != 0 {
+        return Err(StatusCode::GONE);
+    }
+    Ok(UploadExpectation {
+        blake3,
+        md5,
+        sha256,
+        size,
+    })
+}
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+async fn receive_upload(
+    state: &AppState,
+    token: &str,
+    kind: &str,
+    body: Bytes,
+) -> Result<(), axum::response::Response> {
+    let exp = match take_expectation(&state.pool, token, kind).await {
+        Ok(exp) => exp,
+        Err(StatusCode::NOT_FOUND) => {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "unknown or expired upload URL".into(),
+            ))
+        }
+        Err(StatusCode::GONE) => {
+            return Err(err(
+                StatusCode::GONE,
+                "gone",
+                "upload URL already spent".into(),
+            ))
+        }
+        Err(_) => {
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            ))
+        }
+    };
+    // One MiB of slack for framing; the declared size still has to match
+    // exactly, so a wrong-sized body fails the deploy, not the PUT.
+    if body.len() as u64 > exp.size as u64 + 1024 * 1024 {
+        return Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            "uploaded bytes exceed the declared size".into(),
+        ));
+    }
+    let (key, received_digest) = if kind == "asset" {
+        // Both content digests are rechecked: a mismatch keeps the URL
+        // unspent so the CLI can retry the PUT; finalize refuses bytes
+        // whose digests never matched.
+        let received_blake3 = blake3::hash(&body).to_hex().to_string();
+        let received_md5 = format!("{:x}", md5::compute(&body));
+        if body.len() as i64 != exp.size
+            || Some(received_blake3.as_str()) != exp.blake3.as_deref()
+            || Some(received_md5.as_str()) != exp.md5.as_deref()
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "uploaded bytes do not match the declared size or digest".into(),
+            ));
+        }
+        (asset_key(exp.blake3.as_deref().unwrap_or("")), received_md5)
+    } else {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&body);
+        let received_sha = super::hex(hasher.finalize().as_slice());
+        if body.len() as i64 != exp.size || Some(received_sha.clone()) != exp.sha256 {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "uploaded bytes do not match the declared size or digest".into(),
+            ));
+        }
+        (
+            worker_key(exp.sha256.as_deref().unwrap_or("")),
+            received_sha,
+        )
+    };
+    if let Err(e) = cas_write(&state.config, &key, &body).await {
+        tracing::error!(error = %e, key = %key, "void CAS write failed");
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "store unavailable".into(),
+        ));
+    }
+    let marked = if kind == "asset" {
+        sqlx::query("UPDATE void_upload SET received = 1, received_size = ?, received_md5 = ? WHERE token_digest = ? AND received = 0")
+            .bind(body.len() as i64).bind(&received_digest).bind(digest(token))
+    } else {
+        sqlx::query("UPDATE void_upload SET received = 1, received_size = ?, received_sha256 = ? WHERE token_digest = ? AND received = 0")
+            .bind(body.len() as i64).bind(&received_digest).bind(digest(token))
+    }
+    .execute(&state.pool)
+    .await;
+    match marked {
+        Ok(hit) if hit.rows_affected() == 1 => Ok(()),
+        _ => Err(err(
+            StatusCode::GONE,
+            "gone",
+            "upload URL already spent".into(),
+        )),
+    }
+}
+
+pub async fn put_asset_handler(
+    State(state): State<AppState>,
+    AxPath(token): AxPath<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    match receive_upload(&state, token.trim(), "asset", body).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(res) => res,
+    }
+}
+
+pub async fn put_worker_handler(
+    State(state): State<AppState>,
+    AxPath(token): AxPath<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    match receive_upload(&state, token.trim(), "worker", body).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(res) => res,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// finalize: manifest-only deploy
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+pub(crate) struct DeployPayload {
+    manifest: Option<Value>,
+    #[serde(rename = "assetManifest")]
+    asset_manifest: Option<std::collections::HashMap<String, Value>>,
+    #[serde(rename = "workerFiles")]
+    worker_files: Option<std::collections::HashMap<String, String>>,
+    #[serde(rename = "workerInput")]
+    worker_input: Option<WorkerInputRef>,
+    source: Option<String>,
+    commit: Option<String>,
+    #[serde(rename = "repositoryUrl")]
+    repository_url: Option<String>,
+    #[serde(rename = "commitUrl")]
+    commit_url: Option<String>,
+    #[serde(rename = "gitRef")]
+    git_ref: Option<String>,
+    preflight: Option<String>,
+    #[serde(rename = "securityPackages")]
+    security_packages: Option<Value>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct WorkerInputRef {
+    id: Option<String>,
+    modules: Option<Vec<WorkerModule>>,
+}
+
+/// The staged upload: every module's bytes, verified against its digest.
+struct StagedWorker {
+    staging_id: String,
+    modules: Vec<(String, Vec<u8>)>,
+}
+
+fn refusal_response(refusal: &Refusal) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (refusal.status(), axum::Json(refusal.body())).into_response()
+}
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+async fn resolve_worker(
+    state: &AppState,
+    _app_id: &str,
+    payload: &DeployPayload,
+) -> Result<StagedWorker, axum::response::Response> {
+    let bad = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
+    match (&payload.worker_files, &payload.worker_input) {
+        (Some(_), Some(_)) => Err(bad(
+            "workerFiles and workerInput are mutually exclusive".into(),
+        )),
+        (None, None) => Err(bad("a Worker is required: upload modules first".into())),
+        (Some(files), None) => {
+            if files.is_empty() {
+                return Err(bad("workerFiles must not be empty".into()));
+            }
+            let mut modules = Vec::new();
+            let mut code_bytes: u64 = 0;
+            for (name, b64) in files {
+                if let Some(problem) = module_name_error(name) {
+                    return Err(bad(format!("workerFiles entry {name:?} {problem}")));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|_| bad(format!("workerFiles entry {name:?} is not valid base64")))?;
+                if !name.to_lowercase().ends_with(".map") {
+                    code_bytes = code_bytes.saturating_add(bytes.len() as u64);
+                }
+                modules.push((name.clone(), bytes));
+            }
+            if code_bytes > MAX_WORKER_CODE_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "error": "worker_too_large", "message": "The Worker exceeds this platform's 64 MiB code limit." })),
+                )
+                    .into_response());
+            }
+            Ok(StagedWorker {
+                staging_id: format!("inline-{}", digest(&modules.len().to_string())),
+                modules,
+            })
+        }
+        (None, Some(input)) => {
+            let id = input.id.clone().unwrap_or_default();
+            if uuid::Uuid::parse_str(&id).is_err() {
+                return Err(bad(
+                    "workerInput.id must be the id returned by /deploy/worker-upload-urls".into(),
+                ));
+            }
+            let declared = input.modules.clone().unwrap_or_default();
+            if declared.is_empty() || declared.len() > MAX_UPLOAD_URLS_BATCH {
+                return Err(bad(format!(
+                    "workerInput.modules must be an array of 1 to {MAX_UPLOAD_URLS_BATCH} modules"
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut modules = Vec::new();
+            for (index, module) in declared.iter().enumerate() {
+                let name = module.name.clone().unwrap_or_default();
+                if let Some(problem) = module_name_error(&name) {
+                    return Err(bad(format!(
+                        "workerInput.modules[{index}].name {name:?} {problem}"
+                    )));
+                }
+                if !seen.insert(name.clone()) {
+                    return Err(bad(format!(
+                        "workerInput.modules[{index}].name {name:?} is listed twice"
+                    )));
+                }
+                let sha256 = module.sha256.clone().unwrap_or_default().to_lowercase();
+                if !is_sha256(&sha256) {
+                    return Err(bad(format!(
+                        "workerInput.modules[{index}].sha256 must be 64 lowercase hex characters"
+                    )));
+                }
+                let key = worker_key(&sha256);
+                if !cas_has(&state.config, &key).await {
+                    return Err(bad(format!(
+                        "worker module {name:?} was never uploaded; re-run the upload step"
+                    )));
+                }
+                let bytes = cas_read(&state.config, &key).await.map_err(|e| {
+                    tracing::error!(error = %e, "void CAS read failed");
+                    err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        "store unavailable".into(),
+                    )
+                })?;
+                if bytes.len() as i64 != module.size.unwrap_or(-1) {
+                    return Err(bad(format!(
+                        "worker module {name:?} changed after upload; re-run the upload step"
+                    )));
+                }
+                modules.push((name, bytes));
+            }
+            Ok(StagedWorker {
+                staging_id: id,
+                modules,
+            })
+        }
+    }
+}
+
+/// The CLI's contract: `x-void-deploy-idempotency-key` replays the earlier
+/// receipt instead of starting a second deployment.
+async fn idempotent_receipt(state: &AppState, app_id: &str, headers: &HeaderMap) -> Option<String> {
+    let key = headers
+        .get("x-void-deploy-idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())?;
+    sqlx::query_as::<_, (String,)>(
+        "SELECT deployment_id FROM deployment_idempotency WHERE project_id = ? AND idem_key = ?",
+    )
+    .bind(app_id)
+    .bind(key)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None)
+    .map(|(id,)| id)
+}
+
+pub async fn deploy_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    AxPath(id): AxPath<String>,
+    headers: HeaderMap,
+    Json(payload): Json<DeployPayload>,
+) -> impl IntoResponse {
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
+        return res;
+    }
+    if let Err(e) = apply_schema(&state.pool).await {
+        tracing::error!(error = %e, "void schema failed");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
+    // Idempotency first: a retried POST (same key) replays the receipt.
+    if let Some(receipt) = idempotent_receipt(&state, &app.id, &headers).await {
+        return stream_existing(state, app, receipt).await;
+    }
+    let Some(manifest) = payload.manifest.clone() else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest",
+            "manifest is required and must be an object".into(),
+        );
+    };
+    let validated = match validate_manifest(&manifest) {
+        Ok(validated) => validated,
+        Err(refusal) => return refusal_response(&refusal),
+    };
+    let staged = match resolve_worker(&state, &app.id, &payload).await {
+        Ok(staged) => staged,
+        Err(res) => return res,
+    };
+    // The entry the pipeline boots: `workerMain` or the Void default.
+    let entry = manifest
+        .get("workerMain")
+        .and_then(Value::as_str)
+        .unwrap_or("index.js")
+        .to_string();
+    if !staged.modules.iter().any(|(name, _)| name == &entry) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest",
+            format!("workerFiles must include the main module {entry:?}"),
+        );
+    }
+    // Asset bytes: uploaded now, or carried from the active deployment
+    // (preflight said to skip them — fail loudly if they are gone).
+    let asset_manifest = payload.asset_manifest.clone().unwrap_or_default();
+    let active = active_asset_manifest(&state, &app.id).await;
+    for (path, meta) in &asset_manifest {
+        let blake3 = meta
+            .get("blake3")
+            .and_then(Value::as_str)
+            .or_else(|| meta.get("hash").and_then(Value::as_str));
+        let Some(blake3) = blake3.map(str::to_lowercase) else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_manifest",
+                format!("asset {path:?} needs a blake3"),
+            );
+        };
+        if cas_has(&state.config, &asset_key(&blake3)).await {
+            continue;
+        }
+        let carried = active
+            .as_ref()
+            .and_then(|m| m.get(path))
+            .and_then(|v| v.as_object())
+            .and_then(|obj| {
+                obj.get("blake3")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("hash").and_then(Value::as_str))
+            })
+            == Some(blake3.as_str());
+        if !carried {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_manifest",
+                format!("asset {path:?} was never uploaded; re-run the upload step"),
+            );
+        }
+    }
+    let key = headers
+        .get("x-void-deploy-idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let client_sha = payload
+        .commit
+        .clone()
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_lowercase());
+    match super::drive::drive_upload(
+        state.clone(),
+        app.clone(),
+        validated,
+        asset_manifest,
+        staged.modules,
+        staged.staging_id,
+        entry,
+        key,
+        client_sha,
+    )
+    .await
+    {
+        Ok(receipt) => stream_existing(state, app, receipt).await,
+        Err(res) => res,
+    }
+}
+
+/// Replays a known deployment's receipt + stored events (idempotent POST
+/// or the tail of a just-created one).
+async fn stream_existing(
+    state: AppState,
+    _app: crate::models::App,
+    receipt: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let last = last_seq(&state.pool, &receipt).await;
+    let body = tokio_stream::wrappers::ReceiverStream::new(super::drive::replay_then_live(
+        state,
+        receipt.clone(),
+        last,
+    ));
+    let receipt_value: axum::http::HeaderValue = receipt
+        .parse()
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("unknown"));
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::HeaderName::from_static("x-void-deployment-id"),
+            receipt_value,
+        )],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response()
+}

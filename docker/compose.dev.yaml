@@ -10,6 +10,11 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
       target: dev
+    # Void-platform spike: the stock `void` CLI talks to the runner API
+    # directly (its discovery contract only allows localhost-family http
+    # origins), bypassing the edge. Loopback-only, dev only.
+    ports:
+      - "127.0.0.1:${RUNNER_PORT:-9173}:8080"
     volumes:
       - ../apps/runner:/src:z
       # The Void proxy sources `src/host/void_proxy.rs` embeds via

@@ -1,0 +1,89 @@
+//! Module-owned tables. All `CREATE TABLE IF NOT EXISTS`, additive to the
+//! runner schema; nothing here touches app, deploy, or target tables.
+
+use sqlx::SqlitePool;
+
+/// Idempotent schema for the Void spike. Safe to run per request next to
+/// the guarded writers.
+pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    // One browser-login attempt: the approval request the login page shows,
+    // approved once by the operator, then exchanged once for a grant.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_login (
+            request_id TEXT PRIMARY KEY,
+            code_digest TEXT NOT NULL,
+            revealed_code TEXT NOT NULL,
+            cli_state TEXT NOT NULL,
+            code_challenge TEXT NOT NULL,
+            principal_id TEXT,
+            scopes_json TEXT,
+            resource_type TEXT,
+            project_id TEXT,
+            target_id TEXT,
+            approved INTEGER NOT NULL DEFAULT 0,
+            consumed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_upload (
+            token_digest TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            staging_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            blake3 TEXT,
+            md5 TEXT,
+            sha256 TEXT,
+            size INTEGER NOT NULL,
+            received INTEGER NOT NULL DEFAULT 0,
+            received_size INTEGER,
+            received_md5 TEXT,
+            received_sha256 TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    // The deploy event stream per deployment: the POST handler streams new
+    // rows live, the poll endpoint pages them. 1-based `seq` per
+    // deployment, matching the CLI's observation contract.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_deploy_event (
+            deployment_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event_json TEXT NOT NULL,
+            PRIMARY KEY (deployment_id, seq)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    // Projects created through the Void contract: upload-sourced, no git
+    // remote. Only these accept Void uploads; git-sourced projects are
+    // refused with a clear message.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_project (app_id TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+    // Uploaded-deployment metadata the target row cannot carry: the
+    // client-reported SHA (null when the tree was dirty), the canonical
+    // manifest, its digest, and the asset manifest for preflight dedupe.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_deployment_meta (
+            deployment_id TEXT PRIMARY KEY,
+            client_sha TEXT,
+            synthetic_sha TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            artifact_digest TEXT NOT NULL,
+            asset_manifest_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}

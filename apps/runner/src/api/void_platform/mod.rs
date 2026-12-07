@@ -1,0 +1,194 @@
+//! Stock-`void`-CLI compatibility (SPEC-V2 §13, spike).
+//!
+//! The runner serves the open Void platform contract so the stock `void` CLI
+//! can `void connect <runner>` and `void deploy --platform void`. A Void
+//! project is a Noite app (slug 1:1); an uploaded deploy becomes a normal
+//! target deployment with the `upload` intent and activates through the
+//! stock pipeline (D1 migrations included).
+//!
+//! Route placement is deliberate: these paths live where the CLI expects
+//! them (`/.well-known/void-platform`, `/auth/*`, `/projects/*`,
+//! `/void-upload/*`), never under `/v2`. The two routers mount in
+//! [`crate::api::router`] outside the v1 bearer middleware:
+//! [`public_router`] carries no credential (discovery, the browser login
+//! page, single-use codes/tokens), [`router`] enforces runner grants (the
+//! same [`crate::authority`] policy as the v2 API, no second identity
+//! store).
+//!
+//! Blunt edges of the spike (see the §13 gap list): edge rule translation
+//! (redirect/header/ISR), remote bindings, custom domains, sandboxes, and
+//! in-flight cancel all refuse loudly or stay unwired; the deploy log says
+//! which.
+
+mod auth;
+mod deploy;
+mod discovery;
+pub(crate) mod drive;
+mod events;
+mod logs;
+mod manifest;
+mod ops;
+mod projects;
+mod schema;
+mod secrets;
+
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{delete, get, post, put},
+    Router,
+};
+
+use crate::AppState;
+
+/// Lowercase hex of a digest. The pinned `generic-array` does not implement
+/// `LowerHex`, so every digest in this module encodes by hand.
+pub(super) fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Public surface: discovery, browser login, code exchange, upload PUTs.
+/// No credential by design; every mutating step spends a single-use secret.
+pub fn public_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/.well-known/void-platform",
+            get(discovery::discovery_handler),
+        )
+        .route("/capabilities", get(discovery::capabilities_handler))
+        .route("/auth/login", get(auth::login_page_handler))
+        .route("/auth/cli/status", get(auth::login_status_handler))
+        .route("/auth/cli/approve", post(auth::login_approve_handler))
+        .route("/auth/cli/token", post(auth::login_token_handler))
+        .route("/void-upload/asset/{token}", put(deploy::put_asset_handler))
+        .route(
+            "/void-upload/worker/{token}",
+            put(deploy::put_worker_handler),
+        )
+        // Uploaded bytes are small individually but numerous; the per-route
+        // cap stays generous while the handler enforces declared sizes.
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+}
+
+/// Granted surface: every handler takes `Extension<Access>` from
+/// [`grant_middleware`] and checks its scope against the project.
+pub fn router(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .route("/me", get(auth::whoami_handler))
+        .route(
+            "/projects",
+            get(projects::list_handler).post(projects::create_handler),
+        )
+        .route("/projects/choices", get(projects::choices_handler))
+        .route("/projects/resolve", get(projects::resolve_handler))
+        .route(
+            "/projects/{id}",
+            get(projects::get_handler).delete(projects::delete_handler),
+        )
+        .route(
+            "/projects/{id}/deployments",
+            get(ops::list_deployments_handler),
+        )
+        .route(
+            "/projects/{id}/deployments/{deployment_id}/events",
+            get(events::poll_handler),
+        )
+        .route(
+            "/projects/{id}/deployments/{deployment_id}/cancel",
+            post(ops::cancel_handler),
+        )
+        .route(
+            "/projects/{id}/deploy/preflight",
+            post(deploy::preflight_handler),
+        )
+        .route(
+            "/projects/{id}/deploy/upload-urls",
+            post(deploy::upload_urls_handler),
+        )
+        .route(
+            "/projects/{id}/deploy/worker-upload-urls",
+            post(deploy::worker_upload_urls_handler),
+        )
+        .route("/projects/{id}/deploy", post(deploy::deploy_handler))
+        .route("/projects/{id}/rollback", post(ops::rollback_handler))
+        .route("/projects/{id}/logs", get(logs::logs_handler))
+        .route("/projects/{id}/secrets", get(secrets::list_handler))
+        .route(
+            "/projects/{id}/secrets/{name}",
+            put(secrets::put_handler).delete(secrets::delete_handler),
+        )
+        .route("/projects/{id}/resources", get(projects::resources_handler))
+        .route(
+            "/projects/{id}/tokens",
+            get(auth::list_tokens_handler).post(auth::create_token_handler),
+        )
+        .route(
+            "/projects/{id}/tokens/{credential_id}",
+            delete(auth::revoke_token_handler),
+        )
+        .route(
+            "/projects/{id}/tokens/{credential_id}/renew",
+            post(auth::renew_token_handler),
+        )
+        .route(
+            "/projects/{id}/prerender-token",
+            post(ops::prerender_token_handler),
+        )
+        .route(
+            "/projects/{id}/database",
+            post(ops::provision_database_handler),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            grant_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+}
+
+async fn grant_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let token = req
+        .headers()
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| v.strip_prefix("Bearer ").map(str::to_string));
+    let Some(token) = token else {
+        return (StatusCode::UNAUTHORIZED, "bearer token required").into_response();
+    };
+    match crate::authority::authenticate(&state.pool, &token).await {
+        Ok(Some(access)) => {
+            req.extensions_mut().insert(access);
+            next.run(req).await
+        }
+        Ok(None) => (StatusCode::UNAUTHORIZED, "unknown or revoked token").into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "void grant lookup failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "authority unavailable").into_response()
+        }
+    }
+}
+
+/// `{ error, message }` — the shape the CLI's error formatter reads.
+pub fn err(
+    status: axum::http::StatusCode,
+    error: &str,
+    message: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": error, "message": message })),
+    )
+        .into_response()
+}

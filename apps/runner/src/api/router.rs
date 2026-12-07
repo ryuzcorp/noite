@@ -264,6 +264,11 @@ pub fn router_with_github(
             state.config.dashboard_origins.clone(),
         ))
         .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
+        // Stock-`void`-CLI compatibility (SPEC-V2 §13, spike): Void platform
+        // paths live where the CLI expects them, outside the v1 bearer and
+        // the v2 grant middleware — the module enforces runner grants itself.
+        .merge(api::void_platform::public_router())
+        .merge(api::void_platform::router(&state))
         // Signed GitHub deliveries (own HMAC auth) and the public preview-auth
         // grant exchange: both mount outside the v1 bearer middleware, same
         // posture as the ingest routes above.

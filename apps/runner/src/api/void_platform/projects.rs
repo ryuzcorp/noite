@@ -1,0 +1,354 @@
+//! Void projects are Noite apps, slug 1:1. Reads need `project:read`
+//! on the project; creation needs an instance grant (a project-scoped CI
+//! token cannot create projects, matching upstream).
+
+use axum::{
+    extract::{Extension, Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{
+    authority::{Access, Resource, Scope},
+    db,
+    models::App,
+    service, AppState,
+};
+
+use super::{err, schema::apply_schema};
+
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+/// Scope check for one project. Instance grants pass everything; project
+/// and target grants pass only their own project.
+pub fn check(
+    access: &Access,
+    scope: Scope,
+    project_id: &str,
+) -> Result<(), axum::response::Response> {
+    if access.allows(scope, Some(project_id), None) {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "grant does not allow this operation".into(),
+        ))
+    }
+}
+
+fn project_response(state: &AppState, app: &App) -> Value {
+    json!({
+        "id": app.id,
+        "user_id": app.user_id,
+        "slug": app.slug,
+        "type": "web",
+        "created_at": app.created_at,
+        "custom_domain": null,
+        "role": "owner",
+        "url": state.config.public_app_url(&app.subdomain),
+    })
+}
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+pub async fn app_or_404(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+) -> Result<App, axum::response::Response> {
+    let id = id.trim();
+    // The CLI addresses projects by row id; accept a slug too (link flows
+    // and humans both end up here).
+    if let Ok(Some(app)) = db::get_app(pool, id).await {
+        if app.slug != id {
+            return Ok(app);
+        }
+    }
+    match db::get_app_by_slug(pool, id).await {
+        Ok(Some(app)) => Ok(app),
+        _ => Err(err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "project not found".into(),
+        )),
+    }
+}
+
+async fn visible_apps(state: &AppState, access: &Access) -> Vec<App> {
+    match &access.resource {
+        Resource::Instance => db::list_apps(&state.pool).await.unwrap_or_default(),
+        Resource::Project { project_id } => db::get_app(&state.pool, project_id)
+            .await
+            .ok()
+            .flatten()
+            .into_iter()
+            .collect(),
+        Resource::Target { .. } => Vec::new(),
+    }
+}
+
+pub async fn list_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+) -> impl IntoResponse {
+    let apps = visible_apps(&state, &access).await;
+    // A project grant that lost its row reads as empty, not an error.
+    let out: Vec<Value> = apps
+        .iter()
+        .filter(|app| access.allows(Scope::ProjectRead, Some(&app.id), None))
+        .map(|app| project_response(&state, app))
+        .collect();
+    (StatusCode::OK, Json(out))
+}
+
+pub async fn choices_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+) -> impl IntoResponse {
+    list_handler(State(state), Extension(access)).await
+}
+
+#[derive(Deserialize)]
+pub struct ResolveQuery {
+    slug: Option<String>,
+}
+/// Creation slug rules (Void slugs are DNS-ish; the app layer re-checks).
+pub fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 63
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub async fn resolve_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Query(query): Query<ResolveQuery>,
+) -> impl IntoResponse {
+    let Some(slug) = query.slug.filter(|s| !s.trim().is_empty()) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "slug is required".into(),
+        );
+    };
+    match db::get_app_by_slug(&state.pool, slug.trim()).await {
+        Ok(Some(app)) if access.allows(Scope::ProjectRead, Some(&app.id), None) => (
+            StatusCode::OK,
+            Json(json!({ "project": project_response(&state, &app) })),
+        )
+            .into_response(),
+        _ => (StatusCode::OK, Json(json!({ "project": null }))).into_response(),
+    }
+}
+
+pub async fn get_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match app_or_404(&state.pool, &id).await {
+        Ok(app) => {
+            if let Err(res) = check(&access, Scope::ProjectRead, &app.id) {
+                return res;
+            }
+            (StatusCode::OK, Json(project_response(&state, &app))).into_response()
+        }
+        Err(res) => res,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateBody {
+    slug: Option<String>,
+}
+
+pub async fn create_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Json(body): Json<CreateBody>,
+) -> impl IntoResponse {
+    if access.resource != Resource::Instance {
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "project creation needs a human login grant".into(),
+        );
+    }
+    let Some(slug) = body
+        .slug
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "slug is required".into(),
+        );
+    };
+    if !valid_slug(&slug) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "slug must be 1-63 lowercase letters, digits, or dashes".into(),
+        );
+    }
+    if let Err(e) = apply_schema(&state.pool).await {
+        tracing::error!(error = %e, "void schema failed");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
+    // Idempotent: re-creating an existing slug returns it (the CLI's
+    // createProjectFromSlug races a concurrent first deploy).
+    if let Ok(Some(app)) = db::get_app_by_slug(&state.pool, &slug).await {
+        return (
+            StatusCode::OK,
+            Json(json!({ "id": app.id, "slug": app.slug, "url": state.config.public_app_url(&app.subdomain) })),
+        )
+            .into_response();
+    }
+    match service::apps::create(&state, &slug, &slug, None, None).await {
+        Ok(app) => {
+            crate::authority::write_audit(
+                &state.pool,
+                &crate::authority::AuditEntry {
+                    actor_id: access.principal_id.clone(),
+                    grant_id: access.grant_id.clone(),
+                    action: "void.project.create".to_string(),
+                    project_id: Some(app.id.clone()),
+                    target_id: None,
+                    sha: None,
+                    scopes: access.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await
+            .ok();
+            // Upload-sourced: this project was born through the Void
+            // contract and owns no git remote. Only marked projects accept
+            // Void uploads; a pre-existing (git-sourced) slug keeps no
+            // marker and is refused at deploy time.
+            if let Err(e) = apply_schema(&state.pool).await {
+                tracing::error!(error = %e, "void schema failed");
+            } else if let Err(e) =
+                sqlx::query("INSERT OR IGNORE INTO void_project (app_id, created_at) VALUES (?, ?)")
+                    .bind(&app.id)
+                    .bind(crate::models::now_iso())
+                    .execute(&state.pool)
+                    .await
+            {
+                tracing::error!(error = %e, "void project marker failed");
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "id": app.id, "slug": app.slug, "url": state.config.public_app_url(&app.subdomain) })),
+            )
+                .into_response()
+        }
+        Err(e) => err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("project creation failed: {e}"),
+        ),
+    }
+}
+
+pub async fn delete_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if access.resource != Resource::Instance {
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "project deletion needs a human login grant".into(),
+        );
+    }
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    match service::apps::delete(&state, &app.id).await {
+        // Deletion drains in the background (D1/telemetry history); the row
+        // is gone, so the CLI's contract is satisfied either way.
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "id": app.id, "slug": app.slug })),
+        )
+            .into_response(),
+        Err(e) => err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("project deletion failed: {e}"),
+        ),
+    }
+}
+
+/// `GET /projects/:id/resources`: the bindings the active deployment
+/// carries, for the CLI's Hyperdrive prompt (best-effort upstream too).
+pub async fn resources_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if let Err(res) = check(&access, Scope::ProjectRead, &app.id) {
+        return res;
+    }
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT manifest_json FROM void_deployment_meta WHERE deployment_id = (
+            SELECT serving_deployment_id FROM deployment_target
+            WHERE app_id = ? AND source_ref = 'production'
+        )",
+    )
+    .bind(&app.id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let mut out = Vec::new();
+    for (manifest_json,) in rows.iter().take(1) {
+        let manifest: Value = serde_json::from_str(manifest_json).unwrap_or(Value::Null);
+        let bindings = manifest.get("bindings");
+        for (key, kind) in [
+            ("d1", "d1"),
+            ("kv", "kv"),
+            ("r2", "r2"),
+            ("hyperdrive", "hyperdrive"),
+        ] {
+            for name in bindings
+                .and_then(|b| b.get(key))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                if let Some(name) = name.as_str() {
+                    out.push(json!({ "type": kind, "binding_name": name }));
+                }
+            }
+        }
+    }
+    (StatusCode::OK, Json(out)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_rules() {
+        assert!(valid_slug("x"));
+        assert!(valid_slug("my-app-2"));
+        assert!(!valid_slug(""));
+        assert!(!valid_slug("UPPER"));
+        assert!(!valid_slug("has space"));
+        assert!(!valid_slug(&"a".repeat(64)));
+    }
+}

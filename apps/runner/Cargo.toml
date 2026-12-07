@@ -80,6 +80,8 @@ ryuz_workflow = "0.1"
 # S3-backed git WAL (manifest CAS + bundle mirror) shared from ryuzcorp/crates
 # (Apache-2.0).
 ryuz_git = { version = "0.2", default-features = false }
+md5 = "0.8.1"
+blake3 = "1.8.9"
 
 [dev-dependencies]
 # `time::pause`/`advance` for the DNS-timeout test; tests only.
