@@ -2,7 +2,7 @@
 # Void platform conformance replay (SPEC-V2 §13): drives the STOCK `void`
 # CLI against a runner and checks the whole contract end to end.
 #
-#   RUNNER=http://localhost:9173 APP=x APPROVE_TOKEN=<operator grant>
+#   RUNNER=http://localhost:9173 APP=x APPROVE_TOKEN=<operator grant> RUNNER_TOKEN=<dev runner token>
 #   [VICE_CREATE="bun ~/Developer/vice/packages/create-vice/dist/cli.js"]
 #   PROJECT=voidspike sh docker/void-conformance.sh 2>&1 | tee /tmp/voidaccept.log
 #
@@ -24,6 +24,7 @@ VOID_BIN="${VOID_BIN:-void}"
 VICE_CREATE="${VICE_CREATE:-bunx create-vice@latest}"
 WORK="${WORK:-/tmp/voidaccept-$$}"
 
+log() { printf '\n### %s\n' "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing: $1" >&2; exit 1; }; }
 need curl; need python3; need "$VOID_BIN"
 # The scaffold command's first word must resolve; the rest are its args.
@@ -214,9 +215,13 @@ EM_CODE=$(curl -s -o "$WORK/email-refusal.json" -w "%{http_code}" -X POST "$RUNN
 [ "$EM_CODE" = 501 ] && grep -q '"capability":"email"' "$WORK/email-refusal.json" && echo "email refused 501: ok"
 
 log "11. git-sourced project refused (plain app, no Void marker, then cleaned up)"
+# The probe app is born outside the Void contract (plain v1 create, which
+# takes the runner's ambient bearer from `make dev` output — authority
+# grants are not accepted there), so the Void deploy must refuse it.
+[ -n "${RUNNER_TOKEN:-}" ] || { echo "RUNNER_TOKEN is required for step 11" >&2; exit 1; }
 PROBE="$APP-git-probe"
 PROBE_ID=$(curl -s -X POST "$RUNNER/v1/apps" \
-  -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $RUNNER_TOKEN" -H 'Content-Type: application/json' \
   -d "{\"name\":\"$PROBE\",\"slug\":\"$PROBE\"}" | python3 -c "import json,sys; print(json.load(sys.stdin).get('id',''))")
 [ -n "$PROBE_ID" ] || { echo "probe app create failed"; exit 1; }
 GIT_CODE=$(curl -s -o "$WORK/git-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$PROBE_ID/deploy" \

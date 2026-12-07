@@ -862,6 +862,26 @@ pub async fn deploy_handler(
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),
     };
+    // Eligibility before payload shape: a deploy to a non-Void (git-sourced)
+    // project is refused no matter how complete the upload is.
+    match super::drive::is_void_project(&state.pool, &app.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "void deploy targets a Void-created project; this project was created from git, so push there or create a Void project".into(),
+            );
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "void project check failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    }
     let staged = match resolve_worker(&state, &app.id, &payload).await {
         Ok(staged) => staged,
         Err(res) => return res,

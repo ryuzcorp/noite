@@ -124,24 +124,10 @@ pub async fn drive_upload(
         }
     }
     let _ = entry;
-    match is_void_project(&state.pool, &app.id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "void deploy targets a Void-created project; this project was created from git, so push there or create a Void project".into(),
-            ));
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "void project check failed");
-            return Err(err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "authority unavailable".into(),
-            ));
-        }
-    }
+    // Eligibility is checked in `deploy_handler` before payload shape, so a
+    // deploy to a non-Void (git-sourced) project fails there no matter how
+    // complete the upload is. This stays the single enforcement point.
+    debug_assert!(is_void_project(&state.pool, &app.id).await.unwrap_or(false));
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
     if !validated.deferred_edge.is_empty() {
