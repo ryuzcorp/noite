@@ -926,6 +926,15 @@ async fn idempotent_receipt(state: &AppState, app_id: &str, headers: &HeaderMap)
     .unwrap_or(None)
     .map(|(id,)| id)
 }
+/// Whether the install's public edge upgrades HTTP itself: an https origin
+/// with Caddy automatic HTTPS (Caddy 308s port 80 itself, pinned by the
+/// Caddyfile tests) or tunnel ingress in front of that origin. Plain HTTP
+/// never reaches the fleet then, so `alwaysUseHttps: true` is safe to
+/// accept; any other install refuses it instead of shipping a worker
+/// upgrade loop.
+pub(super) fn edge_enforces_https(cfg: &crate::config::Config) -> bool {
+    cfg.public_api_origin().starts_with("https://") && (cfg.auto_https || cfg.tunnel_ingress)
+}
 
 pub async fn deploy_handler(
     State(state): State<AppState>,
@@ -970,14 +979,7 @@ pub async fn deploy_handler(
             ),
         );
     }
-    // The public edge enforces HTTPS itself (Caddy automatic HTTPS or
-    // tunnel ingress in front of an https origin): plain-HTTP never reaches
-    // the fleet, so `alwaysUseHttps: true` is safe to accept. Any other
-    // install refuses it instead of shipping a worker upgrade loop.
-    let origin = state.config.public_api_origin();
-    let edge_enforces_https =
-        origin.starts_with("https://") && (state.config.auto_https || state.config.tunnel_ingress);
-    let validated = match validate_manifest(&manifest, edge_enforces_https) {
+    let validated = match validate_manifest(&manifest, edge_enforces_https(&state.config)) {
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),
     };
@@ -1124,6 +1126,25 @@ async fn stream_existing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_https_signal_needs_origin_and_edge() {
+        // Plain-HTTP dev install: refused.
+        let cfg = crate::config::config_for_tests();
+        assert!(!edge_enforces_https(&cfg));
+        // https origin but edge TLS off and no tunnel: refused.
+        let mut cfg = crate::config::config_for_tests();
+        cfg.base_domain = "apps.example.com".into();
+        assert!(!edge_enforces_https(&cfg));
+        // https origin + Caddy automatic HTTPS: accepted.
+        cfg.auto_https = true;
+        assert!(edge_enforces_https(&cfg));
+        // https origin + tunnel ingress (Caddy off): accepted.
+        let mut cfg = crate::config::config_for_tests();
+        cfg.base_domain = "apps.example.com".into();
+        cfg.tunnel_ingress = true;
+        assert!(edge_enforces_https(&cfg));
+    }
 
     /// Vectors from the stock CLI's `computeAssetHash`
     /// (BLAKE3 over `base64(content) + ext`, 32 hex chars).
