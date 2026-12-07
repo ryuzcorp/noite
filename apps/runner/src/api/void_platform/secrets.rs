@@ -80,6 +80,8 @@ pub async fn put_handler(
     };
     match service::env::set(&state, &app.id, name.trim(), &value).await {
         Ok(canonical) => {
+            // The secret name rides in `target_id`: names in audit and logs,
+            // never values (same posture as the deploy log).
             crate::authority::write_audit(
                 &state.pool,
                 &crate::authority::AuditEntry {
@@ -87,7 +89,7 @@ pub async fn put_handler(
                     grant_id: access.grant_id.clone(),
                     action: "void.secret.put".to_string(),
                     project_id: Some(app.id.clone()),
-                    target_id: None,
+                    target_id: Some(canonical.clone()),
                     sha: None,
                     scopes: access.scopes.clone(),
                     outcome: "ok".to_string(),
@@ -130,7 +132,7 @@ pub async fn delete_handler(
                     grant_id: access.grant_id.clone(),
                     action: "void.secret.delete".to_string(),
                     project_id: Some(app.id.clone()),
-                    target_id: None,
+                    target_id: Some(name.trim().to_string()),
                     sha: None,
                     scopes: access.scopes.clone(),
                     outcome: "ok".to_string(),

@@ -169,11 +169,13 @@ pub async fn create_handler(
     Extension(access): Extension<Access>,
     Json(body): Json<CreateBody>,
 ) -> impl IntoResponse {
-    if access.resource != Resource::Instance {
+    // Creation needs `project:deploy` on an instance grant: a read-only or
+    // otherwise capped login grant cannot mint projects (B2).
+    if access.resource != Resource::Instance || !access.allows(Scope::ProjectDeploy, None, None) {
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "project creation needs a human login grant".into(),
+            "project creation needs a human login grant with project:deploy".into(),
         );
     }
     let Some(slug) = body
@@ -262,25 +264,64 @@ pub async fn delete_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if access.resource != Resource::Instance {
+    // Deletion is instance-admin only: it destroys the app, and v1 never
+    // had a project delete at all, so this path must not be the weakest
+    // way to destroy data (B2). Git-sourced apps are never deletable here.
+    if access.resource != Resource::Instance || !access.scopes.contains(&Scope::InstanceAdmin) {
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "project deletion needs a human login grant".into(),
+            "project deletion needs an instance admin grant".into(),
         );
     }
     let app = match app_or_404(&state.pool, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
+    match super::drive::is_void_project(&state.pool, &app.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "only Void-created projects can be deleted here".into(),
+            );
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "void project check failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    }
     match service::apps::delete(&state, &app.id).await {
         // Deletion drains in the background (D1/telemetry history); the row
         // is gone, so the CLI's contract is satisfied either way.
-        Ok(_) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "id": app.id, "slug": app.slug })),
-        )
-            .into_response(),
+        Ok(_) => {
+            crate::authority::write_audit(
+                &state.pool,
+                &crate::authority::AuditEntry {
+                    actor_id: access.principal_id.clone(),
+                    grant_id: access.grant_id.clone(),
+                    action: "void.project.delete".to_string(),
+                    project_id: Some(app.id.clone()),
+                    target_id: None,
+                    sha: None,
+                    scopes: access.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await
+            .ok();
+            state.state_sync.mark_dirty();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "id": app.id, "slug": app.slug })),
+            )
+                .into_response()
+        }
         Err(e) => err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
