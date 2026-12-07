@@ -502,7 +502,7 @@ pub async fn r2_get_stream_with_idle(
         .map(|(key, value)| (*key, value.as_str()))
         .collect();
     let mut child = exec::RawChildStream::spawn(&cfg.cello_bin, &refs, None, &env)?;
-    let slot_pid = child.pid();
+    let mut slot_pid = child.pid();
     // Verdict window: past 1 KiB without EOF the key exists (absence
     // prints only the tiny verdict, then EOF), so large bodies stream on
     // the first chunk while small ones buffer whole. The window has the
@@ -525,6 +525,8 @@ pub async fn r2_get_stream_with_idle(
             Ok(finished) => finished?,
             Err(_) => anyhow::bail!("download stalled"),
         };
+        // Reaped above: there is no pid left for a watchdog to kill.
+        slot_pid = None;
         if is_not_found(&prefix) {
             anyhow::bail!("object not found")
         }

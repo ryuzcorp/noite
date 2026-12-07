@@ -261,6 +261,36 @@ pub(crate) fn spawn_transfer_watchdog(
     })
 }
 
+/// The download body's share of the transfer guard: dropping the stream —
+/// client disconnect, cancel, or end — takes the guard out of the shared
+/// slot at once, so the slot frees immediately and a later watchdog finds
+/// `None` and never kills. Moving the state between polls does not drop.
+pub(crate) struct SlotFreeOnDrop {
+    shared: Arc<std::sync::Mutex<Option<LaneGuard>>>,
+}
+
+impl Drop for SlotFreeOnDrop {
+    fn drop(&mut self) {
+        let _ = self.shared.lock().map(|mut slot| slot.take());
+    }
+}
+
+/// A download [`Body`] whose transfer guard frees the moment the stream is
+/// dropped: normal end, error, or a client that never reads again. The
+/// watchdog only ever sees a guard for a stream that is still alive.
+pub(crate) fn download_body_stream(
+    shared: Arc<std::sync::Mutex<Option<LaneGuard>>>,
+    inner: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
+) -> Body {
+    Body::from_stream(futures::stream::unfold(
+        (SlotFreeOnDrop { shared }, inner),
+        |(slot, mut inner)| async move {
+            let item = futures::StreamExt::next(&mut inner).await?;
+            Some((item, (slot, inner)))
+        },
+    ))
+}
+
 /// `?target=` (alias `?target_id=`): the addressed `deployment_target` row.
 /// Absent is the production default; a given id must belong to the project,
 /// else 404. Never across projects.
@@ -1339,35 +1369,22 @@ pub async fn r2_download(
         .filter(|v| header::HeaderValue::from_str(v).is_ok())
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let filename = safe_filename(key);
-    // The guard rides inside the body in a shared slot: it frees when the
-    // send completes, when the client goes away, or when the watchdog
-    // takes it — and the stream's drop kills the backend child.
+    // The guard rides inside the body in a shared slot with a drop guard:
+    // it frees when the send completes, when the client goes away, or
+    // when the watchdog takes it — and the stream's drop kills the
+    // backend child.
     let shared = Arc::new(std::sync::Mutex::new(Some(guard)));
     // Polling-independent deadline: a client that stops reading stops
     // hyper from polling, so no in-stream timer would ever fire. The
     // watchdog frees the slot and kills the backend after the deadline
-    // regardless; a finished stream finds `None` and ends silently.
+    // regardless; a finished or dropped stream finds `None` and the
+    // watchdog ends silently.
     spawn_transfer_watchdog(
         shared.clone(),
         streamed.pid,
         watchdog_deadline(streamed.size),
     );
-    let body = Body::from_stream(futures::stream::unfold(
-        (shared, streamed.stream),
-        |(shared, mut inner)| async move {
-            match futures::StreamExt::next(&mut inner).await {
-                Some(Ok(bytes)) => Some((Ok(bytes), (shared, inner))),
-                Some(Err(e)) => {
-                    let _ = shared.lock().map(|mut slot| slot.take());
-                    Some((Err(e), (shared, inner)))
-                }
-                None => {
-                    let _ = shared.lock().map(|mut slot| slot.take());
-                    None
-                }
-            }
-        },
-    ));
+    let body = download_body_stream(shared, streamed.stream);
     let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
@@ -1496,8 +1513,7 @@ pub async fn r2_upload(
         }
         value => value.map(str::to_string),
     };
-    let project = resolved.app.id.clone();
-    let guard = match take_transfer_slot(&project) {
+    let guard = match take_transfer_slot(&resolved.app.user_id) {
         Ok(guard) => guard,
         Err(e) => return e.into_response(),
     };
@@ -2985,6 +3001,88 @@ mod tests {
         );
         drop(held);
         harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn uploads_key_the_owner_share_through_the_handler() {
+        let _serial = LANE_SERIAL.lock().await;
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        // Four projects, one owner: with the owner's share held, every
+        // upload through `r2_upload` sheds before any backend is touched
+        // (no cello in tests). A project-id key would not shed here.
+        let mut apps = vec![app];
+        for (i, slug) in ["u2", "u3", "u4"].iter().enumerate() {
+            apps.push(seed_app(&harness.state.pool, slug, 32200 + i as i64).await);
+        }
+        assert!(
+            apps.iter().all(|a| a.user_id == "local"),
+            "one shared owner"
+        );
+        let mut held = Vec::new();
+        for _ in 0..TRANSFER_PER_OWNER {
+            held.push(take_transfer_slot("local").expect("share slot"));
+        }
+        for (i, app) in apps.iter().enumerate() {
+            let access = grant_access(
+                &harness.state.pool,
+                &[Scope::ProjectDataWrite],
+                authority::Resource::Project {
+                    project_id: app.id.clone(),
+                },
+            )
+            .await;
+            let res = r2_upload(
+                &harness.state,
+                &access,
+                &app.id,
+                None,
+                "files",
+                "k.bin",
+                None,
+                Body::from(vec![b'x'; 8]),
+            )
+            .await;
+            assert_eq!(
+                res.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upload {i} sheds on the owner share"
+            );
+        }
+        drop(held);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_body_frees_slot_without_kill() {
+        let _serial = LANE_SERIAL.lock().await;
+        // A backend child that would sleep out the whole test, behind a
+        // body that is dropped without ever being polled: the slot frees
+        // at once, and the later watchdog finds `None` and never kills.
+        let child =
+            exec::RawChildStream::spawn("sleep", &["30"], None, &[]).expect("spawn sleeper");
+        let pid = child.pid().expect("child pid");
+        let waiter = tokio::spawn(async move { child.finish().await });
+        let guard = take_transfer_slot("owner-drop").expect("slot");
+        let shared = Arc::new(std::sync::Mutex::new(Some(guard)));
+        let inner = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>().boxed();
+        let body = download_body_stream(shared.clone(), inner);
+        drop(body);
+        assert!(
+            take_transfer_slot("owner-drop").is_ok(),
+            "slot freed on drop"
+        );
+        spawn_transfer_watchdog(shared, Some(pid), Duration::from_millis(100))
+            .await
+            .expect("watchdog fired");
+        // The watchdog ran and found `None`: the sleeper must be alive.
+        assert_eq!(
+            unsafe { libc::kill(pid as i32, 0) },
+            0,
+            "no killpg after the drop"
+        );
+        crate::host::exec::kill_group(pid);
+        let (status, _) = waiter.await.expect("joined").expect("finish");
+        assert!(!status.success(), "cleanup killed the sleeper");
     }
 
     #[tokio::test]
