@@ -768,10 +768,12 @@ async fn main() -> anyhow::Result<()> {
     {
         let pool = pool.clone();
         let cfg = (*config).clone();
+        let wal = state.wal.clone();
         let shutdown = shutdown.clone();
         tokio::spawn(host::deploy::run_target_driver_forever(
             pool,
             cfg,
+            wal,
             procs.clone(),
             logs.clone(),
             deploying.clone(),

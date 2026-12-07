@@ -17,6 +17,7 @@ use crate::host::cancel::CANCELLED;
 use crate::host::credentials;
 use crate::host::exec::{self, Sandbox};
 use crate::host::generated_config;
+use crate::host::git_store::GitWal;
 use crate::host::logs::LogState;
 use crate::host::package_manager;
 use crate::host::s3;
@@ -360,6 +361,7 @@ pub struct DriveReport {
 pub async fn run_target_driver_forever(
     pool: SqlitePool,
     cfg: Config,
+    wal: GitWal,
     procs: ProcMap,
     logs: LogState,
     deploying: Deploying,
@@ -372,7 +374,7 @@ pub async fn run_target_driver_forever(
         if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let report = drive_ready_targets(&pool, &cfg, &procs, &logs, &deploying).await;
+        let report = drive_ready_targets(&pool, &cfg, &wal, &procs, &logs, &deploying).await;
         if report.driven > 0 {
             tracing::info!(
                 checked = report.checked,
@@ -392,11 +394,21 @@ pub async fn run_target_driver_forever(
 pub async fn drive_ready_targets(
     pool: &SqlitePool,
     cfg: &Config,
+    wal: &GitWal,
     procs: &ProcMap,
     logs: &LogState,
     deploying: &Deploying,
 ) -> DriveReport {
-    drive_ready_targets_with(pool, cfg, procs, logs, deploying, Arc::new(LegacyPipeline)).await
+    drive_ready_targets_with(
+        pool,
+        cfg,
+        wal,
+        procs,
+        logs,
+        deploying,
+        Arc::new(LegacyPipeline),
+    )
+    .await
 }
 
 /// One driver tick with an injected stage runner. Production passes
@@ -405,6 +417,7 @@ pub async fn drive_ready_targets(
 async fn drive_ready_targets_with(
     pool: &SqlitePool,
     cfg: &Config,
+    wal: &GitWal,
     procs: &ProcMap,
     logs: &LogState,
     deploying: &Deploying,
@@ -426,7 +439,7 @@ async fn drive_ready_targets_with(
     let mut joins = tokio::task::JoinSet::new();
     for attempt in &queued {
         report.checked += 1;
-        match prepare_attempt(pool, cfg, deploying, attempt).await {
+        match prepare_attempt(pool, cfg, wal, deploying, attempt).await {
             Ok(Some(prepared)) => {
                 report.driven += 1;
                 let (pool, cfg, procs, logs) =
@@ -531,6 +544,7 @@ struct PreparedAttempt {
 async fn prepare_attempt(
     pool: &SqlitePool,
     cfg: &Config,
+    wal: &GitWal,
     deploying: &Deploying,
     attempt: &TargetDeployment,
 ) -> anyhow::Result<Option<PreparedAttempt>> {
@@ -572,26 +586,39 @@ async fn prepare_attempt(
     };
     // The SHA must be drivable before the driver spends a heavy slot:
     // only a bundle the store holds under this ref — or a SHA on this
-    // ref's mirrored history, which the pipeline materializes from the
-    // warm local mirror instead — may run. Absence is final for
+    // ref's pushed history, whose objects the pipeline reads from the
+    // warm deploy mirror instead — may run. Absence is final for
     // rollbacks: their SHA is historical (a pruned tip bundle never comes
     // back), so the attempt closes as failed with the recovery
     // instruction instead of wedging queued behind an idle-looking
     // driver. A `Deploy` or `Resume` whose bundle simply hasn't landed yet
     // (reconcile and trigger paths queue the row before the mirror push
     // lays the bundle) stays queued until it outlives
-    // `missing_bundle_grace_s` from its creation; an unreadable listing is
-    // a store outage, which stays queued and never counts toward the
-    // grace. Every close is queued-only at this generation
-    // fence adoption that already moved the row to `Building` owns the
-    // attempt and is never overwritten.
-    let object_key = match gate_bundle(cfg, &app.slug, &git_ref, &row.sha).await {
+    // `missing_bundle_grace_s` from its creation. An unreadable listing
+    // is a store outage: the row stays queued until the listing succeeds
+    // again, but wall-clock age keeps accruing, so a row older than the
+    // grace closes on the first healthy tick. Every close is queued-only
+    // at this generation (`fail_if_queued`): a concurrent fence adoption
+    // that already moved the row to `Building` owns the attempt and is
+    // never overwritten. A push mirror too cold to judge (no resolvable
+    // HEAD even after a sync) never fails a row — it stays queued.
+    let object_key = match gate_bundle(cfg, wal, &app.slug, &git_ref, &row.sha).await {
         BundleGate::Ready(key) => key,
         BundleGate::StoreUnavailable => return Ok(None),
+        BundleGate::NotFinal => {
+            tracing::debug!(
+                slug = %app.slug,
+                sha = %row.sha,
+                git_ref = %git_ref,
+                "target driver: push mirror has no HEAD to judge against; leaving queued",
+            );
+            return Ok(None);
+        }
         BundleGate::Missing if row.intent == TargetIntent::Rollback => {
             let detail = format!(
-                "no bundle for {} under {} and it is not on {}'s mirrored history \
-                 (tip bundles are pruned on newer pushes): the rollback target is \
+                "no bundle for {} under {} and the local mirrors cannot serve it \
+                 (tip bundles are pruned on newer pushes, and it is not on {}'s pushed \
+                 history or its objects are absent locally): the rollback target is \
                  unavailable; push the commit to {} or land it as a new commit, \
                  then deploy it",
                 row.sha, git_ref, git_ref, git_ref,
@@ -661,35 +688,49 @@ async fn prepare_attempt(
 }
 
 /// What the bundle gate decided for one queued attempt: the S3 tip bundle
-/// the push path lays, a SHA on this ref's mirrored history (which the
-/// pipeline materializes from the warm local mirror instead), or a store
-/// outage the driver must ride out — never a silent skip. Only rollback
-/// attempts fail fast on a healthy-but-empty listing (their SHA is
-/// historical and can never land later); `Deploy` and `Resume` rows stay
-/// queued so a bundle that simply hasn't landed yet still drives.
+/// the push path lays, a SHA on this ref's pushed history (which the
+/// pipeline materializes from the warm deploy mirror instead), a store
+/// outage the driver must ride out, or a cold mirror it cannot judge yet —
+/// never a silent skip. Only rollback attempts fail fast on a
+/// healthy-but-empty listing (their SHA is historical and can never land
+/// later); `Deploy` and `Resume` rows stay queued until they outlive the
+/// missing-bundle grace so a bundle that simply hasn't landed yet still
+/// drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BundleGate {
     /// Deployable now: the S3 tip bundle, or the canonical key served
-    /// from the warm local mirror (a rollback past the previous push
-    /// still builds — the pipeline skips the download when the SHA is
-    /// on this ref's mirrored history).
+    /// from the warm deploy mirror (a rollback past the previous push
+    /// still builds — the pipeline skips the download when the objects
+    /// are local and the SHA is on the ref's pushed history).
     Ready(String),
-    /// The listing succeeded and names no bundle, and the SHA is not on
-    /// this ref's mirrored history either: final for rollbacks (fail
-    /// the attempt), still queued for deploys and resumes.
+    /// The listing succeeded and names no bundle, and the synced mirrors
+    /// cannot serve the SHA either: final for rollbacks (fail the
+    /// attempt), grace-bound for deploys and resumes.
     Missing,
-    /// The listing itself failed: a store outage retries on a later tick,
-    /// never fails the attempt.
+    /// The push mirror has no resolvable HEAD even after a sync
+    /// (wipe/restore with the store still converging, or an empty shell
+    /// the sync left behind): no history to judge against, so the row
+    /// stays queued — never failed.
+    NotFinal,
+    /// The listing itself failed, or the mirror sync did: a store outage
+    /// retries on a later tick, never fails the attempt.
     StoreUnavailable,
 }
 
 /// Prove this SHA is drivable on this target's ref before the driver spends
 /// a heavy slot: the exact S3 key the push path lays
-/// (`git/<slug>/<ref>/…`), or a commit on the ref's mirrored history in the
-/// local bare mirror. A missing bundle on a healthy listing fails a
-/// rollback attempt and queues a deploy or resume; an unreadable listing
-/// (store outage) always retries.
-async fn gate_bundle(cfg: &Config, slug: &str, git_ref: &str, sha: &str) -> BundleGate {
+/// (`git/<slug>/<ref>/…`), or a commit on the ref's pushed history whose
+/// objects sit in the deploy mirror. A missing bundle on a healthy
+/// listing fails a rollback attempt, grace-bounds a deploy or resume,
+/// and stays queued while a mirror is too cold to judge; an unreadable
+/// listing (store outage) always retries.
+async fn gate_bundle(
+    cfg: &Config,
+    wal: &GitWal,
+    slug: &str,
+    git_ref: &str,
+    sha: &str,
+) -> BundleGate {
     let key = format!("git/{slug}/{git_ref}/{sha}.bundle");
     let prefix = format!("git/{slug}/{git_ref}/");
     let listing = match s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await {
@@ -715,10 +756,48 @@ async fn gate_bundle(cfg: &Config, slug: &str, git_ref: &str, sha: &str) -> Bund
     if present {
         return BundleGate::Ready(key);
     }
-    if mirror_holds_sha(cfg, slug, git_ref, sha).await {
-        return BundleGate::Ready(key);
+    match mirror_probe(cfg, wal, slug, git_ref, sha).await {
+        MirrorProbe::Ready => BundleGate::Ready(key),
+        MirrorProbe::Absent => BundleGate::Missing,
+        MirrorProbe::NotFinal => BundleGate::NotFinal,
+        MirrorProbe::StoreDown => BundleGate::StoreUnavailable,
     }
-    BundleGate::Missing
+}
+
+/// What the two-mirror probe found: the push mirror holds the real pushed
+/// refs, the deploy mirror the objects the pipeline reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorProbe {
+    /// The deploy mirror holds the objects and the SHA is on the ref's
+    /// pushed history: the pipeline builds without the S3 bundle.
+    Ready,
+    /// Both mirrors are warm enough to judge and the SHA is not servable:
+    /// not on the pushed history, or objects the pipeline reads are
+    /// absent. Final.
+    Absent,
+    /// The push mirror has no resolvable HEAD even after a sync
+    /// (wipe/restore with the store still converging, or an empty shell
+    /// the sync left behind): no history to judge against. Never
+    /// final — the row stays queued.
+    NotFinal,
+    /// The mirror sync itself failed: treat like a store outage.
+    StoreDown,
+}
+
+/// True when the bare mirror's `HEAD` resolves to a commit. Existence is
+/// not enough: a sync against an empty store leaves a dangling HEAD
+/// behind, and a dangling HEAD judges no history.
+async fn rev_parse_head(git_dir: &str) -> Result<String, String> {
+    exec::run_cmd(
+        "git",
+        &[git_dir, "rev-parse", "--verify", "HEAD^{commit}"],
+        None,
+        &[],
+        Duration::from_secs(10),
+    )
+    .await
+    .map(|out| out.trim().to_string())
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// The pipeline's warm-mirror read, reused by the driver gate and bound
@@ -731,13 +810,38 @@ async fn gate_bundle(cfg: &Config, slug: &str, git_ref: &str, sha: &str) -> Bund
 /// The deploy mirror's own refs cannot answer ancestry: `materialize_bundle`
 /// force-moves them on every production run (rollbacks included), so they
 /// track the last deploy, not upstream history — reading them would fail a
-/// roll-forward between rollbacks and admit branch-deploy commits. Both
-/// probes are read-only and bounded; a missing mirror, a missing ref, or
-/// an unknown SHA is simply cold.
-async fn mirror_holds_sha(cfg: &Config, slug: &str, git_ref: &str, sha: &str) -> bool {
+/// roll-forward between rollbacks and admit branch-deploy commits. When the
+/// push mirror has no resolvable HEAD, the probe syncs it through the
+/// process WAL (never a second WAL, whose locks wouldn't be shared): a
+/// sync error reads as a store outage, and a mirror still without a
+/// resolvable HEAD reads as not final. Both probes are read-only and
+/// bounded; a missing ref or an unknown SHA is simply absent.
+async fn mirror_probe(
+    cfg: &Config,
+    wal: &GitWal,
+    slug: &str,
+    git_ref: &str,
+    sha: &str,
+) -> MirrorProbe {
+    let push_bare = crate::host::git_http::http_bare(cfg, slug);
+    let push_dir = format!("--git-dir={}", push_bare.display());
+    // Resolvability, not mere existence: a sync against an empty store
+    // leaves a dangling HEAD behind, which judges nothing.
+    if rev_parse_head(&push_dir).await.is_err() {
+        // Cold or empty-shell push mirror (wipe/restore): rebuild from
+        // the store before judging history. Only this case syncs — a
+        // warm mirror's refs move on pushes, which the probe reads
+        // lock-free.
+        if wal.ensure_synced(slug).await.is_err() {
+            return MirrorProbe::StoreDown;
+        }
+        if rev_parse_head(&push_dir).await.is_err() {
+            return MirrorProbe::NotFinal;
+        }
+    }
     let deploy_bare = crate::host::source::bare_repo(cfg, slug);
     if !deploy_bare.join("HEAD").exists() {
-        return false;
+        return MirrorProbe::NotFinal;
     }
     if exec::run_cmd(
         "git",
@@ -754,12 +858,11 @@ async fn mirror_holds_sha(cfg: &Config, slug: &str, git_ref: &str, sha: &str) ->
     .await
     .is_err()
     {
-        return false;
+        return MirrorProbe::Absent;
     }
     // Lock-free read of the WAL-managed push mirror: a concurrent push only
     // ever shows the previous ref, which delays a drive by one tick at worst.
-    let push_bare = crate::host::git_http::http_bare(cfg, slug);
-    exec::run_cmd(
+    if exec::run_cmd(
         "git",
         &[
             &format!("--git-dir={}", push_bare.display()),
@@ -774,6 +877,11 @@ async fn mirror_holds_sha(cfg: &Config, slug: &str, git_ref: &str, sha: &str) ->
     )
     .await
     .is_ok()
+    {
+        MirrorProbe::Ready
+    } else {
+        MirrorProbe::Absent
+    }
 }
 
 /// Close a bundleless attempt through the queued-only writer and log the
@@ -809,7 +917,7 @@ fn row_outlived_grace(row: &TargetDeployment, grace_s: u64) -> bool {
         return false;
     };
     let age = chrono::Utc::now().signed_duration_since(created.with_timezone(&chrono::Utc));
-    age.num_seconds() >= grace_s as i64
+    age.num_seconds() >= i64::try_from(grace_s).unwrap_or(i64::MAX)
 }
 
 /// Short human form of the grace for attempt errors: "15 min", "2 h", "45 s".
@@ -7136,6 +7244,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7170,12 +7279,12 @@ mod tests {
             );
         }
 
-        /// The gate's three outcomes: a listed bundle is ready, a healthy
-        /// but empty listing with a cold local mirror is missing (the
-        /// driver fails the attempt instead of wedging it queued), and an
-        /// unreachable store is unavailable (retry, never fail).
+        /// The gate's four outcomes: a listed bundle is ready; a healthy
+        /// but empty listing with a push mirror too cold to judge stays
+        /// queued instead of failing; a failed mirror sync reads as a
+        /// store outage (retry, never fail), like an unreadable listing.
         #[tokio::test]
-        async fn gate_bundle_names_the_three_outcomes() {
+        async fn gate_bundle_names_the_four_outcomes() {
             let (harness, objects) = driver_harness().await;
             let cfg = &harness.state.config;
             objects.lock().unwrap().insert(
@@ -7183,19 +7292,32 @@ mod tests {
                 "bundle-bytes".to_string(),
             );
             assert_eq!(
-                gate_bundle(cfg, "gate", "refs/heads/main", SHA_A).await,
+                gate_bundle(cfg, &harness.state.wal, "gate", "refs/heads/main", SHA_A).await,
                 BundleGate::Ready(bundle_key("gate", "refs/heads/main", SHA_A))
             );
-            // Healthy listing, absent key, cold mirror: provably missing.
+            // Healthy listing, absent key, cold push mirror: not final.
             assert_eq!(
-                gate_bundle(cfg, "gate", "refs/heads/main", SHA_B).await,
-                BundleGate::Missing
+                gate_bundle(cfg, &harness.state.wal, "gate", "refs/heads/main", SHA_B).await,
+                BundleGate::NotFinal
             );
-            // An unreachable endpoint is a store outage: unavailable.
+            // A mirror sync failure reads as a store outage: unavailable.
             let mut offline = (**cfg).clone();
             offline.s3_endpoint = "http://127.0.0.1:1".to_string();
+            let wal_offline = crate::host::git_store::build_wal(&offline);
             assert_eq!(
-                gate_bundle(&offline, "gate", "refs/heads/main", SHA_A).await,
+                gate_bundle(cfg, &wal_offline, "gate", "refs/heads/main", SHA_B).await,
+                BundleGate::StoreUnavailable
+            );
+            // An unreadable endpoint is a store outage: unavailable.
+            assert_eq!(
+                gate_bundle(
+                    &offline,
+                    &harness.state.wal,
+                    "gate",
+                    "refs/heads/main",
+                    SHA_A
+                )
+                .await,
                 BundleGate::StoreUnavailable
             );
         }
@@ -7237,6 +7359,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7274,16 +7397,22 @@ mod tests {
 
         /// Only rollbacks fail fast on a missing bundle: their SHA is
         /// historical, so a healthy listing without its tip bundle (every
-        /// push prunes superseded bundles via `prune_old_bundles`) plus a
-        /// cold mirror is final. The driver closes the attempt as failed
-        /// with the recovery instruction, so the next status read
-        /// explains it instead of polling a row the idle driver will
-        /// never drive.
+        /// push prunes superseded bundles via `prune_old_bundles`) plus
+        /// synced mirrors that cannot serve it is final. The driver closes
+        /// the attempt as failed with the recovery instruction, so the
+        /// next status read explains it instead of polling a row the idle
+        /// driver will never drive.
         #[tokio::test]
         async fn driver_fails_a_bundleless_rollback_fast() {
             let (harness, _) = driver_harness().await;
             let pool = &harness.state.pool;
             let app = harness.seed_app("pruned").await;
+            let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+            // Warm mirrors with real history not containing the rollback
+            // SHA: the production shape. (A push mirror too cold to judge
+            // would stay queued instead — see
+            // `rollback_waits_out_a_cold_push_mirror`.)
+            let _ = seed_linear_mirror(&work, &app.slug).await;
             let target = ensure_production_target(pool, &app.id)
                 .await
                 .expect("target");
@@ -7299,6 +7428,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7336,6 +7466,10 @@ mod tests {
             let (harness, objects) = driver_harness().await;
             let pool = &harness.state.pool;
             let app = harness.seed_app("landing").await;
+            let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+            // Warm mirrors without the deploy SHA: the first tick reads a
+            // true Missing (not a cold mirror), and still waits.
+            let _ = seed_linear_mirror(&work, &app.slug).await;
             let target = ensure_production_target(pool, &app.id)
                 .await
                 .expect("target");
@@ -7351,6 +7485,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7381,6 +7516,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7412,6 +7548,10 @@ mod tests {
             let (harness, _) = driver_harness().await;
             let pool = &harness.state.pool;
             let app = harness.seed_app("graceless").await;
+            let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+            // Warm mirrors without the deploy SHA: a true Missing, final
+            // once the row outlives the grace.
+            let _ = seed_linear_mirror(&work, &app.slug).await;
             let target = ensure_production_target(pool, &app.id)
                 .await
                 .expect("target");
@@ -7433,6 +7573,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7491,6 +7632,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7515,9 +7657,10 @@ mod tests {
             );
         }
 
-        /// A store outage never counts toward the grace: even a row far
-        /// older than `missing_bundle_grace_s` stays queued while the
-        /// listing itself fails, and drives (or fails on its merits) once
+        /// A store outage only defers the close: even a row far older than
+        /// `missing_bundle_grace_s` stays queued while the listing itself
+        /// fails (wall-clock age keeps accruing, so it would close on the
+        /// first healthy tick). It drives, or fails on its merits, once
         /// the store answers again.
         #[tokio::test]
         async fn driver_retries_aged_rows_through_a_store_outage() {
@@ -7551,6 +7694,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7604,6 +7748,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7714,6 +7859,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -7954,6 +8100,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -8022,6 +8169,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -8105,6 +8253,7 @@ mod tests {
                 let report = drive_ready_targets_with(
                     pool,
                     &harness.state.config,
+                    &harness.state.wal,
                     &harness.state.procs,
                     &harness.state.logs,
                     &harness.state.deploying,
@@ -8137,6 +8286,100 @@ mod tests {
                 .expect("read")
                 .expect("target");
             assert_eq!(target.serving_sha.as_deref(), Some(b.as_str()));
+        }
+
+        /// A wiped push mirror never fails a rollback: with no resolvable
+        /// HEAD the probe cannot judge history, so the row stays queued
+        /// with no error. Once the mirror is rebuilt the next tick drives
+        /// it — the disaster-recovery shape (wipe/restore), where operators
+        /// roll back before any git request re-touches the slug.
+        #[tokio::test]
+        async fn rollback_waits_out_a_cold_push_mirror() {
+            use std::time::Duration;
+
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("coldmirror").await;
+            let work = std::path::PathBuf::from(&harness.state.config.work_dir);
+            let (_a, b, _c) = seed_linear_mirror(&work, &app.slug).await;
+            // Post-wipe state: the push mirror is gone and the stub store
+            // holds no manifest, so the sync rebuilds nothing.
+            std::fs::remove_dir_all(work.join("git-http").join(format!("{}.git", app.slug)))
+                .expect("wipe push mirror");
+            let target = ensure_production_target(pool, &app.id)
+                .await
+                .expect("target");
+            let AdvanceOutcome::Advanced { deployment_id, .. } =
+                advance_desired(pool, &target.id, &b, TargetIntent::Rollback)
+                    .await
+                    .expect("advance")
+            else {
+                panic!("must allocate");
+            };
+            let executor = Arc::new(FakeExecutor::default());
+            let tick = |executor: Arc<FakeExecutor>| {
+                drive_ready_targets_with(
+                    pool,
+                    &harness.state.config,
+                    &harness.state.wal,
+                    &harness.state.procs,
+                    &harness.state.logs,
+                    &harness.state.deploying,
+                    executor,
+                )
+            };
+            let report = tick(executor.clone()).await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 0
+                }
+            );
+            assert!(executor.walked.lock().unwrap().is_empty());
+            let row = get_deployment(pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.status, TargetDeployStatus::Queued);
+            assert_eq!(row.error, None);
+            // The mirror rebuilt (what the sync restores from the store):
+            // clear the empty shell the cold sync left behind, then lay
+            // the real refs. The next tick drives the rollback.
+            let src = work.join(format!("{}-linear-src", app.slug));
+            let bare = work.join("git-http").join(format!("{}.git", app.slug));
+            std::fs::remove_dir_all(&bare).ok();
+            std::fs::create_dir_all(bare.parent().expect("mirror dir")).expect("mirror dir");
+            crate::host::exec::run_cmd(
+                "git",
+                &[
+                    "clone",
+                    "--bare",
+                    &src.to_string_lossy(),
+                    &bare.to_string_lossy(),
+                ],
+                None,
+                &[("GIT_CONFIG_NOSYSTEM", "1")],
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("rebuild push mirror");
+            let report = tick(executor.clone()).await;
+            assert_eq!(
+                report,
+                DriveReport {
+                    checked: 1,
+                    driven: 1
+                }
+            );
+            assert_eq!(
+                get_deployment(pool, &deployment_id)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Serving
+            );
         }
 
         /// A row already adopted to `Building` is left to its owner: the
@@ -8181,6 +8424,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,
@@ -8235,6 +8479,7 @@ mod tests {
             let report = drive_ready_targets_with(
                 pool,
                 &harness.state.config,
+                &harness.state.wal,
                 &harness.state.procs,
                 &harness.state.logs,
                 &harness.state.deploying,

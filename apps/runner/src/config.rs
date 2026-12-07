@@ -1477,10 +1477,12 @@ pub struct Config {
     /// the driver closes it as failed (`RUNNER_MISSING_BUNDLE_GRACE_S`,
     /// 900): reconcile and trigger paths queue the row before the mirror
     /// push lays the bundle, so a missing bundle on a healthy listing only
-    /// fails the attempt once the row is older than this grace. A store
-    /// outage never counts toward the grace — an unreadable listing always
-    /// retries. Rollbacks skip the grace (their SHA is historical and the
-    /// bundle can never land). Zero closes on the first tick past queueing.
+    /// fails the attempt once the row is older than this grace. An unreadable
+    /// listing is a store outage: the row stays queued until the listing
+    /// succeeds again, but wall-clock age keeps accruing, so a row older
+    /// than the grace closes on the first healthy tick. Rollbacks skip the
+    /// grace (their SHA is historical and the bundle can never land). Zero
+    /// closes on the first tick past queueing.
     pub missing_bundle_grace_s: u64,
     /// Malformed numeric env values seen by `from_env` (var, value and
     /// expected form per entry). `validate` refuses the boot with all of
