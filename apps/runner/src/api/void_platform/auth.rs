@@ -111,8 +111,10 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<String> {
             .map(str::to_string)
     }
     match peer {
-        Some(addr) if addr.ip().is_loopback() => header_ip(headers).filter(|ip| is_visitor_ip(ip)),
-        Some(addr) => Some(addr.ip().to_string()),
+        Some(addr) if addr.ip().to_canonical().is_loopback() => {
+            header_ip(headers).filter(|ip| is_visitor_ip(ip))
+        }
+        Some(addr) => Some(addr.ip().to_canonical().to_string()),
         // No peer (tests): the header is the only client signal.
         None => header_ip(headers).filter(|ip| is_visitor_ip(ip)),
     }
@@ -128,7 +130,8 @@ fn is_visitor_ip(raw: &str) -> bool {
     let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
         return false;
     };
-    match ip {
+    // `::ffff:127.0.0.1` is loopback too: canonicalize IPv4-mapped forms.
+    match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => {
             !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
         }
@@ -2241,7 +2244,13 @@ mod tests {
     async fn login_limiter_skips_loopback_and_private_headers() {
         let state = void_test_state().await;
         let app = router_app(&state);
-        for header in ["127.0.0.1", "10.240.99.9", "fd00::99"] {
+        for header in [
+            "127.0.0.1",
+            "10.240.99.9",
+            "fd00::99",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.7",
+        ] {
             for _ in 0..40 {
                 let (_, _, _, uri) = login_uri_parts();
                 let res = app
