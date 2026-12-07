@@ -1147,7 +1147,7 @@ const runCliGates = (ctx: SectionContext): void => {
 };
 
 const runDashboardGates = (ctx: SectionContext): void => {
-  const { fail, gate, has, skip, tmp, tools } = ctx;
+  const { fail, gate, has, installer, sh, skip, tmp, tools } = ctx;
 
   if (!has("dashboard")) {
     skip(
@@ -1171,7 +1171,15 @@ const runDashboardGates = (ctx: SectionContext): void => {
 
   const dashboard = path.join(tmp, "apps/dashboard");
 
+  // The dashboard is a standalone VICE app (own lockfile, outside the
+  // root workspace: its Void pulls a newer better-auth that would hoist
+  // over the control UI's), so it installs frozen on its own first.
   const steps: [string, string[], string][] = [
+    [
+      "dashboard deps (frozen)",
+      [sh, installer, "--cwd", "apps/dashboard"],
+      tmp,
+    ],
     ["dashboard test", [tools.bun, "run", "test"], dashboard],
     ["dashboard build", [tools.bun, "run", "build"], dashboard],
     ["dashboard typecheck", [bunx, "tsc", "--noEmit"], dashboard],

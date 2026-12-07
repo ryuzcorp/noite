@@ -4,12 +4,13 @@
   "license": "Apache-2.0",
   "workspaces": [
     "apps/*",
+    "!apps/dashboard",
     "packages/*"
   ],
   "type": "module",
   "scripts": {
-    "check": "ultracite check",
-    "fix": "ultracite fix",
+    "check": "ultracite check --disable-nested-config",
+    "fix": "ultracite fix --disable-nested-config",
     "prepare": "husky"
   },
   "devDependencies": {
