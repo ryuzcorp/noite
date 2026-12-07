@@ -141,7 +141,7 @@ pub async fn drive_upload(
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
     if !validated.deferred_edge.is_empty() {
-        tracing::info!(edge = ?validated.deferred_edge, "void deploy carries edge rules in the worker bundle (run_worker_first /**); assetConfig translated into the Cello assets block");
+        tracing::info!(edge = ?validated.deferred_edge, "void deploy serves edge rules at the Cello asset layer (_redirects/_headers; worker-first narrows to the API/internal list); header rules apply to asset-served responses only, worker-served SSR/API responses excepted");
     }
     // Narrow `run_worker_first` lists need `_redirects`/`_headers` files
     // in the asset dir (the worker never sees those requests); worker-first
