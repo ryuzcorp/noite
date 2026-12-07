@@ -276,8 +276,8 @@ log "8b. remote data plane (slice B: db --remote, requests, logs --deployment)"
 # below is self-contained (its own table) and is verified end to end.
 MIGDIR="$WORK/$APP/db/migrations"
 [ -d "$MIGDIR" ] || { echo "FAIL: no db/migrations in template"; exit 1; }
-"$VOID_BIN" db status --remote 2>&1 | tail -3
-"$VOID_BIN" db status --remote 2>&1 | grep -q "up to date" && echo "status up to date: ok"
+"$VOID_BIN" db status 2>&1 | tail -3
+"$VOID_BIN" db status 2>&1 | grep -q "up to date" && echo "status up to date: ok"
 NEXT=$(python3 -c "
 import os, re
 names = sorted(f for f in os.listdir('$MIGDIR') if re.match(r'^\d{4}_', f) and f.endswith('.sql'))
@@ -286,7 +286,7 @@ print(f'{last+1:04d}_void_conformance.sql')")
 printf 'CREATE TABLE IF NOT EXISTS void_conformance (id INTEGER PRIMARY KEY, note TEXT);\n' > "$MIGDIR/$NEXT"
 echo "probe migration: $NEXT"
 "$VOID_BIN" db migrate --remote 2>&1 | tail -3
-"$VOID_BIN" db status --remote 2>&1 | grep -q "up to date" && echo "migrate applied: ok"
+"$VOID_BIN" db status 2>&1 | grep -q "up to date" && echo "migrate applied: ok"
 "$VOID_BIN" db execute --remote "INSERT INTO void_conformance (note) VALUES ('slice-b')" 2>&1 | tail -2
 "$VOID_BIN" db execute --remote --json "SELECT note FROM void_conformance" 2>&1 | grep -q "slice-b" \
   && echo "execute write+read: ok"

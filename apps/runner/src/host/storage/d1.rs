@@ -776,6 +776,57 @@ async fn project_dir(cfg: &Config, store: super::TargetStore<'_>) -> PathBuf {
     }
 }
 
+/// Whether these config bytes are a project config Cello can act on: they
+/// parse (JSONC-tolerant, like Cello's own reader) and carry a top-level
+/// `name` plus at least one `d1_databases` entry. Upload-staged trees check
+/// in a root stub (`{"build": …}`) that is only a prebuilt marker — the
+/// real config lives under `dist/ssr/` and in the recorded deployed config
+/// — so a stub-like file must never shadow the record.
+fn is_d1_project_config(text: &str) -> bool {
+    let value = match super::parse_wrangler(text) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let named = object
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty());
+    let declares_d1 = object
+        .get("d1_databases")
+        .and_then(Value::as_array)
+        .is_some_and(|dbs| !dbs.is_empty());
+    named && declares_d1
+}
+
+/// Stamp the app's slug as the top-level `name` when the config lacks one.
+/// Configs recorded before naming was enforced predate the requirement, and
+/// Cello refuses a nameless project outright — a present name is never
+/// overwritten, and bytes that do not parse pass through untouched for
+/// Cello to reject as before.
+fn with_project_name(text: &str, slug: &str) -> String {
+    let mut value = match super::parse_wrangler(text) {
+        Ok(value) => value,
+        Err(_) => return text.to_string(),
+    };
+    let missing = !value
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty());
+    if !missing {
+        return text.to_string();
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("name".to_string(), Value::String(slug.to_string()));
+        if let Ok(stamped) = serde_json::to_string(&value) {
+            return stamped;
+        }
+    }
+    text.to_string()
+}
+
 /// Materialize the deployed source into the target's project dir so Cello's
 /// `d1` can find wrangler.json(c) (resolve_config reads it from the cwd).
 ///
@@ -784,10 +835,13 @@ async fn project_dir(cfg: &Config, store: super::TargetStore<'_>) -> PathBuf {
 /// with no record yet (deployed before config recording) falls back to the
 /// checked-out files, then the app's deployed config — the pre-F3 chain its
 /// next deploy repairs. Production keeps its old chain: checked-out files,
-/// then `app.deployed_config`. Both wrangler names are removed before the
-/// chosen bytes are written back under their own name(s), so a config left
-/// by an earlier call for the other target (or the other name) can never
-/// shadow the chosen one; production with both names checked in keeps both,
+/// then `app.deployed_config`. A file only counts when it is a project
+/// config Cello can act on (top-level `name` plus a `d1_databases` entry):
+/// an upload stub or a legacy fragment falls through instead of shadowing
+/// the record. Both wrangler names are removed before the chosen bytes are
+/// written back under their own name(s), so a config left by an earlier
+/// call for the other target (or the other name) can never shadow the
+/// chosen one; production with both names checked in keeps both,
 /// byte-identical.
 async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::Result<PathBuf> {
     let app = store.app;
@@ -809,13 +863,20 @@ async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::
     // deploy uploaded so Cello can resolve the database bindings.
     let src_jsonc = tokio::fs::read(proj.join("wrangler.jsonc")).await.ok();
     let src_json = tokio::fs::read(proj.join("wrangler.json")).await.ok();
-    let has_src = src_jsonc.is_some() || src_json.is_some();
     // Remove both names again before writing the chosen bytes back (the
     // names present now are exactly the tracked ones — the pre-checkout
     // removal took any leftovers), so a config for the other name cannot
     // shadow the chosen one.
     let _ = tokio::fs::remove_file(proj.join("wrangler.jsonc")).await;
     let _ = tokio::fs::remove_file(proj.join("wrangler.json")).await;
+    // A checked-in file only wins when Cello can act on it; eligible files
+    // keep their exact bytes.
+    let usable = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .filter(|text| is_d1_project_config(text))
+            .is_some()
+    };
     if let Some(env) = store.env {
         // An unreadable record reads as absent (like the old bucket object):
         // fall back rather than materializing bytes Cello would choke on.
@@ -824,21 +885,57 @@ async fn ensure_project(cfg: &Config, store: super::TargetStore<'_>) -> anyhow::
             .as_deref()
             .filter(|text| !text.trim().is_empty())
             .filter(|text| serde_json::from_str::<serde_json::Value>(text).is_ok());
-        if let Some(json) = recorded {
+        if let Some(json) = recorded.filter(|text| is_d1_project_config(text)) {
             tokio::fs::write(proj.join("wrangler.json"), json).await?;
             return Ok(proj);
         }
     }
-    if let Some(text) = src_jsonc {
-        tokio::fs::write(proj.join("wrangler.jsonc"), text).await?;
+    if let Some(bytes) = src_jsonc.as_deref().filter(|bytes| usable(bytes)) {
+        tokio::fs::write(proj.join("wrangler.jsonc"), bytes).await?;
+        return Ok(proj);
     }
-    if let Some(text) = src_json {
-        tokio::fs::write(proj.join("wrangler.json"), text).await?;
+    if let Some(bytes) = src_json.as_deref().filter(|bytes| usable(bytes)) {
+        tokio::fs::write(proj.join("wrangler.json"), bytes).await?;
+        return Ok(proj);
     }
-    if !has_src {
-        if let Some(json) = app.deployed_config.as_deref() {
-            tokio::fs::write(proj.join("wrangler.json"), json).await?;
-        }
+    if let Some(json) = app
+        .deployed_config
+        .as_deref()
+        .filter(|text| is_d1_project_config(text))
+    {
+        tokio::fs::write(proj.join("wrangler.json"), json).await?;
+        return Ok(proj);
+    }
+    // Legacy tolerance: nothing Cello can act on (a stub-only tree with a
+    // nameless record, or a config from before naming was enforced).
+    // Materialize the first available bytes in the old priority order with
+    // the slug stamped in as `name`, rather than bytes Cello refuses
+    // outright; a present name is never overwritten.
+    let legacy = store
+        .env
+        .and_then(|env| env.deployed_config.as_deref())
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| ("wrangler.json", text.to_string()))
+        .or_else(|| {
+            src_jsonc
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(|text| ("wrangler.jsonc", text.to_string()))
+        })
+        .or_else(|| {
+            src_json
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(|text| ("wrangler.json", text.to_string()))
+        })
+        .or_else(|| {
+            app.deployed_config
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| ("wrangler.json", text.to_string()))
+        });
+    if let Some((name, text)) = legacy {
+        tokio::fs::write(proj.join(name), with_project_name(&text, &app.slug)).await?;
     }
     Ok(proj)
 }
@@ -2114,7 +2211,17 @@ mod tests {
         }
     }
 
-    fn prod_config(db: &str) -> String {
+    fn prod_config(slug: &str, db: &str) -> String {
+        serde_json::json!({
+            "name": slug,
+            "d1_databases": [{"binding": "DB", "database_name": db, "database_id": "prod-id"}],
+        })
+        .to_string()
+    }
+
+    /// A config from before naming was enforced: a `d1_databases` entry but
+    /// no top-level `name`, the shape the legacy tolerance stamps.
+    fn legacy_config(db: &str) -> String {
         serde_json::json!({
             "d1_databases": [{"binding": "DB", "database_name": db, "database_id": "prod-id"}],
         })
@@ -2127,8 +2234,8 @@ mod tests {
     #[tokio::test]
     async fn preview_and_production_materialize_into_separate_dirs() {
         let mut h = ProjectHarness::new("shop").await;
-        let prod_wrangler = prod_config("PRODDB");
-        let preview_wrangler = prod_config("PREVIEWDB");
+        let prod_wrangler = prod_config("shop", "PRODDB");
+        let preview_wrangler = prod_config("shop", "PREVIEWDB");
         h.push_main(&[("wrangler.jsonc", prod_wrangler.as_str())])
             .await;
         let env = h.seed_env("feat", Some(preview_wrangler.as_str())).await;
@@ -2143,7 +2250,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
-            prod_config("PREVIEWDB"),
+            prod_config("shop", "PREVIEWDB"),
         );
         assert!(
             !preview_proj.join("wrangler.jsonc").exists(),
@@ -2156,7 +2263,7 @@ mod tests {
         assert_eq!(prod_proj.file_name().and_then(|n| n.to_str()), Some("shop"),);
         assert_eq!(
             std::fs::read_to_string(prod_proj.join("wrangler.jsonc")).expect("prod config"),
-            prod_config("PRODDB"),
+            prod_config("shop", "PRODDB"),
         );
         assert!(
             !prod_proj.join("wrangler.json").exists(),
@@ -2169,11 +2276,11 @@ mod tests {
             .expect("preview re-materializes");
         assert_eq!(
             std::fs::read_to_string(again.join("wrangler.json")).expect("preview config"),
-            prod_config("PREVIEWDB"),
+            prod_config("shop", "PREVIEWDB"),
         );
         assert_eq!(
             std::fs::read_to_string(prod_proj.join("wrangler.jsonc")).expect("prod config"),
-            prod_config("PRODDB"),
+            prod_config("shop", "PRODDB"),
             "a preview call must not touch production's folder"
         );
         h.finish();
@@ -2186,21 +2293,23 @@ mod tests {
     async fn preview_without_a_source_file_uses_its_record_not_productions() {
         let mut h = ProjectHarness::new("genapp").await;
         h.push_main(&[("src/index.ts", "export default {};")]).await;
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("PRODDB")))
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("genapp", "PRODDB")))
             .await
             .expect("production config");
         h.app = crate::db::get_app(&h.pool, &h.app.id)
             .await
             .expect("reread")
             .expect("app row");
-        let env = h.seed_env("feat", Some(&prod_config("PREVIEWDB"))).await;
+        let env = h
+            .seed_env("feat", Some(&prod_config("genapp", "PREVIEWDB")))
+            .await;
 
         let preview_proj = ensure_project(&h.cfg, h.store(Some(&env)))
             .await
             .expect("preview materializes");
         assert_eq!(
             std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
-            prod_config("PREVIEWDB"),
+            prod_config("genapp", "PREVIEWDB"),
             "generated-config previews resolve their own record"
         );
         h.finish();
@@ -2213,7 +2322,7 @@ mod tests {
     async fn legacy_preview_without_a_record_keeps_the_old_chain() {
         let mut h = ProjectHarness::new("legacy").await;
         h.push_main(&[("src/index.ts", "export default {};")]).await;
-        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("PRODDB")))
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&prod_config("legacy", "PRODDB")))
             .await
             .expect("production config");
         h.app = crate::db::get_app(&h.pool, &h.app.id)
@@ -2227,9 +2336,85 @@ mod tests {
             .expect("preview materializes");
         assert_eq!(
             std::fs::read_to_string(preview_proj.join("wrangler.json")).expect("preview config"),
-            prod_config("PRODDB"),
+            prod_config("legacy", "PRODDB"),
         );
         h.finish();
+    }
+
+    /// The Void regression: an upload-staged tree checks in a nameless root
+    /// stub, while the recorded config carries the project. The D1 plane
+    /// must materialize the record — Cello refuses the stub outright
+    /// (`…/wrangler.json has no 'name'`).
+    #[tokio::test]
+    async fn upload_stub_never_shadows_the_recorded_config() {
+        let mut h = ProjectHarness::new("vcb").await;
+        h.push_main(&[
+            ("wrangler.json", r#"{"build":{"command":"true"}}"#),
+            ("dist/ssr/wrangler.json", &prod_config("vcb", "db")),
+        ])
+        .await;
+        let recorded = prod_config("vcb", "db");
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&recorded))
+            .await
+            .expect("production config");
+        h.app = crate::db::get_app(&h.pool, &h.app.id)
+            .await
+            .expect("reread")
+            .expect("app row");
+
+        let proj = ensure_project(&h.cfg, h.store(None))
+            .await
+            .expect("production materializes");
+        assert_eq!(
+            std::fs::read_to_string(proj.join("wrangler.json")).expect("prod config"),
+            recorded,
+            "the upload stub must not shadow the recorded config"
+        );
+        h.finish();
+    }
+
+    /// Legacy tolerance: a tree with no usable config and a nameless record
+    /// (recorded before naming was enforced) still materializes with the
+    /// slug stamped in as `name`.
+    #[tokio::test]
+    async fn legacy_nameless_record_gets_the_slug_stamped() {
+        let mut h = ProjectHarness::new("oldapp").await;
+        h.push_main(&[("src/index.ts", "export default {};")]).await;
+        crate::db::set_deployed_config(&h.pool, &h.app.id, Some(&legacy_config("db")))
+            .await
+            .expect("production config");
+        h.app = crate::db::get_app(&h.pool, &h.app.id)
+            .await
+            .expect("reread")
+            .expect("app row");
+
+        let proj = ensure_project(&h.cfg, h.store(None))
+            .await
+            .expect("production materializes");
+        let text = std::fs::read_to_string(proj.join("wrangler.json")).expect("prod config");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        assert_eq!(value["name"], "oldapp", "{text}");
+        assert_eq!(value["d1_databases"][0]["database_name"], "db", "{text}");
+        h.finish();
+    }
+
+    #[test]
+    fn project_name_stamping_keeps_healthy_configs_byte_identical() {
+        let healthy = prod_config("shop", "PRODDB");
+        assert_eq!(with_project_name(&healthy, "shop"), healthy);
+        // JSONC survives untouched when the name is present.
+        let jsonc = "{\n  // the worker\n  \"name\": \"shop\",\n  \"d1_databases\": [],\n}";
+        assert_eq!(with_project_name(jsonc, "shop"), jsonc);
+    }
+
+    #[test]
+    fn project_name_stamping_fills_a_missing_name() {
+        let stamped = with_project_name(&legacy_config("db"), "oldapp");
+        let value: serde_json::Value = serde_json::from_str(&stamped).expect("parse");
+        assert_eq!(value["name"], "oldapp", "{stamped}");
+        assert_eq!(value["d1_databases"][0]["database_name"], "db", "{stamped}");
+        // Unparseable bytes pass through for Cello to reject as before.
+        assert_eq!(with_project_name("{nope", "oldapp"), "{nope");
     }
 
     /// The database name rides as `cello d1`'s positional, and Cello has

@@ -148,7 +148,7 @@ pub async fn drive_upload(
     // input for uploaded modules, so it must never name the temp tree.
     let work = std::env::temp_dir().join(format!("void-stage-{}", crate::models::new_id()));
     let tree = work.join("tree");
-    if let Err(e) = stage_tree(&tree, &config, &modules, &assets).await {
+    if let Err(e) = stage_tree(&tree, &app.slug, &config, &modules, &assets).await {
         let _ = tokio::fs::remove_dir_all(&work).await;
         tracing::error!(error = %e, "void stage failed");
         return Err(err(
@@ -300,6 +300,7 @@ pub(super) async fn record_idempotency(
 
 async fn stage_tree(
     tree: &Path,
+    slug: &str,
     config: &Value,
     modules: &[(String, Vec<u8>)],
     assets: &[(String, Vec<u8>)],
@@ -327,12 +328,14 @@ async fn stage_tree(
     }
     // Root wrangler: only the no-op build that marks the tree prebuilt
     // (`built=true` selects the dist/ssr config without running installs).
+    // It still carries the project `name`: Cello requires one in every
+    // wrangler.json it reads, and the D1 plane materializes this checkout.
     tokio::fs::create_dir_all(tree).await?;
-    tokio::fs::write(
-        tree.join("wrangler.json"),
-        "{\"build\":{\"command\":\"true\"}}",
-    )
-    .await?;
+    let root_stub = serde_json::to_vec_pretty(&serde_json::json!({
+        "build": {"command": "true"},
+        "name": slug,
+    }))?;
+    tokio::fs::write(tree.join("wrangler.json"), root_stub).await?;
     let ssr = tree.join("dist").join("ssr");
     let client = tree.join("dist").join("client");
     tokio::fs::create_dir_all(&ssr).await?;
@@ -780,6 +783,7 @@ mod tests {
         // bypass the manifest refusals.
         let err = stage_tree(
             &tree,
+            "collide",
             &serde_json::json!({}),
             &[("wrangler.json".to_string(), b"{}".to_vec())],
             &[],
@@ -787,6 +791,27 @@ mod tests {
         .await
         .expect_err("config collision must fail the deploy");
         assert!(err.to_string().contains("collides"), "{err}");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn stage_tree_stamps_the_slug_in_the_root_stub() {
+        // The root stub is only a prebuilt marker, but Cello requires a
+        // `name` in every wrangler.json it reads — including the checkout
+        // the D1 plane materializes.
+        let dir = std::env::temp_dir().join(format!("void-stage-test-{}", crate::models::new_id()));
+        let tree = dir.join("tree");
+        stage_tree(&tree, "vcb", &serde_json::json!({}), &[], &[])
+            .await
+            .expect("stage");
+        let root: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(tree.join("wrangler.json"))
+                .await
+                .expect("root stub"),
+        )
+        .expect("parse");
+        assert_eq!(root["name"], "vcb", "{root}");
+        assert_eq!(root["build"]["command"], "true", "{root}");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
