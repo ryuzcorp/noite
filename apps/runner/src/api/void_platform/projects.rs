@@ -454,6 +454,35 @@ mod tests {
         assert!(!valid_slug("has space"));
         assert!(!valid_slug(&"a".repeat(64)));
     }
+    /// Every void route addresses its project through `app_or_404`: the
+    /// canonical id and the slug resolve to the same row, so the CLI's
+    /// stored id and a human-typed slug never disagree, and unknown
+    /// names 404 the same way on both.
+    #[tokio::test]
+    async fn app_resolver_accepts_id_and_slug() {
+        let pool = crate::db::connect("sqlite::memory:").await.expect("boot");
+        let cfg = crate::config::config_for_tests();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "slug-app",
+                slug: "slug-app",
+                user_id: "local",
+                subdomain: "slug-app.localhost",
+                listen: 30020,
+                internal: 30021,
+            },
+        )
+        .await
+        .expect("seed app");
+        for key in [&app.id, "slug-app", "  slug-app  "] {
+            let found = app_or_404(&pool, key).await.ok().expect("resolves");
+            assert_eq!(found.id, app.id);
+        }
+        assert!(app_or_404(&pool, "no-such-project").await.is_err());
+        assert!(app_or_404(&pool, "   ").await.is_err());
+    }
 
     fn resident(scopes: Vec<Scope>, resource: Resource) -> Access {
         Access {

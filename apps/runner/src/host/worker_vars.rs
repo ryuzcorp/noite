@@ -311,8 +311,11 @@ pub fn merge_settings(
 /// [`crate::host::build_output::write_fresh`] (never following links; plain
 /// JSON is valid JSONC, so a `.jsonc` target stays parseable).
 /// `Ok(None)` when the root has neither file — a TOML-only root, which
-/// `cello deploy` itself refuses with a clear error. With no settings the
-/// file is still checked (reserved config names fail) but left untouched.
+/// `cello deploy` itself refuses with a clear error — or when the config
+/// names no Worker (`main`): an asset-only root cannot declare `vars` at
+/// all (cello refuses them), and nothing in an asset bundle could read
+/// them, so the settings stay out. With no settings the file is still
+/// checked (reserved config names fail) but left untouched.
 pub fn merge_deploy_root(
     deploy_root: &Path,
     settings: &[(String, String)],
@@ -330,6 +333,14 @@ pub fn merge_deploy_root(
     };
     let mut value =
         crate::host::storage::parse_wrangler(&text).with_context(|| format!("parse {label}"))?;
+    // Asset-only roots (`void deploy --dir`/`--spa`, or a static build:
+    // no `main`) cannot declare `vars` at all — cello refuses them — so
+    // the settings stay out, like the runner-owned entries in
+    // `merge_void_root`: nothing in an asset bundle could read them, and
+    // injecting them fails the deploy.
+    if value.get("main").and_then(Value::as_str).is_none() {
+        return Ok(None);
+    }
     let stats = merge_settings(&mut value, settings, settings_label)?;
     if stats.merged > 0 {
         crate::host::build_output::write_fresh(
@@ -694,10 +705,10 @@ mod tests {
     fn jsonc_wins_over_json_like_cello() {
         let guard_both = scratch("both");
         let dir = guard_both.path().canonicalize().unwrap();
-        std::fs::write(dir.join("wrangler.jsonc"), r#"{"name":"a"}"#).unwrap();
+        std::fs::write(dir.join("wrangler.jsonc"), r#"{"name":"a","main":"w.js"}"#).unwrap();
         std::fs::write(
             dir.join("wrangler.json"),
-            r#"{"name":"a","vars":{"STALE":"x"}}"#,
+            r#"{"name":"a","main":"w.js","vars":{"STALE":"x"}}"#,
         )
         .unwrap();
         merge_deploy_root(&dir, &settings(&[("N", "v")]), "Settings").unwrap();
@@ -711,7 +722,7 @@ mod tests {
     fn empty_settings_leave_the_file_byte_identical() {
         let guard_untouched = scratch("untouched");
         let dir = guard_untouched.path().canonicalize().unwrap();
-        let before = "// kept\n{\"name\": \"a\", \"vars\": {},}\n";
+        let before = "// kept\n{\"name\": \"a\", \"main\": \"w.js\", \"vars\": {},}\n";
         std::fs::write(dir.join("wrangler.jsonc"), before).unwrap();
         let stats = merge_deploy_root(&dir, &[], "Settings")
             .unwrap()
@@ -734,6 +745,25 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn asset_only_roots_keep_no_settings() {
+        // No `main` means no Worker: `vars` cannot be declared (cello
+        // refuses them), so the settings stay out and the file is
+        // byte-identical — the `void deploy --dir`/`--spa` shape.
+        let guard_static = scratch("static");
+        let dir = guard_static.path().canonicalize().unwrap();
+        let before = "{\"name\": \"a\", \"vars\": {}}\n";
+        std::fs::write(dir.join("wrangler.json"), before).unwrap();
+        assert!(
+            merge_deploy_root(&dir, &settings(&[("N", "v")]), "Settings")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("wrangler.json")).unwrap(),
+            before
+        );
+    }
 
     #[test]
     #[cfg(unix)]
@@ -743,11 +773,11 @@ mod tests {
         let guard_link_victim = scratch("link-victim");
         let victim_dir = guard_link_victim.path().canonicalize().unwrap();
         let victim = victim_dir.join("owned");
-        std::fs::write(&victim, r#"{"name":"a"}"#).unwrap();
+        std::fs::write(&victim, r#"{"name":"a","main":"w.js"}"#).unwrap();
         std::os::unix::fs::symlink(&victim, dir.join("wrangler.json")).unwrap();
         merge_deploy_root(&dir, &settings(&[("N", "v")]), "Settings").unwrap();
         // The link is replaced by a real file; the outside target is intact.
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), r#"{"name":"a"}"#);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), r#"{"name":"a","main":"w.js"}"#);
         assert!(std::fs::symlink_metadata(dir.join("wrangler.json"))
             .unwrap()
             .is_file());

@@ -34,7 +34,7 @@ use crate::{
     AppState,
 };
 
-use super::{err, schema::apply_schema};
+use super::{err, projects::app_or_404, schema::apply_schema};
 
 /// Label of the grant a successful `POST /auth/cli/token` mints. Login
 /// grants are instance-wide by design — which is why they must never
@@ -1054,19 +1054,6 @@ async fn audit_refused(pool: &sqlx::SqlitePool, access: &Access, action: &str, p
     audit(pool, access, action, Some(project_id), None, "refused").await;
 }
 
-fn project_access(project: &str) -> Option<(String, Resource)> {
-    let id = project.trim();
-    if id.is_empty() {
-        return None;
-    }
-    Some((
-        id.to_string(),
-        Resource::Project {
-            project_id: id.to_string(),
-        },
-    ))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct CreateTokenBody {
     name: Option<String>,
@@ -1083,26 +1070,23 @@ pub async fn create_token_handler(
     if let Err(res) = require_instance(&access) {
         return res;
     }
-    let Some((project_id, resource)) = project_access(&id) else {
+    if id.trim().is_empty() {
         return err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "project id is required".into(),
         );
-    };
-    if crate::db::get_app(&state.pool, &project_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "project not found".into(),
-        );
     }
-    // A read-only human grant cannot mint deploy-capable CI tokens (B1).
+    // The token names the canonical project id however the caller
+    // addressed it (id or slug), so later checks compare one form.
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    let (project_id, resource) = (
+        app.id.clone(),
+        Resource::Project { project_id: app.id.clone() },
+    );
     if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
         audit_refused(&state.pool, &access, "void.token.create", &project_id).await;
         return err(
@@ -1174,13 +1158,11 @@ pub async fn list_tokens_handler(
     if let Err(res) = require_instance(&access) {
         return res;
     }
-    let Some((project_id, _)) = project_access(&id) else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "project id is required".into(),
-        );
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
     };
+    let project_id = app.id.clone();
     match authority::list_grants(&state.pool, Some(&access.principal_id)).await {
         Ok(grants) => {
             // Revoked and expired rows are listed with their real state:
@@ -1224,13 +1206,11 @@ pub async fn revoke_token_handler(
     if let Err(res) = require_instance(&access) {
         return res;
     }
-    let Some((project_id, _)) = project_access(&id) else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "project id is required".into(),
-        );
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
     };
+    let project_id = app.id.clone();
     // A read-only grant revokes nothing: revoking a credential is a
     // deploy-shaped mutation on the project (B1).
     if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
@@ -1346,25 +1326,14 @@ pub async fn renew_token_handler(
     if let Err(res) = require_instance(&access) {
         return res;
     }
-    let Some((project_id, resource)) = project_access(&id) else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "project id is required".into(),
-        );
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
     };
-    if crate::db::get_app(&state.pool, &project_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "project not found".into(),
-        );
-    }
+    let (project_id, resource) = (
+        app.id.clone(),
+        Resource::Project { project_id: app.id.clone() },
+    );
     if !access.allows(Scope::ProjectDeploy, Some(&project_id), None) {
         audit_refused(&state.pool, &access, "void.token.renew", &project_id).await;
         return err(
