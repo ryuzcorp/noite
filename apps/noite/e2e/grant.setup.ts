@@ -21,15 +21,15 @@ setup("lane grant reaches git and the versioned API", async ({ request }) => {
   const apps = await runnerApi<unknown[]>(request, "/v1/apps");
   expect(Array.isArray(apps)).toBe(true);
 
-  const openapi = await request.get(
-    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/v2/openapi.json`,
+  const projects = await request.get(
+    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/v2/projects`,
     { headers: { authorization: `Bearer ${grant}` } }
   );
 
-  expect(openapi.status()).toBe(200);
+  expect(projects.status()).toBe(200);
 
   const anonymous = await request.get(
-    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/v2/openapi.json`
+    `${process.env.E2E_API_BASE ?? "http://localhost:8080"}/v2/projects`
   );
 
   expect(anonymous.status()).toBe(401);

@@ -48,19 +48,23 @@ test(
 );
 
 test("versioned api requires a grant", async ({ request }) => {
-  const anonymous = await request.get(`${apiBase}/v2/openapi.json`);
+  const anonymous = await request.get(`${apiBase}/v2/projects`);
   expect(anonymous.status()).toBe(401);
   expect(anonymous.headers()["www-authenticate"]).toContain("Bearer");
 
-  const granted = await request.get(`${apiBase}/v2/openapi.json`, {
+  const granted = await request.get(`${apiBase}/v2/projects`, {
     headers: { authorization: `Bearer ${grantToken()}` },
   });
 
   expect(granted.status()).toBe(200);
 
-  // The OpenAPI document names the versioned routes the specs use (the MCP
-  // transport itself is not annotated, so only its REST backing is pinned).
-  const openapi = await granted.text();
+  // The contract itself is public (third-party clients read it before
+  // pairing). It names the versioned routes the specs use (the MCP transport
+  // itself is not annotated, so only its REST backing is pinned).
+  const contract = await request.get(`${apiBase}/v2/openapi.json`);
+  expect(contract.status()).toBe(200);
+
+  const openapi = await contract.text();
   expect(openapi).toContain('"/v2/projects/{project_id}"');
   expect(openapi).toContain('"/v2/projects/{project_id}/deployments"');
 });

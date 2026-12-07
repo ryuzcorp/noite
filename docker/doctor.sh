@@ -200,9 +200,10 @@ fi
 # Headless since 0.3: the bare base serves no UI (the control fleet is
 # gone), the API host routes to the runner (bearer grants only), and the
 # grant boundary holds at the edge (anonymous /v2 is refused, never routed
-# to a login page).
+# to a login page). Only the static contract `/v2/openapi.json` is public.
 check "edge serves no control UI on the bare base" sh -c "! curl -s -H 'Host: ${BASE_HOST}' -H 'Accept: text/html' '${EDGE}/' | grep -qi '<html>'"
 check "edge routes the API host" sh -c "curl -fs -H 'Host: api.${BASE_HOST}' -H 'Authorization: Bearer ${TOKEN}' '${EDGE}/v1/apps' >/dev/null"
-check "edge refuses anonymous /v2" sh -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: api.${BASE_HOST}' '${EDGE}/v2/openapi.json')\" = 401"
+check "edge refuses anonymous /v2" sh -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: api.${BASE_HOST}' '${EDGE}/v2/projects')\" = 401"
+check "edge serves the public /v2 contract" sh -c "curl -fs -H 'Host: api.${BASE_HOST}' '${EDGE}/v2/openapi.json' >/dev/null"
 
 exit "$fail"
