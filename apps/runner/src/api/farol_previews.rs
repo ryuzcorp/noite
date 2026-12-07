@@ -265,6 +265,16 @@ async fn ensure_preview_environment(
         )),
         other => ApiError::internal(other.to_string()),
     })?;
+    // Re-check under the port claim: two concurrent creates for the same ref
+    // both miss the lookup above, but the claim serializes them, so the
+    // second sees the first's row here instead of minting a duplicate whose
+    // ports and `envs/` prefix would leak (only the newest row is torn down).
+    if let Some(env) = crate::db::get_environment_by_ref(&state.pool, app_id, source_ref)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Ok(env);
+    }
     let label = crate::host::env_label::unique_label(
         &crate::host::env_label::sanitize_label(branch),
         &crate::service::environments::taken_labels(state, app_id).await?,
@@ -314,9 +324,17 @@ pub async fn create_preview(
     require_project_preview(access, project)?;
     let app = project_ref(&state.pool, project).await?;
     let (branch, source_ref) = normalize_branch(source_ref)?;
-    // Caps before git: a user at the environment limit hears that rather
-    // than "no such branch".
-    crate::service::environments::check_caps(state, &app.id).await?;
+    // Idempotent first: re-creating an existing preview reports the queued
+    // tip even at the cap — a 409 here would wedge redeploys of a preview
+    // that already exists. Caps gate only genuinely new rows.
+    let existing = crate::db::get_environment_by_ref(&state.pool, &app.id, &source_ref)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if existing.is_none() {
+        // Caps before git: a user at the environment limit hears that rather
+        // than "no such branch".
+        crate::service::environments::check_caps(state, &app.id).await?;
+    }
     // Native-git tip, manifest-exact: the ref must exist before any row does.
     // A ref nobody pushed is a 404, never an invented SHA.
     let bare = crate::host::forge::read_mirror(state, &app.slug)
@@ -790,6 +808,71 @@ mod tests {
             .await
             .expect("detail");
         assert_eq!(detail.url, first.url);
+        harness.finish().await;
+    }
+
+    /// Two concurrent creates for the same ref mint one environment row: both
+    /// miss the first lookup, but the port claim serializes them, so the
+    /// second re-check finds the first's row instead of leaking a duplicate
+    /// (only the newest row is ever torn down).
+    #[tokio::test]
+    async fn concurrent_create_makes_one_environment() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("prev-race").await;
+        seed_branch(&harness, &app.slug, "feat").await;
+        let access = project_access(&app.id);
+        let (first, second) = tokio::join!(
+            ensure_preview_environment(
+                &harness.state,
+                &access,
+                &app.id,
+                &app.slug,
+                "feat",
+                "refs/heads/feat",
+            ),
+            ensure_preview_environment(
+                &harness.state,
+                &access,
+                &app.id,
+                &app.slug,
+                "feat",
+                "refs/heads/feat",
+            ),
+        );
+        let first = first.expect("first create");
+        let second = second.expect("second create");
+        assert_eq!(first.id, second.id, "one environment row");
+        let count =
+            crate::db::count_environments_for_app(&harness.state.pool, &app.id)
+                .await
+                .expect("count");
+        assert_eq!(count, 1, "concurrent creates share one row");
+        harness.finish().await;
+    }
+
+    /// Re-creating an existing preview at the cap still reports its tip: the
+    /// idempotent lookup runs before the caps check, so only genuinely new
+    /// rows can 409.
+    #[tokio::test]
+    async fn recreate_at_the_cap_still_reports_the_tip() {
+        let harness =
+            Harness::with_config(|cfg| cfg.max_environments_per_app = 1).await;
+        let app = harness.seed_app("prev-cap").await;
+        seed_branch(&harness, &app.slug, "feat").await;
+        seed_branch(&harness, &app.slug, "other").await;
+        let access = project_access(&app.id);
+        create_preview(&harness.state, &access, &app.id, "feat")
+            .await
+            .expect("create");
+        let again = create_preview(&harness.state, &access, &app.id, "refs/heads/feat")
+            .await
+            .expect("recreate at the cap");
+        assert_eq!(again.target.source_ref, "refs/heads/feat");
+        let denied = create_preview(&harness.state, &access, &app.id, "other").await;
+        assert!(
+            matches!(denied, Err(ApiError::Conflict(_))),
+            "a new preview still hits the cap: {denied:?}"
+        );
         harness.finish().await;
     }
 

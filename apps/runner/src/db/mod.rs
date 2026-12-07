@@ -160,11 +160,6 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
     )
     .await?;
     tx.commit().await?;
-    // Same-stamp columns land here, never in a version bump: `schema.sql`
-    // only creates, so a database stamped by this line's own build but shaped
-    // by an earlier commit gains the columns it is missing instead of
-    // refusing to boot (the stamp still refuses every older release).
-    environments::ensure_seeded_column(&pool).await?;
     Ok(pool)
 }
 

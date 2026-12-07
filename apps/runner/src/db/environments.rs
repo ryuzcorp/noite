@@ -264,22 +264,6 @@ pub async fn set_environment_public(
     get_environment(pool, id).await
 }
 
-/// Same-stamp backfill for the `seeded_at` column: fresh databases get it
-/// from `schema.sql`; a database this stamp already shaped (same release
-/// line, earlier commit) gains the column here instead of refusing to boot.
-/// Runs on every connect; a present column is a no-op.
-pub async fn ensure_seeded_column(pool: &SqlitePool) -> sqlx::Result<()> {
-    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('environment')")
-        .fetch_all(pool)
-        .await?;
-    if !cols.iter().any(|c| c == "seeded_at") {
-        sqlx::query("ALTER TABLE environment ADD COLUMN seeded_at TEXT")
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
-
 /// Record that a preview's auto-seed applied. Redeploys skip the seed while
 /// this stamp stands; only a fresh environment row (new storage) seeds again.
 /// Stamps unconditionally: the caller seeds exactly when the stamp is absent.
@@ -1081,8 +1065,7 @@ mod tests {
         assert_eq!(fresh.status, AppStatus::Deploying);
         assert_eq!(fresh.last_deploy_sha.as_deref(), Some("def5678"));
     }
-    /// The auto-seed stamp starts absent on a fresh row, stamps once, and the
-    /// same-stamp backfill is a no-op on an already shaped database.
+    /// The auto-seed stamp starts absent on a fresh row and stamps once.
     #[tokio::test]
     async fn seed_stamp_starts_absent_and_stamps_once() {
         let dir = std::env::temp_dir().join(format!("noite-seed-stamp-{}", new_id()));
@@ -1112,17 +1095,6 @@ mod tests {
             .seeded_at
             .expect("stamped");
         assert!(!stamped.is_empty(), "the stamp is a timestamp");
-        // The backfill the boot runs on every connect changes nothing here.
-        ensure_seeded_column(&pool).await.expect("backfill");
-        assert!(
-            get_environment(&pool, &env.id)
-                .await
-                .expect("read back")
-                .expect("row")
-                .seeded_at
-                .is_some(),
-            "the stamp survives the backfill"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
