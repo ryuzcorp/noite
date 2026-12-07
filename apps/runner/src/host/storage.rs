@@ -13,7 +13,9 @@ pub mod d1;
 pub mod durable;
 pub mod r2;
 
-pub use d1::{d1_delete_rows, d1_rows, d1_schema, d1_tables, d1_write};
+pub use d1::{
+    d1_delete_rows, d1_query_raw, d1_rows, d1_schema, d1_tables, d1_write, RAW_QUERY_MAX_ROWS,
+};
 pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_list, r2_put, r2_raw};
 

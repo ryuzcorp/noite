@@ -35,7 +35,7 @@ pub const MAX_PAGE_SIZE: i64 = 100;
 // Outputs (camelCase JSON, mirrored by `apps/noite/src/lib/runner.ts`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1TableInfo {
@@ -43,7 +43,7 @@ pub struct D1TableInfo {
     pub row_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1Tables {
@@ -51,7 +51,7 @@ pub struct D1Tables {
     pub tables: Vec<D1TableInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1Column {
@@ -66,7 +66,7 @@ pub struct D1Column {
     pub pk: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1ForeignKey {
@@ -75,7 +75,7 @@ pub struct D1ForeignKey {
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1Index {
@@ -84,7 +84,7 @@ pub struct D1Index {
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1TableSchemaRaw {
@@ -95,7 +95,7 @@ pub struct D1TableSchemaRaw {
     pub sql: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct D1Rows {
@@ -113,7 +113,7 @@ pub struct D1Rows {
 // Inputs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum D1FilterOp {
@@ -128,7 +128,7 @@ pub enum D1FilterOp {
     NotNull,
 }
 
-#[derive(Debug, Clone, Deserialize, TS)]
+#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export)]
 pub struct D1Filter {
     pub column: String,
@@ -139,7 +139,7 @@ pub struct D1Filter {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Deserialize, TS)]
+#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export)]
 pub struct D1Sort {
     pub column: String,
@@ -171,7 +171,7 @@ fn default_page_size() -> i64 {
 
 /// REST `POST .../tables/{table}/rows` body: the query minus `table`, which
 /// travels in the path.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct D1RowsBody {
     #[serde(default)]
     pub page: i64,
@@ -185,7 +185,7 @@ pub struct D1RowsBody {
     pub search: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum D1WriteOp {
@@ -204,7 +204,7 @@ impl D1WriteOp {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, TS)]
+#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export)]
 pub struct D1WriteBody {
     pub op: D1WriteOp,
@@ -218,7 +218,7 @@ pub struct D1WriteBody {
     pub values: BTreeMap<String, Option<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize, TS)]
+#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export)]
 pub struct D1DeleteRowsBody {
     pub table: String,
@@ -1178,6 +1178,96 @@ pub async fn d1_delete_rows(
         .filter_map(|row| json_i64(row, "n"))
         .sum();
     Ok(deleted.max(0) as u64)
+}
+
+/// One raw read statement's rows: the union of the row objects' keys in
+/// first-seen order, then every row's cells in that order (`None` = SQL
+/// NULL). `truncated` is true when the row or byte cap cut the tail, so a
+/// capped page never passes as complete.
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RawQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: bool,
+}
+
+/// Largest raw-query page the runner serves: callers clamp into
+/// `1..=RAW_QUERY_MAX_ROWS` first, and the byte cap below bounds wide rows.
+pub const RAW_QUERY_MAX_ROWS: usize = 100;
+/// Byte budget for one raw-query page (column names plus cell text): the
+/// tail is cut and `truncated` set rather than serving megabytes of JSON.
+pub const RAW_QUERY_MAX_BYTES: usize = 262_144;
+
+/// Keep the column header plus the longest row prefix that fits `max_bytes`.
+/// Byte cost is the column names once plus every kept cell's text length; a
+/// row that would overflow is cut whole (never half a row). Pure so the caps
+/// stay unit-testable without a store.
+pub fn fit_query_rows(
+    columns: &[String],
+    rows: Vec<Vec<Option<String>>>,
+    max_bytes: usize,
+) -> (Vec<Vec<Option<String>>>, bool) {
+    let mut budget = columns.iter().map(|c| c.len()).sum::<usize>();
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cost = row
+            .iter()
+            .flatten()
+            .map(|cell| cell.len() + 1)
+            .sum::<usize>();
+        if budget + cost > max_bytes && !kept.is_empty() {
+            return (kept, true);
+        }
+        budget += cost;
+        kept.push(row);
+    }
+    (kept, false)
+}
+
+/// Run one caller-validated SQL statement (`cello d1 execute --json`) and
+/// shape its rows like [`D1Rows`]. The statement is validated by the caller
+/// (the v2 data routes classify read-only vs mutating and gate on the grant
+/// scope first): this runs exactly what it is given, once, under Cello's own
+/// subprocess timeout. Rows past `max_rows` (clamped above) are cut with
+/// `truncated` set, as is any tail past [`RAW_QUERY_MAX_BYTES`].
+pub async fn d1_query_raw(
+    cfg: &Config,
+    app: &App,
+    database_id: &str,
+    sql: &str,
+    max_rows: usize,
+) -> anyhow::Result<RawQueryResult> {
+    let d1 = D1::connect(cfg, app, database_id).await?;
+    let out = d1.exec(sql, true).await?;
+    let parsed = parse_json_rows(&out);
+    let mut columns: Vec<String> = Vec::new();
+    for row in &parsed {
+        for key in row.keys() {
+            if !columns.iter().any(|c| c == key) {
+                columns.push(key.clone());
+            }
+        }
+    }
+    let limit = max_rows.clamp(1, RAW_QUERY_MAX_ROWS);
+    let truncated_rows = parsed.len() > limit;
+    let rows: Vec<Vec<Option<String>>> = parsed
+        .into_iter()
+        .take(limit)
+        .map(|row| {
+            columns
+                .iter()
+                .map(|col| row.get(col).map(cell_value).unwrap_or(None))
+                .collect()
+        })
+        .collect();
+    let (rows, truncated_bytes) = fit_query_rows(&columns, rows, RAW_QUERY_MAX_BYTES);
+    Ok(RawQueryResult {
+        columns,
+        rows,
+        truncated: truncated_rows || truncated_bytes,
+    })
 }
 
 // ---------------------------------------------------------------------------

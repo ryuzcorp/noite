@@ -33,7 +33,7 @@ const R2_PREVIEW_CAP: usize = 262_144;
 const CELD_TIMEOUT: Duration = Duration::from_secs(120);
 const CELD_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct R2Folder {
@@ -42,7 +42,7 @@ pub struct R2Folder {
     pub prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct R2Object {
@@ -54,7 +54,7 @@ pub struct R2Object {
     pub etag: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct R2Preview {
@@ -69,7 +69,7 @@ pub struct R2Preview {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct R2File {

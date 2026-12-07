@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::host::{exec, s3};
 use crate::models::App;
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct DoInstance {
@@ -21,7 +21,7 @@ pub struct DoInstance {
     pub preview: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct DoPreview {

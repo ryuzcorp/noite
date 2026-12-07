@@ -21,7 +21,8 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_mcp, farol_ops, farol_pairing, farol_projects, farol_replay, farol_sandbox,
+    farol_data, farol_mcp, farol_ops, farol_pairing, farol_projects, farol_replay,
+    farol_sandbox,
     farol_streams, farol_workflows,
 };
 
@@ -196,6 +197,7 @@ async fn openapi() -> Json<utoipa::openapi::OpenApi> {
     api.merge(farol_sandbox::SandboxApi::openapi());
     api.merge(farol_streams::StreamsApi::openapi());
     api.merge(farol_workflows::WorkflowsApi::openapi());
+    api.merge(farol_data::DataApi::openapi());
     api.components
         .get_or_insert_with(Default::default)
         .add_security_scheme(
@@ -213,6 +215,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_sandbox::router())
         .merge(farol_streams::router())
         .merge(farol_workflows::router())
+        .merge(farol_data::router())
         .merge(farol_pairing::authenticated_router())
         .route("/v2/mcp", post(farol_mcp::handle))
         .route("/v2/openapi.json", get(openapi))
@@ -429,6 +432,20 @@ mod tests {
             "/v2/events/stream",
             "/v2/projects/{project_id}/logs/stream",
             "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
+            "/v2/projects/{project_id}/data/d1",
+            "/v2/projects/{project_id}/data/d1/{database}/tables",
+            "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
+            "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
+            "/v2/projects/{project_id}/data/d1/{database}/write",
+            "/v2/projects/{project_id}/data/d1/{database}/delete-rows",
+            "/v2/projects/{project_id}/data/d1/{database}/query",
+            "/v2/projects/{project_id}/data/do",
+            "/v2/projects/{project_id}/data/do/{class}",
+            "/v2/projects/{project_id}/data/r2",
+            "/v2/projects/{project_id}/data/r2/{bucket}",
+            "/v2/projects/{project_id}/data/r2/{bucket}/object",
+            "/v2/projects/{project_id}/data/r2/{bucket}/object/raw",
+            "/v2/projects/{project_id}/data/r2/{bucket}/delete",
         ] {
             assert!(
                 served

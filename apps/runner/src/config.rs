@@ -1216,6 +1216,12 @@ pub struct Config {
     /// runner re-pushes live on every lifecycle event (`CADDY_ROUTES_PATH`).
     pub routes_path: String,
     pub cello_bin: String,
+    /// Largest R2 object the v2 data upload route spools to disk before
+    /// `cello r2 put` (`RUNNER_FAROL_R2_UPLOAD_CAP`, 100 MiB). The body
+    /// streams chunk by chunk into a spool file, so the runner never holds
+    /// the whole object in memory; past the cap the upload is refused with
+    /// 413 and the partial spool deleted.
+    pub farol_r2_upload_cap: usize,
     /// Fleet port range (SPEC, Ports): two ports per app.
     pub fleet_port_min: u16,
     pub fleet_port_max: u16,
@@ -1639,6 +1645,12 @@ impl Config {
             caddy_access_log: env::var("CADDY_ACCESS_LOG")
                 .unwrap_or_else(|_| "/data/caddy/access.log".into()),
             cello_bin: env_or(&["CELLO_BIN"], "cello"),
+            farol_r2_upload_cap: env_num(
+                "RUNNER_FAROL_R2_UPLOAD_CAP",
+                104_857_600usize,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
             fleet_port_min,
             fleet_port_max,
             poll_ms: env_num(
@@ -2328,6 +2340,7 @@ pub(crate) fn config_for_tests() -> Config {
         caddyfile_path: "/tmp/noite-test-bases".into(),
         routes_path: "/tmp/noite-test-routes.json".into(),
         cello_bin: "cello".into(),
+        farol_r2_upload_cap: 104_857_600,
         fleet_port_min: 20000,
         fleet_port_max: 29999,
         poll_ms: 5000,

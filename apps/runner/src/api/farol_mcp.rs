@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::{api_error::ApiError, authority::Access, replay_scenario::service as replay, AppState};
 
 use super::farol_projects::PageRequest;
-use super::{farol_ops, farol_projects, farol_sandbox};
+use super::{farol_data, farol_ops, farol_projects, farol_sandbox};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +182,11 @@ fn tools() -> Value {
         { "name": "env_set", "description": "Write one env var; the audit row names the variable, never its value. Needs project:deploy.",
           "inputSchema": {"type": "object", "required": ["projectId", "name", "value"],
             "properties": {"projectId": {"type": "string"}, "name": {"type": "string"}, "value": {"type": "string"}},
+            "additionalProperties": false} },
+        { "name": "d1_query", "description": "Run one SQL statement against a project's production D1 database (row- and byte-capped). Read-only statements (SELECT, VALUES, EXPLAIN) need project:data:read; anything else needs project:data:write and is audited. Production only: target-scoped grants and preview targets are refused while storage is shared.",
+          "inputSchema": {"type": "object", "required": ["projectId", "database", "sql"],
+            "properties": {"projectId": {"type": "string"}, "database": {"type": "string"}, "sql": {"type": "string"},
+              "target": {"type": "string"}, "maxRows": {"type": "integer"}},
             "additionalProperties": false} },
     ])
 }
@@ -419,6 +424,12 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 farol_ops::set_env_var(state, access, &args.project_id, &args.name, &args.value)
                     .await,
             )
+        }
+        "d1_query" => {
+            let Ok(args) = serde_json::from_value::<farol_data::mcp::D1QueryArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId, database and sql");
+            };
+            call_result(farol_data::mcp::d1_query(state, access, args).await)
         }
         _ => return rpc_error(id, -32602, "Unknown tool"),
     };
