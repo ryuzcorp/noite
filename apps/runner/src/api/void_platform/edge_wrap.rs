@@ -303,10 +303,17 @@ async function __dispatchFetch(request, env, ctx) {{
     effectiveRequest = new Request(effectiveUrl.toString(), request);
     effectiveRequest.headers.set("X-Void-Original-URL", originalUrl.toString());
   }}
-  const upstream = __def.fetch;
+  // The stock platform build exports its handler as a bare function
+  // (`export default Pn`), not always as `{{ fetch }}`: call whichever shape
+  // answers. Anything else (workerless static entry) falls back to the
+  // asset tree the generated config declares.
+  const upstream =
+    typeof __def.fetch === "function"
+      ? __def.fetch
+      : typeof __def === "function"
+        ? __def
+        : null;
   if (typeof upstream !== "function") {{
-    // No fetch handler upstream (workerless static entry): serve the asset
-    // tree the same binding the generated config declares.
     return env.ASSETS.fetch(effectiveRequest);
   }}
   let response = await upstream(effectiveRequest, env, ctx);
