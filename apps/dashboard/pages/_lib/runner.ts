@@ -47,6 +47,13 @@ const LOOPBACK: Record<string, true> = {
   localhost: true,
 };
 
+/** Any `*.localhost` name resolves to loopback (RFC 6761) and is a secure
+ * context in every browser — this is the documented Farol dev setup
+ * (`http://api.noite.localhost:9080`), not a public host. */
+function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK[hostname] === true || hostname.endsWith(".localhost");
+}
+
 /** Why a runner URL is unusable, or `null` when it may carry a bearer. */
 export function runnerUrlError(raw: string): string | null {
   let url: URL;
@@ -67,7 +74,7 @@ export function runnerUrlError(raw: string): string | null {
   if (url.protocol === "https:") {
     return null;
   }
-  if (url.protocol === "http:" && LOOPBACK[url.hostname] === true) {
+  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) {
     return null;
   }
   return "Runner URL must be https (plain http is loopback-only).";

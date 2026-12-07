@@ -22,6 +22,11 @@ describe("runnerUrlError", () => {
     ["http://localhost:3000", null],
     ["http://127.0.0.1:8080", null],
     ["http://[::1]:8080", null],
+    ["http://api.noite.localhost:9080", null],
+    [
+      "http://attacker.localhost.example.com",
+      "Runner URL must be https (plain http is loopback-only).",
+    ],
     ["http://example.com", "Runner URL must be https (plain http is loopback-only)."],
     ["https://user@runner.example", "Runner URL must not contain credentials."],
     ["https://runner.example/api", "Enter the runner origin only, without a path."],
