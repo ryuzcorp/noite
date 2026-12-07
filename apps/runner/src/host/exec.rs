@@ -1027,7 +1027,9 @@ pub async fn run_cmd_output_stdin(
 /// of bytes: the child reads a spooled push at its own pace, so a large push
 /// is never held in RAM. Cancel, kill-group and timeout semantics match
 /// [`run_cmd_output_stdin`] — keep the two in step; there is no writer task
-/// because nothing is piped.
+/// because nothing is piped. Dropping the returned future drops the child,
+/// and the command is spawned `kill_on_drop`, so a cancelled probe leaves no
+/// grandchild behind either.
 pub async fn run_cmd_output_file_stdin(
     program: &str,
     args: &[&str],
@@ -1036,10 +1038,30 @@ pub async fn run_cmd_output_file_stdin(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> anyhow::Result<CmdOutput> {
+    run_cmd_output_file_stdin_at(program, args, stdin_path, 0, cwd, env, timeout).await
+}
+
+/// [`run_cmd_output_file_stdin`] starting the child `offset` bytes into the
+/// file: the fast-forward probe streams the pack section of a spooled push
+/// (everything past the command head) into `index-pack --stdin` with no
+/// second copy of the pack on disk or in RAM.
+pub async fn run_cmd_output_file_stdin_at(
+    program: &str,
+    args: &[&str],
+    stdin_path: &Path,
+    offset: u64,
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<CmdOutput> {
+    use tokio::io::{AsyncSeekExt, SeekFrom};
     super::stats::count_spawn(program);
-    let file = tokio::fs::File::open(stdin_path)
+    let mut file = tokio::fs::File::open(stdin_path)
         .await
         .with_context(|| format!("open push spool {}", stdin_path.display()))?;
+    file.seek(SeekFrom::Start(offset))
+        .await
+        .with_context(|| format!("seek push spool {}", stdin_path.display()))?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
@@ -1083,6 +1105,29 @@ pub async fn run_cmd_file_stdin(
     timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
     let output = run_cmd_output_file_stdin(program, args, stdin_path, cwd, env, timeout).await?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "{program} {:?} exit {:?}\n{err}",
+            args,
+            output.status.code()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// [`run_cmd_file_stdin`] starting the child `offset` bytes into the file.
+pub async fn run_cmd_file_stdin_at(
+    program: &str,
+    args: &[&str],
+    stdin_path: &Path,
+    offset: u64,
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    let output =
+        run_cmd_output_file_stdin_at(program, args, stdin_path, offset, cwd, env, timeout).await?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -1478,5 +1523,61 @@ mod tests {
             message.contains("the build step ran out of JavaScript heap"),
             "header survives, got {message:?}"
         );
+    }
+
+    /// Dropping a running step kills its child: the command is spawned
+    /// `kill_on_drop`, so a cancelled probe (a dropped future, no operator
+    /// token involved) leaves no `index-pack` behind. The child sleeps under
+    /// a distinctive duration, which the poll below hunts in `/proc`.
+    #[tokio::test]
+    async fn a_dropped_run_kills_its_child() {
+        fn sleep_child_alive() -> bool {
+            let Ok(proc) = std::fs::read_dir("/proc") else {
+                return false;
+            };
+            for entry in proc.flatten() {
+                let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+                let parts: Vec<&str> = cmdline
+                    .split(|b| *b == 0)
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if parts == ["sleep", "47"] {
+                    return true;
+                }
+            }
+            false
+        }
+        let handle = tokio::spawn(run_cmd(
+            "sleep",
+            &["47"],
+            None,
+            &[],
+            Duration::from_secs(120),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if sleep_child_alive() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the step never spawned its child"
+            );
+            tokio::task::yield_now().await;
+        }
+        handle.abort();
+        let _ = handle.await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if !sleep_child_alive() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a dropped run left its child alive"
+            );
+            tokio::task::yield_now().await;
+        }
     }
 }

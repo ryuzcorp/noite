@@ -432,6 +432,42 @@ async fn is_fast_forward_in(bare: &Path, old: &str, new: &str, alternates: Optio
     .is_ok()
 }
 
+/// A throwaway quarantine dir that removes itself on drop: a cancelled or
+/// disconnected probe future never runs its cleanup tail, so without this the
+/// indexed pack copy would linger in the spool dir until the next boot. Best
+/// effort like every other drop cleanup (SIGKILL still skips it; the boot
+/// sweep covers that).
+struct QuarantineGuard {
+    path: PathBuf,
+}
+
+impl QuarantineGuard {
+    /// Create the dir and wrap it in one synchronous stretch: there is no
+    /// await between the `mkdir` and the guard value, so a cancel can never
+    /// land with the dir on disk and no guard owning it (an async
+    /// `create_dir_all` publishes the dir from a blocking thread before the
+    /// awaiting task resumes to build the guard). One metadata `mkdir` never
+    /// blocks the executor the way a pack-sized read would.
+    fn create(spool_dir: &Path) -> std::io::Result<Self> {
+        let path = spool_dir.join(format!(
+            "{FF_QUARANTINE_PREFIX}{}-{:016x}.quarantine",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for QuarantineGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 /// The first update in `updates` that is not a fast-forward, evaluated
 /// against the received objects (`None` when every update fast-forwards).
 ///
@@ -439,12 +475,14 @@ async fn is_fast_forward_in(bare: &Path, old: &str, new: &str, alternates: Optio
 /// the spooled request — so `merge-base --is-ancestor` on the bare repo alone
 /// refuses every genuine update (every non-admin push looked like a
 /// force-push). The pack section of the spooled body (everything past the
-/// command head) is indexed into a throwaway quarantine dir, and the ancestry
-/// probe reads the bare repo with that dir as an alternate object store.
-/// Nothing is written to the live repo and no ref moves; the quarantine dir is
-/// removed before returning, and the boot sweep clears leftovers from a kill.
-/// Any failure — a missing pack, corrupt objects, an unknown revision —
-/// refuses: fail closed, never open.
+/// command head) streams from the spool file into `index-pack --stdin` inside
+/// a throwaway quarantine dir, and the ancestry probe reads the bare repo
+/// with that dir as an alternate object store.
+/// Nothing is written to the live repo and no ref moves; the guard removes
+/// the quarantine dir on return or on drop, and the boot sweep clears
+/// leftovers from a kill. Any failure — a missing pack, corrupt objects, an
+/// unknown revision — refuses: fail closed, never open.
+
 async fn ff_updates_allowed(
     bare: &Path,
     updates: &[(&str, &str, &str)],
@@ -461,38 +499,62 @@ async fn ff_updates_allowed(
         return None;
     }
     // The file is the head followed by the raw pack: the head is exactly the
-    // prefix the pump walked through the first flush.
-    let file = match std::fs::read(&spooled.path) {
-        Ok(file) => file,
+    // prefix the pump walked through the first flush. Only the head-sized
+    // prefix is ever read — the pack (up to the 2 GiB spool cap) is never
+    // held in RAM, and every read below is async, never blocking the
+    // executor.
+    if !spool_head_matches(&spooled.path, &spooled.head).await {
+        return Some(pending[0].0.to_string());
+    }
+    let quarantine = match QuarantineGuard::create(spool_dir) {
+        Ok(quarantine) => quarantine,
         Err(_) => return Some(pending[0].0.to_string()),
     };
-    if file.len() < spooled.head.len() || file[..spooled.head.len()] != spooled.head[..] {
-        return Some(pending[0].0.to_string());
-    }
-    let quarantine = spool_dir.join(format!(
-        "{FF_QUARANTINE_PREFIX}{}-{:016x}.quarantine",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    if std::fs::create_dir_all(&quarantine).is_err() {
-        return Some(pending[0].0.to_string());
-    }
-    let refused = ff_probe(&quarantine, bare, &file[spooled.head.len()..], &pending).await;
-    let _ = std::fs::remove_dir_all(&quarantine);
+    // The guard owns the dir from here: whatever happens below — refusal,
+    // timeout, operator cancel, dropped connection — dropping it removes the
+    // quarantine. The pack streams straight from the spool file into
+    // `index-pack --stdin`; there is no second copy on disk.
+    let refused = ff_probe(
+        quarantine.path(),
+        bare,
+        &spooled.path,
+        spooled.head.len() as u64,
+        &pending,
+    )
+    .await;
+    drop(quarantine);
     refused
 }
 
-/// Index `pack` into the quarantine dir and run the ancestry probe for every
-/// update, returning the first ref the probe cannot prove fast-forward (an
-/// unevaluable pack refuses on the first pending ref). The quarantine is a
-/// throwaway bare repo whose objects stay out of the live mirror:
-/// `index-pack --fix-thin` resolves thin deltas against the live repo through
-/// alternates, and the probe reads the live repo with the quarantine as its
-/// alternate.
+/// Compare the spool file's head-sized prefix against the in-memory head
+/// without reading the pack behind it. Any I/O failure refuses (fail
+/// closed): a head that cannot be proven is not the head the pump walked.
+async fn spool_head_matches(path: &Path, head: &[u8]) -> bool {
+    use tokio::io::AsyncReadExt;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut prefix = vec![0u8; head.len()];
+    let mut file = file.take(head.len() as u64);
+    if file.read_exact(&mut prefix).await.is_err() {
+        return false;
+    }
+    prefix == head
+}
+
+/// Index the spool file's pack section (everything past `pack_offset`) into
+/// the quarantine dir and run the ancestry probe for every update, returning
+/// the first ref the probe cannot prove fast-forward (an unevaluable pack
+/// refuses on the first pending ref). The quarantine is a throwaway bare
+/// repo whose objects stay out of the live mirror: `index-pack --fix-thin`
+/// resolves thin deltas against the live repo through alternates, and the
+/// probe reads the live repo with the quarantine as its alternate.
 async fn ff_probe(
     quarantine: &Path,
     bare: &Path,
-    pack: &[u8],
+    spool_path: &Path,
+    pack_offset: u64,
     pending: &[(&str, &str, &str)],
 ) -> Option<String> {
     let (Some(quarantine_str), Some(bare_objects), Some(quarantine_objects)) = (
@@ -514,10 +576,6 @@ async fn ff_probe(
     {
         return Some(pending[0].0.to_string());
     }
-    let pack_file = quarantine.join("received.pack");
-    if tokio::fs::write(&pack_file, pack).await.is_err() {
-        return Some(pending[0].0.to_string());
-    }
     let index = [
         "--git-dir",
         quarantine_str,
@@ -525,10 +583,11 @@ async fn ff_probe(
         "--stdin",
         "--fix-thin",
     ];
-    if exec::run_cmd_file_stdin(
+    if exec::run_cmd_file_stdin_at(
         "git",
         &index,
-        &pack_file,
+        spool_path,
+        pack_offset,
         None,
         &[("GIT_ALTERNATE_OBJECT_DIRECTORIES", bare_objects.as_str())],
         Duration::from_secs(300),
@@ -538,7 +597,6 @@ async fn ff_probe(
     {
         return Some(pending[0].0.to_string());
     }
-    let _ = tokio::fs::remove_file(&pack_file).await;
     for (refname, old, new) in pending {
         if !is_fast_forward_in(bare, old, new, Some(quarantine_objects.as_str())).await {
             return Some(refname.to_string());
@@ -2430,6 +2488,244 @@ mod tests {
             )
             .await,
             Some("refs/heads/main".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Our own VmRSS in KiB: the bounded-memory probe below asserts the delta,
+    /// not the absolute value (the allocator keeps arenas across tests).
+    fn rss_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .expect("VmRSS")
+    }
+
+    fn quarantine_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("spool dir")
+            .filter_map(|entry| {
+                let entry = entry.expect("entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.starts_with(FF_QUARANTINE_PREFIX) && name.ends_with(".quarantine"))
+                    .then(|| entry.path())
+            })
+            .collect()
+    }
+
+    /// A dropped quarantine guard removes its dir: the probe's cleanup tail
+    /// never runs on cancel, so the guard is the cleanup.
+    #[tokio::test]
+    async fn dropped_quarantine_guard_removes_its_dir() {
+        let guard = temp_dir("ff-guard-drop");
+        let dir = guard.path().join("spool");
+        std::fs::create_dir_all(&dir).expect("spool dir");
+        let path = {
+            let quarantine = QuarantineGuard::create(&dir).expect("create");
+            assert!(quarantine.path().is_dir(), "guard creates the dir");
+            quarantine.path().to_path_buf()
+        };
+        assert!(!path.exists(), "drop removes the dir");
+        let _ = std::fs::remove_dir_all(guard.path());
+    }
+
+    /// The probe streams a large pack from the spool file: a ~48 MiB
+    /// incompressible pack is accepted as a fast-forward while our own RSS
+    /// grows by far less than the pack (the old full-read-then-copy path
+    /// held two copies, ~96 MiB). No `received.pack` second copy is ever
+    /// written — the pack reaches `index-pack` straight from the spool.
+    #[tokio::test]
+    async fn fast_forward_streams_a_large_pack_with_bounded_memory() {
+        let guard = temp_dir("ff-large-pack");
+        let dir = guard.path().to_path_buf();
+        let bare = dir.join("t.git");
+        init_bare(&bare).await.expect("init");
+        let work = dir.join("w");
+        std::fs::create_dir_all(&work).expect("work");
+        git_in(&work, &["init", "-b", "main"]).await;
+        git_in(&work, &["commit", "--allow-empty", "-m", "one"]).await;
+        let a = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git_in(
+            &dir,
+            &[
+                &format!("--git-dir={}", bare.display()),
+                "fetch",
+                work.to_str().expect("work path"),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        )
+        .await;
+        // Incompressible payload: zeros would deflate to kilobytes and prove
+        // nothing about memory, so the blob comes from the kernel RNG.
+        let blob = work.join("big.bin");
+        let rand = std::fs::File::open("/dev/urandom").expect("urandom");
+        let out = std::fs::File::create(&blob).expect("blob");
+        const BLOB_LEN: u64 = 48 * 1024 * 1024;
+        use std::io::{Read, Write};
+        let mut out = std::io::BufWriter::new(out);
+        let mut rand = std::io::BufReader::new(rand);
+        std::io::copy(&mut rand.by_ref().take(BLOB_LEN), &mut out).expect("fill");
+        out.flush().expect("flush");
+        drop(out);
+        git_in(&work, &["add", "big.bin"]).await;
+        git_in(&work, &["commit", "-m", "big"]).await;
+        let b = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let pack = exec::run_cmd_stdin(
+            "git",
+            &["pack-objects", "--revs", "--thin", "--stdout"],
+            format!("{b}\n^{a}\n").as_bytes(),
+            Some(&work),
+            &[],
+            Duration::from_secs(120),
+        )
+        .await
+        .expect("pack");
+        assert!(
+            pack.len() as u64 > 40 * 1024 * 1024,
+            "the test pack must stay incompressible, got {} bytes",
+            pack.len()
+        );
+        let mut head =
+            pkt_line_bytes(format!("{a} {b} refs/heads/main\0report-status\n").as_bytes());
+        head.extend_from_slice(b"0000");
+        let path = dir.join("push-big.pack");
+        std::fs::write(&path, [head.clone(), pack].concat()).expect("spool");
+        std::fs::remove_file(&blob).expect("free the worktree blob");
+        let spooled = SpooledPush { path, head };
+        let updates = vec![("refs/heads/main", a.as_str(), b.as_str())];
+        let before = rss_kib();
+        let refused = ff_updates_allowed(&bare, &updates, &spooled, &dir).await;
+        let after = rss_kib();
+        assert_eq!(refused, None, "the large child pack fast-forwards");
+        assert!(
+            after.saturating_sub(before) < 32 * 1024,
+            "RSS grew by {} KiB across a 48 MiB pack; the pack must stream, not load",
+            after.saturating_sub(before)
+        );
+        assert!(
+            quarantine_dirs(&dir).is_empty(),
+            "quarantine removed after a large probe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancelling the probe mid-index still removes the quarantine dir: the
+    /// guard owns the cleanup, not the future's tail. The pack is large so
+    /// the abort lands while `index-pack` is still running.
+    #[tokio::test]
+    async fn cancelled_probe_removes_its_quarantine() {
+        let guard = temp_dir("ff-cancel");
+        let dir = guard.path().to_path_buf();
+        let bare = dir.join("t.git");
+        init_bare(&bare).await.expect("init");
+        let work = dir.join("w");
+        std::fs::create_dir_all(&work).expect("work");
+        git_in(&work, &["init", "-b", "main"]).await;
+        git_in(&work, &["commit", "--allow-empty", "-m", "one"]).await;
+        let a = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git_in(
+            &dir,
+            &[
+                &format!("--git-dir={}", bare.display()),
+                "fetch",
+                work.to_str().expect("work path"),
+                "+refs/heads/main:refs/heads/main",
+            ],
+        )
+        .await;
+        let blob = work.join("big.bin");
+        let rand = std::fs::File::open("/dev/urandom").expect("urandom");
+        let out = std::fs::File::create(&blob).expect("blob");
+        use std::io::{Read, Write};
+        let mut out = std::io::BufWriter::new(out);
+        let mut rand = std::io::BufReader::new(rand);
+        std::io::copy(
+            &mut rand.by_ref().take(64 * 1024 * 1024),
+            &mut out,
+        )
+        .expect("fill");
+        out.flush().expect("flush");
+        drop(out);
+        git_in(&work, &["add", "big.bin"]).await;
+        git_in(&work, &["commit", "-m", "big"]).await;
+        let b = git_in(&work, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        // Past the 64 MiB stdout cap, so the pack goes to disk, never RAM:
+        // `pack-objects` writes `<prefix>-<hash>.pack`, which is appended
+        // behind the head with a kernel-buffered copy.
+        let prefix = dir.join("packsrc").to_string_lossy().into_owned();
+        let pack_name = exec::run_cmd_stdin(
+            "git",
+            &["pack-objects", "--revs", prefix.as_str()],
+            format!("{b}\n^{a}\n").as_bytes(),
+            Some(&work),
+            &[],
+            Duration::from_secs(120),
+        )
+        .await
+        .expect("pack");
+        let pack_name = String::from_utf8(pack_name).expect("pack name");
+        let pack_name = pack_name.trim().to_string();
+        let mut head =
+            pkt_line_bytes(format!("{a} {b} refs/heads/main\0report-status\n").as_bytes());
+        head.extend_from_slice(b"0000");
+        let path = dir.join("push-cancel.pack");
+        {
+            use std::io::Write;
+            let mut spool = std::fs::File::create(&path).expect("spool");
+            spool.write_all(&head).expect("head");
+            let mut pack_file =
+                std::fs::File::open(format!("{prefix}-{pack_name}.pack")).expect("pack file");
+            assert!(
+                pack_file.metadata().expect("pack stat").len() > 40 * 1024 * 1024,
+                "the test pack must stay incompressible"
+            );
+            std::io::copy(&mut pack_file, &mut spool).expect("append pack");
+        }
+        let spooled = SpooledPush { path, head };
+        let dir_task = dir.clone();
+        let bare_task = bare.clone();
+        let handle = tokio::spawn(async move {
+            let updates = vec![("refs/heads/main", a.as_str(), b.as_str())];
+            ff_updates_allowed(&bare_task, &updates, &spooled, &dir_task).await
+        });
+        // Wait for the probe to create its quarantine dir (yield, never
+        // sleep), then cancel while `index-pack` is still indexing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            if !quarantine_dirs(&dir).is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the probe never created its quarantine dir"
+            );
+            tokio::task::yield_now().await;
+        }
+        handle.abort();
+        let _ = handle.await;
+        let leftovers = quarantine_dirs(&dir);
+        assert!(
+            leftovers.is_empty(),
+            "a cancelled probe leaves no quarantine dir, left: {leftovers:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
