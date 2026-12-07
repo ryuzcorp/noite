@@ -527,10 +527,20 @@ pub async fn spawn_versioned_s3_stub() -> (
                         )
                     } else if query_param(query, "list-type").as_deref() == Some("2") {
                         let prefix = query_param(query, "prefix").unwrap_or_default();
+                        // Pages like S3: at most `max-keys` (≤1000) per
+                        // response, so a >1000-key wipe takes several passes.
+                        let max_keys = query_param(query, "max-keys")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1000)
+                            .clamp(1, 1000);
+                        let matching: Vec<(&String, &String)> = live
+                            .iter()
+                            .filter(|(key, _)| key.starts_with(&prefix))
+                            .collect();
+                        let truncated = matching.len() > max_keys;
                         let mut contents = String::new();
                         let mut count = 0_usize;
-                        for (key, value) in live.iter().filter(|(key, _)| key.starts_with(&prefix))
-                        {
+                        for (key, value) in matching.into_iter().take(max_keys) {
                             count += 1;
                             contents.push_str(&format!(
                                 "<Contents><Key>{key}</Key>\
@@ -540,20 +550,37 @@ pub async fn spawn_versioned_s3_stub() -> (
                                 value.len()
                             ));
                         }
+                        // The wipe re-lists from the start each pass; the
+                        // token only has to be present on a truncated page.
+                        let next = if truncated {
+                            "<NextContinuationToken>more</NextContinuationToken>"
+                        } else {
+                            ""
+                        };
                         (
                             "200 OK",
                             format!(
                                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                                  <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
                                  <Name>noite</Name><Prefix>{prefix}</Prefix>\
-                                 <KeyCount>{count}</KeyCount><MaxKeys>1000</MaxKeys>\
-                                 <IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                                 <KeyCount>{count}</KeyCount><MaxKeys>{max_keys}</MaxKeys>\
+                                 <IsTruncated>{truncated}</IsTruncated>{next}{contents}</ListBucketResult>"
                             ),
                         )
                     } else if method == "POST" && query_has(query, "delete") {
                         let mut deleted = String::new();
                         for (key, version) in delete_pairs(&body) {
                             match version {
+                                // Keys under a `locked/` segment refuse
+                                // versioned deletes (Object Lock, or creds
+                                // without `DeleteObjectVersion`); the rest of
+                                // the batch still lands, as on S3.
+                                Some(version) if key.contains("/locked/") => {
+                                    deleted.push_str(&format!(
+                                        "<Error><Key>{key}</Key><VersionId>{version}</VersionId>\
+                                         <Code>AccessDenied</Code><Message>locked</Message></Error>"
+                                    ));
+                                }
                                 Some(version) => {
                                     // A versioned delete names its version:
                                     // `null` clears the live null version and

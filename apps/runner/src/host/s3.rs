@@ -1489,7 +1489,9 @@ async fn list_versions_page(
         // store's own `NotImplemented` code. Anything else — a 403 (bad
         // signature, clock skew, missing `ListBucketVersions` permission), a
         // 404, a 5xx — is a real failure the caller must see.
-        if status == reqwest::StatusCode::NOT_IMPLEMENTED || body.contains("NotImplemented") {
+        if status == reqwest::StatusCode::NOT_IMPLEMENTED
+            || body.contains("<Code>NotImplemented</Code>")
+        {
             mark_versions_unsupported();
             tracing::warn!(prefix, status = %status.as_u16(), "s3 list-versions unsupported; trusting the key list");
             return Err(S3Fail::Unsupported);
@@ -1859,6 +1861,9 @@ async fn rm_prefix_loop(
     strict_versions: bool,
 ) -> anyhow::Result<bool> {
     let mut warned = false;
+    // Set once an ordinary wipe's versioned delete fails: the rest of the
+    // loop keeps deleting key pages and stops touching versions.
+    let mut versions_off = false;
     loop {
         if stop() {
             return Ok(false);
@@ -1867,8 +1872,11 @@ async fn rm_prefix_loop(
             list_page(cfg, bucket, prefix, None, None)
         })
         .await?;
-        let versions =
-            list_versions_lenient(cfg, bucket, prefix, &mut warned, strict_versions).await?;
+        let versions = if versions_off {
+            Vec::new()
+        } else {
+            list_versions_lenient(cfg, bucket, prefix, &mut warned, strict_versions).await?
+        };
         if page.0.is_empty() && versions.is_empty() {
             return Ok(true);
         }
@@ -1921,8 +1929,9 @@ async fn rm_prefix_loop(
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
                 Err(e) => {
-                    tracing::warn!(prefix, error = %format!("{e:#}"), "s3 delete-versions failed; keys are gone, leaving versions in place");
-                    return Ok(true);
+                    tracing::warn!(prefix, error = %format!("{e:#}"), "s3 delete-versions failed; continuing with keys only, leaving versions in place");
+                    versions_off = true;
+                    break;
                 }
             }
         }
@@ -2493,6 +2502,41 @@ mod tests {
             format!("{err:#}").contains("403"),
             "the failure names the refusal: {err:#}"
         );
+        reset_versions_unsupported_for_tests();
+    }
+
+    /// An ordinary purge whose versioned delete is refused (Object Lock,
+    /// creds without `DeleteObjectVersion`) must keep deleting key pages:
+    /// returning after the first failure would stop a >1000-key wipe after
+    /// one page while reporting success, leaving tenant data behind.
+    #[tokio::test]
+    async fn plain_wipe_keeps_paging_when_versioned_deletes_are_refused() {
+        let _serial = versions_test_lock().await;
+        reset_versions_unsupported_for_tests();
+        let (endpoint, live, _markers, _history) = crate::testutil::spawn_versioned_s3_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.s3_endpoint = endpoint;
+        cfg.s3_bucket = "noite".into();
+        let prefix = "fleets/bigapp/";
+        {
+            let mut live = live.lock().unwrap();
+            for index in 0..1500 {
+                live.insert(format!("{prefix}k{index:04}"), "body".into());
+            }
+            // Sorts after every `k…` key: outside the first 1000-key page.
+            live.insert(format!("{prefix}locked/held.json"), "body".into());
+        }
+        s3_rm_prefix(&cfg, "noite", prefix)
+            .await
+            .expect("plain wipe");
+        let remaining: Vec<String> = live
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        assert!(remaining.is_empty(), "live keys left behind: {remaining:?}");
         reset_versions_unsupported_for_tests();
     }
 
