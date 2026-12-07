@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use futures::StreamExt as _;
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -39,12 +40,28 @@ fn class_name_ok(class_name: &str) -> bool {
     !class_name.is_empty() && !class_name.starts_with('-')
 }
 
-/// Read-only Durable Object instance list for one class: `cello cell list`
-/// walks the fleet bucket directly (no live node needed) and prints one
-/// JSON row per instance. Cello exposes no generic storage read route for
-/// a DO instance, so each instance is also probed with `GET /do/{scope}
-/// ?read=1` — the object's own handler decides what its preview says.
-pub async fn do_instances(cfg: &Config, app: &App, class_name: &str) -> anyhow::Result<DoPreview> {
+/// How many instances one inspection probes at most: the list is cut before
+/// any probe runs, so a class with thousands of instances cannot turn one
+/// read into thousands of fetches.
+pub const DO_PROBE_CAP: usize = 200;
+/// How many `?read=1` probes run at once.
+const DO_PROBE_CONCURRENCY: usize = 8;
+
+/// Durable Object instance list for one class: `cello cell list` walks the
+/// fleet bucket directly (no live node needed) and prints one JSON row per
+/// instance. Cello exposes no generic storage read route for a Durable
+/// Object instance, so each instance is also probed with `GET /do/{scope}
+/// ?read=1` — the object's own handler decides what its preview says. That
+/// makes the preview a convention, not a guarantee: a well-behaved handler
+/// answers without side effects, but the runner cannot stop an app from
+/// mutating on fetch. Callers must treat inspection as read-only by
+/// convention.
+pub async fn do_instances(
+    cfg: &Config,
+    app: &App,
+    class_name: &str,
+    limit: usize,
+) -> anyhow::Result<(DoPreview, bool)> {
     if !class_name_ok(class_name) {
         anyhow::bail!("invalid class");
     }
@@ -87,20 +104,35 @@ pub async fn do_instances(cfg: &Config, app: &App, class_name: &str) -> anyhow::
         });
     }
 
-    // Read each live instance's response to a `?read=1` probe: the app's own
-    // fetch runs (the sample Counter reports { n } without advancing it); a
-    // missing/unresponsive instance leaves the cell blank.
-    for instance in &mut instances {
-        instance.preview = probe_instance(app, &instance.scope)
-            .await
-            .into_preview(&instance.scope);
+    // Cut before probing: each probe runs app code once per instance, so
+    // the cap bounds fetches, not just the served list.
+    let truncated = instances.len() > limit;
+    instances.truncate(limit);
+    // Probe concurrently but bounded: one slow instance must not serialize
+    // hundreds of 5 s timeouts behind it. `buffered` keeps instance order.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("do probe client")?;
+    let client = &client;
+    let scopes: Vec<String> = instances.iter().map(|i| i.scope.clone()).collect();
+    let probes: Vec<DoProbe> = futures::stream::iter(scopes)
+        .map(|scope| async move { probe_instance(client, app, &scope).await })
+        .buffered(DO_PROBE_CONCURRENCY)
+        .collect()
+        .await;
+    for (instance, probe) in instances.iter_mut().zip(probes) {
+        instance.preview = probe.into_preview(&instance.scope);
     }
-    Ok(DoPreview {
-        app_id: app.id.clone(),
-        app_slug: app.slug.clone(),
-        class_name: class_name.to_string(),
-        instances,
-    })
+    Ok((
+        DoPreview {
+            app_id: app.id.clone(),
+            app_slug: app.slug.clone(),
+            class_name: class_name.to_string(),
+            instances,
+        },
+        truncated,
+    ))
 }
 
 /// What one `?read=1` probe found. The wire keeps today's single
@@ -151,15 +183,13 @@ impl DoProbe {
 /// every internal route); without a cached token the probe goes out bare and
 /// a 401 is a `Refused(401)` — the same blank cell on the wire, but no longer
 /// indistinguishable from a dead fleet in the probe's own state.
-async fn probe_instance(app: &App, scope: &str) -> DoProbe {
+async fn probe_instance(client: &reqwest::Client, app: &App, scope: &str) -> DoProbe {
     let Some(port) = app.internal_port else {
         return DoProbe::NoPort;
     };
     let url = format!("http://127.0.0.1:{port}/do/{scope}?read=1");
     let scope_key = crate::host::credentials::Scope::app(app).key();
-    let mut request = reqwest::Client::new()
-        .get(&url)
-        .timeout(Duration::from_secs(5));
+    let mut request = client.get(&url);
     if let Some(token) = crate::host::credentials::cached_operator_token(&scope_key) {
         request = request.bearer_auth(token);
     }
@@ -234,6 +264,12 @@ mod tests {
         app.internal_port = Some(port);
         app
     }
+    fn probe_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("probe client")
+    }
 
     /// A refusal — a 401 without the token, a 404 for a gone instance —
     /// reads as a missing instance, never as a preview body; a 200 still
@@ -253,8 +289,11 @@ mod tests {
             let port = i64::from(listener.local_addr().expect("addr").port());
             tokio::spawn(serve_status(listener, status, body));
             let app = seed_app_on(&pool, port).await;
+            let client = probe_client();
             assert_eq!(
-                probe_instance(&app, "scope").await.into_preview("scope"),
+                probe_instance(&client, &app, "scope")
+                    .await
+                    .into_preview("scope"),
                 None,
                 "{status} is missing"
             );
@@ -265,8 +304,9 @@ mod tests {
         let port = i64::from(listener.local_addr().expect("addr").port());
         tokio::spawn(serve_status(listener, "200 OK", r#"{"n":1}"#));
         let app = seed_app_on(&pool, port).await;
+        let client = probe_client();
         assert_eq!(
-            probe_instance(&app, "scope").await,
+            probe_instance(&client, &app, "scope").await,
             DoProbe::Preview(r#"{"n":1}"#.to_string()),
             "a 200 previews"
         );

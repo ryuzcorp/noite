@@ -120,9 +120,15 @@ pub async fn do_instances(
     class_name: &str,
 ) -> Result<DoPreview, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::do_instances(&state.config, &app, class_name)
-        .await
-        .map_err(error)
+    storage::do_instances(
+        &state.config,
+        &app,
+        class_name,
+        storage::durable::DO_PROBE_CAP,
+    )
+    .await
+    .map(|(preview, _)| preview)
+    .map_err(error)
 }
 
 pub async fn r2_list(
@@ -163,15 +169,17 @@ pub async fn r2_delete_many(
         .map_err(error)
 }
 
-/// Raw object bytes for the sandboxed download route (REST only).
+/// Raw object bytes for the download routes (REST only), refusing past
+/// `cap`.
 pub async fn r2_raw(
     state: &AppState,
     id: &str,
     bucket: &str,
     key: &str,
+    cap: i64,
 ) -> Result<R2Raw, ApiError> {
     let app = app_or_404(state, id).await?;
-    storage::r2_raw(&state.config, &app, bucket, key)
+    storage::r2_raw(&state.config, &app, bucket, key, cap)
         .await
         .map_err(error)
 }

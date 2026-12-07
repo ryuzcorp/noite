@@ -459,6 +459,1131 @@
         ]
       }
     },
+    "/v2/projects/{project_id}/data/d1": {
+      "get": {
+        "tags": [],
+        "operationId": "list_databases_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "D1 databases bound in the deployed config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/D1Databases"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/d1/{database}/delete-rows": {
+      "post": {
+        "tags": [],
+        "operationId": "d1_delete_rows_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "path",
+            "description": "D1 database binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/D1DeleteRowsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "D1 delete-rows outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/d1/{database}/query": {
+      "post": {
+        "tags": [],
+        "operationId": "d1_query_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "path",
+            "description": "D1 database binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/D1QueryBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One raw statement's capped rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RawQueryResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/d1/{database}/tables": {
+      "get": {
+        "tags": [],
+        "operationId": "list_tables_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "path",
+            "description": "D1 database binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "D1 tables with row counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/D1Tables"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows": {
+      "post": {
+        "tags": [],
+        "operationId": "table_rows_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "path",
+            "description": "D1 database binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table",
+            "in": "path",
+            "description": "Table name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/D1RowsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One page of D1 rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/D1Rows"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema": {
+      "get": {
+        "tags": [],
+        "operationId": "table_schema_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "path",
+            "description": "D1 database binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "table",
+            "in": "path",
+            "description": "Table name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One D1 table's schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/D1TableSchemaRaw"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/d1/{database}/write": {
+      "post": {
+        "tags": [],
+        "operationId": "d1_write_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "database",
+            "in": "path",
+            "description": "D1 database binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/D1WriteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Curated D1 write outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/do": {
+      "get": {
+        "tags": [],
+        "operationId": "list_classes_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Durable Object classes bound in the deployed config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoClasses"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/do/{class}": {
+      "get": {
+        "tags": [],
+        "operationId": "inspect_class_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "class",
+            "in": "path",
+            "description": "Durable Object class name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read-only Durable Object inspection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoInspect"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/r2": {
+      "get": {
+        "tags": [],
+        "operationId": "list_buckets_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "R2 buckets bound in the deployed config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/R2Buckets"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/r2/{bucket}": {
+      "get": {
+        "tags": [],
+        "operationId": "list_objects_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "path",
+            "description": "R2 bucket binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One R2 folder page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/R2Preview"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/r2/{bucket}/delete": {
+      "post": {
+        "tags": [],
+        "operationId": "delete_many_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "path",
+            "description": "R2 bucket binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/R2DeleteManyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "R2 multi-delete outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/r2/{bucket}/object": {
+      "get": {
+        "tags": [],
+        "operationId": "get_object_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "path",
+            "description": "R2 bucket binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Object key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One R2 object's bounded text preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/R2File"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [],
+        "operationId": "upload_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "path",
+            "description": "R2 bucket binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Object key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "R2 upload outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "delete_object_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "path",
+            "description": "R2 bucket binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Object key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "R2 delete outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
+    "/v2/projects/{project_id}/data/r2/{bucket}/object/raw": {
+      "get": {
+        "tags": [],
+        "operationId": "download_handler",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "path",
+            "description": "R2 bucket binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Object key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Object bytes as an attachment download"
+          },
+          "403": {
+            "description": "Denied: missing data scope, target-scoped grant, or preview target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ]
+      }
+    },
     "/v2/projects/{project_id}/deployments": {
       "get": {
         "tags": [],
@@ -716,7 +1841,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Domain claims without tokens",
+            "description": "Domain claims (pending tokens only for domain managers)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2715,6 +3840,407 @@
           }
         }
       },
+      "D1Column": {
+        "type": "object",
+        "required": [
+          "name",
+          "type",
+          "notNull",
+          "pk"
+        ],
+        "properties": {
+          "defaultValue": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DDL default expression text; null when none."
+          },
+          "name": {
+            "type": "string"
+          },
+          "notNull": {
+            "type": "boolean"
+          },
+          "pk": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 = not part of the PK, else 1-based position."
+          },
+          "type": {
+            "type": "string",
+            "description": "Declared type; \"\" when the DDL has none."
+          }
+        }
+      },
+      "D1Databases": {
+        "type": "object",
+        "description": "D1 database names bound in the deployed config.",
+        "required": [
+          "databases"
+        ],
+        "properties": {
+          "databases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "D1DeleteRowsBody": {
+        "type": "object",
+        "required": [
+          "table",
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            }
+          },
+          "table": {
+            "type": "string"
+          }
+        }
+      },
+      "D1Filter": {
+        "type": "object",
+        "required": [
+          "column",
+          "op"
+        ],
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "op": {
+            "$ref": "#/components/schemas/D1FilterOp"
+          },
+          "value": {
+            "type": "string",
+            "description": "Ignored for is_null/not_null; `like` takes the user's pattern with `%`\nwildcards as typed."
+          }
+        }
+      },
+      "D1FilterOp": {
+        "type": "string",
+        "enum": [
+          "eq",
+          "neq",
+          "lt",
+          "lte",
+          "gt",
+          "gte",
+          "like",
+          "is_null",
+          "not_null"
+        ]
+      },
+      "D1ForeignKey": {
+        "type": "object",
+        "required": [
+          "from",
+          "table",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
+      "D1Index": {
+        "type": "object",
+        "required": [
+          "name",
+          "unique",
+          "columns"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "unique": {
+            "type": "boolean"
+          }
+        }
+      },
+      "D1QueryBody": {
+        "type": "object",
+        "description": "`POST .../data/d1/{database}/query` body: one SQL statement. Raw queries\nalways need `project:data:write` (there is no per-statement engine time\nlimit, so no read-only path) and are audited.",
+        "required": [
+          "sql"
+        ],
+        "properties": {
+          "maxRows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "sql": {
+            "type": "string"
+          }
+        }
+      },
+      "D1Rows": {
+        "type": "object",
+        "required": [
+          "table",
+          "columns",
+          "rows",
+          "total",
+          "page",
+          "pageSize"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Column order of `rows`."
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "table": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "COUNT(*) under the same filters/search."
+          }
+        }
+      },
+      "D1RowsBody": {
+        "type": "object",
+        "description": "REST `POST .../tables/{table}/rows` body: the query minus `table`, which\ntravels in the path.",
+        "properties": {
+          "filters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/D1Filter"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "page_size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "search": {
+            "type": "string"
+          },
+          "sort": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/D1Sort"
+              }
+            ]
+          }
+        }
+      },
+      "D1Sort": {
+        "type": "object",
+        "required": [
+          "column"
+        ],
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "desc": {
+            "type": "boolean"
+          }
+        }
+      },
+      "D1TableInfo": {
+        "type": "object",
+        "required": [
+          "name",
+          "rowCount"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "rowCount": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "D1TableSchemaRaw": {
+        "type": "object",
+        "required": [
+          "table",
+          "columns",
+          "foreignKeys",
+          "indexes"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/D1Column"
+            }
+          },
+          "foreignKeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/D1ForeignKey"
+            }
+          },
+          "indexes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/D1Index"
+            }
+          },
+          "sql": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table": {
+            "type": "string"
+          }
+        }
+      },
+      "D1Tables": {
+        "type": "object",
+        "required": [
+          "databaseId",
+          "tables"
+        ],
+        "properties": {
+          "databaseId": {
+            "type": "string"
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/D1TableInfo"
+            }
+          }
+        }
+      },
+      "D1WriteBody": {
+        "type": "object",
+        "required": [
+          "op",
+          "table"
+        ],
+        "properties": {
+          "key": {
+            "type": "object",
+            "description": "update/delete row identity.",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "op": {
+            "$ref": "#/components/schemas/D1WriteOp"
+          },
+          "table": {
+            "type": "string"
+          },
+          "values": {
+            "type": "object",
+            "description": "insert/update; null = SQL NULL, \"\" = empty string.",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "D1WriteOp": {
+        "type": "string",
+        "enum": [
+          "insert",
+          "update",
+          "delete"
+        ]
+      },
+      "DataError": {
+        "type": "object",
+        "description": "The `{code, message}` shape every data-route denial renders: the v2 edge\npolicy passes JSON error bodies through untouched, so the 403 code below\nsurvives to the dashboard (unlike the generic status-mapped codes).",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "DeploymentLog": {
         "type": "object",
         "description": "One unified-target deployment attempt's outcome line. Finished attempts\nnever change, so callers may cache this by attempt id. The text is the\nattempt's own one-line close reason (`ERROR: …`); attempts still in\nflight or closed without one read an empty log.",
@@ -2827,6 +4353,66 @@
             "description": "`missing-fixture` | `degraded-edge` | `reviewed-against-prod`."
           },
           "message": {
+            "type": "string"
+          }
+        }
+      },
+      "DoClasses": {
+        "type": "object",
+        "description": "Durable Object class names bound in the deployed config.",
+        "required": [
+          "classes"
+        ],
+        "properties": {
+          "classes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DoInspect": {
+        "type": "object",
+        "description": "Read-only DO inspection for one class: instance ids plus each handler's\nown `?read=1` preview. Capped before probing — see\n[`host_storage::durable::DO_PROBE_CAP`].",
+        "required": [
+          "className",
+          "instances",
+          "truncated"
+        ],
+        "properties": {
+          "className": {
+            "type": "string"
+          },
+          "instances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DoInstance"
+            }
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DoInstance": {
+        "type": "object",
+        "required": [
+          "id",
+          "scope"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "preview": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "JSON the object's own handler returned for a `?read=1` probe on the\nfleet's /do/ route (the read contract is the app's, not Cello's —\nthere is no generic storage read route for a Durable Object)."
+          },
+          "scope": {
             "type": "string"
           }
         }
@@ -3019,6 +4605,24 @@
           }
         }
       },
+      "MutationResult": {
+        "type": "object",
+        "description": "One curated D1 write or R2 delete-many outcome.",
+        "required": [
+          "ok",
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
       "OAuthError": {
         "type": "object",
         "description": "Standardized OAuth 2.0 error body (RFC 6749 §5.2). Descriptions are fixed\ngeneric strings — they never echo the code, the verifier, or internals.",
@@ -3061,7 +4665,7 @@
       },
       "PatchSettingsBody": {
         "type": "object",
-        "description": "`PATCH .../settings` body: every field optional, only present fields\nare applied. `desiredState` is `running`|`stopped`; limit fields take\n`None` (default) or a value, mirroring the v1 limits contract.",
+        "description": "`PATCH .../settings` body: every field optional, only present fields\nare applied. `desiredState` is `running`|`stopped`; limit fields use an\nexplicit JSON `null` to reset to the platform default and a missing\nfield to leave the override alone, mirroring the v1 limits contract.",
         "properties": {
           "appRpm": {
             "type": [
@@ -3403,6 +5007,198 @@
               "null"
             ],
             "description": "`push` (default), `local`, `manual`, or `pull_request`."
+          }
+        }
+      },
+      "R2Buckets": {
+        "type": "object",
+        "description": "R2 bucket names bound in the deployed config.",
+        "required": [
+          "buckets"
+        ],
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "R2DeleteManyBody": {
+        "type": "object",
+        "description": "`POST .../data/r2/{bucket}/delete` body: up to 100 keys in one call.",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "R2File": {
+        "type": "object",
+        "required": [
+          "key",
+          "size",
+          "truncated"
+        ],
+        "properties": {
+          "contentType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UTF-8 body (up to the preview cap); None for binary objects."
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "R2Folder": {
+        "type": "object",
+        "required": [
+          "name",
+          "prefix"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string",
+            "description": "Key prefix of the folder, including its trailing `/`."
+          }
+        }
+      },
+      "R2Object": {
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "size",
+          "lastModified"
+        ],
+        "properties": {
+          "contentType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "etag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "lastModified": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "R2Preview": {
+        "type": "object",
+        "required": [
+          "appId",
+          "appSlug",
+          "bucket",
+          "prefix",
+          "folders",
+          "objects"
+        ],
+        "properties": {
+          "appId": {
+            "type": "string"
+          },
+          "appSlug": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/R2Folder"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Continuation token for the next page, `null` on the last one."
+          },
+          "objects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/R2Object"
+            }
+          },
+          "prefix": {
+            "type": "string",
+            "description": "The folder the page lists (decoded key prefix, `\"\"` at the root)."
+          }
+        }
+      },
+      "RawQueryResult": {
+        "type": "object",
+        "description": "One raw read statement's rows: the union of the row objects' keys in\nfirst-seen order, then every row's cells in that order (`None` = SQL\nNULL). `truncated` is true when the row or byte cap cut the tail, so a\ncapped page never passes as complete.",
+        "required": [
+          "columns",
+          "rows",
+          "truncated"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "truncated": {
+            "type": "boolean"
           }
         }
       },
@@ -3770,7 +5566,7 @@
       },
       "SettingsDomain": {
         "type": "object",
-        "description": "One custom domain as settings serve it: the claim state without the\nverification token (a credential that must never reach the browser).",
+        "description": "One custom domain as settings serve it: the claim state, plus the\nverification token on `pending` claims for grants that can manage\ndomains (the token proves this app's own claim; rival claims get a\ndifferent one). Verified rows and readers never carry it.",
         "required": [
           "hostname",
           "status"
@@ -3781,6 +5577,12 @@
           },
           "status": {
             "type": "string"
+          },
+          "verificationToken": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "verifiedAt": {
             "type": [
@@ -4473,6 +6275,28 @@
           "sha": {
             "type": "string",
             "description": "Full 40-char lowercase hex commit SHA to serve again."
+          }
+        }
+      },
+      "UploadResult": {
+        "type": "object",
+        "description": "One R2 upload outcome.",
+        "required": [
+          "ok",
+          "key",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "key": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
           }
         }
       },

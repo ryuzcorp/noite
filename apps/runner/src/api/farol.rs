@@ -1,6 +1,6 @@
 //! Public control-plane boundary. Runner grants never pass through the
 //! previous control worker, and the runner master key is not a bearer token.
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -21,8 +21,7 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_data, farol_mcp, farol_ops, farol_pairing, farol_projects, farol_replay,
-    farol_sandbox,
+    farol_data, farol_mcp, farol_ops, farol_pairing, farol_projects, farol_replay, farol_sandbox,
     farol_streams, farol_workflows,
 };
 
@@ -83,7 +82,12 @@ async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> R
 // Translate legacy service/extractor errors at the transport edge. Do not
 // return arbitrary SQL, object-store, build, or filesystem error chains.
 async fn response_policy(req: Request, next: Next) -> Response {
-    let mut res = match tokio::time::timeout(Duration::from_secs(15), next.run(req)).await {
+    // Client-wait budgets longer than the 15 s default for the data routes
+    // whose backends legitimately run longer (streaming R2 bodies, D1/R2
+    // mutations). The budget bounds the client's wait; spawned mutation
+    // tasks always run to completion and audit.
+    let budget = farol_data::route_budget(req.method(), req.uri().path());
+    let mut res = match tokio::time::timeout(budget, next.run(req)).await {
         Ok(res) if !res.status().is_client_error() && !res.status().is_server_error() => res,
         Ok(res)
             if res
@@ -218,10 +222,13 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_data::router())
         .merge(farol_pairing::authenticated_router())
         .route("/v2/mcp", post(farol_mcp::handle))
-        .route("/v2/openapi.json", get(openapi))
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
         .merge(farol_pairing::router())
         .merge(farol_replay::public_router())
+        // The OpenAPI document is static — the same bytes as the committed
+        // snapshot — so third-party clients fetch it before pairing. Still
+        // behind the origin allowlist and CORS below, just not the grant.
+        .route("/v2/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(response_policy))
         .layer(
@@ -294,6 +301,24 @@ mod tests {
                 .to_string(),
             ))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn openapi_document_needs_no_grant() {
+        // Third-party clients fetch the static contract before pairing: no
+        // bearer, still 200 with the document version.
+        let h = Harness::new().await;
+        let (status, body) = request(
+            &h,
+            Request::get("/v2/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["info"]["version"], "2");
+        assert!(body["paths"]["/v2/projects/{project_id}/data/d1"].is_object());
+        h.finish().await;
     }
 
     #[tokio::test]

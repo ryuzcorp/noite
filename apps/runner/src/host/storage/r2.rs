@@ -26,10 +26,17 @@ const R2_MAX_KEY_BYTES: usize = 1024;
 pub const R2_PAGE_LIMIT: usize = 100;
 /// One delete call carries at most this many keys (the UI's bulk cap).
 pub const R2_DELETE_LIMIT: usize = 100;
-/// Largest object the raw download serves, matching the UI's upload cap.
-const R2_RAW_CAP: i64 = 67_108_864;
+/// Largest object the raw download serves by default (the v2 data download
+/// serves up to the larger of this and the configured upload cap, so an
+/// uploaded object is always downloadable).
+pub const R2_RAW_CAP: i64 = 67_108_864;
 /// Largest body the text preview reads.
 const R2_PREVIEW_CAP: usize = 262_144;
+/// Largest object the text preview fetches at all: anything bigger reports
+/// its size with no body rather than loading megabytes to cut a 256 KiB
+/// prefix. (A racing rewrite between the size check and the fetch can still
+/// overshoot; the check closes the stored-object hole, not a live swap.)
+const R2_PREVIEW_FETCH_CAP: u64 = 1_048_576;
 const CELD_TIMEOUT: Duration = Duration::from_secs(120);
 const CELD_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -434,13 +441,20 @@ async fn r2_get_bytes(cfg: &Config, app: &App, bucket: &str, key: &str) -> anyho
     )
 }
 
-/// Download one object's bytes (capped) and the media type to re-serve it.
-pub async fn r2_raw(cfg: &Config, app: &App, bucket: &str, key: &str) -> anyhow::Result<R2Raw> {
+/// Download one object's bytes (refusing past `cap`) and the media type to
+/// re-serve it.
+pub async fn r2_raw(
+    cfg: &Config,
+    app: &App,
+    bucket: &str,
+    key: &str,
+    cap: i64,
+) -> anyhow::Result<R2Raw> {
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
     let head = r2_head(cfg, app, bucket, key).await?;
-    if head.size > R2_RAW_CAP as u64 {
+    if head.size > cap.max(0) as u64 {
         anyhow::bail!("object too large to download");
     }
     let bytes = r2_get_bytes(cfg, app, bucket, key).await?;
@@ -450,18 +464,37 @@ pub async fn r2_raw(cfg: &Config, app: &App, bucket: &str, key: &str) -> anyhow:
     })
 }
 
-/// Bounded text preview of one object (None when the body is not UTF-8).
+/// Whether the text preview fetches this object's body: only when the
+/// recorded size fits the fetch cap. Pure so the bound stays unit-testable
+/// without a store.
+fn preview_fetch(size: u64) -> bool {
+    size <= R2_PREVIEW_FETCH_CAP
+}
+
+/// Bounded text preview of one object (None when the body is not UTF-8, or
+/// when the object is bigger than the fetch cap — its size is still
+/// reported with `truncated` set).
 pub async fn r2_get(cfg: &Config, app: &App, bucket: &str, key: &str) -> anyhow::Result<R2File> {
     if !r2_key_ok(key) {
         anyhow::bail!("invalid key");
     }
     let head = r2_head(cfg, app, bucket, key).await?;
+    let size = i64::try_from(head.size).unwrap_or(i64::MAX);
+    if !preview_fetch(head.size) {
+        return Ok(R2File {
+            key: key.to_string(),
+            size,
+            truncated: true,
+            content_type: head.content_type,
+            text: None,
+        });
+    }
     let bytes = r2_get_bytes(cfg, app, bucket, key).await?;
     let truncated = bytes.len() > R2_PREVIEW_CAP;
     let preview = &bytes[..bytes.len().min(R2_PREVIEW_CAP)];
     Ok(R2File {
         key: key.to_string(),
-        size: i64::try_from(head.size).unwrap_or(i64::MAX),
+        size,
         truncated,
         content_type: head.content_type,
         text: String::from_utf8(preview.to_vec()).ok(),
@@ -548,6 +581,17 @@ mod tests {
             fleet_hold: None,
             auto_deploy: crate::models::AutoDeploy::Eligible,
         }
+    }
+
+    /// The text preview never fetches past its cap: big objects report
+    /// their size with no body instead of loading megabytes to cut a
+    /// 256 KiB prefix.
+    #[test]
+    fn preview_fetch_skips_oversized_objects() {
+        assert!(preview_fetch(0));
+        assert!(preview_fetch(R2_PREVIEW_FETCH_CAP));
+        assert!(!preview_fetch(R2_PREVIEW_FETCH_CAP + 1));
+        assert!(!preview_fetch(u64::MAX));
     }
 
     /// A fake `cello`: appends its argv to `invocations.log`, fails once
@@ -818,7 +862,7 @@ mod tests {
             br#"{"key":"logo.png","size":4,"http":{"contentType":"image/png"}}"#,
         );
         fake.write("body.bin", &[0x89, b'P', b'N', b'G']);
-        let raw = r2_raw(&fake.cfg(), &test_app(), "uploads", "logo.png")
+        let raw = r2_raw(&fake.cfg(), &test_app(), "uploads", "logo.png", R2_RAW_CAP)
             .await
             .unwrap();
         assert_eq!(raw.bytes, vec![0x89, b'P', b'N', b'G']);
@@ -832,7 +876,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let error = r2_raw(&fake.cfg(), &test_app(), "uploads", "huge.bin")
+        let error = r2_raw(&fake.cfg(), &test_app(), "uploads", "huge.bin", R2_RAW_CAP)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("object too large"));
@@ -856,7 +900,7 @@ mod tests {
             "{error:#}"
         );
         fake.fail_next_stdout(br#"{"error":"not_found","bucket":"uploads","key":"gone.txt"}"#);
-        let error = r2_raw(&fake.cfg(), &test_app(), "uploads", "gone.txt")
+        let error = r2_raw(&fake.cfg(), &test_app(), "uploads", "gone.txt", R2_RAW_CAP)
             .await
             .unwrap_err();
         assert!(

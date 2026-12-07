@@ -289,7 +289,11 @@ fn escape_like(needle: &str) -> String {
 
 /// Render a UI value for a column: JSON null → NULL, "" → the empty string;
 /// numbers for INTEGER/REAL-affinity columns stay bare so REAL precision is
-/// preserved, everything else is quote-escaped.
+/// preserved, everything else is quote-escaped. A numeric text must parse to
+/// a finite number: `inf`/`nan` (and overflows like `1e999`) would otherwise
+/// emit bare and SQLite would read them as column names. Plain integers keep
+/// their text (an INTEGER column, strict or not, must never see `5.0` for
+/// an input of `5`); other finite numbers are re-formatted canonically.
 fn literal(decltype: &str, value: Option<&str>) -> String {
     let Some(v) = value else {
         return "NULL".to_string();
@@ -299,8 +303,15 @@ fn literal(decltype: &str, value: Option<&str>) -> String {
         || upper.contains("REAL")
         || upper.contains("FLOA")
         || upper.contains("DOUB");
-    if numeric && v.parse::<f64>().is_ok() {
-        return v.to_string();
+    if numeric {
+        if let Ok(int) = v.parse::<i64>() {
+            return int.to_string();
+        }
+        if let Ok(float) = v.parse::<f64>() {
+            if float.is_finite() {
+                return format!("{float:?}");
+            }
+        }
     }
     if v.is_empty() {
         return "''".to_string();
@@ -1226,12 +1237,40 @@ pub fn fit_query_rows(
     (kept, false)
 }
 
+/// Wrap a leading `SELECT`/`VALUES` statement so the engine stops after
+/// `limit + 1` rows: Cello can otherwise return up to 100,000 rows (32 MiB)
+/// that the runner parses only to cut down to the page. The extra row is
+/// the truncation signal, never served. Anything else (`EXPLAIN`, a leading
+/// `WITH`, …) runs as-is behind the post-hoc caps. Pure so the wrapping
+/// stays unit-testable without a store.
+pub fn wrap_limited(sql: &str, limit: usize) -> Option<String> {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(tail) = rest.strip_prefix("--") {
+            let end = tail.find('\n').map(|i| i + 1).unwrap_or(tail.len());
+            rest = tail[end..].trim_start();
+        } else if let Some(tail) = rest.strip_prefix("/*") {
+            let end = tail.find("*/")?;
+            rest = tail[end + 2..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    match rest[..word_len].to_ascii_uppercase().as_str() {
+        "SELECT" | "VALUES" => Some(format!("SELECT * FROM ({sql}) LIMIT {}", limit + 1)),
+        _ => None,
+    }
+}
+
 /// Run one caller-validated SQL statement (`cello d1 execute --json`) and
-/// shape its rows like [`D1Rows`]. The statement is validated by the caller
-/// (the v2 data routes classify read-only vs mutating and gate on the grant
-/// scope first): this runs exactly what it is given, once, under Cello's own
-/// subprocess timeout. Rows past `max_rows` (clamped above) are cut with
-/// `truncated` set, as is any tail past [`RAW_QUERY_MAX_BYTES`].
+/// shape its rows like [`D1Rows`]. The statement is single-statement
+/// validated by the caller and gated on `project:data:write`: this runs
+/// exactly what it is given, once, under Cello's own subprocess timeout.
+/// Leading `SELECT`/`VALUES` statements are wrapped so the engine stops
+/// after `max_rows + 1` rows; anything else runs as-is. Rows past `max_rows`
+/// (clamped above) are cut with `truncated` set, as is any tail past
+/// [`RAW_QUERY_MAX_BYTES`].
 pub async fn d1_query_raw(
     cfg: &Config,
     app: &App,
@@ -1240,6 +1279,15 @@ pub async fn d1_query_raw(
     max_rows: usize,
 ) -> anyhow::Result<RawQueryResult> {
     let d1 = D1::connect(cfg, app, database_id).await?;
+    let limit = max_rows.clamp(1, RAW_QUERY_MAX_ROWS);
+    let exec_sql;
+    let sql = match wrap_limited(sql, limit) {
+        Some(wrapped) => {
+            exec_sql = wrapped;
+            exec_sql.as_str()
+        }
+        None => sql,
+    };
     let out = d1.exec(sql, true).await?;
     let parsed = parse_json_rows(&out);
     let mut columns: Vec<String> = Vec::new();
@@ -1250,7 +1298,6 @@ pub async fn d1_query_raw(
             }
         }
     }
-    let limit = max_rows.clamp(1, RAW_QUERY_MAX_ROWS);
     let truncated_rows = parsed.len() > limit;
     let rows: Vec<Vec<Option<String>>> = parsed
         .into_iter()
@@ -1314,6 +1361,46 @@ mod tests {
             op,
             value: value.to_string(),
         }
+    }
+
+    /// Plain selects run wrapped so the engine stops early; the extra row
+    /// is the truncation signal, never served.
+    #[test]
+    fn selects_wrap_with_limit_plus_one() {
+        assert_eq!(
+            wrap_limited("SELECT * FROM t", 10).as_deref(),
+            Some("SELECT * FROM (SELECT * FROM t) LIMIT 11")
+        );
+        assert_eq!(
+            wrap_limited("  -- comment\nVALUES (1), (2)", 100).as_deref(),
+            Some("SELECT * FROM (  -- comment\nVALUES (1), (2)) LIMIT 101")
+        );
+        // Anything else runs as-is behind the post-hoc caps.
+        assert_eq!(wrap_limited("EXPLAIN SELECT 1", 10), None);
+        assert_eq!(
+            wrap_limited("WITH x AS (SELECT 1) SELECT * FROM x", 10),
+            None
+        );
+        assert_eq!(wrap_limited("DELETE FROM t", 10), None);
+        assert_eq!(wrap_limited("", 10), None);
+    }
+
+    /// Only finite numbers stay bare: infinities and NaN would read as
+    /// column names. Plain integers keep their text; other finite numbers
+    /// are re-formatted canonically.
+    #[test]
+    fn non_finite_numbers_are_quoted() {
+        assert_eq!(literal("INTEGER", Some("5")), "5");
+        assert_eq!(literal("INTEGER", Some("-007")), "-7");
+        assert_eq!(literal("REAL", Some("1.50")), "1.5");
+        assert_eq!(literal("REAL", Some(".5")), "0.5");
+        assert_eq!(literal("DOUBLE", Some("1e3")), "1000.0");
+        assert_eq!(literal("INTEGER", Some("inf")), "'inf'");
+        assert_eq!(literal("REAL", Some("-Infinity")), "'-Infinity'");
+        assert_eq!(literal("REAL", Some("NaN")), "'NaN'");
+        assert_eq!(literal("REAL", Some("1e999")), "'1e999'");
+        assert_eq!(literal("TEXT", Some("inf")), "'inf'");
+        assert_eq!(literal("INTEGER", None), "NULL");
     }
 
     #[test]
@@ -1477,7 +1564,7 @@ mod tests {
         values.insert("id".to_string(), Some("42".to_string()));
         values.insert("age".to_string(), Some("1e+300".to_string()));
         let sql = build_update(&t, &values, &pk_key("42")).unwrap();
-        assert!(sql.contains("SET \"age\" = 1e+300, \"id\" = 42"), "{sql}");
+        assert!(sql.contains("SET \"age\" = 1e300, \"id\" = 42"), "{sql}");
     }
 
     #[test]

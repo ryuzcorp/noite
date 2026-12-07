@@ -251,7 +251,9 @@ pub async fn app_r2_raw(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> Response {
-    let raw = match service::storage::r2_raw(&state, &id, &bucket, &q.key).await {
+    let raw = match service::storage::r2_raw(&state, &id, &bucket, &q.key, storage::r2::R2_RAW_CAP)
+        .await
+    {
         Ok(raw) => raw,
         Err(e) => return e.into_response(),
     };

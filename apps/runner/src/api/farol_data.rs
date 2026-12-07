@@ -8,8 +8,10 @@
 //!
 //! Authorization (SPEC-V2 §4.2):
 //!
-//! - Reads need `project:data:read`, writes (`d1/write`, `d1/delete-rows`,
-//!   non-read-only `d1/query`, R2 put/delete) need `project:data:write`.
+//! - Reads need `project:data:read`; every mutation — curated D1 writes,
+//!   every raw `d1/query` statement (Cello has no per-statement engine
+//!   time limit, so there is no read-only raw path), R2 put/delete — needs
+//!   the corresponding `project:data:write` scope.
 //! - Scope is verified before any existence lookup: a grant that cannot
 //!   touch the address gets 403 whether or not the rows exist, so denials
 //!   are never a project oracle. A missing row (or a row owned by another
@@ -26,27 +28,36 @@
 //! - The backing store is the project's deployed storage (the same services
 //!   the `/v1` storage routes use — never `/v1` itself).
 //!
-//! Caps: row pages clamp to `1..=100`, raw queries to 100 rows plus a
-//! 256 KiB byte budget (`truncated` set when either cuts the tail), R2
-//! listings to `1..=100`, DO instance lists to 200, R2 uploads stream to a
-//! spool file under the configurable
-//! `RUNNER_FAROL_R2_UPLOAD_CAP` (100 MiB default) and are refused with 413
-//! past it. Raw-query statements run under Cello's own subprocess timeout.
+//! Caps: row pages clamp to `1..=100`, raw `SELECT`/`VALUES` run wrapped so
+//! the engine stops after the page plus one (anything else runs as-is),
+//! raw queries add a 100-row plus 256 KiB byte budget (`truncated` set when
+//! any cap cuts the tail), R2 listings to `1..=100`, DO probes to 200
+//! instances with bounded concurrency, R2 uploads stream to a spool file
+//! under the configurable `RUNNER_FAROL_R2_UPLOAD_CAP` (100 MiB default)
+//! and are refused with 413 past it, downloads serve up to the larger of
+//! the 64 MiB default and the upload cap. Address segments with surrounding
+//! whitespace are rejected, never trimmed. Backend failures are scrubbed
+//! to `data store unavailable` at this module's edge.
 //!
-//! Every mutation writes the §4.2 audit row (who, what, where, outcome —
-//! never secret values or application data) best-effort: a failed append
-//! never fails the mutation itself, it only logs.
+//! Every mutation runs with its audit lifecycle: `attempted` is recorded
+//! before the backend runs, `ok` / `failed` after — in a spawned task that
+//! always completes, even if the client-wait budget drops the handler
+//! mid-flight — and every gate refusal writes `denied`. Who, what, where,
+//! and a fixed-word outcome only: never secret values or application data,
+//! and a failed append never fails the operation itself.
 
 use axum::{
     body::Body,
     extract::{Extension, Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::time::Duration;
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
@@ -86,9 +97,9 @@ impl R2ListQuery {
     }
 }
 
-/// `POST .../data/d1/{database}/query` body: one SQL statement. Read-only
-/// statements (see [`classify_sql`]) run on `project:data:read`; anything
-/// else needs `project:data:write`.
+/// `POST .../data/d1/{database}/query` body: one SQL statement. Raw queries
+/// always need `project:data:write` (there is no per-statement engine time
+/// limit, so no read-only path) and are audited.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct D1QueryBody {
@@ -126,7 +137,8 @@ pub struct DoClasses {
 }
 
 /// Read-only DO inspection for one class: instance ids plus each handler's
-/// own `?read=1` preview. Capped — see [`DO_INSTANCE_CAP`].
+/// own `?read=1` preview. Capped before probing — see
+/// [`host_storage::durable::DO_PROBE_CAP`].
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DoInspect {
@@ -158,10 +170,146 @@ const R2_LIST_DEFAULT: u32 = 50;
 const R2_LIST_MAX: u32 = 100;
 /// Default raw-query page.
 const RAW_QUERY_DEFAULT_ROWS: u64 = 50;
-/// Hard cap: one DO inspection never carries more than this many instances.
-const DO_INSTANCE_CAP: usize = 200;
 /// Largest raw SQL text the query endpoint accepts.
 const MAX_SQL_CHARS: usize = 16_384;
+/// Client-wait budget for D1 mutations: above Cello's own 30 s subprocess
+/// cap, so a slow write answers instead of 504ing while it still commits.
+pub(crate) const D1_MUTATION_BUDGET: Duration = Duration::from_secs(45);
+/// Client-wait budget for one R2 multi-delete call.
+pub(crate) const R2_DELETE_BUDGET: Duration = Duration::from_secs(120);
+/// Client-wait budget for the default-capped streaming upload: a minute of
+/// headroom plus 1 s per MiB of the 100 MiB default cap (160 s). Computed
+/// from the default cap because the edge policy has no config: raising
+/// `RUNNER_FAROL_R2_UPLOAD_CAP` past this budget 504s the client while the
+/// spawned task still completes and audits.
+pub(crate) const UPLOAD_BUDGET: Duration = Duration::from_secs(60 + 100);
+/// Client-wait budget for a default-capped object download: a minute plus
+/// 1 s per MiB of the 64 MiB default download cap (124 s). Same caveat as
+/// [`UPLOAD_BUDGET`] when the cap is raised.
+pub(crate) const DOWNLOAD_BUDGET: Duration = Duration::from_secs(60 + 64);
+
+/// The `{code, message}` shape every data-route denial renders: the v2 edge
+/// policy passes JSON error bodies through untouched, so the 403 code below
+/// survives to the dashboard (unlike the generic status-mapped codes).
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DataError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Client-wait budget for one request: the 15 s edge default, except the
+/// routes whose backends legitimately run longer. Slow uploads, downloads,
+/// and mutations must not be cut at 15 s while their backend still runs.
+/// Pure so the mapping stays unit-testable.
+pub(crate) fn route_budget(method: &Method, path: &str) -> Duration {
+    const DEFAULT: Duration = Duration::from_secs(15);
+    let Some(rest) = path.strip_prefix("/v2/projects/") else {
+        return DEFAULT;
+    };
+    // `{project}/data/...`: path params never carry a raw `/`, so the
+    // suffix match below cannot be confused by a bucket or table name.
+    let Some((_, data)) = rest.split_once("/data/") else {
+        return DEFAULT;
+    };
+    if *method == Method::PUT && data.starts_with("r2/") && data.ends_with("/object") {
+        return UPLOAD_BUDGET;
+    }
+    if *method == Method::GET && data.starts_with("r2/") && data.ends_with("/object/raw") {
+        return DOWNLOAD_BUDGET;
+    }
+    if *method == Method::POST
+        && data.starts_with("d1/")
+        && (data.ends_with("/write") || data.ends_with("/delete-rows") || data.ends_with("/query"))
+    {
+        return D1_MUTATION_BUDGET;
+    }
+    if (*method == Method::DELETE && data.starts_with("r2/") && data.ends_with("/object"))
+        || (*method == Method::POST && data.starts_with("r2/") && data.ends_with("/delete"))
+    {
+        return R2_DELETE_BUDGET;
+    }
+    DEFAULT
+}
+
+/// A spool file that deletes itself on drop: any early return — a refused
+/// upload, a failed put, a dropped handler — removes the partial file, so
+/// slow uploads cannot fill the disk. The success path removes the file
+/// explicitly after the put; dropping the guard then is a harmless no-op.
+struct SpoolGuard {
+    path: std::path::PathBuf,
+}
+
+impl SpoolGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.path).ok();
+    }
+}
+
+/// An address segment (database, table, class, bucket, key, prefix, project,
+/// target) with no surrounding whitespace: padding is rejected, never
+/// silently trimmed, so `" a"` cannot act on `"a"`.
+fn segment<'a>(value: &'a str, what: &'static str) -> Result<&'a str, ApiError> {
+    if value.is_empty() || value != value.trim() {
+        return Err(ApiError::bad(format!("invalid {what}")));
+    }
+    Ok(value)
+}
+
+/// Scrub backend internals at the module boundary: datastore failures carry
+/// argv, buckets, and stderr, which must never reach the client. The chain
+/// is logged here; the body stays generic. Non-internal errors (bad input,
+/// missing rows, denials) already carry safe messages and pass through.
+fn scrub_error(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Internal(message) => {
+            tracing::warn!(message, "v2 data: backend failure (scrubbed from client)");
+            ApiError::internal("data store unavailable")
+        }
+        other => other,
+    }
+}
+
+/// Percent-encode one RFC 6266 `filename*` value: unreserved characters
+/// pass through, everything else (including `/` and non-ASCII) encodes.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `Content-Disposition` for a download: always `attachment`, an ASCII-only
+/// `filename` fallback plus the RFC 6266 `filename*` carrying the real
+/// name, so hostile objects download instead of executing in the dashboard
+/// origin whatever their bytes claim to be.
+fn content_disposition(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_control())
+        .collect::<String>()
+        .replace('"', "_");
+    let fallback = if fallback.is_empty() {
+        "object".to_string()
+    } else {
+        fallback
+    };
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encode(filename)
+    )
+}
 
 /// v2 route table for this module. The parent merges it into the combined
 /// `/v2` router under the scoped-grant middleware, which places [`Access`]
@@ -252,7 +400,7 @@ pub fn router() -> Router<AppState> {
         delete_many_handler
     ),
     components(schemas(
-        D1Databases,
+        DataError,
         R2Buckets,
         DoClasses,
         DoInspect,
@@ -292,77 +440,47 @@ struct ResolvedScope {
     target_id: Option<String>,
 }
 
-/// Whether a raw SQL statement may run on `data:read`: one leading
-/// `SELECT`, `VALUES`, or `EXPLAIN` with no statement separator. Everything
-/// else — including `WITH` (SQLite lets a CTE prefix a write), any
-/// `PRAGMA`, and anything the classifier does not recognize — needs
-/// `data:write`. Fail-closed: an empty or unreadable statement is rejected,
-/// never defaulted to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqlClass {
-    Read,
-    Write,
-}
-
-/// Classify one SQL text for the scope gate. Pure, so the read-only
-/// enforcement stays unit-testable without a store.
-fn classify_sql(sql: &str) -> Result<SqlClass, ApiError> {
+/// Whether one raw SQL text is a single runnable statement: nonempty,
+/// within the char cap, with no statement separator. There is no read-only
+/// path — Cello has no per-statement engine time limit, so every raw query
+/// needs `project:data:write`. Pure, so the validation stays unit-testable
+/// without a store.
+fn validate_sql(sql: &str) -> Result<(), ApiError> {
     if sql.len() > MAX_SQL_CHARS {
         return Err(ApiError::bad("sql exceeds the 16 KiB cap"));
     }
-    let mut rest = sql.trim_start();
-    if rest.is_empty() {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
         return Err(ApiError::bad("empty sql"));
     }
-    // Strip leading `--` line and `/* */` block comments before reading the
-    // first keyword. Safe to do here: `;` is rejected below, so no comment
-    // can hide a second statement from the gate.
-    loop {
-        if let Some(tail) = rest.strip_prefix("--") {
-            let end = tail.find('\n').map(|i| i + 1).unwrap_or(tail.len());
-            rest = tail[end..].trim_start();
-        } else if let Some(tail) = rest.strip_prefix("/*") {
-            let Some(end) = tail.find("*/") else {
-                return Err(ApiError::bad("unterminated comment"));
-            };
-            rest = tail[end + 2..].trim_start();
-        } else {
-            break;
-        }
-        if rest.is_empty() {
-            return Err(ApiError::bad("empty sql"));
-        }
-    }
-    if rest.contains(';') {
+    if trimmed.contains(';') {
         return Err(ApiError::bad("single statement only"));
     }
-    let word_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-    if word_len == 0 {
-        return Err(ApiError::bad(
-            "sql must start with SELECT, VALUES, or EXPLAIN",
-        ));
-    }
-    // `EXPLAIN <anything>` never executes, whatever follows it.
-    match rest[..word_len].to_ascii_uppercase().as_str() {
-        "SELECT" | "VALUES" | "EXPLAIN" => Ok(SqlClass::Read),
-        _ => Ok(SqlClass::Write),
-    }
+    Ok(())
 }
 
 /// Resolve the project row and pin the addressed target, gating on `scope`
 /// first: 403 before any existence lookup, so a grant that cannot touch the
 /// address learns nothing about which rows exist. A target id that is
-/// missing or owned by another project reads as 404.
+/// missing or owned by another project reads as 404. Every denial writes
+/// its `denied` audit row (best-effort, never masking the denial): denials
+/// name the attempted `action`, never secrets or app data.
 async fn resolve_scope(
     state: &AppState,
     access: &Access,
     project: &str,
     target: Option<&str>,
     scope: Scope,
+    action: &'static str,
 ) -> Result<ResolvedScope, ApiError> {
-    let project = project.trim();
-    let target = target.map(str::trim).filter(|t| !t.is_empty());
+    let project = segment(project, "project")?;
+    let target = match target {
+        None => None,
+        Some(t) if t.trim().is_empty() => None,
+        Some(t) => Some(segment(t, "target")?),
+    };
     if !access.allows(scope, Some(project), target) {
+        audit_data(&state.pool, access, action, project, target, "denied").await;
         return Err(ApiError::forbidden("grant does not allow this data scope"));
     }
     let app = match db::get_app(&state.pool, project).await {
@@ -377,6 +495,7 @@ async fn resolve_scope(
     // preview name. The target check runs after the scope gate and the
     // project lookup, so denials stay ordered 403 before 404.
     if matches!(access.resource, authority::Resource::Target { .. }) {
+        audit_data(&state.pool, access, action, project, target, "denied").await;
         return Err(ApiError::preview_data_shared());
     }
     let target_id = match target {
@@ -384,6 +503,7 @@ async fn resolve_scope(
         Some(id) => match deployment_target::get_target(&state.pool, id).await {
             Ok(Some(row)) if row.app_id == app.id => {
                 if row.kind != deployment_target::TargetKind::Production {
+                    audit_data(&state.pool, access, action, project, target, "denied").await;
                     return Err(ApiError::preview_data_shared());
                 }
                 Some(row.id)
@@ -402,9 +522,10 @@ fn datastore(e: sqlx::Error) -> ApiError {
     ApiError::internal("data store unavailable")
 }
 
-/// Best-effort mutation audit: a failure to append never fails the mutation
-/// itself (the store already committed), it only logs. Carries who, what,
-/// where, and a fixed-word outcome — never secret values or app data.
+/// Best-effort data audit: a failure to append never fails the operation
+/// itself, it only logs. Carries who, what, where, and a fixed-word outcome
+/// — never secret values or app data. Outcomes are `attempted` (before the
+/// backend runs), `ok` / `failed` (after), and `denied` (the gate refused).
 async fn audit_data(
     pool: &sqlx::SqlitePool,
     access: &Access,
@@ -428,6 +549,41 @@ async fn audit_data(
     }
 }
 
+/// Run a mutation plus its audit in a spawned task that always completes:
+/// `attempted` is recorded before the backend runs, `ok` / `failed` after —
+/// even if the handler is dropped (edge timeout) mid-flight, the task runs
+/// on and the audit row still lands. Returns the backend outcome to the
+/// handler, scrubbed of internals at the caller's edge.
+async fn run_mutation<T, F, Fut>(
+    state: &AppState,
+    access: &Access,
+    action: &'static str,
+    project: &str,
+    target_id: Option<&str>,
+    op: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ApiError>> + Send,
+{
+    audit_data(&state.pool, access, action, project, target_id, "attempted").await;
+    let pool = state.pool.clone();
+    let access = access.clone();
+    let project = project.to_string();
+    let target_id = target_id.map(str::to_string);
+    let task = tokio::spawn(async move {
+        let outcome = op().await;
+        let word = if outcome.is_ok() { "ok" } else { "failed" };
+        audit_data(&pool, &access, action, &project, target_id.as_deref(), word).await;
+        outcome
+    });
+    match task.await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(ApiError::internal("data mutation task failed")),
+    }
+}
+
 /// D1 database names bound in the project's deployed config. Needs
 /// `project:data:read` on the addressed target.
 pub async fn list_databases(
@@ -436,9 +592,18 @@ pub async fn list_databases(
     project: &str,
     target: Option<&str>,
 ) -> Result<D1Databases, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.d1.read",
+    )
+    .await?;
     let mut databases = svc::list(state, &resolved.app.id)
-        .await?
+        .await
+        .map_err(scrub_error)?
         .into_iter()
         .filter(|item| item.kind == "d1")
         .map(|item| item.name)
@@ -455,8 +620,19 @@ pub async fn d1_tables(
     target: Option<&str>,
     database: &str,
 ) -> Result<host_storage::d1::D1Tables, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
-    svc::d1_tables(state, &resolved.app.id, database.trim()).await
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.d1.read",
+    )
+    .await?;
+    let database = segment(database, "database")?;
+    svc::d1_tables(state, &resolved.app.id, database)
+        .await
+        .map_err(scrub_error)
 }
 
 /// One D1 table schema. Needs `project:data:read` on the addressed target.
@@ -468,8 +644,20 @@ pub async fn d1_schema(
     database: &str,
     table: &str,
 ) -> Result<host_storage::d1::D1TableSchemaRaw, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
-    svc::d1_schema(state, &resolved.app.id, database.trim(), table.trim()).await
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.d1.read",
+    )
+    .await?;
+    let database = segment(database, "database")?;
+    let table = segment(table, "table")?;
+    svc::d1_schema(state, &resolved.app.id, database, table)
+        .await
+        .map_err(scrub_error)
 }
 
 /// One page of D1 rows (clamped to `1..=100` rows). Needs `project:data:read`.
@@ -482,20 +670,33 @@ pub async fn d1_rows(
     table: &str,
     body: host_storage::d1::D1RowsBody,
 ) -> Result<host_storage::d1::D1Rows, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.d1.read",
+    )
+    .await?;
+    let database = segment(database, "database")?;
+    let table = segment(table, "table")?;
     let query = host_storage::d1::D1RowsQuery {
-        table: table.trim().to_string(),
+        table: table.to_string(),
         page: body.page,
         page_size: body.page_size.clamp(1, 100),
         sort: body.sort,
         filters: body.filters,
         search: body.search,
     };
-    svc::d1_rows(state, &resolved.app.id, database.trim(), &query).await
+    svc::d1_rows(state, &resolved.app.id, database, &query)
+        .await
+        .map_err(scrub_error)
 }
 
-/// One curated D1 write (insert/update/delete). Needs `project:data:write`,
-/// and writes the §4.2 audit row.
+/// One curated D1 write (insert/update/delete). Needs `project:data:write`;
+/// the `attempted`/`ok`/`failed` audit lifecycle always completes, even if
+/// the handler is dropped mid-flight.
 pub async fn d1_write_op(
     state: &AppState,
     access: &Access,
@@ -504,34 +705,50 @@ pub async fn d1_write_op(
     database: &str,
     body: host_storage::d1::D1WriteBody,
 ) -> Result<MutationResult, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataWrite).await?;
-    svc::d1_write(
+    let resolved = resolve_scope(
         state,
-        &resolved.app.id,
-        database.trim(),
-        body.op.as_str(),
-        body.table.trim(),
-        &body.values,
-        &body.key,
+        access,
+        project,
+        target,
+        Scope::ProjectDataWrite,
+        "data.d1.write",
     )
     .await?;
-    audit_data(
-        &state.pool,
+    let database = segment(database, "database")?.to_string();
+    let table = segment(&body.table, "table")?.to_string();
+    let op = body.op.as_str().to_string();
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    run_mutation(
+        state,
         access,
         "data.d1.write",
-        project.trim(),
+        &resolved.app.id,
         resolved.target_id.as_deref(),
-        "ok",
+        move || async move {
+            svc::d1_write(
+                &task_state,
+                &task_app.id,
+                &database,
+                &op,
+                &table,
+                &body.values,
+                &body.key,
+            )
+            .await
+            .map_err(scrub_error)?;
+            Ok(MutationResult {
+                ok: true,
+                deleted: 0,
+            })
+        },
     )
-    .await;
-    Ok(MutationResult {
-        ok: true,
-        deleted: 0,
-    })
+    .await
 }
 
-/// Delete 1..=100 D1 rows by key. Needs `project:data:write`, and writes
-/// the §4.2 audit row.
+/// Delete 1..=100 D1 rows by key. Needs `project:data:write`; the
+/// `attempted`/`ok`/`failed` audit lifecycle always completes, even if the
+/// handler is dropped mid-flight.
 pub async fn d1_delete_rows(
     state: &AppState,
     access: &Access,
@@ -540,30 +757,41 @@ pub async fn d1_delete_rows(
     database: &str,
     body: host_storage::d1::D1DeleteRowsBody,
 ) -> Result<MutationResult, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataWrite).await?;
-    let deleted = svc::d1_delete_rows(
+    let resolved = resolve_scope(
         state,
-        &resolved.app.id,
-        database.trim(),
-        body.table.trim(),
-        &body.keys,
+        access,
+        project,
+        target,
+        Scope::ProjectDataWrite,
+        "data.d1.delete_rows",
     )
     .await?;
-    audit_data(
-        &state.pool,
+    let database = segment(database, "database")?.to_string();
+    let table = segment(&body.table, "table")?.to_string();
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    run_mutation(
+        state,
         access,
         "data.d1.delete_rows",
-        project.trim(),
+        &resolved.app.id,
         resolved.target_id.as_deref(),
-        "ok",
+        move || async move {
+            let deleted =
+                svc::d1_delete_rows(&task_state, &task_app.id, &database, &table, &body.keys)
+                    .await
+                    .map_err(scrub_error)?;
+            Ok(MutationResult { ok: true, deleted })
+        },
     )
-    .await;
-    Ok(MutationResult { ok: true, deleted })
+    .await
 }
 
-/// Run one SQL statement: read-only statements need `project:data:read`,
-/// anything else needs `project:data:write` (and writes the §4.2 audit
-/// row). Single statement, row- and byte-capped. Shared by REST and MCP.
+/// Run one SQL statement. Always needs `project:data:write`: Cello has no
+/// per-statement engine time limit, so there is no read-only path (a
+/// recursive CTE behind `SELECT` would run unbounded on a read grant).
+/// Single statement, row- and byte-capped, with the `attempted`/`ok`/`failed`
+/// audit lifecycle. Shared by REST and MCP.
 pub async fn d1_query(
     state: &AppState,
     access: &Access,
@@ -573,31 +801,37 @@ pub async fn d1_query(
     sql: &str,
     max_rows: Option<u64>,
 ) -> Result<host_storage::d1::RawQueryResult, ApiError> {
-    let class = classify_sql(sql)?;
-    let scope = match class {
-        SqlClass::Read => Scope::ProjectDataRead,
-        SqlClass::Write => Scope::ProjectDataWrite,
-    };
-    let resolved = resolve_scope(state, access, project, target, scope).await?;
+    validate_sql(sql)?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataWrite,
+        "data.d1.query",
+    )
+    .await?;
+    let database = segment(database, "database")?.to_string();
+    let sql = sql.to_string();
     let limit = max_rows
         .unwrap_or(RAW_QUERY_DEFAULT_ROWS)
         .clamp(1, host_storage::RAW_QUERY_MAX_ROWS as u64) as usize;
-    let result =
-        host_storage::d1_query_raw(&state.config, &resolved.app, database.trim(), sql, limit)
-            .await
-            .map_err(svc::error)?;
-    if class == SqlClass::Write {
-        audit_data(
-            &state.pool,
-            access,
-            "data.d1.query",
-            project.trim(),
-            resolved.target_id.as_deref(),
-            "ok",
-        )
-        .await;
-    }
-    Ok(result)
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    run_mutation(
+        state,
+        access,
+        "data.d1.query",
+        &resolved.app.id,
+        resolved.target_id.as_deref(),
+        move || async move {
+            host_storage::d1_query_raw(&task_state.config, &task_app, &database, &sql, limit)
+                .await
+                .map_err(svc::error)
+                .map_err(scrub_error)
+        },
+    )
+    .await
 }
 
 /// Durable Object class names bound in the deployed config. Needs
@@ -608,9 +842,18 @@ pub async fn do_classes(
     project: &str,
     target: Option<&str>,
 ) -> Result<DoClasses, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.do.read",
+    )
+    .await?;
     let mut classes = svc::list(state, &resolved.app.id)
-        .await?
+        .await
+        .map_err(scrub_error)?
         .into_iter()
         .filter(|item| item.kind == "do")
         .map(|item| item.name)
@@ -619,9 +862,10 @@ pub async fn do_classes(
     Ok(DoClasses { classes })
 }
 
-/// Read-only Durable Object inspection: instance ids plus each handler's own
-/// preview, capped at [`DO_INSTANCE_CAP`] with `truncated` set past it.
-/// Needs `project:data:read`. There is no mutation surface.
+/// Durable Object inspection for one class: instance ids (capped before
+/// probing) plus each handler's own `?read=1` preview. The preview is a
+/// convention, not a guarantee — see the host docs. Needs `project:data:read`.
+/// There is no mutation surface.
 pub async fn do_inspect(
     state: &AppState,
     access: &Access,
@@ -629,14 +873,28 @@ pub async fn do_inspect(
     target: Option<&str>,
     class: &str,
 ) -> Result<DoInspect, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
-    let class = class.trim();
-    if class.is_empty() || class.starts_with('-') {
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.do.read",
+    )
+    .await?;
+    let class = segment(class, "class")?;
+    if class.starts_with('-') {
         return Err(ApiError::bad("invalid class"));
     }
-    let mut preview = svc::do_instances(state, &resolved.app.id, class).await?;
-    let truncated = preview.instances.len() > DO_INSTANCE_CAP;
-    preview.instances.truncate(DO_INSTANCE_CAP);
+    let (preview, truncated) = host_storage::do_instances(
+        &state.config,
+        &resolved.app,
+        class,
+        host_storage::durable::DO_PROBE_CAP,
+    )
+    .await
+    .map_err(svc::error)
+    .map_err(scrub_error)?;
     Ok(DoInspect {
         class_name: class.to_string(),
         instances: preview.instances,
@@ -651,9 +909,18 @@ pub async fn r2_buckets(
     project: &str,
     target: Option<&str>,
 ) -> Result<R2Buckets, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.r2.read",
+    )
+    .await?;
     let mut buckets = svc::list(state, &resolved.app.id)
-        .await?
+        .await
+        .map_err(scrub_error)?
         .into_iter()
         .filter(|item| item.kind == "r2")
         .map(|item| item.name)
@@ -674,12 +941,23 @@ pub async fn r2_objects(
     cursor: Option<&str>,
     limit: Option<u32>,
 ) -> Result<host_storage::r2::R2Preview, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
-    let bucket = bucket.trim();
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.r2.read",
+    )
+    .await?;
+    let bucket = segment(bucket, "bucket")?;
     if !r2_host::r2_bucket_ok(bucket) {
         return Err(ApiError::bad("invalid bucket"));
     }
-    let prefix = prefix.unwrap_or("").trim().to_string();
+    let prefix = match prefix.filter(|p| !p.trim().is_empty()) {
+        None => String::new(),
+        Some(p) => segment(p, "prefix")?.to_string(),
+    };
     if !r2_host::r2_prefix_ok(&prefix) {
         return Err(ApiError::bad("invalid prefix"));
     }
@@ -697,6 +975,7 @@ pub async fn r2_objects(
         page.effective_limit(),
     )
     .await
+    .map_err(scrub_error)
 }
 
 /// One R2 object's bounded text preview. Needs `project:data:read`.
@@ -708,27 +987,33 @@ pub async fn r2_object(
     bucket: &str,
     key: &str,
 ) -> Result<host_storage::r2::R2File, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataRead).await?;
-    let bucket = bucket.trim();
-    let key = key.trim();
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.r2.read",
+    )
+    .await?;
+    let bucket = segment(bucket, "bucket")?;
+    let key = segment(key, "key")?;
     if !r2_host::r2_bucket_ok(bucket) {
         return Err(ApiError::bad("invalid bucket"));
     }
     if !r2_host::r2_key_ok(key) {
         return Err(ApiError::bad("invalid key"));
     }
-    svc::r2_get(state, &resolved.app.id, bucket, key).await
+    svc::r2_get(state, &resolved.app.id, bucket, key)
+        .await
+        .map_err(scrub_error)
 }
 
-/// A filename safe for `Content-Disposition`: the last path segment with
-/// quotes and control characters stripped, never empty.
+/// The last path segment of a key with control characters stripped, never
+/// empty: the display name downloads render.
 fn safe_filename(key: &str) -> String {
     let base = key.rsplit('/').next().unwrap_or(key);
-    let clean: String = base
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .replace('"', "_");
+    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
     if clean.is_empty() {
         "object".to_string()
     } else {
@@ -736,9 +1021,12 @@ fn safe_filename(key: &str) -> String {
     }
 }
 
-/// Download one R2 object. Always `attachment` plus `nosniff`, so a hostile
-/// object opened from the dashboard origin downloads instead of executing
-/// in the dashboard's origin. Needs `project:data:read`.
+/// Download one R2 object. Always `attachment` with an RFC 6266 name pair,
+/// `nosniff`, and a sandboxed content policy, so a hostile object opened
+/// from the dashboard origin downloads instead of executing in the
+/// dashboard's origin. Serves up to the larger of the default download cap
+/// and the configured upload cap, so an uploaded object is always
+/// downloadable. Needs `project:data:read`.
 pub async fn r2_download(
     state: &AppState,
     access: &Access,
@@ -747,34 +1035,49 @@ pub async fn r2_download(
     bucket: &str,
     key: &str,
 ) -> Response {
-    let resolved = match resolve_scope(state, access, project, target, Scope::ProjectDataRead).await
+    let resolved = match resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataRead,
+        "data.r2.read",
+    )
+    .await
     {
         Ok(resolved) => resolved,
         Err(e) => return e.into_response(),
     };
-    let bucket = bucket.trim().to_string();
-    let key = key.trim().to_string();
-    if !r2_host::r2_bucket_ok(&bucket) {
+    let bucket = match segment(bucket, "bucket") {
+        Ok(bucket) => bucket,
+        Err(e) => return e.into_response(),
+    };
+    let key = match segment(key, "key") {
+        Ok(key) => key,
+        Err(e) => return e.into_response(),
+    };
+    if !r2_host::r2_bucket_ok(bucket) {
         return ApiError::bad("invalid bucket").into_response();
     }
-    if !r2_host::r2_key_ok(&key) {
+    if !r2_host::r2_key_ok(key) {
         return ApiError::bad("invalid key").into_response();
     }
-    let raw = match svc::r2_raw(state, &resolved.app.id, &bucket, &key).await {
+    let cap = (state.config.farol_r2_upload_cap as i64).max(host_storage::r2::R2_RAW_CAP);
+    let raw = match svc::r2_raw(state, &resolved.app.id, bucket, key, cap).await {
         Ok(raw) => raw,
-        Err(e) => return e.into_response(),
+        Err(e) => return scrub_error(e).into_response(),
     };
     let content_type = raw
         .content_type
         .filter(|v| header::HeaderValue::from_str(v).is_ok())
         .unwrap_or_else(|| "application/octet-stream".to_string());
-    let filename = safe_filename(&key);
-    let disposition = format!("attachment; filename=\"{filename}\"");
+    let filename = safe_filename(key);
     let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "sandbox")
         .header(header::CONTENT_LENGTH, raw.bytes.len());
     // `Response::builder` only fails on invalid header values, all of which
     // are sanitized above; the fallback keeps a failed build fail-closed.
@@ -836,7 +1139,10 @@ async fn spool_capped(body: Body, dest: &std::path::Path, cap: usize) -> Result<
 /// streaming limit — the v2 router's 64 KiB default never sees it, because
 /// the handler consumes the [`Body`] directly — then through `cello r2 put`
 /// exactly as a Worker's `env.BUCKET.put()` writes it. Needs
-/// `project:data:write`, and writes the §4.2 audit row.
+/// `project:data:write`. The `attempted`/`ok`/`failed` audit lifecycle
+/// always completes: the put, the spool cleanup, and the terminal audit
+/// row run in a spawned task, while the [`SpoolGuard`] removes a partial
+/// spool on any earlier return.
 #[allow(clippy::too_many_arguments)]
 pub async fn r2_upload(
     state: &AppState,
@@ -848,73 +1154,132 @@ pub async fn r2_upload(
     content_type: Option<&str>,
     body: Body,
 ) -> Response {
-    let resolved =
-        match resolve_scope(state, access, project, target, Scope::ProjectDataWrite).await {
-            Ok(resolved) => resolved,
-            Err(e) => return e.into_response(),
-        };
-    let bucket = bucket.trim().to_string();
-    let key = key.trim().to_string();
+    let resolved = match resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataWrite,
+        "data.r2.put",
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(e) => return e.into_response(),
+    };
+    let project = resolved.app.id.clone();
+    let target_id = resolved.target_id.clone();
+    let bucket = match segment(bucket, "bucket") {
+        Ok(bucket) => bucket.to_string(),
+        Err(e) => return e.into_response(),
+    };
+    let key = match segment(key, "key") {
+        Ok(key) => key.to_string(),
+        Err(e) => return e.into_response(),
+    };
     if !r2_host::r2_bucket_ok(&bucket) {
         return ApiError::bad("invalid bucket").into_response();
     }
     if !r2_host::r2_key_ok(&key) {
         return ApiError::bad("invalid key").into_response();
     }
-    if let Some(value) = content_type {
-        if !r2_host::r2_header_ok(value) {
+    let content_type = match content_type {
+        Some(value) if !r2_host::r2_header_ok(value) => {
             return ApiError::bad("invalid content type").into_response();
         }
-    }
-    let cap = state.config.farol_r2_upload_cap;
-    let dir = exec::work_root(&state.config).join("r2-upload");
-    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        return ApiError::internal(format!("{e:#}")).into_response();
-    }
-    let dest = dir.join(format!("{}-{}", resolved.app.slug, uuid::Uuid::new_v4()));
-    let bytes = match spool_capped(body, &dest, cap).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&dest).await;
-            return error.into_response();
-        }
+        value => value.map(str::to_string),
     };
-    let stored = host_storage::r2_put(
-        &state.config,
-        &resolved.app,
-        &bucket,
-        &key,
-        content_type,
-        &dest,
-    )
-    .await;
-    let _ = tokio::fs::remove_file(&dest).await;
-    match stored {
-        Ok(()) => {}
-        Err(e) => return svc::error(e).into_response(),
-    }
     audit_data(
         &state.pool,
         access,
         "data.r2.put",
-        project.trim(),
-        resolved.target_id.as_deref(),
-        "ok",
+        &project,
+        target_id.as_deref(),
+        "attempted",
     )
     .await;
-    (
-        StatusCode::OK,
-        Json(UploadResult {
-            ok: true,
-            key,
-            bytes,
-        }),
-    )
-        .into_response()
+    let cap = state.config.farol_r2_upload_cap;
+    let dir = exec::work_root(&state.config).join("r2-upload");
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        let message = format!("{e:#}");
+        tracing::warn!(message, "v2 data: spool dir unavailable");
+        audit_data(
+            &state.pool,
+            access,
+            "data.r2.put",
+            &project,
+            target_id.as_deref(),
+            "failed",
+        )
+        .await;
+        return ApiError::internal("data store unavailable").into_response();
+    }
+    let dest = dir.join(format!("{}-{}", resolved.app.slug, uuid::Uuid::new_v4()));
+    let _guard = SpoolGuard::new(dest.clone());
+    let bytes = match spool_capped(body, &dest, cap).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            audit_data(
+                &state.pool,
+                access,
+                "data.r2.put",
+                &project,
+                target_id.as_deref(),
+                "failed",
+            )
+            .await;
+            return error.into_response();
+        }
+    };
+    let pool = state.pool.clone();
+    let access = access.clone();
+    let state = state.clone();
+    let app = resolved.app.clone();
+    let task_key = key.clone();
+    let task = tokio::spawn(async move {
+        let stored = host_storage::r2_put(
+            &state.config,
+            &app,
+            &bucket,
+            &task_key,
+            content_type.as_deref(),
+            &dest,
+        )
+        .await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        let word = match &stored {
+            Ok(()) => "ok",
+            Err(_) => "failed",
+        };
+        audit_data(
+            &pool,
+            &access,
+            "data.r2.put",
+            &project,
+            target_id.as_deref(),
+            word,
+        )
+        .await;
+        stored.map_err(svc::error).map_err(scrub_error)
+    });
+    match task.await {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(UploadResult {
+                ok: true,
+                key,
+                bytes,
+            }),
+        )
+            .into_response(),
+        Ok(Err(e)) => e.into_response(),
+        Err(_) => ApiError::internal("data mutation task failed").into_response(),
+    }
 }
 
-/// Delete one R2 object. Needs `project:data:write`, and writes the §4.2
-/// audit row.
+/// Delete one R2 object. Needs `project:data:write`; the
+/// `attempted`/`ok`/`failed` audit lifecycle always completes, even if the
+/// handler is dropped mid-flight.
 pub async fn r2_delete(
     state: &AppState,
     access: &Access,
@@ -923,39 +1288,52 @@ pub async fn r2_delete(
     bucket: &str,
     key: &str,
 ) -> Result<MutationResult, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataWrite).await?;
-    let bucket = bucket.trim();
-    let key = key.trim();
-    if !r2_host::r2_bucket_ok(bucket) {
-        return Err(ApiError::bad("invalid bucket"));
-    }
-    if !r2_host::r2_key_ok(key) {
-        return Err(ApiError::bad("invalid key"));
-    }
-    let deleted = svc::r2_delete_many(
+    let resolved = resolve_scope(
         state,
-        &resolved.app.id,
-        bucket,
-        std::slice::from_ref(&key.to_string()),
+        access,
+        project,
+        target,
+        Scope::ProjectDataWrite,
+        "data.r2.delete",
     )
     .await?;
-    audit_data(
-        &state.pool,
+    let bucket = segment(bucket, "bucket")?.to_string();
+    let key = segment(key, "key")?.to_string();
+    if !r2_host::r2_bucket_ok(&bucket) {
+        return Err(ApiError::bad("invalid bucket"));
+    }
+    if !r2_host::r2_key_ok(&key) {
+        return Err(ApiError::bad("invalid key"));
+    }
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    run_mutation(
+        state,
         access,
         "data.r2.delete",
-        project.trim(),
+        &resolved.app.id,
         resolved.target_id.as_deref(),
-        "ok",
+        move || async move {
+            let deleted = svc::r2_delete_many(
+                &task_state,
+                &task_app.id,
+                &bucket,
+                std::slice::from_ref(&key),
+            )
+            .await
+            .map_err(scrub_error)?;
+            Ok(MutationResult {
+                ok: true,
+                deleted: deleted as u64,
+            })
+        },
     )
-    .await;
-    Ok(MutationResult {
-        ok: true,
-        deleted: deleted as u64,
-    })
+    .await
 }
 
-/// Delete up to 100 R2 objects in one call. Needs `project:data:write`, and
-/// writes the §4.2 audit row.
+/// Delete up to 100 R2 objects in one call. Needs `project:data:write`; the
+/// `attempted`/`ok`/`failed` audit lifecycle always completes, even if the
+/// handler is dropped mid-flight.
 pub async fn r2_delete_many(
     state: &AppState,
     access: &Access,
@@ -964,34 +1342,49 @@ pub async fn r2_delete_many(
     bucket: &str,
     keys: Vec<String>,
 ) -> Result<MutationResult, ApiError> {
-    let resolved = resolve_scope(state, access, project, target, Scope::ProjectDataWrite).await?;
-    let bucket = bucket.trim();
-    if !r2_host::r2_bucket_ok(bucket) {
+    let resolved = resolve_scope(
+        state,
+        access,
+        project,
+        target,
+        Scope::ProjectDataWrite,
+        "data.r2.delete",
+    )
+    .await?;
+    let bucket = segment(bucket, "bucket")?.to_string();
+    if !r2_host::r2_bucket_ok(&bucket) {
         return Err(ApiError::bad("invalid bucket"));
     }
     if keys.is_empty() || keys.len() > host_storage::r2::R2_DELETE_LIMIT {
         return Err(ApiError::bad("1 to 100 keys per call"));
     }
+    let mut clean = Vec::with_capacity(keys.len());
     for key in &keys {
-        if !r2_host::r2_key_ok(key.trim()) {
+        let key = segment(key, "key")?;
+        if !r2_host::r2_key_ok(key) {
             return Err(ApiError::bad("invalid key"));
         }
+        clean.push(key.to_string());
     }
-    let keys: Vec<String> = keys.into_iter().map(|k| k.trim().to_string()).collect();
-    let deleted = svc::r2_delete_many(state, &resolved.app.id, bucket, &keys).await?;
-    audit_data(
-        &state.pool,
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    run_mutation(
+        state,
         access,
         "data.r2.delete",
-        project.trim(),
+        &resolved.app.id,
         resolved.target_id.as_deref(),
-        "ok",
+        move || async move {
+            let deleted = svc::r2_delete_many(&task_state, &task_app.id, &bucket, &clean)
+                .await
+                .map_err(scrub_error)?;
+            Ok(MutationResult {
+                ok: true,
+                deleted: deleted as u64,
+            })
+        },
     )
-    .await;
-    Ok(MutationResult {
-        ok: true,
-        deleted: deleted as u64,
-    })
+    .await
 }
 
 /// MCP surface: the same [`d1_query`] the REST route serves, so HTTP and
@@ -1037,7 +1430,7 @@ pub(crate) mod mcp {
     get,
     path = "/v2/projects/{project_id}/data/d1",
     params(("project_id" = String, Path, description = "Project id"), TargetQuery),
-    responses((status = 200, description = "D1 databases bound in the deployed config", body = D1Databases)),
+    responses((status = 200, description = "D1 databases bound in the deployed config", body = D1Databases), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn list_databases_handler(
@@ -1059,7 +1452,7 @@ async fn list_databases_handler(
         ("database" = String, Path, description = "D1 database binding"),
         TargetQuery
     ),
-    responses((status = 200, description = "D1 tables with row counts", body = host_storage::d1::D1Tables)),
+    responses((status = 200, description = "D1 tables with row counts", body = host_storage::d1::D1Tables), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn list_tables_handler(
@@ -1088,7 +1481,7 @@ async fn list_tables_handler(
         ("table" = String, Path, description = "Table name"),
         TargetQuery
     ),
-    responses((status = 200, description = "One D1 table's schema", body = host_storage::d1::D1TableSchemaRaw)),
+    responses((status = 200, description = "One D1 table's schema", body = host_storage::d1::D1TableSchemaRaw), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn table_schema_handler(
@@ -1119,7 +1512,7 @@ async fn table_schema_handler(
         TargetQuery
     ),
     request_body = host_storage::d1::D1RowsBody,
-    responses((status = 200, description = "One page of D1 rows", body = host_storage::d1::D1Rows)),
+    responses((status = 200, description = "One page of D1 rows", body = host_storage::d1::D1Rows), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn table_rows_handler(
@@ -1151,7 +1544,7 @@ async fn table_rows_handler(
         TargetQuery
     ),
     request_body = host_storage::d1::D1WriteBody,
-    responses((status = 200, description = "Curated D1 write outcome", body = MutationResult)),
+    responses((status = 200, description = "Curated D1 write outcome", body = MutationResult), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn d1_write_handler(
@@ -1182,7 +1575,7 @@ async fn d1_write_handler(
         TargetQuery
     ),
     request_body = host_storage::d1::D1DeleteRowsBody,
-    responses((status = 200, description = "D1 delete-rows outcome", body = MutationResult)),
+    responses((status = 200, description = "D1 delete-rows outcome", body = MutationResult), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn d1_delete_rows_handler(
@@ -1213,7 +1606,7 @@ async fn d1_delete_rows_handler(
         TargetQuery
     ),
     request_body = D1QueryBody,
-    responses((status = 200, description = "One raw statement's capped rows", body = host_storage::d1::RawQueryResult)),
+    responses((status = 200, description = "One raw statement's capped rows", body = host_storage::d1::RawQueryResult), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn d1_query_handler(
@@ -1240,7 +1633,7 @@ async fn d1_query_handler(
     get,
     path = "/v2/projects/{project_id}/data/do",
     params(("project_id" = String, Path, description = "Project id"), TargetQuery),
-    responses((status = 200, description = "Durable Object classes bound in the deployed config", body = DoClasses)),
+    responses((status = 200, description = "Durable Object classes bound in the deployed config", body = DoClasses), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn list_classes_handler(
@@ -1262,7 +1655,7 @@ async fn list_classes_handler(
         ("class" = String, Path, description = "Durable Object class name"),
         TargetQuery
     ),
-    responses((status = 200, description = "Read-only Durable Object inspection", body = DoInspect)),
+    responses((status = 200, description = "Read-only Durable Object inspection", body = DoInspect), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn inspect_class_handler(
@@ -1286,7 +1679,7 @@ async fn inspect_class_handler(
     get,
     path = "/v2/projects/{project_id}/data/r2",
     params(("project_id" = String, Path, description = "Project id"), TargetQuery),
-    responses((status = 200, description = "R2 buckets bound in the deployed config", body = R2Buckets)),
+    responses((status = 200, description = "R2 buckets bound in the deployed config", body = R2Buckets), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn list_buckets_handler(
@@ -1309,7 +1702,7 @@ async fn list_buckets_handler(
         R2ListQuery,
         TargetQuery
     ),
-    responses((status = 200, description = "One R2 folder page", body = host_storage::r2::R2Preview)),
+    responses((status = 200, description = "One R2 folder page", body = host_storage::r2::R2Preview), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn list_objects_handler(
@@ -1349,7 +1742,7 @@ struct ObjectQuery {
         ("key" = String, Query, description = "Object key"),
         TargetQuery
     ),
-    responses((status = 200, description = "One R2 object's bounded text preview", body = host_storage::r2::R2File)),
+    responses((status = 200, description = "One R2 object's bounded text preview", body = host_storage::r2::R2File), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn get_object_handler(
@@ -1380,7 +1773,7 @@ async fn get_object_handler(
         ("key" = String, Query, description = "Object key"),
         TargetQuery
     ),
-    responses((status = 200, description = "Object bytes as an attachment download")),
+    responses((status = 200, description = "Object bytes as an attachment download"), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn download_handler(
@@ -1410,7 +1803,7 @@ async fn download_handler(
         ("key" = String, Query, description = "Object key"),
         TargetQuery
     ),
-    responses((status = 200, description = "R2 upload outcome", body = UploadResult)),
+    responses((status = 200, description = "R2 upload outcome", body = UploadResult), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn upload_handler(
@@ -1449,7 +1842,7 @@ async fn upload_handler(
         ("key" = String, Query, description = "Object key"),
         TargetQuery
     ),
-    responses((status = 200, description = "R2 delete outcome", body = MutationResult)),
+    responses((status = 200, description = "R2 delete outcome", body = MutationResult), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn delete_object_handler(
@@ -1480,7 +1873,7 @@ async fn delete_object_handler(
         TargetQuery
     ),
     request_body = R2DeleteManyBody,
-    responses((status = 200, description = "R2 multi-delete outcome", body = MutationResult)),
+    responses((status = 200, description = "R2 multi-delete outcome", body = MutationResult), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
 )]
 async fn delete_many_handler(
@@ -1507,7 +1900,6 @@ mod tests {
     use super::*;
     use crate::api::tests::Harness;
     use crate::authority::grants::{self, NewGrant};
-    use std::future::Future;
 
     /// A real grant minted in runner SQLite, authenticated back to an
     /// [`Access`] exactly as the bearer middleware resolves it.
@@ -1580,52 +1972,26 @@ mod tests {
     }
 
     #[test]
-    fn readonly_classifier_allows_plain_selects() {
+    fn single_statements_validate() {
+        // Any single statement validates: the gate is the data:write scope,
+        // not the text shape.
         for sql in [
             "SELECT * FROM orders",
             "  select id from t where x = 1",
-            "VALUES (1, 'a'), (2, 'b')",
-            "EXPLAIN QUERY PLAN SELECT * FROM t",
-            "EXPLAIN DELETE FROM t",
-            "-- a leading comment\nSELECT 1",
-            "/* block */ SELECT 1",
-        ] {
-            assert_eq!(classify_sql(sql).unwrap(), SqlClass::Read, "{sql}");
-        }
-    }
-
-    #[test]
-    fn readonly_classifier_is_fail_closed() {
-        // Writes, pragmas, and anything unrecognized need data:write.
-        for sql in [
-            "INSERT INTO t VALUES (1)",
-            "UPDATE t SET a = 1",
-            "DELETE FROM t",
-            "WITH x AS (SELECT 1) SELECT * FROM x",
             "WITH x AS (SELECT 1) DELETE FROM t",
             "PRAGMA table_info(t)",
-            "CREATE TABLE t (a)",
-            "DROP TABLE t",
-            "VACUUM",
-            "ATTACH 'f.db' AS aux",
-            "TABLE t",
-        ] {
-            assert_eq!(classify_sql(sql).unwrap(), SqlClass::Write, "{sql}");
-        }
-        // Stacked statements, empty input, and unterminated comments are
-        // rejected outright — never defaulted to either class.
-        for sql in [
+            "EXPLAIN DELETE FROM t",
             "(SELECT 1)",
-            "SELECT 1; SELECT 2",
-            "SELECT 'a;b'",
-            "",
-            "   ",
-            "-- only a comment",
-            "/* unterminated",
+            "-- a leading comment\nSELECT 1",
         ] {
-            assert!(classify_sql(sql).is_err(), "{sql:?}");
+            assert!(validate_sql(sql).is_ok(), "{sql}");
         }
-        assert!(classify_sql(&"SELECT 1 ".repeat(4096)).is_err());
+        // Stacked statements, empty input, and over-long text are rejected
+        // outright.
+        for sql in ["SELECT 1; SELECT 2", "SELECT 'a;b'", "", "   "] {
+            assert!(validate_sql(sql).is_err(), "{sql:?}");
+        }
+        assert!(validate_sql(&"SELECT 1 ".repeat(4096)).is_err());
     }
 
     #[test]
@@ -1653,6 +2019,78 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn dropped_spool_guard_removes_the_partial_file() {
+        let dir =
+            std::env::temp_dir().join(format!("noite-farol-data-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dest = dir.join("partial.bin");
+        std::fs::write(&dest, b"partial").expect("spool");
+        drop(SpoolGuard::new(dest.clone()));
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn route_budgets_cover_slow_backends() {
+        use axum::http::Method;
+        // Slow bodies and mutations get budgets above the 15 s default …
+        assert_eq!(
+            route_budget(&Method::PUT, "/v2/projects/p/data/r2/b/object"),
+            UPLOAD_BUDGET
+        );
+        assert!(UPLOAD_BUDGET.as_secs() > 15);
+        assert_eq!(
+            route_budget(&Method::GET, "/v2/projects/p/data/r2/b/object/raw"),
+            DOWNLOAD_BUDGET
+        );
+        assert!(DOWNLOAD_BUDGET.as_secs() > 15);
+        assert_eq!(
+            route_budget(&Method::POST, "/v2/projects/p/data/d1/db/write"),
+            D1_MUTATION_BUDGET
+        );
+        assert_eq!(
+            route_budget(&Method::POST, "/v2/projects/p/data/d1/db/delete-rows"),
+            D1_MUTATION_BUDGET
+        );
+        assert_eq!(
+            route_budget(&Method::POST, "/v2/projects/p/data/d1/db/query"),
+            D1_MUTATION_BUDGET
+        );
+        assert_eq!(
+            route_budget(&Method::DELETE, "/v2/projects/p/data/r2/b/object"),
+            R2_DELETE_BUDGET
+        );
+        assert_eq!(
+            route_budget(&Method::POST, "/v2/projects/p/data/r2/b/delete"),
+            R2_DELETE_BUDGET
+        );
+        // … everything else keeps the 15 s edge default.
+        assert_eq!(
+            route_budget(&Method::GET, "/v2/projects/p/data/d1"),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            route_budget(&Method::POST, "/v2/mcp"),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            route_budget(&Method::GET, "/v2/projects/p/data/r2/b/object"),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn download_disposition_is_rfc_6266() {
+        let header = content_disposition("laporan Q1 ✓.pdf");
+        assert!(header.starts_with("attachment; "), "{header}");
+        assert!(
+            header.contains("filename*=UTF-8''laporan%20Q1%20%E2%9C%93.pdf"),
+            "{header}"
+        );
+        assert!(!header.contains('✓'), "{header}");
+    }
+
     fn tokio_test_block_on<F>(future: F) -> F::Output
     where
         F: Future,
@@ -1667,10 +2105,12 @@ mod tests {
     #[test]
     fn download_filename_is_header_safe() {
         assert_eq!(safe_filename("a/b/c.png"), "c.png");
-        assert_eq!(safe_filename("evil\".txt"), "evil_.txt");
         assert_eq!(safe_filename(""), "object");
         assert_eq!(safe_filename("/"), "object");
         assert_eq!(safe_filename("a\x00b"), "ab");
+        // Quotes and non-ASCII survive here — the RFC 6266 pair in
+        // the disposition header carries them safely.
+        assert_eq!(safe_filename("evil\".txt"), "evil\".txt");
     }
 
     #[test]
@@ -1703,9 +2143,16 @@ mod tests {
         let state = &harness.state;
         // The production default resolves without a target pin; the explicit
         // production row resolves pinned to it.
-        let resolved = resolve_scope(state, &access, &app.id, None, Scope::ProjectDataRead)
-            .await
-            .expect("project grant resolves production");
+        let resolved = resolve_scope(
+            state,
+            &access,
+            &app.id,
+            None,
+            Scope::ProjectDataRead,
+            "data.d1.read",
+        )
+        .await
+        .expect("project grant resolves production");
         assert_eq!(resolved.app.id, app.id);
         assert_eq!(resolved.target_id, None);
         let resolved = resolve_scope(
@@ -1714,6 +2161,7 @@ mod tests {
             &app.id,
             Some(production.as_str()),
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await
         .expect("explicit production row resolves");
@@ -1726,12 +2174,21 @@ mod tests {
             &app.id,
             Some(preview.as_str()),
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
         // A sibling project is outside this grant's resource: 403, never a
         // scope oracle and never the sibling's data.
-        let missing = resolve_scope(state, &access, &other.id, None, Scope::ProjectDataRead).await;
+        let missing = resolve_scope(
+            state,
+            &access,
+            &other.id,
+            None,
+            Scope::ProjectDataRead,
+            "data.d1.read",
+        )
+        .await;
         assert!(matches!(missing, Err(ApiError::Forbidden(_))));
         // A target id owned by the sibling project reads as 404 too.
         let other_target =
@@ -1744,6 +2201,7 @@ mod tests {
             &app.id,
             Some(other_target.id.as_str()),
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(cross, Err(ApiError::NotFound(_))));
@@ -1771,6 +2229,7 @@ mod tests {
             &app.id,
             Some(preview.as_str()),
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
@@ -1781,6 +2240,7 @@ mod tests {
             &app.id,
             Some(preview.as_str()),
             Scope::ProjectDataWrite,
+            "data.d1.query",
         )
         .await;
         assert!(matches!(denied, Err(ApiError::PreviewDataShared)));
@@ -1788,8 +2248,15 @@ mod tests {
         // sharing check: a target grant names neither, so the scope gate
         // fires first with a plain 403.
         for target in [None, Some(production.as_str())] {
-            let denied =
-                resolve_scope(state, &access, &app.id, target, Scope::ProjectDataRead).await;
+            let denied = resolve_scope(
+                state,
+                &access,
+                &app.id,
+                target,
+                Scope::ProjectDataRead,
+                "data.d1.read",
+            )
+            .await;
             assert!(matches!(denied, Err(ApiError::Forbidden(_))));
         }
         // … and naming another project is 403, not a scope oracle.
@@ -1799,6 +2266,7 @@ mod tests {
             "someone-else",
             Some(preview.as_str()),
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
@@ -1821,6 +2289,7 @@ mod tests {
             &app.id,
             None,
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
@@ -1831,6 +2300,7 @@ mod tests {
             "missing-project",
             None,
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
@@ -1848,6 +2318,7 @@ mod tests {
             "missing-project",
             None,
             Scope::ProjectDataRead,
+            "data.d1.read",
         )
         .await;
         assert!(matches!(missing, Err(ApiError::NotFound(_))));
@@ -1855,7 +2326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_statements_need_data_write() {
+    async fn raw_queries_need_data_write() {
         let (harness, app, _production, _preview) = harness_with_targets().await;
         let reader = grant_access(
             &harness.state.pool,
@@ -1865,19 +2336,14 @@ mod tests {
             },
         )
         .await;
-        // A mutating statement with only data:read is refused before any
-        // backend is touched (no cello in tests — the gate must fire first).
-        let denied = d1_query(
-            &harness.state,
-            &reader,
-            &app.id,
-            None,
-            "DB",
-            "DELETE FROM orders",
-            None,
-        )
-        .await;
-        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        // Every raw statement — even a plain SELECT — needs data:write:
+        // Cello has no per-statement engine time limit, so a read-only
+        // grant must never reach the executor. Refused before any backend
+        // is touched (no cello in tests — the gate must fire first).
+        for sql in ["SELECT * FROM orders", "DELETE FROM orders"] {
+            let denied = d1_query(&harness.state, &reader, &app.id, None, "DB", sql, None).await;
+            assert!(matches!(denied, Err(ApiError::Forbidden(_))), "{sql}");
+        }
         harness.finish().await;
     }
 
@@ -1916,6 +2382,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mutation_audit_writes_attempted_then_terminal() {
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let access = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // A succeeding mutation records attempted then ok …
+        let ok: Result<u64, ApiError> = run_mutation(
+            &harness.state,
+            &access,
+            "data.d1.write",
+            &app.id,
+            None,
+            || async { Ok(7u64) },
+        )
+        .await;
+        assert_eq!(ok.unwrap(), 7);
+        // … and a failing backend records attempted then failed.
+        let failed: Result<u64, ApiError> = run_mutation(
+            &harness.state,
+            &access,
+            "data.d1.write",
+            &app.id,
+            None,
+            || async { Err::<u64, ApiError>(ApiError::internal("boom")) },
+        )
+        .await;
+        assert!(matches!(failed, Err(ApiError::Internal(_))));
+        let outcomes: Vec<String> =
+            sqlx::query_scalar("SELECT outcome FROM audit_log WHERE grant_id = ? ORDER BY rowid")
+                .bind(&access.grant_id)
+                .fetch_all(&harness.state.pool)
+                .await
+                .expect("audit rows");
+        assert_eq!(outcomes, vec!["attempted", "ok", "attempted", "failed"]);
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn denied_scopes_write_denied_rows() {
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let denied = resolve_scope(
+            &harness.state,
+            &reader,
+            &app.id,
+            None,
+            Scope::ProjectDataRead,
+            "data.d1.read",
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT action, outcome FROM audit_log WHERE grant_id = ?")
+                .bind(&reader.grant_id)
+                .fetch_all(&harness.state.pool)
+                .await
+                .expect("audit rows");
+        assert_eq!(
+            rows,
+            vec![("data.d1.read".to_string(), "denied".to_string())]
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn padded_keys_are_rejected_not_trimmed() {
+        let (harness, app, _production, _preview) = harness_with_targets().await;
+        let access = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // Leading/trailing whitespace is a 400 here, never a silent
+        // normalization onto another key — and no backend is touched.
+        for key in [" a", "a ", " a "] {
+            let denied = r2_delete(&harness.state, &access, &app.id, None, "files", key).await;
+            assert!(matches!(denied, Err(ApiError::BadRequest(_))), "{key:?}");
+        }
+        harness.finish().await;
+    }
+
+    #[tokio::test]
     async fn mcp_query_shares_the_scope_gate() {
         let (harness, app, _production, _preview) = harness_with_targets().await;
         let reader = grant_access(
@@ -1949,15 +2512,15 @@ mod tests {
         let (harness, app, _production, preview) = harness_with_targets().await;
         let access = grant_access(
             &harness.state.pool,
-            &[Scope::ProjectDataRead],
+            &[Scope::ProjectDataWrite],
             authority::Resource::Target {
                 project_id: app.id.clone(),
                 target_id: preview.clone(),
             },
         )
         .await;
-        // A read-only statement on a target grant is still refused: the
-        // bytes it would read are production's.
+        // A statement on a target grant is still refused: the bytes it
+        // would touch are production's.
         let denied = mcp::d1_query(
             &harness.state,
             &access,
