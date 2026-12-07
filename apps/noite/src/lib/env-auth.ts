@@ -62,13 +62,20 @@ export const MAX_SLUG_PREFIX = 48;
 /** The slug as it appears in a flat preview hostname: lowercase alphanumerics
  * with runs of anything else as one `-`, no leading/trailing `-`, `preview`
  * when nothing survives. Mirrors `slug_prefix` in
- * `apps/runner/src/host/preview_auth.rs`. */
+ * `apps/runner/src/host/preview_auth.rs`: the test is ASCII-only (no `i`
+ * flag — Unicode lookalikes such as Kelvin K or `ſ` are separators, exactly
+ * as the runner's `is_ascii_alphanumeric` treats them) and the lowercase
+ * folds ASCII A-Z only, so the two stay byte-identical.
+ */
 export const previewSlugPrefix = (slug: string): string => {
   let out = "";
 
   for (const char of slug) {
-    if (/[a-z0-9]/iu.test(char)) {
-      out += char.toLowerCase();
+    if (/^[a-zA-Z0-9]$/u.test(char)) {
+      out +=
+        char >= "A" && char <= "Z"
+          ? String.fromCodePoint((char.codePointAt(0) ?? 0) + 32)
+          : char;
     } else if (out !== "" && !out.endsWith("-")) {
       out += "-";
     }

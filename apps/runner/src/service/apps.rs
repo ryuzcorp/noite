@@ -3013,8 +3013,29 @@ mod tests {
                         entered.notify_one();
                         release.notified().await;
                     }
+                    let request_line = buf
+                        .split(|byte| *byte == b'\n')
+                        .next()
+                        .and_then(|line| std::str::from_utf8(line).ok())
+                        .unwrap_or("");
+                    // A `?versions` page is an empty `ListVersionsResult`
+                    // (the shared stub convention in `testutil`): answering
+                    // the key listing here would fail the verified wipe's
+                    // parse and strand the delete behind a store that never
+                    // had versions at all.
+                    let versions = crate::testutil::stub_query_has_versions(request_line);
                     let object = is_object_op(&buf).unwrap_or(false);
-                    let (status, body) = if object && is_read(&buf) {
+                    let (status, body) = if versions {
+                        (
+                            "200 OK",
+                            concat!(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                                "<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                                "<Name>noite</Name><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>",
+                                "</ListVersionsResult>"
+                            ),
+                        )
+                    } else if object && is_read(&buf) {
                         (
                             "404 Not Found",
                             concat!(

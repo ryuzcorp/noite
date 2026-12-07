@@ -22,6 +22,7 @@ import { previewBase } from "../../lib/preview-host";
 import {
   runnerEnvironmentGrant,
   runnerEnvironmentsList,
+  runnerPreviewHostShadowed,
 } from "../../lib/runner";
 import { getSessionOrNull } from "../../lib/server/session.server";
 import type { RouteHandler } from "../config";
@@ -80,8 +81,11 @@ const forwardedPort = (host: string): string => {
  * host implies: the legacy two-level host and the flat single-label host.
  * The base follows the page onto a `CONTROL_EXTRA_HOSTS` entry, and the dev
  * port is kept on a localhost base. Never read from `return`: the flat hash
- * comes from the runner's own environment row. */
-const envHostsFor = async (
+ * comes from the runner's own environment row. A flat host shadowed by a
+ * tenant (asked of the runner, fail closed) comes back as the legacy host,
+ * so the `return` selector below can only ever pick a host the preview owns.
+ */
+export const envHostsFor = async (
   url: URL,
   forwarded: string,
   env: KitEnv,
@@ -100,14 +104,27 @@ const envHostsFor = async (
   const port = localhost ? forwardedPort(forwarded) || url.port : "";
   const legacyHost = environmentHost(label, slug, base, port);
 
-  const flatHost = flatPreviewHost(
+  const computedFlat = flatPreviewHost(
     slug,
     await previewHash8(appId, gitRef),
     base,
     port
   );
 
-  return { flatHost, legacyHost, localhost };
+  // A flat host the edge serves to a tenant (an app slug host or a verified
+  // custom domain) is not the preview's: bouncing a grant there would hand
+  // the token to a tenant-owned host. The runner owns the rule (the same
+  // `flat_host_shadowed` the resolvers use); any failure to ask reads as
+  // shadowed, and the visitor keeps the legacy host either way.
+  const shadowed = await runnerPreviewHostShadowed(computedFlat).catch(
+    () => true
+  );
+
+  return {
+    flatHost: shadowed ? legacyHost : computedFlat,
+    legacyHost,
+    localhost,
+  };
 };
 
 /** A signed-out viewer goes back to this exact hand-off after signing in. */

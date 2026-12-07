@@ -304,6 +304,28 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
+#[derive(serde::Deserialize)]
+pub struct ShadowQuery {
+    pub host: String,
+}
+
+/// `GET /v1/preview-host-shadowed?host=`: whether the host is taken by a
+/// tenant slug host or a verified custom domain (the same
+/// `flat_host_shadowed` rule the edge and the resolvers use). The control UI
+/// asks before bouncing a browser at a flat preview host, so a grant token
+/// never lands on a tenant-owned host. Bearer-gated, unlike preview-auth
+/// (this names no environment, but it is control-plane only). A database
+/// error is a 500 — the caller treats any failure as shadowed (fail closed).
+pub async fn preview_host_shadowed(
+    State(state): State<AppState>,
+    Query(q): Query<ShadowQuery>,
+) -> Result<axum::Json<serde_json::Value>, crate::api_error::ApiError> {
+    let shadowed = flat_host_shadowed(&state.pool, &state.config.tenant_bases(), &q.host)
+        .await
+        .map_err(|e| crate::api_error::ApiError::internal(e.to_string()))?;
+    Ok(axum::Json(serde_json::json!({ "shadowed": shadowed })))
+}
+
 /// Public preview-auth routes. Mounted **outside** the bearer middleware
 /// (same posture as the GitHub webhook): it authenticates with the caller's
 /// grant token, and a browser following the gate redirect carries no bearer.

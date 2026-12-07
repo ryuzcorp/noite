@@ -219,6 +219,10 @@ pub fn router_with_github(
         )
         .route("/v1/apps/{id}/env", get(api::list_env).post(api::set_env))
         .route("/v1/apps/{id}/env/{name}", delete(api::delete_env))
+        .route(
+            "/v1/preview-host-shadowed",
+            get(host::preview_auth::preview_host_shadowed),
+        )
         .route("/v1/git/{slug}/info/refs", get(host::git_http::info_refs))
         .route(
             "/v1/git/{slug}/git-upload-pack",

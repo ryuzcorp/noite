@@ -349,10 +349,13 @@ pub async fn create_preview(
                 &source_ref,
                 &base,
             );
-            let taken =
-                crate::host::preview_auth::flat_host_shadowed(&state.pool, &state.config.tenant_bases(), &flat)
-                    .await
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            let taken = crate::host::preview_auth::flat_host_shadowed(
+                &state.pool,
+                &state.config.tenant_bases(),
+                &flat,
+            )
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
             if taken {
                 return Err(ApiError::conflict(format!(
                     "preview hostname {flat} is taken by an existing site (app slug or custom domain); rename the app or remove the domain first"
@@ -895,6 +898,36 @@ mod tests {
         assert!(
             matches!(denied, Err(ApiError::Conflict(_))),
             "a new preview still hits the cap: {denied:?}"
+        );
+        harness.finish().await;
+    }
+
+    /// A flat hostname taken by a tenant slug host refuses the preview: the
+    /// edge would serve the tenant there, so the row must never exist (a
+    /// grant bounce at the tenant-owned host would leak the token). The
+    /// shadowing row below is a pre-reservation legacy (`db::create_app`
+    /// takes any slug; the service layer refuses the shape for new apps).
+    #[tokio::test]
+    async fn create_refuses_a_shadowed_flat_host() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("shadow-victim").await;
+        let bases = harness.state.config.tenant_bases();
+        let base = bases.first().cloned().expect("tenant base");
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            &app.slug,
+            &app.id,
+            "refs/heads/feat",
+            &base,
+        );
+        let label = flat
+            .strip_suffix(&format!(".{base}"))
+            .expect("flat host hangs under the base");
+        harness.seed_app(label).await;
+        let denied =
+            create_preview(&harness.state, &project_access(&app.id), &app.id, "feat").await;
+        assert!(
+            matches!(denied, Err(ApiError::Conflict(_))),
+            "a tenant-owned flat host refuses the preview: {denied:?}"
         );
         harness.finish().await;
     }

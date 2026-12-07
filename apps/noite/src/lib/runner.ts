@@ -1222,6 +1222,24 @@ export const runnerEnvironmentGrant = (
     }
   );
 
+/** Whether the runner's edge serves `host` to a tenant (an app slug host or
+ * a verified custom domain) instead of the preview that computed it — the
+ * same `flat_host_shadowed` rule the resolvers use. The `/api/env-auth`
+ * route asks before bouncing a browser at a flat preview host, so a grant
+ * token never lands on a tenant-owned host. Throws on transport failure;
+ * callers fail closed (a host the runner cannot clear keeps the legacy
+ * host).
+ */
+export const runnerPreviewHostShadowed = async (
+  host: string
+): Promise<boolean> => {
+  const answer = await runnerFetch<{ shadowed: boolean }>(
+    `/v1/preview-host-shadowed${query({ host })}`
+  );
+
+  return answer.shadowed;
+};
+
 // RunnerMetric/Span/Device/Path/Ref/Event/UserProps/Insight are generated
 // from the models::App*Stat rows, models::AppEvent, AppUserProps and
 // AppInsight.

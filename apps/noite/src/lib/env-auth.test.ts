@@ -94,6 +94,15 @@ describe("previewSlugPrefix", () => {
     expect(previewSlugPrefix("--a--b--")).toBe("a-b");
   });
 
+  test("is ASCII-exact like the runner's is_ascii_alphanumeric", () => {
+    // Kelvin sign and long s fold under /i but are separators to the
+    // runner: they must not survive into the flat hostname.
+    expect(previewSlugPrefix("\u212A")).toBe("preview");
+    expect(previewSlugPrefix("ſ")).toBe("preview");
+    expect(previewSlugPrefix("caf\u00E9")).toBe("caf");
+    expect(previewSlugPrefix("ABC")).toBe("abc");
+  });
+
   test("falls back to preview when nothing survives", () => {
     expect(previewSlugPrefix("---")).toBe("preview");
     expect(previewSlugPrefix("")).toBe("preview");

@@ -51,7 +51,7 @@ pub async fn spawn_s3_stub() -> String {
 /// Whether the request line carries a `?versions` (ListObjectVersions)
 /// operation: test stubs answer it with an empty `ListVersionsResult`, like
 /// a store with no versions under the prefix — never with a key listing.
-fn stub_query_has_versions(request_line: &str) -> bool {
+pub(crate) fn stub_query_has_versions(request_line: &str) -> bool {
     let Some(query) = request_line
         .split_whitespace()
         .nth(1)
@@ -256,9 +256,9 @@ pub async fn spawn_stateful_s3_stub() -> (
                     .unwrap_or(request.len());
                 let body = text.get(body_start..).unwrap_or("").to_string();
                 let is_list = query_param(query, "list-type").as_deref() == Some("2");
-                let is_versions = query.split('&').any(|pair| {
-                    pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versions"
-                });
+                let is_versions = query
+                    .split('&')
+                    .any(|pair| pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versions");
                 let (status, body) = if is_versions {
                     (
                         "200 OK",
@@ -509,7 +509,8 @@ pub async fn spawn_versioned_s3_stub() -> (
                                  <IsLatest>true</IsLatest></DeleteMarker>"
                             ));
                         }
-                        for (key, version_id) in past.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                        for (key, version_id) in past.iter().filter(|(k, _)| k.starts_with(&prefix))
+                        {
                             contents.push_str(&format!(
                                 "<Version><Key>{key}</Key><VersionId>{version_id}</VersionId>\
                                  <IsLatest>false</IsLatest></Version>"

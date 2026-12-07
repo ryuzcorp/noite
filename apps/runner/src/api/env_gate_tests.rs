@@ -16,6 +16,9 @@ use tower::ServiceExt as _;
 
 use crate::api::tests::Harness;
 use crate::host::env_gate;
+use crate::host::preview_auth::{
+    flat_host_shadowed, flat_preview_hostname, resolve_environment_route,
+};
 use crate::models::{App, Environment, EnvironmentKind};
 use crate::AppState;
 
@@ -514,5 +517,78 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
         bounce(&flat, &foreign).await.status(),
         StatusCode::NOT_FOUND
     );
+    harness.finish().await;
+}
+
+/// A flat host taken by a tenant slug host (a pre-reservation legacy row of
+/// the flat shape) belongs to the tenant everywhere: the resolver skips it
+/// and preview-auth refuses the bounce, so a grant token never lands on a
+/// tenant-owned host. The legacy two-level host keeps resolving.
+#[tokio::test]
+async fn shadowed_flat_host_resolves_nowhere_and_bounces_nowhere() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("shadowed").await;
+    let env = seed_environment(&harness, &app, "feat-x").await;
+    let state = &harness.state;
+    let bases = state.config.tenant_bases();
+    let base = bases.first().cloned().expect("tenant base");
+    let flat = flat_preview_hostname(&app.slug, &app.id, "refs/heads/feat-x", &base);
+    let label = flat
+        .strip_suffix(&format!(".{base}"))
+        .expect("flat host hangs under the base");
+    // Before the collision the flat host resolves to the environment.
+    assert!(
+        resolve_environment_route(&state.pool, &bases, &flat)
+            .await
+            .is_some(),
+        "unshadowed flat host resolves"
+    );
+    harness.seed_app(label).await;
+    assert!(
+        flat_host_shadowed(&state.pool, &bases, &flat)
+            .await
+            .expect("shadow read"),
+        "tenant slug of the flat shape shadows the host"
+    );
+    // The bearer endpoint reports the same rule to the control UI.
+    let (status, body) = harness
+        .rest(
+            "GET",
+            &format!("/v1/preview-host-shadowed?host={flat}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "shadowed": true }));
+    // The resolver hands the host to the tenant: no environment route.
+    assert!(
+        resolve_environment_route(&state.pool, &bases, &flat)
+            .await
+            .is_none(),
+        "shadowed flat host resolves nowhere"
+    );
+    // The legacy host is unaffected (two labels can never be a slug host).
+    let legacy = format!("feat-x.{}.{base}", app.slug);
+    assert!(
+        resolve_environment_route(&state.pool, &bases, &legacy)
+            .await
+            .is_some(),
+        "legacy host keeps resolving"
+    );
+    // A valid grant for the environment bounces nowhere on the lost host.
+    let token = env_gate::mint_grant(&state.config, &env.id, "user-1");
+    let uri = format!("/v2/preview-auth?host={flat}&token={token}&ret=%2Fdash");
+    let resp = harness
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("preview-auth");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     harness.finish().await;
 }

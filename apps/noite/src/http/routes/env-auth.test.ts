@@ -63,6 +63,13 @@ const ENVIRONMENTS_ROUTE = /^\/v1\/apps\/(?<id>[^/]+)\/environments$/u;
 const GRANT_ROUTE =
   /^\/v1\/apps\/(?<id>[^/]+)\/environments\/(?<env>[^/]+)\/grant$/u;
 
+const SHADOW_ROUTE = /^\/v1\/preview-host-shadowed$/u;
+
+/** The shadow check's answer for the next call: `false` clears the flat
+ * host (existing tests keep their flat redirect), `true` shadows it, and
+ * `"fail"` drops the call so the route fails closed to the legacy host. */
+let shadowAnswer: boolean | "fail" = false;
+
 const answer = (method: string, path: string): unknown => {
   if (method === "GET" && APP_ROUTE.test(path)) {
     return APP;
@@ -70,6 +77,10 @@ const answer = (method: string, path: string): unknown => {
 
   if (method === "GET" && ENVIRONMENTS_ROUTE.test(path)) {
     return [ENVIRONMENT];
+  }
+
+  if (method === "GET" && SHADOW_ROUTE.test(path)) {
+    return shadowAnswer === "fail" ? null : { shadowed: shadowAnswer };
   }
 
   if (method === "POST" && GRANT_ROUTE.test(path)) {
@@ -142,6 +153,7 @@ beforeEach(() => {
   );
   calls = [];
   sessionUser = null;
+  shadowAnswer = false;
   db.raw.run(`DELETE FROM app_collaborator`);
   db.raw.run(`DELETE FROM "user"`);
   db.raw.run(`INSERT INTO "user" (id, name, email) VALUES (?, ?, ?)`, [
@@ -262,6 +274,7 @@ describe("GET /api/env-auth", () => {
     expect(calls.map((one) => one.path)).toEqual([
       "/v1/apps/app-1",
       "/v1/apps/app-1/environments",
+      "/v1/preview-host-shadowed",
       "/v1/apps/app-1/environments/env-1/grant",
     ]);
     expect(
@@ -303,6 +316,49 @@ describe("GET /api/env-auth", () => {
     expect(response.status).toBe(302);
     expect(response.headers.get("location")).toBe(
       `http://${flat}/__noite/auth?token=tok&return=%2Ffiles%2Fa.ts%3Fline%3D3`
+    );
+  });
+
+  test("falls back to the legacy host when the flat host is shadowed", async () => {
+    signIn("u-view");
+    await grantCollaborator(APP.id, "u-view", "view");
+    shadowAnswer = true;
+
+    const flat = "app-one-p-2624a5c0.noite.localhost:9080";
+    const flatReturn = encodeURIComponent(`http://${flat}/files/a.ts?line=3`);
+
+    const response = await call(`?env=env-1&app=app-1&return=${flatReturn}`, {
+      "x-forwarded-host": "noite.localhost:9080",
+    });
+
+    // The flat host belongs to a tenant, so the grant goes to the legacy
+    // host the preview still owns — never to the tenant-owned flat host.
+    // The `return` named the lost flat host, so its path is dropped too
+    // (the selector only trusts a path on a host the preview still owns).
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(
+      "http://feat-x.app-one.noite.localhost:9080/__noite/auth?token=tok&return=%2F"
+    );
+  });
+
+  test("fails closed to the legacy host when the shadow check fails", async () => {
+    signIn("u-view");
+    await grantCollaborator(APP.id, "u-view", "view");
+    shadowAnswer = "fail";
+
+    const flat = "app-one-p-2624a5c0.noite.localhost:9080";
+    const flatReturn = encodeURIComponent(`http://${flat}/files/a.ts?line=3`);
+
+    const response = await call(`?env=env-1&app=app-1&return=${flatReturn}`, {
+      "x-forwarded-host": "noite.localhost:9080",
+    });
+
+    // The runner could not clear the flat host, so the route refuses to
+    // bounce a grant there and keeps the legacy host instead (with the
+    // same untrusted-host path drop as the shadowed case).
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(
+      "http://feat-x.app-one.noite.localhost:9080/__noite/auth?token=tok&return=%2F"
     );
   });
 
