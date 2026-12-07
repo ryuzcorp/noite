@@ -774,6 +774,21 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
             assets["run_worker_first"] = worker_first.clone();
         }
     }
+    // The stock platform enforces redirect/header/fallback rules in front of
+    // a worker-first worker (dispatch); here the asset layer is that front.
+    // It narrows to the CLI's own API/internal list: API, auth and `__void`
+    // calls still reach the worker first, asset hits serve directly, and
+    // anything the asset layer misses falls through to the worker (SSR
+    // included).
+    // `true` stays: a worker-only static deploy enforces its own compiled
+    // entry rules. But `["/**"]` (or absent) with rules would route every
+    // request past the files above, so it narrows (see comment above).
+    let narrow = has_edge_rules(manifest)
+        && effective_worker_first(manifest).as_bool() != Some(true)
+        && is_worker_first(&effective_worker_first(manifest));
+    if narrow {
+        assets["run_worker_first"] = serde_json::json!(["/api", "/api/*", "/__void", "/__void/*"]);
+    }
     config.insert("assets".into(), assets);
     if !d1.is_empty() {
         config.insert("d1_databases".into(), Value::Array(d1));
@@ -823,15 +838,15 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
 }
 
 /// Staged `_redirects`/`_headers` files for the asset directory, or `None`
-/// when the worker serves every rule itself.
+/// when the manifest carries no rule.
 ///
-/// Under worker-first (`run_worker_first` absent, `true`, or holding
-/// `"/**"`) the uploaded worker is authoritative — the stock build compiles
-/// the rules into it — so no file is emitted. Under a narrower list the
-/// worker never sees asset-path requests, and the rules that would have
-/// fired there ship as files instead (the same `_redirects`/`_headers` the
-/// stock CLI generates for static deploys; Cello honours both, first match
-/// wins for redirects). Anything Cello cannot express is refused here,
+/// The uploaded worker bundle does not enforce these rules (the stock CLI
+/// leaves them in the manifest for the platform dispatch), so whenever rules
+/// exist they ship as files — the same `_redirects`/`_headers` the stock CLI
+/// generates for static deploys; Cello honours both, first match wins for
+/// redirects — and `cello_config` narrows a worker-first `run_worker_first`
+/// so asset-path requests actually reach them. Anything Cello cannot express
+/// is refused here,
 /// naming the rule: a host-scoped redirect/rewrite (Cello `_redirects`
 /// sources take no absolute URL), a pattern Cello cannot compile (`:name*`
 /// catch-alls, a second `*`, a `:9x`-style placeholder Cello would read as
@@ -946,9 +961,23 @@ fn routing_entries(list: Option<&Value>) -> Vec<(Option<String>, String, String,
     out
 }
 
+/// Whether the manifest carries any rule the asset layer may need to
+/// serve (worker-first apps rely on the platform for these: the uploaded
+/// worker bundle does not enforce them).
+pub fn has_edge_rules(manifest: &Value) -> bool {
+    ["redirectRules", "headerRules", "fallbackRules"]
+        .iter()
+        .any(|key| {
+            manifest
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        })
+}
+
 pub fn edge_files(validated: &Validated) -> Result<Option<EdgeFiles>, Refusal> {
     let manifest = &validated.manifest;
-    if is_worker_first(&effective_worker_first(manifest)) {
+    if !has_edge_rules(manifest) {
         return Ok(None);
     }
     let mut redirects = String::new();
@@ -965,7 +994,7 @@ pub fn edge_files(validated: &Validated) -> Result<Option<EdgeFiles>, Refusal> {
         check_pattern(&source, owner)?;
         if host.is_some() {
             return Err(Refusal::Malformed(format!(
-                "{owner} rule for {source:?} is host-scoped and the app narrows run_worker_first: Cello `_redirects` sources take no absolute URL, so this rule has nowhere to run"
+                "{owner} rule for {source:?} is host-scoped: Cello `_redirects` sources take no absolute URL, and the uploaded worker does not enforce host rules, so this rule has nowhere to run"
             )));
         }
         redirects.push_str(&format!("{source} {destination} {status}\n"));
@@ -1355,8 +1384,8 @@ mod tests {
         assert_eq!(assets.get("html_handling"), Some(&Value::from("none")));
         assert_eq!(
             assets.get("run_worker_first"),
-            Some(&json!(["/**"])),
-            "every request still reaches the worker that serves the rules"
+            Some(&json!(["/api", "/api/*", "/__void", "/__void/*"])),
+            "worker-first narrows so asset-path requests reach the emitted files"
         );
     }
 
@@ -1390,7 +1419,8 @@ mod tests {
     }
 
     #[test]
-    fn worker_first_emits_no_files() {
+    fn files_emit_whenever_rules_exist() {
+        // No rules: nothing to serve, even worker-first.
         for asset_config in [
             json!({}),
             json!({"run_worker_first": true}),
@@ -1400,14 +1430,34 @@ mod tests {
                 validate_manifest(&json!({"version": 7, "assetConfig": asset_config})).unwrap();
             assert!(edge_files(&validated).unwrap().is_none());
         }
-        // ...but a hostile host-scoped redirect still passes: the worker
-        // evaluates hosts itself.
+        // Rules under `["/**"]`: files emit AND the config narrows so
+        // asset-path requests reach them (the worker bundle itself does
+        // not enforce them — proven against the stock 1.13.1 build).
         let validated = validate_manifest(&json!({
             "version": 7,
-            "redirectRules": [{"source": "/o", "destination": "/n", "status": 302, "host": "www.example.com"}],
+            "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
         }))
         .unwrap();
-        assert!(edge_files(&validated).unwrap().is_none());
+        let files = edge_files(&validated).unwrap().expect("files emitted");
+        assert_eq!(files.redirects.as_deref(), Some("/old /new 308\n"));
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(
+            config.get("assets").and_then(|a| a.get("run_worker_first")),
+            Some(&json!(["/api", "/api/*", "/__void", "/__void/*"]))
+        );
+        // `true` (worker-only static entry) keeps the worker authoritative.
+        let validated = validate_manifest(&json!({
+            "version": 7,
+            "assetConfig": {"run_worker_first": true},
+            "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
+        }))
+        .unwrap();
+        assert!(edge_files(&validated).unwrap().is_some());
+        let config = cello_config("my-app", &validated, "index.js");
+        assert_eq!(
+            config.get("assets").and_then(|a| a.get("run_worker_first")),
+            Some(&json!(true))
+        );
     }
 
     #[test]

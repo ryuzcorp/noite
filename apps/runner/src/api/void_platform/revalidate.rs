@@ -97,8 +97,15 @@ fn isr_key_matches_paths(key: &str, wanted: &std::collections::HashSet<String>) 
 /// One `cello kv` invocation against the app's fleet bucket. The env carries
 /// the store credentials plus the fleet's operator token exactly like the
 /// deploy plane's own invocations.
-async fn cello_kv(state: &AppState, bucket: &str, args: &[&str]) -> anyhow::Result<String> {
-    let env_owned = s3::cello_cli_env(&state.config, bucket);
+async fn cello_kv(
+    state: &AppState,
+    app: &crate::models::App,
+    args: &[&str],
+) -> anyhow::Result<String> {
+    // Same scope key as the deploy plane (`app:{id}`): the fleet operator
+    // token the runner cached at deploy time authenticates the KV calls.
+    let scope = crate::host::credentials::Scope::app(app).key();
+    let env_owned = s3::cello_cli_env(&state.config, &scope);
     let env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let full: Vec<&str> = std::iter::once(state.config.cello_bin.as_str())
         .chain(args.iter().copied())
@@ -119,13 +126,14 @@ async fn cello_kv(state: &AppState, bucket: &str, args: &[&str]) -> anyhow::Resu
 /// before deleting anything.
 async fn list_keys(
     state: &AppState,
+    app: &crate::models::App,
     bucket: &str,
     namespace: &str,
     prefix: &str,
 ) -> anyhow::Result<Vec<String>> {
     let stdout = cello_kv(
         state,
-        bucket,
+        app,
         &[
             "kv",
             "list",
@@ -166,6 +174,7 @@ async fn list_keys(
 /// (`cello kv bulk delete` reads an array of key names).
 async fn delete_keys(
     state: &AppState,
+    app: &crate::models::App,
     bucket: &str,
     namespace: &str,
     keys: &[String],
@@ -183,7 +192,7 @@ async fn delete_keys(
             .ok_or_else(|| anyhow::anyhow!("keys path is not UTF-8"))?;
         cello_kv(
             state,
-            bucket,
+            app,
             &[
                 "kv",
                 "bulk",
@@ -259,7 +268,7 @@ pub async fn revalidate_handler(
     // Phase one: list everything matched, bounded, before deleting a key.
     let mut matched: Vec<String> = Vec::new();
     for prefix in &prefixes {
-        match list_keys(&state, &bucket, namespace, prefix).await {
+        match list_keys(&state, &app, &bucket, namespace, prefix).await {
             Ok(keys) => {
                 if let Some(wanted) = &wanted {
                     matched.extend(
@@ -287,7 +296,7 @@ pub async fn revalidate_handler(
             format!("too many cached keys (over {MAX_PURGE_KEYS}); refusing to half-purge"),
         );
     }
-    match delete_keys(&state, &bucket, namespace, &matched).await {
+    match delete_keys(&state, &app, &bucket, namespace, &matched).await {
         Ok(()) => {
             let purged = matched.len();
             tracing::info!(project = %app.id, purged, "void revalidate purged ISR keys");
