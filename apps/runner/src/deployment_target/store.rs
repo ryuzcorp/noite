@@ -917,6 +917,21 @@ pub async fn resume_target(pool: &SqlitePool, target_id: &str) -> sqlx::Result<b
     .rows_affected();
     Ok(updated == 1)
 }
+/// Delete one target and its attempts. Preview teardown only: the caller
+/// owns the ordering (fleet/env teardown first, row delete last) and the
+/// auth. Returns whether a target row was removed; attempts cascade.
+pub async fn delete_target(pool: &SqlitePool, target_id: &str) -> sqlx::Result<bool> {
+    sqlx::query("DELETE FROM target_deployment WHERE target_id = ?")
+        .bind(target_id)
+        .execute(pool)
+        .await?;
+    let removed = sqlx::query("DELETE FROM deployment_target WHERE id = ?")
+        .bind(target_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(removed == 1)
+}
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::{api_error::ApiError, authority::Access, replay_scenario::service as replay, AppState};
 
 use super::farol_projects::PageRequest;
-use super::{farol_data, farol_ops, farol_projects, farol_sandbox};
+use super::{farol_data, farol_ops, farol_previews, farol_projects, farol_sandbox};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,6 +103,19 @@ struct EnvSetArgs {
     #[serde(default)]
     target_id: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePreviewArgs {
+    project_id: String,
+    source_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewArgs {
+    project_id: String,
+    target_id: String,
+}
 
 fn tools() -> Value {
     let project = json!({
@@ -138,6 +151,21 @@ fn tools() -> Value {
             "additionalProperties": false} },
         { "name": "project_sync_status", "description": "Read the GitHub observe loop status and the production target pointers.",
           "inputSchema": project, "annotations": {"readOnlyHint": true} },
+        { "name": "list_previews", "description": "List a project's preview targets with status. Needs project:read.",
+          "inputSchema": project, "annotations": {"readOnlyHint": true} },
+        { "name": "create_preview", "description": "Get-or-create the unified preview target for a branch (sourceRef like refs/heads/feat) and queue a deploy of its current tip. Needs project:preview.",
+          "inputSchema": {"type": "object", "required": ["projectId", "sourceRef"],
+            "properties": {"projectId": {"type": "string"}, "sourceRef": {"type": "string"}},
+            "additionalProperties": false} },
+        { "name": "delete_preview", "description": "Tear a preview target down (fleet, envs/ storage, target row). Needs project:preview on the project or the target.",
+          "inputSchema": {"type": "object", "required": ["projectId", "targetId"],
+            "properties": {"projectId": {"type": "string"}, "targetId": {"type": "string"}},
+            "additionalProperties": false} },
+        { "name": "get_preview_url", "description": "Read one preview target's flat hostnames. Needs project:read or project:preview.",
+          "inputSchema": {"type": "object", "required": ["projectId", "targetId"],
+            "properties": {"projectId": {"type": "string"}, "targetId": {"type": "string"}},
+            "additionalProperties": false},
+          "annotations": {"readOnlyHint": true} },
         { "name": "replay_run", "description": "Queue a Replay comparison of two pinned SHAs under one scenario.",
           "inputSchema": {"type": "object", "required": ["projectId", "baseSha", "headSha", "scenario"],
             "properties": {"projectId": {"type": "string"}, "baseSha": {"type": "string"}, "headSha": {"type": "string"},
@@ -317,6 +345,38 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId");
             };
             call_result(farol_projects::project_sync_status(state, access, &args.project_id).await)
+        }
+        "list_previews" => {
+            let Ok(args) = serde_json::from_value::<SyncStatusArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId");
+            };
+            call_result(farol_previews::list_previews(state, access, &args.project_id).await)
+        }
+        "create_preview" => {
+            let Ok(args) = serde_json::from_value::<CreatePreviewArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and sourceRef");
+            };
+            call_result(
+                farol_previews::create_preview(state, access, &args.project_id, &args.source_ref)
+                    .await,
+            )
+        }
+        "delete_preview" => {
+            let Ok(args) = serde_json::from_value::<PreviewArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and targetId");
+            };
+            call_result(
+                farol_previews::delete_preview(state, access, &args.project_id, &args.target_id)
+                    .await,
+            )
+        }
+        "get_preview_url" => {
+            let Ok(args) = serde_json::from_value::<PreviewArgs>(arguments) else {
+                return rpc_error(id, -32602, "Expected projectId and targetId");
+            };
+            call_result(
+                farol_previews::get_preview(state, access, &args.project_id, &args.target_id).await,
+            )
         }
         "replay_run" => {
             let Ok(body) = serde_json::from_value::<replay::StartRunBody>(arguments) else {

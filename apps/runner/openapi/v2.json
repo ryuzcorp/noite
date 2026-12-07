@@ -72,6 +72,18 @@
         ],
         "type": "object"
       },
+      "CreatePreviewBody": {
+        "description": "POST body: the branch to preview, as `refs/heads/<branch>` or a bare\nbranch name (`main` for `refs/heads/main`).",
+        "properties": {
+          "sourceRef": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sourceRef"
+        ],
+        "type": "object"
+      },
       "D1Column": {
         "properties": {
           "defaultValue": {
@@ -1008,6 +1020,76 @@
           "port",
           "expiresAt",
           "digestPrefix"
+        ],
+        "type": "object"
+      },
+      "Preview": {
+        "description": "One preview target plus the deploy the create queued (or coalesced onto)\nand the flat hostnames the preview serves once the attempt activates.",
+        "properties": {
+          "deployment": {
+            "$ref": "#/components/schemas/TargetAttempt"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetSummary"
+          },
+          "url": {
+            "description": "Canonical flat hostname URL (`https://<label>.<base>`).",
+            "type": "string"
+          },
+          "urls": {
+            "description": "One URL per tenant base; `url` is the first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target",
+          "deployment",
+          "url",
+          "urls"
+        ],
+        "type": "object"
+      },
+      "PreviewDeleted": {
+        "description": "`DELETE .../previews/{target_id}` outcome, for the MCP delete tool (the\nREST route answers 204 with no body).",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "targetId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "targetId",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "PreviewDetail": {
+        "description": "One preview target with its flat hostnames, without queueing anything.",
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/TargetSummary"
+          },
+          "url": {
+            "description": "Canonical flat hostname URL (`https://<label>.<base>`).",
+            "type": "string"
+          },
+          "urls": {
+            "description": "One URL per tenant base; `url` is the first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target",
+          "url",
+          "urls"
         ],
         "type": "object"
       },
@@ -5262,6 +5344,139 @@
               }
             },
             "description": "Metrics version for window-query polling"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/previews": {
+      "post": {
+        "operationId": "create_preview_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preview"
+                }
+              }
+            },
+            "description": "Preview target with the queued deploy and flat URLs"
+          },
+          "400": {
+            "description": "Not a usable branch ref"
+          },
+          "404": {
+            "description": "Unknown project or unpushed ref"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/previews/{target_id}": {
+      "delete": {
+        "operationId": "delete_preview_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Preview target row id",
+            "in": "path",
+            "name": "target_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Preview torn down"
+          },
+          "404": {
+            "description": "Unknown project or target"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "get": {
+        "operationId": "get_preview_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Preview target row id",
+            "in": "path",
+            "name": "target_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewDetail"
+                }
+              }
+            },
+            "description": "Preview target with flat URLs"
+          },
+          "404": {
+            "description": "Unknown project or target"
           }
         },
         "security": [
