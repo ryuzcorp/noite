@@ -92,6 +92,15 @@ pub(crate) const PROXY_TRANSPORT: &[&str] = &[
     "flush_interval -1",
 ];
 
+/// The visitor address as the runner sees it. Caddy sets this on every
+/// proxied request from its own `{client_ip}` — which already applied
+/// `trusted_proxies`, `client_ip_headers` and `_strict` — and `header_up`
+/// overwrites anything the client sent, so the value cannot be forged.
+/// The runner trusts it only from a loopback peer (Caddy itself) and keys
+/// by the peer address otherwise; it never parses `X-Forwarded-For` or
+/// `CF-Connecting-IP` itself.
+pub(crate) const CLIENT_IP_HEADER_UP: &str = "header_up X-Noite-Client-Ip {client_ip}";
+
 /// `Server: noite` on every response the edge sends, like Cloudflare's
 /// `server: cloudflare`: it replaces Caddy's own `Server: Caddy` and any
 /// `Server` header the upstream sent.
@@ -250,6 +259,7 @@ fn matchers() -> Vec<String> {
 
 fn proxy_block(upstream: &str, extra: &[&str]) -> Vec<String> {
     let mut out = vec![format!("reverse_proxy {upstream} {{")];
+    out.push(format!("\t{CLIENT_IP_HEADER_UP}"));
     for line in extra {
         out.push(format!("\t{line}"));
     }
@@ -737,6 +747,21 @@ mod tests {
         // Farol serves no local control UI, so no branch rewrites the
         // visitor header anymore: every upstream keeps Caddy's default.
         assert!(!out.contains("header_up X-Forwarded-For"), "{out}");
+    }
+
+    #[test]
+    fn runner_upstream_carries_unforgeable_client_ip() {
+        // Every reverse_proxy overwrites the client-IP header from Caddy's
+        // own {client_ip}: a client-sent value never survives to the
+        // runner, which keys its login limiter off this header.
+        for cfg in [config_for_tests(), prod_config()] {
+            let out = static_caddyfile(&cfg);
+            assert!(
+                out.contains("header_up X-Noite-Client-Ip {client_ip}"),
+                "{out}"
+            );
+            assert!(!out.contains("header_up X-Forwarded-For"), "{out}");
+        }
     }
 
     #[test]

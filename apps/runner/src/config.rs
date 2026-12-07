@@ -2343,6 +2343,36 @@ impl Config {
         }
     }
 
+    /// The origin that serves the API under every tenant base
+    /// (`api.<base>`, routed by [`crate::host::edge_table::platform_routes`]):
+    /// what discovery advertises as `apiUrl`/`proxyUrl` and what upload-URL
+    /// minting and the login page build on. The bare base and any extra
+    /// control host fall through to the fallback page, so the control origin
+    /// above would point the CLI at a host that never serves the API.
+    /// Plain `http` only for a localhost base (dev talks straight at the
+    /// runner's own port); otherwise always `https` — the edge terminates
+    /// TLS itself or sits behind a proxy that does.
+    pub fn public_api_origin(&self) -> String {
+        let base = self
+            .tenant_bases()
+            .into_iter()
+            .next()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| self.base_domain.clone());
+        let host = format!("api.{base}").to_lowercase();
+        if is_localhost_domain(&self.base_domain) {
+            if self.http_port == 80 {
+                format!("http://{host}")
+            } else {
+                format!("http://{host}:{}", self.http_port)
+            }
+        } else if self.https_port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{}", self.https_port)
+        }
+    }
+
     /// Cello fleet bucket URI: `s3://{bucket}/fleets/{slug}`.
     pub fn fleets_uri(&self, slug: &str) -> String {
         format!("s3://{}/fleets/{slug}", self.s3_bucket)

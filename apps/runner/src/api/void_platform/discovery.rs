@@ -85,8 +85,8 @@ pub fn sanitized_origin(host: &str) -> String {
     request_origin(host)
 }
 /// The origin discovery advertises (`apiUrl`/`proxyUrl`) and upload-URL
-/// minting builds on: the configured control origin, never the
-/// caller-controlled `Host` header. A poisoned `Host` (or one the edge
+/// minting builds on: [`crate::config::Config::public_api_origin`], never
+/// the caller-controlled `Host` header. A poisoned `Host` (or one the edge
 /// rewrote) cannot redirect the CLI at another origin. The exception is a
 /// loopback `Host`: dev connects straight at the runner's own port, which
 /// no configured edge origin names, so loopback keeps its sanitized self.
@@ -94,7 +94,7 @@ pub fn api_origin(cfg: &crate::config::Config, host: &str) -> String {
     if is_localhost_family(host) {
         return sanitized_origin(host);
     }
-    cfg.public_control_origin()
+    cfg.public_api_origin()
 }
 
 pub async fn discovery_handler(
@@ -163,10 +163,13 @@ mod tests {
         cfg.control_subdomain = "app".into();
         cfg.auto_https = false;
         cfg.http_port = 9080;
-        // A hostile or rewritten Host never steers the CLI.
+        cfg.https_port = 443;
+        // A hostile or rewritten Host never steers the CLI: the origin is
+        // the api host under the first tenant base, always https outside
+        // localhost (TLS is terminated at or before the edge).
         assert_eq!(
             api_origin(&cfg, "evil.example.com"),
-            "http://app.noite.now:9080"
+            "https://api.noite.now"
         );
         // Loopback keeps its sanitized self: dev talks straight to the
         // runner's own port, which no configured origin names.

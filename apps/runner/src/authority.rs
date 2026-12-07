@@ -19,7 +19,10 @@ pub mod audit;
 pub mod grants;
 
 pub use admin::{launch_admin_socket, run_admin};
-pub use approve::{consume_approval, consume_approval_for_challenge, ConsumeError};
+pub use approve::{
+    consume_approval, consume_approval_for_challenge, peek_approval_resource_for_challenge,
+    ConsumeError,
+};
 #[cfg(test)]
 pub use approve::{create_approval, NewApproval};
 pub use audit::{write_audit, AuditEntry};

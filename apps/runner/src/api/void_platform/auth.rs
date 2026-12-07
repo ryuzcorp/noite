@@ -85,44 +85,32 @@ const LOGIN_IP_WINDOW: Duration = Duration::from_secs(600);
 static LOGIN_IP_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(LOGIN_IP_BUDGET, LOGIN_IP_WINDOW));
 
-/// The client address a login request is keyed by: the forwarded address,
-/// but only from a peer the edge believes. `X-Forwarded-For` arrives
-/// leftmost-first (`client, proxy, …`); Caddy appends the peer it saw, so
-/// the leftmost valid IP is the client — unless the peer is no trusted
-/// proxy, in which case the header is self-asserted and the peer address
-/// is the only thing the request cannot lie about. With no peer address
-/// (tests), the header is all there is.
-fn client_ip(
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    trusted: &crate::config::TrustedProxies,
-) -> String {
-    let forwarded = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .find(|s| s.parse::<std::net::IpAddr>().is_ok())
-        .map(str::to_string);
+/// The client address a login request is keyed by. Caddy always reaches the
+/// runner over loopback (`API_UPSTREAM` is `127.0.0.1:8080`), so a loopback
+/// peer is Caddy itself: the `X-Noite-Client-Ip` header it set (overwriting
+/// anything the client sent) from its own `{client_ip}` is the visitor a
+/// flood must be keyed by. Any other peer is a client talking to the runner
+/// directly, and its own address is the only thing it cannot lie about.
+/// `X-Forwarded-For` and `CF-Connecting-IP` are never read here: Caddy
+/// passes the latter through untouched, so either would be a self-asserted
+/// bucket key. With no peer address (router unit tests driving handlers via
+/// `oneshot`), the header is all there is.
+fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    fn header_ip(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get("x-noite-client-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+            .map(str::to_string)
+    }
     match peer {
-        Some(addr) if trusted.trusts(addr.ip()) => {
-            if trusted.cloudflare {
-                if let Some(cf) = headers
-                    .get("cf-connecting-ip")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
-                {
-                    return cf.to_string();
-                }
-            }
-            forwarded.unwrap_or_else(|| addr.ip().to_string())
+        Some(addr) if addr.ip().is_loopback() => {
+            header_ip(headers).unwrap_or_else(|| addr.ip().to_string())
         }
         Some(addr) => addr.ip().to_string(),
         // No peer (tests): the header is the only client signal.
-        None => forwarded.unwrap_or_else(|| "unknown".to_string()),
+        None => header_ip(headers).unwrap_or_else(|| "unknown".to_string()),
     }
 }
 
@@ -353,7 +341,7 @@ pub async fn login_page_handler(
     // Behind an unlisted proxy every request shares one peer address, so
     // the per-IP bound stays off there and only the global cap applies.
     if state.config.edge_sees_clients() {
-        let ip = client_ip(&headers, peer.0, &state.config.edge.trusted_proxies);
+        let ip = client_ip(&headers, peer.0);
         if let Err(retry_after) = LOGIN_IP_LIMITER.decision(&ip, Instant::now()) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -612,15 +600,22 @@ pub async fn login_approve_handler(
         .flatten()
         .filter(|access| access.resource == Resource::Instance);
     // A login grant is instance-wide but still not an approver: its label
-    // is fixed at mint, so the bearer path checks the granting row.
+    // is fixed at mint, so the bearer path checks the granting row. A
+    // lookup error fails closed — an unreadable grant never approves.
     let granted = match granted {
         Some(access) => {
-            let login_grant = authority::get_grant(&state.pool, &access.grant_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|meta| meta.label == LOGIN_GRANT_LABEL);
-            if login_grant {
+            let row = match authority::get_grant(&state.pool, &access.grant_id).await {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::error!(error = %e, "void login approve grant lookup failed");
+                    return err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        "authority unavailable".into(),
+                    );
+                }
+            };
+            if row.is_some_and(|meta| meta.label == LOGIN_GRANT_LABEL) {
                 audit(
                     &state.pool,
                     &access,
@@ -640,7 +635,10 @@ pub async fn login_approve_handler(
         }
         None => None,
     };
-    // … or an admin-socket approval code bound to this challenge.
+    // … or an admin-socket approval code bound to this challenge. A code
+    // reserved for one project is refused before the single-use claim: the
+    // peek spends nothing, so the operator can still redeem the code where
+    // it belongs.
     let approver: Option<Approver> = match granted {
         Some(access) => Some((
             access.principal_id,
@@ -657,18 +655,29 @@ pub async fn login_approve_handler(
                     "paired grant or admin approval code required".into(),
                 );
             };
+            // The code's resource rides along from `admin approve create`:
+            // a code reserved for one project approves no install-wide
+            // login grant. Refuse first — consuming here would burn the
+            // single-use code on a request that can never succeed.
+            if authority::peek_approval_resource_for_challenge(&state.pool, &code, &challenge)
+                .await
+                .is_some_and(|resource| resource != Resource::Instance)
+            {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "this approval code is reserved for one project; mint it with --instance to approve a browser login".into(),
+                );
+            }
             match authority::consume_approval_for_challenge(&state.pool, "", &code, &challenge)
                 .await
             {
-                // The code's resource rides along from `admin approve create`:
-                // a code reserved for one project redeems into that project,
-                // never into an install-wide login grant.
                 Ok((principal_id, scopes, resource)) => {
                     if resource != Resource::Instance {
                         return err(
                             StatusCode::FORBIDDEN,
                             "forbidden",
-                            "this approval code is reserved for one project; redeem it with `void project token create`, not a browser login".into(),
+                            "this approval code is reserved for one project; mint it with --instance to approve a browser login".into(),
                         );
                     }
                     Some((principal_id, scopes, resource, None, None))
@@ -1674,18 +1683,39 @@ mod tests {
     }
 
     /// `GET` with an optional bearer and an optional client IP. The IP rides
-    /// `X-Forwarded-For`: oneshot requests carry no peer address, so the
+    /// `X-Noite-Client-Ip` — the header Caddy sets — and the peer defaults
+    /// to Caddy itself (loopback), the way production reaches the runner.
+    /// Oneshot requests without an inserted peer carry no address, so the
     /// limiter keys by the header — and every test uses its own IP, so the
     /// shared per-IP limiter never leaks budget between tests.
-    fn get(uri: String, token: Option<&str>, xff: Option<&str>) -> Request<Body> {
+    /// `X-Forwarded-For` and `CF-Connecting-IP` are deliberately never sent
+    /// here: the runner ignores both, so tests asserting that must set them
+    /// explicitly (see the flood tests below).
+    fn get(uri: String, token: Option<&str>, ip: Option<&str>) -> Request<Body> {
+        get_with_peer(uri, token, ip, Some("127.0.0.1:4123"))
+    }
+
+    /// [`get`], with an explicit peer address (`None` = no `ConnectInfo`
+    /// extension, like a bare `oneshot` without a serving stack).
+    fn get_with_peer(
+        uri: String,
+        token: Option<&str>,
+        ip: Option<&str>,
+        peer: Option<&str>,
+    ) -> Request<Body> {
         let mut builder = Request::builder().method("GET").uri(uri);
         if let Some(t) = token {
             builder = builder.header("authorization", format!("Bearer {t}"));
         }
-        if let Some(ip) = xff {
-            builder = builder.header("x-forwarded-for", ip);
+        if let Some(ip) = ip {
+            builder = builder.header("x-noite-client-ip", ip);
         }
-        builder.body(Body::empty()).expect("request")
+        let mut req = builder.body(Body::empty()).expect("request");
+        if let Some(peer) = peer {
+            let addr: std::net::SocketAddr = peer.parse().expect("peer address");
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
+        req
     }
 
     fn post(uri: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
@@ -1778,11 +1808,13 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
-    /// A read-only instance grant cannot revoke another principal's token:
-    /// the credential reads as not found and stays live (B1).
+    /// A read-only instance grant cannot revoke another principal's token
+    /// through the real router: the credential reads as not found and stays
+    /// live (B1).
     #[tokio::test]
     async fn read_only_grant_cannot_revoke() {
         let state = void_test_state().await;
+        insert_app(&state).await;
         let (victim, _) = mint_access(
             &state,
             "victim",
@@ -1792,21 +1824,22 @@ mod tests {
             },
         )
         .await;
-        let (attacker, _) = mint_access(
+        let (_, attacker_bearer) = mint_access(
             &state,
             "attacker",
             vec![Scope::ProjectRead],
             Resource::Instance,
         )
         .await;
-        let resp = revoke_token_handler(
-            State(state.clone()),
-            Extension(attacker),
-            Path(("app_1".to_string(), victim.grant_id.clone())),
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            delete(
+                format!("/projects/app_1/tokens/{}", victim.grant_id),
+                &attacker_bearer,
+            ),
         )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let live = authority::get_grant(&state.pool, &victim.grant_id)
             .await
             .expect("lookup")
@@ -2022,6 +2055,18 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // Refused before the single-use claim: the same code still reads
+        // as reserved (not spent) on a second attempt.
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/approve",
+                None,
+                serde_json::json!({ "request_id": request_id, "approval_code": code }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, json, _) = roundtrip(
             router_app(&state),
             get(
@@ -2037,7 +2082,8 @@ mod tests {
 
     /// A flood of login requests from one IP spends only that IP's budget:
     /// past 30 opens in ten minutes its own requests 429 while another
-    /// address still opens fine (blocker 2).
+    /// address still opens fine. The peer is Caddy (loopback), the production
+    /// path: the limiter keys by the header Caddy set.
     #[tokio::test]
     async fn login_flood_from_one_ip_does_not_block_another() {
         let state = void_test_state().await;
@@ -2046,16 +2092,109 @@ mod tests {
             let (_, _, _, uri) = login_uri_parts();
             let res = app
                 .clone()
-                .oneshot(get(uri, None, Some("10.240.9.9")))
+                .oneshot(get_with_peer(
+                    uri,
+                    None,
+                    Some("10.240.9.9"),
+                    Some("127.0.0.1:4123"),
+                ))
                 .await
                 .expect("oneshot");
             assert_eq!(res.status(), StatusCode::OK);
         }
         let (_, _, _, uri) = login_uri_parts();
-        let (status, _, _) = roundtrip(app.clone(), get(uri, None, Some("10.240.9.9"))).await;
+        let (status, _, _) = roundtrip(
+            app.clone(),
+            get_with_peer(uri, None, Some("10.240.9.9"), Some("127.0.0.1:4123")),
+        )
+        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         let (_, _, _, uri) = login_uri_parts();
-        let (status, _, _) = roundtrip(app, get(uri, None, Some("10.240.9.10"))).await;
+        let (status, _, _) = roundtrip(
+            app,
+            get_with_peer(uri, None, Some("10.240.9.10"), Some("127.0.0.1:4123")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Forged forwarding headers open no new bucket: with a loopback peer
+    /// the limiter keys only by `X-Noite-Client-Ip`, so rotating
+    /// `X-Forwarded-For` / `CF-Connecting-IP` across the flood still shares
+    /// the one header bucket (and stays ignorable when distinct).
+    #[tokio::test]
+    async fn login_limiter_ignores_forged_forwarding_headers() {
+        let state = void_test_state().await;
+        let app = router_app(&state);
+        for i in 0..30 {
+            let (_, _, _, uri) = login_uri_parts();
+            let mut req = get_with_peer(uri, None, Some("10.240.10.20"), Some("127.0.0.1:4123"));
+            req.headers_mut().insert(
+                "x-forwarded-for",
+                format!("198.51.100.{i}").parse().expect("header"),
+            );
+            req.headers_mut().insert(
+                "cf-connecting-ip",
+                format!("203.0.113.{i}").parse().expect("header"),
+            );
+            let res = app.clone().oneshot(req).await.expect("oneshot");
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        // Same edge header, fresh forged values: still the same bucket.
+        let (_, _, _, uri) = login_uri_parts();
+        let mut req = get_with_peer(uri, None, Some("10.240.10.20"), Some("127.0.0.1:4123"));
+        req.headers_mut()
+            .insert("x-forwarded-for", "198.51.100.200".parse().expect("header"));
+        req.headers_mut()
+            .insert("cf-connecting-ip", "203.0.113.200".parse().expect("header"));
+        let (status, _, _) = roundtrip(app.clone(), req).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // A different edge header is a different bucket even when the
+        // forged headers match: they contribute nothing to the key.
+        let (_, _, _, uri) = login_uri_parts();
+        let mut req = get_with_peer(uri, None, Some("10.240.10.21"), Some("127.0.0.1:4123"));
+        req.headers_mut()
+            .insert("x-forwarded-for", "198.51.100.200".parse().expect("header"));
+        let (status, _, _) = roundtrip(app, req).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A non-loopback peer is keyed by its own address: a client reaching
+    /// the runner directly cannot spend another bucket by forging the
+    /// edge header, and one peer's flood never throttles another peer.
+    #[tokio::test]
+    async fn login_limiter_keys_non_loopback_peer_by_its_address() {
+        let state = void_test_state().await;
+        let app = router_app(&state);
+        for i in 0..30 {
+            let (_, _, _, uri) = login_uri_parts();
+            let res = app
+                .clone()
+                .oneshot(get_with_peer(
+                    uri,
+                    None,
+                    Some(&format!("10.240.11.{i}")),
+                    Some("203.0.113.7:8421"),
+                ))
+                .await
+                .expect("oneshot");
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        // Fresh header, same peer: the peer's own budget is spent.
+        let (_, _, _, uri) = login_uri_parts();
+        let (status, _, _) = roundtrip(
+            app.clone(),
+            get_with_peer(uri, None, Some("10.240.11.250"), Some("203.0.113.7:8421")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // Another peer is unaffected.
+        let (_, _, _, uri) = login_uri_parts();
+        let (status, _, _) = roundtrip(
+            app,
+            get_with_peer(uri, None, Some("10.240.11.250"), Some("203.0.113.8:8421")),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
     }
 

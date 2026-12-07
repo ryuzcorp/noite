@@ -36,8 +36,9 @@ use crate::{db, AppState};
 use super::env_gate;
 
 /// Runner-owned auth bounce for private previews (SPEC-V2 §5.3): reached at
-/// `https://api.<base>/v2/preview-auth`, public (it authenticates with the
-/// caller's grant token, never a runner bearer).
+/// [`crate::config::Config::public_api_origin`] + [`PREVIEW_AUTH_PATH`]
+/// (`https://api.<base>` under every tenant base), public (it authenticates
+/// with the caller's grant token, never a runner bearer).
 pub const PREVIEW_AUTH_PATH: &str = "/v2/preview-auth";
 
 /// Longest slug prefix in a flat hostname: 48 + `-p-` (3) + hash (8) = 59,

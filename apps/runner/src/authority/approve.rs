@@ -442,6 +442,42 @@ pub async fn consume_approval_for_challenge(
     Ok((principal_id.clone(), scopes, resource))
 }
 
+/// The resource a challenge-bound approval code reserves, without spending
+/// it. The browser-login path peeks first so a code reserved for one
+/// project is refused before the single-use claim burns it; the consume
+/// below still re-checks after claiming (the check-then-claim window only
+/// ever observes an immutable reservation, never a grant of access).
+/// Anything off reads as `None`: the caller fails closed the same way.
+pub async fn peek_approval_resource_for_challenge(
+    pool: &SqlitePool,
+    code: &str,
+    challenge: &str,
+) -> Option<Resource> {
+    if challenge.len() != 43 || code.is_empty() {
+        return None;
+    }
+    let digest = bearer_digest(code);
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT a.resource_type, a.project_id, a.target_id \
+         FROM approval a JOIN principal p ON p.id = a.principal_id \
+         WHERE a.code_digest = ? AND a.consumed_at IS NULL AND a.expires_at > ? \
+         AND a.code_challenge = ? AND p.kind = 'operator' AND p.disabled_at IS NULL",
+    )
+    .bind(&digest)
+    .bind(now_iso())
+    .bind(challenge)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (resource_type, project_id, target_id) = row?;
+    Resource::read(
+        resource_type.as_deref().unwrap_or(""),
+        project_id,
+        target_id,
+    )
+}
+
 /// Best-effort `refused` audit for a rejected redemption, written outside
 /// the rolled-back transaction. Shared with the pairing-route entry point.
 /// Anonymous refusals (empty actor: the public pairing route) never reach
