@@ -291,12 +291,17 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
             .cloned()
             .unwrap_or_default()
         {
-            let (Some(class), Some(binding)) = (
-                route.get("className").and_then(Value::as_str),
-                route.get("bindingName").and_then(Value::as_str),
-            ) else {
+            // The CLI omits `bindingName` on websocket routes (it sends
+            // {pattern, filePath, className, mode, hasAuthGate}); upstream
+            // treats the className as the binding name then
+            // (deploy-core `bindingName ?? className`), so do we.
+            let Some(class) = route.get("className").and_then(Value::as_str) else {
                 continue;
             };
+            let binding = route
+                .get("bindingName")
+                .and_then(Value::as_str)
+                .unwrap_or(class);
             do_bindings.push(serde_json::json!({ "name": binding, "class_name": class }));
         }
         for class in ws.get("classes").and_then(str_array).unwrap_or_default() {
@@ -435,9 +440,13 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
             "durable_objects".into(),
             serde_json::json!({ "bindings": do_bindings }),
         );
+        // Cello reads wrangler-style migrations: an array of
+        // {tag, new_sqlite_classes} (a bare object is refused with
+        // "config `migrations` must be an array", and `new_classes` is
+        // legacy-KV storage, rejected as an unsupported key).
         config.insert(
             "migrations".into(),
-            serde_json::json!({ "tag": "v1", "new_classes": do_classes }),
+            serde_json::json!([{ "tag": "v1", "new_sqlite_classes": do_classes }]),
         );
     }
     if !vars.is_empty() {
@@ -556,6 +565,43 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .starts_with("my-app-"));
+    }
+
+    #[test]
+    fn cello_config_do_migrations_match_cello() {
+        // Cello refuses anything but an array of {tag, new_sqlite_classes}:
+        // a bare object or the legacy `new_classes` key fails the deploy
+        // with "config `migrations` must be an array".
+        let validated = validate_manifest(&json!({
+            "version": 7,
+            "bindings": {},
+            "durableObjects": {
+                "bindings": [{ "bindingName": "COUNTER", "className": "CounterDurableObject", "storage": "sqlite" }]
+            },
+            // The stock CLI sends no bindingName on websocket routes.
+            "websocket": {
+                "routes": [{ "pattern": "/notes", "filePath": "routes/notes.ws.ts", "className": "NotesWs", "mode": "room" }],
+                "classes": ["NotesWs"],
+            },
+        }))
+        .unwrap();
+        let config = cello_config("my-app", &validated, "index.js");
+        let migrations = config.get("migrations").and_then(Value::as_array).unwrap();
+        assert_eq!(migrations.len(), 1);
+        // Websocket classes translate first, declared DO classes after.
+        assert_eq!(
+            migrations[0].get("new_sqlite_classes"),
+            Some(&json!(["NotesWs", "CounterDurableObject"]))
+        );
+        let do_bindings = config
+            .get("durable_objects")
+            .and_then(|v| v.get("bindings"))
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(
+            do_bindings.contains(&json!({ "name": "NotesWs", "class_name": "NotesWs" })),
+            "{do_bindings:?}"
+        );
     }
 
     #[test]
