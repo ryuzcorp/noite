@@ -332,15 +332,16 @@ export function streamClosed(state: StreamConnection): StreamConnection {
 }
 // --- R2 upload -------------------------------------------------------------------
 //
-// One file's streaming PUT: progress events only move the bar, they never
-// change the lifecycle. `Failed` keeps the key for retry; `Done` carries
-// the stored bytes the runner confirmed.
+// One file's PUT. Progress is indeterminate by design: the `File` itself
+// is the fetch body (a byte-counting wrapper would need `duplex: "half"`,
+// HTTP/2+ only), so the bar spins until the runner answers. `Failed`
+// keeps the key for retry; `Done` carries the stored bytes the runner
+// confirmed.
 //
 // ```mermaid
 // stateDiagram-v2
 //   [*] --> Idle
 //   Idle --> Uploading: Started
-//   Uploading --> Uploading: Progressed
 //   Uploading --> Done: Succeeded
 //   Uploading --> Failed: Failed
 //   Failed --> Uploading: Started
@@ -351,7 +352,6 @@ export type UploadFlow = Data.TaggedEnum<{
   Idle: Record<never, never>;
   Uploading: {
     readonly key: string;
-    readonly loaded: number;
     readonly total: number;
   };
   Done: {
@@ -367,14 +367,7 @@ export type UploadFlow = Data.TaggedEnum<{
 export const UploadFlow = Data.taggedEnum<UploadFlow>();
 
 export function uploadStarted(key: string, total: number): UploadFlow {
-  return UploadFlow.Uploading({ key, loaded: 0, total });
-}
-
-export function uploadProgressed(state: UploadFlow, loaded: number): UploadFlow {
-  if (state._tag !== "Uploading") {
-    return state;
-  }
-  return UploadFlow.Uploading({ key: state.key, loaded, total: state.total });
+  return UploadFlow.Uploading({ key, total });
 }
 
 export function uploadSucceeded(state: UploadFlow, bytes: number): UploadFlow {

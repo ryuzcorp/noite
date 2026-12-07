@@ -39,7 +39,6 @@ import {
   UploadFlow,
   uploadDismissed,
   uploadFailed,
-  uploadProgressed,
   uploadStarted,
   uploadSucceeded,
 } from "./machines.ts";
@@ -190,13 +189,13 @@ describe("r2 upload", () => {
   test("a file walks Idle → Uploading → Done with its confirmed bytes", () => {
     const uploading = uploadStarted("a/b.png", 1024);
     expect(uploading._tag).toBe("Uploading");
-    const moved = uploadProgressed(uploading, 512);
-    expect(moved._tag).toBe("Uploading");
-    if (moved._tag === "Uploading") {
-      expect(moved.loaded).toBe(512);
-      expect(moved.total).toBe(1024);
+    if (uploading._tag === "Uploading") {
+      expect(uploading.key).toBe("a/b.png");
+      expect(uploading.total).toBe(1024);
     }
-    const done = uploadSucceeded(moved, 1024);
+    // No byte progress: the `File` is the fetch body, so the bar stays
+    // indeterminate until the runner answers.
+    const done = uploadSucceeded(uploading, 1024);
     expect(done._tag).toBe("Done");
     if (done._tag === "Done") {
       expect(done.key).toBe("a/b.png");
@@ -213,9 +212,8 @@ describe("r2 upload", () => {
     expect(uploadDismissed(failed)._tag).toBe("Idle");
   });
 
-  test("progress and terminal events are refused outside Uploading", () => {
+  test("terminal events are refused outside Uploading", () => {
     const cold = UploadFlow.Idle();
-    expect(uploadProgressed(cold, 5)._tag).toBe("Idle");
     expect(uploadSucceeded(cold, 1)._tag).toBe("Idle");
     expect(uploadFailed(cold, "e")._tag).toBe("Idle");
     expect(uploadDismissed(cold)._tag).toBe("Idle");

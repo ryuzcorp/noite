@@ -33,7 +33,6 @@ import {
   UploadFlow,
   uploadDismissed,
   uploadFailed,
-  uploadProgressed,
   uploadStarted,
   uploadSucceeded,
 } from "./_lib/machines.ts";
@@ -254,14 +253,11 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
     const started = uploadStarted(key, file.size);
     upload.set(started);
     try {
-      let current = started;
-      const result = await uploadObject(runnerUrl, projectId, bucket().trim(), key, file, {
-        onProgress: (loaded) => {
-          current = uploadProgressed(current, loaded);
-          upload.set(current);
-        },
-      });
-      upload.set(uploadSucceeded(current, result.bytes));
+      // The `File` itself is the fetch body and the browser streams it
+      // from disk; there are no byte events, so the bar stays
+      // indeterminate until the runner answers.
+      const result = await uploadObject(runnerUrl, projectId, bucket().trim(), key, file);
+      upload.set(uploadSucceeded(started, result.bytes));
       pickedFile.set(null);
       uploadKey.set("");
       uploadName.set("");
@@ -337,10 +333,6 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
   const checked = Object.entries(selected())
     .filter(([, on]) => on)
     .map(([key]) => key);
-  const percent =
-    uploadState._tag === "Uploading" && uploadState.total > 0
-      ? Math.min(100, Math.round((uploadState.loaded / uploadState.total) * 100))
-      : 0;
   return (
     <div class={stylex.attrs(styles.stack).class}>
       <section aria-label="R2 buckets" class={card()}>
@@ -636,20 +628,17 @@ export function R2Panel({ runnerUrl, projectId }: { runnerUrl: string; projectId
                 <div
                   class={progress()}
                   role="progressbar"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={percent}
+                  aria-label={`Uploading ${uploadState.key}`}
                 >
                   <div class={progressTrack()}>
-                    <div class={progressIndicator()} style={`width: ${percent}%`} />
+                    <div class={progressIndicator()} style="width: 100%" />
                   </div>
                 </div>
               ) : null}
               <Row>
                 {uploadState._tag === "Uploading" ? (
                   <Subtle>
-                    Uploading {uploadState.key}… {formatBytes(uploadState.loaded)} of{" "}
-                    {formatBytes(uploadState.total)}
+                    Uploading {uploadState.key}… {formatBytes(uploadState.total)} total
                   </Subtle>
                 ) : uploadState._tag === "Done" ? (
                   <button

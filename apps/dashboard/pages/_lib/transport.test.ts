@@ -32,6 +32,7 @@ import {
   tableSchema,
   triageError,
   uploadObject,
+  uploadTimeoutMs,
   verifyDomain,
 } from "./runner.ts";
 import { clearSession, getSession, setSession } from "./session.ts";
@@ -277,7 +278,7 @@ test("download fetches bytes with the bearer, never a token URL", async () => {
   expect(await blob.text()).toBe("hi");
 });
 
-test("upload PUTs the bytes with the content type", async () => {
+test("upload PUTs the file itself with the content type, no duplex wrapper", async () => {
   globalThis.fetch = stubFetch as typeof fetch;
   pair();
   nextBody = { bytes: 5, key: "a.txt", ok: true };
@@ -287,10 +288,22 @@ test("upload PUTs the bytes with the content type", async () => {
   expect(seen[0]?.url).toBe("https://runner.example/v2/projects/p1/data/r2/bkt/object?key=a.txt");
   const init = seen[0]?.init ?? {};
   expect(init.method).toBe("PUT");
+  // The `File` itself is the body so the browser streams it from disk:
+  // a `ReadableStream` wrapper would need `duplex: "half"` (HTTP/2+ only)
+  // and break uploads on HTTP/1.1 runners.
+  expect(init.body).toBe(file);
+  expect("duplex" in init).toBe(false);
   expect(new Headers(init.headers).get("authorization")).toBe("Bearer secret-grant");
   expect(new Headers(init.headers).get("content-type")).toContain("text/plain");
   expect(init.redirect).toBe("error");
   expect(init.credentials).toBe("omit");
+});
+
+test("upload timeout scales with size and caps so stalls still fail", () => {
+  expect(uploadTimeoutMs(0)).toBe(30_000);
+  expect(uploadTimeoutMs(5)).toBe(30_000);
+  expect(uploadTimeoutMs(10 * 1024 * 1024)).toBe(60_000);
+  expect(uploadTimeoutMs(100 * 1024 * 1024 * 1024)).toBe(300_000);
 });
 
 test("deletes hit the object and multi-delete paths", async () => {

@@ -969,14 +969,28 @@ export async function downloadObject(
 export interface UploadInput {
   /** MIME type for the stored object; defaults to the file's own type. */
   contentType?: string;
-  /** Progress reports while the body streams; never drives the lifecycle. */
-  onProgress?: (loaded: number, total: number) => void;
   signal?: AbortSignal;
 }
 
-/** One object PUT with progress. The body streams through a counting
- * wrapper so neither the page nor the runner holds the whole file; the
- * runner refuses past its cap with 413 (`body_too_large`). */
+/** Extra abort budget per completed 10 MiB past the base timeout, so a
+ * healthy-but-slow uplink fails the lifecycle instead of hanging it. */
+const UPLOAD_TIMEOUT_STEP_BYTES = 10 * 1024 * 1024;
+const UPLOAD_TIMEOUT_STEP_MS = 30_000;
+const UPLOAD_TIMEOUT_MAX_MS = 300_000;
+
+/** Abort budget for one object PUT: the base transport timeout plus a
+ * per-size allowance, capped so a stalled body still reaches Failed. */
+export function uploadTimeoutMs(size: number): number {
+  const steps = Math.floor(Math.max(0, size) / UPLOAD_TIMEOUT_STEP_BYTES);
+  return Math.min(UPLOAD_TIMEOUT_MAX_MS, V2_TIMEOUT_MS + steps * UPLOAD_TIMEOUT_STEP_MS);
+}
+
+/** One object PUT. The `File`/`Blob` itself is the body so the browser
+ * streams it from disk natively: a hand-rolled `ReadableStream` wrapper
+ * needs `duplex: "half"`, which only HTTP/2+ allows, so uploads broke on
+ * every HTTP/1.1 runner (localhost dev, h1-terminated edges). Progress is
+ * indeterminate by design — byte counters need that same wrapper — and
+ * the runner still refuses past its cap with 413 (`body_too_large`). */
 export async function uploadObject(
   runnerUrl: string,
   projectId: string,
@@ -995,28 +1009,6 @@ export async function uploadObject(
   if (contentType !== "") {
     headers["content-type"] = contentType;
   }
-  let body: BodyInit = file;
-  const report = input.onProgress;
-  if (report !== undefined && typeof ReadableStream !== "undefined" && file.stream !== undefined) {
-    const source = file.stream().getReader();
-    let loaded = 0;
-    const total = file.size;
-    body = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        const next = await source.read();
-        if (next.done) {
-          controller.close();
-          return;
-        }
-        loaded += next.value.byteLength;
-        report(loaded, total);
-        controller.enqueue(next.value);
-      },
-      async cancel() {
-        await source.cancel();
-      },
-    });
-  }
   let res: Response;
   try {
     res = await fetch(
@@ -1024,13 +1016,11 @@ export async function uploadObject(
       {
         method: "PUT",
         headers,
-        body,
-        // The streaming body needs an explicit duplex mode.
-        duplex: "half",
+        body: file,
         redirect: "error",
         credentials: "omit",
         cache: "no-store",
-        signal: input.signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
+        signal: input.signal ?? AbortSignal.timeout(uploadTimeoutMs(file.size)),
       } as RequestInit,
     );
   } catch (error) {
