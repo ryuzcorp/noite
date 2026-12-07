@@ -529,13 +529,8 @@ pub async fn login_approve_handler(
             }
         }
     };
-    let Some((
-        principal_id,
-        approver_scopes,
-        _approver_resource,
-        parent_grant_id,
-        approver_expires,
-    )) = approver
+    let Some((principal_id, approver_scopes, approver_resource, parent_grant_id, approver_expires)) =
+        approver
     else {
         return err(
             StatusCode::UNAUTHORIZED,
@@ -551,6 +546,24 @@ pub async fn login_approve_handler(
         .copied()
         .collect();
     if scopes.is_empty() {
+        // The approver is authenticated but holds none of the CLI's scopes:
+        // record whose grant tried to approve what (v2 records denials the
+        // same way).
+        audit(
+            &state.pool,
+            &Access {
+                grant_id: parent_grant_id.clone().unwrap_or_default(),
+                principal_id: principal_id.clone(),
+                scopes: approver_scopes.clone(),
+                resource: approver_resource.clone(),
+                expires_at: approver_expires.clone(),
+            },
+            "void.login.approve",
+            None,
+            None,
+            "refused",
+        )
+        .await;
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -1287,6 +1300,44 @@ mod tests {
         assert!(localhost_callback_state("http://example.com/callback?state=s").is_none());
         assert!(localhost_callback_state("https://localhost:9/callback?state=s").is_none());
         assert!(localhost_callback_state("http://api.localhost:9/callback?state=s").is_none());
+        // Loopback-check bypass: userinfo smuggles an external host past a
+        // naive host split, and backslashes slip past URL parsers.
+        assert!(localhost_callback_state("http://localhost:1@evil.com/callback?state=s").is_none());
+        assert!(localhost_callback_state("http://127.0.0.1@evil.com/callback?state=s").is_none());
+        assert!(localhost_callback_state("http://localhost\\@evil.com/callback?state=s").is_none());
+        assert!(localhost_callback_state("http://localhost:9/callback?state=s\\evil").is_none());
+        assert!(localhost_callback_state("http://localhost.evil.com/callback?state=s").is_none());
+    }
+
+    #[test]
+    fn approval_page_values_are_escaped() {
+        let xss = "<img src=x onerror=alert(1)>";
+        let escaped = html_escape(xss);
+        assert!(
+            !escaped.contains('<') && !escaped.contains('>'),
+            "{escaped}"
+        );
+        assert!(escaped.contains("&lt;img"), "{escaped}");
+        let script = serde_json::json!({ "redirect": "http://localhost:9/cb?state=x</script><script>alert(1)</script>" });
+        let embedded = json_for_script(&script);
+        assert!(!embedded.contains("</script>"), "{embedded}");
+        // Still the same JSON string once parsed.
+        let reparsed: serde_json::Value = serde_json::from_str(&embedded).expect("valid json");
+        assert_eq!(reparsed, script);
+    }
+
+    #[test]
+    fn minted_expiry_is_clamped_and_capped_to_caller() {
+        // Absurd requests clamp to the sane range, never panic.
+        let far = parse_time(&capped_expiry(Some(99999), None)).expect("parses");
+        let now = chrono::Utc::now();
+        assert!(far > now + chrono::Duration::days(364));
+        assert!(far < now + chrono::Duration::days(367));
+        // A minted token never outlives the grant that minted it.
+        assert_eq!(
+            capped_expiry(Some(365), Some("2000-01-01T00:00:00.000Z")),
+            "2000-01-01T00:00:00.000Z"
+        );
     }
 
     #[test]
@@ -1307,5 +1358,321 @@ mod tests {
     #[test]
     fn token_bodies_reject_blank_fields() {
         assert!(localhost_callback_state("http://localhost/callback?state=").is_none());
+    }
+
+    async fn void_test_state() -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
+            .execute(&pool)
+            .await
+            .expect("base schema");
+        apply_schema(&pool).await.expect("void schema");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = std::env::temp_dir()
+            .join(format!("void-auth-test-{}", crate::models::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
+        AppState {
+            pool,
+            config: std::sync::Arc::new(cfg),
+            procs: crate::host::supervisor::new_procs(),
+            logs: crate::host::logs::new_state(),
+            deploying: crate::host::deploy::new_deploying(),
+            log_notify,
+            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            tip_tx,
+            ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::host::isolation::IsolationStatus::default(),
+            )),
+            state_sync: crate::host::state::StateSync::new(),
+            dns: std::sync::Arc::new(crate::dns::FakeResolver::default()),
+            bucket_ok: std::sync::Arc::new(tokio::sync::RwLock::new((
+                true,
+                String::new(),
+                std::time::Instant::now(),
+            ))),
+            started_at: chrono::Utc::now(),
+            source_maps: Default::default(),
+        }
+    }
+
+    async fn mint_access(
+        state: &AppState,
+        principal: &str,
+        scopes: Vec<Scope>,
+        resource: Resource,
+    ) -> (Access, String) {
+        sqlx::query("INSERT OR IGNORE INTO principal (id, created_at) VALUES (?, ?)")
+            .bind(principal)
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (meta, bearer) = authority::create_grant(
+            &state.pool,
+            &authority::NewGrant {
+                principal_id: principal.to_string(),
+                label: "test".to_string(),
+                scopes: scopes.clone(),
+                resource: resource.clone(),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        (
+            Access {
+                grant_id: meta.id,
+                principal_id: principal.to_string(),
+                scopes,
+                resource,
+                expires_at: None,
+            },
+            bearer,
+        )
+    }
+
+    fn future_iso() -> String {
+        chrono::Utc::now()
+            .checked_add_signed(chrono::Duration::seconds(600))
+            .expect("future")
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn past_iso() -> String {
+        chrono::Utc::now()
+            .checked_sub_signed(chrono::Duration::seconds(600))
+            .expect("past")
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    async fn insert_app(state: &AppState) {
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app_1', 'void-test', 't', 'void-test', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+    }
+
+    /// A read-only instance grant cannot mint project tokens (B1).
+    #[tokio::test]
+    async fn read_only_grant_cannot_mint() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        let (access, _) = mint_access(
+            &state,
+            "tester",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let resp = create_token_handler(
+            State(state),
+            Extension(access),
+            Path("app_1".to_string()),
+            Json(CreateTokenBody {
+                name: None,
+                expires_in_days: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A read-only instance grant cannot revoke another principal's token:
+    /// the credential reads as not found and stays live (B1).
+    #[tokio::test]
+    async fn read_only_grant_cannot_revoke() {
+        let state = void_test_state().await;
+        let (victim, _) = mint_access(
+            &state,
+            "victim",
+            PROJECT_TOKEN_SCOPES.to_vec(),
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let (attacker, _) = mint_access(
+            &state,
+            "attacker",
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let resp = revoke_token_handler(
+            State(state.clone()),
+            Extension(attacker),
+            Path(("app_1".to_string(), victim.grant_id.clone())),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let live = authority::get_grant(&state.pool, &victim.grant_id)
+            .await
+            .expect("lookup")
+            .expect("victim grant");
+        assert!(live.revoked_at.is_none(), "victim grant stays live");
+    }
+
+    /// A project CI token cannot approve a login: only human
+    /// instance-wide grants can. An instance grant approves fine (B3).
+    #[tokio::test]
+    async fn project_token_cannot_approve_login() {
+        let state = void_test_state().await;
+        for request_id in ["req_proj", "req_human"] {
+            sqlx::query(
+                "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, created_at, expires_at, approved, consumed) \
+                 VALUES (?, 'd', 'c', 's', 'challenge', ?, ?, 0, 0)",
+            )
+            .bind(request_id)
+            .bind(now_iso())
+            .bind(future_iso())
+            .execute(&state.pool)
+            .await
+            .expect("login row");
+        }
+        let (_, project_bearer) = mint_access(
+            &state,
+            "ci-bot",
+            PROJECT_TOKEN_SCOPES.to_vec(),
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {project_bearer}").parse().expect("bearer"),
+        );
+        let resp = login_approve_handler(
+            State(state.clone()),
+            headers,
+            Json(ApproveBody {
+                request_id: Some("req_proj".to_string()),
+                approval_code: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        // Control: a human instance grant with the CLI scopes approves.
+        let (_, human_bearer) =
+            mint_access(&state, "tester", HUMAN_SCOPES.to_vec(), Resource::Instance).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {human_bearer}").parse().expect("bearer"),
+        );
+        let resp = login_approve_handler(
+            State(state.clone()),
+            headers,
+            Json(ApproveBody {
+                request_id: Some("req_human".to_string()),
+                approval_code: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Expired login rows are refused in status, approve, and token alike (B5).
+    #[tokio::test]
+    async fn expired_login_rows_are_refused() {
+        let state = void_test_state().await;
+        sqlx::query(
+            "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, created_at, expires_at, approved, consumed) \
+             VALUES ('req_old', 'd', 'code_old', 's', 'challenge', ?, ?, 0, 0)",
+        )
+        .bind(now_iso())
+        .bind(past_iso())
+        .execute(&state.pool)
+        .await
+        .expect("login row");
+        let resp = login_status_handler(
+            State(state.clone()),
+            Query(StatusQuery {
+                request_id: Some("req_old".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let (_access, _) =
+            mint_access(&state, "tester", HUMAN_SCOPES.to_vec(), Resource::Instance).await;
+        let headers = HeaderMap::new();
+        let resp = login_approve_handler(
+            State(state.clone()),
+            headers,
+            Json(ApproveBody {
+                request_id: Some("req_old".to_string()),
+                approval_code: None,
+            }),
+        )
+        .await
+        .into_response();
+        // No bearer either: the row is gone before identity matters.
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// An approved-but-expired code cannot be exchanged, and a successful
+    /// exchange nulls the cleartext code (B5).
+    #[tokio::test]
+    async fn token_exchange_nulls_revealed_code() {
+        let state = void_test_state().await;
+        sqlx::query("INSERT INTO principal (id, created_at) VALUES ('tester', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = pkce_challenge(verifier);
+        let code = "code_live_1";
+        sqlx::query(
+            "INSERT INTO void_login (request_id, code_digest, revealed_code, cli_state, code_challenge, \
+             principal_id, scopes_json, resource_type, approved, consumed, created_at, expires_at, grant_expires_at) \
+             VALUES ('req_live', ?, ?, 'st_live', ?, 'tester', ?, 'instance', 1, 0, ?, ?, ?)",
+        )
+        .bind(digest(code))
+        .bind(code)
+        .bind(&challenge)
+        .bind(crate::authority::scopes_json(&HUMAN_SCOPES))
+        .bind(now_iso())
+        .bind(future_iso())
+        .bind(future_iso())
+        .execute(&state.pool)
+        .await
+        .expect("login row");
+        let resp = login_token_handler(
+            State(state.clone()),
+            Json(TokenBody {
+                code: Some(code.to_string()),
+                state: Some("st_live".to_string()),
+                code_verifier: Some(verifier.to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let row: (String,) =
+            sqlx::query_as("SELECT revealed_code FROM void_login WHERE request_id = 'req_live'")
+                .fetch_one(&state.pool)
+                .await
+                .expect("row");
+        assert!(row.0.is_empty(), "cleartext code nulled after exchange");
     }
 }

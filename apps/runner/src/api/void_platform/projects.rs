@@ -39,6 +39,31 @@ pub fn check(
     }
 }
 
+/// Refusal audit: denied creates/deletes are recorded with the acting
+/// grant, like v2's `require_mutation` refusals.
+async fn audit_refused(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project_id: Option<&str>,
+) {
+    crate::authority::write_audit(
+        pool,
+        &crate::authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: action.to_string(),
+            project_id: project_id.map(str::to_string),
+            target_id: None,
+            sha: None,
+            scopes: access.scopes.clone(),
+            outcome: "refused".to_string(),
+        },
+    )
+    .await
+    .ok();
+}
+
 fn project_response(state: &AppState, app: &App) -> Value {
     json!({
         "id": app.id,
@@ -172,6 +197,7 @@ pub async fn create_handler(
     // Creation needs `project:deploy` on an instance grant: a read-only or
     // otherwise capped login grant cannot mint projects (B2).
     if access.resource != Resource::Instance || !access.allows(Scope::ProjectDeploy, None, None) {
+        audit_refused(&state.pool, &access, "void.project.create", None).await;
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -268,6 +294,7 @@ pub async fn delete_handler(
     // had a project delete at all, so this path must not be the weakest
     // way to destroy data (B2). Git-sourced apps are never deletable here.
     if access.resource != Resource::Instance || !access.scopes.contains(&Scope::InstanceAdmin) {
+        audit_refused(&state.pool, &access, "void.project.delete", Some(id.trim())).await;
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -281,6 +308,7 @@ pub async fn delete_handler(
     match super::drive::is_void_project(&state.pool, &app.id).await {
         Ok(true) => {}
         Ok(false) => {
+            audit_refused(&state.pool, &access, "void.project.delete", Some(&app.id)).await;
             return err(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -391,5 +419,27 @@ mod tests {
         assert!(!valid_slug("UPPER"));
         assert!(!valid_slug("has space"));
         assert!(!valid_slug(&"a".repeat(64)));
+    }
+
+    fn resident(scopes: Vec<Scope>, resource: Resource) -> Access {
+        Access {
+            grant_id: "g".to_string(),
+            principal_id: "p".to_string(),
+            scopes,
+            resource,
+            expires_at: None,
+        }
+    }
+
+    /// A read-only human grant passes reads but never the deploy gate the
+    /// create/delete handlers sit behind.
+    #[test]
+    fn read_only_grant_fails_deploy_gate() {
+        let read_only = resident(vec![Scope::ProjectRead], Resource::Instance);
+        assert!(check(&read_only, Scope::ProjectRead, "app_1").is_ok());
+        assert!(check(&read_only, Scope::ProjectDeploy, "app_1").is_err());
+        // Deletion additionally needs the admin wildcard, which a login
+        // grant never carries.
+        assert!(!read_only.scopes.contains(&Scope::InstanceAdmin));
     }
 }

@@ -1130,4 +1130,18 @@ mod tests {
             asset_key("app-two", &"a".repeat(32))
         );
     }
+
+    /// A module naming the staged config (or a `.git` segment) would
+    /// replace the generated config or escape the tree: refused at the
+    /// name check, before anything is staged.
+    #[test]
+    fn module_names_reserve_config_and_git() {
+        assert!(module_name_error("wrangler.json").is_some());
+        assert!(module_name_error("wrangler.jsonc").is_some());
+        assert!(module_name_error("WRANGLER.JSON").is_some());
+        assert!(module_name_error("sub/.git/x.js").is_some());
+        assert!(module_name_error("sub/..\\x.js").is_some());
+        assert!(module_name_error("worker.js").is_none());
+        assert!(module_name_error("sub/worker.mjs").is_none());
+    }
 }

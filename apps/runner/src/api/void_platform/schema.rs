@@ -138,3 +138,45 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The void path owns `deployment_idempotency` too (the farol trigger
+    /// path is not guaranteed to have run first), and every placeholder
+    /// binds: a short bind silently skips the `NOT NULL` row and every
+    /// retry redeploys.
+    #[tokio::test]
+    async fn idempotency_receipt_records() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        apply_schema(&pool).await.expect("void schema");
+        apply_schema(&pool)
+            .await
+            .expect("void schema is idempotent");
+        sqlx::query(
+            "INSERT OR IGNORE INTO deployment_idempotency (project_id, idem_key, deployment_id, created_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind("app_1")
+        .bind("key-1")
+        .bind("dep_1")
+        .bind("2026-12-07T00:00:00.000Z")
+        .execute(&pool)
+        .await
+        .expect("receipt insert");
+        let row: (String,) = sqlx::query_as(
+            "SELECT deployment_id FROM deployment_idempotency WHERE project_id = ? AND idem_key = ?",
+        )
+        .bind("app_1")
+        .bind("key-1")
+        .fetch_one(&pool)
+        .await
+        .expect("receipt replays");
+        assert_eq!(row.0, "dep_1");
+    }
+}

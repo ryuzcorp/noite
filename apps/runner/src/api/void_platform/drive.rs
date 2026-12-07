@@ -659,6 +659,15 @@ async fn applied_migration_names(
     names
 }
 
+/// Whether a stored deploy event ends the CLI stream: the `event` field
+/// reads exactly `done` or `error` — never a substring, so names like
+/// `asset_upload_done` or a migration named "done" stream on.
+fn is_terminal_event(event_json: &str) -> bool {
+    serde_json::from_str::<Value>(event_json)
+        .ok()
+        .and_then(|v| v.get("event").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|event| event == "done" || event == "error")
+}
 /// Live POST stream: stored rows first, then new rows every 500 ms with a
 /// 10 s heartbeat (the CLI's read timeout is 30 s). Ends on terminal.
 pub fn replay_then_live(
@@ -681,13 +690,7 @@ pub fn replay_then_live(
             .unwrap_or_default();
             for (seq, event_json) in rows {
                 cursor = seq;
-                // Terminal events are the `event` field reading exactly
-                // `done` or `error` — never a substring: names like
-                // `asset_upload_done` or a migration named "done" stream on.
-                let terminal = serde_json::from_str::<Value>(&event_json)
-                    .ok()
-                    .and_then(|v| v.get("event").and_then(Value::as_str).map(str::to_string))
-                    .is_some_and(|event| event == "done" || event == "error");
+                let terminal = is_terminal_event(&event_json);
                 let mut line = event_json;
                 line.push('\n');
                 if tx.send(Ok(Bytes::from(line.clone()))).await.is_err() {
@@ -709,4 +712,49 @@ pub fn replay_then_live(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_events_are_exact_not_substrings() {
+        assert!(is_terminal_event(r#"{"event":"done","deployment":"d"}"#));
+        assert!(is_terminal_event(r#"{"event":"error","message":"x"}"#));
+        // Progress markers and migration names containing "done" stream on.
+        assert!(!is_terminal_event(r#"{"event":"asset_upload_done"}"#));
+        assert!(!is_terminal_event(r#"{"event":"provisioning_done"}"#));
+        assert!(!is_terminal_event(r#"{"event":"migration","name":"done"}"#));
+        assert!(!is_terminal_event(r#"{"event":"start"}"#));
+        assert!(!is_terminal_event("not json"));
+    }
+
+    #[test]
+    fn bundle_keys_use_app_id_not_slug() {
+        let key = upload_bundle_key("app_123", "abc");
+        assert!(key.contains("app_123"), "{key}");
+        assert_ne!(
+            upload_bundle_key("app-one", "abc"),
+            upload_bundle_key("app-two", "abc")
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_tree_refuses_config_collisions() {
+        let dir = std::env::temp_dir().join(format!("void-stage-test-{}", crate::models::new_id()));
+        let tree = dir.join("tree");
+        // A module naming the staged config path would replace it and
+        // bypass the manifest refusals.
+        let err = stage_tree(
+            &tree,
+            &serde_json::json!({}),
+            &[("wrangler.json".to_string(), b"{}".to_vec())],
+            &[],
+        )
+        .await
+        .expect_err("config collision must fail the deploy");
+        assert!(err.to_string().contains("collides"), "{err}");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }
