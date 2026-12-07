@@ -339,9 +339,15 @@ fn module_name_error(name: &str) -> Option<&'static str> {
     }
     if name
         .split('/')
-        .any(|s| s.is_empty() || s == "." || s == "..")
+        .any(|s| s.is_empty() || s == "." || s == ".." || s == ".git")
     {
-        return Some("must not contain empty, \".\" or \"..\" path segments");
+        return Some("must not contain empty, \".\", \"..\" or \".git\" path segments");
+    }
+    // The staged tree's own config: a module named `wrangler.json(c)` would
+    // land on top of the generated config and bypass every manifest
+    // refusal (sandbox, workflows, services, containers).
+    if name.eq_ignore_ascii_case("wrangler.json") || name.eq_ignore_ascii_case("wrangler.jsonc") {
+        return Some("is reserved");
     }
     if name.eq_ignore_ascii_case("metadata") {
         return Some("is reserved");
@@ -735,7 +741,7 @@ fn refusal_response(refusal: &Refusal) -> axum::response::Response {
 #[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
 async fn resolve_worker(
     state: &AppState,
-    _app_id: &str,
+    app_id: &str,
     payload: &DeployPayload,
 ) -> Result<StagedWorker, axum::response::Response> {
     let bad = |detail: String| err(StatusCode::BAD_REQUEST, "invalid_manifest", detail);
@@ -748,18 +754,20 @@ async fn resolve_worker(
             if files.is_empty() {
                 return Err(bad("workerFiles must not be empty".into()));
             }
+            let mut seen = std::collections::HashSet::new();
             let mut modules = Vec::new();
             let mut code_bytes: u64 = 0;
             for (name, b64) in files {
                 if let Some(problem) = module_name_error(name) {
                     return Err(bad(format!("workerFiles entry {name:?} {problem}")));
                 }
+                if !seen.insert(name.clone()) {
+                    return Err(bad(format!("workerFiles entry {name:?} is listed twice")));
+                }
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
                     .map_err(|_| bad(format!("workerFiles entry {name:?} is not valid base64")))?;
-                if !name.to_lowercase().ends_with(".map") {
-                    code_bytes = code_bytes.saturating_add(bytes.len() as u64);
-                }
+                code_bytes = code_bytes.saturating_add(bytes.len() as u64);
                 modules.push((name.clone(), bytes));
             }
             if code_bytes > MAX_WORKER_CODE_BYTES {
@@ -769,8 +777,10 @@ async fn resolve_worker(
                 )
                     .into_response());
             }
+            // A fresh random staging directory per deploy: two concurrent
+            // deploys never share one temp tree and mix files.
             Ok(StagedWorker {
-                staging_id: format!("inline-{}", digest(&modules.len().to_string())),
+                staging_id: crate::models::new_id(),
                 modules,
             })
         }
@@ -787,6 +797,31 @@ async fn resolve_worker(
                     "workerInput.modules must be an array of 1 to {MAX_UPLOAD_URLS_BATCH} modules"
                 )));
             }
+            // The modules must be the rows this upload batch minted: every
+            // declared module matches a received row for this staging id and
+            // project, so `workerInput.id` cannot borrow another deploy's
+            // bytes out of the global content store.
+            let uploaded: std::collections::HashMap<String, (String, i64)> =
+                sqlx::query_as::<_, (String, Option<String>, i64)>(
+                    "SELECT name, sha256, size FROM void_upload WHERE staging_id = ? AND project_id = ? \
+                     AND kind = 'worker' AND received = 1 AND expires_at > ?",
+                )
+                .bind(&id)
+                .bind(app_id)
+                .bind(now_iso())
+                .fetch_all(&state.pool)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "void upload lookup failed");
+                    err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        "authority unavailable".into(),
+                    )
+                })?
+                .into_iter()
+                .filter_map(|(name, sha, size)| sha.map(|sha| (name, (sha, size))))
+                .collect();
             let mut seen = std::collections::HashSet::new();
             let mut modules = Vec::new();
             for (index, module) in declared.iter().enumerate() {
@@ -807,6 +842,15 @@ async fn resolve_worker(
                         "workerInput.modules[{index}].sha256 must be 64 lowercase hex characters"
                     )));
                 }
+                match uploaded.get(&name) {
+                    Some((row_sha, row_size))
+                        if row_sha == &sha256 && *row_size == module.size.unwrap_or(-1) => {}
+                    _ => {
+                        return Err(bad(format!(
+                            "worker module {name:?} was never uploaded; re-run the upload step"
+                        )));
+                    }
+                }
                 let key = worker_key(&sha256);
                 if !cas_has(&state.config, &key).await {
                     return Err(bad(format!(
@@ -821,10 +865,19 @@ async fn resolve_worker(
                         "store unavailable".into(),
                     )
                 })?;
-                if bytes.len() as i64 != module.size.unwrap_or(-1) {
-                    return Err(bad(format!(
-                        "worker module {name:?} changed after upload; re-run the upload step"
-                    )));
+                // Re-hash: the store key names the expected bytes, but the
+                // declared size is client input — only the digest proves the
+                // bytes are the uploaded module.
+                {
+                    use sha2::{Digest, Sha256};
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    let actual = super::hex(hasher.finalize().as_slice());
+                    if actual != sha256 || bytes.len() as i64 != module.size.unwrap_or(-1) {
+                        return Err(bad(format!(
+                            "worker module {name:?} changed after upload; re-run the upload step"
+                        )));
+                    }
                 }
                 modules.push((name, bytes));
             }
@@ -945,6 +998,15 @@ pub async fn deploy_handler(
                 format!("asset {path:?} needs a blake3"),
             );
         };
+        // Validate the label before the existence check: the store lookup
+        // must never run on an arbitrary client-controlled key.
+        if !is_hex32(&blake3) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_manifest",
+                format!("asset {path:?} needs a blake3"),
+            );
+        }
         if cas_has(&state.config, &asset_key(&app.id, &blake3)).await {
             continue;
         }

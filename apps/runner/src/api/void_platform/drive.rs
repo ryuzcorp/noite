@@ -66,7 +66,7 @@ pub async fn drive_upload(
     validated: Validated,
     asset_manifest: HashMap<String, Value>,
     modules: Vec<(String, Vec<u8>)>,
-    staging_id: String,
+    _staging_id: String,
     entry: String,
     idempotency_key: Option<String>,
     client_sha: Option<String>,
@@ -82,7 +82,7 @@ pub async fn drive_upload(
         if path.is_empty()
             || path
                 .split('/')
-                .any(|s| s.is_empty() || s == "." || s == "..")
+                .any(|s| s.is_empty() || s == "." || s == ".." || s == ".git")
         {
             return Err(fail(format!(
                 "asset {raw_path:?} is not a safe relative path"
@@ -123,7 +123,6 @@ pub async fn drive_upload(
             }
         }
     }
-    let _ = entry;
     // Eligibility is checked in `deploy_handler` before payload shape, so a
     // deploy to a non-Void (git-sourced) project fails there no matter how
     // complete the upload is. This stays the single enforcement point.
@@ -133,8 +132,10 @@ pub async fn drive_upload(
     if !validated.deferred_edge.is_empty() {
         tracing::info!(edge = ?validated.deferred_edge, "void deploy defers edge translation to the MVP");
     }
-    let config = super::manifest::cello_config(&app.slug, &validated);
-    let work = std::env::temp_dir().join(format!("void-stage-{staging_id}"));
+    let config = super::manifest::cello_config(&app.slug, &validated, &entry);
+    // A fresh random work directory per deploy: the staging id is client
+    // input for uploaded modules, so it must never name the temp tree.
+    let work = std::env::temp_dir().join(format!("void-stage-{}", crate::models::new_id()));
     let tree = work.join("tree");
     if let Err(e) = stage_tree(&tree, &config, &modules, &assets).await {
         let _ = tokio::fs::remove_dir_all(&work).await;

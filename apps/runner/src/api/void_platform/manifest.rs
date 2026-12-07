@@ -236,8 +236,10 @@ pub fn validate_manifest(manifest: &Value) -> Result<Validated, Refusal> {
 /// Build the `dist/ssr/wrangler.json` the stock pipeline consumes, from a
 /// validated manifest. Binding *names* come from the manifest; resource
 /// identity is bucket-scoped by Cello per app fleet, except R2 bucket names
-/// which are slug-prefixed (globally addressed).
-pub fn cello_config(slug: &str, validated: &Validated) -> Value {
+/// which are slug-prefixed (globally addressed). `entry` is the boot
+/// module the deploy handler resolved (`workerMain` or the Void default):
+/// the config and the entry check agree on it.
+pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
     let manifest = &validated.manifest;
     let bindings = manifest.get("bindings").and_then(Value::as_object);
     let names = |key: &str| -> Vec<String> {
@@ -387,7 +389,7 @@ pub fn cello_config(slug: &str, validated: &Validated) -> Value {
 
     let mut config = serde_json::Map::new();
     config.insert("name".into(), Value::String(slug.to_string()));
-    config.insert("main".into(), Value::from("index.js"));
+    config.insert("main".into(), Value::from(entry));
     config.insert(
         "compatibility_date".into(),
         Value::String(default_compat_date()),
@@ -526,9 +528,11 @@ mod tests {
             "compatibilityFlags": ["export_commonjs_default"],
         }))
         .unwrap();
-        let config = cello_config("my-app", &validated);
+        let config = cello_config("my-app", &validated, "index.js");
         assert_eq!(config.get("name"), Some(&Value::from("my-app")));
         assert_eq!(config.get("main"), Some(&Value::from("index.js")));
+        let config = cello_config("my-app", &validated, "worker.js");
+        assert_eq!(config.get("main"), Some(&Value::from("worker.js")));
         let d1 = config
             .get("d1_databases")
             .and_then(Value::as_array)
