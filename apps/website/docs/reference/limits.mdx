@@ -7,7 +7,7 @@ description: Quotas, fleet bounds, rate limits, and the scale-to-zero sleep mech
 
 | Knob | Default | Effect |
 | --- | --- | --- |
-| `RUNNER_MAX_APPS_PER_USER` | `10` | Per-account app quota, enforced in the runner on create — API keys cannot bypass it |
+| `RUNNER_MAX_APPS_PER_USER` | `10` | Per-owner app quota, enforced in the runner on create — narrower grants cannot bypass it |
 | `RUNNER_MAX_ENVIRONMENTS_PER_APP` | `5` | [Preview environments](/apps/environments) per app, enforced at create |
 | `RUNNER_MAX_ENVIRONMENTS` | `25` | Preview environments per instance, enforced at create; each one is a Cello fleet and one on-demand certificate |
 | `RUNNER_BUILD_MAX_MB` | `2048` | Builds refused past this worktree size (MiB) |
@@ -39,15 +39,14 @@ Every app is its own Cello fleet on one host, each in its own cgroup with its ow
 
 ## Rate limits
 
-The edge (Caddy) limits every site before a request reaches a worker; the control UI adds finer limits of its own on sign-in routes. Requests per minute, `0` disables any of them:
+The edge (Caddy) limits every site before a request reaches a worker. Requests per minute, `0` disables any of them:
 
 | Layer | Var | Default | Scope | Over-limit |
 | --- | --- | --- | --- | --- |
-| Edge, per visitor | `NOITE_EDGE_RPM` | `1800` | Per client IP, per site: control, API, the fallback page, each app across all its hostnames | `429` + `Retry-After` |
+| Edge, per visitor | `NOITE_EDGE_RPM` | `1800` | Per client IP, per site: the API, the fallback page, each app across all its hostnames | `429` + `Retry-After` |
 | Edge, git | `NOITE_EDGE_GIT_RPM` | `120` | Per client IP on `git.` | `429` + `Retry-After` |
 | Edge, whole app | `NOITE_EDGE_APP_RPM` | `0` (none) | Per app, across every client | `429` + `Retry-After` |
-| Worker limiter | `NOITE_RATE_LIMIT_RPM` | `600` | Per client, per route class (`auth`/`invite`) | `429` + `Retry-After`, before better-auth or D1 |
-| better-auth budget | `NOITE_AUTH_RATE_LIMIT` | `600` | Per client on `/api/auth/*`, keyed on forwarded address | `429` |
+| Runner login | built in | `30` login requests per 10 min | Per client IP on the Void login flow | `429` |
 
 An app admin can override both app limits (per visitor and whole app) in the app's **Settings → Limits**. The edge counts over a sliding window whose whole-event budget never exceeds the configured rate: 1800/min lets 300 requests through in any 10 seconds, and below 6/min the window widens so a small limit stays small (1/min is one request per 60 s). `Retry-After` carries the real remaining time of the limit that refused. Per-visitor limits group IPv6 addresses by `/64`. Behind a proxy, see [Edge protection](/self-hosting/protection).
 

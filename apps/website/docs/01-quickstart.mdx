@@ -1,13 +1,13 @@
 ---
 title: Quickstart
-description: Install Noite on a fresh server with one command, then deploy your first app with git push.
+description: Install Noite on a fresh server with one command, pair the dashboard, then deploy your first app with git push.
 ---
 
 From a fresh Ubuntu or Debian server to a live app. You need a server with a public IP, ports 80 and 443 free, and 2 GB of memory. Nothing gets cloned or built: the server pulls the release image, and your laptop needs only `git`.
 
 <Steps>
   <Step title="Point DNS at the server">
-    Add `A` records for `app.<domain>`, `api.<domain>`, `git.<domain>` and `*.<domain>` pointing at the server. To try Noite without a domain, skip this: the installer falls back to `<server-ip>.sslip.io`, which resolves every subdomain to your IP.
+    Add `A` records for `api.<domain>`, `git.<domain>` and `*.<domain>` pointing at the server. To try Noite without a domain, skip this: the installer falls back to `<server-ip>.sslip.io`, which resolves every subdomain to your IP.
   </Step>
   <Step title="Run the installer">
     ```bash
@@ -15,11 +15,18 @@ From a fresh Ubuntu or Debian server to a live app. You need a server with a pub
     ```
     It asks for the base domain (Enter keeps `<server-ip>.sslip.io`), installs Docker if missing, generates secrets into `/opt/noite/.env`, starts Noite and waits until it is ready. See [Install](/self-hosting/install) for its options.
   </Step>
-  <Step title="Create the admin account">
-    Open `https://app.<domain>` and register with a passkey. The first account needs no invitation and becomes the admin, so do this right away.
+  <Step title="Mint the first operator grant">
+    On the server:
+    ```bash
+    cd /opt/noite && docker compose exec -T noite noite-runner admin init
+    ```
+    It prints the first operator grant's bearer once — keep it like a password. Noite has no accounts page: this grant is your identity.
   </Step>
-  <Step title="Create an app and an API key">
-    In the control UI, go to **Apps → New app**. Start blank, import a public GitHub repo, or pick a template, then confirm the slug (e.g. `hello`). Then open **Account → API keys** and create a key; it is the password for `git push`.
+  <Step title="Pair the dashboard">
+    Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve the pairing challenge from the server (`noite-runner admin approve create --principal <id> --challenge <challenge>`). The browser exchanges the one-use code for a grant it keeps in memory only. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
+  </Step>
+  <Step title="Create an app">
+    In the paired dashboard, create an app and give it a slug (e.g. `hello`). Creating the app provisions its `git` remote. Then mint a push grant for it (`admin grant create`) — the grant's bearer is the password for `git push`.
   </Step>
   <Step title="Write a Worker">
     On your laptop:
@@ -43,10 +50,10 @@ From a fresh Ubuntu or Debian server to a live app. You need a server with a pub
     ```bash
     git init -b main
     git add -A && git commit -m "first deploy"
-    git remote add origin "https://git:<api-key>@git.<domain>/hello"
+    git remote add origin "https://git:<grant>@git.<domain>/hello"
     git push -u origin main
     ```
-    Every push to `main` deploys. The app's **Deployments** tab shows the build log.
+    Authenticate as user `git` with a grant bearer (one carrying `project:deploy` on the app) as the password. Every push to `main` deploys; the dashboard shows the build log.
   </Step>
   <Step title="Open the app">
     Open `https://hello.<domain>`. The first visit to a new hostname waits a few seconds while its certificate is issued.
@@ -54,7 +61,7 @@ From a fresh Ubuntu or Debian server to a live app. You need a server with a pub
 </Steps>
 
 :::tip
-To try Noite on your own machine instead, no server needed: `curl -fsSLO https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.yaml && docker compose up -d`, then open `http://noite.localhost:9080` and push to `http://git:<api-key>@git.noite.localhost:9080/<slug>`.
+To try Noite on your own machine instead, no server needed: `curl -fsSLO https://raw.githubusercontent.com/ryuzcorp/noite/main/docker/compose.yaml && docker compose up -d`, mint the operator grant on the container (`docker compose exec -T noite noite-runner admin init`), then pair `https://app.noite.now` at `http://api.noite.localhost:9080`.
 :::
 
 ## Next steps

@@ -13,8 +13,8 @@
 #                        and the generated master.key when the install does
 #                        not set NOITE_MASTER_KEY
 #   rustfs-data.tar.age  the bundled bucket: `git/` bundles, `fleets/`
-#                        production + preview Cello state, `control/` UI
-#                        worker + its D1, `runner/state/` snapshots
+#                        production + preview Cello state, `runner/state/`
+#                        snapshots
 #   MANIFEST             plaintext metadata: format marker, stamp, project,
 #                        bucket mode, recipient (public), per-tar plaintext
 #                        hashes the restore cross-checks after decrypting
@@ -360,9 +360,6 @@ fi
 echo "==> tar volumes into private scratch"
 for vol in $VOLUMES; do
   name="${PROJECT}_${vol}"
-  # The control operator token file is derived state (rewritten on every
-  # control spawn from the encrypted DB row) and a plaintext secret: leave
-  # it out. The pattern matches nothing in the other volumes.
   # The helper runs as root with a default umask, so the tar is root-owned:
   # force 0600 inside the helper (umask for creation, chmod for a pre-
   # existing archive, which tar truncates in place without touching its
@@ -371,7 +368,7 @@ for vol in $VOLUMES; do
   "$ENGINE" run --rm --entrypoint sh \
     -v "${name}:/vol:ro" \
     -v "${SCRATCH}:/out:z" \
-    "$HELPER" -c "umask 077; tar -cf /out/${vol}.tar --exclude=./runner/control-operator-token -C /vol . && chmod 600 /out/${vol}.tar"
+    "$HELPER" -c "umask 077; tar -cf /out/${vol}.tar -C /vol . && chmod 600 /out/${vol}.tar"
   echo "    ${vol}.tar (scratch)"
 done
 

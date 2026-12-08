@@ -31,7 +31,7 @@ An environment never inherits the app's variables ([Configure](/apps/configure#e
 
 ## Access
 
-An environment is **members only** by default. Its sites run an access gate (`forward_auth` in the generated Caddyfile): a request without the gate's cookie is redirected to the control UI (`/api/env-auth?env=&app=&return=`), which checks the session and the app's `view` role and mints a short-lived token (60 s). A signed-out visitor lands on the login screen with the environment as its `return`, so signing in comes straight back. The runner's edge verifies that token and sets a host-only, `HttpOnly`, `SameSite=Lax` `__noite_env` cookie on the environment's own host, valid for 12 hours — so signing in to the control UI once is enough, and the cookie never travels to the control UI, to production, or to another environment. The gate reads it and then strips it from the `Cookie` header, so the environment's app never sees it.
+An environment is **members only** by default. Its sites run an access gate (`forward_auth` in the generated Caddyfile): a request without the gate's cookie is redirected to the install's auth endpoint, which checks the caller's grant and mints a short-lived token (60 s). The runner's edge verifies that token and sets a host-only, `HttpOnly`, `SameSite=Lax` `__noite_env` cookie on the environment's own host, valid for 12 hours — so one sign-in covers every environment, and the cookie never travels to production or to another environment. The gate reads it and then strips it from the `Cookie` header, so the environment's app never sees it.
 
 An admin can flip **Public** on an environment (e.g. `staging`) to serve it to anyone with the URL — no gate. The environment site carries `Cross-Origin-Resource-Policy: same-site`, and a same-site frame gets `Cross-Origin-Embedder-Policy: credentialless` (cross-origin images, scripts and fonts still load, without cookies). Open the environment in its own tab to see it exactly as visitors do.
 
@@ -63,7 +63,7 @@ noite environments vars unset staging API_URL --slug my-app
 noite environments delete staging --slug my-app
 ```
 
-The commands are thin clients over the control UI's MCP endpoint ([CLI](/reference/cli)), so an agent gets the same surface: `list_environments`, `create_environment`, `delete_environment`, `deploy_environment`, `set_environment_public`, `environment_env_list`, `environment_env_set` and `environment_env_unset` ([Agents](/reference/mcp)).
+The commands are thin clients over the install's MCP endpoint ([CLI](/reference/cli)), so an agent gets the same surface: `list_environments`, `create_environment`, `delete_environment`, `deploy_environment`, `set_environment_public`, `environment_env_list`, `environment_env_set` and `environment_env_unset` ([Agents](/reference/mcp)).
 
 ## Limitations
 

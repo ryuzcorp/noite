@@ -1,39 +1,37 @@
 ---
 title: Agents (MCP)
-description: Point an MCP client at a Noite install — the endpoint, the API key, copyable setup, and the tool list.
+description: Point an MCP client at a Noite install — the endpoint, the grant, copyable setup, and the tool list.
 ---
 
-Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) server, so a coding agent can list apps, create one, read its code, follow a deploy, debug it and set variables. The agent runs as the account its API key belongs to, with that account's collaborator roles.
+Noite runs a hosted [Model Context Protocol](https://modelcontextprotocol.io/) server on the runner itself, so a coding agent can list projects, follow a deploy, debug it and set variables. The agent runs as the grant its bearer belongs to, with that grant's scopes — project tools take a `projectId`, and every call is scoped exactly like the same route over `/v2`.
 
 ## Endpoint
 
 | | |
 | --- | --- |
-| URL | `https://app.<domain>/mcp` (the control UI origin plus `/mcp`) |
+| URL | `https://api.<domain>/v2/mcp` (the runner API origin plus `/v2/mcp`) |
 | Method | `POST`, one JSON-RPC 2.0 message per request |
 | Transport | Streamable HTTP in its plain-JSON mode — stateless, no session, no SSE |
-| Auth | `Authorization: Bearer noite_…` |
+| Auth | `Authorization: Bearer <grant>` |
 
-The server implements protocol revision `2025-06-18` and reports itself as `noite`. Because the transport is stateless, `GET` and `DELETE` answer `405`, and a notification answers `202` with no body. A bearer token is required on every request; there is no OAuth and no session.
+The server implements protocol revision `2025-06-18` and reports itself as `noite`. Because the transport is stateless, `GET` and `DELETE` answer `405`, and a notification answers `202` with no body. A bearer grant is required on every request; there is no OAuth and no session.
 
-## API key
+## Grant
 
-The key is a normal account API key created on `/account` with the **App Management** scope (`apps: manage`) — the same scope `git push` uses. A key without it is refused. The key is shown once at creation; keep it secret, since anyone holding it can act as you.
-
-For an agent, narrow the key when you mint it ([API keys](/reference/api-keys)): limit it to the apps it works on, cap it at the role it needs (a `push` ceiling keeps an agent out of variables, settings and protected branches), and give it an expiry. The restrictions apply to every tool below and to git with the same key.
+Mint a grant for the agent on the server (`noite-runner admin grant create --principal <id> --scope project:read --scope project:deploy --project <id>`), narrowed to the project it works on. The key is shown once at creation; keep it secret, since anyone holding it can act with its scopes. A `project:deploy` ceiling keeps an agent out of nothing it needs to ship, while `project:read` alone is enough to observe; data tools need `project:data:write`, previews need `project:preview`, sandboxes need `project:sandbox`.
 
 :::tip
-Every tool takes `app` — an app slug or id — and resolves your role on that app exactly as the UI does, then applies the key's app set and role ceiling. An agent can do what a collaborator of its effective role can do on that app, and nothing more. `list_apps` returns only the apps the key may act on, and `create_app` is refused for an app-restricted key.
+Every tool takes `projectId` and resolves the grant's scopes on that project exactly as the `/v2` routes do. `list_projects` returns only the projects the grant may act on. A revoked grant stops working everywhere at once.
 :::
 
 ## Setup
 
-The **Connect an agent** card on `/account` shows all three snippets, filled in with the key you just created and generated from the control UI's own origin. Paste the one for your client:
+Paste the one for your client, with the bearer filled in:
 
 **Claude Code** — one terminal command:
 
 ```bash
-claude mcp add --transport http noite https://app.<domain>/mcp --header "Authorization: Bearer noite_…"
+claude mcp add --transport http noite https://api.<domain>/v2/mcp --header "Authorization: Bearer <grant>"
 ```
 
 **Cursor** — `.cursor/mcp.json` in the project (or `~/.cursor/mcp.json` for every project):
@@ -43,9 +41,9 @@ claude mcp add --transport http noite https://app.<domain>/mcp --header "Authori
   "mcpServers": {
     "noite": {
       "headers": {
-        "Authorization": "Bearer noite_…"
+        "Authorization": "Bearer <grant>"
       },
-      "url": "https://app.<domain>/mcp"
+      "url": "https://api.<domain>/v2/mcp"
     }
   }
 }
@@ -55,97 +53,47 @@ claude mcp add --transport http noite https://app.<domain>/mcp --header "Authori
 
 ```toml
 [mcp_servers.noite]
-url = "https://app.<domain>/mcp"
-http_headers = { Authorization = "Bearer noite_…" }
+url = "https://api.<domain>/v2/mcp"
+http_headers = { Authorization = "Bearer <grant>" }
 ```
-
-After the key's first sighting the card shows the placeholder `noite_…`; mint a new key to get a filled snippet again.
 
 ## Tools
 
-| Tool | Does | Role |
+| Tool | Does | Scope |
 | --- | --- | --- |
-| `list_apps` | Lists the apps this account can see, with slug, status and URL. | `view` |
-| `get_app` | One app's status, your role, URL and git remote. | `view` |
-| `list_templates` | Lists the templates this Noite ships. | — |
-| `create_app` | Creates an app — blank, a public GitHub import, or a template — and returns push instructions. | app quota |
-| `deploy_status` | An app's deploy state and recent deploys; pass `environment` for one preview environment. Poll this after a push. | `view` |
-| `deploy_log` | One deploy's build log (the newest by default). | `view` |
-| `app_logs` | The app's recent runtime log lines (trailing tail, default 200); pass `environment` for one preview environment. | `view` |
-| `app_errors` | Error issues grouped by fingerprint, with 24-hour counts; pass `environment` for one preview environment. | `view` |
-| `env_list` | Environment variables; values are hidden unless they are `0`/`1` flags. | `view` |
-| `env_set` | Sets an environment variable for the next deploy. | `admin` |
-| `env_unset` | Removes an environment variable. | `admin` |
-| `repo_branches` | Branches with tip, last commit and distance from the default branch. | `view` |
-| `repo_tree` | The file tree at a ref (default: what is deployed, else the default branch). | `view` |
-| `repo_file` | One file's contents at a ref. | `view` |
-| `repo_log` | Commit history, newest first, optionally scoped to a path. | `view` |
-| `repo_commit` | One commit's metadata, changed files and patch. | `view` |
+| `list_projects` | Lists the projects this grant can see, with slug, status and URL. | any |
+| `get_project` | One project's serving status. | `project:read` |
+| `deploy_status` | One deployment's persisted status. Poll this after a push. | `project:read` |
+| `deploy_log` | One deployment's stored build log. | `project:read` |
+| `deploy_target` | Queues one production deployment attempt for a pinned SHA (idempotent on the key). | `project:deploy` |
+| `rollback_target` | Rolls the production target back to a SHA, pinning the rejected tip first. | `project:deploy` |
+| `project_sync_status` | The GitHub observe loop status and the production target pointers. | `project:read` |
+| `list_previews` | Lists a project's preview targets with status. | `project:read` |
+| `create_preview` | Gets or creates the preview target for a branch (`sourceRef` like `refs/heads/feat`) and queues a deploy of its tip. | `project:preview` |
+| `delete_preview` | Tears a preview target down (fleet, `envs/` storage, target row). | `project:preview` |
+| `get_preview_url` | One preview target's hostnames. | `project:read` |
+| `replay_run` | Queues a Replay comparison of two pinned SHAs under one scenario. | `project:replay` |
+| `replay_status` | One Replay run's lifecycle and pins. | `project:replay` |
+| `replay_diff` | One Replay run's redacted semantic diff. | `project:replay` |
+| `error_inspect_for_replay` | Bundles a captured error (trace, route, serving SHA, D1 schema) for Replay scenario authoring. Never carries PII or auth headers. | `project:read` |
+| `sandbox_open` | Opens a commit-bound workspace at a pinned SHA. | `project:sandbox` |
+| `sandbox_exec` | Starts, polls, or cancels a workspace command. | `project:sandbox` |
+| `sandbox_ports` | Grants, lists, or revokes forwarded-port grants. | `project:sandbox` |
+| `app_logs` | The app's recent runtime log lines (oldest first); pass `environmentId` for one preview target. | `project:read` |
+| `app_errors` | Error issues grouped by fingerprint, with occurrences. | `project:read` |
+| `env_list` | Environment variable names with masked values (secrets never returned); `targetId` addresses one preview target's overrides. | `project:read` |
+| `env_set` | Writes one env var (the audit row names the variable, never its value); `targetId` writes one preview target's overrides. | `project:deploy` |
+| `d1_query` | Runs one SQL statement against a project's D1 database (always audited). | `project:data:write` |
 
-Preview environments have their own tools. Each takes `app`, and an `environment` is named by its label or its id:
-
-| Tool | Does | Role |
-| --- | --- | --- |
-| `list_environments` | Lists an app's environments: label, what each tracks, status, URL, public flag. | `view` |
-| `create_environment` | Creates a branch's environment and deploys its head. `main` is refused; the label follows the branch. | `push` |
-| `deploy_environment` | Re-deploys an environment at its ref's current head. | `push` |
-| `delete_environment` | Deletes an environment, its fleet, its storage and its deploys. | `admin` |
-| `set_environment_public` | Serves an environment to anyone with the URL, or back to members only. | `admin` |
-| `environment_env_list` | The environment's own variables (values hidden unless they are `0`/`1` flags); previews never inherit the app's variables. | `view` |
-| `environment_env_set` | Sets one override for the environment. | `push` |
-| `environment_env_unset` | Removes a variable (the name is unset for the environment afterwards). | `push` |
-
-Every environment tool reports the environment's URL, `<label>.<slug>.<base>`, and `deploy_environment` returns the deploy id `deploy_log` reads. The same surface is on the command line: `noite environments` ([CLI](/reference/cli#environments)).
-
-`create_app` takes a `source` of `blank`, `{ kind: "github", url, ref? }` or `{ kind: "template", template }`, and enforces the same per-account app limit as the UI ([Limits](/reference/limits)). A GitHub import obeys the same rules as the UI: public `https://github.com/<owner>/<repo>` only, one-time copy, 500 MiB and 10 minutes ([Create an app](/apps/create#import-from-github)).
-
-## The agent loop
-
-The tools above read; these write. Each one takes `app` and answers a **refusal** an agent can act on — as `structuredContent.refusal` on the error result, with a stable `code` (`protected_branch`, `stale_tip`, `not_mergeable`, `not_open`, `forbidden`, `no_deploy`, `branch_exists`, `branch_missing`, `not_found`, `invalid`, `conflict`) plus a `hint`:
-
-| Tool | Does | Role |
-| --- | --- | --- |
-| `commit_files` | Writes, deletes and moves files on a branch (creating it from `base` when it does not exist), as one commit. `expectedTip` is a compare-and-set: a branch that moved is refused with `stale_tip`. Answers the commit sha and the deploy it triggered, if any. | `push` |
-| `create_branch` | Creates a branch at a ref or commit. An existing name is `branch_exists`. | `push` |
-| `delete_branch` | Deletes a branch and its preview environment. The default branch is `protected_branch`. | `admin` |
-| `list_prs` | Pull requests, newest first, with the open/closed/merged counts. `state` filters the list. | `view` |
-| `get_pr` | One pull request: state, mergeability, reviews, approvals, the checks that gate merging, and the preview environment tracking the head branch. | `view` |
-| `create_pr` | Opens a pull request from a branch. | `push` |
-| `comment_pr` | Comments on the conversation, or on one diff line when the full anchor is given. | `push` |
-| `review_pr` | Approves or requests changes (never your own pull request). | `push` |
-| `merge_pr` | Squash-merges, respecting branch protection: conflicts, a missing branch and too few approvals are refusals, not errors. `deleteBranch` removes the head branch and its preview. | `push` |
-| `close_pr` | Closes a pull request without merging. | `push` |
-| `rollback` | Re-runs a previous successful deploy's sha — production, or one environment. | `push` |
-| `redeploy` | Re-runs the deploy that is live now (the UI's Redeploy). Nothing deployed yet is `no_deploy`. | `push` |
-| `cancel_deploy` | Stops an in-flight deploy. A finished one is `not_open`. | `push` |
-| `wait_for_deploy` | One bounded long poll of a deploy row: returns the moment it is terminal, or after `maxWaitSeconds` (≤ 60) with the row it last saw and a `resume` hint. The transport is stateless — call it again to keep waiting. | `view` |
-
-A typical loop, all with one API key:
+A typical loop, all with one grant:
 
 ```text
-create_app            → slug, git remote
-commit_files          → sha (expectedTip = the tip you last read)
-create_pr             → number, merge state
-wait_for_deploy       → the preview deploy of the head commit
-merge_pr              → merge sha
-wait_for_deploy       → the deploy of the merge on the base branch
-rollback              → re-run a previous sha, if the deploy goes wrong
+deploy_target       → the deploy id for a pinned SHA
+deploy_status       → poll until the deploy is terminal
+deploy_log          → the build log, if it went wrong
+rollback_target     → re-run a previous SHA, if the deploy goes wrong
 ```
-
-The same loop is on the command line: `noite pr`, `noite rollback`, `noite logs`, `noite deploy status|wait` ([CLI](/reference/cli)).
-
-### Committing with a key, without MCP
-
-`POST /api/apps/{id}/source/commit` takes the same profile key as `Authorization: Bearer noite_…` (scope **App Management**), gated on that app exactly like `/mcp`, so an agent or a CI step can commit straight from its own HTTP client:
-
-```bash
-curl -X POST https://app.<domain>/api/apps/<app-id>/source/commit \
-  -H "Authorization: Bearer noite_…" -H "content-type: application/json" \
-  -d '{"message":"fix typo","branch":"main","expectedTip":"<sha>","files":[{"path":"README.md","content":"# hi\n"}]}'
-```
-
-`expectedTip` is optional and is the same compare-and-set `commit_files` uses.
 
 ## Pushing instead
 
-`create_app` is not the only way in. An agent with git access can push to a slug that does not exist yet and create the app that way; it becomes the pusher's, with them as admin ([Create by pushing](/apps/create#create-by-pushing)). For everything else, `repo_*` reads and the `deploy_*`, `app_*` and `env_*` tools cover the same ground the app detail page does.
+MCP is not the only way in. An agent with git access pushes over smart-HTTP with a `project:deploy` grant as the Basic `git` password; an unknown slug is a plain 404 — nothing is created by pushing ([Create an app](/apps/create)).

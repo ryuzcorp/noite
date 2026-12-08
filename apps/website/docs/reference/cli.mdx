@@ -3,7 +3,7 @@ title: CLI
 description: Deploy prebuilt dist directories over Git smart-HTTP with @noitenow/cli.
 ---
 
-`@noitenow/cli` deploys a CI-built `dist` plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP — zero server build. Same auth as `git push` (Basic `git` + profile API key, `push` role suffices, never force).
+`@noitenow/cli` deploys a CI-built `dist` plus `wrangler.jsonc` as a synthetic fast-forward commit over Git smart-HTTP — zero server build. Same auth as `git push` (Basic `git` + a grant bearer carrying `project:deploy`, never force).
 
 ## Install
 
@@ -33,7 +33,7 @@ Flags fall back to env, then to GitHub Actions context:
 | `--message` | — | `deploy <sha12>` |
 | `--comment` | — | `update` (`create` / `off`) |
 
-A slug that spells a platform host is refused: the configured control subdomain (`app` in prod), `api`/`git` under every tenant base, and the hidden pod labels. With the control UI on the bare domain (the dev default) `app` is an ordinary tenant slug. The tree carries `dist/*` + `wrangler.jsonc` with no `package.json`, so the runner skips to release → `cello deploy`. Commits parent the remote tip (fast-forward); values are never logged, and the token is passed to `git` as its HTTP Basic auth header through the environment — never in the remote URL, the process arguments or the workdir's `.git/config`, so a retained temp dir holds no key.
+A slug that spells a platform host is refused: `api`/`git` under every tenant base, the control subdomain when the install sets one, and the hidden pod labels. Otherwise the tree carries `dist/*` + `wrangler.jsonc` with no `package.json`, so the runner skips to release → `cello deploy`. Commits parent the remote tip (fast-forward); values are never logged, and the token is passed to `git` as its HTTP Basic auth header through the environment — never in the remote URL, the process arguments or the workdir's `.git/config`, so a retained temp dir holds no key.
 
 ## Workflow
 
@@ -70,9 +70,9 @@ noite environments vars unset staging API_URL --slug my-app
 noite environments delete staging --slug my-app
 ```
 
-An environment is named by its **label** (e.g. `staging`) or its id. The app is resolved from `--slug`/`NOITE_SLUG`/the repo name, and the API key from `--token`/`NOITE_API_KEY` — the same profile key `deploy` uses, which needs `view` to read, `push` to create, redeploy or set overrides, and `admin` to delete or toggle public.
+An environment is named by its **label** (e.g. `staging`) or its id. The app is resolved from `--slug`/`NOITE_SLUG`/the repo name, and the grant from `--token`/`NOITE_API_KEY` — the same grant `deploy` uses, which needs `project:read` to read, `project:deploy` to create, redeploy or set overrides, and `project:deploy` on the project plus an instance grant to delete or toggle public.
 
-These commands do not use Git: they talk to the control UI's MCP endpoint ([Agents](/reference/mcp)), so they need the control UI's **origin** rather than the git base. `--app-url`/`NOITE_APP_URL` names it; without either it is derived from `--url`: `https://git.<domain>` → `https://app.<domain>`, and the bare base on a localhost install (`http://git.noite.localhost:9080` → `http://noite.localhost:9080`, where control runs).
+These commands do not use Git: they talk to the install's MCP endpoint, so they need the app **origin** rather than the git base. `--app-url`/`NOITE_APP_URL` names it; without either it is derived from `--url`: `https://git.<domain>` → `https://app.<domain>`, and the bare base on a localhost install (`http://git.noite.localhost:9080` → `http://noite.localhost:9080`).
 
 The same flags (`--slug`, `--token`, `--url`, `--app-url`) apply to every subcommand. Nothing is written to `$GITHUB_OUTPUT`, and no PR comment is posted: these are interactive commands, not the deploy step.
 
@@ -100,4 +100,21 @@ noite deploy wait --slug my-app --environment staging
 
 `deploy wait` re-calls `wait_for_deploy` (at most 25 s per call by default) until the deploy reaches a terminal status, then prints it; `--timeout` (default 900 s) bounds the whole wait. `--deploy-id`, `--sha` and `--environment` choose which row it follows.
 
-Every one of these talks to the control UI's MCP endpoint, so they need the control origin rather than the git base: `--app-url`/`NOITE_APP_URL`, else derived from `--url` as described above.
+Every one of these talks to the install's MCP endpoint, so they need the app origin rather than the git base: `--app-url`/`NOITE_APP_URL`, else derived from `--url` as described above.
+
+## The runner API from a terminal
+
+The Farol-native commands talk to the runner's `/v2` API directly — no app origin involved. They take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history:
+
+```bash
+export NOITE_RUNNER_URL=https://api.<domain> NOITE_GRANT=<grant>
+noite project list
+noite project deploy --project <id> --sha <sha>
+noite project rollback --project <id> --sha <sha>
+noite init --display operator     # on the server: bootstraps over the local admin socket
+noite grant create --principal <id> --scope project:deploy --project <id>   # on the server: mints a scoped grant
+```
+
+## Void CLI login
+
+The stock Void CLI logs in through the browser against your install: `void connect` opens `GET /auth/login` on the runner (PKCE, `provider=noite`), which renders the runner-owned approval page. Approve it locally — `POST /auth/cli/approve` carrying any grant minted elsewhere — and the page hands the CLI a one-time code it exchanges for a login grant (`void cli login`, 30 days). Approval needs a grant minted anywhere else, so a leaked login grant can never approve further logins. See the discovery document at `/.well-known/void-platform` for the install's login method and capabilities.

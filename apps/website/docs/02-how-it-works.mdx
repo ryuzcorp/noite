@@ -1,18 +1,16 @@
 ---
 title: How it works
-description: The runner supervises Caddy, the control UI, and one Cello fleet per app over a single S3 bucket.
+description: The runner supervises Caddy and one Cello fleet per app over a single S3 bucket.
 ---
 
-Noite is one image, `ghcr.io/ryuzcorp/noite`. The runner is PID 1 (under `tini`) and supervises every other process. State lives in one S3 bucket; the `/data` volume is a rebuildable cache.
+Noite is one image, `ghcr.io/ryuzcorp/noite`. The runner is PID 1 (under `tini`) and supervises every other process. State lives in one S3 bucket; the `/data` volume is a rebuildable cache. There is no control UI process: the runner is headless, and operators reach it over its API with grants it minted.
 
 ## Process tree
-
 ```
 tini (PID 1: reaps zombies, forwards signals)
-└── noite-runner                      root; API on :8080
-    ├── caddy run                      :80/:443, admin 127.0.0.1:2019
-    ├── cello  control fleet #0       public 127.0.0.1:8090, internal 0.0.0.0:8091
-    ├── cello  tenant fleet × N       uid fleet (10020); public 0.0.0.0:{p}, internal 127.0.0.1:{p+1}
+└── noite-runner                        root; API on :8080
+    ├── caddy run                      :80/:443 (or Cloudflare Tunnel ingress), admin 127.0.0.1:2019
+    ├── cello  tenant fleet × N        uid fleet (10020); public 0.0.0.0:{p}, internal 127.0.0.1:{p+1}
     └── bun / node / sh               installs, builds and release, one uid per app (10030+), transient
 ```
 
@@ -20,9 +18,9 @@ The runner owns every child's lifecycle: restart with 1–30 s backoff, SIGTERM 
 
 ## Ports
 
-Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443). `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); exhaustion errors instead of wandering into ephemeral ports.
+Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); exhaustion errors instead of wandering into ephemeral ports.
 
-The edge routes by Host: the control subdomain serves the UI, `api.`/`git.` reach the runner, `{slug}.<domain>` reaches the app's fleet. It also rate-limits every site before a request reaches a worker; see [Edge protection](/self-hosting/protection).
+The edge routes by Host: `api.`/`git.` reach the runner, `{slug}.<domain>` reaches the app's fleet. It also rate-limits every site before a request reaches a worker; see [Edge protection](/self-hosting/protection).
 
 ## Bucket layout
 
@@ -33,15 +31,15 @@ Under `s3://<bucket>/`:
 | `git/{slug}/` | Tip bundles from Git HTTP plus a `MANIFEST.json` linearization point (`{seq, refs}`) |
 | `fleets/{slug}/` | Tenant Cello state, deploys, and telemetry |
 | `envs/{slug}/{label}/` | One [preview environment](/apps/environments)'s Cello and storage (starts empty, never seeded from production) |
-| `control/` | UI worker bundle, its D1 (accounts, email invitations, the waitlist switch) and the control fleet's own telemetry |
+| `control/` | The runner's own telemetry (keyed on the reserved `_control` slug) |
 | `runner/state/` | Runner SQLite snapshots plus the `owner.json` fence |
 
 The bundled RustFS store provides this bucket with zero config; production uses a qualified store. See [Storage](/self-hosting/storage).
 
 ## A push, end to end
 
-1. `git push` hits smart-HTTP at `git.<domain>/<slug>` (Basic `git` plus a profile API key).
-2. receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST.json` linearization point, so half-written pushes stay invisible.
+1. `git push` hits smart-HTTP at `git.<domain>/<slug>` (Basic `git` plus a grant bearer carrying `project:deploy`).
+2. receive-pack writes the tip as `refs/heads/main/<sha>.bundle` plus the `MANIFEST.json` linearization point, so half-written pushes stay invisible. Unknown slugs 404 — nothing is created by pushing.
 3. The runner checks out a worktree and runs the sandboxed install and build with the project's package manager (Bun by default; npm, pnpm and Yarn through jup) when declared. It then picks the config to deploy: what the build wrote, else the source's Wrangler config, else a `cloudflare.config.ts` converted to one, else one it generates for a static site or a `package.json` `main` Worker ([Build](/apps/build#which-config-deploys)).
 4. The optional `release` command runs (migrations). Noite strips its own `release` key before deploying; Cello rejects unknown keys.
 5. `cello deploy` uploads, then the runner spawns the fleet or calls `POST /reload` on its internal listener.
@@ -59,3 +57,7 @@ flowchart LR
 ```
 
 Idle apps sleep and wake transparently; see [Observe](/apps/observe). Tenant isolation details live in [Tenancy](/self-hosting/tenancy).
+
+## Operating it
+
+Grants are the only credentials: `noite-runner admin init` mints the first operator grant on the server (`admin grant create` mints narrower ones, `admin recover` replaces a lost one), and the browser dashboard at `https://app.noite.now` pairs by exchanging a one-use code the operator approves over the same local admin socket. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).

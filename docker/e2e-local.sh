@@ -466,7 +466,7 @@ while [ "$attempt" -lt 100 ]; do
     # per-fleet maxima land in the always-uploaded report as
     # fleet-peaks.json, next to the human-readable lane-stats.txt lines.
     # Only tenant fleets count: the `runner` leaf holds the platform itself
-    # (runner, Caddy, the control fleet), not a tenant footprint.
+    # (runner, Caddy), not a tenant footprint.
     # Best-effort: never fails the lane.
     {
       echo "==> fleet peaks at suite end"

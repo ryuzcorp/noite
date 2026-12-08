@@ -9,17 +9,17 @@ Base: the runner listens on `127.0.0.1:8080` in-container; Caddy serves it at `a
 
 | Credential | Sent as | Used for |
 | --- | --- | --- |
-| `RUNNER_TOKEN` | `Authorization: Bearer <token>` (or `x-runner-token` / `x-host-token` / `x-agent-token` fallback) | Runner API, control UI server calls |
-| Profile API key | Git Basic `git:<key>` | `git push` / `git fetch` on smart-HTTP remotes |
-| Collaborator role | Assigned per app | `view` = fetch only, `push` = create + fast-forward, `admin` = anything |
+| `RUNNER_TOKEN` | `Authorization: Bearer <token>` (or `x-runner-token` / `x-host-token` / `x-agent-token` fallback) | Runner `/v1` operator API |
+| Grant bearer | Git Basic `git:<bearer>` | `git push` (needs `project:deploy`) / `git fetch` (needs `project:read`) on smart-HTTP remotes |
+| Grant bearer | `Authorization: Bearer <bearer>` | Runner `/v2` API (pairing, projects, storage, MCP) — scoped per grant |
 
 ```bash
 curl -H "Authorization: Bearer $RUNNER_TOKEN" https://api.<domain>/v1/apps
 ```
 
-The control UI uses the bearer token server-side; browsers never see it. Git smart-HTTP verifies the API key via the UI's `/internal/git-auth` and enforces the collaborator role per slug. Unknown slugs 404 at auth.
+The browser dashboard pairs over `/v2/pairing` and keeps its grant in memory only — it never sees `RUNNER_TOKEN`. Git smart-HTTP authenticates the bearer against the runner database and enforces one scope per operation. Unknown slugs 404 at auth, and pushing to one never creates an app.
 
-A profile API key stops working the moment its owner is banned: every consumer (git smart-HTTP's `/internal/git-auth`, `/mcp`, and event ingest) refuses a key whose account is banned, and the ban deletes the account's keys. An unban does not restore a deleted key — mint a new one.
+A revoked grant stops working everywhere at once: git, `/v2`, and event ingest refuse it, and un-revoking is impossible — mint a new one.
 
 Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`.
 

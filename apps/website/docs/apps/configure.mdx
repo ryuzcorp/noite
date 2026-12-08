@@ -45,19 +45,21 @@ route and the hostname's certificate.
 
 Settings → Limits (app admins). Requests per minute the edge lets through to this app, across all its hostnames: per visitor (client IP) and for the whole app. Leave a field empty for the platform default or enter `0` for no limit; the edge applies a change within seconds. Past a limit, visitors get `429 Too Many Requests` with `Retry-After`. Behind a proxy the edge does not trust, per-visitor limits are off and the field says so. See [Edge protection](/self-hosting/protection).
 
-## Collaborators
+## Grants
 
-Settings → Collaborators. Roles, weakest first:
+Access is a grant, minted on the server (`noite-runner admin grant create`) or through the paired dashboard — never an account or an invitation. A grant carries scopes, optionally narrowed to one project (and, for previews, one target):
 
-| Role | Can |
+| Scope | Can |
 | --- | --- |
-| `view` | Read the app, logs, metrics, storage |
-| `push` | Everything above, plus push code (create + fast-forward only) |
-| `admin` | Everything above, plus settings, env vars, domains, any push, collaborator management |
+| `project:read` | Read the app, logs, metrics, storage |
+| `project:preview` | Preview environments |
+| `project:replay` | Replay runs and their data |
+| `project:deploy` | Everything read allows, plus push code (create + fast-forward only) |
+| `project:data:read` / `project:data:write` | Read / write the app's data |
+| `project:sandbox` | Interactive workspace access |
+| `instance:admin` | Everything, on every app, plus platform management |
 
-Removing a collaborator asks first, then drops the grant and any invitation
-addressed to them: the account loses access immediately. Instance admins (the
-[operator track](/self-hosting/install)) manage every app without a grant.
+Revoking the grant (`admin grant revoke <id>`) removes access immediately. An instance grant manages every app without further grants.
 
 ## Source browser and web commits
 
@@ -83,4 +85,4 @@ Clicking a row opens the right-side row editor: every field stays raw text (neve
 
 Footer paging (page input, prev/next, 25/50/100 per page, record count) sits next to a **Data | Definition** switch; Definition shows the columns, indexes, foreign keys and the `CREATE TABLE` statement with a copy button.
 
-The control plane's own database (the `_control` admin home) uses the same editor: capabilities come from its write policy per table, secret columns render masked (`•••• redacted`) and are never filtered, sorted or written, and rows of `user`/`email_invite` link to the Users tab that owns them ("Manage in Users", with the tab's search prefilled from the row). A `view`-role collaborator sees the same editor with no write controls.
+Grants that may write see the same editor with full write controls; a grant limited to `project:read` sees it read-only.

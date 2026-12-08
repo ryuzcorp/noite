@@ -11,7 +11,7 @@ Caddy, Noite's edge, limits every public site before a request reaches a worker.
 
 | Limit | Default | Applies to |
 | --- | --- | --- |
-| `NOITE_EDGE_RPM` | 1800 per minute | Each visitor (client IP) on each site: the control UI, the API, the not-found page, and each app across all its hostnames |
+| `NOITE_EDGE_RPM` | 1800 per minute | Each visitor (client IP) on each site: the API, the not-found page, and each app across all its hostnames |
 | `NOITE_EDGE_GIT_RPM` | 120 per minute | Each visitor on `git.` |
 | `NOITE_EDGE_APP_RPM` | none | Each app, across all visitors together |
 
@@ -27,7 +27,7 @@ The edge also drops connections that take more than 10 seconds to send their req
 
 Asleep apps: when requests wake apps, at most `RUNNER_WAKE_CONCURRENCY` (default 4) cold-start at once. Later wakes wait their turn within `RUNNER_WAKE_TIMEOUT_S`, so a flood aimed at many sleeping apps cannot start all of them together.
 
-Every response the edge's routes answer carries `Server: noite`. That covers apps, the control UI, the API and the edge's own pages, and it replaces Caddy's value and any `Server` header the app sent, the same way Cloudflare answers `server: cloudflare`. One exception: Caddy answers an active ACME HTTP-01 certificate challenge before any route runs, so that response keeps `Server: Caddy`. A proxy in front (Cloudflare included) may also replace the value with its own, so don't treat `noite` as an unconditional fingerprint.
+Every response the edge's routes answer carries `Server: noite`. That covers apps, the API and the edge's own pages, and it replaces Caddy's value and any `Server` header the app sent, the same way Cloudflare answers `server: cloudflare`. One exception: Caddy answers an active ACME HTTP-01 certificate challenge before any route runs, so that response keeps `Server: Caddy`. A proxy in front (Cloudflare included) may also replace the value with its own, so don't treat `noite` as an unconditional fingerprint.
 
 ## Behind a proxy
 
@@ -45,11 +45,9 @@ With `NOITE_INGRESS=tunnel` (Cloudflare Tunnel), no entry is needed for the tunn
 
 With `CADDY_AUTO_HTTPS=off` on a real domain (Coolify, Railway) and no `NOITE_TRUSTED_PROXIES`, Noite turns per-visitor limits off rather than count every visitor as one. Per-app ceilings still apply, and the runner logs a warning at startup. Where the edge does count per visitor, a request whose resolved address is still loopback or private (an unlisted proxy Caddy could not see past) skips the per-visitor bucket instead of sharing one: the platform-wide ceilings and the login-request cap still bound it, but one unresolved address can no longer throttle the whole install as a single visitor.
 
-## Headers in front of the control UI
+## Headers in front of the edge
 
-The control UI needs no cross-origin isolation: Code mode is a page-side editor over the runner's API, so nothing passes a `SharedArrayBuffer` to a worker and the UI serves no COOP/COEP headers. The only response headers that matter in front of it are the ones its own Caddy sets; a proxy you put in front should pass responses through unchanged and must not rewrite the UI's HTML.
-
-Assets under `/assets/` are content-hashed and served with a long cache from `apps/noite/public/_headers`; a proxy that ignores that file still works, it just revalidates more often.
+A proxy you put in front of Noite should pass responses through unchanged. The dashboard is a static browser client against the runner's `/v2` API, so the responses that matter are the runner's own; nothing in front needs to rewrite HTML.
 
 ## Cloudflare in front
 

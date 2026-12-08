@@ -1,15 +1,15 @@
 ---
 title: Introduction
-description: Noite is a tiny self-hostable PaaS for Cello — accounts, apps, subdomains, deploy logs.
+description: Noite is a tiny self-hostable PaaS for Cello — a headless runner, apps, subdomains, deploy logs.
 ---
 
-Noite is a tiny self-hostable PaaS for [Cello](https://cello.ryuz.eu). One image runs accounts (passkeys), apps, `{slug}.{domain}` subdomains, and deploy logs on a single small server.
+Noite is a tiny self-hostable PaaS for [Cello](https://cello.ryuz.eu). One image runs a headless runner, apps, `{slug}.{domain}` subdomains, and deploy logs on a single small server. There are no accounts and no login page: the runner trusts only grants it minted, and you operate it through a paired browser dashboard or the CLI.
 
 Two audiences, two tracks. App developers ship against an existing install and never need the operator track.
 
 <CardGroup cols={2}>
   <Card title="Quickstart" href="/quickstart" icon="rocket">
-    Install on a server with one command and push a first app.
+    Install on a server with one command, pair the dashboard, and push a first app.
   </Card>
   <Card title="How it works" href="/how-it-works" icon="diagram">
     Process tree, ports, bucket layout, and a push traced end to end.
@@ -18,7 +18,7 @@ Two audiences, two tracks. App developers ship against an existing install and n
     Create apps, push code, set env vars and domains, read logs and metrics.
   </Card>
   <Card title="Self-hosting" href="/self-hosting" icon="server">
-    Install, storage, tenancy, platforms, backups, and troubleshooting.
+    Install, pairing, storage, tenancy, platforms, backups, and troubleshooting.
   </Card>
   <Card title="Reference" href="/reference/api" icon="book-open">
     API, agents (MCP), environment variables, limits, and the CLI.

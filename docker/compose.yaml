@@ -77,8 +77,6 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-noiteaccess}}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-noitesecretnoitesecretnoite12}}
       AWS_EC2_METADATA_DISABLED: "true"
-      NOITE_EMAIL_WEBHOOK_URL: ${NOITE_EMAIL_WEBHOOK_URL:-}
-      NOITE_SMTP_FROM: ${NOITE_SMTP_FROM:-}
       NOITE_RATE_LIMIT_RPM: ${NOITE_RATE_LIMIT_RPM:-600}
       NOITE_AUTH_RATE_LIMIT: ${NOITE_AUTH_RATE_LIMIT:-600}
       # Edge limits (SPEC, Edge limits): requests per minute per client IP

@@ -9,9 +9,9 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-//! install.sh's admin-email plumbing: the env-writing functions run against a
-//! temp `NOITE_DIR` with the network-touching helpers stubbed (domain choice,
-//! download, terminal). Sourcing runs nothing (the `BASH_SOURCE` guard); each
+//! install.sh's operator-grant plumbing: the env-writing functions run against
+//! a temp `NOITE_DIR` with the network-touching helpers stubbed (domain
+//! choice, download, terminal). Sourcing runs nothing (the `BASH_SOURCE`
 const REPO = path.resolve(import.meta.dir, "..");
 const INSTALL = path.join(REPO, "docker", "install.sh");
 let dir: string;
@@ -33,8 +33,8 @@ interface RunResult {
 /** Run `body` in bash with the installer sourced and the volatile helpers
  * stubbed. `env` reaches the shell; stdin is empty so a stray terminal read
  * fails fast instead of hanging. The ambient `NOITE_*` variables are
- * scrubbed — the operator's own shell may export them (notably
- * `NOITE_ADMIN_EMAIL`), and every case sets exactly what it needs. */
+ * scrubbed — the operator's own shell may export them — and every case
+ * sets exactly what it needs. */
 const runBash = (body: string, env: Record<string, string> = {}): RunResult => {
   const clean: Record<string, string | undefined> = {};
 
@@ -73,65 +73,70 @@ const stepsRan = (): boolean => existsSync(path.join(dir, "steps"));
 const hasActive = (env: string, key: string): boolean =>
   env.split("\n").some((line) => line.startsWith(`${key}=`));
 
-describe("install.sh admin email", () => {
-  test("an explicit env address is validated and persisted on a fresh install", () => {
+describe("install.sh writes no identity", () => {
+  test("a fresh install writes boot secrets but no identity or control settings", () => {
+    const result = runBash(`${PRELUDE}\nwrite_config`, {
+      NOITE_DOMAIN: "example.com",
+    });
+
+    expect(result.status).toBe(0);
+    const env = readEnv();
+    expect(env).toContain("BASE_DOMAIN=example.com");
+    expect(env).toContain("GIT_PUBLIC_BASE=https://git.example.com");
+    expect(env).toContain("RUNNER_TOKEN=");
+    expect(env).not.toContain("dev-runner-token");
+    expect(env).toContain("RUSTFS_ACCESS_KEY=");
+    expect(env).toContain("RUSTFS_SECRET_KEY=");
+
+    for (const dead of [
+      "CONTROL_SUBDOMAIN",
+      "BETTER_AUTH",
+      "NOITE_ADMIN_EMAIL",
+      "EMAIL_WEBHOOK",
+    ]) {
+      expect(hasActive(env, dead)).toBe(false);
+    }
+  });
+  test("nothing is asked without a terminal", () => {
+    const result = runBash(
+      `${PRELUDE}
+       can_ask() { echo "PROMPTED"; return 1; }
+       write_config`,
+      { NOITE_DOMAIN: "example.com" }
+    );
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain("PROMPTED");
+  });
+
+  test("a stray NOITE_ADMIN_EMAIL is ignored: identity is a server-minted grant", () => {
     const result = runBash(`${PRELUDE}\nwrite_config`, {
       NOITE_ADMIN_EMAIL: "op@example.com",
       NOITE_DOMAIN: "example.com",
     });
 
     expect(result.status).toBe(0);
-    expect(readEnv()).toContain("NOITE_ADMIN_EMAIL=op@example.com");
-    expect(readEnv()).toContain("BASE_DOMAIN=example.com");
+    expect(hasActive(readEnv(), "NOITE_ADMIN_EMAIL")).toBe(false);
   });
 
-  test("an invalid env address fails the install loudly", () => {
-    const result = runBash(
-      `${PRELUDE}
-       touch "$NOITE_DIR/.env"
-       ( NOITE_ADMIN_EMAIL="not-an-email" choose_admin_email )`,
-      { NOITE_DOMAIN: "example.com" }
-    );
+  test("localhost never writes secrets", () => {
+    const result = runBash(`${PRELUDE}\nwrite_config`, {
+      NOITE_DOMAIN: "noite.localhost",
+    });
 
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("NOITE_ADMIN_EMAIL");
-  });
-
-  // .env is sourced by bash (docker/lib.sh load_env), so an address carrying
-  // shell syntax must never reach it: it would run as root on the next load.
-  test("an address with shell syntax is refused and never written", () => {
-    for (const hostile of [
-      "a$(touch pwned)@example.com",
-      "a`id`@example.com",
-      "a'b@example.com",
-      'a"b@example.com',
-      "a;id@example.com",
-      "a$HOME@example.com",
-      "a@example",
-    ]) {
-      writeFileSync(path.join(dir, ".env"), "BASE_DOMAIN=example.com\n");
-
-      const result = runBash(
-        `${PRELUDE}
-         ( choose_admin_email )`,
-        { NOITE_ADMIN_EMAIL: hostile, NOITE_DOMAIN: "example.com" }
-      );
-
-      expect(result.status).not.toBe(0);
-      expect(readEnv()).not.toContain("NOITE_ADMIN_EMAIL=");
-    }
+    expect(result.status).toBe(0);
+    expect(hasActive(readEnv(), "RUNNER_TOKEN")).toBe(false);
   });
 
   test("a kept .env value survives a re-run without a prompt", () => {
     writeFileSync(
       path.join(dir, ".env"),
-      "BASE_DOMAIN=example.com\nNOITE_ADMIN_EMAIL=old@example.com\n"
+      "BASE_DOMAIN=example.com\nRUNNER_TOKEN=kept\n"
     );
 
     const result = runBash(
       `${PRELUDE}
        can_ask() { echo "PROMPTED"; return 0; }
-       ask() { echo "ASK-CALLED"; return 1; }
        write_config
        echo "canary=$?"`,
       { NOITE_DOMAIN: "example.com" }
@@ -139,113 +144,25 @@ describe("install.sh admin email", () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).not.toContain("PROMPTED");
-    expect(result.stdout).not.toContain("ASK-CALLED");
-    expect(readEnv()).toContain("NOITE_ADMIN_EMAIL=old@example.com");
-  });
-
-  test("an explicit env address replaces a kept one", () => {
-    writeFileSync(
-      path.join(dir, ".env"),
-      "BASE_DOMAIN=example.com\nNOITE_ADMIN_EMAIL=old@example.com\n"
-    );
-
-    const result = runBash(`${PRELUDE}\nwrite_config`, {
-      NOITE_ADMIN_EMAIL: "new@example.com",
-      NOITE_DOMAIN: "example.com",
-    });
-
-    expect(result.status).toBe(0);
-    expect(readEnv()).toContain("NOITE_ADMIN_EMAIL=new@example.com");
-    expect(readEnv()).not.toContain("old@example.com");
-  });
-
-  test("no terminal and no address leaves the setup-code path", () => {
-    const result = runBash(
-      `${PRELUDE}
-       can_ask() { return 1; }
-       write_config`,
-      { NOITE_DOMAIN: "example.com" }
-    );
-
-    expect(result.status).toBe(0);
-    expect(result.stderr).toContain("one-time setup code");
-    expect(hasActive(readEnv(), "NOITE_ADMIN_EMAIL")).toBe(false);
-  });
-
-  test("an interactive answer is persisted, with a re-prompt on bad input", () => {
-    const result = runBash(
-      `${PRELUDE}
-       can_ask() { return 0; }
-       answers=("not-an-email" "op@example.com"); idx=0
-       ask() { answer="\${answers[$idx]}"; idx=$((idx + 1)); }
-       write_config`,
-      { NOITE_DOMAIN: "example.com" }
-    );
-
-    expect(result.status).toBe(0);
-    expect(result.stderr).toContain("not-an-email");
-    expect(readEnv()).toContain("NOITE_ADMIN_EMAIL=op@example.com");
-  });
-
-  test("an empty interactive answer keeps the setup-code path", () => {
-    const result = runBash(
-      `${PRELUDE}
-       can_ask() { return 0; }
-       ask() { answer=""; }
-       write_config`,
-      { NOITE_DOMAIN: "example.com" }
-    );
-
-    expect(result.status).toBe(0);
-    expect(hasActive(readEnv(), "NOITE_ADMIN_EMAIL")).toBe(false);
-  });
-
-  test("localhost never prompts and never persists", () => {
-    const result = runBash(
-      `${PRELUDE}
-       can_ask() { echo "PROMPTED"; return 0; }
-       write_config`,
-      { NOITE_DOMAIN: "noite.localhost" }
-    );
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).not.toContain("PROMPTED");
-    expect(hasActive(readEnv(), "NOITE_ADMIN_EMAIL")).toBe(false);
+    expect(readEnv()).toContain("RUNNER_TOKEN=kept");
   });
 });
 
-describe("install.sh --admin-email flag", () => {
-  test("both flag forms set the address for the run", () => {
-    const spaced = runBash(
-      `source "${INSTALL}"\nparse_args --admin-email flag@example.com --yes\necho "email=$NOITE_ADMIN_EMAIL confirm=$CONFIRM_SKIP"`
-    );
-
-    expect(spaced.status).toBe(0);
-    expect(spaced.stdout).toContain("email=flag@example.com confirm=1");
-
-    const joined = runBash(
-      `source "${INSTALL}"\nparse_args --admin-email=eq@example.com\necho "email=$NOITE_ADMIN_EMAIL"`
-    );
-
-    expect(joined.status).toBe(0);
-    expect(joined.stdout).toContain("email=eq@example.com");
-  });
-
-  test("a missing flag value fails loudly", () => {
-    const result = runBash(`source "${INSTALL}"\nparse_args --admin-email`);
-
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("--admin-email needs an address");
-  });
-
-  test("a flag address reaches the fresh .env", () => {
+describe("install.sh parse_args", () => {
+  test("--yes skips the upgrade confirmation", () => {
     const result = runBash(
-      `${PRELUDE}\nparse_args --admin-email flag@example.com\nwrite_config`,
-      { NOITE_DOMAIN: "example.com" }
+      `source "${INSTALL}"\nparse_args --yes\necho "confirm=$CONFIRM_SKIP"`
     );
 
     expect(result.status).toBe(0);
-    expect(readEnv()).toContain("NOITE_ADMIN_EMAIL=flag@example.com");
+    expect(result.stdout).toContain("confirm=1");
+  });
+
+  test("an unknown argument warns and names the only flag", () => {
+    const result = runBash(`source "${INSTALL}"\nparse_args --admin-email`);
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("only --yes is understood");
   });
 });
 
@@ -253,56 +170,41 @@ describe("install.sh first-run note", () => {
   const NOTE_PRELUDE = `
 source "${INSTALL}"
 DOMAIN="example.com"
-compose() {
-  if [[ "$1 $2 $3" == "exec -T noite" ]]; then
-    printf 'Setup code for this install'"'"'s first admin: CODE-1\\nsecond line\\n'
-    return 0
-  fi
-  return 0
-}
 `;
 
-  test("a reserved address names who must register first, with the code", () => {
-    writeFileSync(
-      path.join(dir, ".env"),
-      "BASE_DOMAIN=example.com\nNOITE_ADMIN_EMAIL=op@example.com\n"
-    );
-    const result = runBash(`${NOTE_PRELUDE}\nfirst_run_note`);
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("op@example.com");
-    expect(result.stdout).toContain("CODE-1");
-  });
-
-  test("without an address the minted code is printed", () => {
+  test("it prints admin init, the pairing dashboard and the approve command", () => {
     writeFileSync(path.join(dir, ".env"), "BASE_DOMAIN=example.com\n");
     const result = runBash(`${NOTE_PRELUDE}\nfirst_run_note`);
 
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("CODE-1");
+    expect(result.stdout).toContain("noite-runner admin init");
+    expect(result.stdout).toContain("https://app.noite.now");
+    expect(result.stdout).toContain("https://api.example.com");
+    expect(result.stdout).toContain("admin approve create");
   });
 
-  test("an unreachable container falls back to the manual command", () => {
+  test("recovery points at admin recover, not a setup code", () => {
+    const result = runBash(`${NOTE_PRELUDE}\nrecovery_note`);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("noite-runner admin recover");
+    expect(result.stdout).not.toContain("setup-code");
+    expect(result.stdout).not.toContain("setup code");
+  });
+
+  test("the summary names no control UI and keeps compose commands intact", () => {
     writeFileSync(path.join(dir, ".env"), "BASE_DOMAIN=example.com\n");
 
-    const result = runBash(
-      `${NOTE_PRELUDE}\ncompose() { return 1; }\nfirst_run_note`
-    );
+    const result = runBash(`${NOTE_PRELUDE}\nsummary`, {
+      NOITE_DOMAIN: "example.com",
+    });
 
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("noite-runner setup-code");
-    expect(result.stdout).not.toContain("CODE-1");
-  });
-
-  test("localhost keeps the no-code wording", () => {
-    writeFileSync(path.join(dir, ".env"), "BASE_DOMAIN=noite.localhost\n");
-
-    const result = runBash(
-      `${NOTE_PRELUDE}\nDOMAIN="noite.localhost"\nfirst_run_note`
-    );
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("needs no code");
+    expect(result.stdout).toContain("Noite is running.");
+    expect(result.stdout).toContain("https://app.noite.now");
+    expect(result.stdout).not.toContain("Control UI");
+    expect(result.stdout).not.toContain("setup-code");
+    expect(result.stdout).not.toContain("docker compose-f");
   });
 });
 

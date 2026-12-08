@@ -67,15 +67,9 @@ The **Events** tab is tenant-facing product analytics, separate from metrics. Th
 
 Before the first event lands, the tab shows an ingest snippet for that app. Identified users carry properties that appear with their events.
 
-## The control plane's own app
+## The runner's own telemetry
 
-`_control` is a reserved pseudo app in your app list — the Noite control plane itself, labelled "admin". It has no runner `app` row, no fleet to deploy and no source to browse, so its detail carries the control plane's telemetry tabs (Overview with metrics, an errors summary and the control D1, **Metrics**, **Errors**, **Logs**) next to the instance administration tabs (**Users**, **Apps**) and **Settings** (the instance-wide switches: anonymous telemetry, the release check, and the registration waitlist). The control D1 opens on its own `/storage` page, like any app's storage. This page is the single admin home. The metrics are the edge's record of the control node's own traffic — including this dashboard's polling and event streams, real load rather than noise to subtract — and the errors and logs come from its Cello telemetry, ingested exactly like a tenant's (Parquet under `control/telemetry/`).
-
-It is visible to a **real instance admin only**, never an impersonated session, and both the page and every stream behind it re-check that rule server-side.
-
-:::note
-`make dev` serves the control UI from `vite dev` and runs no control Cello, so there is no control telemetry to show: the page hides the Metrics, Errors and Logs tabs and shows a one-line notice on Overview, while the admin tabs and the control database keep working. Use the release image (`make up`/`make e2e`) to see the telemetry surfaces with data.
-:::
+The runner records its own traffic too, keyed on the reserved `_control` slug: the same metrics, errors and logs surfaces every app gets, served on the same runner routes (`/v1/apps/_control/metrics|spans|logs|errors`). It has no app row, no fleet and no source — only telemetry, ingested exactly like a tenant's (Parquet under `control/telemetry/`). It is visible to an instance grant only, and both the page and every stream behind it re-check that rule server-side.
 
 ## Sleep
 

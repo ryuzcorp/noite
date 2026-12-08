@@ -5,7 +5,7 @@ description: Every runner env var with its default, effect, and owner.
 
 Defaults below are what `docker/compose.yaml` applies when the var is unset. The runner refuses dev secrets off a `localhost` base. A set-but-malformed numeric value refuses the boot instead of falling back: the runner exits naming each bad var, its value and the expected form — unset (or empty) still means the default. Pre-reset spellings are not read: the installer refuses a `.env` carrying any of them (pre-reset installs reinstall instead of upgrading; see [Across the 0.2.0 beta reset](/self-hosting/operations#across-the-020-beta-reset-reinstall-no-upgrade)), and a stale `CELLD_*` in the runner env is ignored.
 
-Ownership: **runner-owned** (read by the runner) vs **worker-passthrough** (handed to the control UI worker untouched).
+Ownership: **runner-owned** (read by the runner) vs **worker-passthrough** (handed to a fleet's workers untouched).
 
 These are install-level variables (Compose, the image environment). Per-app values live in each app's Settings → Environment instead: they reach the app's install, build, release command, fleet, and Worker code (`env.NAME`), and a change applies from the next deploy. See [Configure](/apps/configure).
 
@@ -19,14 +19,14 @@ These are install-level variables (Compose, the image environment). Per-app valu
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `BASE_DOMAIN` | `noite.localhost` | Tenant + control DNS base | runner-owned |
+| `BASE_DOMAIN` | `noite.localhost` | Tenant, API and Git DNS base | runner-owned |
 | `CONTROL_SUBDOMAIN` | _(empty)_ | Empty = control on bare domain; prod sets `app` | runner-owned |
 | `CONTROL_EXTRA_HOSTS` | _(empty)_ | Comma-separated extra control hostnames | runner-owned |
 | `CADDY_AUTO_HTTPS` | unset = on except a `localhost` base | `off` behind a terminating proxy | runner-owned |
 | `HTTP_PORT` | `9080` | Host HTTP port | runner-owned |
 | `HTTPS_PORT` | `9443` | Host HTTPS port | runner-owned |
 | `GIT_PUBLIC_BASE` | `http://git.noite.localhost:9080` / `https://git.<domain>` | Public Git remote base | runner-owned |
-| `BETTER_AUTH_URL` | `http://noite.localhost:9080` | Control origin; set before first registration (passkeys bind to it) | worker-passthrough |
+| `BETTER_AUTH_URL` | `http://noite.localhost:9080` | Control origin; when set, its host must be a served control host | worker-passthrough |
 | `CADDYFILE_PATH` | `/data/caddy/Caddyfile` | Generated Caddyfile location | runner-owned |
 | `CADDY_ACCESS_LOG` | `/data/caddy/access.log` | JSON access log tailed for device/path/ref stats | runner-owned |
 | `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin endpoint for `/load` writes | runner-owned |
@@ -58,11 +58,8 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `RUNNER_TOKEN` | `dev-runner-token` | Bearer token for runner API + UI server calls; refused off a `localhost` base at default | runner-owned |
+| `RUNNER_TOKEN` | `dev-runner-token` | Bearer token for the runner `/v1` operator API; refused off a `localhost` base at default | runner-owned |
 | `BETTER_AUTH_SECRET` | `dev-only-change-me-to-a-long-random-string` | Session signing secret; `dev-` values refused on real domains | worker-passthrough |
-| `NOITE_ADMIN_EMAIL` | _(empty)_ | Only this address may claim the first admin account, and it must still present the one-time setup code (asked by the installer; kept on re-runs). Also promotes the matching account to admin at startup. Empty on a public base means the first registration needs the code alone instead | worker-passthrough |
-| `NOITE_EMAIL_WEBHOOK_URL` | _(empty)_ | Receives platform email JSON — lost-passkey OTPs (`type: "sign-in"`), invitation links (`type: "invite"`) and approval notices (`type: "approved"`); unset = printed to the control log on a `localhost` base, not sent (the failure is logged) on real domains. Without it, use [`noite-runner recover`](/self-hosting/accounts#lost-passkey) | worker-passthrough |
-| `NOITE_SMTP_FROM` | _(empty)_ | Platform email sender label (OTP, invitation and approval mail) | worker-passthrough |
 
 ## Store
 
@@ -103,7 +100,7 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `RUNNER_MAX_APPS_PER_USER` | `10` | Per-account app quota, enforced on create | runner-owned |
+| `RUNNER_MAX_APPS_PER_USER` | `10` | Per-owner app quota, enforced on create | runner-owned |
 | `RUNNER_MAX_ENVIRONMENTS_PER_APP` | `5` | [Preview environments](/apps/environments) per app, enforced at create | runner-owned |
 | `RUNNER_MAX_ENVIRONMENTS` | `25` | Preview environments per instance, enforced at create | runner-owned |
 | `RUNNER_FLEET_MAX_RSS_MB` | `0` | → `CELLO_MAX_RSS_MB` when non-zero; container-wide shed threshold by design (Cello measures container-scale working set), never per-fleet; `0` = Cello default (80% of container memory) | worker-passthrough (fleet) |
@@ -115,7 +112,7 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 | `RUNNER_FLEET_ASSET_CACHE_MB` | `64` | → `CELLO_ASSET_CACHE_BYTES`; per-fleet on-disk asset cache | worker-passthrough (fleet) |
 | `RUNNER_FLEET_LOCAL_CACHE_MB` | 1/16 of detected memory, clamped `64`–`512` | → `CELLO_LOCAL_CACHE_MAX_BYTES`; per-fleet hibernated-DB cache (Cello's own default is 2 GiB per node) | worker-passthrough (fleet) |
 | `RUNNER_CONTROL_MEMORY_MB` | 1/4 of detected memory, clamped `256`–`1024` | Control fleet (`fleet #0`) cap in MiB; its own cgroup leaf when the install has writable cgroups, else the container-wide shed threshold | runner-owned |
-| `RUNNER_CONTROL_FETCH_TIMEOUT_S` | — (Cello's `120`) | → `CELLO_FETCH_TIMEOUT_S` on the control fleet: bounds a control-plane `fetch()`'s connect and response head, never a live response body, so the live feeds the control UI proxies to the runner (state, deploys, logs, events, errors, metrics) stay open; whole seconds `1`–`86400`, anything else refuses boot | worker-passthrough (control fleet) |
+| `RUNNER_CONTROL_FETCH_TIMEOUT_S` | — (Cello's `120`) | → `CELLO_FETCH_TIMEOUT_S` on the control fleet: bounds a control-plane `fetch()`'s connect and response head, never a live response body, so the live feeds the runner proxies (state, deploys, logs, events, errors, metrics) stay open; whole seconds `1`–`86400`, anything else refuses boot | worker-passthrough (control fleet) |
 | `RUNNER_FLEET_SPAWN_BATCH` | `1` on ≤ 2 cores, else `2` | Cold fleets started per reconcile pass, so a boot or upgrade does not stack every cello at once; restarts are never batched | runner-owned |
 | `RUNNER_BUILD_CONCURRENCY` | `1` on ≤ 2 cores, else `2` | Concurrent tenant deploys; one slot covers install, build, release and the `cello deploy` | runner-owned |
 | `RUNNER_BUILD_MEMORY_MB` | detected memory minus a 1 GiB resident floor (a quarter of bigger boxes), split across build slots, clamped `512`–`4096` | `memory.max` of each deploy's `build` cgroup leaf, which runs install, build and release; `0` leaves builds uncapped. Over the cap the leaf may swap up to `RUNNER_BUILD_SWAP_MB`, then the step is killed alone with a log naming both budgets — fleets and the runner keep serving. Every step also gets the runner's own `NODE_OPTIONS=--max-old-space-size=N` (three quarters of the RAM-plus-swap budget), because Node otherwise sizes its heap at about half the leaf and a large install aborts with `FATAL ERROR: Reached heap limit`; a workload larger than RAM needs the swap share too (Ember's `tsc` needs ~630 MB on a 613 MiB leaf, and passes with a 1227 MB ceiling from 1023 MiB of swap). A heap abort names the ceiling and both budgets the same way. Tenant `NODE_OPTIONS` is reserved and never reaches the build — except inside the tenant's own `noite.ci.yaml` steps, whose step/job env applies over the runner default within that memory-capped container (CI containers get no swap, so their ceiling stays RAM-only). Build steps also get `PNPM_MAX_WORKERS` (leaf RAM per 512 MiB, capped by the leaf's CPU share, at least 1): pnpm's tarball pool defaults to host CPUs minus one, which OOMs a small leaf on a many-core box in fetch; a tenant setting is dropped, though a `noite.ci.yaml` step may override it within its own container. Linking still needs transient room: an Ember-size install (~400 packages) needs on the order of half a GiB of build swap on a 613 MiB leaf at 2 CPUs (measured, warm store) — with no swap the leaf dies post-`done`, in linking, and the log says to add host swap. A Vite 8/Rolldown build of a Void app peaks around 1.3–1.5 GiB: on a box that cannot spare that in RAM the swap carries the overflow, and a box with no swap or a build that fills both still fails with the budget named. The leaf also gets a hard CPU quota (one core less than the box, split across concurrent build slots) and a low I/O weight, so a build cannot starve the runner, RustFS or SSH | runner-owned |
@@ -150,9 +147,7 @@ See [Limits](/reference/limits) for the sleep mechanism.
 | `NOITE_TELEMETRY` | unset = on | Anonymous instance heartbeat is opt-out; `0`, `false` or `off` disables it and locks the setting ([Telemetry](/self-hosting/telemetry)) | runner-owned |
 | `DO_NOT_TRACK` | unset = on | Any non-empty value other than `0` disables the heartbeat and locks the setting, honouring the Do Not Track convention | runner-owned |
 | `NOITE_UPDATE_CHECK` | unset = on | Daily release check is opt-out; `0`, `false` or `off` disables it and locks the setting ([Updating](/self-hosting/operations#updating)) | runner-owned |
-| `NOITE_RATE_LIMIT_RPM` | `600` | Worker per-route-class (`auth`/`invite`) limit; `429` + `Retry-After`; `0` disables | worker-passthrough |
-| `NOITE_AUTH_RATE_LIMIT` | `600` | better-auth per-client `/api/auth/*` budget; `0` disables | worker-passthrough |
-| `NOITE_EDGE_RPM` | `1800` | Edge limit per client IP, per site (control, API, fallback page, each app across its hostnames); `0` disables | runner-owned (Caddy) |
+| `NOITE_EDGE_RPM` | `1800` | Edge limit per client IP, per site (API, fallback page, each app across its hostnames); `0` disables | runner-owned (Caddy) |
 | `NOITE_EDGE_GIT_RPM` | `120` | Edge limit per client IP on `git.`; `0` disables | runner-owned (Caddy) |
 | `NOITE_EDGE_APP_RPM` | `0` | Edge ceiling per app across every client; `0` = none | runner-owned (Caddy) |
 | `NOITE_TRUSTED_PROXIES` | unset | Proxies whose forwarded client address the edge believes: `cloudflare`, `private_ranges`, IPs/CIDRs. Not needed for the tunnel itself: with `NOITE_INGRESS=tunnel` the edge already trusts the loopback `cloudflared` hop on the tunnel listener and reads `CF-Connecting-IP` there | runner-owned (Caddy) |

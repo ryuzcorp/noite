@@ -14,7 +14,7 @@ Installs follow releases, not `main`. `NOITE_IMAGE` (or `NOITE_VERSION` for the 
 | `0.1.0-alpha.1` | One release, pinned: an update changes nothing. |
 | short SHA, `edge` | A build of `main`. Not for installs: for CI and rollbacks. |
 
-Every release is tagged `v<version>` and passes the end-to-end lanes (passkey signup, invites, git push, deploys, and the hostile-tenant suite) before its image is published. Its notes are in [CHANGELOG.md](https://github.com/ryuzcorp/noite/blob/main/CHANGELOG.md) and on its [GitHub release](https://github.com/ryuzcorp/noite/releases); each has an **Operator action required** section, even when it is "None". Read it before you update.
+Every release is tagged `v<version>` and passes the end-to-end lanes (grant ceremony, git push, deploys, and the hostile-tenant suite) before its image is published. Its notes are in [CHANGELOG.md](https://github.com/ryuzcorp/noite/blob/main/CHANGELOG.md) and on its [GitHub release](https://github.com/ryuzcorp/noite/releases); each has an **Operator action required** section, even when it is "None". Read it before you update.
 
 A new release starts as a GitHub **pre-release**: its version tag exists, but `alpha` and `stable` don't move. To try it on your own server first, run the installer with `--pre`, which installs the newest release (pre-releases included) pinned to its version, with the installer and `compose.yaml` from its tag:
 
@@ -38,7 +38,7 @@ installer refuses a `.env` with `CELLD_*` or a `0.1.0` image pin, so
 re-running it against the old file refuses again), empty the bucket or point
 the fresh install at an empty bucket or prefix, re-run the installer, and
 re-create your apps. The moved-aside `.env` still holds secrets
-(`RUNNER_TOKEN`, `BETTER_AUTH_SECRET`, the RustFS keys): keep it
+(`RUNNER_TOKEN`, the RustFS keys): keep it
 `chmod 600` and delete it securely once the reinstall works.
 
 Once the first post-reset release ships, upgrades resume on the new
@@ -63,7 +63,7 @@ cd /opt/noite && docker compose pull && docker compose up -d
 
 The image is disposable and state lives in the volumes and the bucket, so an update is a pull plus a recreate. The runner stops every fleet in parallel inside its stop budget (`NOITE_STOP_BUDGET_MS`, 25 s; Compose's `stop_grace_period` is 35 s), then Caddy, then writes a final state snapshot — measured at ~0.3 s for 15 running fleets.
 
-A new image also restarts every tenant fleet, and that is the part you feel. Measured on a 32-core host with 1, 5 and 15 sample apps: the runner spawned every fleet within 50 ms of the new container starting — it starts them *before* it deploys the control UI, so a release whose UI bundle changed no longer delays them (that deploy measures 0.66 s against a local store, more against a remote one; SIGTERM handling is installed before any child starts and the REST listener binds before that deploy, so an upgrade interrupted at any point still stops every fleet cleanly inside the stop budget and writes the final state snapshot) — and every app was serving again within 5.1 s of the container starting, at every fleet count (the fastest fleet answered in ~2.1 s). Fleets boot in parallel, so the window tracks the slowest fleet rather than the number of apps.
+A new image also restarts every tenant fleet, and that is the part you feel. Measured on a 32-core host with 1, 5 and 15 sample apps: the runner spawned every fleet within 50 ms of the new container starting (SIGTERM handling is installed before any child starts and the REST listener binds early, so an upgrade interrupted at any point still stops every fleet cleanly inside the stop budget and writes the final state snapshot) — and every app was serving again within 5.1 s of the container starting, at every fleet count (the fastest fleet answered in ~2.1 s). Fleets boot in parallel, so the window tracks the slowest fleet rather than the number of apps.
 
 What a visitor sees in that window is a delayed response, not an error: the edge holds the request for up to 20 s (`lb_try_duration`) and serves it the moment the fleet is healthy. Only a fleet that takes longer than that answers the short "starting" page (503 with `Retry-After: 5`, which reloads itself). The installer says so and asks once before it recreates a changed image (`--yes`, `NOITE_YES=1` or `NOITE_CONFIRM=1` skips the prompt); with many tenants, batch upgrades and run them off-peak anyway.
 
@@ -71,11 +71,11 @@ The ingest is idempotent, so a window can be replayed by hand to recover rows an
 
 ### Release check (opt-out)
 
-The runner watches for new releases so admins hear about them in the control UI: **on by default**, once a day, it makes one anonymous `GET` of the public release list (`https://api.github.com/repos/ryuzcorp/noite/releases` — a fixed URL, a fixed `noite-update-check` User-Agent, no auth) and shows admins a dismissible banner when a newer **promoted** release exists on the install's channel (`alpha` hears about every promoted release, a final release only about finals; `dev` and SHA builds never notify). Drafts and unpromoted pre-releases never notify.
+The runner watches for new releases so operators hear about them: **on by default**, once a day, it makes one anonymous `GET` of the public release list (`https://api.github.com/repos/ryuzcorp/noite/releases` — a fixed URL, a fixed `noite-update-check` User-Agent, no auth). `make doctor` reports the check state and the newest release seen, and `alpha` installs hear about every promoted release while a final release hears only about finals; `dev` and SHA builds never notify. Drafts and unpromoted pre-releases never notify.
 
 **What is sent:** nothing about the instance. The request carries no version, no install id, no identifiers of any kind — it reads the same public list a browser would. Failures are silent (a debug log) and keep the last result.
 
-**Turning it off:** clear **Check for new Noite releases** on the control page (`/apps/_control?t=settings`) and save, or set `NOITE_UPDATE_CHECK=0` in `/opt/noite/.env` and recreate (`false` and `off` work too; the installer accepts it as well). The variable wins over the UI toggle, and the card says so while it applies. `make doctor` reports the check state and the newest release seen.
+**Turning it off:** set `NOITE_UPDATE_CHECK=0` in `/opt/noite/.env` and recreate (`false` and `off` work too; the installer accepts it as well). `make doctor` reports the check state and the newest release seen.
 
 Stop-budget tuning lives in [Environment variables](/reference/environment-variables).
 
@@ -162,11 +162,10 @@ Image rules follow the platform's container rules, with two sandbox additions. A
 
 ## Troubleshooting
 
-- **Boot stops with `refusing to start: the runner database is schema version N`** (or the same for the control database): the data was written by a newer Noite than the image you started. Run the newer image again, or [restore](#restore) a backup taken before the upgrade. Downgrading across a schema change is not supported, and the refusal is what stops an old image from damaging newer data.
+- **Boot stops with `refusing to start: the runner database is schema version N`**: the data was written by a newer Noite than the image you started. Run the newer image again, or [restore](#restore) a backup taken before the upgrade. Downgrading across a schema change is not supported, and the refusal is what stops an old image from damaging newer data.
 - **Boot stops with `refusing to start` naming the reset, or the installer refuses a `.env` with a pre-reset setting or a `0.1.0` image pin**: that install predates the 0.2.0 beta reset and cannot be upgraded — reinstall ([Across the 0.2.0 beta reset](#across-the-020-beta-reset-reinstall-no-upgrade)) instead of restoring a backup of the same data.
-- **Locked out after losing the passkey**: see [Lost passkey](/self-hosting/accounts#lost-passkey).
-- **`/ready` answers 503**: its body names the failing gate (`reconcile`, `bucket`, `isolation`, `control`, `caddy`). A fresh install waits for the control bundle's first deploy into `s3://<bucket>/control` (seconds; revision-gated, so a restart with the same bundle and vars skips it).
-- **Control migrations retry until they apply**: a transient outage at boot (the store briefly unreachable, a slow control-fleet start) no longer needs an operator restart. The runner retries the control D1 migrations in the background with capped backoff (1 s, doubling to 60 s), logging the failing migration and the error on every attempt. Meanwhile `/ready` keeps naming the `control` cause, and a request that hits a control table the migrations haven't created yet gets `503 Control database is migrating; retry shortly` (with `retry-after`) instead of a broken page; other failures, such as a column a half-applied migration left out, keep their usual error, so read `/ready` and the log. A permanently broken migration stays visible in both places instead of silently looping, and a retry never applies a file twice (each file applies transactionally with its journal stamp). `/health` only says the runner process is alive (always 200 while it answers): orchestration must treat `/ready` as readiness and `/health` as liveness, so a long migration window waits instead of restart-looping.
+- **Locked out after losing a grant**: mint a fresh one from the server — `cd /opt/noite && docker compose exec -T noite noite-runner admin recover` (see [Pair the dashboard](/self-hosting/install#pair-the-dashboard)).
+- **`/ready` answers 503**: its body names the failing gate (`reconcile`, `bucket`, `isolation`, `caddy`).
 - **`isolation: …` in multi**: the container lacks a capability, `nft`, or the per-fleet cgroups (`per-fleet cgroups unavailable …` names the cgroup cause). Grant `NET_ADMIN`, `SETUID`, `SETGID` and `CHOWN` in compose, then layer the multi cgroup grant on top (`docker compose -f docker/compose.yaml -f docker/compose.multi.yaml up -d`), or run `NOITE_TENANCY=single`.
 - **Boot stops with `runner state restore failed`**: the volume is empty and the bucket did not answer. The runner refuses to start with an empty database (it would overwrite the good snapshot); fix the store and it retries on restart.
 - **Boot stops with `config invalid` naming an env var**: a numeric setting is malformed (a typo like `RUNNER_POLL_MS=5s`). The runner refuses to boot instead of silently using the default; fix the named variable to its expected form and restart. Unset (or empty) still means the default.
@@ -182,7 +181,7 @@ Image rules follow the platform's container rules, with two sandbox additions. A
   docker compose exec noite noite-runner telemetry reingest --slug _control --since 7d
   ```
 
-  `--slug _control` replays the control plane's own telemetry (the reserved pseudo app, visible to instance admins only). Its Parquet lives under `s3://<bucket>/control/telemetry/` rather than `fleets/`.
+  `--slug _control` replays the runner's own telemetry (keyed on the reserved `_control` slug, visible to an instance grant only). Its Parquet lives under `s3://<bucket>/control/telemetry/` rather than `fleets/`.
 
   Add `--no-wait` to return immediately; the runner keeps replaying and logs `telemetry replay complete`. To check how far the ingest has covered a fleet, read the persisted aggregates through the runner's own API (the container has `curl` and the token):
 

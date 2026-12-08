@@ -1,8 +1,7 @@
 # E2E lane (`make e2e`, docker/e2e-local.sh): its own project and bucket, raw
-# ports for the Playwright helpers. The control UI is reached through Caddy
-# (the lane sets HTTP_PORT, so http://noite.localhost:<port> serves it); the
-# runner API and Git on the lane's API port; tenant fleets on their own
-# ports. Parallel lanes (E2E_SLOT) override every host-side value below
+# ports for the Playwright helpers. The headless runner sits behind Caddy
+# on :8090 (the bare base serves no HTML); the runner API and Git on the
+# lane's API port; tenant fleets on their own ports. Parallel lanes
 # through the environment: slot 0 leaves every default in place, so its
 # rendered config is byte-identical to the unparameterized file.
 services:

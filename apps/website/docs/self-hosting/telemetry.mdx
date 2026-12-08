@@ -23,7 +23,7 @@ One event per install per day, `instance_heartbeat`, built by the runner from it
 | `apps_sleeping` | `1` | Apps asleep ([Limits](/reference/limits)) |
 | `deploys_24h` | `7` | Deploy rows created in the last 24 hours |
 | `deploys_failed_24h` | `1` | Of those, did not land: failed, stopped (`cancelled`) or timed out (`stalled`) |
-| `users` | `2-5` | Bucket of the account count: `1`, `2-5`, `6-20`, `21+`, or `unknown` when the control worker cannot be reached |
+| `users` | `2-5` | Bucket of the principal count: `1`, `2-5`, `6-20`, `21+`, or `unknown` when the count cannot be reached (currently always `unknown`: the retired control worker no longer answers it) |
 | `install_age_days` | `12` | Whole days since the install was first created |
 | `uptime_hours` | `813` | Whole hours since the runner started |
 
@@ -45,11 +45,7 @@ The first attempt is ten minutes after the runner starts, then it checks hourly 
 
 ## See the exact payload
 
-Instance admins have two ways to see exactly what the next send would post.
-
-On the control page (`/apps/_control`, shown to instance admins only), the **Settings** tab has a **Telemetry** card whose **Show the exact payload** disclosure renders the JSON the next heartbeat would post (with the API key omitted from the display).
-
-The same body comes from the runner, using the `RUNNER_TOKEN` from `/opt/noite/.env`:
+See exactly what the next send would post with the runner API, using the `RUNNER_TOKEN` from `/opt/noite/.env`:
 
 ```bash
 cd /opt/noite
@@ -59,17 +55,15 @@ docker compose exec -T noite curl -s \
   http://127.0.0.1:8080/v1/admin/telemetry | jq .preview
 ```
 
-`GET /v1/admin/telemetry` returns the effective `enabled` state, the stored `setting`, whether the setting is `locked` and why, `lastSentAt`, the `installId`, and `preview` — the exact JSON body, API key included. The UI hides the key; the raw API does not.
+`GET /v1/admin/telemetry` returns the effective `enabled` state, the stored `setting`, whether the setting is `locked` and why, `lastSentAt`, the `installId`, and `preview` — the exact JSON body, API key included.
 
 ## Turning it off
 
 | Way | How |
 | --- | --- |
-| Admin checkbox | On the control page (`/apps/_control?t=settings`), in the **Telemetry** card, clear **Share anonymous instance telemetry**. Applies immediately. |
-| Environment variable | `NOITE_TELEMETRY=0` in `/opt/noite/.env`, then `cd /opt/noite && docker compose up -d` (`-f compose.yaml -f compose.multi.yaml` added on a multi install). `false` and `off` work too. The installer also accepts `NOITE_TELEMETRY` and writes it to `.env`. |
+| Environment variable | `NOITE_TELEMETRY=0` in `/opt/noite/.env`, then `cd /opt/noite && docker compose up -d` (`-f compose.yaml -f compose.multi.yaml` added on a multi install). `false` and `off` work too. The installer also accepts `NOITE_TELEMETRY` and writes it to `.env`. Applies immediately. |
 | Do Not Track | `DO_NOT_TRACK=1` disables it — any non-empty value other than `0`. |
 | Local domains | An install whose base domain is `localhost`, `*.localhost`, `*.local`, `*.test`, `*.internal` or an IP literal never reports. That covers the dev stack and the e2e lanes (which also set `NOITE_TELEMETRY=0`). An `<ip>.sslip.io` install is a public domain and **does** report — the installer's no-DNS default still counts. |
-
-When an environment variable or a local domain applies, the setting is **locked**: the checkbox is disabled and reads `Disabled by NOITE_TELEMETRY=0`, `Disabled by DO_NOT_TRACK` or `Disabled by local domain`, and the runner will not send even if the stored preference is on. Removing the override restores the stored preference.
+When an environment variable or a local domain applies, the setting is **locked**: the runner will not send even if the stored preference is on. Removing the override restores the stored preference.
 
 Nothing is sent about the opt-out itself: turning telemetry off is not an event.

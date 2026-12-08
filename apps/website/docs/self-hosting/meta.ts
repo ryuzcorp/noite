@@ -11,7 +11,6 @@ export default defineMeta({
     "platforms",
     "protection",
     "operations",
-    "accounts",
   ],
   title: "Self-hosting",
 });

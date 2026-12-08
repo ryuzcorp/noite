@@ -1,13 +1,13 @@
 #!/bin/sh
 # `make doctor`: codified health checks for the one-service install.
 #
-# /ready is the summary (reconcile, bucket, tenant isolation in multi, the
-# control fleet, Caddy's config); when it fails its body names the failing
-# gates, and this script prints it. The rest checks what /ready cannot see
-# from inside: the edge from the host, API auth, and Cello's own fleet view.
+# /ready is the summary (reconcile, bucket, tenant isolation in multi,
+# Caddy's config); when it fails its body names the failing gates, and this
+# script prints it. The rest checks what /ready cannot see from inside: the
+# edge from the host, API auth, and Cello's own fleet view.
 #
 # E2E_RAW_PORTS=1 (the e2e lane): the lane publishes the runner on :8080 and
-# serves the UI through Caddy on :8090 under its own compose project.
+# Caddy on :8090 under its own compose project.
 set -eu
 cd "$(dirname "$0")/.."
 # shellcheck source=docker/lib.sh

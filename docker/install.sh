@@ -21,14 +21,8 @@
 # zero swap. Skip it with NOITE_SWAP=0.
 #
 # Environment (all optional; `curl … | NOITE_DOMAIN=example.com bash -s install`):
-#   NOITE_DOMAIN       base domain; app./api./git./*. must point at this host
+#   NOITE_DOMAIN       base domain; api./git./*. must point at this host
 #                      (default: asked, <public-ip>.sslip.io on Enter or without a terminal)
-#   NOITE_ADMIN_EMAIL  the address that may claim the first admin account
-#                      (default: asked; Enter uses a one-time setup code printed
-#                      at the end instead; kept on re-runs and upgrades)
-#   NOITE_EMAIL_WEBHOOK_URL
-#                      receives lost-passkey sign-in codes as JSON; without it,
-#                      recover with `noite-runner recover` (printed at the end)
 #   NOITE_TELEMETRY=0  turn off the anonymous daily heartbeat (on by default);
 #                      also DO_NOT_TRACK=1. https://noite.now/self-hosting/telemetry
 #   NOITE_UPDATE_CHECK=0  turn off the daily release check (on by default).
@@ -43,7 +37,6 @@
 #   NOITE_DIR          install directory (default: /opt/noite)
 #   NOITE_YES=1        skip the upgrade confirmation (`bash -s install --yes`
 #                      does the same; NOITE_CONFIRM=1 is accepted too)
-#   --admin-email <addr>: like NOITE_ADMIN_EMAIL, for scripted installs.
 #   NOITE_SWAP=0       do not create the small-host swapfile (default: on for
 #                      hosts under 4 GB with no swap)
 #
@@ -128,7 +121,7 @@ install_docker() {
 }
 
 # A host under 4 GB builds while serving; one transient peak (a build step or
-# a RustFS burst) can OOM-kill RustFS or Caddy and take the control UI with it.
+# a RustFS burst) can OOM-kill RustFS or Caddy and take the edge with it.
 # A small swapfile is that safety net and the build leaf's bounded overflow
 # (RUNNER_BUILD_SWAP_MB, the host's swap split across build slots): a build
 # that outgrows RUNNER_BUILD_MEMORY_MB swaps the difference instead of
@@ -304,71 +297,12 @@ choose_domain() {
   fi
 }
 
-# Admin address shape: a plain local part and a dotted domain, nothing else.
-# It reserves the slot (the operator proves the mailbox by signing up), and
-# the value is written raw into .env, which docker/lib.sh sources with bash,
-# so the charset admits no quote, `$`, backtick, `;` or space.
-valid_email() { [[ "$1" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; }
-
-# One terminal question: print the prompt and read the answer into
-# `$answer`. Split out so tests can shadow it without a terminal; callers
-# only reach it behind `can_ask`.
-ask() {
-  printf '%s' "$1" >/dev/tty || true
-  read -r answer </dev/tty || true
-}
-# Who owns this install: the address that may claim the first admin account.
-# An explicit NOITE_ADMIN_EMAIL (env or --admin-email) wins and is validated
-# loudly; a kept .env value survives re-runs and upgrades without a
-# re-prompt; otherwise ask (Enter = one-time setup code instead), or fall
-# back to the setup-code path with no terminal. Localhost dev stacks keep
-# today's behaviour: no gate, so no prompt (an explicit env value is still
-# honoured).
-choose_admin_email() {
-  local existing
-  existing=$(env_get NOITE_ADMIN_EMAIL)
-  if [[ -n "${NOITE_ADMIN_EMAIL:-}" ]]; then
-    valid_email "$NOITE_ADMIN_EMAIL" ||
-      die "NOITE_ADMIN_EMAIL=\"$NOITE_ADMIN_EMAIL\" is not a plain email address (letters, digits and ._%+- before the @, a dotted domain after it)"
-    if [[ "$existing" != "$NOITE_ADMIN_EMAIL" ]]; then
-      env_set NOITE_ADMIN_EMAIL "$NOITE_ADMIN_EMAIL"
-    fi
-
-    return 0
-  fi
-  if [[ -n "$existing" ]]; then
-    info "keeping NOITE_ADMIN_EMAIL=$existing"
-
-    return 0
-  fi
-  case "$DOMAIN" in
-  localhost | *.localhost) return 0 ;;
-  esac
-  if can_ask; then
-    local answer=""
-    info "The first account to sign up becomes the admin. Give the admin email"
-    info "and only that address can claim it, or press Enter to use a one-time"
-    info "setup code (printed at the end of this install) instead."
-    while true; do
-      ask '    Admin email (Enter for setup code): '
-      if [[ -z "$answer" ]]; then
-        return 0
-      fi
-      if valid_email "$answer"; then
-        env_set NOITE_ADMIN_EMAIL "$answer"
-
-        return 0
-      fi
-      warn "\"$answer\" is not a plain email address (letters, digits and ._%+- before the @, a dotted domain after it); try again or press Enter"
-    done
-  else
-    warn "no terminal to ask on: no admin email set, this install uses a one-time setup code (printed below)"
-  fi
-}
+# The installer asks one question (the base domain, above) and nothing else:
+# operator identity is a grant minted on the server after the stack is up
+# (`noite-runner admin init`), never an address collected here.
 
 # Set KEY to VALUE when .env has no value for it (absent or empty).
-# `--allow-empty` keeps a present-but-empty line: CONTROL_SUBDOMAIN= is a
-# real choice (the control UI on the bare domain).
+# `--allow-empty` keeps a present-but-empty line as a deliberate choice.
 env_default() {
   local allow_empty=0
   if [[ "$1" == "--allow-empty" ]]; then
@@ -424,7 +358,9 @@ refuse_prereset_install() {
 # first install writes. A re-run fills in what an older or hand-edited .env
 # lacks instead of leaving the runner to refuse its config; a value that is
 # set is never touched. A localhost .env is a dev setup that compose.yaml's
-# defaults already serve, so it is left alone.
+# defaults already serve, so it is left alone. Operator identity lives in
+# the runner database (grants), not in .env: nothing here mints or stores
+# credentials beyond the shared edge bearer and the bucket keys.
 ensure_env_defaults() {
   ENV_ADDED=()
   # A `localhost`-family .env is a dev setup that compose.yaml's defaults
@@ -433,15 +369,10 @@ ensure_env_defaults() {
   localhost | *.localhost) return 0 ;;
   esac
   env_default BASE_DOMAIN "$DOMAIN"
-  env_default --allow-empty CONTROL_SUBDOMAIN app
-  local sub
-  sub=$(env_get CONTROL_SUBDOMAIN)
-  env_default BETTER_AUTH_URL "https://${sub:+$sub.}$DOMAIN"
   env_default GIT_PUBLIC_BASE "https://git.$DOMAIN"
   env_default HTTP_PORT 80
   env_default HTTPS_PORT 443
   env_secret RUNNER_TOKEN "$(rand_hex 32)" "dev-runner-token"
-  env_secret BETTER_AUTH_SECRET "$(rand_hex 32)" "dev-*"
   env_secret RUSTFS_ACCESS_KEY "noite$(rand_hex 8)" "noiteaccess"
   env_secret RUSTFS_SECRET_KEY "$(rand_hex 24)" "noitesecretnoitesecretnoite12"
 }
@@ -464,15 +395,16 @@ write_config() {
 
   local fresh=0
   if [[ -f "$NOITE_DIR/.env" ]]; then
-    # The domain and secrets are fixed at first install: passkeys bind to
-    # BETTER_AUTH_URL and the bucket keys guard existing data. Only what is
-    # missing gets a default (ensure_env_defaults); a set value is kept.
+    # The domain and secrets are fixed at first install: renaming BASE_DOMAIN
+    # later strands deploys and certificates, and the bucket keys guard
+    # existing data. Only what is missing gets a default
+    # (ensure_env_defaults); a set value is kept.
     DOMAIN=$(env_get BASE_DOMAIN)
     if [[ -z "$DOMAIN" ]]; then
       warn "$NOITE_DIR/.env has no BASE_DOMAIN; choosing one now"
       choose_domain
     elif [[ -n "${NOITE_DOMAIN:-}" && "$NOITE_DOMAIN" != "$DOMAIN" ]]; then
-      warn "keeping BASE_DOMAIN=$DOMAIN: changing it breaks every registered passkey (uninstall to start over)"
+      warn "keeping BASE_DOMAIN=$DOMAIN (uninstall to start over)"
     else
       info "keeping .env (BASE_DOMAIN=$DOMAIN)"
     fi
@@ -487,19 +419,14 @@ write_config() {
 # (multi installs add -f compose.yaml -f compose.multi.yaml to every
 # recreating command; the installer does it itself on re-run)
 #
-# BASE_DOMAIN and BETTER_AUTH_URL are fixed once someone registers: passkeys
-# bind to that origin. The RustFS keys guard the bundled bucket's data.
+# BASE_DOMAIN is fixed once apps exist: renaming it strands deploys and
+# certificates. The RustFS keys guard the bundled bucket's data.
 #
 # Multi-tenant installs (letting other people push code) need
 # NOITE_TENANCY=multi plus the cgroup grant: re-run this installer after
 # setting it and the installer layers compose.multi.yaml on (single installs
 # need nothing). Without the grant a multi install stays at 503 on /ready.
 #NOITE_TENANCY=single
-# Lost-passkey sign-in codes are POSTed to this webhook as JSON; without it
-# nothing is emailed, and the operator recovers from the server with
-#   cd $NOITE_DIR && docker compose exec noite noite-runner recover
-# NOITE_EMAIL_WEBHOOK_URL=https://hooks.example.com/noite-otp
-# NOITE_SMTP_FROM=Noite <no-reply@$DOMAIN>
 
 EOF
     info "generating .env with fresh secrets (BASE_DOMAIN=$DOMAIN)"
@@ -510,10 +437,6 @@ EOF
   fi
   env_set NOITE_IMAGE "$NOITE_IMAGE_REPO:$NOITE_VERSION"
 
-  choose_admin_email
-  if [[ -n "${NOITE_EMAIL_WEBHOOK_URL:-}" ]]; then
-    env_set NOITE_EMAIL_WEBHOOK_URL "$NOITE_EMAIL_WEBHOOK_URL"
-  fi
   if [[ -n "${NOITE_TELEMETRY:-}" ]]; then
     env_set NOITE_TELEMETRY "$NOITE_TELEMETRY"
   fi
@@ -546,8 +469,8 @@ will_restart() {
 # tenants with it. They cold-boot behind the edge (a request in that window is
 # held and served once the fleet is up — measured ~2-5 s for 5-15 apps on a
 # 32-core host; past the edge's 20 s hold a short "starting" page answers), and
-# the control UI is back within a few seconds. Say so before recreating, and
-# ask once when there is a terminal to ask on (`--yes` / `NOITE_YES=1` skips).
+# the edge is serving again within a few seconds. Say so before recreating, and
+  # ask once when there is a terminal to ask on (`--yes` / `NOITE_YES=1` skips).
 confirm_upgrade() {
   will_restart || return 0
   local channel
@@ -579,7 +502,7 @@ start_stack() {
   confirm_upgrade
   compose up -d --remove-orphans
 
-  info "waiting for /ready (the first boot deploys the control UI; this can take a few minutes)"
+  info "waiting for /ready (the first boot reconciles; this can take a few minutes)"
   local waited=0 body
   while ((waited < READY_TIMEOUT_S)); do
     if compose exec -T noite curl -fs -m 5 http://127.0.0.1:8080/ready >/dev/null 2>&1; then
@@ -594,14 +517,14 @@ start_stack() {
   die "inspect with: cd $NOITE_DIR && docker compose $(compose_hint) logs -f noite"
 }
 
-# How an operator gets back in after losing the passkey: the webhook when one is
-# set, the server-side command always.
+# How an operator gets back in after losing their grant: mint a fresh one
+# over the local admin socket. The socket is root-only, so anyone able to run
+# this already owns the host — it grants nothing that access did not.
 recovery_note() {
-  if [[ -n "$(env_get NOITE_EMAIL_WEBHOOK_URL)" ]]; then
-    printf '%s' "Lost passkey   codes go to your NOITE_EMAIL_WEBHOOK_URL"
-  else
-    printf '%s' "Lost passkey   no email webhook is set: NOITE_EMAIL_WEBHOOK_URL in .env sends codes"
-  fi
+  local files=""
+  files=$(compose_hint)
+  files=${files:+ $files}
+  printf '%s' "Lost your grant?   from this server: cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin recover"
 }
 
 summary() {
@@ -614,22 +537,20 @@ summary() {
 
 ${GREEN}${BOLD}Noite is running.${RESET}
 
-  Control UI   https://app.$DOMAIN
-  Git          https://git.$DOMAIN/<slug>
   Apps         https://<slug>.$DOMAIN
+  Git          https://git.$DOMAIN/<slug>
+  API          https://api.$DOMAIN
 
 $(first_run_note)
 
 ${YELLOW}${BOLD}Telemetry.${RESET} On by default: once a day this install sends Noite's maintainers
 an anonymous, count-only summary (version, platform, apps, deploys, users) — no
-domains, names, emails or IPs. Turn it off under Admin on
-https://app.$DOMAIN/apps/_control?t=admin, or set NOITE_TELEMETRY=0 in $NOITE_DIR/.env and run
+domains, names, emails or IPs. Turn it off with NOITE_TELEMETRY=0 in $NOITE_DIR/.env and run
   cd $NOITE_DIR && docker compose$files up -d
 
   Config       $NOITE_DIR/.env (keep it: it holds the secrets)
   Logs         cd $NOITE_DIR && docker compose$files logs -f
   $(recovery_note)
-               either way, from this server: cd $NOITE_DIR && docker compose$files exec noite noite-runner recover
   Upgrade      re-run this installer: a new image restarts the runner and every
                app (it warns and asks first); read CHANGELOG.md's
                "Operator action required" before you do
@@ -637,50 +558,29 @@ https://app.$DOMAIN/apps/_control?t=admin, or set NOITE_TELEMETRY=0 in $NOITE_DI
 EOF
 }
 
-# What the operator must do to claim the first admin account: register as the
-# reserved address (when set) and present the one-time setup code (minted here
-# so the summary always shows the current one). Localhost keeps no gate.
-print_setup_code() {
-  local code_out
-  if code_out=$(compose exec -T noite noite-runner setup-code 2>/dev/null); then
-    printf '%s' "$code_out"
-  else
-    printf '%s' "Mint one on the server with: cd $NOITE_DIR && docker compose$(compose_hint) exec noite noite-runner setup-code"
-  fi
-}
-
+# What the operator must do before any dashboard or CLI can talk to this
+# runner: mint the first operator grant on the server (`admin init` prints
+# the bearer once — keep it like a password), then pair the browser at
+# https://app.noite.now by approving its challenge from the same server.
 first_run_note() {
-  local email
-  email=$(env_get NOITE_ADMIN_EMAIL)
-  case "$DOMAIN" in
-  localhost | *.localhost)
-    printf '%s' "${YELLOW}${BOLD}Register now.${RESET} The first account to sign up becomes the admin and needs no code."
-
-    return 0
-    ;;
-  esac
-  if [[ -n "$email" ]]; then
-    printf '%s\n' "${YELLOW}${BOLD}Register as ${email} now.${RESET} Only that address can claim the admin account, and it must present the one-time setup code below — open https://app.$DOMAIN and sign up with it before anyone else can:"
-  else
-    printf '%s\n' "${YELLOW}${BOLD}First admin: a setup code is required.${RESET} No admin email was set, so the first account must present this one-time code:"
-  fi
-  print_setup_code
+  local files=""
+  files=$(compose_hint)
+  files=${files:+ $files}
+  printf '%s\n' "${YELLOW}${BOLD}Pair the dashboard.${RESET} Noite has no login page: this runner trusts only grants it minted."
+  printf '%s\n' "On this server, create the first operator grant:"
+  printf '%s\n' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin init"
+  printf '%s\n' "Then open https://app.noite.now, point it at https://api.$DOMAIN, and approve its pairing"
+  printf '%s' "challenge with: cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin approve create --principal <id> --challenge <challenge>"
 }
 
 # `run.sh` passes through whatever follows `install` (it consumes --pre
-# itself, as NOITE_REF + NOITE_VERSION); `--yes` and `--admin-email` are
-# defined here.
+# itself, as NOITE_REF + NOITE_VERSION); `--yes` is defined here.
 parse_args() {
   while (($#)); do
     case "$1" in
       --yes | -y) CONFIRM_SKIP=1; shift ;;
-      --admin-email)
-        [[ -n "${2:-}" ]] || die "--admin-email needs an address"
-        NOITE_ADMIN_EMAIL="$2"; shift 2 ;;
-      --admin-email=*)
-        NOITE_ADMIN_EMAIL="${1#--admin-email=}"; shift ;;
       "") shift ;;
-      *) warn "ignoring unknown argument \"$1\" (only --yes and --admin-email are understood)"; shift ;;
+      *) warn "ignoring unknown argument \"$1\" (only --yes is understood)"; shift ;;
     esac
   done
 }

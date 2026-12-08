@@ -17,8 +17,8 @@ export const DISCORD_URL = "https://discord.gg/WnVTMCTz74";
 export const TOUR = {
   chapters: [
     { at: 0, title: "Install on a fresh VPS with one command" },
-    { at: 30, title: "Register the admin account with a passkey" },
-    { at: 55, title: "Create an app and an API key" },
+    { at: 30, title: "Mint the first grant and pair the dashboard" },
+    { at: 55, title: "Create an app and a push grant" },
     { at: 75, title: "git push, watch the build log" },
     { at: 100, title: "Logs, metrics and the storage browser" },
     { at: 130, title: "Add a custom domain, roll back a deploy" },
@@ -135,11 +135,11 @@ export const FEATURES = [
     title: "Domains and TLS, handled",
   },
   {
-    body: "Sign-in is passkey-first. Registration is invite-only, and every member has codes to invite others.",
-    title: "Passkeys, not passwords",
+    body: "Noite trusts grants, not passwords. Mint the first operator grant on the server and pair the browser with a one-use approval code.",
+    title: "Grants, not passwords",
   },
   {
-    body: "Teammates get view, push or admin on each app. In multi-tenant mode, builds and apps run sandboxed, away from the platform's secrets.",
+    body: "Teammates get scoped grants on each app — read, preview, deploy, data, sandbox. In multi-tenant mode, builds and apps run sandboxed, away from the platform's secrets.",
     title: "Share it safely",
   },
 ] as const;
@@ -199,7 +199,7 @@ export const FAQ = [
   },
   {
     answer:
-      "Yes. Invite people with codes and give them view, push or admin on each app. Multi-tenant mode sandboxes everyone's code from the platform.",
+      "Yes. Mint scoped grants per app — read, preview, deploy, data, sandbox — and revoke any of them in one command. Multi-tenant mode sandboxes everyone's code from the platform.",
     question: "Can my team use it?",
   },
 ] as const;
