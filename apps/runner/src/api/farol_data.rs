@@ -872,7 +872,7 @@ async fn audit_denied(
 /// with 503 `mutation_busy` past [`MUTATION_CONCURRENCY`]. Returns the
 /// backend outcome to the handler, scrubbed of internals at the caller's
 /// edge.
-async fn run_mutation<T, F, Fut>(
+async fn run_mutation<T, F, Fut, E>(
     state: &AppState,
     access: &Access,
     action: &'static str,
@@ -880,13 +880,14 @@ async fn run_mutation<T, F, Fut>(
     owner: &str,
     target_id: Option<&str>,
     op: F,
-) -> Result<T, ApiError>
+) -> Result<T, E>
 where
     T: Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, ApiError>> + Send,
+    Fut: Future<Output = Result<T, E>> + Send,
+    E: From<ApiError> + Send + 'static,
 {
-    let guard = take_mutation_slot(owner)?;
+    let guard = take_mutation_slot(owner).map_err(E::from)?;
     let pool = state.pool.clone();
     let access = access.clone();
     let project = project.to_string();
@@ -905,7 +906,7 @@ where
         let outcome = AssertUnwindSafe(op())
             .catch_unwind()
             .await
-            .map_err(|_| ApiError::internal("data mutation task failed"))
+            .map_err(|_| E::from(ApiError::internal("data mutation task failed")))
             .and_then(|inner| inner);
         let word = if outcome.is_ok() { "ok" } else { "failed" };
         audit_data(&pool, &access, action, &project, target_id.as_deref(), word).await;
@@ -913,7 +914,7 @@ where
     });
     match task.await {
         Ok(outcome) => outcome,
-        Err(_) => Err(ApiError::internal("data mutation task failed")),
+        Err(_) => Err(E::from(ApiError::internal("data mutation task failed"))),
     }
 }
 
@@ -1329,6 +1330,50 @@ async fn d1_raw_inner(
     )
     .await
 }
+/// A D1 write outcome for paths that must report tenant-SQL failures
+/// honestly (the migration apply): infra failures stay scrubbed [`ApiError`]s,
+/// while a tenant-SQL failure carries Cello's pre-scrubbed first stderr line
+/// (bucket redacted at the source, see [`host_storage::TenantSqlError`]).
+/// The message is the tenant's own engine error about the tenant's own SQL —
+/// the same line the platform echoes — never runner internals.
+pub enum D1WriteError {
+    Api(ApiError),
+    Sql(String),
+}
+
+impl From<ApiError> for D1WriteError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl D1WriteError {
+    /// Conservative mapping for callers that cannot quote SQL failures (their
+    /// statements are runner-authored, so any failure is infra): the scrubbed
+    /// store error, like every other backend failure.
+    pub fn into_api(self) -> ApiError {
+        match self {
+            Self::Api(error) => error,
+            Self::Sql(_) => ApiError::internal("data store unavailable"),
+        }
+    }
+}
+
+/// The tenant-safe half of a raw Cello failure: the pre-scrubbed engine line
+/// when the chain carries one, so migration failures read as the constraint
+/// or syntax error they are. Anything else maps through the scrub boundary
+/// unchanged (denials and missing rows still pass through with their safe
+/// messages; backend chains still scrub to the generic store error).
+fn write_error(error: anyhow::Error) -> D1WriteError {
+    if let Some(tenant) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<host_storage::TenantSqlError>())
+    {
+        return D1WriteError::Sql(tenant.message().to_string());
+    }
+    D1WriteError::Api(scrub_error(svc::error(error)))
+}
+
 /// Run several independent statements in one `cello d1 execute --batch`
 /// call: one subprocess and one transaction. The Void migration apply runs
 /// one migration file per call, so a failed file applies nothing (the
@@ -1340,7 +1385,7 @@ pub async fn d1_batch(
     gate: D1Access<'_>,
     database: &str,
     stmts: Vec<String>,
-) -> Result<(), ApiError> {
+) -> Result<(), D1WriteError> {
     let resolved = resolve_scope(
         state,
         access,
@@ -1382,8 +1427,7 @@ pub async fn d1_batch(
                 &stmts,
             )
             .await
-            .map_err(svc::error)
-            .map_err(scrub_error)
+            .map_err(write_error)
         },
     )
     .await
@@ -1401,7 +1445,7 @@ pub async fn d1_exec(
     gate: D1Access<'_>,
     database: &str,
     sql: &str,
-) -> Result<(), ApiError> {
+) -> Result<(), D1WriteError> {
     validate_sql_capped(sql, D1_EXEC_MAX_SQL)?;
     let resolved = resolve_scope(
         state,
@@ -1445,8 +1489,7 @@ pub async fn d1_exec(
                 &sql,
             )
             .await
-            .map_err(svc::error)
-            .map_err(scrub_error)
+            .map_err(write_error)
         },
     )
     .await

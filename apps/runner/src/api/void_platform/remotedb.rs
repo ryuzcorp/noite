@@ -295,6 +295,29 @@ fn validate_migrations(body: ApplyBody) -> Result<Vec<(String, String)>, Value> 
     Ok(out)
 }
 
+/// Split a validated apply batch into pending vs already-recorded, the way
+/// the platform filters before touching D1: recorded names report as skipped
+/// (never re-run), so a retry the CLI sent whole — its status read raced an
+/// in-flight apply, or returned empty — still applies nothing twice. Pure,
+/// so the skip contract stays unit-testable without a store.
+fn split_pending(
+    applied: &[(String, String)],
+    migrations: Vec<(String, String)>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let applied_set: std::collections::HashSet<&str> =
+        applied.iter().map(|(name, _)| name.as_str()).collect();
+    let mut pending = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, sql) in migrations {
+        if applied_set.contains(name.as_str()) {
+            skipped.push(name);
+        } else {
+            pending.push((name, sql));
+        }
+    }
+    (pending, skipped)
+}
+
 /// The D1 database the remote plane addresses: the deployed config's first
 /// `d1_databases` entry, like the platform's `resources.find(type ===
 /// "d1")`. The binding map carries declaration order, so the first pair
@@ -508,6 +531,9 @@ async fn ensure_tracking_table(
         stmts,
     )
     .await
+    // The statements here are runner-authored (tracking DDL), so any
+    // failure is infra: the scrubbed store error, never a quoted line.
+    .map_err(farol_data::D1WriteError::into_api)
 }
 
 /// Export the production D1 to the pre-apply snapshot dir and prune past
@@ -644,9 +670,12 @@ pub async fn apply_handler(
         Err(error) => return (StatusCode::BAD_REQUEST, Json(error)).into_response(),
     };
     let Some(database) = first_d1_database(&state, &app).await else {
+        // The platform's no-D1 refusal is a bare `{error}` 400, like every
+        // other validation refusal on these routes (the CLI throws on the
+        // status before ever reading `ok`).
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "no D1 database found for this project"})),
+            Json(json!({"error": "no D1 database found for this project"})),
         )
             .into_response();
     };
@@ -658,17 +687,7 @@ pub async fn apply_handler(
         Ok(applied) => applied,
         Err(error) => return error.into_response(),
     };
-    let applied_set: std::collections::HashSet<&str> =
-        applied.iter().map(|(name, _)| name.as_str()).collect();
-    let mut pending = Vec::new();
-    let mut skipped = Vec::new();
-    for (name, sql) in migrations {
-        if applied_set.contains(name.as_str()) {
-            skipped.push(name);
-        } else {
-            pending.push((name, sql));
-        }
-    }
+    let (pending, skipped) = split_pending(&applied, migrations);
     if pending.is_empty() {
         return (
             StatusCode::OK,
@@ -685,6 +704,9 @@ pub async fn apply_handler(
         .collect();
     let destructive = void_migrate::unauthorized_destructive(&pairs);
     if !destructive.is_empty() {
+        // The platform's destructive refusal is `{ok: false, error}` with no
+        // `applied`/`skipped` (nothing ran, so there is no progress to
+        // report); the CLI prints the message with the offending names.
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -694,8 +716,6 @@ pub async fn apply_handler(
                     destructive.join(", "),
                     void_migrate::DESTRUCTIVE_PRAGMA
                 ),
-                "applied": [],
-                "skipped": skipped,
             })),
         )
             .into_response();
@@ -791,13 +811,21 @@ pub async fn apply_handler(
                         Some(1),
                     )
                     .await
-                    .map(|_| ()),
+                    .map(|_| ())
+                    .map_err(farol_data::D1WriteError::from),
                     Err(error) => Err(error),
                 }
             }
         };
         if let Err(error) = outcome {
-            let message = error_message(&error);
+            // Tenant-SQL failures quote the engine line (the constraint or
+            // syntax error the tenant's own migration hit); infra failures
+            // keep the scrubbed store error. Either way the chain — argv,
+            // buckets, S3 status — stays in the runner log.
+            let message = match &error {
+                farol_data::D1WriteError::Sql(line) => line.clone(),
+                farol_data::D1WriteError::Api(api) => error_message(api),
+            };
             tracing::warn!(project = %app.id, migration = %name, error = %message, "remote apply failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -830,15 +858,13 @@ fn error_message(error: &crate::api_error::ApiError) -> String {
 /// another entry's `from`). Pure, like the apply validation.
 fn validate_renames(body: RenameBody) -> Result<Vec<(String, String)>, Value> {
     let Some(renames) = body.renames else {
-        return Err(json!({"ok": false, "error": "renames array required"}));
+        return Err(json!({"error": "renames array required"}));
     };
     if renames.is_empty() {
-        return Err(json!({"ok": false, "error": "renames array required"}));
+        return Err(json!({"error": "renames array required"}));
     }
     if renames.len() > MAX_RENAMES_PER_BATCH {
-        return Err(
-            json!({"ok": false, "error": format!("at most {MAX_RENAMES_PER_BATCH} renames per batch")}),
-        );
+        return Err(json!({"error": format!("at most {MAX_RENAMES_PER_BATCH} renames per batch")}));
     }
     let mut out = Vec::with_capacity(renames.len());
     let mut froms = std::collections::HashSet::new();
@@ -846,19 +872,19 @@ fn validate_renames(body: RenameBody) -> Result<Vec<(String, String)>, Value> {
     for rename in &renames {
         let (Some(from), Some(to)) = (rename.from.as_deref(), rename.to.as_deref()) else {
             return Err(
-                json!({"ok": false, "error": "each rename must have non-empty string \"from\" and \"to\""}),
+                json!({"error": "each rename must have non-empty string \"from\" and \"to\""}),
             );
         };
         if from.is_empty() || to.is_empty() {
             return Err(
-                json!({"ok": false, "error": "each rename must have non-empty string \"from\" and \"to\""}),
+                json!({"error": "each rename must have non-empty string \"from\" and \"to\""}),
             );
         }
         if !froms.insert(from) {
-            return Err(json!({"ok": false, "error": "duplicate \"from\" in rename batch"}));
+            return Err(json!({"error": "duplicate \"from\" in rename batch"}));
         }
         if !tos.insert(to) {
-            return Err(json!({"ok": false, "error": "duplicate \"to\" in rename batch"}));
+            return Err(json!({"error": "duplicate \"to\" in rename batch"}));
         }
         out.push((from.to_string(), to.to_string()));
     }
@@ -866,7 +892,7 @@ fn validate_renames(body: RenameBody) -> Result<Vec<(String, String)>, Value> {
     for (from, _) in &out {
         if to_set.contains(from.as_str()) {
             return Err(
-                json!({"ok": false, "error": "rename \"to\" conflicts with another rename \"from\" in batch — chains not supported"}),
+                json!({"error": "rename \"to\" conflicts with another rename \"from\" in batch — chains not supported"}),
             );
         }
     }
@@ -898,7 +924,7 @@ pub async fn rename_handler(
     let Some(database) = first_d1_database(&state, &app).await else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "no D1 database found for this project"})),
+            Json(json!({"error": "no D1 database found for this project"})),
         )
             .into_response();
     };
@@ -935,14 +961,16 @@ pub async fn rename_handler(
     if !unknown.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": format!("unknown \"from\" migration(s): {}", unknown.join(", "))})),
+            Json(
+                json!({"error": format!("unknown \"from\" migration(s): {}", unknown.join(", "))}),
+            ),
         )
             .into_response();
     }
     if !existing.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": format!("\"to\" migration(s) already exist: {}", existing.join(", "))})),
+            Json(json!({"error": format!("\"to\" migration(s) already exist: {}", existing.join(", "))})),
         )
             .into_response();
     }
@@ -950,7 +978,7 @@ pub async fn rename_handler(
         let (from, to) = &ambiguous[0];
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": format!("rename \"{from}\" → \"{to}\" is ambiguous: D1 already has \"{to}\" and no deployment metadata references \"{from}\". Refusing to rewrite metadata without corroboration.")})),
+            Json(json!({"error": format!("rename \"{from}\" → \"{to}\" is ambiguous: D1 already has \"{to}\" and no deployment metadata references \"{from}\". Refusing to rewrite metadata without corroboration.")})),
         )
             .into_response();
     }
@@ -1260,6 +1288,84 @@ mod tests {
         let ok =
             validate_renames(body(json!({"renames": [{"from": "a.sql", "to": "b.sql"}]}))).unwrap();
         assert_eq!(ok, vec![("a.sql".to_string(), "b.sql".to_string())]);
+    }
+
+    #[test]
+    fn split_pending_skips_recorded_names_like_the_platform() {
+        // The CLI sends the whole local set when its status read raced or
+        // emptied; the server must still apply only the missing files.
+        let recorded = vec![("0001_conformance.sql".to_string(), "t".to_string())];
+        let batch = vec![
+            (
+                "0001_conformance.sql".to_string(),
+                "CREATE TABLE a (id INTEGER);".to_string(),
+            ),
+            (
+                "0002_bulk.sql".to_string(),
+                "CREATE TABLE b (id INTEGER);".to_string(),
+            ),
+        ];
+        let (pending, skipped) = split_pending(&recorded, batch);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "0002_bulk.sql");
+        assert_eq!(skipped, vec!["0001_conformance.sql".to_string()]);
+        // A re-run over a fully recorded set applies nothing.
+        let recorded_all = vec![
+            ("0001_conformance.sql".to_string(), "t".to_string()),
+            ("0002_bulk.sql".to_string(), "t".to_string()),
+        ];
+        let batch_all = vec![
+            (
+                "0001_conformance.sql".to_string(),
+                "CREATE TABLE a (id INTEGER);".to_string(),
+            ),
+            (
+                "0002_bulk.sql".to_string(),
+                "CREATE TABLE b (id INTEGER);".to_string(),
+            ),
+        ];
+        let (pending, skipped) = split_pending(&recorded_all, batch_all);
+        assert!(pending.is_empty());
+        assert_eq!(skipped.len(), 2);
+    }
+
+    #[test]
+    fn status_names_match_the_cli_comparison() {
+        // The stock CLI compares with `new Set(status.applied.map(m =>
+        // m.name))` against `collectMigrations` names, which keep the `.sql`
+        // suffix. A stripped name would never match and the CLI would report
+        // every file pending forever, so the GET shape and the tracking
+        // insert must both carry full filenames.
+        let local = ["0001_conformance.sql", "0002_bulk.sql"];
+        let body = json!({"applied": [
+            {"name": "0001_conformance.sql", "applied_at": "2026-12-07T00:00:00.000Z"},
+            {"name": "0002_bulk.sql", "applied_at": "2026-12-07T00:00:00.000Z"},
+        ]});
+        let remote: std::collections::HashSet<&str> = body["applied"]
+            .as_array()
+            .expect("applied is an array")
+            .iter()
+            .map(|m| m["name"].as_str().expect("applied entries carry names"))
+            .collect();
+        let pending: Vec<&&str> = local
+            .iter()
+            .filter(|name| !remote.contains(**name))
+            .collect();
+        assert!(pending.is_empty(), "recorded files read back as applied");
+        // The tracking insert carries the full filename, not the tag.
+        let MigrationBatch::Atomic(batch) = migration_statements(
+            "0002_bulk.sql",
+            "CREATE TABLE b (id INTEGER);",
+            "2026-12-07T00:00:00.000Z",
+        )
+        .unwrap() else {
+            panic!("single statements batch atomically");
+        };
+        assert!(
+            batch[1].contains("'0002_bulk.sql'"),
+            "tracking row records the full name: {}",
+            batch[1]
+        );
     }
 
     #[test]

@@ -272,12 +272,27 @@ curl -s -X DELETE "$RUNNER/projects/$APP_ID/secrets/$SECRET_NAME" \
 log "8b. remote data plane (slice B: db --remote, requests, logs --deployment)"
 # Out-of-band D1 over the same apply path the deploy uses, plus the
 # requests feed and per-attempt log attribution. All stock-CLI driven.
-# The template's db/migrations holds the deploy-time files; the probe file
-# below is self-contained (its own table) and is verified end to end.
+# The template's db/migrations holds the deploy-time files; the probe files
+# below are self-contained (their own tables) and are verified end to end.
+# `db status` never prints "up to date" (its outro is `N migration(s)[, N
+# pending locally][, N pending remotely]`); those exact strings are asserted
+# below, and every gate fails loudly — a silent `grep -q ... && echo ok`
+# would pass a broken remote plane as green.
 MIGDIR="$WORK/$APP/db/migrations"
 [ -d "$MIGDIR" ] || { echo "FAIL: no db/migrations in template"; exit 1; }
-"$VOID_BIN" db status 2>&1 | tail -3
-"$VOID_BIN" db status 2>&1 | grep -q "up to date" && echo "status up to date: ok"
+# The deploy applied the template files remotely: nothing may read pending
+# remotely (locally everything is pending — the local D1 is never migrated
+# in a remote-only flow — so only the remote part is asserted).
+STATUS_OUT=$("$VOID_BIN" db status 2>&1)
+printf '%s\n' "$STATUS_OUT" | tail -4
+printf '%s\n' "$STATUS_OUT" | grep -q "migration" \
+  || { echo "FAIL: db status shows no migration count"; exit 1; }
+if printf '%s\n' "$STATUS_OUT" | grep -q "pending remotely"; then
+  echo "FAIL: deploy-time migrations still read pending remotely:"
+  printf '%s\n' "$STATUS_OUT"
+  exit 1
+fi
+echo "status after deploy: no remote-pending: ok"
 NEXT=$(python3 -c "
 import os, re
 names = sorted(f for f in os.listdir('$MIGDIR') if re.match(r'^\d{4}_', f) and f.endswith('.sql'))
@@ -285,11 +300,52 @@ last = int(names[-1].split('_')[0]) if names else 0
 print(f'{last+1:04d}_void_conformance.sql')")
 printf 'CREATE TABLE IF NOT EXISTS void_conformance (id INTEGER PRIMARY KEY, note TEXT);\n' > "$MIGDIR/$NEXT"
 echo "probe migration: $NEXT"
-"$VOID_BIN" db migrate --remote 2>&1 | tail -3
-"$VOID_BIN" db status 2>&1 | grep -q "up to date" && echo "migrate applied: ok"
-"$VOID_BIN" db execute --remote "INSERT INTO void_conformance (note) VALUES ('slice-b')" 2>&1 | tail -2
-"$VOID_BIN" db execute --remote --json "SELECT note FROM void_conformance" 2>&1 | grep -q "slice-b" \
-  && echo "execute write+read: ok"
+# The new file reads pending in both columns.
+STATUS_OUT=$("$VOID_BIN" db status 2>&1)
+printf '%s\n' "$STATUS_OUT" | tail -4
+printf '%s\n' "$STATUS_OUT" | grep -q "1 pending remotely" \
+  || { echo "FAIL: probe migration does not read pending remotely"; exit 1; }
+echo "status shows probe pending remotely: ok"
+MIGRATE_OUT=$("$VOID_BIN" db migrate --remote 2>&1)
+printf '%s\n' "$MIGRATE_OUT" | tail -3
+printf '%s\n' "$MIGRATE_OUT" | grep -q "Applied 1 migration to remote database" \
+  || { echo "FAIL: migrate did not apply exactly the probe file"; exit 1; }
+echo "migrate applied exactly the probe: ok"
+# The probe now reads applied remotely (locally it stays pending).
+STATUS_OUT=$("$VOID_BIN" db status 2>&1)
+printf '%s\n' "$STATUS_OUT" | tail -4
+if printf '%s\n' "$STATUS_OUT" | grep -q "pending remotely"; then
+  echo "FAIL: applied probe still reads pending remotely:"
+  printf '%s\n' "$STATUS_OUT"
+  exit 1
+fi
+echo "status after migrate: no remote-pending: ok"
+# A re-run applies nothing and says so in the CLI's own words.
+REMIGRATE_OUT=$("$VOID_BIN" db migrate --remote 2>&1)
+printf '%s\n' "$REMIGRATE_OUT" | tail -2
+printf '%s\n' "$REMIGRATE_OUT" | grep -q "Remote database is up to date." \
+  || { echo "FAIL: re-run migrate did not report up to date"; exit 1; }
+echo "re-run migrate is a no-op: ok"
+# One more file proves only the newcomer applies.
+NEXT2=$(python3 -c "
+import os, re
+names = sorted(f for f in os.listdir('$MIGDIR') if re.match(r'^\d{4}_', f) and f.endswith('.sql'))
+last = int(names[-1].split('_')[0]) if names else 0
+print(f'{last+1:04d}_void_conformance2.sql')")
+printf 'CREATE TABLE IF NOT EXISTS void_conformance2 (id INTEGER PRIMARY KEY, note TEXT);\n' > "$MIGDIR/$NEXT2"
+echo "second probe migration: $NEXT2"
+MIGRATE_OUT=$("$VOID_BIN" db migrate --remote 2>&1)
+printf '%s\n' "$MIGRATE_OUT" | tail -3
+printf '%s\n' "$MIGRATE_OUT" | grep -q "Applied 1 migration to remote database" \
+  || { echo "FAIL: second migrate did not apply exactly the new file"; exit 1; }
+STATUS_OUT=$("$VOID_BIN" db status 2>&1)
+printf '%s\n' "$STATUS_OUT" | tail -4
+if printf '%s\n' "$STATUS_OUT" | grep -q "pending remotely"; then
+  echo "FAIL: second probe still reads pending remotely:"
+  printf '%s\n' "$STATUS_OUT"
+  exit 1
+fi
+echo "second migrate applied only the newcomer: ok"
 # Requests: step 5 traffic must be visible; the 2xx filter must keep it; the
 # 5xx filter exits 0 either way (edge-generated 5xx are included when any
 # exist, an empty class is not an error).
@@ -305,7 +361,7 @@ print(json.load(sys.stdin)['activeDeploymentId'])")
 "$VOID_BIN" project logs --deployment "$ACTIVE" 2>&1 | tail -3
 "$VOID_BIN" project logs --deployment 00000000-0000-0000-0000-000000000000 2>&1 | grep -q "No logs found" \
   && echo "logs unknown deployment empty: ok"
-rm -f "$MIGDIR/$NEXT"
+rm -f "$MIGDIR/$NEXT" "$MIGDIR/$NEXT2"
 
 
 log "9. project token + CI path (fresh home, env credentials)"

@@ -760,12 +760,39 @@ impl<'a> D1<'a> {
             stdout = %String::from_utf8_lossy(&output.stdout).trim(),
             "cello d1 failed"
         );
-        bail!(
-            "{}",
-            scrub_bucket(cello_failure(&stderr), self.store.bucket())
-        )
+        Err(TenantSqlError::new(scrub_bucket(cello_failure(&stderr), self.store.bucket())).into())
     }
 }
+/// A failed Cello run, reduced to its tenant-facing line: Cello's first
+/// stderr line with the fleet bucket redacted. The tenant's own engine
+/// error about the tenant's own SQL carries no runner internals (the argv,
+/// bucket and generated SQL stay in the runner log), so the data plane may
+/// quote it back — a migration failure then reads as the constraint or
+/// syntax error it is, instead of the scrubbed store outage. Carried as a
+/// typed anyhow error so callers can extract it from the chain without
+/// fingerprinting message text; [`Display`] stays the bare line so existing
+/// string checks ([`unopened_database`]) keep working.
+#[derive(Debug)]
+pub struct TenantSqlError(String);
+
+impl TenantSqlError {
+    fn new(message: String) -> Self {
+        Self(message)
+    }
+
+    /// The pre-scrubbed line, safe to show the tenant.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TenantSqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TenantSqlError {}
 
 /// The tenant-facing text of a failed Cello run: its first error line without
 /// the `Error:` prefix. The rest of the chain (the argv, the bucket and the

@@ -488,6 +488,74 @@ async fn d1_query_validation_needs_no_cello() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The migration envelopes match the platform exactly: GET returns
+/// `{applied: [{name, applied_at}]}` (the CLI maps `.name` and compares
+/// full filenames), and every 400 refusal is a bare `{error}` — the CLI
+/// throws on the status before reading `ok`, and the platform never sends
+/// `ok` on refusals.
+#[tokio::test]
+async fn migration_envelopes_match_the_platform() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_1/migrations".to_string(), Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let applied = body["applied"].as_array().expect("applied is an array");
+    assert!(applied.is_empty(), "D1-less app reads empty");
+    // A bad dialect refuses with a bare `{error}` (never `ok`).
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_1/migrations?dialect=plan9".to_string(),
+            Some(&bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
+    assert!(body.get("ok").is_none(), "refusals carry no ok: {body}");
+    // A valid apply on a D1-less project refuses loudly with the same bare
+    // shape.
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/apply".to_string(),
+            Some(&bearer),
+            serde_json::json!({"migrations": [
+                {"name": "0001.sql", "sql": "CREATE TABLE t (id INTEGER);"},
+            ]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("no D1 database"));
+    assert!(body.get("ok").is_none(), "refusals carry no ok: {body}");
+    // Rename refusals are bare `{error}` too.
+    let (status, body) = roundtrip(
+        router_app(&state),
+        post(
+            "/projects/app_1/migrations/rename".to_string(),
+            Some(&bearer),
+            serde_json::json!({"renames": [{"from": "a.sql", "to": "a.sql"}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
+    assert!(body.get("ok").is_none(), "refusals carry no ok: {body}");
+}
+
 /// Requests and logs validate their query params; empty backends read as
 /// empty, and a malformed deployment id fails closed.
 #[tokio::test]
