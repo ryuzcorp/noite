@@ -458,6 +458,32 @@ async fn forward(
             };
             forward_bytes(status, validate::without_network_members(&body.to_bytes()))
         }
+        Route::LibpodNetworkInspect { name } => {
+            if !validate::valid_network_name(name) {
+                return refuse("unknown network");
+            }
+            // Cello 0.3.6 reads Podman bridge freshness here; the compat
+            // inspect hides the consumed options. The member list is
+            // scrubbed exactly like the compat answer: a fleet must not
+            // learn another app's container names or addresses.
+            let response = match engine_call(
+                upstream,
+                "GET",
+                &format!("/v4.0.0/libpod/networks/{name}/json"),
+                Bytes::new(),
+                false,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(e) => return refuse(&format!("engine unreachable: {e:#}")),
+            };
+            let status = response.status();
+            let Ok(body) = response.into_body().collect().await else {
+                return refuse("engine answer unreadable");
+            };
+            forward_bytes(status, validate::without_network_members(&body.to_bytes()))
+        }
         Route::NetworkCreate => {
             let raw = match read_body(req.into_body()).await {
                 Ok(raw) => raw,
