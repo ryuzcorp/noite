@@ -13,7 +13,6 @@ reviews:
     # Lockfiles carry no reviewable logic; regenerated output neither.
     # Everything not excluded here is still reviewed.
     - "!bun.lock"
-    - "!apps/noite/bun.lock"
     - "!apps/runner/Cargo.lock"
     # Changelog fragments (slice B): one line per bullet, no logic.
     - "!changelog.d/**"

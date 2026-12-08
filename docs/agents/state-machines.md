@@ -6,10 +6,10 @@ Every lifecycle in the product is one closed type with one transition point (dec
 
 - Never compare status strings or combine flags to infer a state. Read the type, branch with an exhaustive `match`/`switch` (`satisfies Record<Tag, …>` tables in TS), and add new states as variants.
 - Adding a variant means updating its transition table/diagram in the module doc and its table test in the same change. Every machine module documents its states (mermaid `stateDiagram-v2` or a table) and has a `*.test.ts`/`#[test]` transition table.
-- Persisted state keeps its wire/DB strings. Runner statuses are Rust enums (sqlx TEXT, mirrored as unions in `apps/noite/src/lib/runner-types/`) written only by guarded `UPDATE … WHERE status IN (predecessors)` writers that report `Applied`/`Refused`, never by an unconditional `SET status`.
+- Persisted state keeps its wire/DB strings. Runner statuses are Rust enums (sqlx TEXT, surfaced over the API as documented in `apps/runner/openapi/v2.json`) written only by guarded `UPDATE … WHERE status IN (predecessors)` writers that report `Applied`/`Refused`, never by an unconditional `SET status`.
 - A stale async answer is refused by a token, epoch or generation carried in the state (`pane-view.ts` token, `FleetEntry` epoch, sandbox lease generation, `swrEpoch`), never by a "still mounted" flag.
 
-Runner paths are under `apps/runner/src/`; control paths (`http/`, `lib/`) under `apps/noite/src/`.
+Runner paths are under `apps/runner/src/`; dashboard paths under `apps/dashboard/`.
 
 ## Where each pattern lives
 
@@ -21,7 +21,3 @@ Runner paths are under `apps/runner/src/`; control paths (`http/`, `lib/`) under
 | Edge (Go) | `Phase` constants under the mutex, lock-free published snapshot | `edge/{edge,table,ready}.go` |
 | CLI | TaggedEnum + pure `step` | `packages/cli/src/{config,deploy,git,gh,mcp,temp}.ts` |
 | Void proxy / sandbox | TaggedEnum (or `_tag`) + pure `step`; DO storage shapes unchanged | `apps/void-proxy/src/{ai,config,routes,revalidate,email/send,email/smtp}.ts`; `apps/void-sandbox/src/{lease,admission-entry,activity,bridge}.ts` |
-| Control server | closed outcome types | stream hub topics `http/routes/stream-hub.ts`; rate limit `lib/rate-limit.ts`; authority `lib/authority.ts` (the one admin predicate); membership `lib/membership.ts`; invites/bootstrap `lib/server/invites.server.ts`; sessions `lib/server/session.server.ts`; key auth `lib/server/key-auth.server.ts` + key scope/ceiling/expiry enforcement `lib/server/key-access.server.ts` (one principal, `lib/key-principal.ts`) |
-| UI shared state | one atom holding a `Data.TaggedEnum` | feeds `lib/feeds.ts` (`FeedState`; `feedProblem` for `Refused`/`Offline`; the hub's link generation fences a replaced `EventSource`); resources `lib/resource.ts` (`ResourceState`) |
-| UI islands | `@ilha/model` `defineApp`, inputs via `islandProps` | create wizard `lib/apps/create-machine.ts`; app detail `lib/app-detail/*.machine.ts` (tab/panel/settings section in `route.machine.ts`), `lifecycle.ts`; D1 grid `lib/storage/d1/{selection,editor-machine,query,search}.ts`; R2 `lib/storage/r2/{folder,write,body}.ts`; PRs `lib/prs/{status,mutation,composer,new-pr}.ts`; login `lib/auth/login-panel.tsx`, gate `lib/auth/gate.ts`, onboarding tour `lib/auth/onboarding.machine.ts` (`TourState` TaggedEnum + `tourTransition`); account `lib/account/{settings.machine,api-key.machine}.ts` |
-| Code mode | TaggedEnum + `step` per concern | `lib/source/{ref-view,pane-view,operations,commit-target,row-view,naming-state}.ts`, `lib/forge/{picker-state,load}.ts`; the edits themselves are `lib/source/session.ts`'s maps (base tree, buffers, deletes, moves), not a lifecycle |

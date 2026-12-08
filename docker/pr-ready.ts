@@ -7,7 +7,7 @@
  * Non-zero exit when any gate fails; warnings (missing fragment, sensitive
  * paths) never fail the run by themselves.
  *
- *   bun docker/pr-ready.ts [--skip-build]   skip apps/noite `bun run build`
+ *   bun docker/pr-ready.ts
  *
  * Changed areas come from `git merge-base origin/main HEAD`. The Rust
  * toolchain is unpinned on purpose: CI uses dtolnay/rust-toolchain@stable
@@ -21,14 +21,7 @@ import picomatch from "picomatch";
 
 const root = new URL("../", import.meta.url).pathname;
 
-export type Area =
-  | "runner"
-  | "ui"
-  | "cli"
-  | "e2e"
-  | "docs"
-  | "workflows"
-  | "other";
+export type Area = "runner" | "cli" | "e2e" | "docs" | "workflows" | "other";
 
 export interface AreaMap {
   cli: string[];
@@ -36,13 +29,11 @@ export interface AreaMap {
   e2e: string[];
   other: string[];
   runner: string[];
-  ui: string[];
   workflows: string[];
 }
 
 const AREA_PREFIXES: { area: Area; prefix: string }[] = [
   { area: "runner", prefix: "apps/runner/" },
-  { area: "ui", prefix: "apps/noite/" },
   { area: "e2e", prefix: "e2e/" },
   { area: "cli", prefix: "packages/cli/" },
   { area: "workflows", prefix: ".github/" },
@@ -58,7 +49,6 @@ export const detectAreas = (files: readonly string[]): AreaMap => {
     e2e: [],
     other: [],
     runner: [],
-    ui: [],
     workflows: [],
   };
 
@@ -229,12 +219,8 @@ const listChanged = async (): Promise<string[]> => {
 };
 
 if (import.meta.main) {
-  const skipBuild = process.argv.includes("--skip-build");
-
   if (process.argv.includes("--help")) {
-    console.log(
-      "usage: bun docker/pr-ready.ts [--skip-build]\n\n--skip-build  skip apps/noite `bun run build`; everything else still runs"
-    );
+    console.log("usage: bun docker/pr-ready.ts");
     process.exit(0);
   }
 
@@ -259,8 +245,7 @@ if (import.meta.main) {
 
   const areas = detectAreas(changed);
 
-  const runtimeChanged =
-    areas.runner.length + areas.ui.length + areas.cli.length > 0;
+  const runtimeChanged = areas.runner.length + areas.cli.length > 0;
 
   results.push(
     await runGate("bun run check", () =>
@@ -304,30 +289,6 @@ if (import.meta.main) {
         exec(["bun", "run", "--cwd", "e2e", "test"], root, "e2e test")
       )
     );
-  }
-
-  if (areas.ui.length > 0) {
-    const cwd = path.join(root, "apps/noite");
-    results.push(
-      await runGate("tsc --noEmit", () =>
-        exec(["bunx", "tsc", "--noEmit"], cwd, "tsc")
-      ),
-      await runGate("ui test", () => exec(["bun", "run", "test"], cwd, "test"))
-    );
-
-    if (skipBuild) {
-      results.push({
-        detail: "skipped (--skip-build)",
-        name: "ui build",
-        status: "skip",
-      });
-    } else {
-      results.push(
-        await runGate("ui build", () =>
-          exec(["bun", "run", "build"], cwd, "build")
-        )
-      );
-    }
   }
 
   results.push(

@@ -385,10 +385,9 @@ const trackedFiles = (source: string): string[] =>
     .filter(Boolean);
 
 describe("detectAreas", () => {
-  test("maps paths to runner, ui, cli, e2e, docs and workflows areas", () => {
+  test("maps paths to runner, cli, e2e, docs and workflows areas", () => {
     const areas = detectAreas([
       "apps/runner/src/main.rs",
-      "apps/noite/src/pages/index.tsx",
       "packages/cli/src/index.ts",
       "e2e/specs/deploy.spec.ts",
       "apps/website/docs/self-hosting/telemetry.mdx",
@@ -398,7 +397,6 @@ describe("detectAreas", () => {
     ]);
 
     expect(areas.runner).toEqual(["apps/runner/src/main.rs"]);
-    expect(areas.ui).toEqual(["apps/noite/src/pages/index.tsx"]);
     expect(areas.cli).toEqual(["packages/cli/src/index.ts"]);
     expect(areas.e2e).toEqual(["e2e/specs/deploy.spec.ts"]);
     expect(areas.docs).toEqual([
@@ -422,7 +420,6 @@ describe("detectAreas", () => {
     const areas = detectAreas(["CHANGELOG.md", "changelog.d/topic.md"]);
     expect(areas.docs).toEqual(["CHANGELOG.md", "changelog.d/topic.md"]);
     expect(areas.runner).toEqual([]);
-    expect(areas.ui).toEqual([]);
     expect(areas.cli).toEqual([]);
     expect(areas.e2e).toEqual([]);
   });
@@ -453,7 +450,7 @@ describe("matchSensitive", () => {
   test("matches globbed paths, including dotfiles", () => {
     expect(
       matchSensitive(
-        ["apps/runner/src/host/exec.rs", "apps/noite/src/x.ts"],
+        ["apps/runner/src/host/exec.rs", "apps/dashboard/src/x.ts"],
         patterns
       )
     ).toEqual(["apps/runner/src/host/exec.rs"]);
@@ -463,7 +460,7 @@ describe("matchSensitive", () => {
     expect(
       matchSensitive(
         ["apps/runner/src/host/exec.rs", "edge/foo.go"],
-        ["apps/**", "!apps/noite/**", "!edge/**"]
+        ["apps/**", "!apps/dashboard/**", "!edge/**"]
       )
     ).toEqual(["apps/runner/src/host/exec.rs"]);
   });
@@ -534,24 +531,6 @@ describe("matchSensitive", () => {
       "apps/runner/src/host/preview_auth.rs",
       "apps/runner/src/host/tunnel.rs",
       "apps/runner/src/host/container_image.rs",
-      "apps/noite/src/lib/collaborators.ts",
-      "apps/noite/src/lib/server/collaborators.server.ts",
-      "apps/noite/src/lib/roles.ts",
-      "apps/noite/src/lib/membership.ts",
-      "apps/noite/src/lib/authority.ts",
-      "apps/noite/src/lib/server/admin.server.tsx",
-      "apps/noite/src/lib/server/api-keys.server.ts",
-      "apps/noite/src/lib/server/key-auth.server.ts",
-      "apps/noite/src/lib/server/key-access.server.ts",
-      "apps/noite/src/lib/key-principal.ts",
-      "apps/noite/src/lib/server/account.server.ts",
-      "apps/noite/src/lib/server/apps.server.ts",
-      "apps/noite/src/lib/mcp/tools.ts",
-      "apps/noite/src/http/routes/internal.ts",
-      "apps/noite/src/lib/server/recovery.server.ts",
-      "apps/noite/src/http/config.ts",
-      "apps/noite/src/http/routes/mcp.ts",
-      "apps/noite/src/http/origin.ts",
       "docker/Dockerfile.dockerignore",
     ];
 
@@ -605,7 +584,7 @@ describe("image build context coverage", () => {
     expect(imagePaths).toContain("docker/Dockerfile");
     expect(imagePaths).toContain("edge/**");
     // So is the code filter: the changes job's step, not another block.
-    expect(codePaths).toContain("apps/noite/**");
+    expect(codePaths).toContain("e2e/**");
     expect(codePaths).toContain("docker/**");
   });
 
@@ -734,9 +713,9 @@ describe("workflow job timeouts", () => {
           "      - name: install root deps",
           "        timeout-minutes: 5",
           "        run: sh .github/scripts/bun-install.sh",
-          "      - name: install UI deps",
+          "      - name: install e2e deps",
           "        timeout-minutes: 5",
-          "        run: sh .github/scripts/bun-install.sh --cwd apps/noite",
+          "        run: sh .github/scripts/bun-install.sh --cwd e2e",
         ].join("\n")
       )
     ).toEqual([]);

@@ -290,9 +290,8 @@ EXPOSE 80 443
 
 # --- dev --------------------------------------------------------------------
 FROM base AS dev
-# The Rust toolchain + cargo-watch for the runner (vite dev runs on base's
-# Node). No baked runner or bundle: the sources are bind-mounted
-# (docker/compose.dev.yaml).
+# The Rust toolchain + cargo-watch for the runner. No baked runner or
+# bundle: the sources are bind-mounted (docker/compose.dev.yaml).
 # rustup's bootstrap binary from its own archive, with the sha256 rustup
 # publishes next to it (`…/archive/<version>/<target>/rustup-init.sha256`).
 # The dev target only, but a `curl | sh` installer is still an unverified

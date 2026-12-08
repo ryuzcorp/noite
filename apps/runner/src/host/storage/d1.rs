@@ -35,7 +35,7 @@ pub const MIN_PAGE_SIZE: i64 = 1;
 pub const MAX_PAGE_SIZE: i64 = 100;
 
 // ---------------------------------------------------------------------------
-// Outputs (camelCase JSON, mirrored by `apps/noite/src/lib/runner.ts`)
+// Outputs (camelCase JSON, as documented in `apps/runner/openapi/v2.json`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]

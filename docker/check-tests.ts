@@ -11,11 +11,6 @@
  * - Playwright specs (the e2e directory): `test.describe.configure`
  *   `retries`, `test.info().retry`-based branching, and the waits
  *   `page.waitForTimeout`, `setTimeout`, `Bun.sleep`, `await sleep(`.
- * - UI unit tests (`.test.ts` and `.test.tsx` files under `apps/noite/src`):
- *   `Bun.sleep`, `await sleep(`, and `setTimeout` waits — unless the file
- *   runs under fake timers (`useFakeTimers`, or it assigns
- *   `globalThis.setTimeout`) — and `mock.module`, which is process-wide in
- *   a shared-process run, so a file-level double leaks into later files.
  * - Rust test code (`tests.rs` files, `tests/` dirs, `#[cfg(test)]`
  *   modules): `std::thread::sleep`, `tokio::time::sleep`,
  *   `tokio::time::sleep_until` — unless that test runs under paused time
@@ -30,7 +25,6 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 export type TestRule =
-  | "no-mock-module"
   | "no-retry-flag"
   | "no-test-retry"
   | "no-wall-clock-sleep";
@@ -50,10 +44,6 @@ interface TestFn {
 }
 
 const hintFor = (rule: TestRule): string => {
-  if (rule === "no-mock-module") {
-    return "mock.module is process-wide: use a per-test spyOn + restore, or a real collaborator — a file-level double leaks into later files in a shared-process run";
-  }
-
   if (rule === "no-retry-flag") {
     return "drop the flag — a flaky lane fails loudly instead";
   }
@@ -673,37 +663,6 @@ export const checkE2e = (file: string, source: string): TestViolation[] => {
   ];
 };
 
-/** UI unit tests: no wall-clock waits (unless the file runs under fake
- * timers), and no `mock.module` (process-wide in a shared-process run: a
- * file-level double leaks into later files). */
-export const checkUiTest = (file: string, source: string): TestViolation[] => {
-  const stripped = stripTs(source);
-
-  const moduleViolations = scanPatterns(
-    file,
-    stripped,
-    [
-      {
-        hint: hintFor("no-mock-module"),
-        pattern: /\bmock\s*\.\s*module\s*\(/u,
-      },
-    ],
-    "no-mock-module"
-  );
-
-  if (
-    /useFakeTimers/u.test(stripped) ||
-    /globalThis\s*\.\s*setTimeout\s*=/u.test(stripped)
-  ) {
-    return moduleViolations;
-  }
-
-  return [
-    ...moduleViolations,
-    ...scanPatterns(file, stripped, TS_SLEEPS, "no-wall-clock-sleep"),
-  ];
-};
-
 const RUST_SLEEPS: SleepPattern[] = [
   {
     hint: "await a Notify/watch signal, a barrier, or run the test under paused time instead",
@@ -832,14 +791,6 @@ const main = (): void => {
       violations.push(...checkE2e(rel(full), readFileSync(full, "utf-8")));
       scanned += 1;
     }
-  }
-
-  for (const full of walk(
-    path.join(base, "apps/noite/src"),
-    (name) => name.endsWith(".test.ts") || name.endsWith(".test.tsx")
-  )) {
-    violations.push(...checkUiTest(rel(full), readFileSync(full, "utf-8")));
-    scanned += 1;
   }
 
   const runnerSrc = path.join(base, "apps/runner/src");

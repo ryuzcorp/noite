@@ -37,8 +37,8 @@ export interface FormattedCell {
 }
 
 /** One D1 cell's row rendering: NULL and `""` are different values and
- * must read differently (the apps/noite editor's old "empty means NULL"
- * rule is exactly what this avoids). Long text truncates with an
+ * must read differently (the legacy editor treated empty as NULL;
+ * this renders them differently instead). Long text truncates with an
  * ellipsis; the full value travels in the row editor. */
 export function formatCell(cell: string | null): FormattedCell {
   if (cell === null) {

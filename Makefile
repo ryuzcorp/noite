@@ -189,4 +189,3 @@ nuke:
 	-$(COMPOSE_CMD) -p noite-upg -f docker/compose.yaml -f docker/compose.e2e.yaml down -v --remove-orphans
 	-@for s in 1 2 3 4 5 6 7 8; do $(COMPOSE_CMD) -p noite-upg-$$s -f docker/compose.yaml -f docker/compose.e2e.yaml down -v --remove-orphans; done
 	@CLI=$(ENGINE) sh -c '. ./docker/lib.sh && remove_project "$$@"' nuke $(PROJECT) noite-e2e noite-e2e-1 noite-e2e-2 noite-e2e-3 noite-e2e-4 noite-e2e-5 noite-e2e-6 noite-e2e-7 noite-e2e-8 noite-upg noite-upg-1 noite-upg-2 noite-upg-3 noite-upg-4 noite-upg-5 noite-upg-6 noite-upg-7 noite-upg-8
-	rm -rf apps/noite/.wrangler apps/noite/.void

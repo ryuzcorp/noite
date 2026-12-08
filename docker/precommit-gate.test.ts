@@ -230,9 +230,8 @@ describe("parseNameStatus", () => {
 });
 
 describe("areaOf", () => {
-  test("maps the runner/ui/cli/dashboard prefixes", () => {
+  test("maps the runner/cli/dashboard prefixes", () => {
     expect(areaOf("apps/runner/src/x.rs")).toBe("runner");
-    expect(areaOf("apps/noite/src/x.ts")).toBe("ui");
     expect(areaOf("e2e/specs/deploy.spec.ts")).toBe("e2e");
     expect(areaOf("packages/cli/src/x.ts")).toBe("cli");
     expect(areaOf("apps/dashboard/pages/index.tsx")).toBe("dashboard");
@@ -244,9 +243,6 @@ describe("areaOf", () => {
     expect(areaOf(".github/scripts/bun-install.sh")).toBe("scripts");
     expect(areaOf(".husky/pre-commit")).toBe("scripts");
     expect(areaOf("bun.lock")).toBe("scripts");
-    // The UI lockfile rides the apps/noite/ prefix: the UI chain (frozen
-    // install + build + test) validates it.
-    expect(areaOf("apps/noite/bun.lock")).toBe("ui");
     expect(areaOf(".github/workflows/ci.yml")).toBe("workflows");
     expect(areaOf("apps/website/docs/x.mdx")).toBe("other");
   });
@@ -544,31 +540,6 @@ describe("runGate", () => {
       expect(
         withoutRunner.outcomes.some(
           (outcome) => outcome.name === name && outcome.status === "skip"
-        )
-      ).toBe(true);
-    }
-  });
-
-  test("runs the ui chain only when ui files are staged", () => {
-    const repo = makeRepo();
-    commitFixtures(repo);
-    stage(repo, "apps/noite/src/app.ts", "export const x = 1;\n");
-
-    const { bun, bunx, cargo, docker, sqlite3 } = passFakes();
-
-    const report = runGate({
-      pathPrefix: fakeBin,
-      root: repo,
-      targetDir: targetDir(),
-      tools: { bun, bunx, cargo, docker, sqlite3 },
-    });
-
-    expect(report.code).toBe(0);
-
-    for (const name of ["ui test", "ui build", "ui typecheck"]) {
-      expect(
-        report.outcomes.some(
-          (outcome) => outcome.name === name && outcome.status === "pass"
         )
       ).toBe(true);
     }

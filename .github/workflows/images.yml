@@ -26,7 +26,6 @@ on:
     branches: [main]
     paths:
       - "apps/runner/**"
-      - "apps/noite/**"
       - "apps/void-proxy/**"
       - "apps/void-sandbox/**"
       - "edge/**"

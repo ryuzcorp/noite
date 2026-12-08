@@ -175,8 +175,8 @@ pub async fn get_app(State(state): State<AppState>, Path(id): Path<String>) -> i
     service::apps::get(&state, &id).await.map(Json)
 }
 
-/// Look an app up by slug (the control UI's create flow and the git-auth
-/// hook have a slug, not an id).
+/// Look an app up by slug (API clients and the git-auth hook have a slug,
+/// not an id).
 pub async fn get_app_by_slug(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -237,8 +237,8 @@ pub async fn sleep_app(State(state): State<AppState>, Path(id): Path<String>) ->
 
 /// The app's row and its environments as server-sent events, one
 /// `AppStateFrame` per message, sent only when either changed (plus
-/// keep-alive comments). Every status badge on the control UI's app pages
-/// follows it, so a deploy, a stop or a sleep shows everywhere at once.
+/// keep-alive comments). Consumers follow it, so a deploy, a stop or a
+/// sleep shows everywhere at once.
 pub async fn app_state_stream(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let app = match service::apps::app_or_404(&state, &id).await {
         Ok(app) => app,

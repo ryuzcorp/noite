@@ -117,23 +117,18 @@ flowchart LR
   subgraph noite["noite container"]
     caddy["Caddy edge<br/>TLS · routing · compression · rate limits"]
     runner["noite-runner (Rust)<br/>API · Git · builds · telemetry"]
-    control["Control UI<br/>Cello fleet #0"]
     fleets["Tenant apps<br/>one Cello fleet per app"]
-    caddy --> control
     caddy --> runner
     caddy --> fleets
     runner -. supervises .-> caddy
-    runner -. supervises .-> control
     runner -. supervises .-> fleets
   end
   runner --> bucket[("S3 bucket<br/>git · app data · telemetry · state")]
-  control --> bucket
   fleets --> bucket
 ```
 
 - **Runner** ([`apps/runner`](apps/runner)): Git smart-HTTP, builds, deploys, the API, telemetry aggregation from the fleet's Parquet objects, and the edge configuration. Its SQLite state is snapshotted into the bucket.
 - **Caddy**: TLS with on-demand certificates, host routing, compression and rate limits, configured by the runner through its admin API.
-- **Control UI** ([`apps/noite`](apps/noite)): a [Void](https://void.cloud) Worker (ilha UI via `@ilha/void`) served by its own Cello node.
 - **Tenant apps**: one Cello fleet per app, run as an unprivileged user, put to sleep when idle and woken by the next request.
 
 More in [How it works](https://noite.now/how-it-works/) and [SPEC.md](SPEC.md).
@@ -145,7 +140,7 @@ You need Docker or Podman with Compose, and `make`.
 ```bash
 cp .env.example .env
 make up       # build the image from the tree and start
-make dev      # cargo-watch runner + vite dev control UI, sources bind-mounted
+make dev      # cargo-watch runner, sources bind-mounted
 make logs
 make doctor   # codified health checks
 make e2e      # image + doctor + Playwright; make e2e-isolation for multi-tenant
@@ -156,16 +151,15 @@ make help     # everything else: backup, restore, down, nuke
 
 | URL                                  |               |
 | ------------------------------------ | ------------- |
-| http://noite.localhost:9080          | control UI    |
+| http://noite.localhost:9080          | edge (Caddy)  |
 | http://api.noite.localhost:9080      | runner API    |
 | `http://<slug>.noite.localhost:9080` | deployed apps |
 
-The dev base is `noite.localhost`, never bare `localhost`: the control UI, every app and every preview environment then share one registrable domain, so cookies and sign-in are same-site across them. Browsers resolve every `*.localhost` host to loopback and treat it as a secure context.
+The dev base is `noite.localhost`, never bare `localhost`: every app and every preview environment then share one registrable domain, so cookies and sign-in are same-site across them. Browsers resolve every `*.localhost` host to loopback and treat it as a secure context.
 
 | Path |  |
 | --- | --- |
 | [`apps/runner`](apps/runner) | Rust runner: deploys, fleets, edge config, telemetry, supervision |
-| [`apps/noite`](apps/noite) | Void control UI |
 | [`e2e/test`](e2e/test) | sample apps and the hostile-tenant isolation probe |
 | [`apps/website`](apps/website) | [noite.now](https://noite.now) and the docs |
 | [`packages/cli`](packages/cli) | `@noitenow/cli`, deploys from CI |
@@ -186,7 +180,7 @@ portless alias noite 9080 # the route lives in ~/.portless and survives restarts
 sudo firewall-cmd --permanent --add-service=https && sudo firewall-cmd --reload
 ```
 
-Set `BETTER_AUTH_URL=https://noite.local` in `.env`. Passkeys bind to that origin, so the laptop and the phone share one credential namespace; with the stock default (`http://noite.localhost:9080`, derived from `BASE_DOMAIN`), a phone registering on `noite.local` fails with an rpID mismatch. In dev, `vite dev` passes the container's environment to the worker, so `.env` is the only source needed (a hand-written `apps/noite/.dev.vars` still overrides it).
+Set `BETTER_AUTH_URL=https://noite.local` in `.env`. Passkeys bind to that origin, so the laptop and the phone share one credential namespace; with the stock default (`http://noite.localhost:9080`, derived from `BASE_DOMAIN`), a phone registering on `noite.local` fails with an rpID mismatch. In dev, `.env` is the only source needed.
 
 Per boot:
 
@@ -197,7 +191,7 @@ portless proxy start --lan --https  # https://noite.local (accept sudo)
 
 On the phone, install `~/.portless/ca.pem` as a trusted CA (iOS: open the file, install the profile, enable full trust; Android: Security → install CA certificate), open `https://noite.local`, and register a **fresh** passkey: `localhost` credentials never transfer. Android often can't resolve mDNS `.local` names; iOS works. `portless list` shows routes and `portless proxy stop` stops the proxy.
 
-Tenant apps work the same way: with `noite.local` among the control hosts the runner also serves `<slug>.noite.local`, but each app needs its own alias before its name resolves (without one the browser says "Server Not Found"; Caddy is never reached):
+Tenant apps work the same way: with `noite.local` among the served hosts the runner also serves `<slug>.noite.local`, but each app needs its own alias before its name resolves (without one the browser says "Server Not Found"; Caddy is never reached):
 
 ```bash
 portless alias test.noite 9080   # → https://test.noite.local

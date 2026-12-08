@@ -1,7 +1,7 @@
 # Pull-request and direct-main gate: the shared checks below (`check.yml`:
 # lint, formatting, version-pin drift, every compose variant, script parsing,
 # schema idempotency, the CLI bundle), the Rust crate warning-free with its
-# tests, the worker bundle for Cello, and a build of the release image
+# tests, and a build of the release image
 # (pushed nowhere). Release images are a separate workflow (`images.yml`).
 #
 # The end-to-end lanes (`make e2e`, `make e2e-isolation`) need a container
@@ -153,35 +153,6 @@ jobs:
           NOITE_S3_BUCKET: qualify-ci
         run: bun docker/qualify-store.ts
 
-  worker:
-    runs-on: ubuntu-latest
-    # ~3x the 0.5 min p95 (50 runs, 2026-11-11), floor 10.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        timeout-minutes: 3
-      - name: cache bun packages
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'apps/noite/bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-          path: ~/.bun/install/cache
-      # The UI image installs from apps/noite's own lockfile, so CI must too —
-      # a drift there breaks the image build, not this build.
-      - name: install UI deps
-        timeout-minutes: 5
-        run: sh .github/scripts/bun-install.sh --cwd apps/noite
-      # Build first: the ilha Vite plugin writes `.ilha/pages.d.ts` (the
-      # `ilha:pages/*` types, gitignored), and tsc cannot resolve them without it.
-      - name: build worker bundle
-        working-directory: apps/noite
-        run: bun run build
-      - name: typecheck
-        working-directory: apps/noite
-        run: bunx tsc --noEmit
-
   # The browser-direct Farol dashboard: a standalone VICE app outside the
   # root workspace (its own lockfile), checked and built on its own.
   dashboard:
@@ -208,10 +179,8 @@ jobs:
         working-directory: apps/dashboard
         run: bun run build
 
-  # The release image, built but never pushed: the UI stage installs from
-  # apps/noite's standalone lockfile and `bun run build`s inside docker, which
-  # neither the worker job above (workspace-root install) nor any other PR job
-  # replicates — every past image-only breakage (trustedDependencies,
+  # The release image, built but never pushed: no other PR job replicates
+  # the docker build — every past image-only breakage (trustedDependencies,
   # .assetsignore handling, SSR snapshot atoms) was green here. Both
   # platforms: the arm64 leg is what exercises the per-arch pins (the Node
   # tarball, esbuild's asset), which an amd64-only build cannot.
@@ -291,7 +260,6 @@ jobs:
           # apps/website is the docs site, outside the runtime.
           filters: |
             code:
-              - 'apps/noite/**'
               - 'e2e/**'
               - 'apps/runner/**'
               - 'apps/void-proxy/**'
@@ -308,9 +276,6 @@ jobs:
             schema:
               - 'apps/runner/schema*.sql'
               - 'apps/runner/src/schema_version.rs'
-              - 'apps/noite/src/db/migrations/**'
-              - 'apps/noite/src/db/schema.ts'
-              - 'apps/noite/src/db/migrations.test.ts'
               - 'docker/**'
             # The void-compat fast-lane exception: only the platform surface
             # the stock CLI talks to, and the replay script itself. (Both
@@ -509,8 +474,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs:
-      [check, rust, worker, dashboard, image, changes, e2e, upgrade, voidcompat]
+    needs: [check, rust, dashboard, image, changes, e2e, upgrade, voidcompat]
     runs-on: ubuntu-latest
     # ~3x the 0.1 min p95 (49 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
@@ -519,7 +483,6 @@ jobs:
         run: |
           check_result="${{ needs.check.result }}"
           rust_result="${{ needs.rust.result }}"
-          worker_result="${{ needs.worker.result }}"
           dashboard_result="${{ needs.dashboard.result }}"
           image_result="${{ needs.image.result }}"
           changes_result="${{ needs.changes.result }}"
@@ -535,7 +498,6 @@ jobs:
           }
           require_success check "$check_result"
           require_success rust "$rust_result"
-          require_success worker "$worker_result"
           require_success dashboard "$dashboard_result"
           require_success image "$image_result"
           # The paths-filter job runs on pull_request and push; elsewhere it is
@@ -580,7 +542,6 @@ jobs:
             echo "| --- | --- |"
             echo "| check | ${check_result} |"
             echo "| rust | ${rust_result} |"
-            echo "| worker | ${worker_result} |"
             echo "| dashboard | ${dashboard_result} |"
             echo "| image | ${image_result} |"
             echo "| changes | ${changes_result} |"

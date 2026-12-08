@@ -32,7 +32,7 @@
  *   drift from it.
  * - Missing tooling is a loud FAIL naming the tool, never a silent skip.
  *
- * Area mapping mirrors `docker/pr-ready.ts` (runner/ui/cli under their
+ * Area mapping mirrors `docker/pr-ready.ts` (runner/cli/e2e under their
  * prefixes, docker/ + .github/scripts/ + .husky/ + lockfiles as the script
  * area); the always-run whole-repo gates (lint, pins, changelog, hygiene,
  * worker rules, client split, shell syntax, schema idempotency + allowlist,
@@ -66,7 +66,6 @@ export type GateArea =
   | "other"
   | "runner"
   | "scripts"
-  | "ui"
   | "workflows";
 
 /**
@@ -82,10 +81,6 @@ export const areaOf = (file: string): GateArea => {
 
   if (file.startsWith("e2e/")) {
     return "e2e";
-  }
-
-  if (file.startsWith("apps/noite/")) {
-    return "ui";
   }
 
   if (file.startsWith("apps/dashboard/")) {
@@ -108,8 +103,7 @@ export const areaOf = (file: string): GateArea => {
     return "workflows";
   }
 
-  // apps/noite/bun.lock is claimed by the apps/noite/ prefix above (the UI
-  // chain validates it); only the root lockfile lands here.
+  // Only the root lockfile lands here.
   if (file === "bun.lock" || file === "package.json") {
     return "scripts";
   }
@@ -932,45 +926,6 @@ const runRustGates = (ctx: SectionContext): void => {
   gate("cargo test", [cargo, "test", "--locked"], runner, cargoEnv);
 };
 
-const runUiGates = (ctx: SectionContext): void => {
-  const { fail, gate, has, installer, sh, skip, tmp, tools } = ctx;
-
-  if (!has("ui")) {
-    skip(
-      "ui gates",
-      "no apps/noite/** staged (main CI covers test/build/typecheck)"
-    );
-
-    return;
-  }
-
-  const { bunx } = tools;
-
-  if (bunx === undefined) {
-    fail(
-      "ui gates",
-      "bunx not found on PATH: refusing to skip the UI gates silently"
-    );
-
-    return;
-  }
-
-  const ui = path.join(tmp, "apps/noite");
-
-  const steps: [string, string[], string][] = [
-    ["ui deps (frozen)", [sh, installer, "--cwd", "apps/noite"], tmp],
-    ["ui test", [tools.bun, "run", "test"], ui],
-    ["ui build", [tools.bun, "run", "build"], ui],
-    ["ui typecheck", [bunx, "tsc", "--noEmit"], ui],
-  ];
-
-  for (const [name, command, cwd] of steps) {
-    if (!gate(name, command, cwd)) {
-      break;
-    }
-  }
-};
-
 const runE2eGates = (ctx: SectionContext): void => {
   const { fail, gate, has, skip, tmp, tools } = ctx;
 
@@ -1136,10 +1091,6 @@ const skipAbortedInstall = (
     ]) {
       skip(name, "aborted: root install failed");
     }
-  }
-
-  if (has("ui")) {
-    skip("ui gates", "aborted: root install failed");
   }
 
   if (has("e2e")) {
@@ -1346,12 +1297,6 @@ export const runGate = (options: GateOptions): GateReport => {
     );
     gate("changelog", [tools.bun, "docker/check-changelog.ts"], tmp);
     gate("test hygiene", [tools.bun, "docker/check-tests.ts"], tmp);
-    gate("worker rules", [tools.bun, "docker/check-worker-rules.ts"], tmp);
-    gate(
-      "client/server split",
-      [tools.bun, "docker/check-client-node-imports.ts"],
-      tmp
-    );
 
     runScriptTestsGate(ctx);
 
@@ -1362,8 +1307,6 @@ export const runGate = (options: GateOptions): GateReport => {
     runComposeGate(ctx);
 
     runRustGates(ctx);
-
-    runUiGates(ctx);
 
     runE2eGates(ctx);
 

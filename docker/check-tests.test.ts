@@ -7,7 +7,6 @@ import {
   checkE2e,
   checkFlags,
   checkRust,
-  checkUiTest,
   stripRust,
   stripTs,
   testFns,
@@ -133,78 +132,6 @@ describe("playwright config and specs", () => {
     ].join("\n");
 
     expect(checkE2e("e2e/a.spec.ts", source)).toEqual([]);
-  });
-});
-
-describe("UI unit tests", () => {
-  test("wall-clock waits fail without fake timers", () => {
-    const source = [
-      "await Bun.sleep(200);",
-      "await sleep(30);",
-      "const timer = setTimeout(() => fire(), 20);",
-      "",
-    ].join("\n");
-
-    const violations = checkUiTest("src/lib/x.test.ts", source);
-    expect(violations).toHaveLength(3);
-    expect(violations.every((v) => v.rule === "no-wall-clock-sleep")).toBe(
-      true
-    );
-  });
-
-  test("fake timers exempt the file", () => {
-    const source = [
-      "jest.useFakeTimers();",
-      "const timer = setTimeout(() => fire(), 20);",
-      "",
-    ].join("\n");
-
-    expect(checkUiTest("src/lib/x.test.ts", source)).toEqual([]);
-  });
-
-  test("a hand-rolled clock (assigned setTimeout) exempts the file", () => {
-    const source = [
-      "globalThis.setTimeout = ((handler: () => void) => 1) as typeof setTimeout;",
-      "const timer = setTimeout(() => fire(), 20);",
-      "",
-    ].join("\n");
-
-    expect(checkUiTest("src/lib/x.test.ts", source)).toEqual([]);
-  });
-
-  test("mock.module fails: the double is process-wide", () => {
-    const source = [
-      'mock.module("../collaborators", () => ({',
-      "  grantCollaborator: () => Promise.resolve(null),",
-      "}));",
-      "",
-    ].join("\n");
-
-    const violations = checkUiTest("src/lib/x.test.ts", source);
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.rule).toBe("no-mock-module");
-  });
-
-  test("mock.module in a comment or a string is not code", () => {
-    const source = [
-      "// mock.module is process-wide, so do not use it here",
-      'const note = "use spyOn, not mock.module";',
-      "",
-    ].join("\n");
-
-    expect(checkUiTest("src/lib/x.test.ts", source)).toEqual([]);
-  });
-
-  test("mock.module fails even under fake timers", () => {
-    const source = [
-      "jest.useFakeTimers();",
-      'mock.module("../collaborators", () => ({}));',
-      "",
-    ].join("\n");
-
-    const violations = checkUiTest("src/lib/x.test.ts", source);
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.rule).toBe("no-mock-module");
   });
 });
 
