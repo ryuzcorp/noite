@@ -14,6 +14,8 @@
 // - runner errors are `{code, message}`; the pairing endpoint answers with
 //   standardized OAuth errors instead.
 import { clearSession, getGrant, setSession } from "./session.ts";
+import { noteHttpResponse, notePaired, noteRefused, noteTransportDown } from "./reachability.ts";
+import { rememberPairing } from "./remembered.ts";
 import type {
   AddDomainBody,
   AppMetric,
@@ -174,6 +176,16 @@ async function readError(res: Response): Promise<RunnerError> {
   } catch {
     // Falls through to the generic mapping below.
   }
+  if (res.status === 404 && text.trim() === "") {
+    // Some reads (table lists on missing databases) answer 404 with no
+    // body: name it instead of surfacing a bare "Runner answered 404."
+    return new RunnerError(
+      res.status,
+      "not_found",
+      "Not found — a preview target with no deploy yet reads as not found.",
+      retryMs,
+    );
+  }
   return new RunnerError(res.status, "http_error", `Runner answered ${res.status}.`, retryMs);
 }
 
@@ -206,6 +218,12 @@ async function call<T>(runnerUrl: string, path: string, options: CallOptions = {
       signal: options.signal ?? AbortSignal.timeout(V2_TIMEOUT_MS),
     });
   } catch (error) {
+    if (options.signal?.aborted === true) {
+      // The caller went away (unmount abort): not an outage, so the
+      // reachability note stays untouched.
+      throw new RunnerError(0, "aborted", "Request cancelled.");
+    }
+    noteTransportDown();
     throw new RunnerError(
       0,
       "network_error",
@@ -215,8 +233,16 @@ async function call<T>(runnerUrl: string, path: string, options: CallOptions = {
     );
   }
   if (!res.ok) {
+    if (res.status === 401) {
+      // The grant is dead (revoked, expired, or unknown): only this ends
+      // the session — outages and scope denials never do.
+      noteRefused();
+    } else {
+      noteHttpResponse(res.status);
+    }
     throw await readError(res);
   }
+  noteHttpResponse(res.status);
   return (await res.json()) as T;
 }
 
@@ -301,6 +327,7 @@ export async function exchangeCode(input: ExchangeInput): Promise<void> {
     throw await readError(res);
   }
   const token = (await res.json()) as TokenResponse;
+  const scopes = token.scope.split(" ").filter((scope) => scope !== "");
   setSession(
     {
       expiresAt: token.expires_at ?? null,
@@ -308,10 +335,14 @@ export async function exchangeCode(input: ExchangeInput): Promise<void> {
       principalId: token.principal_id,
       runnerUrl: input.runnerUrl,
       scope: token.scope,
-      scopes: token.scope.split(" ").filter((scope) => scope !== ""),
+      scopes,
     },
     token.access_token,
   );
+  // The grant stays in memory only — but its origin (never the bearer) is
+  // remembered on this device, so a reload re-pairs in one click.
+  rememberPairing(input.runnerUrl, scopes);
+  notePaired();
 }
 
 /** Revoke the caller's own grant, then drop the session either way. */

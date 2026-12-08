@@ -60,6 +60,9 @@ export function DoPanel({
   const inspection = atom<DoInspect | null>(null);
   const failure = atom<Failure | null>(null);
   const working = atom(false);
+  // Set on the first successful list: an empty target then renders an
+  // explicit empty state instead of the pristine Load button again.
+  const loaded = atom(false);
 
   const canRead = hasScope("project:data:read");
 
@@ -89,6 +92,7 @@ export function DoPanel({
     try {
       const next = await listDoClasses(runnerUrl, projectId, targetId);
       classes.set(next.classes);
+      loaded.set(true);
       if (next.classes.length === 1 && className() === "") {
         className.set(next.classes[0] ?? "");
         await inspect();
@@ -136,7 +140,7 @@ export function DoPanel({
         </div>
         <div class={cardContent()}>
           <div class={stylex.attrs(styles.stack).class}>
-            {classes().length === 0 ? (
+            {!loaded() ? (
               <Row>
                 <button
                   type="button"
@@ -147,6 +151,18 @@ export function DoPanel({
                   {working() ? "Loading…" : "Load classes"}
                 </button>
                 {!canRead ? <Subtle>This grant has no `project:data:read` scope.</Subtle> : null}
+              </Row>
+            ) : classes().length === 0 ? (
+              <Row>
+                <button
+                  type="button"
+                  class={button({ variant: "outline" })}
+                  disabled={working()}
+                  onclick={() => void loadClasses()}
+                >
+                  {working() ? "Loading…" : "Reload classes"}
+                </button>
+                <Subtle>No Durable Object classes in this target's storage yet.</Subtle>
               </Row>
             ) : (
               <div>

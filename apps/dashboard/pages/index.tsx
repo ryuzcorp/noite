@@ -13,6 +13,7 @@ import { label } from "coatx/label";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
+import { forgetRunner, loadRememberedRunner, loadRememberedScopes } from "./_lib/remembered.ts";
 import {
   connectionChallenged,
   connectionCodeSubmitted,
@@ -91,6 +92,7 @@ const SCOPES: readonly ScopeOption[] = [
 
 function PairingFlow() {
   const connection = atom<Connection>(connectionStart(""));
+  const rememberedUrl = atom<string | null>(null);
   const urlInput = atom("");
   const urlProblem = atom<string | null>(null);
   const picked = atom<readonly string[]>(["project:read"]);
@@ -99,14 +101,25 @@ function PairingFlow() {
   const codeInput = atom("");
   const notice = atom<string | null>(null);
 
-  // When the session already holds a grant (paired in this tab), reflect it.
-  // Plain `getSession` here: `readSession` creates render-scoped atoms and
-  // must run exactly once, at the top level of the render below.
   watch.once(() => {
     const session = getSession();
     if (session !== null) {
       connection.set({ _tag: "Paired", runnerUrl: session.runnerUrl } as Connection);
       urlInput.set(session.runnerUrl);
+      return;
+    }
+    // One-click re-pair: the remembered origin (never the grant) prefills
+    // the field, and the last checked scopes restore themselves.
+    const remembered = loadRememberedRunner();
+    if (remembered !== null) {
+      rememberedUrl.set(remembered);
+      urlInput.set(remembered);
+      const scopes = loadRememberedScopes().filter((scope) =>
+        SCOPES.some((option) => option.scope === scope),
+      );
+      if (scopes.length > 0) {
+        picked.set([...new Set(["project:read", ...scopes])]);
+      }
     }
   });
 
@@ -205,7 +218,7 @@ function PairingFlow() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Pair with a runner"
-        description="The browser talks straight to the runner's /v2 API — no proxy, no standing credentials. The grant lives in memory only: reload to re-pair."
+        description="The browser talks straight to the runner's /v2 API — no proxy, no standing credentials. The grant lives in memory only, so a reload drops it — but the runner URL is remembered on this device, and re-pairing restores your scopes."
       />
 
       {state._tag === "Paired" && session !== null ? (
@@ -280,6 +293,18 @@ function PairingFlow() {
                 >
                   Use this runner
                 </button>
+                {rememberedUrl() === null ? null : (
+                  <button
+                    type="button"
+                    class={button({ variant: "ghost" })}
+                    onclick={() => {
+                      forgetRunner();
+                      rememberedUrl.set(null);
+                    }}
+                  >
+                    Forget remembered URL
+                  </button>
+                )}
                 {state.runnerUrl === null ? null : <Subtle>Runner: {state.runnerUrl}</Subtle>}
               </Row>
             </div>

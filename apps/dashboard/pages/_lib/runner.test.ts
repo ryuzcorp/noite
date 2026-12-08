@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   approveCommand,
+  exchangeCode,
   newIdempotencyKey,
   newVerifier,
   normalizeApiBase,
@@ -13,6 +14,8 @@ import {
   s256Challenge,
   shaError,
 } from "./runner.ts";
+import { forgetRunner, loadRememberedRunner, loadRememberedScopes } from "./remembered.ts";
+import { clearSession, getGrant } from "./session.ts";
 
 describe("runnerUrlError", () => {
   const cases: Array<[string, string | null]> = [
@@ -101,6 +104,44 @@ describe("PKCE", () => {
       const command = approveCommand("challenge-abc", ["project:read"], blank);
       expect(command).toContain("--instance");
       expect(command).not.toContain("--project");
+    }
+  });
+});
+
+describe("exchangeCode", () => {
+  test("a successful exchange remembers the URL, never the bearer", async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          access_token: "nt_secret_bearer",
+          expires_at: null,
+          grant_id: "grant-1",
+          principal_id: "principal-1",
+          scope: "project:read project:data:read",
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+    try {
+      await exchangeCode({
+        code: "ap_one_use",
+        runnerUrl: "https://api.example.com",
+        verifier: "verifier",
+      });
+      expect(loadRememberedRunner()).toBe("https://api.example.com");
+      expect(loadRememberedScopes()).toEqual(["project:read", "project:data:read"]);
+      // The bearer is in memory only: no stored value may carry it.
+      expect(getGrant()).toBe("nt_secret_bearer");
+      for (let i = 0; i < globalThis.localStorage.length; i++) {
+        const key = globalThis.localStorage.key(i);
+        expect(key === null ? "" : (globalThis.localStorage.getItem(key) ?? "")).not.toContain(
+          "nt_secret_bearer",
+        );
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+      clearSession();
+      forgetRunner();
     }
   });
 });

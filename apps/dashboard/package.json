@@ -25,6 +25,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5",
+    "@happy-dom/global-registrator": "^21.0.4",
     "@ilha/void": "^0.1.9",
     "@stylexjs/unplugin": "^0.19.2",
     "@types/bun": "^1.4.5",

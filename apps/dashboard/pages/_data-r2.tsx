@@ -122,6 +122,9 @@ export function R2Panel({
   const pendingKeys = atom<string[]>([]);
   const failure = atom<Failure | null>(null);
   const working = atom(false);
+  // Set on the first successful list: an empty target then renders an
+  // explicit empty state instead of the pristine Load button again.
+  const loaded = atom(false);
 
   const canWrite = hasScope("project:data:write");
 
@@ -145,6 +148,7 @@ export function R2Panel({
     try {
       const next = await listBuckets(runnerUrl, projectId, targetId);
       buckets.set(next.buckets);
+      loaded.set(true);
       if (next.buckets.length === 1 && bucket() === "") {
         bucket.set(next.buckets[0] ?? "");
         await loadPage("", []);
@@ -373,7 +377,7 @@ export function R2Panel({
         </div>
         <div class={cardContent()}>
           <div class={stylex.attrs(styles.stack).class}>
-            {buckets().length === 0 ? (
+            {!loaded() ? (
               <Row>
                 <button
                   type="button"
@@ -383,6 +387,18 @@ export function R2Panel({
                 >
                   {working() ? "Loading…" : "Load buckets"}
                 </button>
+              </Row>
+            ) : buckets().length === 0 ? (
+              <Row>
+                <button
+                  type="button"
+                  class={button({ variant: "outline" })}
+                  disabled={working()}
+                  onclick={() => void loadBuckets()}
+                >
+                  {working() ? "Loading…" : "Reload buckets"}
+                </button>
+                <Subtle>No R2 buckets in this target's storage yet.</Subtle>
               </Row>
             ) : (
               <div>

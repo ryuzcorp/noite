@@ -151,6 +151,9 @@ export function D1Panel({
   const pendingKey = atom<Record<string, string | null> | null>(null);
   const failure = atom<Failure | null>(null);
   const working = atom(false);
+  // Set on the first successful list: an empty target then renders an
+  // explicit empty state instead of the pristine Load button again.
+  const loaded = atom(false);
 
   const canWrite = hasScope("project:data:write");
 
@@ -174,6 +177,7 @@ export function D1Panel({
     try {
       const next = await listDatabases(runnerUrl, projectId, targetId);
       databases.set(next.databases);
+      loaded.set(true);
       if (next.databases.length === 1 && database() === "") {
         database.set(next.databases[0] ?? "");
         await loadTables();
@@ -483,7 +487,7 @@ export function D1Panel({
         </div>
         <div class={cardContent()}>
           <div class={stylex.attrs(styles.stack).class}>
-            {databases().length === 0 ? (
+            {!loaded() ? (
               <Row>
                 <button
                   type="button"
@@ -493,6 +497,18 @@ export function D1Panel({
                 >
                   {working() ? "Loading…" : "Load databases"}
                 </button>
+              </Row>
+            ) : databases().length === 0 ? (
+              <Row>
+                <button
+                  type="button"
+                  class={button({ variant: "outline" })}
+                  disabled={working()}
+                  onclick={() => void loadDatabases()}
+                >
+                  {working() ? "Loading…" : "Reload databases"}
+                </button>
+                <Subtle>No D1 databases in this target's storage yet.</Subtle>
               </Row>
             ) : (
               <div class={stylex.attrs(styles.grid).class}>

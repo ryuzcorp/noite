@@ -95,7 +95,8 @@ export function Unpaired({ what }: { what: string }) {
       <div class={cardHeader()}>
         <h2 class={cardTitle()}>Not paired yet</h2>
         <p class={cardDescription()}>
-          {what} needs a runner grant. Pairing takes a minute and stores nothing in this browser.
+          {what} needs a runner grant. Pairing takes a minute; only the runner URL is remembered in
+          this browser, never the grant.
         </p>
       </div>
       <div class={cardContent()}>

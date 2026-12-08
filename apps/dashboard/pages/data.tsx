@@ -46,8 +46,13 @@ function DataPanels({ runnerUrl }: { runnerUrl: string }) {
     working.set(true);
     failure.set(null);
     try {
-      targets.set(await listTargets(runnerUrl, id));
-      targetInput.set("");
+      const next = await listTargets(runnerUrl, id);
+      targets.set(next);
+      // Reloading the list must not disturb the combobox: keep the selected
+      // target when it is still there, fall back to production otherwise.
+      if (!next.some((target) => target.id === targetInput())) {
+        targetInput.set("");
+      }
     } catch (error) {
       failure.set(error instanceof RunnerError ? `${error.code}: ${error.message}` : String(error));
     } finally {

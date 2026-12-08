@@ -8,6 +8,7 @@ import type { View } from "ilha";
 import type { JSX } from "ilha/jsx-runtime";
 import type { IconNode } from "lucide";
 
+import { ReachabilityBanner } from "./_reachability.tsx";
 import { NAV } from "./_nav.ts";
 import { appBrand, initials, onAccent } from "./_brand.ts";
 import { brandThemeStyle } from "./_theme.ts";
@@ -354,6 +355,7 @@ export default function Layout({ children }: { children?: View }) {
         {/* Bottom clears the fixed tab bar on phones: its own
           height plus the safe area plus the Free-badge strip. */}
         <main class={stylex.attrs(styles.main).class}>
+          <ReachabilityBanner />
           <ErrorBoundary fallback={ErrorFallback}>{children}</ErrorBoundary>
         </main>
         {/* No footer on phones (the tab bar owns the bottom edge) or on
