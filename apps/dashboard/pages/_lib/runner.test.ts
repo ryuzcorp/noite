@@ -86,11 +86,21 @@ describe("PKCE", () => {
   });
 
   test("the approve command drops a hostile project id instead of quoting it", () => {
-    for (const hostile of ["a; rm -rf /", "$(evil)", "a`b`", "a\n--principal x", "a b", ""]) {
+    for (const hostile of ["a; rm -rf /", "$(evil)", "a`b`", "a\n--principal x", "a b"]) {
       const command = approveCommand("challenge-abc", ["project:read"], hostile);
       expect(command).not.toContain("--project");
-      expect(command).not.toContain(hostile === "" ? "PLACEHOLDER-NEVER-MATCHES" : hostile);
+      // Never widened to an instance grant: the command lacks a resource and the runner refuses it.
+      expect(command).not.toContain("--instance");
+      expect(command).not.toContain(hostile);
       expect(command).toContain("--challenge challenge-abc");
+    }
+  });
+
+  test("no project picked asks for an instance grant", () => {
+    for (const blank of [undefined, "", "  "]) {
+      const command = approveCommand("challenge-abc", ["project:read"], blank);
+      expect(command).toContain("--instance");
+      expect(command).not.toContain("--project");
     }
   });
 });

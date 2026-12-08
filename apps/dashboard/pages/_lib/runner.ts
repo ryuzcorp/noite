@@ -253,8 +253,16 @@ export function approveCommand(
 ): string {
   const scopeFlags = scopes.map((scope) => ` \\\n  --scope ${scope}`).join("");
   const project = (projectId ?? "").trim();
-  const projectFlag = PROJECT_ID_RE.test(project) ? ` \\\n  --project ${project}` : "";
-  return `noite-runner admin approve create --principal <id>${scopeFlags}${projectFlag} \\\n  --challenge ${challenge}`;
+  // No project picked → an instance grant. A project id that fails the
+  // pattern gets no resource flag at all (the runner refuses the command)
+  // rather than silently widening to `--instance`.
+  const resourceFlag =
+    project === ""
+      ? " \\\n  --instance"
+      : PROJECT_ID_RE.test(project)
+        ? ` \\\n  --project ${project}`
+        : "";
+  return `noite-runner admin approve create --principal <id>${scopeFlags}${resourceFlag} \\\n  --challenge ${challenge}`;
 }
 
 export interface ExchangeInput {
