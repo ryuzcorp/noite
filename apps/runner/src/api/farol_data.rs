@@ -1311,8 +1311,7 @@ async fn d1_raw_inner(
                     limit,
                 )
                 .await
-                .map_err(svc::error)
-                .map_err(scrub_error)
+                .map_err(read_error)
             } else {
                 host_storage::d1_query_raw_unwrapped(
                     &task_state.config,
@@ -1323,8 +1322,7 @@ async fn d1_raw_inner(
                     limit,
                 )
                 .await
-                .map_err(svc::error)
-                .map_err(scrub_error)
+                .map_err(read_error)
             }
         },
     )
@@ -1333,7 +1331,7 @@ async fn d1_raw_inner(
 /// A D1 write outcome for paths that must report tenant-SQL failures
 /// honestly (the migration apply): infra failures stay scrubbed [`ApiError`]s,
 /// while a tenant-SQL failure carries Cello's pre-scrubbed first stderr line
-/// (bucket redacted at the source, see [`host_storage::TenantSqlError`]).
+/// (bucket redacted at the source, see [`host_storage::d1::TenantSqlError`]).
 /// The message is the tenant's own engine error about the tenant's own SQL —
 /// the same line the platform echoes — never runner internals.
 pub enum D1WriteError {
@@ -1359,19 +1357,47 @@ impl D1WriteError {
     }
 }
 
+/// Read-path error mapping: the engine's own refusal about the tenant's SQL
+/// quotes back as a 400 (bad SQL stays the tenant's to fix — `db execute
+/// --remote` prints the line). Runner-authored short refusals (`unknown
+/// table`, the missing source) stay honest 404s, and a missing-table engine
+/// line that missed the typed carrier still reads as its bare fragment,
+/// never the chain. Everything else (config paths, the spool file, node
+/// addresses, S3 and lease errors — including S3's own "not found" text)
+/// scrubs to the generic store error instead of leaking the whole chain
+/// through a `not_found` match. The full chain stays in the runner log.
+fn read_error(error: anyhow::Error) -> ApiError {
+    if let Some(line) = host_storage::tenant_sql_message(&error) {
+        return ApiError::bad(line);
+    }
+    let msg = format!("{error:#}");
+    // The table name here is the tenant's own input (or the engine's own
+    // fragment below it), never a path — but cap both before echoing.
+    if msg.starts_with("unknown table") {
+        let mut honest = msg;
+        honest.truncate(200);
+        return ApiError::not_found(honest);
+    }
+    if let Some(index) = msg.find("no such table") {
+        let mut fragment = msg[index..].to_string();
+        fragment.truncate(200);
+        return ApiError::not_found(fragment);
+    }
+    if msg.contains("no deployed source") {
+        return ApiError::not_found("no deployed source — push to main first");
+    }
+    scrub_error(ApiError::internal(msg))
+}
+
 /// The tenant-safe half of a raw Cello failure: the pre-scrubbed engine line
 /// when the chain carries one, so migration failures read as the constraint
 /// or syntax error they are. Anything else is a runner/fleet internal
 /// (config paths, spool file, node addresses, S3 and lease errors) and
-/// becomes the generic store error: unlike the read path, the write path
-/// never passes `not_found` text through, so a bucket or address in the
-/// chain cannot reach the tenant. The full chain stays in the runner log.
+/// becomes the generic store error, so a bucket or address in the chain
+/// cannot reach the tenant. The full chain stays in the runner log.
 fn write_error(error: anyhow::Error) -> D1WriteError {
-    if let Some(tenant) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<host_storage::TenantSqlError>())
-    {
-        return D1WriteError::Sql(tenant.message().to_string());
+    if let Some(line) = host_storage::tenant_sql_message(&error) {
+        return D1WriteError::Sql(line);
     }
     D1WriteError::Api(scrub_error(ApiError::internal(format!("{error:#}"))))
 }
@@ -2971,10 +2997,7 @@ mod tests {
     fn write_failures_scrub_runner_internals() {
         // Non-engine chains (paths, node addresses, S3 errors) become the
         // generic store error — never quoted text — while an engine line
-        // in the chain quotes back. `TenantSqlError::new` is private to
-        // the storage module, so the engine half is pinned by its
-        // classifier test (`only_engine_lines_become_tenant_sql_errors`)
-        // and the live apply proofs.
+        // in the chain quotes back.
         for message in [
             "cello d1 failed: d1 database \"db\" `migrations_dir` escapes the project directory: /data/runner/projects/slug/…",
             "cello d1 failed: read /tmp/noite-void-exec-123-0.sql: no such file",
@@ -2987,6 +3010,75 @@ mod tests {
             };
             assert_eq!(error.to_string(), "data store unavailable", "{message}");
         }
+        // An engine line anywhere in the chain quotes back as the SQL failure.
+        let tenant =
+            host_storage::d1::TenantSqlError::new("D1_ERROR: no such table: t".to_string());
+        let outcome = write_error(
+            anyhow::Error::new(tenant).context("cello d1 failed: D1_ERROR: no such table: t"),
+        );
+        let D1WriteError::Sql(line) = outcome else {
+            panic!("engine failure must quote back, got scrubbed store error");
+        };
+        assert_eq!(line, "D1_ERROR: no such table: t");
+    }
+
+    /// The real response boundary: status plus the client-visible body text
+    /// (what `db execute --remote` prints for the query path).
+    fn read_error_body(error: ApiError) -> (StatusCode, String) {
+        let response = error.into_response();
+        let status = response.status();
+        let bytes =
+            tokio_test_block_on(axum::body::to_bytes(response.into_body(), 1024)).expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[test]
+    fn read_errors_quote_engine_lines_as_400() {
+        // The engine's own refusal about the tenant's SQL quotes back as a
+        // 400 — the line `db execute --remote` prints — through the same
+        // shape both the farol raw query and the Void `/d1/query` proxy
+        // return (both map through `read_error` into `into_response`).
+        let tenant =
+            host_storage::d1::TenantSqlError::new("D1_ERROR: SELEC 1: syntax error".to_string());
+        let error =
+            anyhow::Error::new(tenant).context("cello d1 failed: D1_ERROR: SELEC 1: syntax error");
+        let (status, body) = read_error_body(read_error(error));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("D1_ERROR: SELEC 1"), "{body}");
+        assert!(!body.contains("cello d1 failed"), "{body}");
+    }
+
+    #[test]
+    fn read_errors_scrub_internals_and_stay_honest_on_missing_tables() {
+        // Runner/fleet internals scrub to the generic store error —
+        // including S3's own "not found" text, which must not become a 404
+        // leak of the bucket or the chain around it.
+        for message in [
+            "cello d1 failed: d1 database \"db\" `migrations_dir` escapes the project directory: /data/runner/projects/slug/…",
+            "cello d1 failed: read /tmp/noite-void-exec-123-0.sql: no such file",
+            "cello d1 failed: reach the database at http://10.0.0.4:8032/runtime/scope: refused",
+            "cello d1 failed: s3: NoSuchBucket: my-bucket (bucket not found)",
+        ] {
+            let (status, body) = read_error_body(read_error(anyhow::anyhow!("{message}")));
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+            assert_eq!(body, "data store unavailable", "{message}");
+        }
+        // Runner-authored refusals stay honest 404s without paths.
+        let (status, body) = read_error_body(read_error(anyhow::anyhow!("unknown table t")));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "unknown table t");
+        let (status, body) = read_error_body(read_error(anyhow::anyhow!(
+            "no deployed source — push to main first"
+        )));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "no deployed source — push to main first");
+        // A missing-table line that missed the typed carrier still reads as
+        // its bare fragment, never the chain around it.
+        let (status, body) = read_error_body(read_error(anyhow::anyhow!(
+            "cello d1 failed: D1_ERROR: no such table: foo"
+        )));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "no such table: foo");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -833,7 +834,7 @@ fn is_engine_error_line(line: &str) -> bool {
 pub struct TenantSqlError(String);
 
 impl TenantSqlError {
-    fn new(message: String) -> Self {
+    pub(crate) fn new(message: String) -> Self {
         Self(message)
     }
 
@@ -850,6 +851,17 @@ impl std::fmt::Display for TenantSqlError {
 }
 
 impl std::error::Error for TenantSqlError {}
+
+/// The tenant-safe engine line carried anywhere in the chain, if the failure
+/// is the engine's own refusal about the tenant's SQL (see
+/// [`is_engine_error_line`]). Read and write data-plane boundaries quote
+/// this back; everything else scrubs to the generic store error.
+pub fn tenant_sql_message(error: &anyhow::Error) -> Option<String> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TenantSqlError>())
+        .map(|tenant| tenant.message().to_string())
+}
 
 /// The tenant-facing text of a failed Cello run: its first error line without
 /// the `Error:` prefix. The rest of the chain (the argv, the bucket and the
@@ -1105,122 +1117,50 @@ fn parse_json_rows_ordered(out: &str) -> Vec<Vec<(String, Value)>> {
     out.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .filter_map(parse_json_line_ordered)
+        .filter_map(|line| serde_json::from_str::<OrderedRow>(line).ok())
+        .map(|row| row.0)
         .collect()
 }
 
-/// Split one JSON object line into key/value pairs in emission order.
-/// Values may nest (objects, arrays, quoted strings with escapes); the key
-/// scan and the value-extent scan both respect string quoting. Anything
-/// else (non-objects, truncated lines) is not a row.
-fn parse_json_line_ordered(line: &str) -> Option<Vec<(String, Value)>> {
-    let bytes = line.as_bytes();
-    let mut pos = 0;
-    let skip_ws = |pos: &mut usize| {
-        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
-            *pos += 1;
-        }
-    };
-    skip_ws(&mut pos);
-    if bytes.get(pos) != Some(&b'{') {
-        return None;
-    }
-    pos += 1;
-    let mut pairs = Vec::new();
-    let mut first = true;
-    loop {
-        skip_ws(&mut pos);
-        match bytes.get(pos) {
-            None => return None,
-            Some(b'}') => {
-                pos += 1;
-                skip_ws(&mut pos);
-                return (pos == bytes.len()).then_some(pairs);
-            }
-            _ => {}
-        }
-        if !first {
-            if bytes.get(pos) != Some(&b',') {
-                return None;
-            }
-            pos += 1;
-            skip_ws(&mut pos);
-        }
-        first = false;
-        let key_end = scan_json_string(bytes, pos)?;
-        let key: String = serde_json::from_str(&line[pos..key_end]).ok()?;
-        pos = key_end;
-        skip_ws(&mut pos);
-        if bytes.get(pos) != Some(&b':') {
-            return None;
-        }
-        pos += 1;
-        skip_ws(&mut pos);
-        let value_end = scan_json_value(bytes, pos)?;
-        let value: Value = serde_json::from_str(&line[pos..value_end]).ok()?;
-        pos = value_end;
-        pairs.push((key, value));
+/// One JSON object row with its keys in emission order. Deserializing
+/// through [`MapAccess`] streams keys in document order regardless of the
+/// crate `Map`'s sort, so nesting, escapes and unicode come free from the
+/// [`Value`] deserializer instead of a hand-rolled scanner.
+struct OrderedRow(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for OrderedRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(OrderedRowVisitor)
     }
 }
 
-/// End index (past the closing quote) of the JSON string starting at `pos`.
-fn scan_json_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
-    if bytes.get(pos) != Some(&b'"') {
-        return None;
-    }
-    pos += 1;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\\' => pos += 2,
-            b'"' => return Some(pos + 1),
-            _ => pos += 1,
-        }
-    }
-    None
-}
+struct OrderedRowVisitor;
 
-/// End index of the JSON value starting at `pos`: a quoted string, a
-/// bracketed nest (depth-tracked, quote-aware), or a scalar cut at the next
-/// top-level `,` or `}`.
-fn scan_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
-    if bytes.get(pos) == Some(&b'"') {
-        return scan_json_string(bytes, pos);
+impl<'de> Visitor<'de> for OrderedRowVisitor {
+    type Value = OrderedRow;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON object row")
     }
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut pos = pos;
-    while pos < bytes.len() {
-        let byte = bytes[pos];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else {
-            match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => {
-                    if depth == 0 {
-                        return Some(pos);
-                    }
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(pos + 1);
-                    }
-                }
-                b',' if depth == 0 => return Some(pos),
-                b',' => {}
-                _ => {}
+
+    fn visit_map<A>(self, mut map: A) -> Result<OrderedRow, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut pairs = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value::<Value>()?;
+            // First wins, like [`shape_ordered_rows`]: a duplicate name has
+            // no positional row to keep it in.
+            if !pairs.iter().any(|(seen, _)| seen == &key) {
+                pairs.push((key, value));
             }
         }
-        pos += 1;
+        Ok(OrderedRow(pairs))
     }
-    None
 }
 
 /// Shape ordered rows into the raw-query page: columns in first-seen order,
@@ -2321,8 +2261,8 @@ mod tests {
             Some("a, } { b \"c\"".to_string())
         );
         // A truncated line is not a row.
-        assert!(parse_json_line_ordered("{\"a\": 1").is_none());
-        assert!(parse_json_line_ordered("{\"a\": }").is_none());
+        assert!(parse_json_rows_ordered("{\"a\": 1").is_empty());
+        assert!(parse_json_rows_ordered("{\"a\": }").is_empty());
     }
 
     #[test]

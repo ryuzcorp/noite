@@ -829,17 +829,19 @@ pub async fn apply_handler(
                 )
                 .await;
                 match outcome {
-                    Ok(()) => farol_data::d1_raw(
-                        &state,
-                        &access,
-                        gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
-                        &database,
-                        &record,
-                        Some(1),
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(farol_data::D1WriteError::from),
+                    // The tracking insert is runner-authored, so it takes the
+                    // write mapping: any failure there is infra (the scrubbed
+                    // store error), never a quoted engine line.
+                    Ok(()) => {
+                        farol_data::d1_batch(
+                            &state,
+                            &access,
+                            gate(&app.id, Scope::ProjectDeploy, "data.d1.migrate"),
+                            &database,
+                            vec![record],
+                        )
+                        .await
+                    }
                     Err(error) => Err(error),
                 }
             }
