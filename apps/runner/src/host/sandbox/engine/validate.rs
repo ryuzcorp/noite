@@ -96,7 +96,13 @@ pub enum Route<'a> {
     ImageLoad,
     /// `GET /networks/{name}` for a Cello bridge.
     NetworkInspect { name: &'a str },
-    /// `POST /networks/create` with Cello's exact bridge body.
+    /// `GET /v4.0.0/libpod/networks/{name}/json` for a Cello bridge.
+    /// Cello 0.3.6 reads Podman freshness from the native inspect because
+    /// the compat inspect hides the consumed options; the path version is
+    /// pinned to what Cello sends.
+    LibpodNetworkInspect { name: &'a str },
+    /// `POST /networks/create` with Cello's exact bridge body: the Docker
+    /// two-option shape or the Podman bridge-name-only shape.
     NetworkCreate,
     /// Anything else: refused, with the reason Cello sees after `noite: `.
     Refused(&'static str),
@@ -132,6 +138,9 @@ pub fn classify<'a>(method: &str, path: &'a str) -> Route<'a> {
         ("GET", ["", "images", name, "json"]) => Route::ImageInspect { name },
         ("POST", ["", "images", "load"]) => Route::ImageLoad,
         ("GET", ["", "networks", name]) if !name.is_empty() => Route::NetworkInspect { name },
+        ("GET", ["", "v4.0.0", "libpod", "networks", name, "json"]) if !name.is_empty() => {
+            Route::LibpodNetworkInspect { name }
+        }
         ("POST", ["", "networks", "create"]) => Route::NetworkCreate,
         _ => Route::Refused("no such engine call"),
     }
@@ -674,11 +683,16 @@ pub fn validate_network_create(body: &Value) -> Result<(), String> {
     let Some(options) = options else {
         return Err("network Options must be exactly Cello's bridge".to_string());
     };
-    if options.len() != 2
-        || options.get("com.docker.network.bridge.enable_icc")
-            != Some(&Value::String("false".to_string()))
-        || options.get("com.docker.network.bridge.name") != Some(&Value::String(bridge.to_string()))
-    {
+    // Cello's exact bridge body, per engine: Docker carries `enable_icc`
+    // plus the bridge name, Podman the bridge name alone (Cello 0.3.6
+    // never sends the ICC option to Podman). Anything else is refused.
+    let named =
+        options.get("com.docker.network.bridge.name") == Some(&Value::String(bridge.to_string()));
+    let isolated = options.get("com.docker.network.bridge.enable_icc")
+        == Some(&Value::String("false".to_string()));
+    let docker = options.len() == 2 && isolated && named;
+    let podman = options.len() == 1 && named;
+    if !(docker || podman) {
         return Err("network Options must be exactly Cello's bridge".to_string());
     }
     Ok(())
@@ -686,7 +700,9 @@ pub fn validate_network_create(body: &Value) -> Result<(), String> {
 
 /// A network inspect answer without its member list: `Containers` (and the
 /// per-container `Services` some daemons add) become empty, so a fleet never
-/// learns another app's container names or addresses. A non-JSON answer
+/// learns another app's container names or addresses. The libpod native
+/// inspect names the same list `containers` (lowercase, an array or map);
+/// it is emptied in place, keeping its kind. A non-JSON answer
 /// (an engine error) passes as is.
 pub fn without_network_members(body: &[u8]) -> Bytes {
     let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
@@ -697,6 +713,13 @@ pub fn without_network_members(body: &[u8]) -> Bytes {
             if object.contains_key(key) {
                 object.insert(key.to_string(), Value::Object(Default::default()));
             }
+        }
+        if let Some(members) = object.get_mut("containers") {
+            let empty = match members {
+                Value::Array(_) => Value::Array(Vec::new()),
+                _ => Value::Object(Default::default()),
+            };
+            *members = empty;
         }
     }
     Bytes::from(value.to_string())
@@ -897,6 +920,17 @@ mod tests {
         assert_eq!(
             classify("GET", "/networks/cello"),
             Route::NetworkInspect { name: "cello" }
+        );
+        // Cello 0.3.6 reads Podman freshness from the native inspect.
+        assert_eq!(
+            classify("GET", "/v4.0.0/libpod/networks/cello/json"),
+            Route::LibpodNetworkInspect { name: "cello" }
+        );
+        assert_eq!(
+            classify("GET", "/v4.0.0/libpod/networks/cello-internal/json"),
+            Route::LibpodNetworkInspect {
+                name: "cello-internal"
+            }
         );
         assert_eq!(classify("POST", "/networks/create"), Route::NetworkCreate);
         // Cello never calls these: no ping/version handshake, no daemon
@@ -1470,6 +1504,18 @@ mod tests {
                     "com.docker.network.bridge.enable_icc": "false",
                     "com.docker.network.bridge.name": bridge,
                 },
+            }))
+            .expect(name);
+        }
+        // Cello 0.3.6 on Podman sends the bridge name alone: no ICC
+        // option, which Podman warns on and maps onto netavark isolate.
+        for (name, internal, bridge) in [
+            ("cello", false, "cello0"),
+            ("cello-internal", true, "cello1"),
+        ] {
+            validate_network_create(&json!({
+                "Name": name, "Driver": "bridge", "Internal": internal,
+                "Options": { "com.docker.network.bridge.name": bridge },
             }))
             .expect(name);
         }

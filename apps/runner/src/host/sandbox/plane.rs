@@ -131,19 +131,29 @@ pub fn parse_network_inspect(json: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// Whether an inspected bridge already matches what Cello 0.1.0 creates
-/// (same check Cello runs before keeping a bridge: `Internal` flag plus the
-/// `enable_icc=false` and bridge-name options). A mismatch only warns: we
-/// never delete, and Cello replaces a stale bridge itself once it is idle.
-fn bridge_matches(json: &str, name: &str, internal: bool, bridge: &str) -> bool {
+/// Whether an inspected bridge already matches what Cello creates (same
+/// check Cello runs before keeping a bridge). On Docker the compat inspect
+/// reports the options, so the bridge matches on the `Internal` flag plus
+/// the `enable_icc=false` and bridge-name options. On Podman the compat
+/// inspect hides everything the daemon consumed (`Options` comes back
+/// empty), so the bridge matches on name plus the `Internal` flag; Cello
+/// itself verifies the interface name through the native inspect. A
+/// mismatch only warns: we never delete, and Cello replaces a stale
+/// bridge itself once it is idle.
+fn bridge_matches(json: &str, name: &str, internal: bool, bridge: &str, engine: &str) -> bool {
     let Ok(networks) = serde_json::from_str::<Vec<NetworkInspect>>(json) else {
         return false;
     };
     let Some(network) = networks.iter().find(|n| n.name == name) else {
         return false;
     };
-    network.internal == internal
-        && network.options.get(ICC_OPTION).map(String::as_str) == Some("false")
+    if network.internal != internal {
+        return false;
+    }
+    if engine == "podman" {
+        return true;
+    }
+    network.options.get(ICC_OPTION).map(String::as_str) == Some("false")
         && network.options.get(BRIDGE_NAME_OPTION).map(String::as_str) == Some(bridge)
 }
 
@@ -300,10 +310,13 @@ async fn inspect_network(name: &str) -> Option<(String, Vec<String>)> {
         .map(|(_, subnets)| (text, subnets))
 }
 
-/// Create one Cello bridge exactly as Cello 0.1.0 does (`container.rs`,
-/// `networks()`): bridge driver, `Internal` flag, `enable_icc=false`, the
-/// pinned bridge name. Engine-assigned subnet, like Cello's.
-fn create_args(name: &str, internal: bool, bridge: &str) -> Vec<String> {
+/// Create one Cello bridge exactly as Cello does (`container.rs`,
+/// `network_create_body`): bridge driver, `Internal` flag, the pinned
+/// bridge name — plus `enable_icc=false` on Docker only. Podman gets the
+/// bridge name alone: it warns on the ICC option and maps it onto
+/// netavark `isolate` version-dependently. Engine-assigned subnet, like
+/// Cello's.
+fn create_args(name: &str, internal: bool, bridge: &str, engine: &str) -> Vec<String> {
     let mut args = vec![
         "network".to_string(),
         "create".to_string(),
@@ -313,16 +326,13 @@ fn create_args(name: &str, internal: bool, bridge: &str) -> Vec<String> {
     if internal {
         args.push("--internal".to_string());
     }
+    if engine != "podman" {
+        args.extend(["--opt".to_string(), format!("{ICC_OPTION}=false")]);
+    }
     args.extend(
-        [
-            "--opt",
-            &format!("{ICC_OPTION}=false"),
-            "--opt",
-            &format!("{BRIDGE_NAME_OPTION}={bridge}"),
-            name,
-        ]
-        .into_iter()
-        .map(str::to_string),
+        ["--opt", &format!("{BRIDGE_NAME_OPTION}={bridge}"), name]
+            .into_iter()
+            .map(str::to_string),
     );
     args
 }
@@ -336,7 +346,7 @@ pub async fn ensure_networks() -> PlaneNets {
     for (name, internal, bridge) in NETWORKS {
         if let Some((text, subnets)) = inspect_network(name).await {
             nets.engine = true;
-            if !bridge_matches(&text, name, *internal, bridge) {
+            if !bridge_matches(&text, name, *internal, bridge, engine_name()) {
                 tracing::warn!(
                     network = name,
                     "cello bridge predates container isolation; cello replaces it once idle"
@@ -346,7 +356,7 @@ pub async fn ensure_networks() -> PlaneNets {
             continue;
         }
         // Missing, or the engine is down: a create distinguishes them.
-        let args = create_args(name, *internal, bridge);
+        let args = create_args(name, *internal, bridge, engine_name());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = docker(&refs, Duration::from_secs(30)).await;
         let Some(out) = out else {
@@ -581,20 +591,29 @@ mod tests {
           "Options": {"com.docker.network.bridge.enable_icc": "false",
                       "com.docker.network.bridge.name": "cello0"},
           "IPAM": {"Config": [{"Subnet": "172.19.0.0/16"}]}}]"#;
-        assert!(bridge_matches(matching, "cello", false, "cello0"));
-        assert!(!bridge_matches(matching, "cello", true, "cello0"));
-        assert!(!bridge_matches(matching, "cello", false, "cello1"));
+        assert!(bridge_matches(matching, "cello", false, "cello0", "docker"));
+        assert!(!bridge_matches(matching, "cello", true, "cello0", "docker"));
+        assert!(!bridge_matches(
+            matching, "cello", false, "cello1", "docker"
+        ));
         let stale = r#"[{"Name": "cello", "Internal": false,
           "Options": {"com.docker.network.bridge.name": "cello0"},
           "IPAM": {"Config": [{"Subnet": "172.19.0.0/16"}]}}]"#;
-        assert!(!bridge_matches(stale, "cello", false, "cello0"));
-        assert!(!bridge_matches("bogus", "cello", false, "cello0"));
+        assert!(!bridge_matches(stale, "cello", false, "cello0", "docker"));
+        assert!(!bridge_matches("bogus", "cello", false, "cello0", "docker"));
+        // Podman hides the consumed options, so name plus Internal decides.
+        let bare = r#"[{"Name": "cello", "Internal": false, "Options": {},
+          "IPAM": {"Config": [{"Subnet": "10.89.0.0/24"}]}}]"#;
+        assert!(bridge_matches(bare, "cello", false, "cello0", "podman"));
+        assert!(!bridge_matches(bare, "cello", true, "cello0", "podman"));
+        assert!(!bridge_matches(bare, "evil", false, "cello0", "podman"));
+        assert!(!bridge_matches("bogus", "cello", false, "cello0", "podman"));
     }
 
     #[test]
     fn create_args_match_cello_exactly() {
         assert_eq!(
-            create_args("cello", false, "cello0"),
+            create_args("cello", false, "cello0", "docker"),
             vec![
                 "network",
                 "create",
@@ -610,9 +629,14 @@ mod tests {
             .map(str::to_string)
             .collect::<Vec<_>>()
         );
-        let internal = create_args("cello-internal", true, "cello1");
+        let internal = create_args("cello-internal", true, "cello1", "docker");
         assert!(internal.contains(&"--internal".to_string()));
         assert!(internal.contains(&"com.docker.network.bridge.name=cello1".to_string()));
+        // Podman never gets the ICC option: it warns on it and maps it
+        // onto netavark isolate version-dependently.
+        let podman = create_args("cello", false, "cello0", "podman");
+        assert!(!podman.iter().any(|a| a.contains("enable_icc")));
+        assert!(podman.contains(&"com.docker.network.bridge.name=cello0".to_string()));
     }
 
     #[test]
