@@ -44,6 +44,13 @@ export interface IntegrityReport {
 export type OnlineProbe =
   | { digest: string; kind: "image"; name: string; url: string }
   | {
+      asset: string;
+      digest: string;
+      kind: "github-asset";
+      name: string;
+      url: string;
+    }
+  | {
       entries: Record<string, string>;
       kind: "shasums";
       name: string;
@@ -101,9 +108,8 @@ const downloadSpecs: DownloadSpec[] = [
     versionVar: "RUSTUP_VERSION",
   },
   {
-    // No online probe below: cloudflared publishes no checksum manifest,
-    // so the pin is the release binary's own sha256, taken once at bump
-    // time. Re-verify by re-downloading both arches and comparing.
+    // Cloudflare publishes no checksum manifest file, but the release API
+    // answers a per-asset `digest`, which the online leg checks below.
     algo: "sha256",
     archVars: {
       amd64: "CLOUDFLARED_SHA256_AMD64",
@@ -584,6 +590,21 @@ export const verifyFetchedPin = (
     return undefined;
   }
 
+  if (probe.kind === "github-asset") {
+    // SAFETY: api.github.com's release document; only the matching asset's
+    // `digest` (`sha256:<hex>`) is read, and a missing asset is reported.
+    const release = JSON.parse(text) as {
+      assets?: { digest?: string; name?: string }[];
+    };
+
+    const digest =
+      release.assets?.find((asset) => asset.name === probe.asset)?.digest ?? "";
+
+    return digest === `sha256:${probe.digest}`
+      ? undefined
+      : `online: ${probe.url} lists ${probe.asset} as ${digest || "nothing"}, but the pin is sha256:${probe.digest}`;
+  }
+
   if (probe.kind === "npm-integrity") {
     // SAFETY: registry.npmjs.org's per-version document; only
     // `dist.integrity` is read, and a missing field is reported below.
@@ -658,6 +679,18 @@ const onlineProbesForDownload = (download: PinnedDownload): OnlineProbe[] => {
         kind: "shasums",
         name: `rustup-init ${target}`,
         url: `https://static.rust-lang.org/rustup/archive/${download.version}/${target}-unknown-linux-gnu/rustup-init.sha256`,
+      });
+    }
+  }
+
+  if (download.name === "cloudflared") {
+    for (const arch of archs) {
+      probes.push({
+        asset: `cloudflared-linux-${arch}`,
+        digest: download.digests[arch] ?? "",
+        kind: "github-asset",
+        name: "cloudflared",
+        url: `https://api.github.com/repos/cloudflare/cloudflared/releases/tags/${download.version}`,
       });
     }
   }

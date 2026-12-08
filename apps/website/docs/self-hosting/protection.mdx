@@ -41,7 +41,7 @@ Rate limits count per visitor, so the edge must see each visitor's address. Behi
 
 Separate several values with commas. Only list proxies that are actually in front of Noite: a trusted address can claim to be any visitor.
 
-With `NOITE_INGRESS=tunnel` (Cloudflare Tunnel), no entry is needed for the tunnel itself: `cloudflared` connects from the loopback address carrying Cloudflare's `CF-Connecting-IP`, and the edge trusts that hop and reads the header on the tunnel listener alone. The public `:80`/`:443` listeners keep only the operator's own ranges, so a local process cannot set forwarding headers on public traffic. List only proxies in front of the tunnel path itself, if any — for example `NOITE_TRUSTED_PROXIES=cloudflare` when the same install also serves direct traffic through Cloudflare's proxy. A loopback sidecar pointed at the tunnel port, such as `tailscale serve`, inherits that trust: its `X-Forwarded-For` arrives from loopback, so the edge counts the sidecar's client address as the visitor. That is what you want for tailnet traffic, but anything else able to reach the loopback port can claim any visitor address there, so keep the tunnel listener reachable only from the host itself.
+With `NOITE_INGRESS=tunnel` (Cloudflare Tunnel), no entry is needed for the tunnel itself: `cloudflared` connects from the loopback address carrying Cloudflare's `CF-Connecting-IP`, and the edge trusts that hop and reads the header on the tunnel listener alone. The public `:80`/`:443` listeners keep only the operator's own ranges, so a local process cannot set forwarding headers on public traffic. That variable applies to the public `:80`/`:443` listeners only — for example `NOITE_TRUSTED_PROXIES=cloudflare` when the same install also serves direct traffic through Cloudflare's proxy. The tunnel listener carries its own static loopback trust and never reads this variable. A loopback sidecar pointed at the tunnel port, such as `tailscale serve`, inherits that trust: its `X-Forwarded-For` arrives from loopback, so the edge counts the sidecar's client address as the visitor. That is what you want for tailnet traffic, but anything else able to reach the loopback port can claim any visitor address there, so keep the tunnel listener reachable only from the host itself.
 
 With `CADDY_AUTO_HTTPS=off` on a real domain (Coolify, Railway) and no `NOITE_TRUSTED_PROXIES`, Noite turns per-visitor limits off rather than count every visitor as one. Per-app ceilings still apply, and the runner logs a warning at startup. Where the edge does count per visitor, a request whose resolved address is still loopback or private (an unlisted proxy Caddy could not see past) skips the per-visitor bucket instead of sharing one: the platform-wide ceilings and the login-request cap still bound it, but one unresolved address can no longer throttle the whole install as a single visitor.
 
@@ -67,11 +67,17 @@ Custom domains on apps work the same way: proxy them through Cloudflare in the a
 
 ## Cloudflare Tunnel
 
-`NOITE_INGRESS=tunnel` serves the install through a Cloudflare Tunnel instead of ports 80/443: the runner supervises `cloudflared` (shipped in the image), which dials Cloudflare outbound and forwards visitor traffic to the loopback edge at `127.0.0.1:8091`. No inbound ports are required at the origin — unpublish 80/443 and Cloudflare terminates TLS in front.
+`NOITE_INGRESS=tunnel` serves the install through a Cloudflare Tunnel instead of ports 80/443: the runner supervises `cloudflared` (shipped in the image), which dials Cloudflare outbound and forwards visitor traffic to the loopback edge at `127.0.0.1:8091`. No inbound ports are required at the origin — unpublish 80/443 and Cloudflare terminates TLS in front. With ports unpublished, set `HTTPS_PORT=443` (and `GIT_PUBLIC_BASE`) so the runner advertises public `https://` origins without a dev port.
+
+```yaml
+services:
+  noite:
+    ports: !reset []
+```
 
 Set exactly one credential shape (minted in your own Cloudflare account; the runner never provisions tunnels):
 
-- Token mode: `NOITE_TUNNEL_TOKEN_FILE` pointing at a file holding the token. Hostnames attach in the Cloudflare dashboard and land on the loopback edge.
-- Credentials-file mode: `NOITE_TUNNEL_ID` plus `NOITE_TUNNEL_CREDENTIALS_FILE`. The runner writes the ingress file pinning every hostname to the loopback edge.
+- Credentials-file mode (preferred): `NOITE_TUNNEL_ID` plus `NOITE_TUNNEL_CREDENTIALS_FILE`. The runner writes the ingress file pinning every hostname to the loopback edge.
+- Token mode: `NOITE_TUNNEL_TOKEN_FILE` pointing at a file holding the token. Hostnames attach in the Cloudflare dashboard, which the runner cannot audit: point every public hostname at the service URL `http://127.0.0.1:8091`, and nothing else. Never target the runner itself (`:8080`, which believes loopback peer headers and would let visitors forge their client address past the edge's rate limits), Caddy's admin (`:2019`), the Docker socket, or RustFS.
 
-Point DNS at the tunnel: `CNAME` records for `app`, `api`, `git` and `*` to `<tunnel-id>.cfargotunnel.com`. Full variable list: [Tunnel](/reference/environment-variables#tunnel).
+Point DNS at the tunnel: `CNAME` records for `app`, `api`, `git` and `*` to `<tunnel-id>.cfargotunnel.com`. Never migrate the tunnel to remote management in the dashboard, and never add private-network or WARP routes to it: both would expose the container's loopback beyond the edge. Full variable list: [Tunnel](/reference/environment-variables#tunnel).

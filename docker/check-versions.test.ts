@@ -386,6 +386,7 @@ describe("onlineProbes", () => {
     expect(kinds).toContain("image");
     expect(kinds).toContain("shasums");
     expect(kinds).toContain("npm-integrity");
+    expect(kinds).toContain("github-asset");
 
     // A shared base image is resolved once, not once per stage.
     const slim = probes.filter(
@@ -582,6 +583,35 @@ describe("online comparators", () => {
       verifyFetchedPin(probe, `${"d".repeat(64)}  node-v1-linux-x64.tar.xz\n`)
     ).toContain("lists node-v1-linux-x64.tar.xz as");
     expect(verifyFetchedPin(probe, "")).toContain("as nothing");
+  });
+
+  test("a cloudflared release asset digest must match the pin", () => {
+    const probe = {
+      asset: "cloudflared-linux-amd64",
+      digest: "a".repeat(64),
+      kind: "github-asset" as const,
+      name: "cloudflared",
+      url: "https://api.github.com/repos/cloudflare/cloudflared/releases/tags/2026.12.0",
+    };
+
+    const matching = JSON.stringify({
+      assets: [
+        { digest: `sha256:${"a".repeat(64)}`, name: "cloudflared-linux-amd64" },
+        { digest: "sha256:other", name: "cloudflared-linux-arm64" },
+      ],
+    });
+
+    const mismatched = JSON.stringify({
+      assets: [{ digest: "sha256:deadbeef", name: "cloudflared-linux-amd64" }],
+    });
+
+    expect(verifyFetchedPin(probe, matching)).toBeUndefined();
+    expect(verifyFetchedPin(probe, mismatched)).toContain(
+      "lists cloudflared-linux-amd64 as sha256:deadbeef"
+    );
+    expect(verifyFetchedPin(probe, JSON.stringify({ assets: [] }))).toContain(
+      "as nothing"
+    );
   });
 
   test("npm integrity must convert to the pinned sha512", () => {

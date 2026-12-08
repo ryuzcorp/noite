@@ -43,16 +43,16 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
 | `NOITE_INGRESS` | unset = direct | `tunnel` serves the install through a Cloudflare Tunnel instead of ports 80/443; anything else unrecognised refuses the boot | runner-owned |
-| `NOITE_TUNNEL_TOKEN_FILE` | _(empty)_ | Path to a file holding a tunnel token (token mode). Exclusive with `NOITE_TUNNEL_ID` + `NOITE_TUNNEL_CREDENTIALS_FILE` | runner-owned |
+| `NOITE_TUNNEL_TOKEN_FILE` | _(empty)_ | Path to a file holding a tunnel token (token mode). Exclusive with `NOITE_TUNNEL_ID` + `NOITE_TUNNEL_CREDENTIALS_FILE`. Prefer credentials-file mode: in token mode the service URLs live in the Cloudflare dashboard, which the runner cannot audit — every public hostname must point at `http://127.0.0.1:8091`, never at the runner (`:8080`, which trusts loopback peer headers), Caddy's admin (`:2019`), the Docker socket or RustFS | runner-owned |
 | `NOITE_TUNNEL_ID` | _(empty)_ | Tunnel id (credentials-file mode; needs `NOITE_TUNNEL_CREDENTIALS_FILE`) | runner-owned |
 | `NOITE_TUNNEL_CREDENTIALS_FILE` | _(empty)_ | Path to the tunnel credentials file minted with `cloudflared tunnel create` | runner-owned |
 | `NOITE_TUNNEL_BIN` | `cloudflared` | Tunnel client binary (the image ships it at `/usr/local/bin/cloudflared`) | runner-owned |
 | `NOITE_TUNNEL_CONFIG_DIR` | `/data/run/cloudflared` | Where the runner writes the generated ingress file | runner-owned |
-| `NOITE_TUNNEL_METRICS` | _(empty)_ | Loopback `ip:port` for `cloudflared --metrics`; unset = off | runner-owned |
+| `NOITE_TUNNEL_METRICS` | `127.0.0.1:0` | Loopback `ip:port` always passed to `cloudflared --metrics`; must stay loopback and outside `NOITE_FLEET_PORTS` | runner-owned |
 | `NOITE_TUNNEL_EDGE_UPSTREAM` | `127.0.0.1:8091` | Loopback edge the tunnel forwards to (and Caddy binds); must stay loopback | runner-owned (Caddy) |
-| `NOITE_TUNNEL_PUBLIC_API` | `tailscale-only` | How much runner API the public tunnel may carry; unknown values refuse the boot | runner-owned |
+| `NOITE_TUNNEL_PUBLIC_API` | `tailscale-only` | `tailscale-only` 404s the `api`/`git` routes on the tunnel listener (`/v2`, MCP and Git stay off the public tunnel); `grants` serves the same table as direct mode. Unknown values refuse the boot | runner-owned |
 
-Enabled-but-uncredentialed refuses the boot. The forward target comes only from the generated ingress file (credentials-file mode) or the tunnel's remote config (token mode). See [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel).
+Enabled-but-uncredentialed refuses the boot. Either credential file must be mode `0600` owned by root, or live under `/data` (which the runner hardens); anything group- or other-readable refuses the boot, since tenant builds share the filesystem. The forward target comes only from the generated ingress file (credentials-file mode) or the tunnel's remote config (token mode). Never migrate the tunnel to remote management in the dashboard, and never add private-network or WARP routes to it: both would expose the container's loopback beyond the edge. See [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel).
 
 ## Auth
 

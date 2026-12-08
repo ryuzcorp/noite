@@ -1509,6 +1509,12 @@ pub struct Config {
     /// even when the tunnel is off (a typo'd value must fail loudly, never
     /// arm a wider bind on a later enable).
     pub tunnel_edge_bind: String,
+    /// How much runner API the public tunnel may carry, from
+    /// `NOITE_TUNNEL_PUBLIC_API` (`tailscale-only` default, `grants`).
+    /// Rendered into the tunnel listener only: `tailscale-only` 404s the
+    /// `api`/`git` routes there, `grants` serves the same table as direct
+    /// mode (every route still enforces its own grant).
+    pub tunnel_public_api: crate::host::tunnel::PublicApiMode,
     /// Edge rate limits, request bounds and trusted proxies.
     pub edge: EdgeLimits,
     /// Operator config for Noite's Void platform proxy: email relay and AI
@@ -1690,6 +1696,20 @@ impl Config {
                 env_problems.push(e);
                 crate::host::tunnel::TUNNEL_EDGE_BIND.to_string()
             }
+        };
+        // Unknown values refuse the boot (fail closed); the default keeps
+        // the API off the public tunnel. `TunnelConfig::from_map` parses
+        // the same var for the child, so the two cannot disagree.
+        let tunnel_public_api = match std::env::var("NOITE_TUNNEL_PUBLIC_API") {
+            Err(_) => crate::host::tunnel::PublicApiMode::TailscaleOnly,
+            Ok(raw) if raw.trim().is_empty() => crate::host::tunnel::PublicApiMode::TailscaleOnly,
+            Ok(raw) => match crate::host::tunnel::PublicApiMode::parse(&raw) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    env_problems.push(e);
+                    crate::host::tunnel::PublicApiMode::TailscaleOnly
+                }
+            },
         };
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
@@ -1962,6 +1982,7 @@ impl Config {
             better_auth_url: env::var("BETTER_AUTH_URL").unwrap_or_default(),
             tunnel_ingress,
             tunnel_edge_bind,
+            tunnel_public_api,
             edge: EdgeLimits::from_env(&mut env_problems)?,
             void_proxy: VoidProxyConfig::from_env(&mut env_problems),
             void_sandbox_max_concurrent: env_num(
@@ -2551,6 +2572,7 @@ pub(crate) fn config_for_tests() -> Config {
         better_auth_url: "".into(),
         tunnel_ingress: false,
         tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
+        tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
         edge: EdgeLimits::default(),
         void_proxy: VoidProxyConfig::default(),
         void_sandbox_max_concurrent: 4,

@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use super::tunnel::parse_edge_bind;
+use super::tunnel::{parse_edge_bind, PublicApiMode};
 use crate::config::{is_localhost_domain, Config};
 use crate::host::env_gate;
 
@@ -275,7 +275,7 @@ fn proxy_block(upstream: &str, extra: &[&str]) -> Vec<String> {
 /// runner-owned auth path, then the wake/gate hops, then the request
 /// mutations, then the proxy. `handle` blocks are mutually exclusive, so at
 /// most one answers.
-fn route_block(cfg: &Config) -> Vec<String> {
+fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
     let mut out = vec![
         "route {".into(),
         format!("\t{SERVER_HEADER}"),
@@ -286,6 +286,14 @@ fn route_block(cfg: &Config) -> Vec<String> {
         "\t\trespond 404".into(),
         "\t}".into(),
     ];
+    // Tailscale-only tunnel: the `api`/`git` routes never serve through the
+    // public tunnel (the runner API, MCP and Git stay on Tailscale or
+    // direct). `grants` mode renders the same table as direct mode.
+    if tunnel_api_guard {
+        out.push("\thandle @tunnel_noapi {".into());
+        out.push("\t\trespond 404".into());
+        out.push("\t}".into());
+    }
     out.extend([
         "\thandle @auth {".into(),
         "\t\trewrite * /v1/edge/env-auth".into(),
@@ -384,7 +392,13 @@ fn access_log_block(cfg: &Config) -> Vec<String> {
 /// matches the host part of a site address against the request Host, so only
 /// `bind` (never the address text) chooses the interface — a loopback-only
 /// site needs a wildcard address plus an explicit bind.
-fn serving_site(addr: &str, tls: bool, bind: Option<&str>, cfg: &Config) -> Vec<String> {
+fn serving_site(
+    addr: &str,
+    tls: bool,
+    bind: Option<&str>,
+    cfg: &Config,
+    tunnel_api_guard: bool,
+) -> Vec<String> {
     let mut out = vec![format!("{addr} {{")];
     if let Some(bind) = bind {
         out.push(format!("\tbind {bind}"));
@@ -403,7 +417,15 @@ fn serving_site(addr: &str, tls: bool, bind: Option<&str>, cfg: &Config) -> Vec<
         out.push(format!("\t{line}"));
     }
     out.extend(matchers().iter().map(|l| format!("\t{l}")));
-    for line in route_block(cfg) {
+    if tunnel_api_guard {
+        out.push("@tunnel_noapi {".into());
+        out.push(
+            "\texpression {http.vars.edge_route} == 'api' || {http.vars.edge_route} == 'git'"
+                .into(),
+        );
+        out.push("}".into());
+    }
+    for line in route_block(cfg, tunnel_api_guard) {
         out.push(format!("\t{line}"));
     }
     for line in errors_block() {
@@ -499,12 +521,12 @@ fn static_caddyfile(cfg: &Config) -> String {
     lines.push(String::new());
     if local {
         // Plain HTTP only; no :443 listener at all.
-        lines.extend(serving_site(":80", false, None, cfg));
+        lines.extend(serving_site(":80", false, None, cfg, false));
     } else if edge_tls {
         // Behind a terminating proxy: plaintext :80 plus TLS on :443.
-        lines.extend(serving_site(":80", false, None, cfg));
+        lines.extend(serving_site(":80", false, None, cfg, false));
         lines.push(String::new());
-        lines.extend(serving_site(":443", true, None, cfg));
+        lines.extend(serving_site(":443", true, None, cfg, false));
     } else {
         // Direct TLS: :80 redirects (ACME challenges are answered by
         // Caddy itself before the handler chain), :443 serves.
@@ -525,25 +547,33 @@ fn static_caddyfile(cfg: &Config) -> String {
         lines.push(format!("\tredir {target} 308"));
         lines.push("}".into());
         lines.push(String::new());
-        lines.extend(serving_site(":443", true, None, cfg));
+        lines.extend(serving_site(":443", true, None, cfg, false));
     }
     // Loopback-only edge for the Cloudflare Tunnel (and any loopback-bound
     // sidecar such as `tailscale serve`): plain HTTP — the tunnel or tailnet
-    // terminates visitor TLS — serving the same route table as the public
-    // sites. The site address is a wildcard port because Caddy matches the
-    // address host against the request Host (`cloudflared` forwards the
-    // public hostname); `bind` pins the interface, which the address text
-    // alone never does. Always present; `cloudflared --url` points here,
-    // raw runner/RustFS/SSH sockets are never tunnel targets (see
-    // `host::tunnel::ingress_yaml`), and no inbound port is required.
+    // terminates visitor TLS. The site address is a wildcard port because
+    // Caddy matches the address host against the request Host (`cloudflared`
+    // forwards the public hostname in credentials-file mode, or the
+    // dashboard-configured hostname in token mode); `bind` pins the
+    // interface, which the address text alone never does. The forward target
+    // is the ingress file / remote config (see `host::tunnel`), and no
+    // inbound port is required. With `tailscale-only` (the default) the
+    // `api`/`git` routes answer 404 here, so the runner API, MCP and Git
+    // stay off the public tunnel; `grants` serves the same table as the
+    // public sites.
     let edge = parse_edge_bind(Some(&cfg.tunnel_edge_bind))
         .expect("Config::tunnel_edge_bind is validated at boot");
+    // The guard is a property of the public tunnel, not the loopback sidecar
+    // path: with the tunnel off the listener is not publicly reachable.
+    let tunnel_api_guard =
+        cfg.tunnel_ingress && matches!(cfg.tunnel_public_api, PublicApiMode::TailscaleOnly);
     lines.push(String::new());
     lines.extend(serving_site(
         &format!("http://:{}", edge.port),
         false,
         Some(&edge.host),
         cfg,
+        tunnel_api_guard,
     ));
     lines.join("\n")
 }
@@ -881,6 +911,53 @@ mod tests {
         );
         // Two static lists: one per listener scope, not one per source.
         assert_eq!(out.matches("trusted_proxies static").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn tunnel_site_hides_api_and_git_unless_grants() {
+        // `tailscale-only` (the default) 404s the `api`/`git` edge routes
+        // on the tunnel listener only: the public sites keep serving them
+        // (still behind their own grants), and `grants` mode renders the
+        // same table as direct mode so a prod that sets it keeps working.
+        let mut cfg = prod_config();
+        cfg.tunnel_ingress = true;
+        let out = static_caddyfile(&cfg);
+        let tunnel_at = out.find("http://:").expect("tunnel site:\n{out}");
+        let (public, tunnel) = out.split_at(tunnel_at);
+        for fragment in [
+            "@tunnel_noapi {",
+            "{http.vars.edge_route} == 'api' || {http.vars.edge_route} == 'git'",
+            "\thandle @tunnel_noapi {",
+        ] {
+            assert!(tunnel.contains(fragment), "{fragment} missing:\n{out}");
+            assert!(
+                !public.contains(fragment),
+                "{fragment} leaked to public:\n{out}"
+            );
+        }
+        // The guard answers 404 immediately after the @deny branch.
+        let deny_at = tunnel.find("\thandle @deny {").expect("deny:\n{out}");
+        let guard_at = tunnel
+            .find("\thandle @tunnel_noapi {")
+            .expect("guard:\n{out}");
+        assert!(guard_at > deny_at, "guard must follow deny:\n{out}");
+
+        cfg.tunnel_public_api = PublicApiMode::GrantsViaTunnel;
+        let out = static_caddyfile(&cfg);
+        assert!(
+            !out.contains("@tunnel_noapi"),
+            "grants mode must not guard:\n{out}"
+        );
+    }
+
+    #[test]
+    fn tunnel_site_without_ingress_serves_the_full_table() {
+        // The guard is a property of the public tunnel: with the tunnel
+        // off the loopback listener is not publicly reachable, so the
+        // loopback sidecar path keeps the full table.
+        let cfg = prod_config();
+        let out = static_caddyfile(&cfg);
+        assert!(!out.contains("@tunnel_noapi"), "{out}");
     }
 
     #[test]
