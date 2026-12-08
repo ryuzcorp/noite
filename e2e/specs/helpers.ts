@@ -429,7 +429,7 @@ export const pushAppDir = (
   }
 };
 
-/** Push the sample app (apps/noite/test) to the e2e slug. */
+/** Push the sample app (e2e/test) to the e2e slug. */
 export const pushSampleApp = (grant: string): string =>
   pushAppDir(grant, new URL("../test", import.meta.url), E2E_SLUG);
 

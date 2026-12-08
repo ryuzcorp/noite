@@ -39,5 +39,4 @@ runner's `/v2` API with the pairing grant in the `Authorization` header.
 ## Checks
 
 `bun run check` (typecheck, oxlint, oxfmt, tests) and `bun run build`.
-Needs the workspace install at the repo root first (sibling `apps/noite`
-owns `bun.lock`-adjacent tooling via root `bun install`).
+Needs the workspace install at the repo root first (run root `bun install`).

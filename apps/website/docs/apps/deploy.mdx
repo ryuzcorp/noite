@@ -7,7 +7,7 @@ description: Create an app and ship it — push over Git, deploy from CI, and wh
 
 Create the app in the paired dashboard (or `POST /v2/projects` with a grant): give it a name and slug. Creating the app provisions its `git` remote; deploys follow each push. Pushing to a slug that does not exist yet is a plain 404 — nothing is created by pushing. The start modes and import limits are on [Create an app](/apps/create).
 
-Slug rules: 1–48 chars, lowercase letters/digits/hyphens, starting and ending with a letter or digit. `_control` is always reserved, as is any slug that would collide with a platform host (`api`, `git`, and the control subdomain when the install sets one).
+Slug rules: 1–48 chars, lowercase letters/digits/hyphens, starting and ending with a letter or digit. `_control` is always reserved, as is any slug that would collide with a platform host (`api`, `git`).
 
 ## Push with git
 

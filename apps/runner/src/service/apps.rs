@@ -558,7 +558,7 @@ pub enum Deletion {
 
 /// How long a delete call waits for the row to be gone before answering
 /// [`Deletion::InProgress`]: under the control plane's 5 s bound on every
-/// runner call (`apps/noite/src/lib/runner.ts`), so a delete that has to wait
+/// runner call, so a delete that has to wait
 /// out an in-flight deploy never surfaces as a timeout.
 const DELETE_ANSWER_WITHIN: Duration = Duration::from_secs(3);
 

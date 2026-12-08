@@ -11,7 +11,7 @@ import {
   waitForDeploy,
 } from "./helpers";
 
-// Tenant storage, headless: the sample app (apps/noite/test) binds R2
+// Tenant storage, headless: the sample app (e2e/test) binds R2
 // `uploads`, the `Counter` Durable Object and D1 `demo`, so this spec pins
 // the runner's storage endpoints against a real Worker — the runner's
 // listing/upload/delete go through `cello r2`, the D1 reads/writes through

@@ -20,7 +20,7 @@
 
 /* The night: the landing's hero and final call to action set
    `data-theme="noite"` and stay dark in either mode. Deep-ocean night; teal
-   and ocean green from the control UI's palette (apps/noite/src/app.css). */
+   and ocean green carried over from the retired control UI palette. */
 [data-theme="noite"] {
   color-scheme: dark;
   --color-base-100: oklch(15% 0.018 205);
@@ -33,7 +33,7 @@
 }
 
 /* Blume pairs every accent with white text; on the pale-aqua dark accent that
-   is unreadable, so dark mode takes the control UI's deep-teal
+   is unreadable, so dark mode takes the deep-teal
    primary-content instead (white on the light-mode teal is fine). */
 :root[data-theme="dark"] {
   --blume-accent-foreground: oklch(27% 0.046 192.524);

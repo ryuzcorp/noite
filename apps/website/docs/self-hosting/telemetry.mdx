@@ -23,7 +23,7 @@ One event per install per day, `instance_heartbeat`, built by the runner from it
 | `apps_sleeping` | `1` | Apps asleep ([Limits](/reference/limits)) |
 | `deploys_24h` | `7` | Deploy rows created in the last 24 hours |
 | `deploys_failed_24h` | `1` | Of those, did not land: failed, stopped (`cancelled`) or timed out (`stalled`) |
-| `users` | `2-5` | Bucket of the principal count: `1`, `2-5`, `6-20`, `21+`, or `unknown` when the count cannot be reached (currently always `unknown`: the retired control worker no longer answers it) |
+| `users` | `2-5` | Bucket of enabled runner principals (operator, CI and agent identities): `1`, `2-5`, `6-20`, `21+` |
 | `install_age_days` | `12` | Whole days since the install was first created |
 | `uptime_hours` | `813` | Whole hours since the runner started |
 

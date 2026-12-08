@@ -27,7 +27,6 @@ Every app is its own Cello fleet on one host, each in its own cgroup with its ow
 | --- | --- | --- |
 | `RUNNER_FLEET_MEMORY_MB` | `512` | Per-fleet `memory.max` in MiB (own cgroup per fleet, plus `pids.max`); overridable per app in Settings → Limits → Fleet memory (applies on next spawn) |
 | `RUNNER_FLEET_MAX_RSS_MB` | `0` | Shed threshold in MiB; over it, fleets refuse cells with `503` + `Retry-After` instead of OOM-ing |
-| `RUNNER_CONTROL_MEMORY_MB` | 1/4 of detected memory, clamped `256`–`1024` | Fleet #0's cap; its own cgroup leaf (and `CELLO_MEMORY_SCOPE=self`) where available, else the container-wide shed threshold |
 | `RUNNER_FLEET_LOCAL_CACHE_MB` | 1/16 of detected memory, clamped `64`–`512` | Per-fleet Cello hibernated-DB cache (`CELLO_LOCAL_CACHE_MAX_BYTES`); Cello's own default is 2 GiB per node |
 | `RUNNER_FLEET_SPAWN_BATCH` | `1` on ≤ 2 cores, else `2` | Cold fleets started per reconcile pass; restarts are never batched |
 | `RUNNER_BUILD_CONCURRENCY` | `1` on ≤ 2 cores, else `2` | Concurrent tenant deploys (one slot covers install, build, release and `cello deploy`) |

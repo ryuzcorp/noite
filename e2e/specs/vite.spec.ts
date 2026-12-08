@@ -23,7 +23,7 @@ test.afterAll(async ({ request }) => {
   }
 });
 
-// A Vite app with @cloudflare/vite-plugin (apps/noite/test/vite), a pnpm
+// A Vite app with @cloudflare/vite-plugin (e2e/test/vite), a pnpm
 // project with no pin: the runner builds it with pnpm and deploys the build output through Wrangler's deploy redirect,
 // not the source wrangler.jsonc. The Worker's `?raw` import only resolves in
 // the built bundle, so serving it proves which one shipped.
