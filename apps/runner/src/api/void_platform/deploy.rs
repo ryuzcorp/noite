@@ -1201,4 +1201,154 @@ mod tests {
         assert!(module_name_error("worker.js").is_none());
         assert!(module_name_error("sub/worker.mjs").is_none());
     }
+
+    async fn void_test_state() -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
+            .execute(&pool)
+            .await
+            .expect("base schema");
+        super::super::schema::apply_schema(&pool)
+            .await
+            .expect("void schema");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = std::env::temp_dir()
+            .join(format!("void-deploy-test-{}", crate::models::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
+        AppState {
+            pool,
+            config: std::sync::Arc::new(cfg),
+            procs: crate::host::supervisor::new_procs(),
+            logs: crate::host::logs::new_state(),
+            deploying: crate::host::deploy::new_deploying(),
+            log_notify,
+            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            tip_tx,
+            ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::host::isolation::IsolationStatus::default(),
+            )),
+            state_sync: crate::host::state::StateSync::new(),
+            dns: std::sync::Arc::new(crate::dns::FakeResolver::default()),
+            bucket_ok: std::sync::Arc::new(tokio::sync::RwLock::new((
+                true,
+                String::new(),
+                std::time::Instant::now(),
+            ))),
+            started_at: chrono::Utc::now(),
+            source_maps: Default::default(),
+        }
+    }
+
+    /// The wrapper name is reserved at the router: an entry or module
+    /// naming `__noite_edge.js` fails the deploy instead of replacing the
+    /// generated dispatch. Driven through the real middleware + handler so
+    /// the refusal is proven on the wire, not just in a helper.
+    #[tokio::test]
+    async fn wrapper_name_reserved_on_the_wire() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use base64::Engine as _;
+        use tower::ServiceExt;
+        let state = void_test_state().await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app_1', 'void-one', 't', 'void-one', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+        sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES ('app_1', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("void project row");
+        sqlx::query("INSERT OR IGNORE INTO principal (id, created_at) VALUES ('deployer', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (_, bearer) = crate::authority::create_grant(
+            &state.pool,
+            &crate::authority::NewGrant {
+                principal_id: "deployer".to_string(),
+                label: "test".to_string(),
+                scopes: vec![crate::authority::Scope::ProjectDeploy],
+                resource: crate::authority::Resource::Project {
+                    project_id: "app_1".to_string(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        let app = super::super::public_router()
+            .merge(super::super::router(&state))
+            .with_state(state.clone());
+        let post = |payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/projects/app_1/deploy")
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .header("x-noite-client-ip", "10.9.0.7")
+                .body(Body::from(payload.to_string()))
+                .expect("request")
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode("export default {}");
+        let rules = serde_json::json!([{"pattern": "/*", "headers": [["x-a", "b"]]}]);
+        // Entry naming the wrapper: reserved.
+        let res = app
+            .clone()
+            .oneshot(post(serde_json::json!({
+                "manifest": {"version": 7, "workerMain": "__noite_edge.js", "headerRules": rules},
+                "workerFiles": {"__noite_edge.js": b64},
+            })))
+            .await
+            .expect("oneshot");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(
+            body.get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default()
+                .contains("reserved"),
+            "{body}"
+        );
+        // Module colliding with the wrapper: refused too.
+        let app2 = super::super::public_router()
+            .merge(super::super::router(&state))
+            .with_state(state.clone());
+        let res = app2
+            .oneshot(post(serde_json::json!({
+                "manifest": {"version": 7, "workerMain": "index.js", "headerRules": rules},
+                "workerFiles": {"index.js": b64, "__noite_edge.js": b64},
+            })))
+            .await
+            .expect("oneshot");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(
+            body.get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default()
+                .contains("collides"),
+            "{body}"
+        );
+    }
 }
