@@ -69,6 +69,12 @@ const PROJECT_TOKEN_SCOPES: [Scope; 4] = [
 /// A browser-login request lives this long: the approval page polls inside
 /// it, and status, approve, and token all refuse older rows (B5).
 const LOGIN_REQUEST_TTL_SECS: i64 = 600;
+/// A one-click consent decision only covers a fresh request: the operator
+/// just ran `void login` on this computer. Older than this, the request is
+/// a replayed link or an abandoned attempt, not fresh intent — and consent
+/// without a requester binding must not bless it. The CLI polls every 1.5 s,
+/// so this never trips a live flow.
+const DECISION_MAX_AGE_SECS: i64 = 300;
 /// A login grant never outlives the install default, no matter how
 /// long-lived the approving grant is (B3).
 const LOGIN_GRANT_TTL_DAYS: i64 = 30;
@@ -515,6 +521,14 @@ pub async fn login_page_handler(
         enc(&redirect),
         enc(&challenge),
     );
+    // Where this login returns the code: the CLI's loopback callback, shown
+    // so the operator can tell a local login from a link someone sent them.
+    // The redirect already passed localhost validation above.
+    let callback_host = redirect
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .unwrap_or("localhost");
+    let created_ms = chrono::Utc::now().timestamp_millis();
     let human_block = match browser_session(&state, &headers).await {
         Some((principal_id, display)) => {
             let preview = consent_preview(&state.pool, &principal_id).await;
@@ -572,8 +586,10 @@ pub async fn login_page_handler(
         r#"<!doctype html><meta charset="utf-8"><title>Sign in to Noite</title>
 <h1>Sign in to Noite</h1>
 <p>A terminal asked to connect the <code>void</code> CLI as this install's operator.</p>
+<p><strong>Approve only if you just ran <code>void login</code> on this computer — never for a link someone sent you.</strong></p>
+<p>Request <code>{request_id}</code> · created <span id="age">just now</span> · returns the code to <code>{callback}</code> on this computer.</p>
 {human_block}
-<p>Request <code>{request_id}</code>. Approve it on the runner host with an already-paired grant:</p>
+<p>Approve it on the runner host with an already-paired grant:</p>
 <pre>curl -s -X POST "{origin}/auth/cli/approve" -H "Authorization: Bearer &lt;paired-grant&gt;" -H 'Content-Type: application/json' -d '{{"request_id":"{request_id}"}}'</pre>
 <p>Or reserve the approval on the runner host (<code>noite-runner admin approve create --principal &lt;you&gt; --scope project:read --scope project:deploy --scope project:preview --scope project:replay --scope project:data:read --scope project:data:write --instance --challenge "{challenge}"</code>), then redeem the printed <code>ap_…</code> code:</p>
 <pre>curl -s -X POST "{origin}/auth/cli/approve" -H 'Content-Type: application/json' -d '{{"request_id":"{request_id}","approval_code":"ap_…"}}'</pre>
@@ -581,7 +597,13 @@ pub async fn login_page_handler(
 <p id="status">Waiting for approval…</p>
 <script>
 const id = {request_json};
+const born = {created_ms};
+const age = () => {{
+  const s = Math.max(0, Math.floor((Date.now() - born) / 1000));
+  document.getElementById("age").textContent = s < 5 ? "just now" : (s < 60 ? s + "s ago" : Math.floor(s / 60) + "m ago");
+}};
 const poll = async () => {{
+  age();
   const res = await fetch("./cli/status?request_id=" + encodeURIComponent(id));
   if (!res.ok) {{
     document.getElementById("status").textContent = "This request is no longer pending (denied or expired).";
@@ -601,10 +623,12 @@ poll();
 </script>"#,
         human_block = human_block,
         request_id = html_escape(&request_id),
+        callback = html_escape(&format!("http://{callback_host}")),
         origin = html_escape(&origin),
         challenge = html_escape(&challenge),
         request_json = json_for_script(&serde_json::Value::String(request_id.clone())),
         redirect_json = json_for_script(&serde_json::Value::String(redirect.clone())),
+        created_ms = created_ms,
     );
     (
         StatusCode::OK,
@@ -1034,14 +1058,14 @@ pub async fn login_decision_handler(
             "authority unavailable".into(),
         );
     }
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT code_challenge, expires_at FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT code_challenge, expires_at, created_at FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
     )
     .bind(&request_id)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
-    let Some((_challenge, row_expires)) = row else {
+    let Some((_challenge, row_expires, row_created)) = row else {
         return err(
             StatusCode::NOT_FOUND,
             "invalid_grant",
@@ -1049,6 +1073,25 @@ pub async fn login_decision_handler(
         );
     };
     if row_expires <= now_iso() {
+        let _ = sqlx::query("DELETE FROM void_login WHERE request_id = ?")
+            .bind(&request_id)
+            .execute(&state.pool)
+            .await;
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "login request expired".into(),
+        );
+    }
+    // Freshness bound for the human path (see `DECISION_MAX_AGE_SECS`): a
+    // stale request is refused like an expired one and deleted, so a
+    // replayed link can never be blessed late. Unparseable timestamps fail
+    // closed.
+    let fresh = row_created
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .map(|t| chrono::Utc::now().signed_duration_since(t).num_seconds() <= DECISION_MAX_AGE_SECS)
+        .unwrap_or(false);
+    if !fresh {
         let _ = sqlx::query("DELETE FROM void_login WHERE request_id = ?")
             .bind(&request_id)
             .execute(&state.pool)
@@ -2393,6 +2436,70 @@ mod tests {
                 format!("/auth/cli/status?request_id={request_id}"),
                 None,
                 Some("10.240.3.4"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// The approval page binds the request to its origin: a phishing warning,
+    /// the request's age, and the loopback callback it returns the code to.
+    #[tokio::test]
+    async fn login_page_shows_requester_binding() {
+        let state = void_test_state().await;
+        let cookie = mint_session(&state, "op").await;
+        let (_, _, _, _, page) = open_login_as(&state, "10.240.3.6", Some(&cookie)).await;
+        assert!(
+            page.contains("Approve only if you just ran"),
+            "phishing warning"
+        );
+        assert!(
+            page.contains("never for a link someone sent you"),
+            "warning"
+        );
+        assert!(
+            page.contains("created <span id=\"age\">just now</span>"),
+            "age"
+        );
+        // The test callback parks on loopback port 9: the page names it, so
+        // the operator can tell a local login from a relayed link.
+        assert!(page.contains("http://localhost:9"), "callback host");
+    }
+
+    /// One-click consent refuses requests older than five minutes: a stale
+    /// request is a replayed link or an abandoned attempt, not fresh intent.
+    /// Refused like an expiry and deleted, so the status poll fails fast.
+    #[tokio::test]
+    async fn session_consent_refuses_stale_request() {
+        let state = void_test_state().await;
+        let cookie = mint_session(&state, "op").await;
+        let origin = state.config.public_api_origin();
+        let (request_id, _, _, _, _) = open_login_as(&state, "10.240.3.7", Some(&cookie)).await;
+        let stale = (chrono::Utc::now() - chrono::Duration::seconds(360))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE void_login SET created_at = ? WHERE request_id = ?")
+            .bind(&stale)
+            .bind(&request_id)
+            .execute(&state.pool)
+            .await
+            .expect("backdate");
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post_form(
+                "/auth/login/decision",
+                Some(&cookie),
+                Some(&origin),
+                format!("request_id={request_id}&decision=allow"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                Some("10.240.3.7"),
             ),
         )
         .await;
