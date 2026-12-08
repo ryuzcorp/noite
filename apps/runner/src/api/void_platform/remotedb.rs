@@ -518,6 +518,12 @@ pub async fn status_handler(
                 .collect::<Vec<_>>() })),
         )
             .into_response(),
+        // A never-opened database cell (or an app with no deployed source
+        // yet) has nothing applied: the empty set, not an error. Every
+        // other failure still surfaces through the mapped error below.
+        Err(crate::api_error::ApiError::NotFound(_)) => {
+            (StatusCode::OK, Json(json!({"applied": []}))).into_response()
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -624,7 +630,9 @@ enum MigrationBatch {
     /// nothing. The tracking insert is plain for single-statement and
     /// breakpoint-framed files (already-applied names are filtered before
     /// this point, so a conflict is a real error) and `OR IGNORE` for
-    /// legacy files (the worker's choice for the unsplit path).
+    /// legacy files — both the split top-level statements below and the
+    /// whole unsplit file (the worker's choice for the unsplit fallback
+    /// path, extended to the split replay of the same legacy bodies).
     Atomic(Vec<String>),
     /// Whole-file body the splitter cannot divide (a trigger body hides
     /// inner semicolons, so the batch path's single-statement prepare

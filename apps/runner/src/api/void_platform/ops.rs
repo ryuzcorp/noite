@@ -22,11 +22,7 @@ use crate::{
     AppState,
 };
 
-use super::{
-    err,
-    projects::{app_or_404, check},
-    schema::apply_schema,
-};
+use super::{err, projects::app_scoped, schema::apply_schema};
 
 fn status_word(status: TargetDeployStatus) -> &'static str {
     match status {
@@ -75,13 +71,10 @@ pub async fn list_deployments_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectRead, &app.id) {
-        return res;
-    }
     let target: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT id, serving_deployment_id FROM deployment_target WHERE app_id = ? AND source_ref = 'production'",
     )
@@ -106,12 +99,15 @@ pub async fn list_deployments_handler(
     .unwrap_or_default();
     // Scoped to the page: one query for exactly the listed attempts, never
     // the whole table on every request. Only the columns the response
-    // reads: digests never leave this handler.
-    let mut metas: std::collections::HashMap<String, (Option<String>, String)> =
+    // reads: digests never leave this handler. The stored manifest is
+    // unbounded deploy-supplied JSON, so the read itself is capped: anything
+    // over 512 KiB comes back NULL and renders as a JSON null instead of
+    // being allocated into the response path.
+    let mut metas: std::collections::HashMap<String, (Option<String>, Option<String>)> =
         std::collections::HashMap::new();
     if !rows.is_empty() {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT deployment_id, client_sha, manifest_json FROM void_deployment_meta \
+            "SELECT deployment_id, client_sha, CASE WHEN length(manifest_json) <= 524288 THEN manifest_json END FROM void_deployment_meta \
              WHERE deployment_id IN (",
         );
         let mut ids = qb.separated(", ");
@@ -119,7 +115,7 @@ pub async fn list_deployments_handler(
             ids.push_bind(dep_id);
         }
         ids.push_unseparated(")");
-        let query = qb.build_query_as::<(String, Option<String>, String)>();
+        let query = qb.build_query_as::<(String, Option<String>, Option<String>)>();
         for (id, client_sha, manifest_json) in
             query.fetch_all(&state.pool).await.unwrap_or_default()
         {
@@ -139,7 +135,8 @@ pub async fn list_deployments_handler(
         // status table (both inside try/catch): emit the bounded projection
         // (`project_manifest`), never the stored whole manifest and never a
         // digest prefix that parses to a number and silently drops fields.
-        let (client_sha, manifest_json) = metas.remove(&dep_id).unwrap_or((None, String::new()));
+        // An over-cap manifest (or a missing row) reads as null the same way.
+        let (client_sha, manifest_json) = metas.remove(&dep_id).unwrap_or((None, None));
         let status = status_row
             .and_then(|(s,)| deployment_status_from_str(&s))
             .unwrap_or(TargetDeployStatus::Failed);
@@ -149,7 +146,7 @@ pub async fn list_deployments_handler(
              "status": status_word(status),
              "source": "upload",
              "commit": client_sha,
-            "manifest": if manifest_json.is_empty() { Value::Null } else { Value::String(project_manifest(&manifest_json)) },
+            "manifest": match manifest_json.as_deref().filter(|s| !s.is_empty()) { Some(stored) => Value::String(project_manifest(stored)), None => Value::Null },
              "error_message": error,
              "retained": true,
              "applied_migrations": null,
@@ -189,13 +186,10 @@ pub async fn cancel_handler(
     Extension(access): Extension<Access>,
     Path((id, deployment_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     let row = match get_deployment(&state.pool, deployment_id.trim()).await {
         Ok(Some(row)) => row,
         _ => {
@@ -271,13 +265,10 @@ pub async fn rollback_handler(
     Path(id): Path<String>,
     Json(body): Json<RollbackBody>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     if body
         .allow_destructive
         .as_ref()
@@ -348,13 +339,10 @@ pub async fn prerender_token_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let _app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
         return err(
@@ -383,13 +371,10 @@ pub async fn provision_database_handler(
     Path(id): Path<String>,
     Json(_body): Json<Value>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let _app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     err(
         StatusCode::NOT_IMPLEMENTED,
         "platform capability unavailable",

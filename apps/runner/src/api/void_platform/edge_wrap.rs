@@ -334,10 +334,6 @@ function __matchPatternCaptures(pattern, pathname) {{
   }}
   return params;
 }}
-function __matchPattern(pattern, pathname) {{
-  const compiled = __compile(pattern);
-  return compiled.error === undefined && __matches(compiled, pathname);
-}}
 const __literalCache = new Map();
 function __matchLiteralPattern(pattern, pathname) {{
   let prepared = __lruGet(__literalCache, pattern);

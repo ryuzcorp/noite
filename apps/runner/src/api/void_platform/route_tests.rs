@@ -1,16 +1,10 @@
 //! Router-level tests for the granted Void surface (`/migrations`,
 //! `/migrations/apply`, `/migrations/rename`, `/d1/query`, `/requests`,
-//! `logs?deploymentId`, and the shared [`app_scoped`] helper). Every test
+//! `logs?deploymentId`, the module-wide foreign-vs-missing scope matrix,
+//! the stub 501s, and the shared [`app_scoped`] helper). Every test
 //! below drives `public_router()` + `router()` with `grant_middleware`, the
 //! way the stock CLI does — handler-level tests skip the middleware and
 //! prove nothing about the real auth shape.
-//!
-//! The D1 backend is never touched: the apps under test record no D1
-//! config, so status reads empty, applies/renames refuse before any D1
-//! call, and `/d1/query` 404s on the unknown binding. What these tests pin
-//! is the auth shape (missing bearer, 403-before-404, cross-project,
-//! target-scoped grants) plus the validation 400s and the log
-//! deployment markers.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -240,6 +234,231 @@ async fn grant_scope_checked_before_existence() {
         .await;
         assert_eq!(status, StatusCode::OK, "project {id}");
         assert_eq!(body["applied"], serde_json::json!([]));
+    }
+}
+
+fn req(method: &str, uri: String, token: Option<&str>, json: bool) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    if json {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("request")
+    } else {
+        builder.body(Body::empty()).expect("request")
+    }
+}
+
+/// Scope before existence, module-wide: every project-scoped route answers
+/// a foreign project and a missing id with the same 403, and the grant's
+/// own project never 403s. POST/PUT/PATCH carry `{}` so the JSON extractor
+/// passes and the handler's scope check is what answers. Driven through
+/// the real router + middleware, like the stock CLI.
+#[tokio::test]
+async fn project_scope_before_existence_everywhere() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "p2",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    // (method, path template, JSON body?) — every granted project route.
+    let routes: &[(&str, &str, bool)] = &[
+        ("GET", "/projects/{id}", false),
+        ("GET", "/projects/{id}/deployments", false),
+        ("GET", "/projects/{id}/deployments/dep-1/events", false),
+        ("POST", "/projects/{id}/deployments/dep-1/cancel", true),
+        ("POST", "/projects/{id}/deploy/preflight", true),
+        ("POST", "/projects/{id}/deploy/upload-urls", true),
+        ("POST", "/projects/{id}/deploy/worker-upload-urls", true),
+        ("POST", "/projects/{id}/deploy", true),
+        ("POST", "/projects/{id}/rollback", true),
+        ("POST", "/projects/{id}/revalidate", true),
+        ("GET", "/projects/{id}/logs", false),
+        ("GET", "/projects/{id}/migrations", false),
+        ("POST", "/projects/{id}/migrations/apply", true),
+        ("POST", "/projects/{id}/migrations/rename", true),
+        ("GET", "/projects/{id}/requests", false),
+        ("GET", "/projects/{id}/secrets", false),
+        ("PUT", "/projects/{id}/secrets/x", true),
+        ("DELETE", "/projects/{id}/secrets/x", false),
+        ("GET", "/projects/{id}/resources", false),
+        ("POST", "/projects/{id}/prerender-token", false),
+        ("POST", "/projects/{id}/database", true),
+        ("GET", "/projects/{id}/domains", false),
+        ("POST", "/projects/{id}/domains", false),
+        ("GET", "/projects/{id}/domains/d-1", false),
+        ("DELETE", "/projects/{id}/domains/d-1", false),
+        ("GET", "/projects/{id}/email/usage", false),
+        ("GET", "/projects/{id}/email/logs", false),
+        ("GET", "/projects/{id}/github", false),
+        ("POST", "/projects/{id}/github", false),
+        ("PATCH", "/projects/{id}/github", false),
+        ("GET", "/projects/{id}/members", false),
+        ("PATCH", "/projects/{id}/members/m-1", false),
+        ("DELETE", "/projects/{id}/members/m-1", false),
+        ("GET", "/projects/{id}/invitations", false),
+        ("POST", "/projects/{id}/invitations", false),
+        ("DELETE", "/projects/{id}/invitations/i-1", false),
+        ("POST", "/projects/{id}/leave", false),
+        ("GET", "/projects/{id}/zero-trust", false),
+        ("PUT", "/projects/{id}/zero-trust", false),
+        ("POST", "/projects/{id}/zero-trust/reconcile", false),
+        ("GET", "/projects/{id}/database-url", false),
+        ("PUT", "/projects/{id}/database-url", false),
+    ];
+    for (method, template, json) in routes {
+        for id in ["app_1", "no-such-app"] {
+            let (status, body) = roundtrip(
+                router_app(&state),
+                req(method, template.replace("{id}", id), Some(&bearer), *json),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {template} {id}");
+            assert_eq!(
+                body["error"],
+                serde_json::json!("forbidden"),
+                "{method} {template} {id}"
+            );
+        }
+        let (status, _) = roundtrip(
+            router_app(&state),
+            req(
+                method,
+                template.replace("{id}", "app_2"),
+                Some(&bearer),
+                *json,
+            ),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {template} own");
+    }
+    // Instance-gated routes 403 a project grant on every id alike — own,
+    // foreign, and missing are indistinguishable.
+    for (method, template, json) in [
+        ("DELETE", "/projects/{id}", false),
+        ("GET", "/projects/{id}/tokens", false),
+        ("POST", "/projects/{id}/tokens", true),
+        ("DELETE", "/projects/{id}/tokens/c-1", false),
+        ("POST", "/projects/{id}/tokens/c-1/renew", true),
+    ] {
+        for id in ["app_2", "app_1", "no-such-app"] {
+            let (status, _) = roundtrip(
+                router_app(&state),
+                req(method, template.replace("{id}", id), Some(&bearer), json),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {template} {id}");
+        }
+    }
+    // The body-scoped proxy route: foreign and missing projectIds 403, the
+    // grant's own project reaches the binding lookup (404, no D1 config).
+    for project_id in ["app_1", "no-such-app"] {
+        let (status, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/d1/query".to_string(),
+                Some(&bearer),
+                serde_json::json!({"projectId": project_id, "binding": "nope", "sql": "select 1", "params": []}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "d1/query {project_id}");
+    }
+    let (status, _) = roundtrip(
+        router_app(&state),
+        post(
+            "/d1/query".to_string(),
+            Some(&bearer),
+            serde_json::json!({"projectId": "app_2", "binding": "nope", "sql": "select 1", "params": []}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A project-scoped read grant reaches its own project's refusal stubs:
+/// the standard capability sentence where upstream names one, the plain
+/// sentence otherwise — never a 403 on its own project.
+#[tokio::test]
+async fn read_grant_on_own_stubs_reads_501() {
+    let (state, _, _) = two_apps().await;
+    let (_, bearer) = mint(
+        &state,
+        "reader",
+        vec![Scope::ProjectRead],
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    // (method, path, expected capability or None for the plain sentence)
+    for (method, path, capability) in [
+        ("GET", "/projects/app_2/domains", Some("customDomains")),
+        ("GET", "/projects/app_2/email/usage", Some("email")),
+        ("GET", "/projects/app_2/email/logs", Some("email")),
+        ("GET", "/projects/app_2/github", Some("githubActions")),
+        ("GET", "/projects/app_2/members", None),
+        ("GET", "/projects/app_2/invitations", None),
+        ("GET", "/projects/app_2/zero-trust", None),
+        ("GET", "/projects/app_2/database-url", None),
+    ] {
+        let (status, body) = roundtrip(
+            router_app(&state),
+            req(method, path.to_string(), Some(&bearer), false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
+        match capability {
+            Some(capability) => assert_eq!(
+                body["capability"],
+                serde_json::json!(capability),
+                "{method} {path}"
+            ),
+            None => assert!(
+                body.get("capability").is_none(),
+                "{method} {path} carries no fabricated capability: {body}"
+            ),
+        }
+        assert!(
+            body.get("message")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| !m.is_empty()),
+            "{method} {path} carries the sentence: {body}"
+        );
+    }
+    // A deploy-scoped grant reaches the mutating stubs the same way.
+    let (_, deployer) = mint(
+        &state,
+        "deployer",
+        vec![Scope::ProjectDeploy],
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    for (method, path) in [
+        ("POST", "/projects/app_2/domains"),
+        ("DELETE", "/projects/app_2/domains/d-1"),
+        ("POST", "/projects/app_2/invitations"),
+        ("POST", "/projects/app_2/leave"),
+        ("PUT", "/projects/app_2/zero-trust"),
+        ("POST", "/projects/app_2/zero-trust/reconcile"),
+        ("PUT", "/projects/app_2/database-url"),
+    ] {
+        let (status, _) = roundtrip(
+            router_app(&state),
+            req(method, path.to_string(), Some(&deployer), false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
     }
 }
 

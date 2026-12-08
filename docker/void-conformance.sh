@@ -242,7 +242,7 @@ APP_ID=$(proj_field id)
 PROJ_URL=$(proj_field url)
 echo "project url: $PROJ_URL"
 curl -s -o /dev/null -w "home: %{http_code}\n" "$PROJ_URL/"
-curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "d1check serves real D1 rows: ok"
+curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "d1check serves real D1 rows: ok" || { echo "FAIL: d1check D1 rows"; exit 1; }
 
 log "C. edge rules + revalidate (slice C)"
 # Redirect + header rules ship in void.config.ts routing; the uploaded
@@ -260,7 +260,7 @@ assert anchor in text, "void.config.ts has no defineConfig"
 routing = """  routing: {
     redirects: { "/old-voidc": { to: "/d1check", status: 308 }, "/greet/:name": "/d1check" },
     rewrites: { "/r-check": "/d1check" },
-    headers: { "/d1check": ["x-voidc-edge-ssr: slice-c"], "/favicon.svg": ["x-voidc-edge: slice-c"] },
+    headers: { "/d1check": ["x-voidc-edge-ssr: slice-c"], "/favicon.svg": ["x-voidc-edge: slice-c"], "/*": ["x-voidc-edge-all: slice-e"] },
   },
 """
 text = text.replace(anchor, anchor + "\n" + routing, 1)
@@ -269,25 +269,29 @@ print("routing appended")
 PYEOF
 "$VOID_BIN" deploy --platform void --project "$APP" </dev/null 2>&1 | tail -2
 # 308 + Location (exact and :param-capture), the rewrite served at its own
-# URL, and headers on the SSR response (wrapper, worker-served) and on an
-# asset response.
-curl -s -o /dev/null -D - "$PROJ_URL/old-voidc" | grep -qi 'location: /d1check' && echo "redirect 308: ok"
-curl -s -o /dev/null -D - "$PROJ_URL/greet/ada" | grep -qi 'location: /d1check' && echo "redirect param: ok"
-curl -s "$PROJ_URL/r-check" | grep -q 'seed: d1-live' && echo "rewrite serves: ok"
-curl -s -D - -o /dev/null "$PROJ_URL/d1check" | grep -qi 'x-voidc-edge-ssr: slice-c' && echo "header rule ssr: ok"
-curl -s -D - -o /dev/null "$PROJ_URL/favicon.svg" | grep -qi 'x-voidc-edge: slice-c' && echo "header rule asset: ok"
-curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "redirect target serves: ok"
+# URL, headers on the SSR response (wrapper, worker-served) and on an
+# asset response, plus the `/*` wildcard the WebSocket step asserts again.
+curl -s -o /dev/null -D - "$PROJ_URL/old-voidc" | grep -qi 'location: /d1check' && echo "redirect 308: ok" || { echo "FAIL: redirect 308"; exit 1; }
+curl -s -o /dev/null -D - "$PROJ_URL/greet/ada" | grep -qi 'location: /d1check' && echo "redirect param: ok" || { echo "FAIL: redirect param"; exit 1; }
+curl -s "$PROJ_URL/r-check" | grep -q 'seed: d1-live' && echo "rewrite serves: ok" || { echo "FAIL: rewrite serves"; exit 1; }
+curl -s -D - -o /dev/null "$PROJ_URL/d1check" | grep -qi 'x-voidc-edge-ssr: slice-c' && echo "header rule ssr: ok" || { echo "FAIL: header rule ssr"; exit 1; }
+curl -s -D - -o /dev/null "$PROJ_URL/favicon.svg" | grep -qi 'x-voidc-edge: slice-c' && echo "header rule asset: ok" || { echo "FAIL: header rule asset"; exit 1; }
+curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "redirect target serves: ok" || { echo "FAIL: redirect target serves"; exit 1; }
 # alwaysUseHttps:true is refused loudly, never silently dropped.
-HTTPS_CODE=$(curl -s -o "$WORK/https-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
-  -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"manifest":{"version":7,"alwaysUseHttps":true},"assetManifest":{}}')
-[ "$HTTPS_CODE" = 400 ] && grep -q 'alwaysUseHttps is not supported' "$WORK/https-refusal.json" && echo "alwaysUseHttps refused 400: ok"
-# Full purge through the stock CLI, then a path-scoped purge through the API
-# (the CLI only ever sends {all:true}).
-"$VOID_BIN" project purge-cache 2>&1 | tail -2
+if [ "$HTTPS_CODE" = 400 ] && grep -q 'alwaysUseHttps is not supported' "$WORK/https-refusal.json"; then
+  echo "alwaysUseHttps refused 400: ok"
+else
+  echo "FAIL: alwaysUseHttps refusal (http $HTTPS_CODE)"; cat "$WORK/https-refusal.json"; exit 1
+fi
+# Full purge through the stock CLI (exit code is the assertion: a clipped
+# `| tail -2` would mask a CLI failure), then a path-scoped purge through
+# the API (the CLI only ever sends {all:true}).
+"$VOID_BIN" project purge-cache >"$WORK/purge.log" 2>&1 && tail -2 "$WORK/purge.log" \
+  || { echo "FAIL: purge-cache"; cat "$WORK/purge.log"; exit 1; }
 curl -s -X POST "$RUNNER/projects/$APP_ID/revalidate" \
   -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"paths":["/d1check"]}' | tee "$WORK/path-revalidate.json" | grep -q '"ok":true' && echo "path revalidate: ok"
+  -d '{"paths":["/d1check"]}' | tee "$WORK/path-revalidate.json" | grep -q '"ok":true' \
+  && echo "path revalidate: ok" || { echo "FAIL: path revalidate"; cat "$WORK/path-revalidate.json"; exit 1; }
 
 log "6. logs"
 "$VOID_BIN" project logs 2>&1 | tail -5
@@ -307,12 +311,13 @@ log "8. secrets (CLI list; put/delete via API — the CLI requires an env.ts the
 SECRET_NAME="VOID_CONFORMANCE_TEST"
 curl -s -X PUT "$RUNNER/projects/$APP_ID/secrets/$SECRET_NAME" \
   -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"value":"s3cr3t-ok"}' | grep -q '"ok":true' && echo "put: ok"
-"$VOID_BIN" secret list 2>&1 | grep -q "$SECRET_NAME" && echo "list: ok"
-curl -s "$RUNNER/projects/$APP_ID/secrets" -H "Authorization: Bearer $APPROVE_TOKEN" \
-  | grep -q s3cr3t && { echo "FAIL: value printed"; exit 1; } || echo "value never printed: ok"
+  -d '{"value":"s3cr3t-ok"}' | grep -q '"ok":true' && echo "put: ok" || { echo "FAIL: secret put"; exit 1; }
+"$VOID_BIN" secret list 2>&1 | grep -q "$SECRET_NAME" && echo "list: ok" || { echo "FAIL: secret list"; exit 1; }
+curl -s "$RUNNER/projects/$APP_ID/secrets" -H "Authorization: Bearer $APPROVE_TOKEN" >"$WORK/secrets-list.json"
+[ -s "$WORK/secrets-list.json" ] || { echo "FAIL: secret list empty"; exit 1; }
+grep -q s3cr3t "$WORK/secrets-list.json" && { echo "FAIL: value printed"; exit 1; } || echo "value never printed: ok"
 curl -s -X DELETE "$RUNNER/projects/$APP_ID/secrets/$SECRET_NAME" \
-  -H "Authorization: Bearer $APPROVE_TOKEN" | grep -q '"ok":true' && echo "delete: ok"
+  -H "Authorization: Bearer $APPROVE_TOKEN" | grep -q '"ok":true' && echo "delete: ok" || { echo "FAIL: secret delete"; exit 1; }
 
 log "8b. remote data plane (slice B: db --remote, requests, logs --deployment)"
 # Out-of-band D1 over the same apply path the deploy uses, plus the
@@ -394,18 +399,15 @@ echo "second migrate applied only the newcomer: ok"
 # Requests: step 5 traffic must be visible; the 2xx filter must keep it; the
 # 5xx filter exits 0 either way (edge-generated 5xx are included when any
 # exist, an empty class is not an error).
-"$VOID_BIN" project requests --range 1h 2>&1 | tail -4
-"$VOID_BIN" project requests --range 1h 2>&1 | grep -q "request" && echo "requests visible: ok"
-"$VOID_BIN" project requests --range 1h --status 2xx 2>&1 | grep -q "request" && echo "requests 2xx: ok"
+"$VOID_BIN" project requests --range 1h >"$WORK/requests.log" 2>&1 && tail -4 "$WORK/requests.log" \
+  || { echo "FAIL: project requests"; cat "$WORK/requests.log"; exit 1; }
+grep -q "request" "$WORK/requests.log" && echo "requests visible: ok" || { echo "FAIL: requests empty"; exit 1; }
+"$VOID_BIN" project requests --range 1h --status 2xx 2>&1 | grep -q "request" && echo "requests 2xx: ok" || { echo "FAIL: requests 2xx empty"; exit 1; }
 "$VOID_BIN" project requests --range 1h --status 5xx 2>&1 | tail -2
-# Logs scoped to one deployment: the first deployment's window holds the
-# deploy traffic, and an unknown id reads as empty (never an error).
-ACTIVE=$(curl -s "$RUNNER/projects/$APP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
-import json,sys
-print(json.load(sys.stdin)['activeDeploymentId'])")
-"$VOID_BIN" project logs --deployment "$ACTIVE" 2>&1 | tail -3
+"$VOID_BIN" project logs --deployment "$ACTIVE" >"$WORK/logs-dep.log" 2>&1 && tail -3 "$WORK/logs-dep.log" \
+  || { echo "FAIL: logs --deployment"; cat "$WORK/logs-dep.log"; exit 1; }
 "$VOID_BIN" project logs --deployment 00000000-0000-0000-0000-000000000000 2>&1 | grep -q "No logs found" \
-  && echo "logs unknown deployment empty: ok"
+  && echo "logs unknown deployment empty: ok" || { echo "FAIL: logs unknown deployment"; exit 1; }
 rm -f "$MIGDIR/$NEXT" "$MIGDIR/$NEXT2"
 
 
@@ -473,11 +475,11 @@ log "10. unsupported capability refused (direct API, stock CLI shapes)"
 AI_CODE=$(curl -s -o "$WORK/ai-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
   -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"manifest":{"version":7,"bindings":{"ai":true}},"assetManifest":{}}')
-[ "$AI_CODE" = 501 ] && grep -q '"capability":"ai"' "$WORK/ai-refusal.json" && echo "ai refused 501: ok"
+[ "$AI_CODE" = 501 ] && grep -q '"capability":"ai"' "$WORK/ai-refusal.json" && echo "ai refused 501: ok" || { echo "FAIL: ai refusal"; exit 1; }
 EM_CODE=$(curl -s -o "$WORK/email-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
   -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
   -d '{"manifest":{"version":7,"emailProtocolVersion":1},"assetManifest":{}}')
-[ "$EM_CODE" = 501 ] && grep -q '"capability":"email"' "$WORK/email-refusal.json" && echo "email refused 501: ok"
+[ "$EM_CODE" = 501 ] && grep -q '"capability":"email"' "$WORK/email-refusal.json" && echo "email refused 501: ok" || { echo "FAIL: email refusal"; exit 1; }
 
 log "11. git-sourced project refused (plain app, no Void marker, then cleaned up)"
 # The probe app is born outside the Void contract (plain v1 create, which
@@ -492,12 +494,12 @@ PROBE_ID=$(curl -s -X POST "$RUNNER/v1/apps" \
 GIT_CODE=$(curl -s -o "$WORK/git-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$PROBE_ID/deploy" \
   -H "Authorization: Bearer $APPROVE_TOKEN" -H 'Content-Type: application/json' \
   -d '{"manifest":{"version":7},"assetManifest":{}}')
-[ "$GIT_CODE" = 400 ] && grep -q "created from git" "$WORK/git-refusal.json" && echo "git refusal 400: ok"
+[ "$GIT_CODE" = 400 ] && grep -q "created from git" "$WORK/git-refusal.json" && echo "git refusal 400: ok" || { echo "FAIL: git refusal"; exit 1; }
  # Cleanup runs on the plane that created the probe: the Void delete path is
  # instance-admin-only and refuses non-Void apps (B2), so it can never take a
  # git-sourced probe.
  curl -s -o /dev/null -w "%{http_code}" -X DELETE "$RUNNER/v1/apps/$PROBE_ID" \
-   -H "Authorization: Bearer $RUNNER_TOKEN" | grep -q "^20" && echo "probe deleted: ok"
+   -H "Authorization: Bearer $RUNNER_TOKEN" | grep -q "^20" && echo "probe deleted: ok" || { echo "FAIL: probe delete"; exit 1; }
 
 log "12. app coverage: KV, Durable Objects, cron, queues, R2 (slice E)"
 # Slice E: one binding family per feature the platform translates
@@ -634,13 +636,13 @@ TS
 # survives across script runs on a reused project).
 KV_VAL="kv-live-$$-$(date +%s)"
 curl -s -X PUT "$PROJ_URL/api/kv" -H 'Content-Type: application/json' \
-  -d "{\"key\":\"slice-e-kv\",\"value\":\"$KV_VAL\"}" | grep -q '"ok":true' && echo "kv put: ok"
+  -d "{\"key\":\"slice-e-kv\",\"value\":\"$KV_VAL\"}" | grep -q '"ok":true' && echo "kv put: ok" || { echo "FAIL: kv put"; exit 1; }
 KV_GOT=$(curl -s "$PROJ_URL/api/kv?key=slice-e-kv" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value') or '')" || true)
 [ "$KV_GOT" = "$KV_VAL" ] && echo "kv get round-trips: ok" || { echo "FAIL: kv got [$KV_GOT] want [$KV_VAL]"; exit 1; }
 # R2 round-trips through the worker binding.
 R2_VAL="r2-live-$$-$(date +%s)"
 curl -s -X PUT "$PROJ_URL/api/r2" -H 'Content-Type: application/json' \
-  -d "{\"key\":\"slice-e/r2.txt\",\"body\":\"$R2_VAL\"}" | grep -q '"ok":true' && echo "r2 put: ok"
+  -d "{\"key\":\"slice-e/r2.txt\",\"body\":\"$R2_VAL\"}" | grep -q '"ok":true' && echo "r2 put: ok" || { echo "FAIL: r2 put"; exit 1; }
 R2_GOT=$(curl -s "$PROJ_URL/api/r2?key=slice-e/r2.txt" || true)
 [ "$R2_GOT" = "$R2_VAL" ] && echo "r2 get round-trips: ok" || { echo "FAIL: r2 got [$R2_GOT] want [$R2_VAL]"; exit 1; }
 # Durable Object state survives across requests (the 'conformance' object
@@ -654,7 +656,7 @@ DO_READ=$(curl -s "$PROJ_URL/api/do" | python3 -c "import json,sys; print(json.l
 # Queue: produce over HTTP, the consumer persists the body to KV; poll it.
 Q_TEXT="queue-live-$$-$(date +%s)"
 curl -s -X POST "$PROJ_URL/api/queue" -H 'Content-Type: application/json' \
-  -d "{\"text\":\"$Q_TEXT\"}" | grep -q '"ok":true' && echo "queue send: ok"
+  -d "{\"text\":\"$Q_TEXT\"}" | grep -q '"ok":true' && echo "queue send: ok" || { echo "FAIL: queue send"; exit 1; }
 Q_END=$(($(date +%s) + 120)); Q_GOT=""
 while [ "$(date +%s)" -lt "$Q_END" ]; do
   Q_GOT=$(curl -s "$PROJ_URL/api/kv?key=queue:last" | python3 -c "import json,sys; print(json.load(sys.stdin).get('value') or '')" || true)
@@ -675,11 +677,28 @@ if [ -n "$C_GOT" ] && [ "$C_GOT" != "$C_BEFORE" ]; then
 else
   echo "FAIL: cron never fired"; exit 1
 fi
-# WebSocket route exists: a plain HTTP GET cannot upgrade, but the route
-# must be live (anything but 404).
-WS_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$PROJ_URL/notes" || true)
-[ "$WS_CODE" != "404" ] && [ -n "$WS_CODE" ] && echo "ws route live (http $WS_CODE): ok" \
-  || { echo "FAIL: ws route 404"; exit 1; }
+# The `/*` wildcard header rides every plain response, and the WebSocket
+# route still upgrades 101 through the wrapper (upgrade responses pass
+# headers untouched — they are live sockets, not rebuilt responses).
+curl -s -D - -o /dev/null "$PROJ_URL/d1check" | grep -qi 'x-voidc-edge-all: slice-e' \
+  && echo "wildcard header: ok" || { echo "FAIL: wildcard header missing"; exit 1; }
+WS_HEAD=$(python3 - "$PROJ_URL" <<'PYEOF'
+import socket, sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+s = socket.create_connection((host, port), timeout=15)
+s.sendall(("GET /notes HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n" % u.netloc).encode())
+data = b""
+while b"\r\n\r\n" not in data:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+print(data.split(b"\r\n\r\n", 1)[0].decode(errors="replace"))
+PYEOF
+)
+printf '%s\n' "$WS_HEAD" | head -1 | grep -q " 101 " \
+  && echo "ws upgrades 101 through wrapper: ok" || { echo "FAIL: ws upgrade: $WS_HEAD"; exit 1; }
 
 log "13. logout + no-trace check (real ~/.void and keychain keep nothing)"
 "$VOID_BIN" account logout 2>&1 | tail -1

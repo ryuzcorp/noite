@@ -1370,6 +1370,12 @@ fn read_error(error: anyhow::Error) -> ApiError {
     if let Some(line) = host_storage::tenant_sql_message(&error) {
         return ApiError::bad(line);
     }
+    // A declared database whose cell was never opened is "no tables yet",
+    // not a failed read: an honest 404 the status path renders as an empty
+    // applied set (and the query proxy passes through as-is).
+    if host_storage::d1::unopened_database(&error) {
+        return ApiError::not_found("database has not been opened yet");
+    }
     let msg = format!("{error:#}");
     // The table name here is the tenant's own input (or the engine's own
     // fragment below it), never a path — but cap both before echoing.

@@ -15,23 +15,17 @@ use crate::{
     service, AppState,
 };
 
-use super::{
-    err,
-    projects::{app_or_404, check},
-};
+use super::{err, projects::app_scoped};
 
 pub async fn list_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     match service::env::list(&state, &app.id).await {
         Ok(vars) => (
             StatusCode::OK,
@@ -61,13 +55,10 @@ pub async fn put_handler(
     Path((id, name)): Path<(String, String)>,
     Json(body): Json<PutBody>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     let Some(value) = body.value.and_then(|v| match v {
         serde_json::Value::String(s) => Some(s),
         _ => None,
@@ -116,13 +107,10 @@ pub async fn delete_handler(
     Extension(access): Extension<Access>,
     Path((id, name)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     match service::env::delete(&state, &app.id, name.trim()).await {
         Ok(()) => {
             crate::authority::write_audit(

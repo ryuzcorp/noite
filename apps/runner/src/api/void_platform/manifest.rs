@@ -1052,7 +1052,7 @@ mod tests {
                 "routes": [{ "pattern": "/notes", "filePath": "routes/notes.ws.ts", "className": "NotesWs", "mode": "room" }],
                 "classes": ["NotesWs"],
             },
-        }))
+        }), false)
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         let migrations = config.get("migrations").and_then(Value::as_array).unwrap();
@@ -1087,12 +1087,15 @@ mod tests {
 
     #[test]
     fn revalidate_query_allowlist_is_deferred_not_dropped() {
-        let validated = validate_manifest(&json!({
-            "version": 7,
-            "bindings": {},
-            "revalidate": 60,
-            "revalidateQueryAllowlist": ["page"],
-        }))
+        let validated = validate_manifest(
+            &json!({
+                "version": 7,
+                "bindings": {},
+                "revalidate": 60,
+                "revalidateQueryAllowlist": ["page"],
+            }),
+            false,
+        )
         .unwrap();
         assert!(validated.deferred_edge.contains(&"revalidate".to_string()));
         assert!(validated
@@ -1102,18 +1105,21 @@ mod tests {
 
     #[test]
     fn cpu_ms_validates_and_translates() {
-        let validated = validate_manifest(&json!({
-            "version": 7,
-            "bindings": {},
-            "limits": { "cpuMs": 10_000 },
-        }))
+        let validated = validate_manifest(
+            &json!({
+                "version": 7,
+                "bindings": {},
+                "limits": { "cpuMs": 10_000 },
+            }),
+            false,
+        )
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         assert_eq!(config.get("limits"), Some(&json!({ "cpu_ms": 10_000 })));
         // Absent limits means Cello's default: no key emitted.
         let plain = cello_config(
             "my-app",
-            &validate_manifest(&minimal(7)).unwrap(),
+            &validate_manifest(&minimal(7), false).unwrap(),
             "index.js",
         );
         assert!(plain.get("limits").is_none());
@@ -1127,11 +1133,14 @@ mod tests {
             json!({ "cpuMs": "lots" }),
             json!({ "memoryMb": 128 }),
         ] {
-            let err = validate_manifest(&json!({
-                "version": 7,
-                "bindings": {},
-                "limits": limits,
-            }))
+            let err = validate_manifest(
+                &json!({
+                    "version": 7,
+                    "bindings": {},
+                    "limits": limits,
+                }),
+                false,
+            )
             .unwrap_err();
             assert_eq!(
                 err.status(),
@@ -1140,6 +1149,7 @@ mod tests {
             );
         }
     }
+    #[test]
     fn edge_shapes_use_stock_sentences() {
         // Shape failures carry the stock CLI's own wording.
         for (manifest, fragment) in [

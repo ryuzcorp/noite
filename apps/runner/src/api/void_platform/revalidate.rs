@@ -34,10 +34,7 @@ use crate::{
     AppState,
 };
 
-use super::{
-    err,
-    projects::{app_or_404, check},
-};
+use super::{err, projects::app_scoped};
 
 /// ISR entries across every deployment id (old-deployment keys are orphans,
 /// so purge-all also GCs them — same prefix the proxy deletes).
@@ -308,6 +305,10 @@ async fn purge(
         }
     }
     if matched.len() > MAX_PURGE_KEYS {
+        tracing::error!(matched = matched.len(), "void revalidate over purge cap");
+        // Audited like every other failed purge: an over-cap refusal still
+        // names the addressed project in the operator log.
+        audit_revalidate(&state.pool, access, Some(&app.id), "failed").await;
         return err(
             StatusCode::BAD_GATEWAY,
             "purge_failed",
@@ -343,22 +344,17 @@ pub async fn revalidate_handler(
     Path(id): Path<String>,
     Json(body): Json<RevalidateBody>,
 ) -> impl IntoResponse {
-    // Scope before existence: the row lookup runs first (the CLI addresses
-    // projects by row id, with slug aliases), but a grant that cannot
-    // deploy the resolved project reads the same 404 as a missing id —
-    // never a 403 that would confirm the id exists.
-    let app = match app_or_404(&state.pool, &id).await {
+    // Scope before existence, through the shared resolver: a grant that
+    // cannot deploy reads the same 403 for a missing id and a foreign
+    // project alike — never a 404/403 split that confirms the id exists.
+    // Every denial is audited against the addressed id.
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
-        Err(res) => return res,
+        Err(res) => {
+            audit_revalidate(&state.pool, &access, Some(id.trim()), "refused").await;
+            return res;
+        }
     };
-    if check(&access, Scope::ProjectDeploy, &app.id).is_err() {
-        audit_revalidate(&state.pool, &access, Some(&app.id), "refused").await;
-        return err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "project not found".to_string(),
-        );
-    }
     purge(&state, &access, &app, body).await
 }
 
@@ -574,10 +570,10 @@ mod tests {
 
     /// Scope before existence, through the real middleware: a read-only
     /// grant, a grant for another project, and a missing id all read as
-    /// the same 404 — never a 403 that confirms the id exists. Both
-    /// denials are audited.
+    /// the same 403 — never a 404/403 split that confirms the id exists.
+    /// Every denial is audited against the addressed id.
     #[tokio::test]
-    async fn scope_failures_read_as_not_found_without_oracle() {
+    async fn scope_failures_share_one_forbidden_without_oracle() {
         let state = void_test_state().await;
         insert_app(&state, "app_1", "void-one").await;
         insert_app(&state, "app_2", "void-two").await;
@@ -635,14 +631,14 @@ mod tests {
         )
         .await;
         for (status, body) in [(s1, &b1), (s2, &b2), (s3, &b3)] {
-            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
             assert_eq!(
                 body.get("error"),
-                Some(&serde_json::Value::from("not_found")),
+                Some(&serde_json::Value::from("forbidden")),
                 "{body}"
             );
         }
-        assert_eq!(refused_count(&state).await, 2, "both denials audited");
+        assert_eq!(refused_count(&state).await, 3, "every denial audited");
     }
 
     /// `paths` over the limit is a 400 on the caller's own project.

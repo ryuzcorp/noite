@@ -21,22 +21,49 @@ use crate::{
 use super::{err, schema::apply_schema};
 
 #[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
-/// Scope check for one project. Instance grants pass everything; project
-/// and target grants pass only their own project.
-pub fn check(
+/// Resolve the addressed project with the scope check first: the grant is
+/// tested against the resolved row id before any row is named, so a grant
+/// that cannot touch the project learns nothing about which rows exist
+/// (403 either way), while an authorized caller still gets a 404 for an
+/// unknown project. The CLI addresses projects by row id; a slug resolves
+/// the same way [`app_or_404`] does so link flows keep working. This is the
+/// one resolver every granted handler uses: existence is never checked
+/// before scope anywhere in this module tree.
+#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
+pub async fn app_scoped_any(
+    pool: &sqlx::SqlitePool,
     access: &Access,
-    scope: Scope,
-    project_id: &str,
-) -> Result<(), axum::response::Response> {
-    if access.allows(scope, Some(project_id), None) {
-        Ok(())
+    scopes: &[Scope],
+    id: &str,
+) -> Result<App, axum::response::Response> {
+    let id = id.trim();
+    let app = if let Ok(Some(app)) = db::get_app(pool, id).await {
+        if app.slug != id {
+            Some(app)
+        } else {
+            db::get_app_by_slug(pool, id).await.ok().flatten()
+        }
     } else {
-        Err(err(
+        db::get_app_by_slug(pool, id).await.ok().flatten()
+    };
+    let canonical = app.as_ref().map(|app| app.id.as_str());
+    if !scopes
+        .iter()
+        .any(|scope| access.allows(*scope, canonical, None))
+    {
+        return Err(err(
             StatusCode::FORBIDDEN,
             "forbidden",
             "grant does not allow this operation".into(),
-        ))
+        ));
     }
+    app.ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "project not found".into(),
+        )
+    })
 }
 /// Resolve the addressed project with the scope check first: the grant is
 /// tested against the resolved row id before any row is named, so a grant
@@ -51,31 +78,7 @@ pub async fn app_scoped(
     scope: Scope,
     id: &str,
 ) -> Result<App, axum::response::Response> {
-    let id = id.trim();
-    let app = if let Ok(Some(app)) = db::get_app(pool, id).await {
-        if app.slug != id {
-            Some(app)
-        } else {
-            db::get_app_by_slug(pool, id).await.ok().flatten()
-        }
-    } else {
-        db::get_app_by_slug(pool, id).await.ok().flatten()
-    };
-    let canonical = app.as_ref().map(|app| app.id.as_str());
-    if !access.allows(scope, canonical, None) {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "grant does not allow this operation".into(),
-        ));
-    }
-    app.ok_or_else(|| {
-        err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "project not found".into(),
-        )
-    })
+    app_scoped_any(pool, access, &[scope], id).await
 }
 
 /// Refusal audit: denied creates/deletes are recorded with the acting
@@ -212,13 +215,8 @@ pub async fn get_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match app_or_404(&state.pool, &id).await {
-        Ok(app) => {
-            if let Err(res) = check(&access, Scope::ProjectRead, &app.id) {
-                return res;
-            }
-            (StatusCode::OK, Json(project_response(&state, &app))).into_response()
-        }
+    match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
+        Ok(app) => (StatusCode::OK, Json(project_response(&state, &app))).into_response(),
         Err(res) => res,
     }
 }
@@ -404,13 +402,10 @@ pub async fn resources_handler(
     Extension(access): Extension<Access>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectRead, &app.id) {
-        return res;
-    }
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT manifest_json FROM void_deployment_meta WHERE deployment_id = (
             SELECT serving_deployment_id FROM deployment_target
@@ -475,8 +470,8 @@ mod tests {
     #[test]
     fn read_only_grant_fails_deploy_gate() {
         let read_only = resident(vec![Scope::ProjectRead], Resource::Instance);
-        assert!(check(&read_only, Scope::ProjectRead, "app_1").is_ok());
-        assert!(check(&read_only, Scope::ProjectDeploy, "app_1").is_err());
+        assert!(read_only.allows(Scope::ProjectRead, Some("app_1"), None));
+        assert!(!read_only.allows(Scope::ProjectDeploy, Some("app_1"), None));
         // Deletion additionally needs the admin wildcard, which a login
         // grant never carries.
         assert!(!read_only.scopes.contains(&Scope::InstanceAdmin));

@@ -30,7 +30,7 @@ use super::{
     err,
     events::last_seq,
     manifest::{validate_manifest, Refusal},
-    projects::{app_or_404, check},
+    projects::app_scoped,
     schema::apply_schema,
 };
 
@@ -151,13 +151,10 @@ pub async fn preflight_handler(
     AxPath(id): AxPath<String>,
     Json(body): Json<PreflightBody>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     let manifest = body.asset_manifest.unwrap_or_default();
     let total = manifest.len();
     let active = active_asset_manifest(&state, &app.id).await;
@@ -257,13 +254,10 @@ pub async fn upload_urls_handler(
     AxPath(id): AxPath<String>,
     Json(body): Json<UploadUrlsBody>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     let assets = body.assets.unwrap_or_default();
     if assets.len() > MAX_UPLOAD_URLS_BATCH {
         return err(
@@ -389,13 +383,10 @@ pub async fn worker_upload_urls_handler(
     AxPath(id): AxPath<String>,
     Json(body): Json<WorkerUploadBody>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     let modules = body.modules.unwrap_or_default();
     if modules.is_empty() || modules.len() > MAX_UPLOAD_URLS_BATCH {
         return err(
@@ -943,13 +934,10 @@ pub async fn deploy_handler(
     headers: HeaderMap,
     Json(payload): Json<DeployPayload>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectDeploy, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
         return err(

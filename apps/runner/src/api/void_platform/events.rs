@@ -19,8 +19,7 @@ use crate::{
     AppState,
 };
 
-use super::{err, projects::check};
-use crate::api::void_platform::projects::app_or_404;
+use super::{err, projects::app_scoped};
 
 /// Append one event; returns its 1-based seq.
 pub async fn append(
@@ -55,13 +54,10 @@ pub async fn poll_handler(
     Path((id, deployment_id)): Path<(String, String)>,
     Query(query): Query<PollQuery>,
 ) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
+    let app = match app_scoped(&state.pool, &access, Scope::ProjectRead, &id).await {
         Ok(app) => app,
         Err(res) => return res,
     };
-    if let Err(res) = check(&access, Scope::ProjectRead, &app.id) {
-        return res;
-    }
     // Ownership first: a deployment of another project reads as not found.
     let target: Option<(String,)> =
         sqlx::query_as("SELECT target_id FROM target_deployment WHERE id = ?")

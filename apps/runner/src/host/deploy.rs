@@ -3306,29 +3306,50 @@ async fn begin_migrate(
 }
 
 /// Fail-closed probe-miss classification: when the deploy has pending
-/// migrations (pushed `db/migrations` files, or D1 bindings whose bundled
-/// migrations only the worker knows), an answered probe that is not the v2
-/// migration endpoint fails the deploy instead of falling through to "no
-/// migrations to run" and activating new code over the old schema. A 3xx
-/// means a redirect rule caught the probe path; a 2xx without the v2 shape
-/// (including a page served by a rewrite) means the worker is not answering
-/// its own migration endpoint. Anything else (a legacy-only runtime's 404,
-/// a 5xx) keeps the tree-driven decision below.
-fn refuse_probe_miss(miss: &void_migrate::ProbeError, has_pending: bool) -> Option<String> {
-    if !has_pending {
-        return None;
-    }
+/// migrations, an answered probe that is not the v2 migration endpoint
+/// fails the deploy instead of falling through to "no migrations to run"
+/// and activating new code over the old schema. Two pending shapes:
+/// pushed `db/migrations` files, or D1 bindings on a prebuilt bundle whose
+/// bundled migrations only the worker knows (a CLI deploy of a prebuilt
+/// bundle has no tree files to check). A 3xx means a redirect rule caught
+/// the probe path; a 2xx without the v2 shape (including a page served by
+/// a rewrite) means the worker is not answering its own migration
+/// endpoint. Anything else (a legacy-only runtime's 404, a 5xx) keeps the
+/// tree-driven decision below — except the prebuilt+D1 shape, which has
+/// no tree to fall back on: any answered miss leaves its bundled
+/// migrations unverifiable, so it refuses instead of going green.
+fn refuse_probe_miss(
+    miss: &void_migrate::ProbeError,
+    files_empty: bool,
+    config_has_d1: bool,
+) -> Option<String> {
     match miss {
-        void_migrate::ProbeError::Http { status, preview } if (300..400).contains(status) => {
+        void_migrate::ProbeError::Http { status, preview }
+            if (300..400).contains(status) && (!files_empty || config_has_d1) =>
+        {
             Some(format!(
                 "migration capabilities probe was redirected (HTTP {status}): a redirect rule is catching the worker's /__void/migrate/* endpoints, so the deploy cannot verify migrations ran and fails instead of serving new code over the old schema ({})",
                 void_migrate::one_line(preview)
             ))
         }
-        void_migrate::ProbeError::Shape { preview } => Some(format!(
-            "migration capabilities probe answered without the v2 migration shape while this deploy has pending migrations: a rewrite rule may be serving a page at /__void/migrate/*, or the worker is not serving its own code ({})",
-            void_migrate::one_line(preview)
-        )),
+        void_migrate::ProbeError::Shape { preview } if !files_empty || config_has_d1 => {
+            Some(format!(
+                "migration capabilities probe answered without the v2 migration shape while this deploy has pending migrations: a rewrite rule may be serving a page at /__void/migrate/*, or the worker is not serving its own code ({})",
+                void_migrate::one_line(preview)
+            ))
+        }
+        // Prebuilt bundle with D1 and no tree: a legacy runtime's 404 (or
+        // any other answered miss) still leaves the bundled migrations
+        // unverifiable, so refuse instead of logging "no migrations to run".
+        void_migrate::ProbeError::Http { status, preview }
+            if files_empty && config_has_d1 =>
+        {
+            Some(format!(
+                "migration capabilities probe answered HTTP {status} while this deploy pushes no db/migrations tree but declares D1 bindings: the worker bundle's migrations cannot be verified, so the deploy fails instead of serving new code over an unmigrated schema ({})",
+                void_migrate::one_line(preview)
+            ))
+        }
+        void_migrate::ProbeError::Shape { .. } => None,
         void_migrate::ProbeError::Http { .. }
         | void_migrate::ProbeError::TooLarge { .. }
         | void_migrate::ProbeError::Transport { .. } => None,
@@ -3467,10 +3488,15 @@ async fn drive_migration_protocol(
         })?;
     // Fail closed when the probe answered but not with the migration
     // endpoint while the deploy has pending work: pushed `db/migrations`
-    // files, or D1 bindings whose bundled migrations only the worker knows
-    // (a CLI deploy of a prebuilt bundle has no tree files to check).
-    let has_pending = !files.is_empty() || void_migrate::config_has_d1(&config);
-    if let Some(reason) = refuse_probe_miss(&miss, has_pending) {
+    // files (refuse on redirect/page answers; a legacy 404 keeps the
+    // tree-driven legacy path), or D1 bindings on a prebuilt bundle with no
+    // tree (any answered miss refuses — the bundled migrations cannot be
+    // verified any other way).
+    if let Some(reason) = refuse_probe_miss(
+        &miss,
+        files.is_empty(),
+        void_migrate::config_has_d1(&config),
+    ) {
         anyhow::bail!("{reason}");
     }
     if void_migrate::config_has_hyperdrive(&config) && !void_migrate::config_has_d1(&config) {
@@ -5068,9 +5094,11 @@ mod tests {
     use serde_json::json;
     /// A redirected or paged probe with pending migrations fails the deploy
     /// instead of logging "no migrations to run": the exact shape that used
-    /// to activate new code over the old schema. A legacy 404 with pending
-    /// files still falls through to the legacy endpoint, and anything at
-    /// all passes when nothing is pending.
+    /// to activate new code over the old schema. A legacy 404 with tree
+    /// files still falls through to the legacy endpoint, while a prebuilt
+    /// bundle (no tree) with D1 refuses on any answered miss — its bundled
+    /// migrations cannot be verified any other way. Anything at all passes
+    /// when nothing is pending (empty tree, no D1).
     #[test]
     fn probe_miss_fails_closed_only_with_pending_migrations() {
         use crate::host::void_migrate::ProbeError;
@@ -5085,20 +5113,38 @@ mod tests {
             status: 404,
             preview: "not found".to_string(),
         };
-        let reason = refuse_probe_miss(&redirected, true).expect("3xx with pending fails");
+        // Tree files pending: redirect and page answers fail closed.
+        let reason =
+            refuse_probe_miss(&redirected, false, false).expect("3xx with tree files fails");
         assert!(reason.contains("redirected"), "{reason}");
-        let reason = refuse_probe_miss(&paged, true).expect("page with pending fails");
+        let reason = refuse_probe_miss(&paged, false, false).expect("page with tree files fails");
         assert!(
             reason.contains("without the v2 migration shape"),
             "{reason}"
         );
+        // Tree files + legacy 404: the legacy-endpoint path, not a refusal —
+        // pre-v2 runtimes keep working.
         assert!(
-            refuse_probe_miss(&legacy_404, true).is_none(),
-            "legacy 404 keeps the legacy-endpoint path"
+            refuse_probe_miss(&legacy_404, false, false).is_none(),
+            "legacy 404 with tree files keeps the legacy-endpoint path"
         );
         assert!(
-            refuse_probe_miss(&redirected, false).is_none()
-                && refuse_probe_miss(&paged, false).is_none(),
+            refuse_probe_miss(&legacy_404, false, true).is_none(),
+            "legacy 404 with tree files keeps the legacy-endpoint path even with D1"
+        );
+        // Prebuilt bundle with D1 (no tree): any answered miss refuses.
+        let reason = refuse_probe_miss(&legacy_404, true, true).expect("prebuilt+D1 404 fails");
+        assert!(reason.contains("no db/migrations tree"), "{reason}");
+        assert!(
+            refuse_probe_miss(&redirected, true, true).is_some()
+                && refuse_probe_miss(&paged, true, true).is_some(),
+            "prebuilt+D1 redirect/page fail too"
+        );
+        // Nothing pending (empty tree, no D1): every miss passes through.
+        assert!(
+            refuse_probe_miss(&redirected, true, false).is_none()
+                && refuse_probe_miss(&paged, true, false).is_none()
+                && refuse_probe_miss(&legacy_404, true, false).is_none(),
             "no pending work, no failure"
         );
     }

@@ -10,11 +10,11 @@
 //! Deliberately absent: anything under `/security/*` (the CLI's graceful
 //! `tooOld` path depends on the fallback 404 staying bodyless) and the
 //! deploy-gate refusals in [`super::manifest`]. Nothing here audits — every
-//! refusal is a fixed sentence with no project data — but project-scoped
-//! stubs still resolve the app before checking the grant, so a
-//! wrong-project token gets 403 while a missing project gets 404 (the
-//! module-wide `app_or_404`-then-`check` pattern; the existence-oracle fix
-//! belongs at integration, not in these stubs).
+//! refusal is a fixed sentence with no project data — and every
+//! project-scoped stub resolves through the shared
+//! [`super::projects::app_scoped`] resolver, so a missing project and an
+//! unauthorised project both read 403 for non-instance grants (scope
+//! before existence, module-wide).
 
 use axum::{
     extract::{Extension, Path, State},
@@ -31,7 +31,7 @@ use crate::{
 
 use super::{
     err,
-    projects::{app_or_404, check},
+    projects::{app_scoped, app_scoped_any},
 };
 
 /// Standard capability sentence: `{error, capability, message}`, the shape
@@ -56,19 +56,15 @@ fn plain(message: String) -> Response {
 }
 
 async fn scoped_read(state: &AppState, access: &Access, id: &str) -> Option<Response> {
-    let app = match app_or_404(&state.pool, id).await {
-        Ok(app) => app,
-        Err(res) => return Some(res),
-    };
-    check(access, Scope::ProjectRead, &app.id).err()
+    app_scoped(&state.pool, access, Scope::ProjectRead, id)
+        .await
+        .err()
 }
 
 async fn scoped_write(state: &AppState, access: &Access, id: &str) -> Option<Response> {
-    let app = match app_or_404(&state.pool, id).await {
-        Ok(app) => app,
-        Err(res) => return Some(res),
-    };
-    check(access, Scope::ProjectDeploy, &app.id).err()
+    app_scoped(&state.pool, access, Scope::ProjectDeploy, id)
+        .await
+        .err()
 }
 
 // --- Custom domains (501 `customDomains` ×4; Cello has no custom domains) ---
@@ -166,19 +162,17 @@ pub async fn github_project_handler(
     // Connect (POST) needs deploy scope; get/status (GET) reads. The
     // refusal is identical either way, but a read-only grant should still
     // be able to ask `github status` and hear the sentence rather than a
-    // 403, so try read first and fall back to the deploy check.
-    let app = match app_or_404(&state.pool, &id).await {
-        Ok(app) => app,
-        Err(res) => return res,
-    };
-    if check(&access, Scope::ProjectRead, &app.id).is_err()
-        && check(&access, Scope::ProjectDeploy, &app.id).is_err()
+    // 403, so either scope passes — resolved through the shared resolver,
+    // so a missing project and an unauthorised project both read 403.
+    if let Err(res) = app_scoped_any(
+        &state.pool,
+        &access,
+        &[Scope::ProjectRead, Scope::ProjectDeploy],
+        &id,
+    )
+    .await
     {
-        return err(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "grant does not allow this operation".into(),
-        );
+        return res;
     }
     capability("githubActions", GITHUB_MESSAGE.into())
 }

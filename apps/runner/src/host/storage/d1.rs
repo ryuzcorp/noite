@@ -891,7 +891,7 @@ fn scrub_bucket(message: String, fleet_bucket: &str) -> String {
 
 /// Whether Cello refused because the D1 cell has never been opened. The cell
 /// is created empty on first use, so this is "no tables yet", not a failure.
-fn unopened_database(error: &anyhow::Error) -> bool {
+pub(crate) fn unopened_database(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("no db for ")
 }
 
