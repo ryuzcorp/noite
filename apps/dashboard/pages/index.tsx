@@ -113,10 +113,12 @@ function SignInFlow() {
   const working = atom(false);
   const notice = atom<string | null>(null);
 
+  // Prefill runs on every mount, signed in or not: after a reload the
+  // session is gone from memory but the atoms are fresh, and a later
+  // sign-out must still show the remembered URL and project. Storage is
+  // the source of truth and this runs once, so user edits are never
+  // clobbered.
   watch.once(() => {
-    if (getSession() !== null) {
-      return;
-    }
     const remembered = loadRememberedRunner();
     if (remembered !== null) {
       rememberedUrl.set(remembered);
