@@ -95,8 +95,8 @@ export function Unpaired({ what }: { what: string }) {
       <div class={cardHeader()}>
         <h2 class={cardTitle()}>Not signed in yet</h2>
         <p class={cardDescription()}>
-          {what} needs a runner sign-in. It takes a minute; only the runner URL is remembered in
-          this browser, never the token.
+          {what} needs a runner sign-in. It takes a minute; this browser remembers the runner URL
+          and project, never the token.
         </p>
       </div>
       <div class={cardContent()}>

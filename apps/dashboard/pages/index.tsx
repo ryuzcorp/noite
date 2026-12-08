@@ -267,7 +267,7 @@ function SignInFlow() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Sign in"
-        description="The browser talks straight to the runner's /v2 API — no proxy, no standing credentials. The token lives in memory only, so a reload re-signs silently — only the runner URL is remembered on this device."
+        description="The browser talks straight to the runner's /v2 API — no proxy, no standing credentials. The token lives in memory only, so a reload re-signs silently; this device remembers only the runner URL and project."
       />
 
       <section aria-label="Sign in" class={card()}>
