@@ -887,6 +887,111 @@ pub async fn sweep_orphaned_attempts(
     }
     Ok(closed)
 }
+/// A persisted diverted-deploy route hold: the target the boot sweep must
+/// re-hold, plus the captured serving pins it must reactivate.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct DivertHold {
+    pub hold_key: String,
+    pub app_id: String,
+    pub environment_id: Option<String>,
+    pub pins_json: String,
+    pub primary_script: String,
+}
+
+/// Persist a diverted flip's route hold alongside its captured pins: every
+/// release path deletes the row, so one surviving to boot means the process
+/// died mid-divert (the pointer already moved, the new generation never
+/// migrated). Idempotent: a retried record overwrites.
+pub async fn record_divert_hold(
+    pool: &SqlitePool,
+    hold_key: &str,
+    app_id: &str,
+    environment_id: Option<&str>,
+    pins_json: &str,
+    primary_script: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO divert_hold (hold_key, app_id, environment_id, pins_json, primary_script, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (hold_key) DO UPDATE SET pins_json = excluded.pins_json, \
+         primary_script = excluded.primary_script, created_at = excluded.created_at",
+    )
+    .bind(hold_key)
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(pins_json)
+    .bind(primary_script)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Delete a diverted flip's persisted hold: every hold release (success,
+/// stopped-early, abort) calls this, so a surviving row always means an
+/// interrupted divert. Idempotent.
+pub async fn clear_divert_hold(pool: &SqlitePool, hold_key: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM divert_hold WHERE hold_key = ?")
+        .bind(hold_key)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Every persisted hold: the boot sweep restores each (reactivate the pins,
+/// re-hold the route) or clears the stale ones (no in-flight attempt left).
+pub async fn list_divert_holds(pool: &SqlitePool) -> sqlx::Result<Vec<DivertHold>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(
+        "SELECT hold_key, app_id, environment_id, pins_json, primary_script \
+         FROM divert_hold ORDER BY created_at ASC",
+    ))
+    .fetch_all(pool)
+    .await
+}
+/// One worker-side migration attempt the runner drove: the `migatt_…` id it
+/// minted plus the deployment id it sent alongside (the worker stores both
+/// in its `_void_migration_attempts`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct VoidMigrationAttempt {
+    pub attempt_id: String,
+    pub deployment_id: String,
+}
+
+/// Record a driven migration attempt: a later deploy uses this to prove a
+/// `migration already in progress` holder is dead (its deployment closed)
+/// before releasing its D1-side lock. Idempotent: a retried drive
+/// overwrites.
+pub async fn record_void_migration_attempt(
+    pool: &SqlitePool,
+    attempt_id: &str,
+    deployment_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO void_migration_attempt (attempt_id, deployment_id, created_at) \
+         VALUES (?, ?, ?) \
+         ON CONFLICT (attempt_id) DO UPDATE SET deployment_id = excluded.deployment_id",
+    )
+    .bind(attempt_id)
+    .bind(deployment_id)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The deployment that drove one worker-side attempt, if the runner drove
+/// it: an unknown id is never ours to release.
+pub async fn find_void_migration_attempt(
+    pool: &SqlitePool,
+    attempt_id: &str,
+) -> sqlx::Result<Option<VoidMigrationAttempt>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(
+        "SELECT attempt_id, deployment_id FROM void_migration_attempt WHERE attempt_id = ?",
+    ))
+    .bind(attempt_id)
+    .fetch_optional(pool)
+    .await
+}
 
 /// Force-close one attempt as `Cancelled` after its stop already tripped the
 /// run's token: the guarded [`transition`] refused as stale (a newer
@@ -2846,5 +2951,76 @@ mod tests {
             .expect("late"),
             AdvanceOutcome::RefusedInFlight { .. }
         ));
+    }
+    /// Should-fix 3: the persisted hold round-trips (record → list →
+    /// clear), overwrites idempotently, and clearing a missing row is a
+    /// no-op — every release path calls clear unconditionally.
+    #[tokio::test]
+    async fn divert_hold_round_trips_and_clears_idempotently() {
+        let (pool, _guard) = file_pool("noite-target-hold").await;
+        assert!(list_divert_holds(&pool).await.expect("list").is_empty());
+        record_divert_hold(&pool, "app:a", "a", None, r#"[["w","abc"]]"#, "w")
+            .await
+            .expect("record");
+        record_divert_hold(&pool, "env:e", "a", Some("e"), r#"[["w","def"]]"#, "w")
+            .await
+            .expect("record env");
+        // A retried record overwrites the pins instead of duplicating.
+        record_divert_hold(&pool, "app:a", "a", None, r#"[["w","xyz"]]"#, "w")
+            .await
+            .expect("re-record");
+        let holds = list_divert_holds(&pool).await.expect("list");
+        assert_eq!(holds.len(), 2);
+        let app_hold = holds
+            .iter()
+            .find(|h| h.hold_key == "app:a")
+            .expect("app hold");
+        assert_eq!(app_hold.pins_json, r#"[["w","xyz"]]"#);
+        assert_eq!(app_hold.primary_script, "w");
+        assert_eq!(app_hold.environment_id, None);
+        clear_divert_hold(&pool, "app:a").await.expect("clear");
+        clear_divert_hold(&pool, "app:a")
+            .await
+            .expect("clear repeats");
+        clear_divert_hold(&pool, "missing")
+            .await
+            .expect("clear missing");
+        let holds = list_divert_holds(&pool).await.expect("list");
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].hold_key, "env:e");
+    }
+    /// The dead-lock recovery maps a worker-side holder back to the
+    /// deployment that drove it: unknown ids are never ours to release.
+    #[tokio::test]
+    async fn void_migration_attempt_maps_holder_to_deployment() {
+        let (pool, _guard) = file_pool("noite-target-migatt").await;
+        assert!(find_void_migration_attempt(&pool, "migatt_dead")
+            .await
+            .expect("find")
+            .is_none());
+        record_void_migration_attempt(&pool, "migatt_dead", "deploy-1")
+            .await
+            .expect("record");
+        assert_eq!(
+            find_void_migration_attempt(&pool, "migatt_dead")
+                .await
+                .expect("find")
+                .expect("row"),
+            VoidMigrationAttempt {
+                attempt_id: "migatt_dead".to_string(),
+                deployment_id: "deploy-1".to_string(),
+            }
+        );
+        record_void_migration_attempt(&pool, "migatt_dead", "deploy-2")
+            .await
+            .expect("re-record");
+        assert_eq!(
+            find_void_migration_attempt(&pool, "migatt_dead")
+                .await
+                .expect("find")
+                .expect("row")
+                .deployment_id,
+            "deploy-2"
+        );
     }
 }

@@ -384,6 +384,12 @@ async fn main() -> anyhow::Result<()> {
         // A stalled row spends the automatic-deploy budget like a failure.
         crate::host::auto_deploy::note_stalled(&pool, &swept).await;
     }
+    // A restart mid-divert left the route hold in the database but not in
+    // memory: reactivate the captured pins before the first tick rebuilds
+    // the edge table, so the fleet boots the previous version instead of
+    // the new, unmigrated generation. Runs before the orphan sweep below —
+    // the sweep then closes the interrupted attempt row as usual.
+    crate::host::deploy::restore_interrupted_diverts(&pool, &config).await;
     // Attempts the dead process left in-flight: no live run owns them (the
     // cancel registry starts empty), so every non-queued one closes as
     // failed here instead of 409ing every later upload forever. Queued

@@ -3039,9 +3039,55 @@ async fn deploy_inner_stages(
                 );
             }
             match capture_serving_pins(&cello, &staged.primary).await {
-                Ok(pins) => old_pins = Some(pins),
+                Ok(pins) => {
+                    // Persist the hold with the pins before the activate moves
+                    // the pointer: a restart from here on must re-hold the
+                    // route and reactivate these pins. A failed persist fails
+                    // the deploy with nothing activated, like a failed
+                    // capture.
+                    match serde_json::to_string(&pins.0) {
+                        Ok(pins_json) => {
+                            let key = divert_hold_key(app, target);
+                            let env_id = target.environment().map(|env| env.id.as_str());
+                            if let Err(e) = crate::deployment_target::record_divert_hold(
+                                pool, &key, &app.id, env_id, &pins_json, &pins.1,
+                            )
+                            .await
+                            {
+                                release_divert_hold(
+                                    pool,
+                                    cfg,
+                                    &mut route_hold,
+                                    &mut *progress,
+                                    app,
+                                    target,
+                                )
+                                .await;
+                                anyhow::bail!(
+                                    "migrate: persisting the route hold failed ({e:#}); nothing activated, the previous version keeps serving"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            release_divert_hold(
+                                pool,
+                                cfg,
+                                &mut route_hold,
+                                &mut *progress,
+                                app,
+                                target,
+                            )
+                            .await;
+                            anyhow::bail!(
+                                "migrate: encoding the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
+                            );
+                        }
+                    }
+                    old_pins = Some(pins);
+                }
                 Err(e) => {
-                    release_divert_hold(pool, cfg, &mut route_hold, &mut *progress).await;
+                    release_divert_hold(pool, cfg, &mut route_hold, &mut *progress, app, target)
+                        .await;
                     anyhow::bail!(
                         "migrate: capturing the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
                     );
@@ -3053,7 +3099,7 @@ async fn deploy_inner_stages(
         {
             Ok(stats) => stats,
             Err(e) => {
-                release_divert_hold(pool, cfg, &mut route_hold, &mut *progress).await;
+                release_divert_hold(pool, cfg, &mut route_hold, &mut *progress, app, target).await;
                 return Err(e);
             }
         };
@@ -3150,182 +3196,208 @@ async fn deploy_inner_stages(
     };
     // The activation above ran past the point of no return, so a stop from
     // here answers 409 (the run committed) and cannot abort the rest of the
-    // pipeline: the generation is already on the fleet.
-    for line in stats.log_lines() {
-        progress.log(DeployStatus::Deploying, &line).await?;
-    }
-    // The deploy succeeded, so Cello's map (when it wrote one) is final:
-    // read it now, chained through the build's own entry map when one
-    // exists. The bytes upload with the rest of the maps below.
+    // pipeline: the generation is already on the fleet. Every failure below
+    // runs the diverted abort (reactivate the captured pins, reload, release
+    // the hold, push): one error route, so no post-activate exit can drop
+    // the hold while the new, unmigrated generation serves. A non-diverted
+    // run holds nothing, so its error returns unchanged.
+    let mut fleet_stopped_early = false;
+    // Cello's map (when it wrote one) is final: read it now, chained through
+    // the build's own entry map when one exists. The sourcemap store below
+    // runs past the error block, so this lives outside it — and it is
+    // infallible (a missing map becomes a log string), never abort-worthy.
     let worker_map = crate::host::sourcemaps::read_cello_worker_map(&deploy_root, &worker_map_path)
         .await
         .map_err(|e| format!("{e:#}"));
+    let post_activate: anyhow::Result<()> = async {
+        for line in stats.log_lines() {
+            progress.log(DeployStatus::Deploying, &line).await?;
+        }
 
-    // Only production records the deployed Wrangler config on the app row:
-    // it is what the app's storage views render, and a preview's config
-    // must not overwrite it. A preview records its own config on its
-    // environment row (`environment.deployed_config`, F3) instead, so the
-    // data routes resolve the preview's bindings from the preview's config,
-    // never production's. The record lives on the row rather than in the
-    // preview's bucket prefix because the prefix is tenant-writable (the
-    // preview's own scoped key and release command can overwrite it) while
-    // the runner reads it back to hand to `cello` as config. Unconditional:
-    // a deploy that drops the config file clears the row instead of
-    // resurrecting stale bindings.
-    if environment.is_none() {
-        db::set_deployed_config(
-            pool,
-            &app.id,
-            effective_config(&deploy_root).await.as_deref(),
-        )
-        .await?;
-    } else if let Some(env) = target.environment() {
-        db::set_environment_deployed_config(
-            pool,
-            &env.id,
-            effective_config(&deploy_root).await.as_deref(),
-        )
-        .await?;
-    }
-
-    progress.check_cancel()?;
-    progress.step = "start";
-    // A diverted flip reloads onto the new generation while the route stays
-    // held; the migrate below runs against that reloaded fleet, and a
-    // failure there restores the captured pins (the pointer moved at the
-    // activate above), so the previous version keeps serving instead of
-    // stranding the new code behind the hold. Any other deploy fails open
-    // as before.
-    let reload_outcome: anyhow::Result<()> = async {
-        match &environment {
-            Some(_) => {
-                let Some(env) = target.environment() else {
-                    anyhow::bail!("environment deploy without its environment row");
-                };
-                supervisor::ensure_environment_fleet(pool, cfg, procs, logs, env).await?;
-                // A failed adoption fails the deploy with Cello's error: without
-                // this the old generation keeps serving and the row still says
-                // Success.
-                supervisor::reload_environment_fleet(env)
-                    .await
-                    .fail_deploy_on_failed(&supervisor::env_fleet_key(&env.app_slug, &env.label))?;
-                Ok(())
-            }
-            None => {
-                supervisor::ensure_fleet(pool, cfg, procs, logs, app).await?;
-                supervisor::reload_fleet(app)
-                    .await
-                    .fail_deploy_on_failed(&app.slug)?;
-                Ok(())
+        // Only production records the deployed Wrangler config on the app row:
+        // it is what the app's storage views render, and a preview's config
+        // must not overwrite it. A preview records its own config on its
+        // environment row (`environment.deployed_config`, F3) instead, so the
+        // data routes resolve the preview's bindings from the preview's config,
+        // never production's. The record lives on the row rather than in the
+        // preview's bucket prefix because the prefix is tenant-writable (the
+        // preview's own scoped key and release command can overwrite it) while
+        // the runner reads it back to hand to `cello` as config. Unconditional —
+        // except on a diverted flip, which records the new config only after its
+        // post-reload migrate succeeds below: an abort reactivates the old pins,
+        // so the row must keep describing the old (still serving) config, or the
+        // next deploy would decide `Staged` and invoke against a live node that
+        // never bound the database. A deploy that drops the config file clears
+        // the row instead of resurrecting stale bindings.
+        let new_config = effective_config(&deploy_root).await;
+        if !diverted {
+            if environment.is_none() {
+                db::set_deployed_config(pool, &app.id, new_config.as_deref()).await?;
+            } else if let Some(env) = target.environment() {
+                db::set_environment_deployed_config(pool, &env.id, new_config.as_deref()).await?;
             }
         }
-    }
-    .await;
-    if let Err(e) = reload_outcome {
-        if diverted {
-            let held = route_hold
-                .as_mut()
-                .expect("a diverted flip holds its route until the reload");
-            return Err(abort_diverted_deploy(
-                DivertAbort {
-                    pool,
-                    cfg,
-                    procs,
-                    logs,
-                    app,
-                    target,
-                    cello: &cello,
-                    old_pins: &old_pins,
-                    hold: held,
-                    progress: &mut *progress,
+
+        progress.check_cancel()?;
+        progress.step = "start";
+        // A diverted flip reloads onto the new generation while the route stays
+        // held; the migrate below runs against that reloaded fleet, and a
+        // failure there restores the captured pins (the pointer moved at the
+        // activate above), so the previous version keeps serving instead of
+        // stranding the new code behind the hold. Any other deploy fails open
+        // as before.
+        async {
+            match &environment {
+                Some(_) => {
+                    let Some(env) = target.environment() else {
+                        anyhow::bail!("environment deploy without its environment row");
+                    };
+                    supervisor::ensure_environment_fleet(pool, cfg, procs, logs, env).await?;
+                    // A failed adoption fails the deploy with Cello's error: without
+                    // this the old generation keeps serving and the row still says
+                    // Success.
+                    supervisor::reload_environment_fleet(env)
+                        .await
+                        .fail_deploy_on_failed(&supervisor::env_fleet_key(
+                            &env.app_slug,
+                            &env.label,
+                        ))?;
+                    Ok(())
+                }
+                None => {
+                    supervisor::ensure_fleet(pool, cfg, procs, logs, app).await?;
+                    supervisor::reload_fleet(app)
+                        .await
+                        .fail_deploy_on_failed(&app.slug)?;
+                    Ok(())
+                }
+            }
+        }
+        .await?;
+        // A non-diverted deploy releases here (no hold exists for it): the
+        // guarded publish below republishes the route. A diverted flip keeps
+        // its hold through the migrate below and releases there, so the
+        // publish only ever republishes a migrated generation. (The guard's
+        // drop is the backstop for any later `?` — the next tick then rebuilds
+        // the table with the route restored.)
+        if !diverted {
+            if let Some(mut held) = route_hold.take() {
+                held.release();
+            }
+        }
+
+        // "Running" (and this row's success) means the fleet answers its
+        // health/ready gate — not just that Cello was spawned. The reload above
+        // races a cold boot (`started Cello` then `reload failed (connection
+        // error)` within milliseconds), so confirm the gate before calling the
+        // deploy live. This deploy holds the app's claim, so the wait ends the
+        // moment the fleet is no longer a live child: a crash fails the deploy at
+        // once, and a stop or teardown in the window (nobody wants it serving,
+        // and a delete is queued on the claim) completes it as before.
+        let fleet_port = match &environment {
+            Some(env) => env.listen_port,
+            None => app.listen_port,
+        };
+        if let Some(port) = fleet_port {
+            let budget = std::time::Duration::from_secs(cfg.wake_timeout_s.max(1));
+            tokio::select! {
+                healthy = crate::host::sleep::wait_healthy(cfg, port, budget) => {
+                    if !healthy {
+                        anyhow::bail!("fleet not healthy within {}s", cfg.wake_timeout_s);
+                    }
+                }
+                fate = supervisor::fleet_gone(procs, &fleet) => match fate {
+                    supervisor::FleetFate::Removed => {
+                        tracing::info!(fleet = %fleet, "fleet stopped before its health gate; deploy recorded");
+                        fleet_stopped_early = true;
+                    }
+                    supervisor::FleetFate::Exited(why) => {
+                        anyhow::bail!("cello exited before answering its health gate: {why}");
+                    }
                 },
-                e,
-            )
-            .await);
-        }
-        return Err(e);
-    }
-    // A non-diverted deploy releases here (no hold exists for it): the
-    // guarded publish below republishes the route. A diverted flip keeps
-    // its hold through the migrate below and releases there, so the
-    // publish only ever republishes a migrated generation. (The guard's
-    // drop is the backstop for any later `?` — the next tick then rebuilds
-    // the table with the route restored.)
-    if !diverted {
-        if let Some(mut held) = route_hold.take() {
-            held.release();
-        }
-    }
-
-    // "Running" (and this row's success) means the fleet answers its
-    // health/ready gate — not just that Cello was spawned. The reload above
-    // races a cold boot (`started Cello` then `reload failed (connection
-    // error)` within milliseconds), so confirm the gate before calling the
-    // deploy live. This deploy holds the app's claim, so the wait ends the
-    // moment the fleet is no longer a live child: a crash fails the deploy at
-    // once, and a stop or teardown in the window (nobody wants it serving,
-    // and a delete is queued on the claim) completes it as before.
-    let fleet_port = match &environment {
-        Some(env) => env.listen_port,
-        None => app.listen_port,
-    };
-    let mut fleet_stopped_early = false;
-    if let Some(port) = fleet_port {
-        let budget = std::time::Duration::from_secs(cfg.wake_timeout_s.max(1));
-        tokio::select! {
-            healthy = crate::host::sleep::wait_healthy(cfg, port, budget) => {
-                if !healthy {
-                    anyhow::bail!("fleet not healthy within {}s", cfg.wake_timeout_s);
-                }
             }
-            fate = supervisor::fleet_gone(procs, &fleet) => match fate {
-                supervisor::FleetFate::Removed => {
-                    tracing::info!(fleet = %fleet, "fleet stopped before its health gate; deploy recorded");
-                    fleet_stopped_early = true;
-                }
-                supervisor::FleetFate::Exited(why) => {
-                    anyhow::bail!("cello exited before answering its health gate: {why}");
-                }
-            },
         }
-    }
-    // Candidate fleet healthy (or adopted): it stages next. A newer
-    // generation that won meanwhile stops this run before any migration
-    // touches durable state.
-    if !super::target_fence::step(pool, fence, TargetDeployStatus::Staging).await? {
-        anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
-    }
+        // Candidate fleet healthy (or adopted): it stages next. A newer
+        // generation that won meanwhile stops this run before any migration
+        // touches durable state.
+        if !super::target_fence::step(pool, fence, TargetDeployStatus::Staging).await? {
+            anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
+        }
 
-    // Migrations resolve here (applied against the staged candidate above,
-    // applied against the adopted fleet below, or verified current — a stop
-    // in the window defers them with a redeploy note in the deploy log).
-    if !super::target_fence::step(pool, fence, TargetDeployStatus::Migrating).await? {
-        anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
-    }
+        // Migrations resolve here (applied against the staged candidate above,
+        // applied against the adopted fleet below, or verified current — a stop
+        // in the window defers them with a redeploy note in the deploy log).
+        if !super::target_fence::step(pool, fence, TargetDeployStatus::Migrating).await? {
+            anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
+        }
 
-    // D1 migrations for Void apps (SPEC, Deploy pipeline): a staged-path
-    // redeploy already ran them against the staged generation above, so only
-    // a first deploy — a fleet no staged invoke could reach — or a diverted
-    // flip runs them here, against the adopted fleet, before the deploy is
-    // marked success. A diverted flip holds its route (503) across this, so
-    // public traffic never reaches the new worker unmigrated; a failure
-    // restores the captured pins. A stop in the window skips them like it
-    // skips the gate (redeploy to run them); anything else failing fails
-    // the deploy.
-    if void_app && !migrated_staged && !fleet_stopped_early {
-        if diverted {
-            // The first touch creates databases the live version never
-            // bound: a staged invoke cannot migrate them (the D1 route has
-            // no store behind it until the worker runs — proven live, the
-            // post-activate staged-pins invoke fails the same D1_ERROR as
-            // the pre-activation one), so the diverted delivery runs
-            // against the reloaded fleet, like a first deploy. The claim
-            // is the point of no return: a stop past it is refused, like
-            // the staged path. A newer generation cannot exist here
-            // (same-app deploys serialize on the app claim), so a failure
-            // restores the captured pins below.
-            let diverted_migrate: anyhow::Result<()> = async {
-                claim_migrating_stage(pool, fence, &mut *progress).await?;
+        // D1 migrations for Void apps (SPEC, Deploy pipeline): a staged-path
+        // redeploy already ran them against the staged generation above, so only
+        // a first deploy — a fleet no staged invoke could reach — or a diverted
+        // flip runs them here, against the adopted fleet, before the deploy is
+        // marked success. A diverted flip holds its route (503) across this, so
+        // public traffic never reaches the new worker unmigrated; a failure
+        // restores the captured pins. A stop in the window skips them like it
+        // skips the gate (redeploy to run them); anything else failing fails
+        // the deploy.
+        if void_app && !migrated_staged && !fleet_stopped_early {
+            if diverted {
+                // The first touch creates databases the live version never
+                // bound: a staged invoke cannot migrate them (the D1 route has
+                // no store behind it until the worker runs — proven live, the
+                // post-activate staged-pins invoke fails the same D1_ERROR as
+                // the pre-activation one), so the diverted delivery runs
+                // against the reloaded fleet, like a first deploy. The claim
+                // is the point of no return: a stop past it is refused, like
+                // the staged path. A newer generation cannot exist here
+                // (same-app deploys serialize on the app claim), so a failure
+                // restores the captured pins below.
+                let diverted_migrate: anyhow::Result<()> = async {
+                    claim_migrating_stage(pool, fence, &mut *progress).await?;
+                    migrate_void_app(MigrateInputs {
+                        pool,
+                        cfg,
+                        app,
+                        target,
+                        src_dir: &src_dir,
+                        deploy_root: &deploy_root,
+                        commit_sha: &commit_sha,
+                        progress: &mut *progress,
+                    })
+                    .await?;
+                    seed_preview_after_migrate(
+                        cfg,
+                        &cello,
+                        &scope_key,
+                        &deploy_root,
+                        &src_dir,
+                        target,
+                        &mut *progress,
+                    )
+                    .await?;
+                    Ok(())
+                }
+                .await;
+                diverted_migrate?;
+                // The reloaded fleet runs the migrated generation: the new config
+                // describes what serves now, so record it before releasing the
+                // hold for the guarded publish below.
+                if environment.is_none() {
+                    db::set_deployed_config(pool, &app.id, new_config.as_deref()).await?;
+                } else if let Some(env) = target.environment() {
+                    db::set_environment_deployed_config(pool, &env.id, new_config.as_deref())
+                        .await?;
+                }
+                // The fleet runs the migrated generation: clear the persisted
+                // hold before releasing the memory one, so a crash from here
+                // on never re-holds a migrated generation at boot. Then
+                // release the hold so the guarded publish below republishes
+                // the route.
+                clear_divert_hold_row(pool, app, target).await;
+                if let Some(mut held) = route_hold.take() {
+                    held.release();
+                }
+            } else {
                 migrate_void_app(MigrateInputs {
                     pool,
                     cfg,
@@ -3347,76 +3419,60 @@ async fn deploy_inner_stages(
                     &mut *progress,
                 )
                 .await?;
-                Ok(())
             }
-            .await;
-            if let Err(e) = diverted_migrate {
-                let held = route_hold
-                    .as_mut()
-                    .expect("a diverted flip holds its route until its migrate completes");
-                return Err(abort_diverted_deploy(
-                    DivertAbort {
-                        pool,
-                        cfg,
-                        procs,
-                        logs,
-                        app,
-                        target,
-                        cello: &cello,
-                        old_pins: &old_pins,
-                        hold: held,
-                        progress: &mut *progress,
-                    },
-                    e,
-                )
-                .await);
+        } else if void_app && !migrated_staged {
+            if diverted {
+                // The fleet vanished mid-deploy (a teardown raced it): nothing
+                // can run the migrations, so unhold and let the publish below
+                // point the route at the new generation like any other deploy
+                // whose fleet stopped early — a redeploy recovers. The deploy
+                // still publishes, so the new config is recorded as before.
+                if environment.is_none() {
+                    db::set_deployed_config(pool, &app.id, new_config.as_deref()).await?;
+                } else if let Some(env) = target.environment() {
+                    db::set_environment_deployed_config(pool, &env.id, new_config.as_deref())
+                        .await?;
+                }
+                clear_divert_hold_row(pool, app, target).await;
+                if let Some(mut held) = route_hold.take() {
+                    held.release();
+                }
             }
-            // The fleet runs the migrated generation: release the hold so
-            // the guarded publish below republishes the route.
-            if let Some(mut held) = route_hold.take() {
-                held.release();
-            }
-        } else {
-            migrate_void_app(MigrateInputs {
-                pool,
-                cfg,
-                app,
-                target,
-                src_dir: &src_dir,
-                deploy_root: &deploy_root,
-                commit_sha: &commit_sha,
-                progress: &mut *progress,
-            })
-            .await?;
-            seed_preview_after_migrate(
-                cfg,
-                &cello,
-                &scope_key,
-                &deploy_root,
-                &src_dir,
-                target,
-                &mut *progress,
-            )
-            .await?;
-        }
-    } else if void_app && !migrated_staged {
-        if diverted {
-            // The fleet vanished mid-deploy (a teardown raced it): nothing
-            // can run the migrations, so unhold and let the publish below
-            // point the route at the new generation like any other deploy
-            // whose fleet stopped early — a redeploy recovers.
-            if let Some(mut held) = route_hold.take() {
-                held.release();
-            }
-        }
-        progress
+            progress
             .log(
                 DeployStatus::Deploying,
                 "migrate: skipped (the fleet stopped before its health gate; redeploy to run migrations)\n",
             )
             .await?;
+        }
+        Ok(())
     }
-
+    .await;
+    // One error route for everything past the activate: a diverted flip
+    // still holds its route here, so restore the captured pins (the abort
+    // reactivates, reloads, releases and pushes); anything else returns the
+    // failure unchanged.
+    if let Err(e) = post_activate {
+        if let Some(held) = route_hold.as_mut() {
+            return Err(abort_diverted_deploy(
+                DivertAbort {
+                    pool,
+                    cfg,
+                    procs,
+                    logs,
+                    app,
+                    target,
+                    cello: &cello,
+                    old_pins: &old_pins,
+                    hold: held,
+                    progress: &mut *progress,
+                },
+                e,
+            )
+            .await);
+        }
+        return Err(e);
+    }
     // D1 migrations for non-Void apps: a redeploy already ran them between
     // stage and activate above, so only a first deploy — or a redeploy whose
     // prior fleet could not boot — runs them here, against the adopted fleet,
@@ -3580,6 +3636,305 @@ async fn begin_migrate(
         void_deploy::ensure_proxy_token(inputs.pool, &inputs.app.id, environment_id).await?;
     Ok(MigrateSetup { files, proxy_token })
 }
+/// A D1-side migration lock a dead attempt still holds: the worker keeps one
+/// row (`name = 'app'`) in `_void_migration_lock` per database plus its
+/// `_void_migration_attempts` record, and refuses every new attempt with
+/// `migration already in progress for attempt <migatt_…>` until the holder
+/// is terminal. A restart mid-migrate orphans the holder `running` forever,
+/// wedging every later deploy with pending migrations on that database
+/// (migrating a different database never contends — its lock lives in its
+/// own D1 — which is how one deploy can pass while the wedge persists).
+/// Recovery releases the holder only when all of these hold: the id names a
+/// runner-driven attempt, its deployment closed with no live token, the lock
+/// row still names it, and the lock is older than
+/// [`DEAD_MIGRATION_LOCK_STALE_SECS`]. Anything else fails the deploy as
+/// before — a live run's lock is never touched.
+const DEAD_MIGRATION_LOCK_STALE_SECS: i64 = 1800;
+
+/// What the dead-lock recovery needs beyond the protocol client: the cello
+/// invocation shape for direct D1 reads/writes plus the deploy's identity.
+/// Built by both migrate callers; `None` keeps the old fail-as-before path
+/// (e.g. tests driving the protocol without a fleet).
+struct LockRecoverCtx<'a> {
+    pool: &'a SqlitePool,
+    cfg: &'a Config,
+    cello_bin: &'a str,
+    bucket: String,
+    endpoint: &'a str,
+    region: &'a str,
+    scope_key: String,
+    app_id: &'a str,
+    deploy_root: &'a Path,
+}
+
+/// The holder id is ours to interpolate: `migatt_` plus alphanumerics —
+/// never quote it into SQL without this.
+fn migration_holder_id_valid(id: &str) -> bool {
+    id.len() > "migatt_".len()
+        && id.starts_with("migatt_")
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A lock older than the stale budget is no live run's: a live migrate caps
+/// at the 300 s worker execution plus retries, so 30 minutes is far past
+/// any run that could still be driving it. Unparsable timestamps fail
+/// closed toward keeping the lock.
+fn migration_lock_stale(acquired_at: &str, now_ms: i64) -> bool {
+    let Ok(acquired) = chrono::DateTime::parse_from_rfc3339(acquired_at) else {
+        return false;
+    };
+    now_ms.saturating_sub(acquired.timestamp_millis())
+        > DEAD_MIGRATION_LOCK_STALE_SECS.saturating_mul(1000)
+}
+
+/// The full reclaim rule: a known runner-driven attempt, a closed deployment
+/// with no live token, the lock row still naming it, and a stale lock.
+fn dead_lock_reclaimable(
+    known_attempt: bool,
+    deployment_closed: bool,
+    holder_matches_lock: bool,
+    lock_stale: bool,
+) -> bool {
+    known_attempt && deployment_closed && holder_matches_lock && lock_stale
+}
+
+/// Whether the deployment that drove one worker attempt is gone: no live
+/// token under its key, and its legacy row terminal (or, with no legacy
+/// row — a tip deploy whose row write failed carries its sha — no attempt
+/// row for that sha still in flight). A live run always holds its token
+/// until it ends, so a token alone vetoes the release.
+async fn migration_deployment_closed(
+    pool: &SqlitePool,
+    app_id: &str,
+    deployment_key: &str,
+) -> bool {
+    if crate::host::cancel::CANCELS.contains(deployment_key) {
+        return false;
+    }
+    match db::get_deploy(pool, app_id, deployment_key).await {
+        Ok(Some(row)) => row.status.is_terminal(),
+        Ok(None) => {
+            let in_flight: Option<(String,)> = sqlx::query_as(
+                "SELECT td.id FROM target_deployment td \
+                 JOIN deployment_target t ON t.id = td.target_id \
+                 WHERE t.app_id = ? AND td.sha = ? \
+                 AND td.status IN ('queued','building','checking','staging','migrating','activating') \
+                 LIMIT 1",
+            )
+            .bind(app_id)
+            .bind(deployment_key)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+            in_flight.is_none()
+        }
+        Err(_) => false,
+    }
+}
+
+/// One `cello d1 execute --json` against this target's own bucket: the same
+/// invocation shape the tenant migrator uses, so the SQL lands in the
+/// tenant's own D1 only. Returns the decoded value on success.
+async fn cello_d1_execute_json(
+    ctx: &LockRecoverCtx<'_>,
+    db_name: &str,
+    sql: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let Some(project) = ctx.deploy_root.to_str() else {
+        anyhow::bail!("deploy root is not valid UTF-8");
+    };
+    let env_owned = crate::host::s3::cello_cli_env(ctx.cfg, &ctx.scope_key);
+    let container_platform = format!("linux/{}", go_arch(std::env::consts::ARCH));
+    let mut env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    env.push(("CELLO_CONTAINER_PLATFORM", container_platform.as_str()));
+    let args = [
+        "d1",
+        "execute",
+        db_name,
+        "--command",
+        sql,
+        "--json",
+        project,
+        "--bucket",
+        ctx.bucket.as_str(),
+        "--endpoint",
+        ctx.endpoint,
+        "--region",
+        ctx.region,
+    ];
+    let output = crate::host::exec::run_cmd_output(
+        ctx.cello_bin,
+        &args,
+        None,
+        &env,
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "cello d1 execute failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        );
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| anyhow::anyhow!("cello d1 execute output is not UTF-8: {e}"))?;
+    serde_json::from_str(&stdout)
+        .map_err(|e| anyhow::anyhow!("cello d1 execute output does not parse: {e}"))
+}
+
+/// The first data row of a `d1 execute --json` value: a bare array, or an
+/// object carrying the rows under `results`.
+fn d1_first_row(value: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    match value {
+        serde_json::Value::Array(rows) => rows.first()?.as_object(),
+        serde_json::Value::Object(map) => map.get("results")?.as_array()?.first()?.as_object(),
+        _ => None,
+    }
+}
+
+/// Release a dead attempt's D1-side lock on one database, then retry the
+/// migrate with a fresh attempt: returns the retry's response when the
+/// release ran, `None` when the holder is not provably dead (the caller
+/// fails with the original lock error). Every step is guarded — an unknown
+/// attempt id, a live-or-unknown deployment, a lock naming another attempt,
+/// a fresh or unreadable lock timestamp, or a failed verification all veto
+/// the release — and the SQL mirrors the worker's own statements exactly
+/// (`releaseAttemptLock` + `attemptUpdate`, closed as `failed`).
+async fn recover_dead_migration_lock(
+    ctx: &LockRecoverCtx<'_>,
+    client: &void_migrate::MigrationClient,
+    progress: &mut Progress<'_>,
+    holder: &str,
+    deployment_id: &str,
+) -> Option<void_migrate::MigrateResponse> {
+    if !migration_holder_id_valid(holder) {
+        return None;
+    }
+    let mapping = match crate::deployment_target::find_void_migration_attempt(ctx.pool, holder)
+        .await
+    {
+        Ok(mapping) => mapping,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "dead-lock recovery: attempt lookup failed");
+            return None;
+        }
+    };
+    let mapping = mapping?;
+    if !migration_deployment_closed(ctx.pool, ctx.app_id, &mapping.deployment_id).await {
+        tracing::info!(
+            holder,
+            "dead-lock recovery: owning deployment still live, keeping the lock"
+        );
+        return None;
+    }
+    let db_names = migrating_d1_databases(ctx.deploy_root)
+        .await
+        .unwrap_or_default();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for db_name in &db_names {
+        if recover_dead_lock_in_db(
+            ctx,
+            progress,
+            holder,
+            &mapping.deployment_id,
+            db_name,
+            now_ms,
+        )
+        .await
+        .is_some()
+        {
+            let attempt_id = void_migrate::mint_attempt_id();
+            let _ = crate::deployment_target::record_void_migration_attempt(
+                ctx.pool,
+                &attempt_id,
+                deployment_id,
+            )
+            .await;
+            return Some(client.migrate_app(&attempt_id, deployment_id).await);
+        }
+    }
+    None
+}
+
+/// Release the holder on one database when its lock row still names it and
+/// the lock is stale: returns the holder on success, `None` to try the next
+/// database (or fail as before when none matched).
+async fn recover_dead_lock_in_db(
+    ctx: &LockRecoverCtx<'_>,
+    progress: &mut Progress<'_>,
+    holder: &str,
+    owner_deployment: &str,
+    db_name: &str,
+    now_ms: i64,
+) -> Option<()> {
+    let lock_value = cello_d1_execute_json(
+        ctx,
+        db_name,
+        "SELECT attempt_id, acquired_at FROM _void_migration_lock WHERE name = 'app'",
+    )
+    .await
+    .ok()?;
+    let row = d1_first_row(&lock_value)?;
+    let holder_matches = row.get("attempt_id").and_then(|v| v.as_str()) == Some(holder);
+    let stale = row
+        .get("acquired_at")
+        .and_then(|v| v.as_str())
+        .is_some_and(|at| migration_lock_stale(at, now_ms));
+    if !dead_lock_reclaimable(true, true, holder_matches, stale) {
+        return None;
+    }
+    let _ = progress
+        .log(
+            DeployStatus::Deploying,
+            &format!(
+                "migrate: releasing a dead migration lock (attempt {holder} owned by closed deploy {owner_deployment}); retrying with a fresh attempt\n"
+            ),
+        )
+        .await;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let release_sql =
+        format!("DELETE FROM _void_migration_lock WHERE name = 'app' AND attempt_id = '{holder}'");
+    if cello_d1_execute_json(ctx, db_name, &release_sql)
+        .await
+        .is_err()
+    {
+        tracing::warn!(db = %db_name, "dead-lock recovery: lock delete failed");
+        return None;
+    }
+    let close_sql = format!(
+        "UPDATE _void_migration_attempts SET status = 'failed', completed_at = '{now}', \
+         error = 'released by the runner: owning deploy closed with the attempt still running' \
+         WHERE attempt_id = '{holder}' AND status = 'running'"
+    );
+    if cello_d1_execute_json(ctx, db_name, &close_sql)
+        .await
+        .is_err()
+    {
+        tracing::warn!(db = %db_name, "dead-lock recovery: attempt close failed");
+        return None;
+    }
+    // Verify before retrying: the lock must be gone or name another attempt
+    // (a concurrent run took it — never steal that one).
+    let verify = cello_d1_execute_json(
+        ctx,
+        db_name,
+        "SELECT attempt_id FROM _void_migration_lock WHERE name = 'app'",
+    )
+    .await
+    .ok()?;
+    let still_ours = d1_first_row(&verify)
+        .and_then(|row| row.get("attempt_id"))
+        .and_then(|v| v.as_str())
+        == Some(holder);
+    if still_ours {
+        tracing::warn!(db = %db_name, "dead-lock recovery: lock still held after release");
+        return None;
+    }
+    Some(())
+}
 
 /// Fail-closed probe-miss classification: when the deploy has pending
 /// migrations, an answered probe that is not the v2 migration endpoint
@@ -3639,6 +3994,7 @@ async fn drive_migration_protocol(
     client: &void_migrate::MigrationClient,
     deploy_root: &Path,
     deployment_id: &str,
+    recover: Option<&LockRecoverCtx<'_>>,
 ) -> anyhow::Result<()> {
     // An answered probe without a v2 shape means no v2 handler (a 404
     // from the inputs.app router, a legacy-only runtime), decided below
@@ -3721,9 +4077,33 @@ async fn drive_migration_protocol(
                 )
                 .await?;
         }
-        let response = client
-            .migrate_app(&void_migrate::mint_attempt_id(), deployment_id)
-            .await;
+        let attempt_id = void_migrate::mint_attempt_id();
+        // Record the attempt beside our deployment id: a later deploy proves
+        // a `migration already in progress` holder dead from this mapping
+        // before releasing its D1-side lock. Best-effort: the table is
+        // advisory, never on the deploy's critical path.
+        let _ = crate::deployment_target::record_void_migration_attempt(
+            progress.pool,
+            &attempt_id,
+            deployment_id,
+        )
+        .await;
+        let mut response = client.migrate_app(&attempt_id, deployment_id).await;
+        // A lock held by a dead attempt (a restart mid-migrate orphaned its
+        // worker-side row `running`): release it when it provably owns no
+        // live run, then retry once with a fresh attempt.
+        if !response.ok {
+            if let (Some(ctx), Some(holder)) = (
+                recover,
+                void_migrate::locked_holder_attempt(response.error.as_deref()),
+            ) {
+                if let Some(retry) =
+                    recover_dead_migration_lock(ctx, client, progress, holder, deployment_id).await
+                {
+                    response = retry;
+                }
+            }
+        }
         log_migrate_warnings(progress, &response).await?;
         if !response.ok {
             anyhow::bail!(
@@ -3825,6 +4205,21 @@ async fn migrate_void_app_staged(
         .id
         .clone()
         .unwrap_or_else(|| inputs.commit_sha.to_string());
+    let scope_key = match inputs.target.environment() {
+        Some(env) => crate::host::credentials::Scope::environment(env).key(),
+        None => crate::host::credentials::Scope::app(inputs.app).key(),
+    };
+    let recover = LockRecoverCtx {
+        pool: inputs.pool,
+        cfg: inputs.cfg,
+        cello_bin: cello.cello_bin,
+        bucket: cello.bucket.to_string(),
+        endpoint: cello.endpoint,
+        region: cello.region,
+        scope_key,
+        app_id: &inputs.app.id,
+        deploy_root: inputs.deploy_root,
+    };
     drive_migration_protocol(
         inputs.progress,
         &fleet,
@@ -3832,6 +4227,7 @@ async fn migrate_void_app_staged(
         &client,
         inputs.deploy_root,
         &deployment_id,
+        Some(&recover),
     )
     .await
 }
@@ -4006,6 +4402,21 @@ async fn migrate_void_app(inputs: MigrateInputs<'_, '_, '_>) -> anyhow::Result<(
         .id
         .clone()
         .unwrap_or_else(|| inputs.commit_sha.to_string());
+    let scope_key = match inputs.target.environment() {
+        Some(env) => crate::host::credentials::Scope::environment(env).key(),
+        None => crate::host::credentials::Scope::app(inputs.app).key(),
+    };
+    let recover = LockRecoverCtx {
+        pool: inputs.pool,
+        cfg: inputs.cfg,
+        cello_bin: inputs.cfg.cello_bin.as_str(),
+        bucket: inputs.target.bucket(inputs.app),
+        endpoint: inputs.cfg.s3_endpoint.as_str(),
+        region: inputs.cfg.aws_region.as_str(),
+        scope_key,
+        app_id: &inputs.app.id,
+        deploy_root: inputs.deploy_root,
+    };
     drive_migration_protocol(
         inputs.progress,
         &fleet,
@@ -4013,10 +4424,10 @@ async fn migrate_void_app(inputs: MigrateInputs<'_, '_, '_>) -> anyhow::Result<(
         &client,
         inputs.deploy_root,
         &deployment_id,
+        Some(&recover),
     )
     .await
 }
-
 /// Run a non-Void app's D1 `migrations_dir` through Cello's own migrator
 /// (`cello d1 migrations apply`, wrangler semantics: ordered `NNNN_name.sql`
 /// files from `migrations_dir` — default `migrations` — tracked in a
@@ -4762,20 +5173,18 @@ async fn abort_diverted_deploy(
                     .old_pins
                     .as_ref()
                     .expect("the plan reactivates only with captured pins");
-                if let Err(e) = abort
+                // Best-effort: a failed log line must never skip the
+                // reactivate it announces.
+                let _ = abort
                     .progress
                     .log(
                         DeployStatus::Deploying,
                         "migrate failed: reactivating the previous version\n",
                     )
+                    .await;
+                void_cohost::cello_activate(abort.cello, pins, primary)
                     .await
-                {
-                    Err(e)
-                } else {
-                    void_cohost::cello_activate(abort.cello, pins, primary)
-                        .await
-                        .map(|_| ())
-                }
+                    .map(|_| ())
             }
             DivertRestoreStep::ReloadFleet => match abort.target.environment() {
                 Some(env) => {
@@ -4823,9 +5232,16 @@ async fn abort_diverted_deploy(
                 Ok(())
             }
             DivertRestoreStep::PushRoutes => {
-                crate::host::edge_table::push_routes(abort.pool, abort.cfg)
-                    .await
-                    .map(|_| ())
+                let pushed = crate::host::edge_table::push_routes(abort.pool, abort.cfg).await;
+                // The restored route published: the persisted hold can go —
+                // the memory hold released in the step before, so a crash
+                // from here on rebuilds the table open, onto the restored
+                // generation. A failed push keeps the row; the attempt row is
+                // failed, so the next boot treats it as stale and clears it.
+                if pushed.is_ok() {
+                    clear_divert_hold_row(abort.pool, abort.app, abort.target).await;
+                }
+                pushed.map(|_| ())
             }
         };
         if let Err(e) = outcome {
@@ -4850,6 +5266,146 @@ async fn abort_diverted_deploy(
     }
 }
 
+/// One persisted divert hold per held target: `app:<id>` for production,
+/// `env:<id>` for a preview environment.
+fn divert_hold_key(app: &App, target: &DeployTarget) -> String {
+    match target.environment() {
+        Some(env) => format!("env:{}", env.id),
+        None => format!("app:{}", app.id),
+    }
+}
+
+/// Delete the persisted hold row when the memory hold releases: a row
+/// surviving to boot always means the process died mid-divert. Best-effort
+/// (the deploy already succeeded or already failed); a surviving row is
+/// harmless — the boot sweep treats it as an interrupted divert.
+async fn clear_divert_hold_row(pool: &SqlitePool, app: &App, target: &DeployTarget) {
+    if let Err(e) =
+        crate::deployment_target::clear_divert_hold(pool, &divert_hold_key(app, target)).await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "diverted-deploy hold row clear failed");
+    }
+}
+/// Boot recovery for diverted flips the dead process left mid-flight: for
+/// every persisted hold, reactivate the captured pins (the pointer already
+/// moved, the new generation never migrated) before the first tick rebuilds
+/// the edge table and the sweep below closes the attempt row. Rows with no
+/// in-flight attempt left are stale and just clear. A failed reactivate
+/// re-holds the route in memory and keeps the row: the app answers 503
+/// Starting instead of serving unmigrated code, and the next deploy
+/// re-diverts from the still-recorded old config and either migrates or
+/// restores. Best-effort throughout: a failure here must never fail the boot.
+pub(crate) async fn restore_interrupted_diverts(pool: &SqlitePool, cfg: &Config) {
+    let holds = match crate::deployment_target::list_divert_holds(pool).await {
+        Ok(holds) => holds,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "interrupted-divert restore: hold list failed");
+            return;
+        }
+    };
+    for hold in &holds {
+        restore_interrupted_divert(pool, cfg, hold).await;
+    }
+}
+
+/// Restore one persisted hold: reactivate the captured pins when the target
+/// still has an in-flight attempt, else clear the stale row.
+async fn restore_interrupted_divert(
+    pool: &SqlitePool,
+    cfg: &Config,
+    hold: &crate::deployment_target::DivertHold,
+) {
+    let Some(app) = db::get_app(pool, &hold.app_id).await.unwrap_or(None) else {
+        tracing::warn!(app = %hold.app_id, "interrupted-divert restore: app gone, clearing the hold row");
+        let _ = crate::deployment_target::clear_divert_hold(pool, &hold.hold_key).await;
+        return;
+    };
+    let target = match &hold.environment_id {
+        Some(env_id) => match db::get_environment(pool, env_id).await.unwrap_or(None) {
+            Some(env) => DeployTarget::Environment(Box::new(env)),
+            None => {
+                tracing::warn!(env = %env_id, "interrupted-divert restore: environment gone, clearing the hold row");
+                let _ = crate::deployment_target::clear_divert_hold(pool, &hold.hold_key).await;
+                return;
+            }
+        },
+        None => DeployTarget::Production,
+    };
+    let target_id = match &target {
+        DeployTarget::Production => {
+            crate::deployment_target::ensure_production_target(pool, &app.id).await
+        }
+        DeployTarget::Environment(env) => {
+            crate::deployment_target::ensure_preview_target(pool, &app.id, &env.git_ref).await
+        }
+    };
+    let target_id = match target_id {
+        Ok(row) => row.id,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "interrupted-divert restore: target lookup failed");
+            return;
+        }
+    };
+    if crate::deployment_target::in_flight_deployment(pool, &target_id)
+        .await
+        .unwrap_or(None)
+        .is_none()
+    {
+        // No in-flight attempt: the deploy finished (or its row already
+        // closed) — a stale row, not an interrupted divert.
+        tracing::info!(hold = %hold.hold_key, "interrupted-divert restore: no in-flight attempt, clearing the stale hold row");
+        let _ = crate::deployment_target::clear_divert_hold(pool, &hold.hold_key).await;
+        return;
+    }
+    let pins: Vec<(String, String)> = match serde_json::from_str(&hold.pins_json) {
+        Ok(pins) => pins,
+        Err(e) => {
+            tracing::warn!(error = %e, "interrupted-divert restore: pins do not parse, keeping the hold for a redeploy");
+            rehold_interrupted_divert(&app, &target);
+            return;
+        }
+    };
+    let scope_key = match &target {
+        DeployTarget::Production => crate::host::credentials::Scope::app(&app).key(),
+        DeployTarget::Environment(env) => crate::host::credentials::Scope::environment(env).key(),
+    };
+    let bucket = target.bucket(&app);
+    let env_owned = crate::host::s3::cello_cli_env(cfg, &scope_key);
+    let container_platform = format!("linux/{}", go_arch(std::env::consts::ARCH));
+    let mut env: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    env.push(("CELLO_CONTAINER_PLATFORM", container_platform.as_str()));
+    let cello = crate::host::void_cohost::CelloDeploy {
+        cello_bin: cfg.cello_bin.as_str(),
+        env: &env,
+        bucket: bucket.as_str(),
+        endpoint: cfg.s3_endpoint.as_str(),
+        region: cfg.aws_region.as_str(),
+        timeout: std::time::Duration::from_secs(120),
+        sourcemap: None,
+    };
+    match crate::host::void_cohost::cello_activate(&cello, &pins, &hold.primary_script).await {
+        Ok(_) => {
+            tracing::info!(hold = %hold.hold_key, "interrupted-divert restore: reactivated the previous version");
+            let _ = crate::deployment_target::clear_divert_hold(pool, &hold.hold_key).await;
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "interrupted-divert restore: reactivate failed, keeping the hold for a redeploy");
+            rehold_interrupted_divert(&app, &target);
+        }
+    }
+}
+
+/// Re-assert a restore-failed divert's route hold in memory so the first
+/// tick's table build keeps answering 503 Starting (never the unmigrated
+/// generation) until a redeploy re-diverts and recovers.
+fn rehold_interrupted_divert(app: &App, target: &DeployTarget) {
+    let held = match target.environment() {
+        Some(env) => crate::host::edge_table::HeldTarget::Env(env.id.clone()),
+        None => crate::host::edge_table::HeldTarget::App(app.id.clone()),
+    };
+    crate::host::edge_table::hold_target(held);
+}
+
 /// Release a diverted deploy's route hold and push the restored table: for
 /// failures before the activate moved the pointer (capture/activate), where
 /// there is nothing to reactivate. Best-effort: the original failure stays
@@ -4859,10 +5415,13 @@ async fn release_divert_hold(
     cfg: &Config,
     hold: &mut Option<crate::host::edge_table::RouteHold>,
     progress: &mut Progress<'_>,
+    app: &App,
+    target: &DeployTarget,
 ) {
     if let Some(mut held) = hold.take() {
         held.release();
     }
+    clear_divert_hold_row(pool, app, target).await;
     if let Err(e) = crate::host::edge_table::push_routes(pool, cfg).await {
         tracing::warn!(error = %format!("{e:#}"), "diverted-deploy hold release push failed");
         let _ = progress
@@ -5757,10 +6316,11 @@ mod tests {
     use super::{
         activate_after_staged_migrate, ci_cache_volume, ci_cache_volume_install_prefix,
         ci_cache_volume_prefix, ci_container_budgets, contained_deploy_root,
-        convert_failure_detail, decide_staged_delivery, divert_restore_plan, export_d1_database,
-        failure_summary, go_arch, has_build_script, has_pending_tenant_migrations,
-        has_pending_void_migrations, log_migrate_warnings, migrate_void_app,
-        migrate_void_app_staged, parse_serving_pins, parse_wrangler_build,
+        convert_failure_detail, dead_lock_reclaimable, decide_staged_delivery, divert_restore_plan,
+        export_d1_database, failure_summary, go_arch, has_build_script,
+        has_pending_tenant_migrations, has_pending_void_migrations, log_migrate_warnings,
+        migrate_void_app, migrate_void_app_staged, migration_deployment_closed,
+        migration_holder_id_valid, migration_lock_stale, parse_serving_pins, parse_wrangler_build,
         pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted, refuse_probe_miss,
         refuse_staged_unavailable, sanitize_snapshot_name, seed_preview_after_migrate,
         snapshot_object_key, snapshot_production_d1_before_migrate, translate_wrangler_config,
@@ -8023,6 +8583,111 @@ mod tests {
         };
         assert!(reason.contains("does not parse"), "{reason}");
     }
+    /// N3: a failed divert restores the old pins without touching the
+    /// recorded config (the new config lands only after a successful
+    /// post-reload migrate), so a retry with the same pending migrations
+    /// decides the divert path again — never `Staged` (which would invoke
+    /// against a live node that never bound the database).
+    #[test]
+    fn a_failed_divert_retries_on_the_divert_path() {
+        let dbs = vec!["appdb".to_string()];
+        // Worker live, still missing the database: divert again.
+        assert_eq!(
+            decide_staged_delivery(
+                Some(
+                    r#"{"name":"a","main":"w.js","d1_databases":[{"binding":"DB","database_name":"other"}]}"#,
+                ),
+                &dbs
+            ),
+            StagedDelivery::DivertUnbound(vec!["appdb".to_string()])
+        );
+        // Static live: divert again.
+        assert_eq!(
+            decide_staged_delivery(Some(r#"{"name":"a"}"#), &dbs),
+            StagedDelivery::DivertStatic
+        );
+    }
+    /// Dead-lock recovery reclaims only a holder that is provably dead: a
+    /// known runner-driven id, a closed deployment, the lock row still
+    /// naming it, and a stale lock. Any other combination keeps the lock.
+    #[test]
+    fn dead_lock_recovery_needs_every_guard() {
+        assert!(dead_lock_reclaimable(true, true, true, true));
+        assert!(!dead_lock_reclaimable(false, true, true, true));
+        assert!(!dead_lock_reclaimable(true, false, true, true));
+        assert!(!dead_lock_reclaimable(true, true, false, true));
+        assert!(!dead_lock_reclaimable(true, true, true, false));
+        // Holder ids interpolate into SQL: only `migatt_` alphanumerics.
+        assert!(migration_holder_id_valid("migatt_abc123XYZ_9"));
+        assert!(!migration_holder_id_valid("migatt_"));
+        assert!(!migration_holder_id_valid("other_abc"));
+        assert!(!migration_holder_id_valid("migatt_a-b"));
+        assert!(!migration_holder_id_valid("migatt_a'; DROP TABLE x; --"));
+        // Staleness is 30 minutes past any live run; garbage fails closed.
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00.000Z")
+            .expect("now")
+            .timestamp_millis();
+        assert!(migration_lock_stale("2020-01-01T00:00:00.000Z", now_ms));
+        assert!(!migration_lock_stale("2026-06-01T00:00:00.000Z", now_ms));
+        assert!(!migration_lock_stale("not a timestamp", now_ms));
+    }
+
+    /// The closed check: a live token vetoes, an in-flight legacy row
+    /// vetoes, a terminal row (or no row and no token) frees the lock.
+    #[tokio::test]
+    async fn dead_lock_recovery_vetoes_live_deployments() {
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        let cfg = crate::config::config_for_tests();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "deadlock",
+                slug: "deadlock",
+                user_id: "local",
+                subdomain: "deadlock.localhost",
+                listen: 30120,
+                internal: 30121,
+            },
+        )
+        .await
+        .expect("seed app");
+        // Unknown key with no token: closed (nothing could own it).
+        assert!(migration_deployment_closed(&pool, &app.id, "missing").await);
+        let row = crate::db::upsert_deploy(
+            &pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Building,
+            Some("abc123"),
+            "▸ build\n",
+        )
+        .await
+        .expect("deploy row");
+        // In-flight legacy row: not closed.
+        assert!(!migration_deployment_closed(&pool, &app.id, &row.id).await);
+        // A live token vetoes even a terminal row.
+        let token = crate::host::cancel::CANCELS.register(&row.id);
+        let _ = token;
+        crate::db::upsert_deploy(
+            &pool,
+            Some(&row.id),
+            &app.id,
+            None,
+            DeployStatus::Failed,
+            Some("abc123"),
+            "ERROR: boom\n",
+        )
+        .await
+        .expect("close row");
+        assert!(!migration_deployment_closed(&pool, &app.id, &row.id).await);
+        crate::host::cancel::CANCELS.release(&row.id);
+        // Terminal row, no token: closed.
+        assert!(migration_deployment_closed(&pool, &app.id, &row.id).await);
+    }
 
     /// `cello versions --json` parsing: `current` rows become the restore
     /// pins, the lease's `serving.script_name` the primary — the static
@@ -8919,6 +9584,31 @@ mod tests {
                     && error.contains("the rollback target is unavailable"),
                 "actionable cause, got: {error}"
             );
+        }
+        /// Should-fix 3: a persisted hold with no in-flight attempt left is
+        /// stale (the deploy finished after the row should have cleared) —
+        /// the boot sweep clears it without touching Cello. An interrupted
+        /// divert keeps its row for the reactivate (proven live).
+        #[tokio::test]
+        async fn boot_restore_clears_stale_holds_without_cello() {
+            let (harness, _) = driver_harness().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("stalehold").await;
+            crate::deployment_target::record_divert_hold(
+                pool,
+                &format!("app:{}", app.id),
+                &app.id,
+                None,
+                r#"[["w","abc"]]"#,
+                "w",
+            )
+            .await
+            .expect("record");
+            super::super::restore_interrupted_diverts(pool, &harness.state.config).await;
+            assert!(crate::deployment_target::list_divert_holds(pool)
+                .await
+                .expect("list")
+                .is_empty());
         }
 
         /// A deploy whose bundle simply hasn't landed yet stays queued:

@@ -98,3 +98,31 @@ CREATE TABLE IF NOT EXISTS deployment_served (
   deployment_id TEXT PRIMARY KEY NOT NULL,
   served_at TEXT NOT NULL
 );
+-- A diverted flip's route hold, persisted so a restart mid-divert cannot
+-- lose it: the hold lives in memory (`edge_table::RouteHold`) during the
+-- run, and this row lets the boot sweep re-hold the target and reactivate
+-- the captured pins before the first tick rebuilds the edge table. One row
+-- per held target (`app:<id>` / `env:<id>`); every release path deletes it,
+-- so a row surviving to boot means the process died mid-divert. CREATE-only
+-- like the rest of this file.
+CREATE TABLE IF NOT EXISTS divert_hold (
+  hold_key TEXT PRIMARY KEY NOT NULL,
+  app_id TEXT NOT NULL,
+  environment_id TEXT,
+  -- The serving pins (`[[script, version], ...]`) plus the ingress primary
+  -- the abort would reactivate, as JSON.
+  pins_json TEXT NOT NULL,
+  primary_script TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+-- One row per worker-side migration attempt the runner drove (`migatt_…`
+-- minted in `drive_migration_protocol`, stored by the worker in its
+-- `_void_migration_attempts` with our deployment id): lets a later deploy
+-- prove a lock holder is dead (its deployment closed, no live token) before
+-- releasing its D1-side lock. Written at drive time, never deleted.
+-- CREATE-only like the rest of this file.
+CREATE TABLE IF NOT EXISTS void_migration_attempt (
+  attempt_id TEXT PRIMARY KEY NOT NULL,
+  deployment_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);

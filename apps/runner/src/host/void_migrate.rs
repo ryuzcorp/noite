@@ -1250,6 +1250,26 @@ pub fn format_migration_failure(response: &MigrateResponse) -> String {
     };
     one_line(&raw)
 }
+/// The lock holder a failed worker response names (`migration already in
+/// progress for attempt <migatt_…>`, from the worker's `acquireAttemptLock`):
+/// the attempt whose D1-side lock refused ours. `None` for every other
+/// failure — only this shape is recoverable, and only when the holder maps
+/// to a closed deployment (see the runner's dead-lock recovery).
+pub fn locked_holder_attempt(error: Option<&str>) -> Option<&str> {
+    let text = error?;
+    let marker = "already in progress for attempt ";
+    let start = text.find(marker)? + marker.len();
+    let rest = text[start..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    let id = &rest[..end];
+    if id.starts_with("migatt_") && id.len() > "migatt_".len() {
+        Some(id)
+    } else {
+        None
+    }
+}
 
 /// Cloudflare's Workers-for-Platform asset-propagation stub, which the
 /// platform's caller treats as "the worker is not serving its own code yet":
@@ -2264,6 +2284,41 @@ mod tests {
         assert_eq!(
             format_migration_failure(&failed("a.sql", Some(""), Some("top"))),
             "top"
+        );
+    }
+    /// Only the worker's `already in progress` shape names a holder — every
+    /// other failure recovers nothing.
+    #[test]
+    fn locked_holder_attempt_parses_only_the_lock_shape() {
+        assert_eq!(
+            locked_holder_attempt(Some(
+                "migration already in progress for attempt migatt_abc123xyz"
+            )),
+            Some("migatt_abc123xyz")
+        );
+        // Trailing punctuation is not part of the id.
+        assert_eq!(
+            locked_holder_attempt(Some(
+                "migration already in progress for attempt migatt_abc123."
+            )),
+            Some("migatt_abc123")
+        );
+        assert_eq!(locked_holder_attempt(None), None);
+        assert_eq!(
+            locked_holder_attempt(Some("migration foo.sql failed")),
+            None
+        );
+        assert_eq!(
+            locked_holder_attempt(Some("migration already in progress")),
+            None
+        );
+        assert_eq!(
+            locked_holder_attempt(Some("migration already in progress for attempt ")),
+            None
+        );
+        assert_eq!(
+            locked_holder_attempt(Some("migration already in progress for attempt xyz")),
+            None
         );
     }
 
