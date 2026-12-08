@@ -388,7 +388,9 @@ async fn read_tracking_table(
         )
         .await?;
         let cut = page.truncated;
-        match fold_tracking_page(&mut out, &page.rows, cut) {
+        match fold_tracking_page(&mut out, &page.columns, &page.rows, cut)
+            .map_err(crate::api_error::ApiError::internal)?
+        {
             Some(last) => after = Some(last),
             None => break,
         }
@@ -397,28 +399,45 @@ async fn read_tracking_table(
 }
 
 /// Fold one applied-names page into the accumulator, returning the name to
-/// page after — or `None` when the scan is done. A cut continues only when
-/// the page actually advanced, so an empty (or fully filtered) cut page
-/// still terminates. Pure so above-page-size applied sets stay
-/// unit-testable without a store.
+/// page after — or `None` when the scan is done. Cells resolve by column
+/// *name*, never position: the wrapped query shapes rows from JSON objects,
+/// whose keys sort alphabetically, so `SELECT name, applied_at` arrives as
+/// `[applied_at, name]` — positional reads swapped the pair and the CLI saw
+/// every migration pending forever. A cut continues only when the page
+/// actually advanced, so an empty (or fully filtered) cut page still
+/// terminates. Pure so the column contract stays unit-testable without
+/// a store.
 fn fold_tracking_page(
     out: &mut Vec<(String, String)>,
+    columns: &[String],
     rows: &[Vec<Option<String>>],
     cut: bool,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
+    let Some(name_idx) = columns.iter().position(|c| c == "name") else {
+        return Err("tracking page has no name column".to_string());
+    };
+    let Some(applied_at_idx) = columns.iter().position(|c| c == "applied_at") else {
+        return Err("tracking page has no applied_at column".to_string());
+    };
     let mut last: Option<String> = None;
     for row in rows {
-        let name = row.first().and_then(|cell| cell.as_deref()).unwrap_or("");
-        let applied_at = row.get(1).and_then(|cell| cell.as_deref()).unwrap_or("");
+        let name = row
+            .get(name_idx)
+            .and_then(|cell| cell.as_deref())
+            .unwrap_or("");
+        let applied_at = row
+            .get(applied_at_idx)
+            .and_then(|cell| cell.as_deref())
+            .unwrap_or("");
         if !name.is_empty() {
             last = Some(name.to_string());
             out.push((name.to_string(), applied_at.to_string()));
         }
     }
-    match (cut, last) {
+    Ok(match (cut, last) {
         (true, Some(last)) => Some(last),
         _ => None,
-    }
+    })
 }
 
 /// One applied-names page: `WHERE name >` the last seen name keeps the scan
@@ -1435,6 +1454,9 @@ mod tests {
     fn tracking_fold_pages_a_150_migration_applied_set() {
         // The regression B1 fixes: drive the real fold helper the paged
         // read uses, with 100-row cut pages, over 150 synthetic rows.
+        // Columns arrive SELECT-ordered here; the alphabetical case below
+        // pins the engine's real shape.
+        let columns = vec!["name".to_string(), "applied_at".to_string()];
         let rows: Vec<Vec<Option<String>>> = (1..=150)
             .map(|n| {
                 vec![
@@ -1450,7 +1472,10 @@ mod tests {
             page_count += 1;
             // Every page but the last reports its cut, like the engine.
             let cut = pages.len() > 0;
-            if fold_tracking_page(&mut out, page, cut).is_none() {
+            if fold_tracking_page(&mut out, &columns, page, cut)
+                .expect("SELECT-ordered columns fold")
+                .is_none()
+            {
                 break;
             }
         }
@@ -1462,14 +1487,51 @@ mod tests {
     }
 
     #[test]
+    fn tracking_fold_reads_columns_by_name_not_position() {
+        // The live status defect: the wrapped query shapes rows from JSON
+        // objects, whose keys sort alphabetically, so `SELECT name,
+        // applied_at` arrives as columns `[applied_at, name]`. Positional
+        // reads swapped the pair — GET /migrations named every entry by its
+        // timestamp and the CLI saw all migrations pending forever.
+        let columns = vec!["applied_at".to_string(), "name".to_string()];
+        let rows = vec![vec![
+            Some("2026-12-07T23:53:34.511Z".to_string()),
+            Some("0001_conformance.sql".to_string()),
+        ]];
+        let mut out = Vec::new();
+        assert_eq!(
+            fold_tracking_page(&mut out, &columns, &rows, false),
+            Ok(None),
+            "single uncut page ends the scan"
+        );
+        assert_eq!(
+            out,
+            vec![(
+                "0001_conformance.sql".to_string(),
+                "2026-12-07T23:53:34.511Z".to_string(),
+            )],
+            "name stays the filename even when it arrives second"
+        );
+        // A page without the tracking columns fails loudly instead of
+        // folding garbage.
+        let mut out = Vec::new();
+        assert!(fold_tracking_page(&mut out, &["applied_at".to_string()], &rows, false).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn tracking_fold_stops_without_progress() {
         // A cut page that advances nothing still terminates the scan.
+        let columns = vec!["name".to_string(), "applied_at".to_string()];
         let mut out = Vec::new();
-        assert_eq!(fold_tracking_page(&mut out, &[], true), None);
+        assert_eq!(fold_tracking_page(&mut out, &columns, &[], true), Ok(None));
         assert!(out.is_empty());
         // The last partial page ends the scan even though it advanced.
         let page = vec![vec![Some("0001.sql".to_string()), Some("t".to_string())]];
-        assert_eq!(fold_tracking_page(&mut out, &page, false), None);
+        assert_eq!(
+            fold_tracking_page(&mut out, &columns, &page, false),
+            Ok(None)
+        );
         assert_eq!(out.len(), 1);
     }
 
