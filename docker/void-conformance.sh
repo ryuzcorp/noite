@@ -310,6 +310,9 @@ curl -s -D - -o /dev/null "$PROJ_URL/d1check" | grep -qi 'x-voidc-edge-ssr: slic
 curl -s -D - -o /dev/null "$PROJ_URL/favicon.svg" | grep -qi 'x-voidc-edge: slice-c' && echo "header rule asset: ok" || { echo "FAIL: header rule asset"; exit 1; }
 curl -s "$PROJ_URL/d1check" | grep -q 'seed: d1-live' && echo "redirect target serves: ok" || { echo "FAIL: redirect target serves"; exit 1; }
 # alwaysUseHttps:true is refused loudly, never silently dropped.
+HTTPS_CODE=$(curl -s -o "$WORK/https-refusal.json" -w "%{http_code}" -X POST "$RUNNER/projects/$APP_ID/deploy" \
+  -H "Authorization: Bearer ${APPROVE_TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"manifest":{"version":7,"alwaysUseHttps":true},"assetManifest":{}}')
 if [ "$HTTPS_CODE" = 400 ] && grep -q 'alwaysUseHttps is not supported' "$WORK/https-refusal.json"; then
   echo "alwaysUseHttps refused 400: ok"
 else
@@ -436,6 +439,11 @@ echo "second migrate applied only the newcomer: ok"
 grep -q "request" "$WORK/requests.log" && echo "requests visible: ok" || { echo "FAIL: requests empty"; exit 1; }
 "$VOID_BIN" project requests --range 1h --status 2xx 2>&1 | grep -q "request" && echo "requests 2xx: ok" || { echo "FAIL: requests 2xx empty"; exit 1; }
 "$VOID_BIN" project requests --range 1h --status 5xx 2>&1 | tail -2
+# Logs scoped to one deployment: the active deployment's window holds the
+# step-5 traffic, and an unknown id reads as empty (never an error).
+ACTIVE=$(curl -s "$RUNNER/projects/$APP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
+import json,sys
+print(json.load(sys.stdin)['activeDeploymentId'])")
 "$VOID_BIN" project logs --deployment "$ACTIVE" >"$WORK/logs-dep.log" 2>&1 && tail -3 "$WORK/logs-dep.log" \
   || { echo "FAIL: logs --deployment"; cat "$WORK/logs-dep.log"; exit 1; }
 "$VOID_BIN" project logs --deployment 00000000-0000-0000-0000-000000000000 2>&1 | grep -q "No logs found" \
@@ -613,7 +621,7 @@ mkdir -p "$WORK/scratch"
 (cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/canceldeploy.log" 2>&1 &)
 CANCEL_ID=""
 i=0
-while [ "$i" -lt 60 ]; do
+while [ "$i" -lt 300 ]; do
   CANDIDATES="$(curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -621,7 +629,7 @@ act = d.get('activeDeploymentId')
 open_rows = [x['id'] for x in d['deployments'] if x['id'] != act and x.get('status') not in ('live', 'canceled', 'failed', 'stopped')]
 print(open_rows[-1] if open_rows else '')")"
   if [ -n "$CANDIDATES" ]; then CANCEL_ID="$CANDIDATES"; break; fi
-  sleep 1
+  sleep 0.2
   i=$((i + 1))
 done
 [ -n "$CANCEL_ID" ] || { echo "FAIL: no in-flight deploy to cancel"; exit 1; }
@@ -648,7 +656,7 @@ for attempt in 1 2 3; do
   (cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/conflictA-$attempt.log" 2>&1 &)
   i=0
   FIRED=""
-  while [ "$i" -lt 60 ] && [ -z "$FIRED" ]; do
+  while [ "$i" -lt 300 ] && [ -z "$FIRED" ]; do
     if curl -s "$RUNNER/projects/$STATICAPP_ID/deployments" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -656,7 +664,7 @@ act = d.get('activeDeploymentId')
 exit(0 if any(x['id'] != act and x.get('status') not in ('live', 'canceled', 'failed', 'stopped') for x in d['deployments']) else 1)"; then
       FIRED=1
     else
-      sleep 1
+      sleep 0.2
       i=$((i + 1))
     fi
   done
