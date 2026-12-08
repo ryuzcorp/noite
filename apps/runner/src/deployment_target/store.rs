@@ -480,32 +480,36 @@ async fn advance_desired_inner(
     // Strict entry only: a *different* SHA already driving the target
     // refuses here, inside the bump transaction, so the pre-stage conflict
     // read and the advance cannot race. The same-SHA coalesce above still
-    // wins first, so an idempotent retry replays the running attempt. A row
-    // the orphan sweep would close (no live token, no progress — the 409
-    // pre-check spares exactly these) does not refuse: it closes in this
-    // same transaction and the bump below proceeds.
+    // wins first, so an idempotent retry replays the running attempt. Every
+    // other in-flight row the orphan sweep would close (no live token, no
+    // progress — the 409 pre-check spares exactly these) closes in this
+    // same transaction and the bump below proceeds; a row still owned
+    // refuses, naming the newest live one.
     if let Some(orphan) = strict_orphan {
-        let other: Option<TargetDeployment> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let others: Vec<TargetDeployment> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {DEPLOYMENT_COLS} FROM target_deployment \
              WHERE target_id = ? AND sha != ? \
              AND status IN ('queued','building','checking','staging','migrating','activating') \
-             ORDER BY generation DESC, rowid DESC LIMIT 1",
+             ORDER BY generation DESC, rowid DESC",
         )))
         .bind(target_id)
         .bind(sha)
-        .fetch_optional(&mut **conn)
+        .fetch_all(&mut **conn)
         .await?;
-        if let Some(row) = other {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut live: Option<TargetDeployment> = None;
+        for row in others {
             let sweepable = orphan_eligible(
                 &row,
-                chrono::Utc::now().timestamp_millis(),
+                now_ms,
                 orphan.older_than_ms,
                 orphan.queued_older_than_ms,
             ) && !(orphan.has_token)(&row.id);
             if !sweepable {
-                return Ok(AdvanceOutcome::RefusedInFlight {
-                    deployment_id: row.id,
-                });
+                if live.is_none() {
+                    live = Some(row);
+                }
+                continue;
             }
             sqlx::query(
                 "UPDATE target_deployment SET status = 'failed', error = ?, updated_at = ? \
@@ -520,6 +524,11 @@ async fn advance_desired_inner(
             .bind(&row.id)
             .execute(&mut **conn)
             .await?;
+        }
+        if let Some(row) = live {
+            return Ok(AdvanceOutcome::RefusedInFlight {
+                deployment_id: row.id,
+            });
         }
     }
     // A pin names the rejected tip (the SHA reconciliation must not
@@ -938,6 +947,24 @@ pub async fn clear_divert_hold(pool: &SqlitePool, hold_key: &str) -> sqlx::Resul
     Ok(())
 }
 
+/// Delete every persisted hold one environment owns: called from
+/// `db::delete_environment_row` with the row. Skips bare pools that never
+/// created the table instead of failing.
+pub async fn clear_divert_holds_for_environment(
+    pool: &SqlitePool,
+    environment_id: &str,
+) -> sqlx::Result<()> {
+    let mut conn = pool.acquire().await?;
+    if !side_table_exists(&mut conn, "divert_hold").await? {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM divert_hold WHERE environment_id = ?")
+        .bind(environment_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Every persisted hold: the boot sweep restores each (reactivate the pins,
 /// re-hold the route) or clears the stale ones (no in-flight attempt left).
 pub async fn list_divert_holds(pool: &SqlitePool) -> sqlx::Result<Vec<DivertHold>> {
@@ -960,7 +987,9 @@ pub struct VoidMigrationAttempt {
 /// Record a driven migration attempt: a later deploy uses this to prove a
 /// `migration already in progress` holder is dead (its deployment closed)
 /// before releasing its D1-side lock. Idempotent: a retried drive
-/// overwrites.
+/// overwrites. Best-effort prunes the table to the newest
+/// [`VOID_MIGRATION_ATTEMPTS_PER_APP`] rows per app after every record, so
+/// the one-row-per-migrate growth stays bounded.
 pub async fn record_void_migration_attempt(
     pool: &SqlitePool,
     attempt_id: &str,
@@ -976,21 +1005,188 @@ pub async fn record_void_migration_attempt(
     .bind(now_iso())
     .execute(pool)
     .await?;
+    let _ = prune_void_migration_attempts(pool, VOID_MIGRATION_ATTEMPTS_PER_APP).await;
+    Ok(())
+}
+/// Whether an optional side table exists on this connection: bare pools
+/// (tests that connect without the targets schema) have no rows to clean,
+/// so app deletes skip tables that were never created instead of failing.
+/// Production boot always applies the schema first, so the tables exist
+/// wherever a real delete can run.
+async fn side_table_exists(conn: &mut sqlx::SqliteConnection, table: &str) -> sqlx::Result<bool> {
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(table)
+            .fetch_optional(conn)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Rows kept per owning app by [`prune_void_migration_attempts`]: one row per
+/// migrate means a busy app writes one row per deploy, so twenty is far past
+/// any live recovery window (recovery only ever names the current holder).
+pub const VOID_MIGRATION_ATTEMPTS_PER_APP: i64 = 20;
+
+/// The app a recorded attempt belongs to: its deployment id through the
+/// unified target rows, else through the legacy `deploy` table, else
+/// unresolvable (a tip deploy whose row write failed carries its sha, which
+/// matches no row until the deployment closes).
+async fn void_migration_attempt_owner(
+    pool: &SqlitePool,
+    deployment_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT t.app_id FROM target_deployment td \
+         JOIN deployment_target t ON t.id = td.target_id \
+         WHERE td.id = ? LIMIT 1",
+    )
+    .bind(deployment_id)
+    .fetch_optional(pool)
+    .await?;
+    if owner.is_some() {
+        return Ok(owner);
+    }
+    sqlx::query_scalar("SELECT app_id FROM deploy WHERE id = ? LIMIT 1")
+        .bind(deployment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Delete every recorded attempt past the newest `keep_per_app` per owning
+/// app (unresolvable sha-fallback rows group together). Returns rows
+/// removed. Runs best-effort after every record, so the table cannot grow
+/// without bound; app deletes remove their rows outright (see
+/// [`delete_app_attempt_rows_for`] — called from `db::delete_app`).
+pub async fn prune_void_migration_attempts(
+    pool: &SqlitePool,
+    keep_per_app: i64,
+) -> sqlx::Result<u64> {
+    let removed = sqlx::query(
+        "DELETE FROM void_migration_attempt WHERE attempt_id IN ( \
+           SELECT attempt_id FROM ( \
+             SELECT vma.attempt_id, \
+                    ROW_NUMBER() OVER ( \
+                      PARTITION BY COALESCE(t.app_id, d.app_id, '') \
+                      ORDER BY vma.created_at DESC, vma.rowid DESC) AS rn \
+             FROM void_migration_attempt vma \
+             LEFT JOIN target_deployment td ON td.id = vma.deployment_id \
+             LEFT JOIN deployment_target t ON t.id = td.target_id \
+             LEFT JOIN deploy d ON d.id = vma.deployment_id \
+           ) WHERE rn > ? \
+         )",
+    )
+    .bind(keep_per_app)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(removed)
+}
+
+/// Delete every recorded attempt (and divert hold) one app owns: called from
+/// `db::delete_app` inside its delete transaction, before the app row (and
+/// its cascading targets) goes away — afterwards the deployment ids no
+/// longer resolve to this app. Best-effort from the caller's view would
+/// strand rows; this returns the error so the delete fails instead.
+pub async fn delete_app_attempt_rows_for(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    app_id: &str,
+) -> sqlx::Result<()> {
+    if !side_table_exists(tx, "divert_hold").await? {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM divert_hold WHERE app_id = ?")
+        .bind(app_id)
+        .execute(&mut **tx)
+        .await?;
+    if !side_table_exists(tx, "void_migration_attempt").await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM void_migration_attempt WHERE deployment_id IN ( \
+           SELECT td.id FROM target_deployment td \
+           JOIN deployment_target t ON t.id = td.target_id \
+           WHERE t.app_id = ? \
+         ) OR deployment_id IN (SELECT id FROM deploy WHERE app_id = ?)",
+    )
+    .bind(app_id)
+    .bind(app_id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
-/// The deployment that drove one worker-side attempt, if the runner drove
-/// it: an unknown id is never ours to release.
+/// The deployment that drove one worker-side attempt for this app, if the
+/// runner drove it for this app: an unknown id is never ours to release,
+/// and neither is another app's attempt (the holder id rides in a
+/// tenant-controlled worker error, so a forged holder naming a sibling
+/// app's attempt must not release that app's lock). A deployment id that
+/// resolves to another app's row vetoes; one that resolves to nothing (a
+/// tip deploy whose row write failed carries its sha) keeps the old
+/// behaviour — the closure check below stays app-scoped.
 pub async fn find_void_migration_attempt(
     pool: &SqlitePool,
     attempt_id: &str,
+    app_id: &str,
 ) -> sqlx::Result<Option<VoidMigrationAttempt>> {
-    sqlx::query_as(sqlx::AssertSqlSafe(
+    let mapping: Option<VoidMigrationAttempt> = sqlx::query_as(sqlx::AssertSqlSafe(
         "SELECT attempt_id, deployment_id FROM void_migration_attempt WHERE attempt_id = ?",
     ))
     .bind(attempt_id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    let Some(mapping) = mapping else {
+        return Ok(None);
+    };
+    match void_migration_attempt_owner(pool, &mapping.deployment_id).await? {
+        Some(owner) if owner != app_id => Ok(None),
+        _ => Ok(Some(mapping)),
+    }
+}
+
+/// Record the Wrangler config a diverted flip's migrated generation serves
+/// alongside clearing its persisted hold, in one transaction: separate
+/// writes let a crash land between them, and the boot sweep would then
+/// reactivate the old pins while the row already names the new config — the
+/// next deploy would take the staged path and invoke against a node that
+/// never bound the database. Callers pass the hold key they persisted
+/// before the activate; deleting a missing row is a no-op.
+pub async fn record_deployed_config_and_clear_hold(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: Option<&str>,
+    config: Option<&str>,
+    hold_key: &str,
+) -> sqlx::Result<()> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = async {
+        let conn = tx.conn();
+        match environment_id {
+            Some(env_id) => {
+                sqlx::query(
+                    "UPDATE environment SET deployed_config = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(config)
+                .bind(now_iso())
+                .bind(env_id)
+                .execute(&mut **conn)
+                .await?;
+            }
+            None => {
+                sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
+                    .bind(config)
+                    .bind(app_id)
+                    .execute(&mut **conn)
+                    .await?;
+            }
+        }
+        sqlx::query("DELETE FROM divert_hold WHERE hold_key = ?")
+            .bind(hold_key)
+            .execute(&mut **conn)
+            .await?;
+        Ok::<_, sqlx::Error>(())
+    }
+    .await;
+    finish(tx, outcome).await
 }
 
 /// Force-close one attempt as `Cancelled` after its stop already tripped the
@@ -2738,6 +2934,104 @@ mod tests {
             AdvanceOutcome::RefusedInFlight { deployment_id } if deployment_id == live_id
         ));
     }
+    /// The strict advance closes *every* sweepable in-flight row in its
+    /// transaction, not just the newest: a dead attempt holding several
+    /// databases (plus an older orphan behind a newer one) clears in one
+    /// upload, while a still-owned row refuses and names the live one.
+    #[tokio::test]
+    async fn strict_advance_closes_every_sweepable_orphan() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "multi").await;
+        let target = ensure_production_target(&pool, "multi")
+            .await
+            .expect("prod");
+        let mut orphans = Vec::new();
+        for sha in ["aaa", "bbb"] {
+            let AdvanceOutcome::Advanced {
+                deployment_id,
+                generation,
+            } = advance_desired(&pool, &target.id, sha, TargetIntent::Upload)
+                .await
+                .expect("advance")
+            else {
+                panic!("advance must allocate");
+            };
+            drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
+            sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+                .bind("2020-01-01T00:00:00.000Z")
+                .bind(&deployment_id)
+                .execute(&pool)
+                .await
+                .expect("backdate");
+            orphans.push(deployment_id);
+        }
+        let AdvanceOutcome::Advanced {
+            deployment_id: live_id,
+            ..
+        } = advance_desired(&pool, &target.id, "ccc", TargetIntent::Upload)
+            .await
+            .expect("advance ccc")
+        else {
+            panic!("successor must allocate");
+        };
+        // The live row is fresh (a token behind it anyway): it refuses and
+        // names itself, while both older orphans close in the same
+        // transaction.
+        let live = OrphanRule {
+            older_than_ms: 60_000,
+            queued_older_than_ms: Some(120_000),
+            has_token: &|id: &str| id == live_id,
+        };
+        assert!(matches!(
+            advance_desired_unless_in_flight(&pool, &target.id, "ddd", TargetIntent::Upload, &live)
+                .await
+                .expect("strict advance"),
+            AdvanceOutcome::RefusedInFlight { deployment_id } if deployment_id == live_id
+        ));
+        for orphan in &orphans {
+            assert_eq!(
+                get_deployment(&pool, orphan)
+                    .await
+                    .expect("read")
+                    .expect("row")
+                    .status,
+                TargetDeployStatus::Failed,
+                "{orphan} closes in-transaction"
+            );
+        }
+        assert!(
+            get_deployment(&pool, &live_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .status
+                .is_in_flight(),
+            "the live row stays in flight"
+        );
+        // Once its token is gone and it ages out, one strict advance closes
+        // everything left and proceeds.
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&live_id)
+            .execute(&pool)
+            .await
+            .expect("backdate live");
+        let orphan = OrphanRule {
+            older_than_ms: 60_000,
+            queued_older_than_ms: Some(120_000),
+            has_token: &|_: &str| false,
+        };
+        assert!(advance_desired_unless_in_flight(
+            &pool,
+            &target.id,
+            "eee",
+            TargetIntent::Upload,
+            &orphan
+        )
+        .await
+        .expect("strict advance over orphans")
+        .is_applied());
+    }
     /// The queued budget never closes a row before the missing-bundle grace:
     /// a queued attempt waits for the app claim behind a running deploy, and
     /// the bundle it needs may itself arrive late.
@@ -2991,11 +3285,16 @@ mod tests {
         assert_eq!(holds[0].hold_key, "env:e");
     }
     /// The dead-lock recovery maps a worker-side holder back to the
-    /// deployment that drove it: unknown ids are never ours to release.
+    /// deployment that drove it: unknown ids are never ours to release, and
+    /// neither is another app's attempt (the holder id rides in a
+    /// tenant-controlled error, so a forged holder naming a sibling app's
+    /// attempt must stay invisible). A deployment id that resolves to
+    /// nothing (a tip deploy whose row write failed carries its sha) keeps
+    /// the old behaviour — the closure check stays app-scoped.
     #[tokio::test]
     async fn void_migration_attempt_maps_holder_to_deployment() {
         let (pool, _guard) = file_pool("noite-target-migatt").await;
-        assert!(find_void_migration_attempt(&pool, "migatt_dead")
+        assert!(find_void_migration_attempt(&pool, "migatt_dead", "a")
             .await
             .expect("find")
             .is_none());
@@ -3003,7 +3302,7 @@ mod tests {
             .await
             .expect("record");
         assert_eq!(
-            find_void_migration_attempt(&pool, "migatt_dead")
+            find_void_migration_attempt(&pool, "migatt_dead", "a")
                 .await
                 .expect("find")
                 .expect("row"),
@@ -3016,12 +3315,108 @@ mod tests {
             .await
             .expect("re-record");
         assert_eq!(
-            find_void_migration_attempt(&pool, "migatt_dead")
+            find_void_migration_attempt(&pool, "migatt_dead", "a")
                 .await
                 .expect("find")
                 .expect("row")
                 .deployment_id,
             "deploy-2"
         );
+    }
+
+    /// A holder minted by a sibling app's deploy never resolves: the lookup
+    /// joins the deployment id back to its owning app through the unified
+    /// target rows, and a row owned elsewhere reads as unknown.
+    #[tokio::test]
+    async fn void_migration_attempt_is_invisible_to_other_apps() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "owner").await;
+        seed_app(&pool, "sibling").await;
+        let owner_target = ensure_production_target(&pool, "owner")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced { deployment_id, .. } =
+            advance_desired(&pool, &owner_target.id, "aaa", TargetIntent::Deploy)
+                .await
+                .expect("advance")
+        else {
+            panic!("first advance must allocate");
+        };
+        record_void_migration_attempt(&pool, "migatt_owned", &deployment_id)
+            .await
+            .expect("record");
+        assert!(
+            find_void_migration_attempt(&pool, "migatt_owned", "owner")
+                .await
+                .expect("find")
+                .is_some(),
+            "the owning app resolves its attempt"
+        );
+        assert!(
+            find_void_migration_attempt(&pool, "migatt_owned", "sibling")
+                .await
+                .expect("find")
+                .is_none(),
+            "a sibling app must not resolve another app's attempt"
+        );
+    }
+
+    /// The attempt table stays bounded: recording past the per-app budget
+    /// prunes the oldest rows, newest kept.
+    #[tokio::test]
+    async fn void_migration_attempts_prune_to_the_newest_per_app() {
+        let (pool, _guard) = file_pool("noite-target-migatt-prune").await;
+        for n in 0..5 {
+            record_void_migration_attempt(&pool, &format!("migatt_{n}"), &format!("deploy-{n}"))
+                .await
+                .expect("record");
+        }
+        let removed = prune_void_migration_attempts(&pool, 2)
+            .await
+            .expect("prune");
+        assert_eq!(removed, 3);
+        let mut kept: Vec<String> = sqlx::query_scalar(
+            "SELECT attempt_id FROM void_migration_attempt ORDER BY attempt_id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("kept");
+        kept.sort();
+        assert_eq!(kept, vec!["migatt_3".to_string(), "migatt_4".to_string()]);
+    }
+
+    /// The diverted success path records the serving config and clears the
+    /// persisted hold in one transaction: no crash window lands between
+    /// them where boot would reactivate the old pins while the row already
+    /// names the new config.
+    #[tokio::test]
+    async fn deployed_config_and_hold_clear_land_together() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "cfghold").await;
+        record_divert_hold(
+            &pool,
+            "app:cfghold",
+            "cfghold",
+            None,
+            r#"[["w","abc"]]"#,
+            "w",
+        )
+        .await
+        .expect("record");
+        record_deployed_config_and_clear_hold(
+            &pool,
+            "cfghold",
+            None,
+            Some(r#"{"d1":[]}"#),
+            "app:cfghold",
+        )
+        .await
+        .expect("record");
+        let app = crate::db::get_app(&pool, "cfghold")
+            .await
+            .expect("read")
+            .expect("app");
+        assert_eq!(app.deployed_config.as_deref(), Some(r#"{"d1":[]}"#));
+        assert!(list_divert_holds(&pool).await.expect("list").is_empty());
     }
 }

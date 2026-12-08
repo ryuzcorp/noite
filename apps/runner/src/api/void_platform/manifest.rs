@@ -1385,11 +1385,14 @@ mod tests {
             );
         }
         // A clash with any other binding (here a KV name) fails the same way.
-        let clash = validate_manifest(&json!({
-            "version": 7,
-            "bindings": { "kv": ["WORKFLOW_DUP"] },
-            "workflows": [{ "bindingName": "WORKFLOW_DUP", "className": "DupWorkflow" }],
-        }), false)
+        let clash = validate_manifest(
+            &json!({
+                "version": 7,
+                "bindings": { "kv": ["WORKFLOW_DUP"] },
+                "workflows": [{ "bindingName": "WORKFLOW_DUP", "className": "DupWorkflow" }],
+            }),
+            false,
+        )
         .unwrap_err();
         assert!(
             clash
@@ -1407,11 +1410,14 @@ mod tests {
     fn workflows_reject_untranslatable_declarations() {
         // Settings Cello cannot model, and bindings whose derived name
         // would overflow Cello's 64-character limit, are refused loudly.
-        let settings = validate_manifest(&workflow_manifest(json!([{
-            "bindingName": "WORKFLOW_REPORTS",
-            "className": "ReportWorkflow",
-            "settings": { "schedules": [{ "cron": "0 0 * * *" }] },
-        }])), false)
+        let settings = validate_manifest(
+            &workflow_manifest(json!([{
+                "bindingName": "WORKFLOW_REPORTS",
+                "className": "ReportWorkflow",
+                "settings": { "schedules": [{ "cron": "0 0 * * *" }] },
+            }])),
+            false,
+        )
         .unwrap_err();
         assert!(
             settings
@@ -1424,10 +1430,13 @@ mod tests {
             settings.body()
         );
         let long = format!("WORKFLOW_{}", "A".repeat(120));
-        let too_long = validate_manifest(&workflow_manifest(json!([{
-            "bindingName": long,
-            "className": "LongWorkflow",
-        }])), false)
+        let too_long = validate_manifest(
+            &workflow_manifest(json!([{
+                "bindingName": long,
+                "className": "LongWorkflow",
+            }])),
+            false,
+        )
         .unwrap_err();
         assert!(
             too_long
@@ -1440,24 +1449,30 @@ mod tests {
             too_long.body()
         );
         // An empty settings object carries nothing: it deploys.
-        assert!(validate_manifest(&workflow_manifest(json!([{
-            "bindingName": "WORKFLOW_REPORTS",
-            "className": "ReportWorkflow",
-            "settings": {},
-        }])), false)
+        assert!(validate_manifest(
+            &workflow_manifest(json!([{
+                "bindingName": "WORKFLOW_REPORTS",
+                "className": "ReportWorkflow",
+                "settings": {},
+            }])),
+            false
+        )
         .is_ok());
     }
 
     #[test]
     fn workflows_translate_to_cello_config() {
-        let validated = validate_manifest(&json!({
-            "version": 7,
-            "bindings": { "kv": ["CACHE"] },
-            "workflows": [
-                { "bindingName": "WORKFLOW_REPORTS", "className": "ReportWorkflow" },
-                { "bindingName": "WORKFLOW_MAIL_2", "className": "MailWorkflow" },
-            ],
-        }), false)
+        let validated = validate_manifest(
+            &json!({
+                "version": 7,
+                "bindings": { "kv": ["CACHE"] },
+                "workflows": [
+                    { "bindingName": "WORKFLOW_REPORTS", "className": "ReportWorkflow" },
+                    { "bindingName": "WORKFLOW_MAIL_2", "className": "MailWorkflow" },
+                ],
+            }),
+            false,
+        )
         .unwrap();
         let workflows = cello_config("my-app", &validated, "index.js")
             .get("workflows")
@@ -1504,8 +1519,11 @@ mod tests {
 
     #[test]
     fn static_config_is_workerless_with_spa_fallback() {
-        let validated =
-            validate_manifest(&json!({ "version": 3, "type": "static", "bindings": {} }), false).unwrap();
+        let validated = validate_manifest(
+            &json!({ "version": 3, "type": "static", "bindings": {} }),
+            false,
+        )
+        .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         assert_eq!(config.get("main"), None);
         assert_eq!(config.get("no_bundle"), None);
@@ -1515,8 +1533,11 @@ mod tests {
         assert_eq!(assets.get("run_worker_first"), None);
         assert_eq!(assets.get("directory"), Some(&json!("../client")));
 
-        let validated =
-            validate_manifest(&json!({ "version": 3, "type": "spa", "bindings": {} }), false).unwrap();
+        let validated = validate_manifest(
+            &json!({ "version": 3, "type": "spa", "bindings": {} }),
+            false,
+        )
+        .unwrap();
         let assets = cello_config("my-app", &validated, "index.js")
             .get("assets")
             .cloned()

@@ -689,6 +689,13 @@ impl RouteHold {
             release_target(&target);
         }
     }
+    /// Keep the memory hold past this guard's drop: disarms the drop without
+    /// releasing, so the route stays 503 until a redeploy or a restart. For
+    /// a diverted abort whose reactivate failed — releasing would serve the
+    /// new, unmigrated generation.
+    pub(crate) fn keep(&mut self) {
+        let _ = self.target.take();
+    }
 }
 
 impl Drop for RouteHold {

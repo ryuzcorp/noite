@@ -588,7 +588,10 @@ pub async fn rebind_local_subdomains(pool: &SqlitePool, base_domain: &str) -> sq
 /// Hard-delete an app row and record what the delete still owes, in one
 /// transaction.
 ///
-/// Three writes, all or nothing:
+/// Four writes, all or nothing:
+/// - the divert holds and recorded worker attempts this app owns (no FK, so
+///   the cascade would miss them) — first, while their deployment ids still
+///   resolve to this app;
 /// - `DELETE FROM app` (its environments/deploys cascade);
 /// - `INSERT INTO app_purge` — the durable tombstone [`crate::host::purge`]
 ///   resumes at boot and on the reconcile loop. Before it, the wipe lived
@@ -634,6 +637,12 @@ pub async fn delete_app(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+    // The unified targets cascade, but the divert holds and recorded worker
+    // attempts reference the app without an FK: remove them before the row
+    // (and its cascading targets) goes away, while their deployment ids
+    // still resolve to this app. Afterwards the deployments are gone and
+    // the rows would orphan forever.
+    crate::deployment_target::delete_app_attempt_rows_for(&mut tx, id).await?;
     sqlx::query("DELETE FROM main.app WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)

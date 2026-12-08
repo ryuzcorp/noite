@@ -3027,10 +3027,7 @@ async fn deploy_inner_stages(
         // new worker before its migrations complete.
 
         if diverted {
-            let held_target = match target.environment() {
-                Some(env) => crate::host::edge_table::HeldTarget::Env(env.id.clone()),
-                None => crate::host::edge_table::HeldTarget::App(app.id.clone()),
-            };
+            let held_target = held_target_for(app, target);
             route_hold = Some(crate::host::edge_table::RouteHold::hold(held_target));
             if let Err(e) = crate::host::edge_table::push_routes(pool, cfg).await {
                 drop(route_hold.take());
@@ -3379,21 +3376,20 @@ async fn deploy_inner_stages(
                 }
                 .await;
                 diverted_migrate?;
-                // The reloaded fleet runs the migrated generation: the new config
-                // describes what serves now, so record it before releasing the
-                // hold for the guarded publish below.
-                if environment.is_none() {
-                    db::set_deployed_config(pool, &app.id, new_config.as_deref()).await?;
-                } else if let Some(env) = target.environment() {
-                    db::set_environment_deployed_config(pool, &env.id, new_config.as_deref())
-                        .await?;
-                }
-                // The fleet runs the migrated generation: clear the persisted
-                // hold before releasing the memory one, so a crash from here
-                // on never re-holds a migrated generation at boot. Then
-                // release the hold so the guarded publish below republishes
-                // the route.
-                clear_divert_hold_row(pool, app, target).await;
+                // The reloaded fleet runs the migrated generation: the new
+                // config describes what serves now, and the persisted hold
+                // must go in the same transaction — a crash between the two
+                // would leave boot reactivating the old pins while the row
+                // already names the new config. Then release the memory hold
+                // so the guarded publish below republishes the route.
+                crate::deployment_target::record_deployed_config_and_clear_hold(
+                    pool,
+                    &app.id,
+                    target.environment().map(|env| env.id.as_str()),
+                    new_config.as_deref(),
+                    &divert_hold_key(app, target),
+                )
+                .await?;
                 if let Some(mut held) = route_hold.take() {
                     held.release();
                 }
@@ -3427,13 +3423,14 @@ async fn deploy_inner_stages(
                 // point the route at the new generation like any other deploy
                 // whose fleet stopped early — a redeploy recovers. The deploy
                 // still publishes, so the new config is recorded as before.
-                if environment.is_none() {
-                    db::set_deployed_config(pool, &app.id, new_config.as_deref()).await?;
-                } else if let Some(env) = target.environment() {
-                    db::set_environment_deployed_config(pool, &env.id, new_config.as_deref())
-                        .await?;
-                }
-                clear_divert_hold_row(pool, app, target).await;
+                crate::deployment_target::record_deployed_config_and_clear_hold(
+                    pool,
+                    &app.id,
+                    target.environment().map(|env| env.id.as_str()),
+                    new_config.as_deref(),
+                    &divert_hold_key(app, target),
+                )
+                .await?;
                 if let Some(mut held) = route_hold.take() {
                     held.release();
                 }
@@ -3795,13 +3792,14 @@ fn d1_first_row(value: &serde_json::Value) -> Option<&serde_json::Map<String, se
     }
 }
 
-/// Release a dead attempt's D1-side lock on one database, then retry the
-/// migrate with a fresh attempt: returns the retry's response when the
-/// release ran, `None` when the holder is not provably dead (the caller
-/// fails with the original lock error). Every step is guarded — an unknown
-/// attempt id, a live-or-unknown deployment, a lock naming another attempt,
-/// a fresh or unreadable lock timestamp, or a failed verification all veto
-/// the release — and the SQL mirrors the worker's own statements exactly
+/// Release a dead attempt's D1-side lock on every database it still holds,
+/// then retry the migrate once with a fresh attempt: returns the retry's
+/// response when at least one database released, `None` when the holder is
+/// not provably dead (the caller fails with the original lock error). Every
+/// step is guarded — an unknown attempt id or one owned by another app, a
+/// live-or-unknown deployment, a lock naming another attempt, a fresh or
+/// unreadable lock timestamp, or a failed verification all veto the
+/// release — and the SQL mirrors the worker's own statements exactly
 /// (`releaseAttemptLock` + `attemptUpdate`, closed as `failed`).
 async fn recover_dead_migration_lock(
     ctx: &LockRecoverCtx<'_>,
@@ -3813,8 +3811,10 @@ async fn recover_dead_migration_lock(
     if !migration_holder_id_valid(holder) {
         return None;
     }
-    let mapping = match crate::deployment_target::find_void_migration_attempt(ctx.pool, holder)
-        .await
+    let mapping = match crate::deployment_target::find_void_migration_attempt(
+        ctx.pool, holder, ctx.app_id,
+    )
+    .await
     {
         Ok(mapping) => mapping,
         Err(e) => {
@@ -3834,6 +3834,10 @@ async fn recover_dead_migration_lock(
         .await
         .unwrap_or_default();
     let now_ms = chrono::Utc::now().timestamp_millis();
+    // A dead attempt can hold several databases (one lock row each): release
+    // in every matching one first, then retry once — stopping at the first
+    // would leave the rest wedged for the next deploy to clear.
+    let mut released = 0;
     for db_name in &db_names {
         if recover_dead_lock_in_db(
             ctx,
@@ -3842,26 +3846,31 @@ async fn recover_dead_migration_lock(
             &mapping.deployment_id,
             db_name,
             now_ms,
+            released == 0,
         )
         .await
         .is_some()
         {
-            let attempt_id = void_migrate::mint_attempt_id();
-            let _ = crate::deployment_target::record_void_migration_attempt(
-                ctx.pool,
-                &attempt_id,
-                deployment_id,
-            )
-            .await;
-            return Some(client.migrate_app(&attempt_id, deployment_id).await);
+            released += 1;
         }
     }
-    None
+    if released == 0 {
+        return None;
+    }
+    let attempt_id = void_migrate::mint_attempt_id();
+    let _ = crate::deployment_target::record_void_migration_attempt(
+        ctx.pool,
+        &attempt_id,
+        deployment_id,
+    )
+    .await;
+    Some(client.migrate_app(&attempt_id, deployment_id).await)
 }
 
 /// Release the holder on one database when its lock row still names it and
-/// the lock is stale: returns the holder on success, `None` to try the next
-/// database (or fail as before when none matched).
+/// the lock is stale: returns `Some` on success, `None` to try the next
+/// database (or fail as before when none matched). Logs only when `log` is
+/// set (the first release): one line per recovery, not per database.
 async fn recover_dead_lock_in_db(
     ctx: &LockRecoverCtx<'_>,
     progress: &mut Progress<'_>,
@@ -3869,11 +3878,12 @@ async fn recover_dead_lock_in_db(
     owner_deployment: &str,
     db_name: &str,
     now_ms: i64,
+    log: bool,
 ) -> Option<()> {
     let lock_value = cello_d1_execute_json(
         ctx,
         db_name,
-        "SELECT attempt_id, acquired_at FROM _void_migration_lock WHERE name = 'app'",
+        "SELECT attempt_id, acquired_at FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
     )
     .await
     .ok()?;
@@ -3886,14 +3896,16 @@ async fn recover_dead_lock_in_db(
     if !dead_lock_reclaimable(true, true, holder_matches, stale) {
         return None;
     }
-    let _ = progress
-        .log(
-            DeployStatus::Deploying,
-            &format!(
-                "migrate: releasing a dead migration lock (attempt {holder} owned by closed deploy {owner_deployment}); retrying with a fresh attempt\n"
-            ),
-        )
-        .await;
+    if log {
+        let _ = progress
+            .log(
+                DeployStatus::Deploying,
+                &format!(
+                    "migrate: releasing a dead migration lock (attempt {holder} owned by closed deploy {owner_deployment}); retrying with a fresh attempt\n"
+                ),
+            )
+            .await;
+    }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let release_sql =
         format!("DELETE FROM _void_migration_lock WHERE name = 'app' AND attempt_id = '{holder}'");
@@ -3921,7 +3933,7 @@ async fn recover_dead_lock_in_db(
     let verify = cello_d1_execute_json(
         ctx,
         db_name,
-        "SELECT attempt_id FROM _void_migration_lock WHERE name = 'app'",
+        "SELECT attempt_id FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
     )
     .await
     .ok()?;
@@ -5156,17 +5168,29 @@ struct DivertAbort<'a, 'b> {
 /// Run the restore plan after a diverted deploy fails past the hold:
 /// reactivate the captured pins, reload the fleet onto them, release the
 /// hold, and push the restored route — then answer with the original
-/// failure. Every step runs even when an earlier one fails (a failed
-/// reactivate must not strand the hold); a restore step's own failure is
-/// logged and combined into the returned error, never swallowed. Same-app
-/// deploys serialize on the app claim, so no newer generation can own the
-/// pointer while this runs.
+/// failure. A failed reactivate is fail-closed: the later steps are
+/// skipped, the memory hold is kept (never released onto the new,
+/// unmigrated generation), and the persisted hold row stays — the target
+/// answers 503 until a redeploy or a restart recovers it, mirroring
+/// `rehold_interrupted_divert`. Same-app deploys serialize on the app
+/// claim, so no newer generation can own the pointer while this runs.
+/// Whether one restore step still runs after an earlier failure: a failed
+/// reactivate fails the abort closed (no later step may open the route onto
+/// the new, unmigrated generation); any other failed step still runs the
+/// rest, so a failed push never strands the hold.
+fn abort_step_runs(reactivate_failed: bool, step: DivertRestoreStep) -> bool {
+    !reactivate_failed || step == DivertRestoreStep::ReactivateOldPins
+}
 async fn abort_diverted_deploy(
     abort: DivertAbort<'_, '_>,
     failure: anyhow::Error,
 ) -> anyhow::Error {
+    let mut reactivate_failed = false;
     let mut restore_error: Option<anyhow::Error> = None;
     for step in divert_restore_plan(abort.old_pins.is_some()) {
+        if !abort_step_runs(reactivate_failed, step) {
+            continue;
+        }
         let outcome: anyhow::Result<()> = match step {
             DivertRestoreStep::ReactivateOldPins => {
                 let (pins, primary) = abort
@@ -5245,6 +5269,16 @@ async fn abort_diverted_deploy(
             }
         };
         if let Err(e) = outcome {
+            if step == DivertRestoreStep::ReactivateOldPins {
+                // Fail closed: the pointer may not have moved back, so no
+                // later step may run — reloading would load the new
+                // generation, and releasing + pushing would serve it
+                // unmigrated. Keep the memory hold (disarm the guard so its
+                // drop cannot release it) and the persisted row: the target
+                // answers 503 until a redeploy or a restart recovers it.
+                reactivate_failed = true;
+                abort.hold.keep();
+            }
             tracing::warn!(step = ?step, error = %format!("{e:#}"), "diverted-deploy restore step failed");
             let _ = abort
                 .progress
@@ -5258,6 +5292,12 @@ async fn abort_diverted_deploy(
             }
         }
     }
+    if reactivate_failed {
+        let e = restore_error.expect("a failed reactivate records its error");
+        return anyhow::anyhow!(
+            "{failure:#} (restoring the previous version failed: {e:#}; the route stays held (503) until a redeploy or a restart recovers it)"
+        );
+    }
     match restore_error {
         Some(e) => anyhow::anyhow!(
             "{failure:#} (restoring the previous version also failed: {e:#}; the previous generation may not be serving — redeploy to recover)"
@@ -5265,7 +5305,16 @@ async fn abort_diverted_deploy(
         None => anyhow::anyhow!("{failure:#} (the previous version keeps serving; redeploy to retry)"),
     }
 }
-
+/// The in-memory hold key for one deploy target: production names its app
+/// id, a preview environment its environment id. One mapping for every
+/// hold, re-hold and release site, so a successful publish clears exactly
+/// the hold its deploy set.
+fn held_target_for(app: &App, target: &DeployTarget) -> crate::host::edge_table::HeldTarget {
+    match target.environment() {
+        Some(env) => crate::host::edge_table::HeldTarget::Env(env.id.clone()),
+        None => crate::host::edge_table::HeldTarget::App(app.id.clone()),
+    }
+}
 /// One persisted divert hold per held target: `app:<id>` for production,
 /// `env:<id>` for a preview environment.
 fn divert_hold_key(app: &App, target: &DeployTarget) -> String {
@@ -5399,11 +5448,7 @@ async fn restore_interrupted_divert(
 /// tick's table build keeps answering 503 Starting (never the unmigrated
 /// generation) until a redeploy re-diverts and recovers.
 fn rehold_interrupted_divert(app: &App, target: &DeployTarget) {
-    let held = match target.environment() {
-        Some(env) => crate::host::edge_table::HeldTarget::Env(env.id.clone()),
-        None => crate::host::edge_table::HeldTarget::App(app.id.clone()),
-    };
-    crate::host::edge_table::hold_target(held);
+    crate::host::edge_table::hold_target(held_target_for(app, target));
 }
 
 /// Release a diverted deploy's route hold and push the restored table: for
@@ -5869,6 +5914,18 @@ fn quoted(names: &[&str]) -> String {
 /// the push lock before marking and pushing. A generation that moved on in
 /// between (a back-to-back activation won the race) refuses instead of
 /// publishing a stale route — the newer generation owns the edge.
+///
+/// A published route owns the target: every success clears any memory and
+/// persisted hold for it. A diverted deploy releases its hold before this
+/// publish, so normally there is nothing to clear — but a re-held route (a
+/// restore whose reactivate failed) or a divert row left behind by a path
+/// that released memory without the row would otherwise pin the target at
+/// 503 forever: only a later diverted deploy would release it, while a
+/// staged or static next deploy serves fine but never clears the hold.
+/// The memory hold releases before the push builds the table (so the
+/// published table carries the target, not another 503); the persisted row
+/// clears after the push succeeds (a failed push keeps the row, and the
+/// next tick rebuilds the table open).
 async fn publish_guarded_route(
     pool: &SqlitePool,
     cfg: &Config,
@@ -5878,6 +5935,7 @@ async fn publish_guarded_route(
     fence: &super::target_fence::TargetFence,
 ) -> anyhow::Result<()> {
     use crate::host::edge_table::{CommittedPublish, MarkLive, Pushed};
+    crate::host::edge_table::release_target(&held_target_for(app, target));
     match crate::host::edge_table::publish_committed_target(
         pool,
         cfg,
@@ -5891,7 +5949,10 @@ async fn publish_guarded_route(
     )
     .await?
     {
-        CommittedPublish::Published(Pushed::Accepted | Pushed::Unreachable) => Ok(()),
+        CommittedPublish::Published(Pushed::Accepted | Pushed::Unreachable) => {
+            clear_divert_hold_row(pool, app, target).await;
+            Ok(())
+        }
         CommittedPublish::Published(Pushed::Rejected(detail)) => {
             anyhow::bail!("the edge refused the route table: {detail}")
         }
@@ -6314,18 +6375,19 @@ pub async fn deploy_tip(
 #[cfg(test)]
 mod tests {
     use super::{
-        activate_after_staged_migrate, ci_cache_volume, ci_cache_volume_install_prefix,
-        ci_cache_volume_prefix, ci_container_budgets, contained_deploy_root,
-        convert_failure_detail, dead_lock_reclaimable, decide_staged_delivery, divert_restore_plan,
-        export_d1_database, failure_summary, go_arch, has_build_script,
-        has_pending_tenant_migrations, has_pending_void_migrations, log_migrate_warnings,
-        migrate_void_app, migrate_void_app_staged, migration_deployment_closed,
-        migration_holder_id_valid, migration_lock_stale, parse_serving_pins, parse_wrangler_build,
-        pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted, refuse_probe_miss,
-        refuse_staged_unavailable, sanitize_snapshot_name, seed_preview_after_migrate,
-        snapshot_object_key, snapshot_production_d1_before_migrate, translate_wrangler_config,
-        wipe_worktree, DeployTarget, DeployTrigger, DivertRestoreStep, HeavyGate, HeavyPriority,
-        MigrateInputs, Progress, SnapshotInputs, StagedDelivery, PRE_MIGRATION_SNAPSHOT_KEEP,
+        abort_step_runs, activate_after_staged_migrate, ci_cache_volume,
+        ci_cache_volume_install_prefix, ci_cache_volume_prefix, ci_container_budgets,
+        contained_deploy_root, convert_failure_detail, dead_lock_reclaimable,
+        decide_staged_delivery, divert_restore_plan, export_d1_database, failure_summary, go_arch,
+        has_build_script, has_pending_tenant_migrations, has_pending_void_migrations,
+        log_migrate_warnings, migrate_void_app, migrate_void_app_staged,
+        migration_deployment_closed, migration_holder_id_valid, migration_lock_stale,
+        parse_serving_pins, parse_wrangler_build, pre_migration_snapshot_dirs_to_prune,
+        probe_staged_generation, quoted, refuse_probe_miss, refuse_staged_unavailable,
+        sanitize_snapshot_name, seed_preview_after_migrate, snapshot_object_key,
+        snapshot_production_d1_before_migrate, translate_wrangler_config, wipe_worktree,
+        DeployTarget, DeployTrigger, DivertRestoreStep, HeavyGate, HeavyPriority, MigrateInputs,
+        Progress, SnapshotInputs, StagedDelivery, PRE_MIGRATION_SNAPSHOT_KEEP,
     };
     use crate::models::DeployStatus;
     use serde_json::json;
@@ -6720,6 +6782,109 @@ mod tests {
             format!("{stale:#}").contains("superseded"),
             "stale publish names the winner: {stale:#}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Should-fix 2: a successful publish clears any hold the target still
+    /// carries. A restore whose reactivate failed re-holds the route in
+    /// memory and keeps the persisted row; the next deploy serves fine but
+    /// must not leave the target at 503. Holding the target right up to the
+    /// publish proves both halves: the table carries the route (the memory
+    /// hold released before the push built it) and the row is gone.
+    #[tokio::test]
+    async fn publish_clears_a_leftover_divert_hold() {
+        use crate::deployment_target::TargetDeployStatus;
+        use crate::host::edge_table::HeldTarget;
+        use crate::host::target_fence::{self, FenceEnter};
+
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        let dir =
+            std::env::temp_dir().join(format!("noite-route-hold-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.routes_path = dir.join("routes.json").to_string_lossy().into_owned();
+        cfg.caddy_admin_url = "http://127.0.0.1:9".into();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "holdclear",
+                slug: "holdclear",
+                user_id: "local",
+                subdomain: "holdclear.localhost",
+                listen: 30200,
+                internal: 30201,
+            },
+        )
+        .await
+        .expect("seed app");
+        let target = DeployTarget::Production;
+        let sha = "cccccccccccccccccccccccccccccccccccccccc";
+        let entered = target_fence::enter(&pool, &app, &target, sha, DeployTrigger::Tip)
+            .await
+            .expect("enter");
+        let FenceEnter::Proceed(fence) = entered else {
+            panic!("a fresh sha must proceed");
+        };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            crate::deployment_target::transition(
+                &pool,
+                &fence.target_id,
+                &fence.deployment_id,
+                fence.generation,
+                next,
+                None,
+            )
+            .await
+            .expect("step");
+        }
+        assert!(
+            target_fence::activate_for_route(&pool, &fence)
+                .await
+                .expect("activate"),
+            "the generation activates"
+        );
+        // A leftover hold from a failed restore: memory + persisted row.
+        crate::host::edge_table::hold_target(HeldTarget::App(app.id.clone()));
+        crate::deployment_target::record_divert_hold(
+            &pool,
+            &format!("app:{}", app.id),
+            &app.id,
+            None,
+            r#"[["w","abc"]]"#,
+            "w",
+        )
+        .await
+        .expect("record hold");
+        super::publish_guarded_route(&pool, &cfg, &app, &target, sha, &fence)
+            .await
+            .expect("publish");
+        let raw = std::fs::read_to_string(&cfg.routes_path).expect("route table written");
+        let table: crate::host::edge_table::EdgeTable =
+            serde_json::from_str(&raw).expect("route table");
+        let host = format!("holdclear.{}", cfg.tenant_bases()[0]).to_lowercase();
+        assert!(
+            table.exact.contains_key(&host),
+            "{host} not routed: {:?}",
+            table.exact.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            crate::deployment_target::list_divert_holds(&pool)
+                .await
+                .expect("list")
+                .is_empty(),
+            "a successful publish clears the persisted hold row"
+        );
+        // The memory hold released too: re-holding then releasing leaves no
+        // trace, and a second publish still routes (no 503).
+        crate::host::edge_table::release_target(&HeldTarget::App(app.id.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8776,6 +8941,36 @@ mod tests {
                 DivertRestoreStep::PushRoutes
             ]
         );
+    }
+    /// R1: a failed reactivate fails the abort closed — no later step runs
+    /// (reloading would load the unmigrated generation, releasing + pushing
+    /// would serve it), so the memory hold and the persisted row stay until
+    /// a redeploy or a restart. Any other failure still runs the rest, so a
+    /// failed push never strands the hold.
+    #[test]
+    fn abort_skips_everything_after_a_failed_reactivate() {
+        for step in [
+            DivertRestoreStep::ReactivateOldPins,
+            DivertRestoreStep::ReloadFleet,
+            DivertRestoreStep::ReleaseHold,
+            DivertRestoreStep::PushRoutes,
+        ] {
+            assert!(
+                abort_step_runs(false, step),
+                "{step:?} runs when nothing failed"
+            );
+        }
+        assert!(abort_step_runs(true, DivertRestoreStep::ReactivateOldPins));
+        for step in [
+            DivertRestoreStep::ReloadFleet,
+            DivertRestoreStep::ReleaseHold,
+            DivertRestoreStep::PushRoutes,
+        ] {
+            assert!(
+                !abort_step_runs(true, step),
+                "{step:?} must not run after a failed reactivate"
+            );
+        }
     }
 
     /// The snapshot export reads the tenant's own D1 through the same

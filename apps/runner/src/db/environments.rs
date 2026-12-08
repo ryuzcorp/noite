@@ -242,6 +242,9 @@ pub async fn list_environment_labels(pool: &SqlitePool, app_id: &str) -> sqlx::R
 /// on `''`, so it cannot cascade the same way).
 pub async fn delete_environment_row(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
     crate::db::delete_environment_hashes(pool, id).await?;
+    // A persisted divert hold names its environment without an FK: clear it
+    // with the row, or it would linger until a boot sweep calls it stale.
+    crate::deployment_target::clear_divert_holds_for_environment(pool, id).await?;
     sqlx::query("DELETE FROM environment WHERE id = ?")
         .bind(id)
         .execute(pool)
