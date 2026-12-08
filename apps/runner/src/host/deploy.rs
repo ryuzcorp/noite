@@ -2844,6 +2844,11 @@ async fn deploy_inner_stages(
     // reload: hoisted here because the reload (and its failure path) runs
     // after both branches below join.
     let mut diverted = false;
+    // True once this deploy recorded its own divert hold row: only its own
+    // early-failure paths release the hold. A divert inheriting a row leaves
+    // the row and the memory hold alone — only a successful publish releases
+    // an inherited hold.
+    let mut divert_hold_created = false;
     let mut route_hold: Option<crate::host::edge_table::RouteHold> = None;
     let mut old_pins: Option<(Vec<(String, String)>, String)> = None;
     // Void apps split the ordered deploy around their migrations: every
@@ -3024,33 +3029,67 @@ async fn deploy_inner_stages(
         // activate moves the pointer, so a post-activate failure can
         // reactivate them. Until the release after the migrate below, the
         // held target's hosts answer 503 Starting instead of reaching the
-        // new worker before its migrations complete.
+        // new worker before its migrations complete. A row the last divert
+        // left behind is the last good pins (its restore failed closed):
+        // inherit it instead of capturing the current pointer — which may
+        // already be the failed generation — and never overwrite it here.
 
         if diverted {
+            let hold_key = divert_hold_key(app, target);
+            let inherited_pins = inherited_divert_pins(pool, &hold_key).await?;
             let held_target = held_target_for(app, target);
             route_hold = Some(crate::host::edge_table::RouteHold::hold(held_target));
             if let Err(e) = crate::host::edge_table::push_routes(pool, cfg).await {
-                drop(route_hold.take());
+                if inherited_pins.is_none() {
+                    drop(route_hold.take());
+                    anyhow::bail!(
+                        "migrate: holding the route failed ({e:#}); nothing activated, the previous version keeps serving"
+                    );
+                }
+                // Inherited: the row still names the last good pins, so keep
+                // the hold (disarm the guard's drop) instead of opening the
+                // route onto a possibly failed generation.
+                if let Some(held) = route_hold.as_mut() {
+                    held.keep();
+                }
                 anyhow::bail!(
-                    "migrate: holding the route failed ({e:#}); nothing activated, the previous version keeps serving"
+                    "migrate: holding the route failed ({e:#}); nothing activated, the route stays held (503) on the last good pins"
                 );
             }
-            match capture_serving_pins(&cello, &staged.primary).await {
-                Ok(pins) => {
-                    // Persist the hold with the pins before the activate moves
-                    // the pointer: a restart from here on must re-hold the
-                    // route and reactivate these pins. A failed persist fails
-                    // the deploy with nothing activated, like a failed
-                    // capture.
-                    match serde_json::to_string(&pins.0) {
-                        Ok(pins_json) => {
-                            let key = divert_hold_key(app, target);
-                            let env_id = target.environment().map(|env| env.id.as_str());
-                            if let Err(e) = crate::deployment_target::record_divert_hold(
-                                pool, &key, &app.id, env_id, &pins_json, &pins.1,
-                            )
-                            .await
-                            {
+            match inherited_pins {
+                Some(pins) => {
+                    old_pins = Some(pins);
+                }
+                None => match capture_serving_pins(&cello, &staged.primary).await {
+                    Ok(pins) => {
+                        // Persist the hold with the pins before the activate moves
+                        // the pointer: a restart from here on must re-hold the
+                        // route and reactivate these pins. A failed persist fails
+                        // the deploy with nothing activated, like a failed
+                        // capture.
+                        match serde_json::to_string(&pins.0) {
+                            Ok(pins_json) => {
+                                let env_id = target.environment().map(|env| env.id.as_str());
+                                if let Err(e) = crate::deployment_target::record_divert_hold(
+                                    pool, &hold_key, &app.id, env_id, &pins_json, &pins.1,
+                                )
+                                .await
+                                {
+                                    release_divert_hold(
+                                        pool,
+                                        cfg,
+                                        &mut route_hold,
+                                        &mut *progress,
+                                        app,
+                                        target,
+                                    )
+                                    .await;
+                                    anyhow::bail!(
+                                        "migrate: persisting the route hold failed ({e:#}); nothing activated, the previous version keeps serving"
+                                    );
+                                }
+                            }
+                            Err(e) => {
                                 release_divert_hold(
                                     pool,
                                     cfg,
@@ -3061,34 +3100,28 @@ async fn deploy_inner_stages(
                                 )
                                 .await;
                                 anyhow::bail!(
-                                    "migrate: persisting the route hold failed ({e:#}); nothing activated, the previous version keeps serving"
+                                    "migrate: encoding the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
                                 );
                             }
                         }
-                        Err(e) => {
-                            release_divert_hold(
-                                pool,
-                                cfg,
-                                &mut route_hold,
-                                &mut *progress,
-                                app,
-                                target,
-                            )
-                            .await;
-                            anyhow::bail!(
-                                "migrate: encoding the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
-                            );
-                        }
+                        divert_hold_created = true;
+                        old_pins = Some(pins);
                     }
-                    old_pins = Some(pins);
-                }
-                Err(e) => {
-                    release_divert_hold(pool, cfg, &mut route_hold, &mut *progress, app, target)
+                    Err(e) => {
+                        release_divert_hold(
+                            pool,
+                            cfg,
+                            &mut route_hold,
+                            &mut *progress,
+                            app,
+                            target,
+                        )
                         .await;
-                    anyhow::bail!(
-                        "migrate: capturing the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
-                    );
-                }
+                        anyhow::bail!(
+                            "migrate: capturing the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
+                        );
+                    }
+                },
             }
         }
         let stats = match activate_after_staged_migrate(pool, app, target, &cello, staged, progress)
@@ -3096,6 +3129,33 @@ async fn deploy_inner_stages(
         {
             Ok(stats) => stats,
             Err(e) => {
+                if activate_failure_restores_inherited_hold(
+                    divert_hold_created,
+                    &route_hold,
+                    &old_pins,
+                ) {
+                    if let Some(held) = route_hold.as_mut() {
+                        // The pointer may have moved, so restore the row's
+                        // pins fail-closed instead of releasing the hold onto
+                        // a possibly new, unmigrated generation.
+                        return Err(abort_diverted_deploy(
+                            DivertAbort {
+                                pool,
+                                cfg,
+                                procs,
+                                logs,
+                                app,
+                                target,
+                                cello: &cello,
+                                old_pins: &old_pins,
+                                hold: held,
+                                progress: &mut *progress,
+                            },
+                            e,
+                        )
+                        .await);
+                    }
+                }
                 release_divert_hold(pool, cfg, &mut route_hold, &mut *progress, app, target).await;
                 return Err(e);
             }
@@ -5171,8 +5231,8 @@ struct DivertAbort<'a, 'b> {
 /// failure. A failed reactivate is fail-closed: the later steps are
 /// skipped, the memory hold is kept (never released onto the new,
 /// unmigrated generation), and the persisted hold row stays — the target
-/// answers 503 until a redeploy or a restart recovers it, mirroring
-/// `rehold_interrupted_divert`. Same-app deploys serialize on the app
+/// answers 503 until a redeploy recovers it (a restart reactivates the
+/// same pins). Same-app deploys serialize on the app
 /// claim, so no newer generation can own the pointer while this runs.
 /// Whether one restore step still runs after an earlier failure: a failed
 /// reactivate fails the abort closed (no later step may open the route onto
@@ -5260,8 +5320,8 @@ async fn abort_diverted_deploy(
                 // The restored route published: the persisted hold can go —
                 // the memory hold released in the step before, so a crash
                 // from here on rebuilds the table open, onto the restored
-                // generation. A failed push keeps the row; the attempt row is
-                // failed, so the next boot treats it as stale and clears it.
+                // generation. A failed push keeps the row; the next boot
+                // reactivates the pins again.
                 if pushed.is_ok() {
                     clear_divert_hold_row(abort.pool, abort.app, abort.target).await;
                 }
@@ -5275,7 +5335,8 @@ async fn abort_diverted_deploy(
                 // generation, and releasing + pushing would serve it
                 // unmigrated. Keep the memory hold (disarm the guard so its
                 // drop cannot release it) and the persisted row: the target
-                // answers 503 until a redeploy or a restart recovers it.
+                // answers 503 until a redeploy recovers it — the next boot
+                // reactivates the same pins.
                 reactivate_failed = true;
                 abort.hold.keep();
             }
@@ -5295,7 +5356,7 @@ async fn abort_diverted_deploy(
     if reactivate_failed {
         let e = restore_error.expect("a failed reactivate records its error");
         return anyhow::anyhow!(
-            "{failure:#} (restoring the previous version failed: {e:#}; the route stays held (503) until a redeploy or a restart recovers it)"
+            "{failure:#} (restoring the previous version failed: {e:#}; the route stays held (503) until a redeploy recovers it — a restart reactivates the same last good pins)"
         );
     }
     match restore_error {
@@ -5304,6 +5365,45 @@ async fn abort_diverted_deploy(
         ),
         None => anyhow::anyhow!("{failure:#} (the previous version keeps serving; redeploy to retry)"),
     }
+}
+/// The pins a divert restores on failure: the persisted row's (the last
+/// good generation) when one exists, else `None` — telling the caller to
+/// capture the current pointer and record a fresh row. A divert starting on
+/// a row never captures and never overwrites it: the pointer may already be
+/// the failed generation, and recording would lose the last good one.
+async fn inherited_divert_pins(
+    pool: &SqlitePool,
+    hold_key: &str,
+) -> anyhow::Result<Option<(Vec<(String, String)>, String)>> {
+    match crate::deployment_target::get_divert_hold(pool, hold_key).await {
+        Ok(Some(row)) => {
+            let pins: Vec<(String, String)> =
+                serde_json::from_str(&row.pins_json).with_context(|| {
+                    "migrate: the persisted route hold pins do not parse; refusing to divert blind"
+                })?;
+            Ok(Some((pins, row.primary_script)))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            anyhow::bail!(
+                "migrate: reading the persisted route hold failed ({e:#}); refusing to divert blind"
+            );
+        }
+    }
+}
+/// What an activate failure does with the hold: a deploy that created the
+/// hold releases it (its row names pins captured before its own activate,
+/// and nothing moved before that). A deploy that inherited the hold instead
+/// restores the row's pins fail-closed — the pointer may have moved onto a
+/// new, unmigrated generation, so releasing would open the route onto it.
+/// Without a divert there is no hold and no pins, and the caller releases
+/// (a no-op) as before.
+fn activate_failure_restores_inherited_hold(
+    divert_hold_created: bool,
+    route_hold: &Option<crate::host::edge_table::RouteHold>,
+    old_pins: &Option<(Vec<(String, String)>, String)>,
+) -> bool {
+    !divert_hold_created && route_hold.is_some() && old_pins.is_some()
 }
 /// The in-memory hold key for one deploy target: production names its app
 /// id, a preview environment its environment id. One mapping for every
@@ -5325,9 +5425,9 @@ fn divert_hold_key(app: &App, target: &DeployTarget) -> String {
 }
 
 /// Delete the persisted hold row when the memory hold releases: a row
-/// surviving to boot always means the process died mid-divert. Best-effort
-/// (the deploy already succeeded or already failed); a surviving row is
-/// harmless — the boot sweep treats it as an interrupted divert.
+/// surviving to boot names the last good pins the sweep must reactivate.
+/// Best-effort (the deploy already succeeded or already failed); a surviving
+/// row is harmless — the boot sweep treats it as an interrupted divert.
 async fn clear_divert_hold_row(pool: &SqlitePool, app: &App, target: &DeployTarget) {
     if let Err(e) =
         crate::deployment_target::clear_divert_hold(pool, &divert_hold_key(app, target)).await
@@ -5335,14 +5435,12 @@ async fn clear_divert_hold_row(pool: &SqlitePool, app: &App, target: &DeployTarg
         tracing::warn!(error = %format!("{e:#}"), "diverted-deploy hold row clear failed");
     }
 }
-/// Boot recovery for diverted flips the dead process left mid-flight: for
-/// every persisted hold, reactivate the captured pins (the pointer already
-/// moved, the new generation never migrated) before the first tick rebuilds
-/// the edge table and the sweep below closes the attempt row. Rows with no
-/// in-flight attempt left are stale and just clear. A failed reactivate
-/// re-holds the route in memory and keeps the row: the app answers 503
-/// Starting instead of serving unmigrated code, and the next deploy
-/// re-diverts from the still-recorded old config and either migrates or
+/// Boot recovery for diverted flips: every persisted hold names the last
+/// good pins (the pointer may already be on a never-migrated generation),
+/// so reactivate them before the first tick rebuilds the edge table. A
+/// failed reactivate re-holds the route in memory and keeps the row: the
+/// app answers 503 Starting instead of serving unmigrated code, and the
+/// next deploy inherits the still-recorded pins and either migrates or
 /// restores. Best-effort throughout: a failure here must never fail the boot.
 pub(crate) async fn restore_interrupted_diverts(pool: &SqlitePool, cfg: &Config) {
     let holds = match crate::deployment_target::list_divert_holds(pool).await {
@@ -5357,8 +5455,10 @@ pub(crate) async fn restore_interrupted_diverts(pool: &SqlitePool, cfg: &Config)
     }
 }
 
-/// Restore one persisted hold: reactivate the captured pins when the target
-/// still has an in-flight attempt, else clear the stale row.
+/// Restore one persisted hold: reactivate its pins, re-holding the route
+/// when the reactivate fails. Reactivating pins that already serve is
+/// harmless, so this runs whenever a row exists — not only with an
+/// in-flight attempt left.
 async fn restore_interrupted_divert(
     pool: &SqlitePool,
     cfg: &Config,
@@ -5380,32 +5480,6 @@ async fn restore_interrupted_divert(
         },
         None => DeployTarget::Production,
     };
-    let target_id = match &target {
-        DeployTarget::Production => {
-            crate::deployment_target::ensure_production_target(pool, &app.id).await
-        }
-        DeployTarget::Environment(env) => {
-            crate::deployment_target::ensure_preview_target(pool, &app.id, &env.git_ref).await
-        }
-    };
-    let target_id = match target_id {
-        Ok(row) => row.id,
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "interrupted-divert restore: target lookup failed");
-            return;
-        }
-    };
-    if crate::deployment_target::in_flight_deployment(pool, &target_id)
-        .await
-        .unwrap_or(None)
-        .is_none()
-    {
-        // No in-flight attempt: the deploy finished (or its row already
-        // closed) — a stale row, not an interrupted divert.
-        tracing::info!(hold = %hold.hold_key, "interrupted-divert restore: no in-flight attempt, clearing the stale hold row");
-        let _ = crate::deployment_target::clear_divert_hold(pool, &hold.hold_key).await;
-        return;
-    }
     let pins: Vec<(String, String)> = match serde_json::from_str(&hold.pins_json) {
         Ok(pins) => pins,
         Err(e) => {
@@ -9782,30 +9856,204 @@ mod tests {
                 "actionable cause, got: {error}"
             );
         }
-        /// Should-fix 3: a persisted hold with no in-flight attempt left is
-        /// stale (the deploy finished after the row should have cleared) —
-        /// the boot sweep clears it without touching Cello. An interrupted
-        /// divert keeps its row for the reactivate (proven live).
+        /// R2(a): a row surviving to boot is the last good pins, never a
+        /// stale marker. A failing reactivate keeps the row and re-holds
+        /// the route (the target keeps answering 503); the next boot
+        /// reactivates the row's pins and clears the row — with no
+        /// in-flight attempt anywhere in either leg.
         #[tokio::test]
-        async fn boot_restore_clears_stale_holds_without_cello() {
-            let (harness, _) = driver_harness().await;
+        async fn boot_restore_reactivates_last_good_pins_and_holds_on_failure() {
+            let fixture_dir =
+                std::env::temp_dir().join(format!("noite-divert-boot-{}", crate::models::new_id()));
+            std::fs::create_dir_all(&fixture_dir).expect("temp dir");
+            let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/fake-cello-divert.sh");
+            std::os::unix::fs::symlink(&fixture, fixture_dir.join("cello"))
+                .expect("symlink fake cello");
+            let harness = Harness::with_config(|cfg| {
+                cfg.cello_bin = fixture_dir.join("cello").to_string_lossy().into_owned();
+                cfg.caddy_admin_url = "http://127.0.0.1:9".into();
+                cfg.routes_path = fixture_dir
+                    .join("routes.json")
+                    .to_string_lossy()
+                    .into_owned();
+            })
+            .await;
+            crate::deployment_target::store::apply_schema(&harness.state.pool)
+                .await
+                .expect("targets schema");
             let pool = &harness.state.pool;
-            let app = harness.seed_app("stalehold").await;
+            let app = harness.seed_app("divertrestore").await;
+            crate::db::mark_deploy_live(
+                pool,
+                &app.id,
+                None,
+                "0000000000000000000000000000000000000000",
+            )
+            .await
+            .expect("mark live");
+            let host = format!(
+                "divertrestore.{}",
+                harness.state.config.tenant_bases()[0].to_lowercase()
+            );
+            // Sanity: the table carries the route while the target is open.
+            crate::host::edge_table::push_routes(pool, &harness.state.config)
+                .await
+                .expect("push");
+            let raw = std::fs::read_to_string(fixture_dir.join("routes.json"))
+                .expect("route table written");
+            let table: crate::host::edge_table::EdgeTable =
+                serde_json::from_str(&raw).expect("route table");
+            assert!(
+                table.exact.contains_key(&host),
+                "{host} must route while the target is open"
+            );
             crate::deployment_target::record_divert_hold(
                 pool,
                 &format!("app:{}", app.id),
                 &app.id,
                 None,
-                r#"[["w","abc"]]"#,
+                r#"[["w","good"]]"#,
                 "w",
             )
             .await
             .expect("record");
+            // A failing reactivate keeps the row and re-holds the route.
+            std::fs::write(fixture_dir.join("activate.fail"), "boom").expect("fail file");
             super::super::restore_interrupted_diverts(pool, &harness.state.config).await;
-            assert!(crate::deployment_target::list_divert_holds(pool)
+            assert_eq!(
+                crate::deployment_target::list_divert_holds(pool)
+                    .await
+                    .expect("list")
+                    .len(),
+                1,
+                "a failed reactivate keeps the row"
+            );
+            crate::host::edge_table::push_routes(pool, &harness.state.config)
                 .await
-                .expect("list")
-                .is_empty());
+                .expect("push");
+            let raw = std::fs::read_to_string(fixture_dir.join("routes.json"))
+                .expect("route table written");
+            let table: crate::host::edge_table::EdgeTable =
+                serde_json::from_str(&raw).expect("route table");
+            assert!(
+                !table.exact.contains_key(&host),
+                "{host} must stay held (503) after a failed reactivate"
+            );
+            // The next boot reactivates the row's pins and clears the row.
+            std::fs::remove_file(fixture_dir.join("activate.fail")).expect("clear fail file");
+            super::super::restore_interrupted_diverts(pool, &harness.state.config).await;
+            assert!(
+                crate::deployment_target::list_divert_holds(pool)
+                    .await
+                    .expect("list")
+                    .is_empty(),
+                "a successful reactivate clears the row"
+            );
+            let argv = std::fs::read_to_string(fixture_dir.join("argv.log")).unwrap_or_default();
+            assert!(
+                argv.lines().any(|line| line.starts_with("activate ")
+                    && line.contains("w=good")
+                    && line.contains("--primary w")),
+                "boot reactivates the row's last good pins, got: {argv}"
+            );
+            crate::host::edge_table::release_target(&crate::host::edge_table::HeldTarget::App(
+                app.id.clone(),
+            ));
+            let _ = std::fs::remove_dir_all(&fixture_dir);
+        }
+
+        /// R2(b): a divert starting on a row inherits the row's pins — the
+        /// current pointer may already be the failed generation — and never
+        /// captures or overwrites the row. The resolved pins are what a
+        /// later failure reactivates, so they must be the last good ones.
+        #[tokio::test]
+        async fn divert_inherits_row_pins_without_capturing_or_overwriting() {
+            let pool = crate::db::connect("sqlite::memory:")
+                .await
+                .expect("memory db");
+            crate::deployment_target::store::apply_schema(&pool)
+                .await
+                .expect("targets schema");
+
+            let dir = std::env::temp_dir()
+                .join(format!("noite-divert-inherit-{}", crate::models::new_id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/fake-cello-divert.sh");
+            std::os::unix::fs::symlink(&fixture, dir.join("cello")).expect("symlink fake cello");
+            // The pointer serves a failed generation the row must not pick up.
+            std::fs::write(
+                dir.join("versions.json"),
+                r#"{"script":"w","version":"failed","current":true,"serving":{"script_name":"w"}}"#,
+            )
+            .expect("versions fixture");
+            crate::deployment_target::record_divert_hold(
+                &pool,
+                "app:hold-inherit",
+                "app-hold-inherit",
+                None,
+                r#"[["w","good"]]"#,
+                "w",
+            )
+            .await
+            .expect("record");
+            let resolved = super::super::inherited_divert_pins(&pool, "app:hold-inherit")
+                .await
+                .expect("resolve");
+            assert_eq!(
+                resolved,
+                Some((vec![("w".to_string(), "good".to_string())], "w".to_string())),
+                "the row's last good pins win over the current pointer"
+            );
+            assert!(
+                !dir.join("argv.log").exists(),
+                "resolving inherited pins never shells out to capture"
+            );
+            let row = crate::deployment_target::get_divert_hold(&pool, "app:hold-inherit")
+                .await
+                .expect("read")
+                .expect("row survives");
+            assert_eq!(row.pins_json, r#"[["w","good"]]"#);
+            assert_eq!(
+                super::super::inherited_divert_pins(&pool, "app:missing")
+                    .await
+                    .expect("resolve"),
+                None,
+                "no row means capture-and-record as before"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// R2(c): only the deploy that created a hold releases it on its
+        /// early-failure paths. An inherited hold (no fresh record, but a
+        /// hold and pins from the row) restores instead; without a divert
+        /// the release is a no-op as before.
+        #[test]
+        fn activate_failure_restores_only_inherited_holds() {
+            use crate::host::edge_table::{HeldTarget, RouteHold};
+            let pins = Some((vec![("w".to_string(), "good".to_string())], "w".to_string()));
+            let held = RouteHold::hold(HeldTarget::App("predicate-test-target".to_string()));
+            let route_hold = Some(held);
+            let no_hold: Option<RouteHold> = None;
+            assert!(super::super::activate_failure_restores_inherited_hold(
+                false,
+                &route_hold,
+                &pins
+            ));
+            assert!(!super::super::activate_failure_restores_inherited_hold(
+                true,
+                &route_hold,
+                &pins
+            ));
+            assert!(!super::super::activate_failure_restores_inherited_hold(
+                false, &no_hold, &pins
+            ));
+            assert!(!super::super::activate_failure_restores_inherited_hold(
+                false,
+                &route_hold,
+                &None
+            ));
         }
 
         /// A deploy whose bundle simply hasn't landed yet stays queued:

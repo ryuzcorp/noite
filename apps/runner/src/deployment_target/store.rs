@@ -896,8 +896,11 @@ pub async fn sweep_orphaned_attempts(
     }
     Ok(closed)
 }
-/// A persisted diverted-deploy route hold: the target the boot sweep must
-/// re-hold, plus the captured serving pins it must reactivate.
+/// A persisted diverted-deploy route hold: the boot sweep must re-hold the
+/// route and reactivate the pins, and a later divert inherits the pins
+/// instead of capturing the current (possibly failed) pointer. A row
+/// survives until a successful publish clears it, so a surviving row is
+/// always the last good pins — never a stale marker.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DivertHold {
     pub hold_key: String,
@@ -907,10 +910,28 @@ pub struct DivertHold {
     pub primary_script: String,
 }
 
+/// The persisted hold one held target carries, if any: a divert starting
+/// while a row exists inherits its pins (the last good generation) instead
+/// of capturing the current pointer and overwriting the row.
+pub async fn get_divert_hold(
+    pool: &SqlitePool,
+    hold_key: &str,
+) -> sqlx::Result<Option<DivertHold>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(
+        "SELECT hold_key, app_id, environment_id, pins_json, primary_script \
+         FROM divert_hold WHERE hold_key = ?",
+    ))
+    .bind(hold_key)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Persist a diverted flip's route hold alongside its captured pins: every
-/// release path deletes the row, so one surviving to boot means the process
-/// died mid-divert (the pointer already moved, the new generation never
-/// migrated). Idempotent: a retried record overwrites.
+/// successful publish (and every completed abort restore) deletes the row,
+/// so one surviving means the last good pins are still unpublished — the
+/// process died mid-divert, or a restore failed closed. Only a divert that
+/// created the row records here; a divert inheriting a row leaves it
+/// untouched.
 pub async fn record_divert_hold(
     pool: &SqlitePool,
     hold_key: &str,
@@ -936,9 +957,9 @@ pub async fn record_divert_hold(
     Ok(())
 }
 
-/// Delete a diverted flip's persisted hold: every hold release (success,
-/// stopped-early, abort) calls this, so a surviving row always means an
-/// interrupted divert. Idempotent.
+/// Delete a diverted flip's persisted hold: a successful publish and a
+/// completed abort restore call this, so a surviving row always means the
+/// last good pins are still unpublished. Idempotent.
 pub async fn clear_divert_hold(pool: &SqlitePool, hold_key: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM divert_hold WHERE hold_key = ?")
         .bind(hold_key)
@@ -965,8 +986,8 @@ pub async fn clear_divert_holds_for_environment(
     Ok(())
 }
 
-/// Every persisted hold: the boot sweep restores each (reactivate the pins,
-/// re-hold the route) or clears the stale ones (no in-flight attempt left).
+/// Every persisted hold: the boot sweep reactivates each row's pins and
+/// re-holds its route on failure.
 pub async fn list_divert_holds(pool: &SqlitePool) -> sqlx::Result<Vec<DivertHold>> {
     sqlx::query_as(sqlx::AssertSqlSafe(
         "SELECT hold_key, app_id, environment_id, pins_json, primary_script \
