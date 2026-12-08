@@ -21,12 +21,5 @@
     },
     "types": ["vite/client", "bun"]
   },
-  "include": [
-    "src",
-    "scripts",
-    "e2e",
-    "vite.config.ts",
-    "void.config.ts",
-    "playwright.config.ts"
-  ]
+  "include": ["src", "scripts", "vite.config.ts", "void.config.ts"]
 }

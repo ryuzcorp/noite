@@ -8,7 +8,7 @@
 //
 // `--reports` holds one directory per uploaded artifact, named
 // `playwright-report-<lane>-r<round>-s<shard>`, each with `e2e-results.json`
-// (the `json` reporter in apps/noite/playwright.config.ts). Auth through
+// (the `json` reporter in e2e/playwright.config.ts). Auth through
 // GH_TOKEN, like every other `gh` call on the runners.
 import { execFileSync } from "node:child_process";
 import {

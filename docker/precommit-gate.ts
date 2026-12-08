@@ -62,6 +62,7 @@ import path from "node:path";
 export type GateArea =
   | "cli"
   | "dashboard"
+  | "e2e"
   | "other"
   | "runner"
   | "scripts"
@@ -77,6 +78,10 @@ export type GateArea =
 export const areaOf = (file: string): GateArea => {
   if (file.startsWith("apps/runner/")) {
     return "runner";
+  }
+
+  if (file.startsWith("e2e/")) {
+    return "e2e";
   }
 
   if (file.startsWith("apps/noite/")) {
@@ -1095,6 +1100,38 @@ const runUiGates = (ctx: SectionContext): void => {
   }
 };
 
+const runE2eGates = (ctx: SectionContext): void => {
+  const { fail, gate, has, skip, tmp, tools } = ctx;
+
+  if (!has("e2e")) {
+    skip("e2e gates", "no e2e/** staged (main CI covers typecheck/unit tests)");
+
+    return;
+  }
+
+  const { bunx } = tools;
+
+  if (bunx === undefined) {
+    fail(
+      "e2e gates",
+      "bunx not found on PATH: refusing to skip the e2e typecheck silently"
+    );
+
+    return;
+  }
+
+  const steps: [string, string[], string][] = [
+    ["e2e typecheck", [bunx, "tsc", "--noEmit", "-p", "e2e"], tmp],
+    ["e2e unit tests", [tools.bun, "run", "--cwd", "e2e", "test"], tmp],
+  ];
+
+  for (const [name, command, cwd] of steps) {
+    if (!gate(name, command, cwd)) {
+      break;
+    }
+  }
+};
+
 const runCliGates = (ctx: SectionContext): void => {
   const { fail, gate, has, skip, tmp, tools } = ctx;
 
@@ -1233,6 +1270,10 @@ const skipAbortedInstall = (
 
   if (has("ui")) {
     skip("ui gates", "aborted: root install failed");
+  }
+
+  if (has("e2e")) {
+    skip("e2e gates", "aborted: root install failed");
   }
 
   if (has("cli")) {
@@ -1459,6 +1500,8 @@ export const runGate = (options: GateOptions): GateReport => {
     runRustGates(ctx);
 
     runUiGates(ctx);
+
+    runE2eGates(ctx);
 
     runCliGates(ctx);
 

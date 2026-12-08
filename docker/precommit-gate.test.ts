@@ -235,6 +235,7 @@ describe("areaOf", () => {
   test("maps the runner/ui/cli/dashboard prefixes", () => {
     expect(areaOf("apps/runner/src/x.rs")).toBe("runner");
     expect(areaOf("apps/noite/src/x.ts")).toBe("ui");
+    expect(areaOf("e2e/specs/deploy.spec.ts")).toBe("e2e");
     expect(areaOf("packages/cli/src/x.ts")).toBe("cli");
     expect(areaOf("apps/dashboard/pages/index.tsx")).toBe("dashboard");
     expect(areaOf("apps/dashboard/bun.lock")).toBe("dashboard");
@@ -569,6 +570,31 @@ describe("runGate", () => {
     expect(report.code).toBe(0);
 
     for (const name of ["ui test", "ui build", "ui typecheck"]) {
+      expect(
+        report.outcomes.some(
+          (outcome) => outcome.name === name && outcome.status === "pass"
+        )
+      ).toBe(true);
+    }
+  });
+
+  test("runs the e2e chain only when e2e files are staged", () => {
+    const repo = makeRepo();
+    commitFixtures(repo);
+    stage(repo, "e2e/specs/deploy.spec.ts", "export const x = 1;\n");
+
+    const { bun, bunx, cargo, docker, sqlite3 } = passFakes();
+
+    const report = runGate({
+      pathPrefix: fakeBin,
+      root: repo,
+      targetDir: targetDir(),
+      tools: { bun, bunx, cargo, docker, sqlite3 },
+    });
+
+    expect(report.code).toBe(0);
+
+    for (const name of ["e2e typecheck", "e2e unit tests"]) {
       expect(
         report.outcomes.some(
           (outcome) => outcome.name === name && outcome.status === "pass"

@@ -21,11 +21,19 @@ import picomatch from "picomatch";
 
 const root = new URL("../", import.meta.url).pathname;
 
-export type Area = "runner" | "ui" | "cli" | "docs" | "workflows" | "other";
+export type Area =
+  | "runner"
+  | "ui"
+  | "cli"
+  | "e2e"
+  | "docs"
+  | "workflows"
+  | "other";
 
 export interface AreaMap {
   cli: string[];
   docs: string[];
+  e2e: string[];
   other: string[];
   runner: string[];
   ui: string[];
@@ -35,6 +43,7 @@ export interface AreaMap {
 const AREA_PREFIXES: { area: Area; prefix: string }[] = [
   { area: "runner", prefix: "apps/runner/" },
   { area: "ui", prefix: "apps/noite/" },
+  { area: "e2e", prefix: "e2e/" },
   { area: "cli", prefix: "packages/cli/" },
   { area: "workflows", prefix: ".github/" },
   { area: "workflows", prefix: "docker/" },
@@ -46,6 +55,7 @@ export const detectAreas = (files: readonly string[]): AreaMap => {
   const areas: AreaMap = {
     cli: [],
     docs: [],
+    e2e: [],
     other: [],
     runner: [],
     ui: [],
@@ -281,6 +291,17 @@ if (import.meta.main) {
       ),
       await runGate("cargo test", () =>
         exec([cargo, "test", "--locked"], cwd, "cargo test")
+      )
+    );
+  }
+
+  if (areas.e2e.length > 0) {
+    results.push(
+      await runGate("e2e tsc --noEmit", () =>
+        exec(["bunx", "tsc", "--noEmit", "-p", "e2e"], root, "e2e tsc")
+      ),
+      await runGate("e2e test", () =>
+        exec(["bun", "run", "--cwd", "e2e", "test"], root, "e2e test")
       )
     );
   }

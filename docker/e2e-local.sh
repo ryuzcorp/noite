@@ -24,7 +24,7 @@
 #                                  critical paths (@fast single, @isolation
 #                                  multi); `release` (the default) runs
 #                                  every spec
-#   E2E_SPECS="e2e/deploy.spec.ts e2e/mcp.spec.ts" make e2e
+#   E2E_SPECS="specs/deploy.spec.ts specs/mcp.spec.ts" make e2e
 #                                  run only those spec files (the setup project
 #                                  still runs first); quick to check one fix
 #   E2E_SLOT=<n> make e2e          parallel lane <n> (default 0): its own
@@ -140,9 +140,9 @@ if [ "$SLOT" = 0 ]; then
   FLEET_PORTS=""
   PROJECT=noite-e2e
   BUCKET=noite-e2e
-  AUTH_DIR="$PWD/apps/noite/e2e/.auth"
-  REPORT_DIR="$PWD/apps/noite/playwright-report"
-  TEST_OUT_DIR="$PWD/apps/noite/test-results"
+  AUTH_DIR="$PWD/e2e/specs/.auth"
+  REPORT_DIR="$PWD/e2e/playwright-report"
+  TEST_OUT_DIR="$PWD/e2e/test-results"
 else
   API_PORT=$((8080 + 100 * SLOT))
   LANE_HTTP_PORT=$((8090 + 100 * SLOT))
@@ -153,9 +153,9 @@ else
   FLEET_PORTS="${FLEET_MIN}-$((FLEET_MIN + 99))"
   PROJECT="noite-e2e-${SLOT}"
   BUCKET="noite-e2e-${SLOT}"
-  AUTH_DIR="$PWD/apps/noite/e2e/.auth-${SLOT}"
-  REPORT_DIR="$PWD/apps/noite/playwright-report-${SLOT}"
-  TEST_OUT_DIR="$PWD/apps/noite/test-results-${SLOT}"
+  AUTH_DIR="$PWD/e2e/specs/.auth-${SLOT}"
+  REPORT_DIR="$PWD/e2e/playwright-report-${SLOT}"
+  TEST_OUT_DIR="$PWD/e2e/test-results-${SLOT}"
 fi
 # The lane owns these values whatever .env says: its own `*.localhost` base
 # (the browser resolves it to loopback) and the slot's ports. All slots
@@ -312,7 +312,7 @@ while [ "$attempt" -lt 100 ]; do
     # leaving the stack holding the host ports; capture the status instead.
     # E2E_SPECS is a word list of spec paths, split on purpose.
     # shellcheck disable=SC2086
-    if (cd apps/noite && npx playwright test ${E2E_SPECS:-}); then
+    if (cd e2e && npx playwright test ${E2E_SPECS:-}); then
       rc=0
     else
       rc=$?

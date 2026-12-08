@@ -6,7 +6,7 @@
  *
  * Scope (fixed, no allowlist, no inline ignores — the scanner strips
  * comments and strings before matching, so neither can silence it):
- * - `apps/noite/playwright.config.ts`: a top-level or project `retries`
+ * - `e2e/playwright.config.ts` and `e2e/upgrade.config.ts`: a top-level or project `retries`
  *   other than 0.
  * - Playwright specs (the e2e directory): `test.describe.configure`
  *   `retries`, `test.info().retry`-based branching, and the waits
@@ -815,15 +815,23 @@ const main = (): void => {
   const rel = (full: string): string => path.relative(base, full);
   let violations: TestViolation[] = [];
   let scanned = 0;
-  const config = path.join(base, "apps/noite/playwright.config.ts");
-  violations.push(...checkConfig(rel(config), readFileSync(config, "utf-8")));
-  scanned += 1;
 
-  for (const full of walk(path.join(base, "apps/noite/e2e"), (name) =>
-    name.endsWith(".ts")
-  )) {
-    violations.push(...checkE2e(rel(full), readFileSync(full, "utf-8")));
+  for (const configRel of [
+    "e2e/playwright.config.ts",
+    "e2e/upgrade.config.ts",
+  ]) {
+    const config = path.join(base, configRel);
+    violations.push(...checkConfig(rel(config), readFileSync(config, "utf-8")));
     scanned += 1;
+  }
+
+  for (const dir of ["e2e/specs", "e2e/upgrade"]) {
+    for (const full of walk(path.join(base, dir), (name) =>
+      name.endsWith(".ts")
+    )) {
+      violations.push(...checkE2e(rel(full), readFileSync(full, "utf-8")));
+      scanned += 1;
+    }
   }
 
   for (const full of walk(

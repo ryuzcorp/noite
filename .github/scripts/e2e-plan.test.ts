@@ -4,7 +4,7 @@ import { planCells, planE2E, resolveSuite } from "./e2e-plan";
 
 describe("planE2E", () => {
   test("a rewritten spec joins the fast run in full", () => {
-    const plan = planE2E(["apps/noite/e2e/admin.spec.ts"], "fast");
+    const plan = planE2E(["e2e/specs/admin.spec.ts"], "fast");
 
     expect(plan.suite).toBe("fast");
     expect(plan.extraSpecs).toEqual(["admin.spec.ts"]);
@@ -14,9 +14,9 @@ describe("planE2E", () => {
   test("added and renamed specs are selected, deleted specs are not", () => {
     const plan = planE2E(
       [
-        "apps/noite/e2e/create.spec.ts",
-        "apps/noite/e2e/deploy.spec.ts",
-        "apps/noite/src/lib/admin/users.tsx",
+        "e2e/specs/create.spec.ts",
+        "e2e/specs/deploy.spec.ts",
+        "apps/runner/src/main.rs",
       ],
       "fast"
     );
@@ -26,7 +26,7 @@ describe("planE2E", () => {
   });
 
   test("the grant setup ceremony escalates instead of selecting", () => {
-    const plan = planE2E(["apps/noite/e2e/grant.setup.ts"], "fast");
+    const plan = planE2E(["e2e/specs/grant.setup.ts"], "fast");
 
     expect(plan.extraSpecs).toEqual([]);
     expect(plan.suite).toBe("release");
@@ -35,11 +35,11 @@ describe("planE2E", () => {
 
   test("a changed shared helper escalates the gate to the release suite", () => {
     for (const helper of [
-      "apps/noite/e2e/helpers.ts",
-      "apps/noite/e2e/fixtures/mail.ts",
-      "apps/noite/e2e/auth.setup.ts",
-      "apps/noite/playwright.config.ts",
-      "apps/noite/e2e/pages/admin.ts",
+      "e2e/specs/helpers.ts",
+      "e2e/specs/fixtures/mail.ts",
+      "e2e/specs/grant.setup.ts",
+      "e2e/playwright.config.ts",
+      "e2e/specs/pages/admin.ts",
     ]) {
       const plan = planE2E([helper], "fast");
 
@@ -50,7 +50,7 @@ describe("planE2E", () => {
 
   test("a helper change still names the rewritten specs it came with", () => {
     const plan = planE2E(
-      ["apps/noite/e2e/helpers.ts", "apps/noite/e2e/admin.spec.ts"],
+      ["e2e/specs/helpers.ts", "e2e/specs/admin.spec.ts"],
       "fast"
     );
 
@@ -59,7 +59,7 @@ describe("planE2E", () => {
   });
 
   test("a release request stays release and selects nothing extra", () => {
-    const plan = planE2E(["apps/noite/e2e/admin.spec.ts"], "release");
+    const plan = planE2E(["e2e/specs/admin.spec.ts"], "release");
 
     expect(plan.suite).toBe("release");
     expect(plan.extraSpecs).toEqual([]);
@@ -67,7 +67,7 @@ describe("planE2E", () => {
   });
 
   test("no spec changes means an identical fast plan", () => {
-    const plan = planE2E(["apps/noite/src/lib/admin/users.tsx"], "fast");
+    const plan = planE2E(["apps/runner/src/main.rs"], "fast");
 
     expect(plan.suite).toBe("fast");
     expect(plan.extraSpecs).toEqual([]);
@@ -77,9 +77,9 @@ describe("planE2E", () => {
   test("selection is deduplicated and deterministic", () => {
     const plan = planE2E(
       [
-        "apps/noite/e2e/deploy.spec.ts",
-        "apps/noite/e2e/admin.spec.ts",
-        "apps/noite/e2e/deploy.spec.ts",
+        "e2e/specs/deploy.spec.ts",
+        "e2e/specs/admin.spec.ts",
+        "e2e/specs/deploy.spec.ts",
       ],
       "fast"
     );
@@ -109,31 +109,31 @@ describe("resolveSuite", () => {
 
 describe("hostile diff paths fail closed", () => {
   test("an embedded newline throws instead of forging an output line", () => {
-    expect(() => planE2E(["apps/noite/e2e/ad\nmin.spec.ts"], "fast")).toThrow(
+    expect(() => planE2E(["e2e/specs/ad\nmin.spec.ts"], "fast")).toThrow(
       /unsafe path/u
     );
   });
 
   test("command substitution in a filename throws", () => {
-    expect(() =>
-      planE2E(["apps/noite/e2e/$(touch pwned).spec.ts"], "fast")
-    ).toThrow(/unsafe path/u);
+    expect(() => planE2E(["e2e/specs/$(touch pwned).spec.ts"], "fast")).toThrow(
+      /unsafe path/u
+    );
   });
 
   test("quotes, backticks and whitespace throw", () => {
     for (const hostile of [
-      "apps/noite/e2e/ad'min.spec.ts",
-      'apps/noite/e2e/ad"min.spec.ts',
-      "apps/noite/e2e/`id`.spec.ts",
-      "apps/noite/e2e/ad min.spec.ts",
-      "apps/noite/e2e/\tadmin.spec.ts",
+      "e2e/specs/ad'min.spec.ts",
+      'e2e/specs/ad"min.spec.ts',
+      "e2e/specs/`id`.spec.ts",
+      "e2e/specs/ad min.spec.ts",
+      "e2e/specs/\tadmin.spec.ts",
     ]) {
       expect(() => planE2E([hostile], "fast")).toThrow(/unsafe path/u);
     }
   });
 
   test("bracketed file-routed pages stay allowed", () => {
-    const plan = planE2E(["apps/noite/src/pages/apps/[id].tsx"], "fast");
+    const plan = planE2E(["apps/dashboard/pages/apps/[id].tsx"], "fast");
 
     expect(plan.suite).toBe("fast");
   });

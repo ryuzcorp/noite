@@ -163,8 +163,7 @@ sensitive:
   - "apps/runner/src/host/sandbox/**"
   # The end-to-end proofs of isolation and hardening: weakening these
   # silently weakens every isolation claim above.
-  - "apps/noite/e2e/hostile.spec.ts"
-  - "apps/noite/e2e/hardening.spec.ts"
+  - "e2e/specs/hostile.spec.ts"
 
   # Deletion and purge paths: a change here can strand credentials, fleets or
   # app data, or delete what should survive.

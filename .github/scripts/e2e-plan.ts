@@ -30,13 +30,13 @@ import { execFileSync } from "node:child_process";
 // Changed paths are PR-controlled input whose values flow into GITHUB_OUTPUT
 // and the lane, so anything outside this allowlist throws: no whitespace,
 // control characters, quotes, `$`, backticks or shell metacharacters.
-// Brackets stay — file-routed pages (`apps/noite/src/pages/apps/[id].tsx`)
+// Brackets stay — file-routed pages (`apps/dashboard/pages/apps/[id].tsx`)
 // are legitimate tracked paths. Parsing stays NUL-separated (`-z`), so an
 // embedded newline can never split one entry into two output lines either.
 const SAFE_PATH = /^[A-Za-z0-9./@_+[\]-]+$/u;
 
-const E2E_DIR = "apps/noite/e2e/";
-const CONFIG_PATH = "apps/noite/playwright.config.ts";
+const E2E_DIR = "e2e/specs/";
+const CONFIG_PATH = "e2e/playwright.config.ts";
 
 // Deleted specs are never selected (`--diff-filter=AMR`: added, modified,
 // renamed — renames list the new path). The `setup` ceremony
@@ -225,7 +225,7 @@ const listShardCount = (
     "bunx",
     ["playwright", "test", "--list", `--shard=${shard}/2`],
     {
-      cwd: new URL("../../apps/noite", import.meta.url),
+      cwd: new URL("../../e2e", import.meta.url),
       encoding: "utf-8",
       env: {
         ...process.env,

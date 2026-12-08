@@ -5,7 +5,8 @@
   "workspaces": [
     "apps/*",
     "!apps/dashboard",
-    "packages/*"
+    "packages/*",
+    "e2e"
   ],
   "type": "module",
   "scripts": {

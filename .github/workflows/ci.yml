@@ -292,6 +292,7 @@ jobs:
           filters: |
             code:
               - 'apps/noite/**'
+              - 'e2e/**'
               - 'apps/runner/**'
               - 'apps/void-proxy/**'
               - 'apps/void-sandbox/**'

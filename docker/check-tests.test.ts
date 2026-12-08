@@ -84,7 +84,7 @@ describe("stripTs", () => {
 describe("playwright config and specs", () => {
   test("project retries other than 0 fail, retries: 0 passes", () => {
     const bad = checkConfig(
-      "apps/noite/playwright.config.ts",
+      "e2e/playwright.config.ts",
       'export default defineConfig({ projects: [{ name: "setup", retries: 1 }] });\n'
     );
 
@@ -94,7 +94,7 @@ describe("playwright config and specs", () => {
     expect(bad[0]?.hint).toContain("fix the flake at its root");
 
     const ok = checkConfig(
-      "apps/noite/playwright.config.ts",
+      "e2e/playwright.config.ts",
       "export default defineConfig({ retries: 0 });\n"
     );
 

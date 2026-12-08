@@ -7,8 +7,7 @@
     "prebuild": "rm -rf dist",
     "build": "vite build && bun ./scripts/emit-cello-config.ts",
     "preview": "vite preview",
-    "test": "bun test src ./e2e/changed-specs.test.ts",
-    "test:e2e": "playwright test"
+    "test": "bun test src"
   },
   "dependencies": {
     "@better-auth/api-key": "^1.7.22",

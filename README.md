@@ -166,7 +166,7 @@ The dev base is `noite.localhost`, never bare `localhost`: the control UI, every
 | --- | --- |
 | [`apps/runner`](apps/runner) | Rust runner: deploys, fleets, edge config, telemetry, supervision |
 | [`apps/noite`](apps/noite) | Void control UI |
-| [`apps/noite/test`](apps/noite/test) | sample apps and the hostile-tenant isolation probe |
+| [`e2e/test`](e2e/test) | sample apps and the hostile-tenant isolation probe |
 | [`apps/website`](apps/website) | [noite.now](https://noite.now) and the docs |
 | [`packages/cli`](packages/cli) | `@noitenow/cli`, deploys from CI |
 | [`docker/`](docker) | the Dockerfile, Compose files and the installer |

@@ -135,9 +135,9 @@ if [ "$SLOT" = 0 ]; then
   FLEET_RANGE="20000-20099:20000-20099"
   PROJECT=noite-upg
   BUCKET=noite-upg
-  AUTH_DIR="$PWD/apps/noite/upgrade/.auth"
-  REPORT_DIR="$PWD/apps/noite/upgrade-report"
-  TEST_OUT_DIR="$PWD/apps/noite/upgrade-results"
+  AUTH_DIR="$PWD/e2e/upgrade/.auth"
+  REPORT_DIR="$PWD/e2e/upgrade-report"
+  TEST_OUT_DIR="$PWD/e2e/upgrade-results"
 else
   API_PORT=$((8080 + 100 * SLOT))
   LANE_HTTP_PORT=$((8090 + 100 * SLOT))
@@ -148,9 +148,9 @@ else
   FLEET_PORTS="${FLEET_MIN}-$((FLEET_MIN + 99))"
   PROJECT="noite-upg-${SLOT}"
   BUCKET="noite-upg-${SLOT}"
-  AUTH_DIR="$PWD/apps/noite/upgrade/.auth-${SLOT}"
-  REPORT_DIR="$PWD/apps/noite/upgrade-report-${SLOT}"
-  TEST_OUT_DIR="$PWD/apps/noite/upgrade-results-${SLOT}"
+  AUTH_DIR="$PWD/e2e/upgrade/.auth-${SLOT}"
+  REPORT_DIR="$PWD/e2e/upgrade-report-${SLOT}"
+  TEST_OUT_DIR="$PWD/e2e/upgrade-results-${SLOT}"
 fi
 FILES="-f docker/compose.yaml -f docker/compose.e2e.yaml"
 if [ "$SLOT" != 0 ]; then
@@ -284,7 +284,7 @@ echo "==> wait for the old stack (5 min)"
 wait_ready "$OLD_DOCTOR" || fail_down "old stack never became ready"
 echo "==> seed through the old image"
 (
-  cd apps/noite && UPGRADE_PHASE=seed npx playwright test -c upgrade.config.ts
+  cd e2e && UPGRADE_PHASE=seed npx playwright test -c upgrade.config.ts
 ) || fail_down "seed phase failed"
 if [ ! -f "$UPGRADE_STATE" ]; then
   fail_down "seed phase wrote no state file ($UPGRADE_STATE)"
@@ -327,7 +327,7 @@ echo "==> wait for the old stack (5 min)"
 wait_ready "$OLD_DOCTOR" || fail_down "old stack never became ready after the refusal (the tree reshaped its data)"
 echo "==> verify the seed still reads back on the old image"
 (
-  cd apps/noite && UPGRADE_PHASE=verify npx playwright test -c upgrade.config.ts
+  cd e2e && UPGRADE_PHASE=verify npx playwright test -c upgrade.config.ts
 ) || fail_down "verify phase failed (the tree reshaped pre-0.3 data it should have refused)"
 
 LANE_END="$(date +%s)"

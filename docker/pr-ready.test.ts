@@ -385,11 +385,12 @@ const trackedFiles = (source: string): string[] =>
     .filter(Boolean);
 
 describe("detectAreas", () => {
-  test("maps paths to runner, ui, cli, docs and workflows areas", () => {
+  test("maps paths to runner, ui, cli, e2e, docs and workflows areas", () => {
     const areas = detectAreas([
       "apps/runner/src/main.rs",
       "apps/noite/src/pages/index.tsx",
       "packages/cli/src/index.ts",
+      "e2e/specs/deploy.spec.ts",
       "apps/website/docs/self-hosting/telemetry.mdx",
       "docker/check-changelog.ts",
       ".github/workflows/check.yml",
@@ -399,6 +400,7 @@ describe("detectAreas", () => {
     expect(areas.runner).toEqual(["apps/runner/src/main.rs"]);
     expect(areas.ui).toEqual(["apps/noite/src/pages/index.tsx"]);
     expect(areas.cli).toEqual(["packages/cli/src/index.ts"]);
+    expect(areas.e2e).toEqual(["e2e/specs/deploy.spec.ts"]);
     expect(areas.docs).toEqual([
       "apps/website/docs/self-hosting/telemetry.mdx",
       "SPEC.md",
@@ -422,6 +424,7 @@ describe("detectAreas", () => {
     expect(areas.runner).toEqual([]);
     expect(areas.ui).toEqual([]);
     expect(areas.cli).toEqual([]);
+    expect(areas.e2e).toEqual([]);
   });
 });
 
