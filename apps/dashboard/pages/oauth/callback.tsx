@@ -13,6 +13,7 @@ import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx
 import { atom, watch } from "ilha";
 
 import { browserEnv, finishCallback } from "../_lib/auth-flow.ts";
+import { callbackDescriptionFor, callbackTitleFor } from "../_lib/oauth.ts";
 import { Note, PageHeader, Row } from "../_ui.tsx";
 
 const styles = stylex.create({
@@ -23,31 +24,9 @@ const styles = stylex.create({
   },
 });
 
-function titleFor(error: string): string {
-  if (error === "login_required") {
-    return "Runner session ended";
-  }
-  if (error === "consent_required") {
-    return "Approval needed again";
-  }
-  if (error === "access_denied") {
-    return "Request denied";
-  }
-  return "Sign-in failed";
-}
-
-function descriptionFor(error: string, description: string): string {
-  if (error === "login_required") {
-    return "Your runner session ended, so automatic sign-in cannot proceed. Sign in to continue.";
-  }
-  if (error === "consent_required") {
-    return "The runner needs your approval again before it issues a token. Sign in to continue.";
-  }
-  if (error === "access_denied") {
-    return "The sign-in request was denied on the runner. Sign in to try again.";
-  }
-  return description;
-}
+// Error copy lives in `_lib/oauth.ts` (pure, unit-tested): the page only
+// renders it. `invalid_scope`/`invalid_target` name the Project-field fix
+// instead of echoing the wire error.
 
 type Status =
   | { readonly state: "working" }
@@ -96,8 +75,8 @@ export default function OAuthCallback() {
       <section aria-label="Sign-in failed" class={card()}>
         <div class={cardContent()}>
           <div class={stylex.attrs(styles.stack).class}>
-            <Note tone="destructive" title={titleFor(current.error)}>
-              {descriptionFor(current.error, current.description)}
+            <Note tone="destructive" title={callbackTitleFor(current.error)}>
+              {callbackDescriptionFor(current.error, current.description)}
             </Note>
             <Row>
               <Link href="/" class={button()}>

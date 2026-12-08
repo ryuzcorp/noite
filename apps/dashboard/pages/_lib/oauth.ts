@@ -359,3 +359,64 @@ export function storageHoldsToken(store: StorageLike | null): boolean {
   }
   return seen.some((value) => /(^|["'\s])(nt_|ap_)[A-Za-z0-9_-]{8,}/.test(value));
 }
+
+/** The project id carried by an authorize `resource`, or `""` for the
+ * instance resource and anything malformed. The sign-in form restores the
+ * Project field from the remembered resource through this, so a
+ * project-scoped teammate returns to a project-scoped sign-in instead of
+ * failing against the instance. A project id is an identifier the operator
+ * types, not a credential. */
+export function projectIdFromResource(resource: string): string {
+  const prefix = "noite:project:";
+  if (!resource.startsWith(prefix)) {
+    return "";
+  }
+  const id = resource.slice(prefix.length);
+  if (id === "" || id.includes(":")) {
+    return "";
+  }
+  return id;
+}
+
+/** Callback error title. `invalid_scope` means the principal holds no grant
+ * covering the requested resource — for a project-scoped teammate that is
+ * the Project field, not the scopes. */
+export function callbackTitleFor(error: string): string {
+  if (error === "login_required") {
+    return "Runner session ended";
+  }
+  if (error === "consent_required") {
+    return "Approval needed again";
+  }
+  if (error === "access_denied") {
+    return "Request denied";
+  }
+  if (error === "invalid_scope") {
+    return "Project sign-in needed";
+  }
+  if (error === "invalid_target") {
+    return "Unknown resource";
+  }
+  return "Sign-in failed";
+}
+
+/** Callback error body. The scope/target cases name the fix (the Project
+ * field; the runner URL stays remembered) instead of echoing the wire. */
+export function callbackDescriptionFor(error: string, description: string): string {
+  if (error === "login_required") {
+    return "Your runner session ended, so automatic sign-in cannot proceed. Sign in to continue.";
+  }
+  if (error === "consent_required") {
+    return "The runner needs your approval again before it issues a token. Sign in to continue.";
+  }
+  if (error === "access_denied") {
+    return "The sign-in request was denied on the runner. Sign in to try again.";
+  }
+  if (error === "invalid_scope") {
+    return "This runner account holds no grant for the requested resource — a project-scoped teammate signs in against their project, not the whole instance. Enter the project id in the Project field and sign in again; the runner URL is kept.";
+  }
+  if (error === "invalid_target") {
+    return "The runner did not recognize that resource. Check the project id in the Project field (or empty it for an instance sign-in) and try again; the runner URL is kept.";
+  }
+  return description;
+}

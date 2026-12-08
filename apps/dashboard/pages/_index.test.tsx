@@ -39,3 +39,21 @@ test("forgetting drops the remembered URL", async () => {
   expect(ui.text()).not.toContain("Forget remembered URL");
   ui.unmount();
 });
+
+test("a remembered project resource prefills the Project field", async () => {
+  globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
+  globalThis.localStorage.setItem("noite.oauth-resource", "noite:project:demo");
+  const ui = render(Home);
+  await ui.settled();
+  expect(ui.query<HTMLInputElement>("#signin-project")?.value).toBe("demo");
+  ui.unmount();
+});
+
+test("an instance resource leaves the Project field empty", async () => {
+  globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
+  globalThis.localStorage.setItem("noite.oauth-resource", "noite:instance");
+  const ui = render(Home);
+  await ui.settled();
+  expect(ui.query<HTMLInputElement>("#signin-project")?.value).toBe("");
+  ui.unmount();
+});

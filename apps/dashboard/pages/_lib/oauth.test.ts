@@ -6,12 +6,15 @@ import { describe, expect, test } from "bun:test";
 
 import {
   buildAuthorizeUrl,
+  callbackDescriptionFor,
+  callbackTitleFor,
   clientIdFor,
   clearSilentFailed,
   DISCOVERY_PATH,
   newOAuthState,
   noteSilentFailed,
   parseMetadata,
+  projectIdFromResource,
   redirectUriFor,
   ROUNDTRIP_KEY,
   saveRoundtrip,
@@ -260,5 +263,48 @@ describe("silent no-loop guards", () => {
     expect(silentAllowed(store, 2000)).toBe(false);
     clearSilentFailed(store);
     expect(silentAllowed(store, 2000)).toBe(true);
+  });
+});
+
+describe("projectIdFromResource", () => {
+  test("a project resource restores its id", () => {
+    expect(projectIdFromResource("noite:project:demo")).toBe("demo");
+  });
+
+  test("instance, target, empty, and malformed resources restore nothing", () => {
+    expect(projectIdFromResource("noite:instance")).toBe("");
+    expect(projectIdFromResource("noite:target:p:t")).toBe("");
+    expect(projectIdFromResource("")).toBe("");
+    expect(projectIdFromResource("noite:project:")).toBe("");
+    expect(projectIdFromResource("noite:project:a:b")).toBe("");
+    expect(projectIdFromResource("https://api.example.com")).toBe("");
+  });
+});
+
+describe("callback error copy", () => {
+  test("invalid_scope names the Project-field fix and keeps the URL", () => {
+    expect(callbackTitleFor("invalid_scope")).toBe("Project sign-in needed");
+    const body = callbackDescriptionFor(
+      "invalid_scope",
+      "requested scope exceeds this principal's grants",
+    );
+    expect(body).toContain("Project field");
+    expect(body).toContain("runner URL is kept");
+    expect(body).not.toContain("requested scope exceeds");
+  });
+
+  test("invalid_target names the resource fix and keeps the URL", () => {
+    expect(callbackTitleFor("invalid_target")).toBe("Unknown resource");
+    const body = callbackDescriptionFor("invalid_target", "resource must be noite:instance, ...");
+    expect(body).toContain("Project field");
+    expect(body).toContain("runner URL is kept");
+  });
+
+  test("known errors keep their existing copy; unknown errors pass through", () => {
+    expect(callbackTitleFor("login_required")).toBe("Runner session ended");
+    expect(callbackTitleFor("consent_required")).toBe("Approval needed again");
+    expect(callbackTitleFor("access_denied")).toBe("Request denied");
+    expect(callbackTitleFor("server_error")).toBe("Sign-in failed");
+    expect(callbackDescriptionFor("server_error", "try again")).toBe("try again");
   });
 });

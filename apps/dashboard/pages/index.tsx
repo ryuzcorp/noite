@@ -30,9 +30,10 @@ import {
   connectionSucceeded,
   type Connection,
 } from "./_lib/machines.ts";
-import { newVerifier, s256Challenge } from "./_lib/oauth.ts";
+import { newVerifier, projectIdFromResource, s256Challenge } from "./_lib/oauth.ts";
 import {
   forgetRunner,
+  loadRememberedResource,
   loadRememberedRunner,
   loadRememberedScopes,
   rememberPairing,
@@ -126,6 +127,10 @@ function SignInFlow() {
       if (scopes.length > 0) {
         picked.set([...new Set(["project:read", ...scopes])]);
       }
+      // A project-scoped teammate returns to a project-scoped sign-in: the
+      // remembered resource restores the Project field (an id, not a
+      // credential). Empty for instance sign-ins.
+      projectId.set(projectIdFromResource(loadRememberedResource()));
     }
   });
 
@@ -152,10 +157,11 @@ function SignInFlow() {
     notice.set(null);
     working.set(true);
     try {
-      // Remember the origin (never the token) before leaving: a reload
-      // mid-flow still returns to this runner.
-      rememberPairing(runnerUrl, scopes);
-      await startInteractiveSignIn(env, { runnerUrl, scopes, resource: resourceFor(projectId()) });
+      // Remember the origin and resource (never the token) before leaving:
+      // a reload mid-flow still returns to this runner and project.
+      const resource = resourceFor(projectId());
+      rememberPairing(runnerUrl, scopes, resource);
+      await startInteractiveSignIn(env, { runnerUrl, scopes, resource });
     } catch (error) {
       notice.set(error instanceof Error ? error.message : String(error));
       working.set(false);
