@@ -179,6 +179,8 @@ jobs:
           oauth_consent
           oauth_refresh
           oauth_refresh_family
+          oidc_jwks_cache
+          oidc_trust
           passkey_credential
           passkey_user_handle
           preview_auth_code

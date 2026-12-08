@@ -1,0 +1,65 @@
+title: CI via GitHub OIDC
+description: Let GitHub Actions deploy without a stored token by trusting your repository with an OIDC policy.
+---
+
+GitHub Actions can deploy to your runner without any long-lived token stored in GitHub secrets. You register which repository may ask, and each workflow run exchanges its GitHub-minted ID token for a grant that lives at most one hour.
+
+## How it works
+
+1. The workflow mints an ID token from the Actions runtime (`id-token: write`, audience `https://<your api origin>`).
+2. It posts the token to `POST /oauth/token` with the RFC 8693 token-exchange grant.
+3. The runner verifies the token itself — RS256 signature against GitHub's JWKS, issuer `https://token.actions.githubusercontent.com`, audience equal to your API origin, strict expiry — then matches a trust policy you registered and mints a grant of at most 1 hour on that policy's project or target.
+
+Nothing long-lived is stored in GitHub. A leaked workflow log contains only expired tokens.
+
+## Register a policy
+
+On the host (or over the API with an `instance:admin` bearer):
+
+```bash
+noite-runner admin oidc-trust add \
+  --repository ryuzcorp/noite \
+  --repository-id 123456789 \
+  --ref 'refs/heads/main' \
+  --job-workflow-ref 'ryuzcorp/noite/.github/workflows/ci.yml@refs/heads/main' \
+  --scope project:read \
+  --scope project:deploy \
+  --project app
+```
+
+- `--repository` is an exact `owner/repo`. A direct push from a fork never matches — but see `pull_request_target` below — and pinning `--repository-id` (the numeric repo id from the GitHub API) keeps trust on rename or re-creation.
+- At least one of `--ref` and `--job-workflow-ref` is required; both are exact-or-glob matchers (`*` spans `/`). `--environment` is optional. A set pattern needs a present, matching claim: a token without an `environment` claim never matches a policy that sets one.
+- The result is a project or target with the listed scopes — never the instance, never `instance:admin`. Over the API the policy cannot exceed what the creating admin holds.
+- `admin oidc-trust list` shows policies (no secrets — policies hold none); `admin oidc-trust remove <id>` drops one. New exchanges stop matching immediately.
+
+### Forks and `pull_request_target`
+
+`repository` equality alone does not keep forks out: a `pull_request_target` workflow triggered by a fork PR runs the *base* repo's workflow at the base ref, so its ID token carries the base repository and ref and matches a policy on them. Pin `--job-workflow-ref` to a workflow file that never executes PR-controlled code (no checkout of the merge ref, no untrusted steps under `pull_request_target`), and prefer `push`-only workflows for deploy policies.
+
+## Workflow shape
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+
+steps:
+  - name: deploy
+    env:
+      VOID_API_URL: https://api.noite.now
+    run: |
+      id_token="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+        "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://api.noite.now" | jq -r .value)"
+      grant="$(curl -fsS "$VOID_API_URL/oauth/token" \
+        --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+        --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+        --data-urlencode "subject_token=$id_token" | jq -r .access_token)"
+      test -n "$grant" && test "$grant" != "null"
+      VOID_TOKEN="$grant" void deploy --platform void --project app
+```
+
+The repo's own `dashboard-deploy` job deploys `app.noite.now` this way.
+
+## Failure mode
+
+Every failed exchange — expired token, wrong audience, unknown repository, pattern miss — returns the same generic `invalid_grant`. Successful mints are audited with the verified repository, ref, and sha. If a deploy stops working, check the policy list first: a renamed repository (id pin mismatch) or a tag push against a `refs/heads/*` pattern are the usual causes.

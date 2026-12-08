@@ -22,23 +22,24 @@
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Form, OriginalUri, Query, State};
+use axum::extract::{Form, OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::api::farol_auth::{
-    client_ip, deny, limited, limits_for, no_store, page, page_with_form_action, same_origin,
-    session_token_from, AuthError, AuthLimits, SessionAccess, AUTH_BODY_MAX,
+    client_ip, db_unavailable, deny, limited, limits_for, no_store, page, page_with_form_action,
+    parse_scope_list, resource_from_wire, same_origin, session_token_from, AuthError, AuthLimits,
+    SessionAccess, AUTH_BODY_MAX,
 };
 use crate::authority::oauth::{self, NewClient, NewRefresh, ResolvedClient};
 use crate::authority::{
-    bearer_digest, begin_immediate, create_grant, held_access, revoke_grant_by_digest, write_audit,
-    Access, AuditEntry, NewGrant, Resource, Scope,
+    bearer_digest, begin_immediate, create_grant, held_access, oidc, revoke_grant_by_digest,
+    write_audit, Access, AuditEntry, NewGrant, Resource, Scope,
 };
 
 use super::farol_ingest::KeyRateLimiter;
@@ -85,6 +86,17 @@ pub fn oauth_session_router(state: AppState) -> Router<AppState> {
         .with_state(state)
 }
 
+/// Bearer-gated GitHub OIDC trust management (`instance:admin`). Mounted
+/// inside the grant middleware like the other `/v2/*` routes.
+pub(crate) fn authenticated_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v2/oidc-trust",
+            post(create_trust_policy).get(list_trust_policies),
+        )
+        .route("/v2/oidc-trust/{id}", delete(delete_trust_policy))
+}
+
 /// The session behind the cookie, if it is live. Unknown, revoked, expired,
 /// and disabled-principal sessions all read as `None`: a session failure
 /// is never distinguished from a missing one (same contract as the
@@ -122,9 +134,20 @@ async fn backstop(
         protected_resource_meta,
         register_client,
         token_endpoint,
-        revoke_endpoint
+        revoke_endpoint,
+        create_trust_policy,
+        list_trust_policies,
+        delete_trust_policy
     ),
-    components(schemas(AuthError, RegisterRequest, RegisterResponse, TokenOk, RevokeForm))
+    components(schemas(
+        AuthError,
+        RegisterRequest,
+        RegisterResponse,
+        TokenOk,
+        RevokeForm,
+        TrustPolicyRequest,
+        TrustPolicyResponse
+    ))
 )]
 pub struct OAuthApi;
 
@@ -145,7 +168,7 @@ async fn authorization_server_meta(State(state): State<AppState>) -> impl IntoRe
         "revocation_endpoint": format!("{issuer}/oauth/revoke"),
         "registration_endpoint": format!("{issuer}/oauth/register"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": all_scope_names(),
         "token_endpoint_auth_methods_supported": ["none"],
@@ -1077,8 +1100,11 @@ struct TokenForm {
     code_verifier: Option<String>,
     refresh_token: Option<String>,
     scope: Option<String>,
+    // RFC 8693 token exchange (GitHub Actions OIDC, SPEC-V2 §4.4): the
+    // GitHub ID token and its type URI. Ignored by the other grants.
+    subject_token: Option<String>,
+    subject_token_type: Option<String>,
 }
-
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct TokenOk {
     access_token: String,
@@ -1140,10 +1166,11 @@ async fn token_endpoint(
     match form.grant_type.as_deref() {
         Some("authorization_code") => code_exchange(state, form).await,
         Some("refresh_token") => refresh_exchange(state, form).await,
+        Some(oidc::EXCHANGE_GRANT_TYPE) => oidc_exchange(state, form).await,
         _ => token_err(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
-            "grant_type must be authorization_code or refresh_token",
+            "grant_type must be authorization_code, refresh_token, or urn:ietf:params:oauth:grant-type:token-exchange",
         ),
     }
 }
@@ -1665,6 +1692,419 @@ async fn revoke_endpoint(
     }
     let _ = tx.commit().await;
     no_store((StatusCode::OK, Json(serde_json::json!({}))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Actions OIDC token exchange (SPEC-V2 §4.4 Machines)
+// ---------------------------------------------------------------------------
+
+/// Every exchange failure — malformed token, unknown kid, bad signature,
+/// expired or mis-audienced token, no matching policy, database hiccup —
+/// reads as this one generic `invalid_grant`. The specific reason stays
+/// server-side (fixed-word audit outcomes), so responses never oracle
+/// which check failed.
+fn exchange_err() -> Response {
+    token_err(
+        StatusCode::BAD_REQUEST,
+        "invalid_grant",
+        "token exchange failed",
+    )
+}
+
+/// `POST /oauth/token` with the RFC 8693 token-exchange grant: verify a
+/// GitHub ID token and mint a grant of at most 1 hour on the matched
+/// policy's resource. Nothing long-lived is stored in GitHub.
+async fn oidc_exchange(state: AppState, form: TokenForm) -> Response {
+    oidc_exchange_with_issuer(
+        state,
+        form.subject_token,
+        form.subject_token_type,
+        oidc::GITHUB_ISSUER,
+    )
+    .await
+}
+
+/// The exchange against an explicit issuer: production passes
+/// [`oidc::GITHUB_ISSUER`]; tests pass a local test issuer serving
+/// discovery + JWKS. Same checks either way.
+async fn oidc_exchange_with_issuer(
+    state: AppState,
+    subject_token: Option<String>,
+    subject_token_type: Option<String>,
+    issuer: &str,
+) -> Response {
+    let type_ok = matches!(
+        subject_token_type.as_deref(),
+        Some(oidc::ID_TOKEN_TYPE) | Some(oidc::JWT_TOKEN_TYPE)
+    );
+    let token = subject_token.unwrap_or_default();
+    if !type_ok || token.is_empty() || token.len() > oidc::MAX_TOKEN_BYTES {
+        return exchange_err();
+    }
+    let audience = state.config.public_api_origin();
+    let now_unix = chrono::Utc::now().timestamp();
+    let (policy, claims) =
+        match oidc::run_exchange(&state.pool, issuer, &audience, &token, now_unix).await {
+            Ok(found) => found,
+            Err(()) => return exchange_err(),
+        };
+    // Verify → match → mint + audit in one `BEGIN IMMEDIATE` transaction: a
+    // policy deleted mid-exchange resolves zero rows above and never
+    // reaches this mint.
+    let mut tx = match begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(_) => return exchange_err(),
+    };
+    let (meta, bearer) = match oidc::mint_exchange_grant(&mut *tx, &policy).await {
+        Ok(pair) => pair,
+        Err(_) => return exchange_err(),
+    };
+    let (_, project_id, target_id) = policy.resource.parts();
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: format!("gha:{}", claims.repository),
+            grant_id: meta.id.clone(),
+            action: "oauth.token".to_string(),
+            project_id: project_id.map(str::to_owned),
+            target_id: target_id.map(str::to_owned),
+            sha: claims.sha.clone(),
+            scopes: policy.scopes.clone(),
+            outcome: oidc::audit_outcome_for(&claims),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return exchange_err();
+    }
+    state.state_sync.mark_dirty();
+    let scope = policy
+        .scopes
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    no_store(
+        Json(TokenOk {
+            access_token: bearer,
+            token_type: "Bearer".to_string(),
+            expires_in: oidc::EXCHANGE_TTL_SECS,
+            scope,
+            refresh_token: None,
+        })
+        .into_response(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// OIDC trust policies (`instance:admin` bearer grants)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct TrustPolicyRequest {
+    repository: String,
+    repository_id: Option<i64>,
+    ref_pattern: Option<String>,
+    environment_pattern: Option<String>,
+    job_workflow_ref_pattern: Option<String>,
+    scopes: Vec<String>,
+    #[serde(rename = "type")]
+    resource_type: String,
+    project_id: Option<String>,
+    target_id: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct TrustPolicyResponse {
+    id: String,
+    principal_id: String,
+    label: String,
+    repository: String,
+    repository_id: Option<i64>,
+    ref_pattern: Option<String>,
+    environment_pattern: Option<String>,
+    job_workflow_ref_pattern: Option<String>,
+    scopes: Vec<String>,
+    #[serde(rename = "type")]
+    resource_type: String,
+    project_id: Option<String>,
+    target_id: Option<String>,
+    created_at: String,
+}
+
+fn trust_response(policy: &oidc::TrustPolicy) -> TrustPolicyResponse {
+    let (resource_type, project_id, target_id) = policy.resource.parts();
+    TrustPolicyResponse {
+        id: policy.id.clone(),
+        principal_id: policy.principal_id.clone(),
+        label: policy.label.clone(),
+        repository: policy.repository.clone(),
+        repository_id: policy.repository_id,
+        ref_pattern: policy.ref_pattern.clone(),
+        environment_pattern: policy.environment_pattern.clone(),
+        job_workflow_ref_pattern: policy.job_workflow_ref_pattern.clone(),
+        scopes: policy
+            .scopes
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect(),
+        resource_type: resource_type.to_string(),
+        project_id: project_id.map(str::to_owned),
+        target_id: target_id.map(str::to_owned),
+        created_at: policy.created_at.clone(),
+    }
+}
+
+/// `POST /v2/oidc-trust`: register which repository may exchange GitHub ID
+/// tokens for short-lived grants (`instance:admin` only). The policy's
+/// scopes must sit inside what the creating admin holds — an admin cannot
+/// delegate what they do not hold.
+#[utoipa::path(
+    post,
+    path = "/v2/oidc-trust",
+    request_body = TrustPolicyRequest,
+    responses(
+        (status = 201, description = "Trust policy registered", body = TrustPolicyResponse),
+        (status = 400, description = "Malformed repository, pattern, scope, or resource", body = AuthError),
+        (status = 401, description = "No live grant", body = AuthError),
+        (status = 403, description = "Caller is not an instance admin or the policy exceeds their grant", body = AuthError),
+        (status = 503, description = "Runner authority unavailable", body = AuthError)
+    ),
+    security(("grant" = []))
+)]
+async fn create_trust_policy(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Json(body): Json<TrustPolicyRequest>,
+) -> Response {
+    // The creating admin's held union (entitlements + live bearers) decides
+    // the ceiling — never just the bearer that authorized this call.
+    let held_admin = match held_access(&state.pool, &access.principal_id).await {
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "oidc trust holds lookup unavailable"
+            );
+            return db_unavailable();
+        }
+        Ok(held) => held,
+    };
+    if !held_admin
+        .iter()
+        .any(|a| a.allows(Scope::InstanceAdmin, None, None))
+    {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Trust policies require an instance admin grant",
+            None,
+        );
+    }
+    let scopes = match parse_scope_list(&body.scopes) {
+        Err(()) => {
+            return deny(
+                StatusCode::BAD_REQUEST,
+                "invalid_trust",
+                "Unknown scope; valid scopes are project:read, project:preview, project:replay, project:deploy, project:data:read, project:data:write, project:sandbox",
+                None,
+            );
+        }
+        Ok(scopes) => scopes,
+    };
+    let Some(resource) = resource_from_wire(
+        &body.resource_type,
+        body.project_id.clone(),
+        body.target_id.clone(),
+    ) else {
+        return deny(
+            StatusCode::BAD_REQUEST,
+            "invalid_trust",
+            "Malformed resource: project takes project_id, target takes both",
+            None,
+        );
+    };
+    let label = body.label.clone().unwrap_or_default();
+    if label.len() > 128 {
+        return deny(
+            StatusCode::BAD_REQUEST,
+            "invalid_trust",
+            "label must be 128 characters or fewer",
+            None,
+        );
+    }
+    let candidate = oidc::NewTrustPolicy {
+        principal_id: String::new(),
+        label,
+        repository: body.repository.clone(),
+        repository_id: body.repository_id,
+        ref_pattern: body.ref_pattern.clone(),
+        environment_pattern: body.environment_pattern.clone(),
+        job_workflow_ref_pattern: body.job_workflow_ref_pattern.clone(),
+        scopes,
+        resource,
+    };
+    if let Err(reason) = oidc::validate_new_policy(&candidate) {
+        return deny(StatusCode::BAD_REQUEST, "invalid_trust", reason, None);
+    }
+    // Exactness invariant: every policy scope must be allowed by what the
+    // creating admin holds on the policy resource.
+    if !oidc::scopes_within_held(&candidate.scopes, &candidate.resource, &held_admin) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "trust_exceeds_grant",
+            "A policy cannot grant more than the creating admin holds",
+            None,
+        );
+    }
+    let mut tx = match begin_immediate(&state.pool).await {
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "oidc trust create unavailable");
+            return db_unavailable();
+        }
+        Ok(tx) => tx,
+    };
+    let principal_id = match oidc::ensure_ci_principal(&mut tx, &candidate.repository).await {
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "oidc trust principal unavailable");
+            return db_unavailable();
+        }
+        Ok(id) => id,
+    };
+    let created = match oidc::create_policy(
+        &mut tx,
+        &oidc::NewTrustPolicy {
+            principal_id,
+            ..candidate
+        },
+    )
+    .await
+    {
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "oidc trust create unavailable");
+            return db_unavailable();
+        }
+        Ok(created) => created,
+    };
+    let (_, project_id, target_id) = created.resource.parts();
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "oidc-trust.create".to_string(),
+            project_id: project_id.map(str::to_owned),
+            target_id: target_id.map(str::to_owned),
+            sha: None,
+            scopes: created.scopes.clone(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return db_unavailable();
+    }
+    state.state_sync.mark_dirty();
+    no_store((StatusCode::CREATED, Json(trust_response(&created))).into_response())
+}
+
+/// `GET /v2/oidc-trust`: every registered policy, newest first
+/// (`instance:admin` bearer). Policies hold no secrets.
+#[utoipa::path(
+    get,
+    path = "/v2/oidc-trust",
+    responses(
+        (status = 200, description = "Trust policy list, newest first", body = Vec<TrustPolicyResponse>),
+        (status = 401, description = "No live grant", body = AuthError),
+        (status = 403, description = "Caller is not an instance admin", body = AuthError),
+        (status = 503, description = "Runner authority unavailable", body = AuthError)
+    ),
+    security(("grant" = []))
+)]
+async fn list_trust_policies(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+) -> Response {
+    if !access.allows(Scope::InstanceAdmin, None, None) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Trust policies require an instance admin grant",
+            None,
+        );
+    }
+    let policies = match oidc::list_policies(&state.pool).await {
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "oidc trust list unavailable");
+            return db_unavailable();
+        }
+        Ok(policies) => policies,
+    };
+    no_store(Json(policies.iter().map(trust_response).collect::<Vec<_>>()).into_response())
+}
+
+/// `DELETE /v2/oidc-trust/{id}`: drop a policy (`instance:admin` bearer).
+/// In-flight exchanges that already matched still mint; new exchanges
+/// resolve zero rows and read as `invalid_grant`.
+#[utoipa::path(
+    delete,
+    path = "/v2/oidc-trust/{id}",
+    params(("id" = String, Path, description = "Trust policy id")),
+    responses(
+        (status = 200, description = "Trust policy removed", body = AuthError),
+        (status = 401, description = "No live grant", body = AuthError),
+        (status = 403, description = "Caller is not an instance admin", body = AuthError),
+        (status = 404, description = "Unknown policy", body = AuthError),
+        (status = 503, description = "Runner authority unavailable", body = AuthError)
+    ),
+    security(("grant" = []))
+)]
+async fn delete_trust_policy(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> Response {
+    if !access.allows(Scope::InstanceAdmin, None, None) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Trust policies require an instance admin grant",
+            None,
+        );
+    }
+    if id.is_empty() || id.len() > 128 {
+        return deny(StatusCode::NOT_FOUND, "not_found", "Unknown policy", None);
+    }
+    let mut tx = match begin_immediate(&state.pool).await {
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "oidc trust remove unavailable");
+            return db_unavailable();
+        }
+        Ok(tx) => tx,
+    };
+    if !matches!(oidc::delete_policy(&mut tx, &id).await, Ok(true)) {
+        let _ = tx.rollback().await;
+        return deny(StatusCode::NOT_FOUND, "not_found", "Unknown policy", None);
+    }
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "oidc-trust.remove".to_string(),
+            project_id: None,
+            target_id: None,
+            sha: None,
+            scopes: Vec::new(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return db_unavailable();
+    }
+    state.state_sync.mark_dirty();
+    no_store(Json(serde_json::json!({ "removed": id })).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -2836,5 +3276,409 @@ mod tests {
             req(&h, "GET", &none, Some(&admin_cookie), None, DASH_ORIGIN).await;
         assert_eq!(status, StatusCode::FOUND);
         assert!(location(&headers).contains("error=consent_required"));
+    }
+
+    // ---------------------------------------------------------------------------
+    // GitHub Actions OIDC exchange + trust management
+    // ---------------------------------------------------------------------------
+
+    use crate::authority::oidc::{self, testkeys as tk};
+
+    async fn admin_bearer(h: &Harness) -> String {
+        let id = new_id();
+        crate::authority::create_principal(&h.state.pool, &id, "operator", "test-op")
+            .await
+            .expect("principal");
+        let (_meta, bearer) = create_grant(
+            &h.state.pool,
+            &NewGrant {
+                principal_id: id,
+                label: "test".to_string(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("grant");
+        bearer
+    }
+
+    async fn limited_bearer(h: &Harness) -> String {
+        let id = new_id();
+        crate::authority::create_principal(&h.state.pool, &id, "operator", "limited-op")
+            .await
+            .expect("principal");
+        let (_meta, bearer) = create_grant(
+            &h.state.pool,
+            &NewGrant {
+                principal_id: id,
+                label: "test".to_string(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Project {
+                    project_id: "app".to_string(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("grant");
+        bearer
+    }
+
+    async fn seed_policy(h: &Harness, repository: &str) {
+        let mut conn = h.state.pool.acquire().await.expect("acquire");
+        let principal = oidc::ensure_ci_principal(&mut conn, repository)
+            .await
+            .expect("principal");
+        oidc::create_policy(
+            &mut conn,
+            &oidc::NewTrustPolicy {
+                principal_id: principal,
+                label: String::new(),
+                repository: repository.to_string(),
+                repository_id: Some(42),
+                ref_pattern: Some("refs/heads/main".to_string()),
+                environment_pattern: None,
+                job_workflow_ref_pattern: None,
+                scopes: vec![Scope::ProjectDeploy],
+                resource: Resource::Project {
+                    project_id: "app".to_string(),
+                },
+            },
+        )
+        .await
+        .expect("policy");
+    }
+
+    async fn bearer_req(
+        h: &Harness,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        json: Option<serde_json::Value>,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            // The default allowlist carries the first-party dashboard
+            // origin; the trust routes sit behind the origin check like
+            // every `/v2/*` route, so tests present it.
+            .header(header::ORIGIN, "https://app.noite.now");
+        if let Some(b) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {b}"));
+        }
+        let body = match json {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                axum::body::Body::from(v.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, bytes)
+    }
+
+    fn exchange_body(token: &str, token_type: &str) -> String {
+        form_body(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", token),
+            ("subject_token_type", token_type),
+        ])
+    }
+
+    fn invalid_grant(bytes: &[u8]) {
+        let v: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+        assert_eq!(
+            v.get("error").and_then(|e| e.as_str()),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            v.get("error_description").and_then(|e| e.as_str()),
+            Some("token exchange failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_mints_bounded_grant_on_match() {
+        let h = Harness::new().await;
+        let issuer = tk::spawn_issuer(tk::jwks_value()).await;
+        seed_policy(&h, "o/r").await;
+        let aud = h.state.config.public_api_origin();
+        let token = tk::mint(&issuer, &aud, None, None);
+        let res = oidc_exchange_with_issuer(
+            h.state.clone(),
+            Some(token),
+            Some(oidc::ID_TOKEN_TYPE.to_string()),
+            &issuer,
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v.get("token_type").and_then(|t| t.as_str()), Some("Bearer"));
+        assert_eq!(v.get("expires_in").and_then(|e| e.as_i64()), Some(3600));
+        assert_eq!(
+            v.get("scope").and_then(|s| s.as_str()),
+            Some("project:deploy")
+        );
+        let bearer = v
+            .get("access_token")
+            .and_then(|t| t.as_str())
+            .expect("token");
+        // The grant authenticates, on the policy resource, expiring ≤ 1 h out.
+        let access = crate::authority::authenticate(&h.state.pool, bearer)
+            .await
+            .expect("db")
+            .expect("live grant");
+        assert!(access.allows(Scope::ProjectDeploy, Some("app"), None));
+        assert!(!access.allows(Scope::ProjectDeploy, Some("other"), None));
+        let expires: String = sqlx::query_scalar("SELECT expires_at FROM grant WHERE id = ?")
+            .bind(&access.grant_id)
+            .fetch_one(&h.state.pool)
+            .await
+            .expect("row");
+        let ttl = crate::models::parse_time(&expires)
+            .expect("time")
+            .timestamp()
+            - chrono::Utc::now().timestamp();
+        assert!((3500..=3600).contains(&ttl), "ttl {ttl}");
+        // Audited with the verified claims.
+        let outcome: String = sqlx::query_scalar(
+            "SELECT outcome FROM audit_log WHERE action = 'oauth.token' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("audit");
+        assert!(outcome.starts_with("ok repo=o/r "), "{outcome}");
+        assert!(outcome.contains("ref=refs/heads/main"), "{outcome}");
+    }
+
+    #[tokio::test]
+    async fn exchange_failures_share_one_generic_error() {
+        let h = Harness::new().await;
+        let issuer = tk::spawn_issuer(tk::jwks_value()).await;
+        seed_policy(&h, "o/r").await;
+        let aud = h.state.config.public_api_origin();
+        let bad = vec![
+            // Expired token.
+            tk::mint(&issuer, &aud, None, Some(serde_json::json!({"exp": 1}))),
+            // Wrong audience.
+            tk::mint(&issuer, "https://api.evil.test", None, None),
+            // Wrong issuer.
+            tk::mint("https://evil.test", &aud, None, None),
+            // alg none.
+            format!(
+                "{}.",
+                tk::parts(
+                    &serde_json::json!({"alg": "none", "kid": "test-1"}),
+                    &serde_json::json!({"iss": issuer, "aud": aud, "exp": 9999999999i64, "repository": "o/r"}),
+                )
+            ),
+            // HS256 confusion with junk.
+            tk::attach(
+                &tk::parts(
+                    &serde_json::json!({"alg": "HS256", "kid": "test-1"}),
+                    &serde_json::json!({"iss": issuer, "aud": aud, "exp": 9999999999i64, "repository": "o/r"}),
+                ),
+                b"junkjunkjunkjunkjunkjunkjunkjn",
+            ),
+            // Unknown kid.
+            tk::mint(
+                &issuer,
+                &aud,
+                Some(serde_json::json!({"alg": "RS256", "kid": "nope"})),
+                None,
+            ),
+            // Repository mismatch.
+            tk::mint(
+                &issuer,
+                &aud,
+                None,
+                Some(serde_json::json!({"repository": "o/evil", "repository_id": 99})),
+            ),
+            // Ref pattern mismatch.
+            tk::mint(
+                &issuer,
+                &aud,
+                None,
+                Some(serde_json::json!({"ref": "refs/heads/evil"})),
+            ),
+        ];
+        for token in bad {
+            let res = oidc_exchange_with_issuer(
+                h.state.clone(),
+                Some(token),
+                Some(oidc::ID_TOKEN_TYPE.to_string()),
+                &issuer,
+            )
+            .await
+            .into_response();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            invalid_grant(&bytes);
+        }
+        // Missing token and wrong subject token type: same generic error.
+        for (token, token_type) in [
+            (None, Some(oidc::ID_TOKEN_TYPE.to_string())),
+            (
+                Some("x.y.z".to_string()),
+                Some("urn:ietf:params:oauth:token-type:access_token".to_string()),
+            ),
+        ] {
+            let res = oidc_exchange_with_issuer(h.state.clone(), token, token_type, &issuer)
+                .await
+                .into_response();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            invalid_grant(&bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_router_rejects_without_network() {
+        let h = Harness::new().await;
+        // Malformed subject token fails at shape-peek through the real
+        // route: no JWKS fetch, no network, same generic error.
+        let form = exchange_body("not-a-jwt", oidc::ID_TOKEN_TYPE);
+        let (status, _, bytes) = req(&h, "POST", "/oauth/token", None, Some(&form)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        invalid_grant(&bytes);
+        // Wrong subject token type: same, before any fetch.
+        let form = exchange_body("x.y.z", "urn:ietf:params:oauth:token-type:access_token");
+        let (status, _, bytes) = req(&h, "POST", "/oauth/token", None, Some(&form)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        invalid_grant(&bytes);
+    }
+
+    fn trust_body() -> serde_json::Value {
+        serde_json::json!({
+            "repository": "ryuzcorp/noite",
+            "repository_id": 123,
+            "ref_pattern": "refs/heads/main",
+            "scopes": ["project:deploy"],
+            "type": "project",
+            "project_id": "app",
+            "label": "ci",
+        })
+    }
+
+    #[tokio::test]
+    async fn trust_crud_gates_and_ceiling() {
+        let h = Harness::new().await;
+        // Anonymous and non-admin bearers refuse.
+        let (status, _) = bearer_req(&h, "POST", "/v2/oidc-trust", None, Some(trust_body())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let limited = limited_bearer(&h).await;
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/v2/oidc-trust",
+            Some(&limited),
+            Some(trust_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = bearer_req(&h, "GET", "/v2/oidc-trust", Some(&limited), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Non-admins stop at the first gate; the per-scope ceiling below it
+        // (`trust_exceeds_grant`) is defense-in-depth — an instance admin
+        // wildcards every scope, so it cannot trigger while the gate holds.
+        // Its unit coverage lives on `scopes_within_held`.
+        let admin = admin_bearer(&h).await;
+        // Shape failures refuse with 400.
+        let mut bad_repo = trust_body();
+        bad_repo["repository"] = serde_json::json!("o/*");
+        let (status, _) =
+            bearer_req(&h, "POST", "/v2/oidc-trust", Some(&admin), Some(bad_repo)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let mut admin_scope = trust_body();
+        admin_scope["scopes"] = serde_json::json!(["instance:admin"]);
+        let (status, _) = bearer_req(
+            &h,
+            "POST",
+            "/v2/oidc-trust",
+            Some(&admin),
+            Some(admin_scope),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let mut instance = trust_body();
+        instance["type"] = serde_json::json!("instance");
+        instance.as_object_mut().expect("obj").remove("project_id");
+        let (status, _) =
+            bearer_req(&h, "POST", "/v2/oidc-trust", Some(&admin), Some(instance)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Bare repository binding (neither ref nor workflow pin) refuses.
+        let mut bare = trust_body();
+        bare.as_object_mut().expect("obj").remove("ref_pattern");
+        let (status, _) = bearer_req(&h, "POST", "/v2/oidc-trust", Some(&admin), Some(bare)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Create, list, delete.
+        let (status, bytes) = bearer_req(
+            &h,
+            "POST",
+            "/v2/oidc-trust",
+            Some(&admin),
+            Some(trust_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let id = created
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("id")
+            .to_string();
+        assert_eq!(
+            created.get("repository").and_then(|v| v.as_str()),
+            Some("ryuzcorp/noite")
+        );
+        let (status, bytes) = bearer_req(&h, "GET", "/v2/oidc-trust", Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(listed.as_array().map(|a| a.len()), Some(1));
+        let (status, _) = bearer_req(
+            &h,
+            "DELETE",
+            &format!("/v2/oidc-trust/{id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = bearer_req(
+            &h,
+            "DELETE",
+            "/v2/oidc-trust/does-not-exist",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, bytes) = bearer_req(&h, "GET", "/v2/oidc-trust", Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(listed.as_array().map(|a| a.len()), Some(0));
     }
 }

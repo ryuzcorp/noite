@@ -194,7 +194,7 @@ pub(crate) fn no_store(mut res: Response) -> Response {
     res
 }
 
-fn db_unavailable() -> Response {
+pub(crate) fn db_unavailable() -> Response {
     deny(
         StatusCode::SERVICE_UNAVAILABLE,
         "authority_unavailable",
@@ -346,12 +346,12 @@ fn cred_id_ok(s: &str) -> bool {
 
 /// Strict scope parsing: unknown names refuse the whole request (never
 /// defaulted, never filtered).
-fn parse_scope_list(names: &[String]) -> Result<Vec<Scope>, ()> {
+pub(crate) fn parse_scope_list(names: &[String]) -> Result<Vec<Scope>, ()> {
     names.iter().map(|n| Scope::parse(n).ok_or(())).collect()
 }
 
 /// Strict resource parsing: the type dictates which ids must be present.
-fn resource_from_wire(
+pub(crate) fn resource_from_wire(
     resource_type: &str,
     project_id: Option<String>,
     target_id: Option<String>,

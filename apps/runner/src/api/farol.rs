@@ -303,6 +303,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_data::router())
         .merge(farol_pairing::authenticated_router())
         .merge(super::farol_auth::authenticated_router())
+        .merge(super::farol_oauth::authenticated_router())
         .route("/v2/mcp", post(farol_mcp::handle))
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
         .merge(farol_pairing::router())

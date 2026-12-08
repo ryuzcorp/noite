@@ -487,6 +487,40 @@ CREATE TABLE IF NOT EXISTS oauth_cimd_cache (
   fetched_at TEXT NOT NULL
 );
 
+-- GitHub Actions OIDC trust (SPEC-V2 §4.4 Machines): which repositories may
+-- exchange a GitHub ID token for a short-lived bearer. `repository` is an
+-- exact `owner/repo` match (never a pattern — forks must not match);
+-- `repository_id` pins the numeric repo id against renames. `ref_pattern`,
+-- `environment_pattern`, and `job_workflow_ref_pattern` are exact strings
+-- or simple `*` globs, documented in `authority::oidc`. Each policy owns a
+-- `ci` principal (`principal_id`): exchanges mint bearer rows on it.
+CREATE TABLE IF NOT EXISTS oidc_trust (
+  id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  repository TEXT NOT NULL,
+  repository_id INTEGER,
+  ref_pattern TEXT,
+  environment_pattern TEXT,
+  job_workflow_ref_pattern TEXT,
+  scopes TEXT NOT NULL,
+  resource_type TEXT NOT NULL CHECK (resource_type IN ('instance', 'project', 'target')),
+  project_id TEXT,
+  target_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oidc_trust_repository ON oidc_trust(repository);
+
+-- JWKS cache for the GitHub OIDC issuer: one row per issuer URL. Served
+-- stale when discovery is unreachable; refreshed when the cached keys miss
+-- a token's `kid` (rate-limited, see `authority::oidc`).
+CREATE TABLE IF NOT EXISTS oidc_jwks_cache (
+  issuer TEXT PRIMARY KEY NOT NULL,
+  document TEXT NOT NULL,
+  fetched_at TEXT NOT NULL
+);
+
 
 CREATE INDEX IF NOT EXISTS idx_grant_principal ON grant(principal_id);
 CREATE INDEX IF NOT EXISTS idx_grant_digest ON grant(token_digest);

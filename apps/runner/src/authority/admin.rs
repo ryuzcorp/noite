@@ -49,6 +49,9 @@ const USAGE: &str = "usage:
   admin grant list [--principal <id>]
   admin grant revoke <grant-id>
   admin recover [--principal <id>] [--display <name>] [--revoke-others]
+  admin oidc-trust add --repository <owner/repo> [--repository-id <n>] (--ref <pattern> | --job-workflow-ref <pattern>) [--environment <pattern>] --scope <scope> [--scope …] (--project <id> [--target <id>]) [--label <text>]
+  admin oidc-trust list
+  admin oidc-trust remove <policy-id>
   admin reissue
   admin approve create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] --challenge <pkce-s256>";
 
@@ -320,6 +323,11 @@ enum Op {
         display: String,
         revoke_others: bool,
     },
+    OidcTrustAdd(Box<NewTrustOp>),
+    OidcTrustList,
+    OidcTrustRemove {
+        id: String,
+    },
     ApproveCreate(Box<NewApprovalOp>),
     Reissue,
 }
@@ -329,6 +337,20 @@ struct NewGrantOp {
     scopes: Vec<Scope>,
     resource: Resource,
     ttl_secs: Option<i64>,
+    label: String,
+}
+
+/// A parsed `oidc-trust add`: the repository binding plus the grant shape.
+/// Validation lives in [`super::oidc::validate_new_policy`]; parsing here
+/// only shapes the words.
+struct NewTrustOp {
+    repository: String,
+    repository_id: Option<i64>,
+    ref_pattern: Option<String>,
+    environment_pattern: Option<String>,
+    job_workflow_ref_pattern: Option<String>,
+    scopes: Vec<Scope>,
+    resource: Resource,
     label: String,
 }
 
@@ -619,6 +641,66 @@ fn parse_op(args: &[String]) -> anyhow::Result<Op> {
                 _ => bail!("{USAGE}"),
             }
         }
+        "oidc-trust" => {
+            let (sub, rest) = rest.split_first().context(USAGE)?;
+            match sub.as_str() {
+                "add" => {
+                    let parsed = split_args(
+                        rest,
+                        &[
+                            "repository",
+                            "repository-id",
+                            "ref",
+                            "environment",
+                            "job-workflow-ref",
+                            "scope",
+                            "project",
+                            "target",
+                            "label",
+                        ],
+                        &["instance"],
+                        &["scope"],
+                        false,
+                    )?;
+                    let repository_id =
+                        match one(&parsed, "repository-id") {
+                            None => None,
+                            Some(raw) => Some(raw.parse::<i64>().ok().filter(|n| *n > 0).context(
+                                "oidc-trust add needs --repository-id <positive integer>",
+                            )?),
+                        };
+                    Ok(Op::OidcTrustAdd(Box::new(NewTrustOp {
+                        repository: one(&parsed, "repository")
+                            .context("oidc-trust add needs --repository <owner/repo>")?,
+                        repository_id,
+                        ref_pattern: one(&parsed, "ref"),
+                        environment_pattern: one(&parsed, "environment"),
+                        job_workflow_ref_pattern: one(&parsed, "job-workflow-ref"),
+                        scopes: parse_scopes(&many(&parsed, "scope"))?,
+                        resource: parse_resource(&parsed)?,
+                        label: one(&parsed, "label").unwrap_or_default(),
+                    })))
+                }
+                "list" => {
+                    let parsed = split_args(rest, &[], &[], &[], false)?;
+                    if !parsed.positional.is_empty() {
+                        bail!("{USAGE}");
+                    }
+                    Ok(Op::OidcTrustList)
+                }
+                "remove" => {
+                    let parsed = split_args(rest, &["id"], &[], &[], true)?;
+                    let id = parsed
+                        .positional
+                        .first()
+                        .or(parsed.values.get("id").and_then(|v| v.first()))
+                        .context("oidc-trust remove needs a policy id")?
+                        .clone();
+                    Ok(Op::OidcTrustRemove { id })
+                }
+                _ => bail!("{USAGE}"),
+            }
+        }
         _ => bail!("{USAGE}"),
     }
 }
@@ -673,6 +755,9 @@ impl Op {
             Self::GrantList { .. } => "grant-list",
             Self::GrantRevoke { .. } => "grant-revoke",
             Self::Recover { .. } => "recover",
+            Self::OidcTrustAdd(_) => "oidc-trust-add",
+            Self::OidcTrustList => "oidc-trust-list",
+            Self::OidcTrustRemove { .. } => "oidc-trust-remove",
             Self::ApproveCreate(_) => "approve-create",
             Self::Reissue => "reissue",
         }
@@ -721,6 +806,19 @@ impl Op {
                 "challenge": a.challenge,
             }),
             Self::Reissue => serde_json::json!({ "op": self.name() }),
+            Self::OidcTrustAdd(t) => serde_json::json!({
+                "op": self.name(),
+                "repository": t.repository,
+                "repository_id": t.repository_id,
+                "ref_pattern": t.ref_pattern,
+                "environment_pattern": t.environment_pattern,
+                "job_workflow_ref_pattern": t.job_workflow_ref_pattern,
+                "scopes": scopes_wire(&t.scopes),
+                "resource": resource_wire(&t.resource),
+                "label": t.label,
+            }),
+            Self::OidcTrustList => serde_json::json!({ "op": self.name() }),
+            Self::OidcTrustRemove { id } => serde_json::json!({ "op": self.name(), "id": id }),
         }
     }
 
@@ -785,6 +883,20 @@ impl Op {
                     .unwrap_or(DEFAULT_PAIRING_GRANT_TTL_SECS),
                 challenge: str_field("challenge")?,
             }))),
+            "oidc-trust-add" => Ok(Self::OidcTrustAdd(Box::new(NewTrustOp {
+                repository: str_field("repository")?,
+                repository_id: value.get("repository_id").and_then(|v| v.as_i64()),
+                ref_pattern: opt_str("ref_pattern"),
+                environment_pattern: opt_str("environment_pattern"),
+                job_workflow_ref_pattern: opt_str("job_workflow_ref_pattern"),
+                scopes: scopes_from_json(value.get("scopes").context(USAGE)?)?,
+                resource: resource_from_json(value.get("resource").context(USAGE)?)?,
+                label: opt_str("label").unwrap_or_default(),
+            }))),
+            "oidc-trust-list" => Ok(Self::OidcTrustList),
+            "oidc-trust-remove" => Ok(Self::OidcTrustRemove {
+                id: str_field("id")?,
+            }),
             "reissue" => Ok(Self::Reissue),
             _ => bail!("{USAGE}"),
         }
@@ -808,6 +920,27 @@ fn grant_wire(meta: &GrantMeta) -> serde_json::Value {
     })
 }
 
+/// One trust policy without secrets (policies hold none — the secret is the
+/// GitHub-issued ID token, verified per exchange).
+fn policy_wire(policy: &super::oidc::TrustPolicy) -> serde_json::Value {
+    let (resource_type, project_id, target_id) = policy.resource.parts();
+    serde_json::json!({
+        "id": policy.id,
+        "principal_id": policy.principal_id,
+        "label": policy.label,
+        "repository": policy.repository,
+        "repository_id": policy.repository_id,
+        "ref_pattern": policy.ref_pattern,
+        "environment_pattern": policy.environment_pattern,
+        "job_workflow_ref_pattern": policy.job_workflow_ref_pattern,
+        "scopes": scopes_wire(&policy.scopes),
+        "resource_type": resource_type,
+        "project_id": project_id,
+        "target_id": target_id,
+        "created_at": policy.created_at,
+    })
+}
+
 /// Execute one op. Reads run on the pool; every mutation runs under the
 /// [`ADMIN_MUTATE`] fence in one `BEGIN IMMEDIATE` transaction, so the
 /// check and its writes are atomic. Returns the response payload plus
@@ -822,6 +955,13 @@ async fn exec_op(
     master: Option<&MasterKey>,
     api_origin: Option<&str>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
+    if let Op::OidcTrustList = op {
+        let policies = super::oidc::list_policies(pool).await?;
+        return Ok((
+            serde_json::json!({ "policies": policies.iter().map(policy_wire).collect::<Vec<_>>() }),
+            false,
+        ));
+    }
     if let Op::GrantList { principal } = op {
         let grants = list_grants(pool, principal.as_deref()).await?;
         return Ok((
@@ -910,6 +1050,7 @@ async fn mutate_in(
         // Reissue never reaches the transaction: `exec_op` runs it outside
         // the [`ADMIN_MUTATE`] fence, next to its own `db::mutate_fence`.
         Op::Reissue => bail!("reissue runs outside the admin transaction"),
+        Op::OidcTrustList => bail!("oidc-trust list is not a mutation"),
         Op::Init { display } => {
             // Bootstrap is operator-only by construction: other kinds are
             // created after bootstrap with `principal create`.
@@ -1218,6 +1359,68 @@ async fn mutate_in(
             )
             .await?;
             Ok(serde_json::json!({ "code": code }))
+        }
+        Op::OidcTrustAdd(t) => {
+            // Host-trust path (mode-0600 socket, euid-checked): shape rules
+            // apply, but no held-access ceiling — like `grant create`, the
+            // operator owns the host. The API layer adds the ceiling.
+            let candidate = super::oidc::NewTrustPolicy {
+                principal_id: String::new(),
+                label: t.label.clone(),
+                repository: t.repository.clone(),
+                repository_id: t.repository_id,
+                ref_pattern: t.ref_pattern.clone(),
+                environment_pattern: t.environment_pattern.clone(),
+                job_workflow_ref_pattern: t.job_workflow_ref_pattern.clone(),
+                scopes: t.scopes.clone(),
+                resource: t.resource.clone(),
+            };
+            super::oidc::validate_new_policy(&candidate).map_err(|e| anyhow::anyhow!(e))?;
+            let principal_id = super::oidc::ensure_ci_principal(&mut *conn, &t.repository).await?;
+            let created = super::oidc::create_policy(
+                &mut *conn,
+                &super::oidc::NewTrustPolicy {
+                    principal_id,
+                    ..candidate
+                },
+            )
+            .await?;
+            let (_, project_id, target_id) = created.resource.parts();
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: String::new(),
+                    action: "oidc-trust.create".to_string(),
+                    project_id: project_id.map(str::to_owned),
+                    target_id: target_id.map(str::to_owned),
+                    sha: None,
+                    scopes: created.scopes.clone(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({ "policy": policy_wire(&created) }))
+        }
+        Op::OidcTrustRemove { id } => {
+            if !super::oidc::delete_policy(&mut *conn, id).await? {
+                bail!("unknown policy `{id}`");
+            }
+            write_audit(
+                &mut **conn,
+                &AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: String::new(),
+                    action: "oidc-trust.remove".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: Vec::new(),
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({ "removed": id }))
         }
     }
 }
@@ -1787,5 +1990,192 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn oidc_trust_add_list_remove_round_trip() {
+        let (pool, _guard) = pool().await;
+        let add = parse_op(&args(&[
+            "oidc-trust",
+            "add",
+            "--repository",
+            "ryuzcorp/noite",
+            "--repository-id",
+            "123",
+            "--ref",
+            "refs/heads/*",
+            "--scope",
+            "project:deploy",
+            "--project",
+            "app",
+            "--label",
+            "ci",
+        ]))
+        .expect("parse add");
+        let (created, mutated) = exec_op(&pool, &add, "t", None, None).await.expect("add");
+        assert!(mutated);
+        let policy = created.get("policy").expect("policy");
+        assert_eq!(
+            policy.get("repository").and_then(|v| v.as_str()),
+            Some("ryuzcorp/noite")
+        );
+        assert_eq!(
+            policy.get("repository_id").and_then(|v| v.as_i64()),
+            Some(123)
+        );
+        let id = policy
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("id")
+            .to_string();
+        let (listed, mutated) = exec_op(
+            &pool,
+            &parse_op(&args(&["oidc-trust", "list"])).expect("parse"),
+            "t",
+            None,
+            None,
+        )
+        .await
+        .expect("list");
+        assert!(!mutated);
+        assert_eq!(
+            listed
+                .get("policies")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        let (removed, mutated) = exec_op(
+            &pool,
+            &parse_op(&args(&["oidc-trust", "remove", &id])).expect("parse"),
+            "t",
+            None,
+            None,
+        )
+        .await
+        .expect("remove");
+        assert!(mutated);
+        assert_eq!(
+            removed.get("removed").and_then(|v| v.as_str()),
+            Some(id.as_str())
+        );
+        // Repeat removal refuses: no silent double-delete.
+        assert!(exec_op(
+            &pool,
+            &parse_op(&args(&["oidc-trust", "remove", &id])).expect("parse"),
+            "t",
+            None,
+            None
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn oidc_trust_add_refuses_bad_shapes() {
+        let (pool, _guard) = pool().await;
+        // Non-exact repository.
+        assert!(exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "oidc-trust",
+                "add",
+                "--repository",
+                "not-a-repo",
+                "--scope",
+                "project:deploy",
+                "--project",
+                "app"
+            ]))
+            .expect("parse"),
+            "t",
+            None,
+            None
+        )
+        .await
+        .is_err());
+        // Fork-pattern repository.
+        assert!(exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "oidc-trust",
+                "add",
+                "--repository",
+                "o/*",
+                "--scope",
+                "project:deploy",
+                "--project",
+                "app"
+            ]))
+            .expect("parse"),
+            "t",
+            None,
+            None
+        )
+        .await
+        .is_err());
+        // instance:admin can never ride a CI policy.
+        assert!(exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "oidc-trust",
+                "add",
+                "--repository",
+                "o/r",
+                "--ref",
+                "refs/heads/main",
+                "--scope",
+                "instance:admin",
+                "--project",
+                "app"
+            ]))
+            .expect("parse"),
+            "t",
+            None,
+            None
+        )
+        .await
+        .is_err());
+        // The instance is not a valid exchange target.
+        assert!(exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "oidc-trust",
+                "add",
+                "--repository",
+                "o/r",
+                "--ref",
+                "refs/heads/main",
+                "--scope",
+                "project:deploy",
+                "--instance"
+            ]))
+            .expect("parse"),
+            "t",
+            None,
+            None
+        )
+        .await
+        .is_err());
+        // Neither --ref nor --job-workflow-ref: a bare repository binding.
+        assert!(exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "oidc-trust",
+                "add",
+                "--repository",
+                "o/r",
+                "--scope",
+                "project:deploy",
+                "--project",
+                "app"
+            ]))
+            .expect("parse"),
+            "t",
+            None,
+            None
+        )
+        .await
+        .is_err());
     }
 }

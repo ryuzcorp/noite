@@ -10,6 +10,7 @@ export default defineMeta({
     "telemetry",
     "platforms",
     "protection",
+    "ci-oidc",
     "operations",
   ],
   title: "Self-hosting",

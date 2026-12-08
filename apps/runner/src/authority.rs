@@ -18,6 +18,7 @@ pub mod approve;
 pub mod audit;
 pub mod grants;
 pub mod oauth;
+pub mod oidc;
 pub mod passkey;
 pub mod session;
 pub mod webauthn;

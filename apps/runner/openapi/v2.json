@@ -2740,6 +2740,18 @@
               "string",
               "null"
             ]
+          },
+          "subject_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject_token_type": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -2889,6 +2901,146 @@
         },
         "required": [
           "sha"
+        ],
+        "type": "object"
+      },
+      "TrustPolicyRequest": {
+        "properties": {
+          "environment_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job_workflow_ref_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository": {
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository",
+          "scopes",
+          "type"
+        ],
+        "type": "object"
+      },
+      "TrustPolicyResponse": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "environment_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "job_workflow_ref_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref_pattern": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository": {
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "principal_id",
+          "label",
+          "repository",
+          "scopes",
+          "type",
+          "created_at"
         ],
         "type": "object"
       },
@@ -3450,6 +3602,210 @@
           }
         ],
         "summary": "`DELETE /v2/invites/{id}`: kill an invite before it is redeemed. The\nconsumed marker doubles as the revocation marker: a redeemed invite is\nalready dead, so revoking one reads as done.",
+        "tags": []
+      }
+    },
+    "/v2/oidc-trust": {
+      "get": {
+        "operationId": "list_trust_policies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TrustPolicyResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Trust policy list, newest first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`GET /v2/oidc-trust`: every registered policy, newest first\n(`instance:admin` bearer). Policies hold no secrets.",
+        "tags": []
+      },
+      "post": {
+        "operationId": "create_trust_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustPolicyResponse"
+                }
+              }
+            },
+            "description": "Trust policy registered"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Malformed repository, pattern, scope, or resource"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin or the policy exceeds their grant"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`POST /v2/oidc-trust`: register which repository may exchange GitHub ID\ntokens for short-lived grants (`instance:admin` only). The policy's\nscopes must sit inside what the creating admin holds — an admin cannot\ndelegate what they do not hold.",
+        "tags": []
+      }
+    },
+    "/v2/oidc-trust/{id}": {
+      "delete": {
+        "operationId": "delete_trust_policy",
+        "parameters": [
+          {
+            "description": "Trust policy id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Trust policy removed"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Unknown policy"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`DELETE /v2/oidc-trust/{id}`: drop a policy (`instance:admin` bearer).\nIn-flight exchanges that already matched still mint; new exchanges\nresolve zero rows and read as `invalid_grant`.",
         "tags": []
       }
     },
