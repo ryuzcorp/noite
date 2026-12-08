@@ -722,6 +722,7 @@ first_run_note() {
   printf '%s\n' "Then open https://app.noite.now, point it at https://api.$DOMAIN, and approve its pairing"
   printf '%s\n' "challenge (the dashboard shows the exact command — copy it, with its scopes and --instance):"
   printf '%s' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>"
+  printf '%s\n' "The dashboard then signs in with your passkey through OAuth on https://api.$DOMAIN (short-lived token it keeps in memory; MCP clients pair the same way - see self-hosting docs)."
 }
 
 # `run.sh` passes through whatever follows `install` (it consumes --pre

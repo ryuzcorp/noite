@@ -20,6 +20,7 @@ pub(crate) mod farol_auth;
 mod farol_data;
 pub(crate) mod farol_ingest;
 mod farol_mcp;
+pub(crate) mod farol_oauth;
 mod farol_ops;
 mod farol_pairing;
 mod farol_previews;

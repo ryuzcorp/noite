@@ -18,7 +18,9 @@
 //!
 //! - Every response here carries `Cache-Control: no-store`; pages add a
 //!   strict CSP (per-response nonce, no third-party origins),
-//!   `frame-ancestors 'none'`, `no-store` caching, and `no-referrer`.
+//!   `frame-ancestors 'none'`, `no-store` caching, and `same-origin`
+//!   referrer (cross-origin navigations leak nothing; same-origin form
+//!   posts carry the real `Origin` instead of `null`).
 //! - Errors are fixed machine words (`invalid_token`, `invalid_ceremony`,
 //!   `verification_failed`, `rate_limited`, `no_session`): credential
 //!   failures never echo tokens, challenges, origins, or key material, and
@@ -153,12 +155,12 @@ fn rp(state: &AppState) -> Rp {
 /// Fixed-shape error body: machine word plus a generic description. Secrets
 /// never appear here (or in the logs below: see `deny`).
 #[derive(Debug, Serialize, utoipa::ToSchema)]
-struct AuthError {
+pub(crate) struct AuthError {
     error: &'static str,
     error_description: &'static str,
 }
 
-fn deny(
+pub(crate) fn deny(
     status: StatusCode,
     error: &'static str,
     description: &'static str,
@@ -186,7 +188,7 @@ fn deny(
 
 /// `Cache-Control: no-store` on a success response carrying (or following) a
 /// secret or a session cookie.
-fn no_store(mut res: Response) -> Response {
+pub(crate) fn no_store(mut res: Response) -> Response {
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
@@ -201,7 +203,7 @@ fn db_unavailable() -> Response {
     )
 }
 
-fn client_ip(headers: &HeaderMap) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap) -> String {
     // Caddy overwrites `X-Noite-Client-Ip` from its own `{client_ip}` (see
     // `host::caddy`), so a client cannot spoof this bucket key — unlike
     // `X-Forwarded-For`, whose leftmost entry is attacker-controlled and is
@@ -216,7 +218,7 @@ fn client_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "direct".to_string())
 }
 
-async fn limited(limits: &AuthLimits, key: &str) -> Option<Response> {
+pub(crate) async fn limited(limits: &AuthLimits, key: &str) -> Option<Response> {
     match limits.decision(&format!("auth:{key}"), Instant::now()) {
         Ok(_) => None,
         Err(retry_after) => Some(deny(
@@ -228,7 +230,7 @@ async fn limited(limits: &AuthLimits, key: &str) -> Option<Response> {
     }
 }
 
-fn session_token_from(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn session_token_from(headers: &HeaderMap) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     cookie.split(';').find_map(|part| {
         part.trim()
@@ -263,7 +265,7 @@ fn clear_cookie_headers() -> HeaderMap {
 /// Mutating session endpoints require proof the call came from our own page:
 /// an exact `Origin`, or a `Referer` under the API origin. Anything else —
 /// including no header at all — is refused.
-fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn same_origin(state: &AppState, headers: &HeaderMap) -> bool {
     let origin = state.config.public_api_origin();
     if let Some(request_origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         return request_origin == origin;
@@ -286,7 +288,7 @@ pub(crate) struct SessionAccess {
     pub principal_display: String,
 }
 
-async fn require_session(
+pub(crate) async fn require_session(
     State(state): State<AppState>,
     mut req: Request<axum::body::Body>,
     next: Next,
@@ -956,6 +958,15 @@ async fn register_complete(
             }
         }
     }
+    // The handle this ceremony sent as `user.id` (the principal id for
+    // enroll/recover): a discoverable login must echo it back. Stored
+    // after the credential row it references.
+    if authority::record_user_handle(&mut *tx, &cred_id, principal_id.as_bytes())
+        .await
+        .is_err()
+    {
+        return db_unavailable();
+    }
     let (session_id, session_token) = match authority::create_session(&mut *tx, &principal_id).await
     {
         Err(e) => {
@@ -1141,20 +1152,6 @@ async fn login_complete(
             None,
         );
     };
-    // Spec-recommended binding: a present userHandle must name the
-    // credential's owner. Credential ids are globally unique (PK), so no
-    // account-confusion path exists today — the check pins the binding
-    // anyway. Absent on non-discoverable logins: allowed.
-    if let Some(handle) = &assertion.user_handle {
-        if handle.as_slice() != stored.principal_id.as_bytes() {
-            return deny(
-                StatusCode::UNAUTHORIZED,
-                "invalid_credentials",
-                "Sign-in failed",
-                None,
-            );
-        }
-    }
     if let Some(denied) = limited(
         &limits,
         &format!("principal:{}:complete", stored.principal_id),
@@ -1206,16 +1203,17 @@ async fn login_complete(
     }
     // Fresh counter and standing inside the transaction: a concurrent login
     // or a disable between the peek and the claim cannot slip through.
-    let standing: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT c.sign_count, p.disabled_at \
+    let standing: Option<(i64, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT c.sign_count, p.disabled_at, h.user_handle \
          FROM passkey_credential c JOIN principal p ON p.id = c.principal_id \
+         LEFT JOIN passkey_user_handle h ON h.cred_id = c.cred_id \
          WHERE c.cred_id = ?",
     )
     .bind(&assertion.cred_id)
     .fetch_optional(&mut *tx)
     .await
     .unwrap_or(None);
-    let Some((stored_count, disabled_at)) = standing else {
+    let Some((stored_count, disabled_at, stored_handle)) = standing else {
         return deny(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -1251,6 +1249,23 @@ async fn login_complete(
             "Sign-in failed",
             None,
         );
+    }
+    // Spec-recommended binding: a present userHandle must echo the handle
+    // the registration ceremony sent as `user.id`. Credential ids are
+    // globally unique (PK), so no account-confusion path exists today —
+    // the check pins the binding anyway. Credentials enrolled before the
+    // handle table existed have no row and skip the check; absent on
+    // non-discoverable logins: allowed.
+    if let (Some(handle), Some(expected)) = (&assertion.user_handle, &stored_handle) {
+        if handle != expected {
+            let _ = tx.rollback().await;
+            return deny(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "Sign-in failed",
+                None,
+            );
+        }
     }
     let new_count = match webauthn::verify_assertion(
         &rp,
@@ -1444,16 +1459,18 @@ async fn invite_options(
         }
         Ok(pair) => pair,
     };
-    // An opaque handle for the browser's `user.id`: the server ignores the
-    // echo and mints the real principal id inside the redeem transaction.
-    let user_id: [u8; 16] = rand::random();
+    // The browser's `user.id`: the challenge id bytes, opaque and unique
+    // per ceremony. The redeem transaction stores these exact bytes on the
+    // credential row, and a discoverable login must echo them back (the
+    // ceremony id is the only stable handle: the principal does not exist
+    // yet at options time).
     no_store(
         Json(serde_json::json!({
             "challenge_id": challenge_id,
             "publicKey": register_public_key(
                 &rp,
                 &challenge,
-                &challenge_b64_user(&user_id),
+                &challenge_b64_user(challenge_id.as_bytes()),
                 &view.label,
                 Vec::new(),
             ),
@@ -1703,6 +1720,18 @@ async fn invite_complete(
                 return db_unavailable();
             }
         }
+    }
+    // The handle the options call sent as `user.id` (the ceremony id
+    // bytes): a discoverable login must echo it back.
+    if authority::record_user_handle(
+        &mut *tx,
+        &authority::encode_cred_id(&verified.cred_id),
+        challenge_id.as_bytes(),
+    )
+    .await
+    .is_err()
+    {
+        return db_unavailable();
     }
     let (_, session_token) = match authority::create_session(&mut *tx, &principal_id).await {
         Err(e) => {
@@ -2322,7 +2351,18 @@ const REDEEM_JS: &str = "(async()=>{const token=location.hash.slice(1);if(!token
 
 const PASSKEYS_JS: &str = "(async()=>{const me=await (await fetch('/auth/me')).json();if(!me.principal){location.href='/auth/signin?next='+encodeURIComponent(location.pathname);return;}$('who').textContent='Signed in as '+(me.principal.display||me.principal.id)+' ('+me.principal.kind+')';const list=await (await fetch('/auth/passkeys')).json();const ul=$('list');(list.passkeys||[]).forEach(k=>{const li=document.createElement('li');li.textContent=(k.label||k.id.slice(0,12))+' — created '+k.created_at+(k.last_used_at?' — last used '+k.last_used_at:'');const b=document.createElement('button');b.textContent='Remove';b.style.marginLeft='.5rem';b.addEventListener('click',async()=>{if(!confirm('Remove this passkey? Every session signs out.'))return;const r=await fetch('/auth/passkeys/'+encodeURIComponent(k.id),{method:'DELETE'});if(r.ok)location.reload();else err('Remove failed');});li.appendChild(b);ul.appendChild(li);});$('logout').addEventListener('click',async()=>{err('');try{const done=await (await fetch('/auth/logout',{method:'POST'})).json();if(!done.ok)throw new Error('sign-out failed');location.href='/auth/signin';}catch(e){err(e.message||String(e));}});})();";
 
-fn page(title: &str, heading: &str, body: &str, script: &str) -> Response {
+/// `page` with extra `form-action` sources (the validated consent redirect
+/// origin: the consent POST 302-bounces to the client, and Chromium enforces
+/// `form-action` on that redirect hop too — `'self'` alone aborts every
+/// authorization whose client lives elsewhere). `extra` must be origins the
+/// caller validated; the page otherwise matches `page` exactly.
+pub(crate) fn page_with_form_action(
+    title: &str,
+    heading: &str,
+    body: &str,
+    script: &str,
+    extra: &str,
+) -> Response {
     let nonce: String = {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
@@ -2348,7 +2388,48 @@ fn page(title: &str, heading: &str, body: &str, script: &str) -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
+            (header::REFERRER_POLICY, "same-origin"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                &format!(
+                    "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
+                     img-src 'none'; font-src 'none'; connect-src 'self'; \
+                     frame-ancestors 'none'; base-uri 'none'; form-action 'self' {extra}"
+                ),
+            ),
+        ],
+        Html(html),
+    )
+        .into_response()
+}
+
+pub(crate) fn page(title: &str, heading: &str, body: &str, script: &str) -> Response {
+    let nonce: String = {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())
+    };
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+        <title>{title} · Noite</title>\
+        <style nonce=\"{nonce}\">{css}</style></head>\
+        <body><main><h1>{heading}</h1>{body}<p id=\"err\" class=\"err\"></p></main>\
+        <script nonce=\"{nonce}\" type=\"module\">{helpers}{script}</script></body></html>",
+        title = title,
+        nonce = nonce,
+        css = SHARED_CSS,
+        heading = heading,
+        body = body,
+        helpers = PAGE_JS_HELPERS,
+        script = script,
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "same-origin"),
             (
                 header::CONTENT_SECURITY_POLICY,
                 &format!(
@@ -3597,6 +3678,16 @@ mod tests {
         assert_eq!(
             login_with(&h, &rp_id, &origin, &auth, 3, Some(&b64(b"intruder"))).await,
             StatusCode::UNAUTHORIZED
+        );
+        // Legacy credential (no handle row, e.g. enrolled before the
+        // handle table existed): the check skips, access preserved.
+        sqlx::query("DELETE FROM passkey_user_handle")
+            .execute(&h.state.pool)
+            .await
+            .expect("delete handles");
+        assert_eq!(
+            login_with(&h, &rp_id, &origin, &auth, 4, Some(&b64(b"intruder"))).await,
+            StatusCode::OK
         );
         let (status, _, _) = call(&h, "POST", "/auth/login/options", None, None, None, None).await;
         assert_eq!(status, StatusCode::OK);

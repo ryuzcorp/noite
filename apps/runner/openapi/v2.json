@@ -1670,6 +1670,61 @@
         ],
         "type": "object"
       },
+      "RegisterRequest": {
+        "properties": {
+          "client_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect_uris": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "redirect_uris"
+        ],
+        "type": "object"
+      },
+      "RegisterResponse": {
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "redirect_uris": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "token_endpoint_auth_method": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "redirect_uris",
+          "grant_types",
+          "token_endpoint_auth_method"
+        ],
+        "type": "object"
+      },
       "ReplayDisplay": {
         "description": "The v2.1 display document: lifecycle + banners + stubs + side effects.",
         "properties": {
@@ -1768,6 +1823,23 @@
           "projectId",
           "checks"
         ],
+        "type": "object"
+      },
+      "RevokeForm": {
+        "properties": {
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_type_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "RevokeResponse": {
@@ -2625,6 +2697,83 @@
         ],
         "type": "object"
       },
+      "TokenForm": {
+        "properties": {
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "code_verifier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refresh_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TokenOk": {
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "expires_in": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refresh_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "scope"
+        ],
+        "type": "object"
+      },
       "TokenRequest": {
         "description": "Token request body. Every field is optional at the serde layer so a\nmissing field answers with a standardized OAuth `invalid_request`\ninstead of the framework's generic rejection shape.",
         "properties": {
@@ -2918,6 +3067,134 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/.well-known/oauth-authorization-server": {
+      "get": {
+        "operationId": "authorization_server_meta",
+        "responses": {
+          "200": {
+            "description": "RFC 8414 authorization server metadata"
+          }
+        },
+        "tags": []
+      }
+    },
+    "/.well-known/oauth-protected-resource": {
+      "get": {
+        "operationId": "protected_resource_meta",
+        "responses": {
+          "200": {
+            "description": "RFC 9728 protected resource metadata"
+          }
+        },
+        "tags": []
+      }
+    },
+    "/oauth/register": {
+      "post": {
+        "operationId": "register_client",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterResponse"
+                }
+              }
+            },
+            "description": "Registered public client"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Bad registration"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Rate limited"
+          }
+        },
+        "tags": []
+      }
+    },
+    "/oauth/revoke": {
+      "post": {
+        "operationId": "revoke_endpoint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Revocation accepted"
+          },
+          "429": {
+            "description": "Rate limited"
+          }
+        },
+        "tags": []
+      }
+    },
+    "/oauth/token": {
+      "post": {
+        "operationId": "token_endpoint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenOk"
+                }
+              }
+            },
+            "description": "Tokens issued"
+          },
+          "400": {
+            "description": "OAuth error"
+          },
+          "429": {
+            "description": "Rate limited"
+          }
+        },
+        "tags": []
+      }
+    },
     "/v2/events/stream": {
       "get": {
         "operationId": "events_stream",

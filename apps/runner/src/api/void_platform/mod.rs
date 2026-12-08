@@ -68,6 +68,7 @@ pub fn public_router() -> Router<AppState> {
         )
         .route("/capabilities", get(discovery::capabilities_handler))
         .route("/auth/login", get(auth::login_page_handler))
+        .route("/auth/login/decision", post(auth::login_decision_handler))
         .route("/auth/cli/status", get(auth::login_status_handler))
         .route("/auth/cli/approve", post(auth::login_approve_handler))
         .route("/auth/cli/token", post(auth::login_token_handler))

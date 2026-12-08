@@ -173,7 +173,14 @@ jobs:
           fleet_operator_token
           grant
           instance_setting
+          oauth_cimd_cache
+          oauth_client
+          oauth_code
+          oauth_consent
+          oauth_refresh
+          oauth_refresh_family
           passkey_credential
+          passkey_user_handle
           principal
           scoped_credential
           telemetry_replay

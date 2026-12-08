@@ -101,6 +101,27 @@ pub struct NewCredential {
     pub label: String,
 }
 
+/// Remember the `user.id` the options call sent for this credential, so a
+/// discoverable login can bind the echoed handle to the registration
+/// ceremony that created it. Runs in the caller's transaction next to the
+/// credential insert. Credentials enrolled before this table existed have
+/// no row, and the login check lets those legacy rows through.
+pub async fn record_user_handle<'e, E>(
+    executor: E,
+    cred_id: &str,
+    user_handle: &[u8],
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query("INSERT INTO passkey_user_handle (cred_id, user_handle) VALUES (?, ?)")
+        .bind(cred_id)
+        .bind(user_handle)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
 pub async fn register_credential<'e, E>(
     executor: E,
     credential: &NewCredential,

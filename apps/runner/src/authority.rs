@@ -17,6 +17,7 @@ pub mod admin;
 pub mod approve;
 pub mod audit;
 pub mod grants;
+pub mod oauth;
 pub mod passkey;
 pub mod session;
 pub mod webauthn;
@@ -31,12 +32,12 @@ pub use approve::{create_approval, NewApproval};
 pub use audit::{write_audit, AuditEntry};
 pub use grants::{
     create_entitlement, create_grant, get_grant, held_access, list_grants, revoke_grant,
-    revoke_grant_match, revoke_principal_grants, GrantMeta, NewEntitlement, NewGrant,
-    RevokeResolution,
+    revoke_grant_by_digest, revoke_grant_match, revoke_principal_grants, GrantMeta, NewEntitlement,
+    NewGrant, RevokeResolution,
 };
 pub use passkey::{
-    credential_for_auth, encode_cred_id, list_credentials, record_assertion, register_credential,
-    remove_all_credentials, remove_credential, NewCredential, RegisterError,
+    credential_for_auth, encode_cred_id, list_credentials, record_assertion, record_user_handle,
+    register_credential, remove_all_credentials, remove_credential, NewCredential, RegisterError,
 };
 // Slice-2 seam types (`ChallengeView`, `PrincipalInfo`, `SessionInfo`,
 // `TokenView`, `live_grants_for_principal`, …) stay path-addressable through

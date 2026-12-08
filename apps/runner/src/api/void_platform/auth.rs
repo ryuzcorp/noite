@@ -5,10 +5,16 @@
 //!
 //! 1. `GET /auth/login?redirect=<localhost callback>&provider=noite&code_challenge=…`
 //!    renders the runner-owned approval page and records the request.
-//! 2. The operator approves locally — `POST /auth/cli/approve` with the
-//!    runner bearer or an already-paired instance grant — exactly the
-//!    pairing trust shape (SPEC-V2 §4.3): no credential crosses the wire,
-//!    the approval is explicit and audited.
+//! 2. The operator approves in the browser or headless:
+//!    - Human path: a live passkey session on the page offers one-click
+//!      consent (`POST /auth/login/decision`, session + same-origin
+//!      gated); otherwise the page links to `/auth/signin?next=<login URL>`.
+//!      The grant, caps, and audit match the headless path exactly — only
+//!      the approver credential differs.
+//!    - Headless/break-glass path: `POST /auth/cli/approve` with the
+//!      runner bearer or an already-paired instance grant — exactly the
+//!      pairing trust shape (SPEC-V2 §4.3): no credential crosses the wire,
+//!      the approval is explicit and audited.
 //! 3. The page sends the browser to `redirect + &code=<one-time>`; the CLI
 //!    `POST`s `/auth/cli/token {code, state, code_verifier}` and receives a
 //!    runner grant bearer. The code is single-use, the challenge is S256,
@@ -17,7 +23,7 @@
 //! Human grants are instance-scoped (the operator's own box);
 //! `void project token create` mints project-scoped CI grants. One
 use axum::{
-    extract::{ConnectInfo, Extension, Path, Query, State},
+    extract::{ConnectInfo, Extension, Form, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     Json,
@@ -316,6 +322,50 @@ pub struct LoginQuery {
     code_challenge_method: Option<String>,
 }
 
+/// Percent-encode one query value (the `?next=` sign-in link carries the
+/// full login URL; `redirect` is caller-controlled and must not break it).
+fn enc(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The principal behind the browser's live passkey session, if any:
+/// `(principal_id, display)`. Unknown, revoked, expired, and
+/// disabled-principal sessions all read as `None` — the page falls back to
+/// the headless instructions instead of distinguishing session failures.
+async fn browser_session(state: &AppState, headers: &HeaderMap) -> Option<(String, String)> {
+    let token = crate::api::farol_auth::session_token_from(headers)?;
+    let info = crate::authority::load_session(&state.pool, &token)
+        .await
+        .ok()??;
+    Some((info.principal_id, info.principal_display))
+}
+
+/// The scopes a session approval would mint: the CLI's needs capped to the
+/// instance-wide holdings in the principal's held union (standing
+/// entitlements plus live bearers). The decision endpoint re-derives this;
+/// the page only displays it.
+async fn consent_preview(pool: &sqlx::SqlitePool, principal_id: &str) -> Vec<Scope> {
+    let held = crate::authority::held_access(pool, principal_id)
+        .await
+        .unwrap_or_default();
+    HUMAN_SCOPES
+        .iter()
+        .filter(|s| {
+            held.iter()
+                .any(|a| a.resource == Resource::Instance && a.scopes.contains(s))
+        })
+        .copied()
+        .collect()
+}
+
 /// The approval page: shows the request, polls for approval, then hands the
 /// browser to the CLI's localhost callback with the one-time code.
 pub async fn login_page_handler(
@@ -454,6 +504,66 @@ pub async fn login_page_handler(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("localhost"),
     );
+    // A live passkey session turns the page into one-click consent: the
+    // signed-in principal approves as themselves (`POST /auth/login/decision`,
+    // session + same-origin gated, `fetch` so the polling page stays alive
+    // to deliver the code). Otherwise the page links to sign-in with this
+    // login URL as `next`, and always keeps the headless pairing
+    // instructions as the break-glass path.
+    let login_uri = format!(
+        "/auth/login?redirect={}&provider=noite&code_challenge={}&code_challenge_method=S256",
+        enc(&redirect),
+        enc(&challenge),
+    );
+    let human_block = match browser_session(&state, &headers).await {
+        Some((principal_id, display)) => {
+            let preview = consent_preview(&state.pool, &principal_id).await;
+            if preview.is_empty() {
+                format!(
+                    "<p>Signed in as <b>{}</b>: this account holds none of the CLI's scopes, so it cannot approve this login — or use the headless approval below.</p>",
+                    html_escape(&display),
+                )
+            } else {
+                let scopes = preview
+                    .iter()
+                    .map(|s| html_escape(s.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "<p>Signed in as <b>{display}</b>.</p>\
+                    <p>Approving mints an instance-scoped login grant for this principal with: <code>{scopes}</code> (30-day expiry).</p>\
+                    <p><button id=\"approve\">Approve this terminal</button> \
+                    <button id=\"deny\">Deny</button></p>\
+                    <p id=\"decision\"></p>\
+                    <script>\
+                    const decide = async (decision) => {{\
+                      document.getElementById(\"decision\").textContent = \"\";\
+                      const res = await fetch(\"/auth/login/decision\", {{\
+                        method: \"POST\",\
+                        headers: {{ \"Content-Type\": \"application/x-www-form-urlencoded\" }},\
+                        body: \"request_id=\" + encodeURIComponent(id) + \"&decision=\" + encodeURIComponent(decision)\
+                      }});\
+                      if (!res.ok) {{\
+                        document.getElementById(\"decision\").textContent = \"Decision refused — reload and try again.\";\
+                        return;\
+                      }}\
+                      if (decision === \"deny\") {{\
+                        document.getElementById(\"status\").textContent = \"Denied — the terminal was not connected.\";\
+                      }}\
+                    }};\
+                    document.getElementById(\"approve\").addEventListener(\"click\", () => decide(\"allow\"));\
+                    document.getElementById(\"deny\").addEventListener(\"click\", () => decide(\"deny\"));\
+                    </script>",
+                    display = html_escape(&display),
+                    scopes = scopes,
+                )
+            }
+        }
+        None => format!(
+            "<p><a href=\"/auth/signin?next={}\">Sign in with passkey</a> to approve in one click.</p>",
+            html_escape(&login_uri),
+        ),
+    };
     // Every interpolated value is escaped for its context: HTML for markup,
     // `\uXXXX` JSON for the script block, so a crafted `redirect` or
     // `challenge` cannot break out (B4). The legacy runner token is not
@@ -462,6 +572,7 @@ pub async fn login_page_handler(
         r#"<!doctype html><meta charset="utf-8"><title>Sign in to Noite</title>
 <h1>Sign in to Noite</h1>
 <p>A terminal asked to connect the <code>void</code> CLI as this install's operator.</p>
+{human_block}
 <p>Request <code>{request_id}</code>. Approve it on the runner host with an already-paired grant:</p>
 <pre>curl -s -X POST "{origin}/auth/cli/approve" -H "Authorization: Bearer &lt;paired-grant&gt;" -H 'Content-Type: application/json' -d '{{"request_id":"{request_id}"}}'</pre>
 <p>Or reserve the approval on the runner host (<code>noite-runner admin approve create --principal &lt;you&gt; --scope project:read --scope project:deploy --scope project:preview --scope project:replay --scope project:data:read --scope project:data:write --instance --challenge "{challenge}"</code>), then redeem the printed <code>ap_…</code> code:</p>
@@ -472,6 +583,10 @@ pub async fn login_page_handler(
 const id = {request_json};
 const poll = async () => {{
   const res = await fetch("./cli/status?request_id=" + encodeURIComponent(id));
+  if (!res.ok) {{
+    document.getElementById("status").textContent = "This request is no longer pending (denied or expired).";
+    return;
+  }}
   const body = await res.json();
   if (body.approved && body.code) {{
     document.getElementById("status").textContent = "Approved — returning to the terminal…";
@@ -484,6 +599,7 @@ const poll = async () => {{
 }};
 poll();
 </script>"#,
+        human_block = human_block,
         request_id = html_escape(&request_id),
         origin = html_escape(&origin),
         challenge = html_escape(&challenge),
@@ -735,6 +851,32 @@ pub async fn login_approve_handler(
             "paired grant or admin approval code required".into(),
         );
     };
+    complete_approval(
+        &state.pool,
+        &request_id,
+        &principal_id,
+        &approver_scopes,
+        &approver_resource,
+        parent_grant_id.as_deref(),
+        approver_expires.as_deref(),
+    )
+    .await
+    .into_response()
+}
+/// Mint the login grant for an approved request: cap scopes to the CLI's
+/// needs and the approver's holdings, cap expiry, record the row, audit.
+/// Shared by the headless (paired-grant/approval-code) and human
+/// (passkey-session consent) paths — only the approver credential differs.
+#[allow(clippy::too_many_arguments)]
+async fn complete_approval(
+    pool: &sqlx::SqlitePool,
+    request_id: &str,
+    principal_id: &str,
+    approver_scopes: &[Scope],
+    approver_resource: &Resource,
+    parent_grant_id: Option<&str>,
+    approver_expires: Option<&str>,
+) -> impl IntoResponse {
     // Cap: the login grant carries at most the CLI's needs, and never more
     // than the approver holds.
     let scopes: Vec<Scope> = HUMAN_SCOPES
@@ -747,13 +889,13 @@ pub async fn login_approve_handler(
         // record whose grant tried to approve what (v2 records denials the
         // same way).
         audit(
-            &state.pool,
+            pool,
             &Access {
-                grant_id: parent_grant_id.clone().unwrap_or_default(),
-                principal_id: principal_id.clone(),
-                scopes: approver_scopes.clone(),
+                grant_id: parent_grant_id.unwrap_or_default().to_string(),
+                principal_id: principal_id.to_string(),
+                scopes: approver_scopes.to_vec(),
                 resource: approver_resource.clone(),
-                expires_at: approver_expires.clone(),
+                expires_at: approver_expires.map(str::to_string),
             },
             "void.login.approve",
             None,
@@ -771,7 +913,7 @@ pub async fn login_approve_handler(
     // expiry and the install default (B3). Approval codes reserved for a
     // narrower resource never reach this point (refused above).
     let mut grant_expiry = chrono::Utc::now() + chrono::Duration::days(LOGIN_GRANT_TTL_DAYS);
-    if let Some(raw) = approver_expires.as_deref() {
+    if let Some(raw) = approver_expires {
         if let Some(approver_exp) = parse_time(raw) {
             if approver_exp < grant_expiry {
                 grant_expiry = approver_exp;
@@ -786,26 +928,26 @@ pub async fn login_approve_handler(
          parent_grant_id = ?, grant_expires_at = ?, approved = 1 \
          WHERE request_id = ? AND consumed = 0 AND approved = 0",
     )
-    .bind(&principal_id)
+    .bind(principal_id)
     .bind(crate::authority::scopes_json(&scopes))
     .bind(resource_type)
     .bind(project_id)
     .bind(target_id)
-    .bind(parent_grant_id.as_deref())
+    .bind(parent_grant_id)
     .bind(&grant_expires_at)
-    .bind(&request_id)
-    .execute(&state.pool)
+    .bind(request_id)
+    .execute(pool)
     .await;
     match done {
         Ok(hit) if hit.rows_affected() == 1 => {
             audit(
-                &state.pool,
+                pool,
                 &Access {
-                    grant_id: parent_grant_id.clone().unwrap_or_default(),
-                    principal_id: principal_id.clone(),
+                    grant_id: parent_grant_id.unwrap_or_default().to_string(),
+                    principal_id: principal_id.to_string(),
                     scopes: scopes.clone(),
                     resource: login_resource.clone(),
-                    expires_at: approver_expires.clone(),
+                    expires_at: approver_expires.map(str::to_string),
                 },
                 "void.login.approve",
                 None,
@@ -833,6 +975,146 @@ pub async fn login_approve_handler(
             )
         }
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DecisionBody {
+    request_id: Option<String>,
+    decision: Option<String>,
+}
+
+/// Browser approval by the signed-in principal: the human path. Gated by the
+/// live passkey session plus same-origin (the consent `fetch` posts from the
+/// API origin, carrying the real `Origin`). The grant, caps, and audit match
+/// the headless path exactly — only the approver credential differs (live
+/// session instead of paired grant). A refusal deletes the request so the
+/// CLI's status poll fails fast instead of hanging to expiry.
+pub async fn login_decision_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<DecisionBody>,
+) -> impl IntoResponse {
+    if !crate::api::farol_auth::same_origin(&state, &headers) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "same-origin only".into(),
+        );
+    }
+    let Some((principal_id, _)) = browser_session(&state, &headers).await else {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "login required".into(),
+        );
+    };
+    let Some(request_id) = form.request_id.filter(|r| !r.is_empty()) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "request_id is required".into(),
+        );
+    };
+    let allow = match form.decision.as_deref() {
+        Some("allow") => true,
+        Some("deny") => false,
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "decision must be allow or deny".into(),
+            );
+        }
+    };
+    if let Err(e) = apply_schema(&state.pool).await {
+        tracing::error!(error = %e, "void schema failed");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        );
+    }
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT code_challenge, expires_at FROM void_login WHERE request_id = ? AND consumed = 0 AND approved = 0",
+    )
+    .bind(&request_id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((_challenge, row_expires)) = row else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "invalid_grant",
+            "unknown or already-approved login request".into(),
+        );
+    };
+    if row_expires <= now_iso() {
+        let _ = sqlx::query("DELETE FROM void_login WHERE request_id = ?")
+            .bind(&request_id)
+            .execute(&state.pool)
+            .await;
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "login request expired".into(),
+        );
+    }
+    // The approver is the session principal; the held union (standing
+    // entitlements plus live bearers) is the holding, filtered to the
+    // instance-wide grants a login may rest on.
+    let held = match crate::authority::held_access(&state.pool, &principal_id).await {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::error!(error = %e, "void decision held access failed");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
+    };
+    let approver_scopes: Vec<Scope> = held
+        .iter()
+        .filter(|a| a.resource == Resource::Instance)
+        .flat_map(|a| a.scopes.clone())
+        .collect();
+    if !allow {
+        audit(
+            &state.pool,
+            &Access {
+                grant_id: String::new(),
+                principal_id: principal_id.clone(),
+                scopes: approver_scopes,
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+            "void.login.approve",
+            None,
+            None,
+            "denied",
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM void_login WHERE request_id = ?")
+            .bind(&request_id)
+            .execute(&state.pool)
+            .await;
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "denied": true })),
+        )
+            .into_response();
+    }
+    complete_approval(
+        &state.pool,
+        &request_id,
+        &principal_id,
+        &approver_scopes,
+        &Resource::Instance,
+        None,
+        None,
+    )
+    .await
+    .into_response()
 }
 // Project tokens: human (instance) grants only — a project grant cannot
 // mint further credentials.
@@ -1793,6 +2075,88 @@ mod tests {
         (page[start..end].to_string(), verifier, cli_state, challenge)
     }
 
+    /// Open a login request as a signed-in browser: (request id, verifier,
+    /// callback state, challenge, page HTML).
+    async fn open_login_as(
+        state: &AppState,
+        xff: &str,
+        cookie: Option<&str>,
+    ) -> (String, String, String, String, String) {
+        let (verifier, challenge, cli_state, uri) = login_uri_parts();
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(c) = cookie {
+            builder = builder.header("cookie", c);
+        }
+        if !xff.is_empty() {
+            builder = builder.header("x-noite-client-ip", xff);
+        }
+        let mut req = builder.body(Body::empty()).expect("request");
+        req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:4123"
+                .parse::<std::net::SocketAddr>()
+                .expect("peer address"),
+        ));
+        let (status, _, page) = roundtrip(router_app(state), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let marker = "Request <code>";
+        let start = page.find(marker).expect("request id") + marker.len();
+        let end = page[start..].find("</code>").expect("request id end") + start;
+        (
+            page[start..end].to_string(),
+            verifier,
+            cli_state,
+            challenge,
+            page,
+        )
+    }
+
+    /// A signed-in browser: instance grant with the CLI scopes plus a live
+    /// passkey session. Returns the `Cookie` header value.
+    async fn mint_session(state: &AppState, principal: &str) -> String {
+        let _ = mint_access(state, principal, HUMAN_SCOPES.to_vec(), Resource::Instance).await;
+        let (_sid, token) = crate::authority::create_session(&state.pool, principal)
+            .await
+            .expect("session");
+        format!("{}={token}", crate::authority::SESSION_COOKIE)
+    }
+
+    /// A signed-in browser with no holdings: the consent page must refuse
+    /// to offer approval.
+    async fn mint_bare_session(state: &AppState, principal: &str) -> String {
+        sqlx::query("INSERT OR IGNORE INTO principal (id, created_at) VALUES (?, ?)")
+            .bind(principal)
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (_sid, token) = crate::authority::create_session(&state.pool, principal)
+            .await
+            .expect("session");
+        format!("{}={token}", crate::authority::SESSION_COOKIE)
+    }
+
+    /// `POST` a urlencoded browser form with an optional session cookie and
+    /// optional `Origin` (the consent `fetch` sends the real one; forgery
+    /// tests omit or falsify it).
+    fn post_form(
+        uri: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+        body: String,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(c) = cookie {
+            builder = builder.header("cookie", c);
+        }
+        if let Some(o) = origin {
+            builder = builder.header("origin", o);
+        }
+        builder.body(Body::from(body)).expect("request")
+    }
+
     async fn insert_void_marker(state: &AppState, app_id: &str) {
         sqlx::query("INSERT OR IGNORE INTO void_project (app_id, created_at) VALUES (?, ?)")
             .bind(app_id)
@@ -1904,6 +2268,159 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+    /// The human path through the real router: a live passkey session on the
+    /// approval page offers one-click consent, and the minted login grant
+    /// completes the CLI exchange exactly like a headless approval.
+    #[tokio::test]
+    async fn session_consent_approves_login() {
+        let state = void_test_state().await;
+        let cookie = mint_session(&state, "op").await;
+        let origin = state.config.public_api_origin();
+        // The page offers consent to the signed-in principal…
+        let (request_id, verifier, cli_state, _, page) =
+            open_login_as(&state, "10.240.3.1", Some(&cookie)).await;
+        assert!(page.contains("Approve this terminal"), "consent offered");
+        assert!(page.contains("project:read"), "scopes previewed");
+        // …while a signed-out browser only gets the headless instructions
+        // plus the sign-in link (a fresh request: the render branch is what
+        // matters here, not the id).
+        let (_, _, _, _, anon_page) = open_login_as(&state, "10.240.3.1", None).await;
+        assert!(anon_page.contains("/auth/signin?next="), "sign-in link");
+        assert!(!anon_page.contains("Approve this terminal"), "no consent");
+        // Consent through the `fetch` endpoint mints the login grant.
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post_form(
+                "/auth/login/decision",
+                Some(&cookie),
+                Some(&origin),
+                format!("request_id={request_id}&decision=allow"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                Some("10.240.3.1"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["approved"], serde_json::Value::Bool(true));
+        let code = json["code"].as_str().expect("code").to_string();
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/auth/cli/token",
+                None,
+                serde_json::json!({ "code": code, "state": cli_state, "code_verifier": verifier }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["token"].as_str().expect("token").starts_with("nt_"));
+    }
+
+    /// Session consent without a session is refused: the human path never
+    /// degrades to an anonymous approval.
+    #[tokio::test]
+    async fn session_consent_needs_session() {
+        let state = void_test_state().await;
+        let (request_id, _, _, _) = open_login(&state, "10.240.3.2").await;
+        let origin = state.config.public_api_origin();
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post_form(
+                "/auth/login/decision",
+                None,
+                Some(&origin),
+                format!("request_id={request_id}&decision=allow"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Session consent without the real `Origin` is refused: a cross-origin
+    /// form cannot ride the cookie.
+    #[tokio::test]
+    async fn session_consent_needs_same_origin() {
+        let state = void_test_state().await;
+        let cookie = mint_session(&state, "op").await;
+        let (request_id, _, _, _) = open_login(&state, "10.240.3.3").await;
+        for origin in [None, Some("https://evil.example".to_string())] {
+            let (status, _, _) = roundtrip(
+                router_app(&state),
+                post_form(
+                    "/auth/login/decision",
+                    Some(&cookie),
+                    origin.as_deref(),
+                    format!("request_id={request_id}&decision=allow"),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+
+    /// A denial deletes the request: the CLI's status poll fails fast
+    /// instead of hanging to expiry, and nothing is minted.
+    #[tokio::test]
+    async fn session_consent_deny_kills_request() {
+        let state = void_test_state().await;
+        let cookie = mint_session(&state, "op").await;
+        let origin = state.config.public_api_origin();
+        let (request_id, _, _, _) = open_login(&state, "10.240.3.4").await;
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post_form(
+                "/auth/login/decision",
+                Some(&cookie),
+                Some(&origin),
+                format!("request_id={request_id}&decision=deny"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["denied"], serde_json::Value::Bool(true));
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            get(
+                format!("/auth/cli/status?request_id={request_id}"),
+                None,
+                Some("10.240.3.4"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A signed-in principal with none of the CLI's scopes gets no consent
+    /// button, and the endpoint refuses just like an empty headless
+    /// approval.
+    #[tokio::test]
+    async fn session_consent_without_scopes_refused() {
+        let state = void_test_state().await;
+        let cookie = mint_bare_session(&state, "nobody").await;
+        let origin = state.config.public_api_origin();
+        let (request_id, _, _, _, page) = open_login_as(&state, "10.240.3.5", Some(&cookie)).await;
+        assert!(!page.contains("Approve this terminal"), "no consent");
+        assert!(page.contains("holds none of the CLI's scopes"), "explained");
+        let (status, _, _) = roundtrip(
+            router_app(&state),
+            post_form(
+                "/auth/login/decision",
+                Some(&cookie),
+                Some(&origin),
+                format!("request_id={request_id}&decision=allow"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     /// A login grant minted by an earlier `POST /auth/cli/token` cannot

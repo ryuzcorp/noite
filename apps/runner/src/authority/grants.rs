@@ -199,6 +199,24 @@ where
     Ok(done.rows_affected() > 0)
 }
 
+/// Revoke the live grant holding this bearer digest: the OAuth
+/// revocation endpoint's bearer path. Returns the grant id and its
+/// principal for the audit row. Unknown, already-revoked, and expired
+/// digests resolve to nothing (revocation stays idempotent).
+pub async fn revoke_grant_by_digest(
+    conn: &mut SqliteConnection,
+    digest: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE grant SET revoked_at = ? WHERE token_digest = ? AND revoked_at IS NULL \
+         RETURNING id, principal_id",
+    )
+    .bind(now_iso())
+    .bind(digest)
+    .fetch_optional(conn)
+    .await
+}
+
 /// What one admin-channel revoke resolved to. The operator names a grant by
 /// its id or a leading prefix (the list shows full ids; humans shorten
 /// them): an exact hit wins even when it prefixes others, a unique prefix

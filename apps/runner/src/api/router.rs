@@ -277,14 +277,38 @@ pub fn router_with_github(
         // Human authentication (SPEC-V2 §4.4): runner-rendered pages plus
         // the passkey ceremony endpoints. Same-origin by construction (the
         // pages and their `fetch` calls share the API origin), so they mount
-        // outside the bearer/grant middlewares and the dashboard CORS
-        // layers — the module enforces sessions, tokens, and same-origin.
+        // outside the bearer/grant middlewares — the module enforces
+        // sessions, tokens, and same-origin. The session routers stay
+        // CORS-free on purpose: authorize/consent are top-level navigations
+        // (browsers send no `Origin` there, or the API origin itself on
+        // form POSTs, which is not a dashboard origin), and an origin
+        // allowlist would 403 exactly the navigations it should carry.
         .merge(
             api::farol_auth::public_router(api::farol_auth::limits_for(&state))
                 .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
         )
         .merge(
             api::farol_auth::session_router(&state, api::farol_auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
+        )
+        // OAuth 2.1 fetch surface (SPEC-V2 §4.4): metadata, registration,
+        // token, and revocation are `fetch`ed cross-origin by the browser
+        // dashboard, so they ride the same dashboard-origins CORS +
+        // `check_origin` posture as `/v2`. (The invites API already rides
+        // it: `authenticated_router` merges inside `farol::router`.) The
+        // OAuth session router (authorize/consent navigations) stays
+        // unlayered per above.
+        .merge(
+            api::farol_oauth::public_oauth_router(state.clone())
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
+                .layer(api::farol::dashboard_cors(&state.config.dashboard_origins))
+                .layer(middleware::from_fn_with_state(
+                    state.config.dashboard_origins.clone(),
+                    api::farol::check_origin,
+                )),
+        )
+        .merge(
+            api::farol_oauth::oauth_session_router(state.clone())
                 .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
         )
         .with_state(state)

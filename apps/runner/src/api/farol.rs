@@ -48,6 +48,27 @@ fn unauthorized() -> Response {
     res
 }
 
+/// The MCP challenge (RFC 9728 §5.1): MCP clients discover the
+/// authorization server from the 401 itself instead of guessing metadata
+/// URLs. Every other v2 route keeps the plain `realm` challenge so the
+/// installed CLI contract does not move.
+fn mcp_unauthorized(state: &AppState) -> Response {
+    let mut res = error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Valid runner grant required",
+    );
+    let challenge = format!(
+        "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+        state.config.public_api_origin()
+    );
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_str(&challenge).unwrap_or(HeaderValue::from_static("Bearer")),
+    );
+    res
+}
+
 pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?.to_str().ok()?;
@@ -59,15 +80,27 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    // MCP clients learn the authorization server from the challenge.
+    let mcp = req.uri().path() == "/v2/mcp";
     let Some(token) = bearer(req.headers()) else {
-        return unauthorized();
+        return if mcp {
+            mcp_unauthorized(&state)
+        } else {
+            unauthorized()
+        };
     };
     match authority::authenticate(&state.pool, token).await {
         Ok(Some(access)) => {
             req.extensions_mut().insert(access);
             next.run(req).await
         }
-        Ok(None) => unauthorized(),
+        Ok(None) => {
+            if mcp {
+                mcp_unauthorized(&state)
+            } else {
+                unauthorized()
+            }
+        }
         Err(err) => {
             tracing::error!(error = %err, "runner grant lookup failed");
             error(
@@ -166,7 +199,7 @@ impl DashboardOrigins {
     }
 }
 
-async fn check_origin(
+pub(crate) async fn check_origin(
     State(origins): State<DashboardOrigins>,
     req: Request<Body>,
     next: Next,
@@ -213,6 +246,7 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(farol_workflows::WorkflowsApi::openapi());
     api.merge(farol_data::DataApi::openapi());
     api.merge(super::farol_auth::AuthApi::openapi());
+    api.merge(super::farol_oauth::OAuthApi::openapi());
     api.components
         .get_or_insert_with(Default::default)
         .add_security_scheme(
@@ -228,6 +262,33 @@ async fn openapi() -> Response {
         axum::body::Body::from(OPENAPI_JSON.clone()),
     )
         .into_response()
+}
+
+/// The dashboard-origins CORS layer both fetch surfaces share: exact
+/// dashboard origins only (never `*`), so the browser dashboard can fetch
+/// discovery, token, revocation, and invites cross-origin while any other
+/// origin gets no `Access-Control-Allow-Origin` at all. Top-level
+/// navigations (authorize, consent, auth pages) never need it.
+pub(crate) fn dashboard_cors(origins: &DashboardOrigins) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate({
+            let origins = origins.clone();
+            move |origin, _| origins.includes(origin)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("idempotency-key"),
+        ])
 }
 
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
@@ -252,27 +313,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .route("/v2/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(response_policy))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::predicate({
-                    let origins = origins.clone();
-                    move |origin, _| origins.includes(origin)
-                }))
-                .allow_methods([
-                    Method::GET,
-                    Method::HEAD,
-                    Method::POST,
-                    Method::PATCH,
-                    Method::PUT,
-                    Method::DELETE,
-                ])
-                .allow_headers([
-                    header::AUTHORIZATION,
-                    header::CONTENT_TYPE,
-                    HeaderName::from_static("mcp-protocol-version"),
-                    HeaderName::from_static("idempotency-key"),
-                ]),
-        )
+        .layer(dashboard_cors(&origins))
         .layer(middleware::from_fn_with_state(origins, check_origin))
 }
 
@@ -322,6 +363,57 @@ mod tests {
                 .to_string(),
             ))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_unauthorized_points_at_protected_resource() {
+        // MCP clients discover the authorization server from the 401
+        // itself (RFC 9728 §5.1); every other v2 route keeps the plain
+        // realm challenge the installed CLI contract pins.
+        let h = Harness::new().await;
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v2/mcp")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let challenge = res
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .expect("challenge")
+            .to_str()
+            .expect("ascii")
+            .to_string();
+        assert_eq!(
+            challenge,
+            format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+                h.state.config.public_api_origin()
+            )
+        );
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/v2/projects")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .expect("challenge"),
+            "Bearer realm=\"noite\""
+        );
+        h.finish().await;
     }
 
     #[tokio::test]

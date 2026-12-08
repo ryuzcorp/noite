@@ -1,0 +1,2840 @@
+//! OAuth 2.1 authorization server (SPEC-V2 §4.4).
+//!
+//! First-party dashboard clients (the fixed `app.noite.now` pair and localhost
+//! dev) are pre-known: no registration row, no client secret, loopback or
+//! exact-https redirects only. Third-party clients register per RFC 7591
+//! (`POST /oauth/register`) and authenticate as public clients
+//! (`token_endpoint_auth_method: none`); the authorization code is bound to
+//! the client's exact `redirect_uri` and S256 PKCE verifier, and refresh
+//! tokens rotate with reuse-kill, so a leaked code or refresh token is
+//! useless without the other half. Client metadata documents (CIMD, RFC
+//! 8707-style `client_id` URLs) are fetched with an SSRF guard: https only,
+//! single DNS names, every resolved IP globally routable, redirect-chasing
+//! off, 64 KiB cap, 5 s timeout.
+//!
+//! Every grant the token endpoint mints is a live bearer row (15 min access)
+//! or a refresh family row; `held_access` stays the single entitlement
+//! reader, so disabling a principal kills its OAuth grants on the next
+//! request with no extra plumbing. Pages ride on the session cookie through
+//! the shared `/auth/*` middleware; the authorize/consent/token trio has its
+//! own per-IP backstop limiters on top.
+
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Form, OriginalUri, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+use crate::api::farol_auth::{
+    client_ip, deny, limited, limits_for, no_store, page, page_with_form_action, same_origin,
+    session_token_from, AuthError, AuthLimits, SessionAccess, AUTH_BODY_MAX,
+};
+use crate::authority::oauth::{self, NewClient, NewRefresh, ResolvedClient};
+use crate::authority::{
+    bearer_digest, begin_immediate, create_grant, held_access, revoke_grant_by_digest, write_audit,
+    Access, AuditEntry, NewGrant, Resource, Scope,
+};
+
+use super::farol_ingest::KeyRateLimiter;
+use crate::AppState;
+
+/// The native dashboard's fixed client id, and its exact redirect allow-list.
+/// Re-exported store vocabulary: the pre-known dashboard id, the localhost
+/// dev id, the `offline_access` scope word (never a [`Scope`]: it dies at
+/// the token endpoint instead of ever reaching a grant row), and the
+/// 15-minute access-bearer lifetime (SPEC-V2 §4.4).
+static DCR_LIMITER: LazyLock<AuthLimits> =
+    LazyLock::new(|| Arc::new(KeyRateLimiter::with_budget(10, Duration::from_secs(3600))));
+static TOKEN_LIMITER: LazyLock<AuthLimits> =
+    LazyLock::new(|| Arc::new(KeyRateLimiter::with_budget(60, Duration::from_secs(60))));
+
+/// Public OAuth endpoints: metadata, registration, token, revocation.
+pub fn public_oauth_router(_state: AppState) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_server_meta),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(protected_resource_meta),
+        )
+        .route("/oauth/register", post(register_client))
+        .route("/oauth/token", post(token_endpoint))
+        .route("/oauth/revoke", post(revoke_endpoint))
+}
+
+/// Session-gated OAuth endpoints: authorize + consent. The session check
+/// lives inside the handlers (not a shared layer): `prompt=none` without a
+/// session must return a `login_required` redirect to the client's
+/// `redirect_uri` (SPEC-V2 §4.4), and an interactive request without one
+/// bounces to the login page — a bare 401 would strand a top-level
+/// navigation with no recovery path.
+pub fn oauth_session_router(state: AppState) -> Router<AppState> {
+    let limits = limits_for(&state);
+    Router::new()
+        .route("/oauth/authorize", get(authorize_page))
+        .route("/oauth/consent", post(consent_decision))
+        .route_layer(from_fn_with_state(limits, backstop))
+        .with_state(state)
+}
+
+/// The session behind the cookie, if it is live. Unknown, revoked, expired,
+/// and disabled-principal sessions all read as `None`: a session failure
+/// is never distinguished from a missing one (same contract as the
+/// `/auth/*` gate).
+async fn oauth_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<SessionAccess> {
+    let token = session_token_from(headers)?;
+    let info = crate::authority::load_session(pool, &token).await.ok()??;
+    Some(SessionAccess {
+        session_id: info.session_id,
+        principal_id: info.principal_id,
+        principal_kind: info.principal_kind,
+        principal_display: info.principal_display,
+    })
+}
+
+/// Shared per-IP backstop for the authorize/consent pages: runs outside the
+/// session gate so logged-out browsers share the same budget as the login
+/// page they bounce to.
+async fn backstop(
+    State(limits): State<AuthLimits>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let key = client_ip(req.headers());
+    if let Some(denied) = limited(&limits, &key).await {
+        return denied;
+    }
+    next.run(req).await
+}
+
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(
+        authorization_server_meta,
+        protected_resource_meta,
+        register_client,
+        token_endpoint,
+        revoke_endpoint
+    ),
+    components(schemas(AuthError, RegisterRequest, RegisterResponse, TokenOk, RevokeForm))
+)]
+pub struct OAuthApi;
+
+/// Local error shape: the shared [`deny`] envelope with a fixed machine
+/// word (the OAuth errors themselves travel the redirect or the
+/// `token_err` JSON, never this envelope).
+fn bad(status: StatusCode, message: &'static str) -> Response {
+    deny(status, "oauth_error", message, None)
+}
+
+#[utoipa::path(get, path = "/.well-known/oauth-authorization-server", responses((status = 200, description = "RFC 8414 authorization server metadata")))]
+async fn authorization_server_meta(State(state): State<AppState>) -> impl IntoResponse {
+    let issuer = state.config.public_api_origin();
+    Json(serde_json::json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "registration_endpoint": format!("{issuer}/oauth/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": all_scope_names(),
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+    }))
+}
+
+#[utoipa::path(get, path = "/.well-known/oauth-protected-resource", responses((status = 200, description = "RFC 9728 protected resource metadata")))]
+async fn protected_resource_meta(State(state): State<AppState>) -> impl IntoResponse {
+    let resource = state.config.public_api_origin();
+    Json(serde_json::json!({
+        "resource": resource,
+        "authorization_servers": [resource],
+        "scopes_supported": all_scope_names(),
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+fn all_scope_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Scope::ALL.to_vec();
+    names.push(oauth::OFFLINE_SCOPE);
+    names
+}
+
+// ---------------------------------------------------------------------------
+// Client resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve `client_id` to its redirect set. Pre-known first (no row, no
+/// fetch), then a registered `nc_` row, then a CIMD URL (https, SSRF-checked,
+/// cached). Unknown or unresolvable → `None`, and the caller renders a
+/// plain 400 (there is no safe redirect to bounce to).
+async fn resolve_client(pool: &SqlitePool, client_id: &str) -> Option<ResolvedClient> {
+    if client_id == oauth::FIRST_PARTY_CLIENT_ID {
+        return Some(oauth::first_party_client());
+    }
+    if client_id == oauth::DEV_CLIENT_ID {
+        return Some(oauth::dev_client());
+    }
+    if client_id.starts_with("nc_") {
+        return oauth::registered_client(pool, client_id).await.ok()?;
+    }
+    let doc_url = oauth::normalize_cimd_url(client_id)?;
+    let doc = fetch_cimd(pool, &doc_url).await?;
+    Some(ResolvedClient {
+        id: doc_url.clone(),
+        display: if doc.client_name.is_empty() {
+            doc_url
+        } else {
+            doc.client_name
+        },
+        redirect_uris: doc.redirect_uris,
+        // CIMD clients are public third parties: no refresh families. A
+        // CIMD document cannot opt into `offline_access`.
+        allow_refresh: false,
+    })
+}
+
+/// Whether `redirect_uri` is usable for `client`: the store's registered-set
+/// match, plus the dev client's loopback rule.
+fn redirect_ok(client: &ResolvedClient, redirect_uri: &str) -> bool {
+    oauth::redirect_ok_for(client, redirect_uri)
+}
+
+// ---------------------------------------------------------------------------
+// CIMD fetch (SSRF-guarded)
+// ---------------------------------------------------------------------------
+
+/// Fetch a CIMD document: cache first (positive and negative), then a
+/// single guarded HTTPS GET with no redirect-following. Redirects are chased
+/// by hand (max 3) so every hop re-passes the SSRF guard.
+async fn fetch_cimd(pool: &SqlitePool, url: &str) -> Option<oauth::ClientDoc> {
+    if let Ok(Some(cached)) = oauth::cimd_cached(pool, url).await {
+        return cached;
+    }
+    let doc = fetch_cimd_guarded(url, 0).await;
+    let _ = oauth::cimd_store(pool, url, doc.as_ref()).await;
+    doc.as_ref().and_then(|v| oauth::parse_client_doc(v).ok())
+}
+
+fn fetch_cimd_guarded(
+    url: &str,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<serde_json::Value>> + Send>> {
+    let url = url.to_string();
+    Box::pin(async move {
+        if depth > 3 {
+            return None;
+        }
+        // Normalize first (canonical cache key, canonical consent id),
+        // then resolve once and pin the TLS connection to the checked
+        // addresses: a second DNS lookup at connect time would re-open
+        // the rebinding window the check just closed.
+        let url = oauth::normalize_cimd_url(&url)?;
+        let parsed = reqwest::Url::parse(&url).ok()?;
+        let host = parsed.host_str()?.to_string();
+        let port = parsed.port_or_known_default()?;
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .ok()?
+            .collect();
+        let ips: Vec<std::net::IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+        if !oauth::ips_are_public(&ips) {
+            return None;
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .ok()?;
+        let res = client
+            .get(&url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        if (300..400).contains(&res.status().as_u16()) {
+            let next = res.headers().get("location")?.to_str().ok()?.to_string();
+            return fetch_cimd_guarded(&next, depth + 1).await;
+        }
+        if !res.status().is_success() {
+            return None;
+        }
+        let bytes = res.bytes().await.ok()?;
+        if bytes.len() > oauth::CIMD_MAX_BYTES {
+            return None;
+        }
+        let text = String::from_utf8(bytes.to_vec()).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic client registration (RFC 7591, public clients)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct RegisterRequest {
+    pub redirect_uris: Vec<String>,
+    pub client_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RegisterResponse {
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    pub grant_types: Vec<String>,
+    pub token_endpoint_auth_method: String,
+}
+
+#[utoipa::path(post, path = "/oauth/register", request_body = RegisterRequest, responses((status = 201, description = "Registered public client", body = RegisterResponse), (status = 400, description = "Bad registration", body = AuthError), (status = 429, description = "Rate limited", body = AuthError)))]
+async fn register_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    if body.len() > AUTH_BODY_MAX {
+        return bad(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+    }
+    let req: RegisterRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => return bad(StatusCode::BAD_REQUEST, "invalid JSON"),
+    };
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 10 {
+        return bad(StatusCode::BAD_REQUEST, "1..=10 redirect_uris required");
+    }
+    let mut uris = Vec::with_capacity(req.redirect_uris.len());
+    for uri in &req.redirect_uris {
+        if oauth::parse_redirect_uri(uri).is_none() {
+            return bad(StatusCode::BAD_REQUEST, "unusable redirect_uri");
+        }
+        uris.push(uri.clone());
+    }
+    let name = req.client_name.unwrap_or_default();
+    if name.len() > 200 {
+        return bad(StatusCode::BAD_REQUEST, "client_name too long");
+    }
+    // DCR keeps its own hourly budget (not the shared /auth one) so a
+    // registration burst never eats the login budget.
+    if DCR_LIMITER
+        .decision(&client_ip(&headers), Instant::now())
+        .is_err()
+    {
+        return bad(StatusCode::TOO_MANY_REQUESTS, "slow down");
+    }
+    let stored_name = if name.is_empty() {
+        "(unnamed client)".to_string()
+    } else {
+        name.clone()
+    };
+    let id = match oauth::create_client(
+        &state.pool,
+        &NewClient {
+            redirect_uris: uris.clone(),
+            name: stored_name,
+        },
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+    };
+    let _ = write_audit(
+        &state.pool,
+        &AuditEntry {
+            actor_id: id.clone(),
+            grant_id: String::new(),
+            action: "oauth.register".to_string(),
+            project_id: None,
+            target_id: None,
+            sha: None,
+            scopes: Vec::new(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    (
+        StatusCode::CREATED,
+        Json(RegisterResponse {
+            client_id: id,
+            redirect_uris: uris,
+            client_name: if name.is_empty() { None } else { Some(name) },
+            grant_types: vec![
+                "authorization_code".to_string(),
+                "refresh_token".to_string(),
+            ],
+            token_endpoint_auth_method: "none".to_string(),
+        }),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Authorize + consent (session-gated pages)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct AuthorizeQuery {
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    response_type: Option<String>,
+    scope: Option<String>,
+    state: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    resource: Option<String>,
+    prompt: Option<String>,
+}
+
+/// Split an OAuth space-delimited `scope` string: validated [`Scope`]s plus
+/// whether `offline_access` was asked for. Unknown words refuse the whole
+/// set (fail closed, never silently narrow).
+fn parse_scope_param(raw: &str) -> Option<(Vec<Scope>, bool)> {
+    let mut scopes = Vec::new();
+    let mut offline = false;
+    let mut any = false;
+    for word in raw.split_whitespace() {
+        any = true;
+        if word == oauth::OFFLINE_SCOPE {
+            offline = true;
+            continue;
+        }
+        scopes.push(Scope::parse(word)?);
+    }
+    if !any {
+        return None;
+    }
+    Some((scopes, offline))
+}
+
+/// Parse an RFC 8707 `resource` indicator. Absent means the instance; the
+/// `noite:` URIs name exactly one project or target. Anything else refuses.
+fn parse_resource_param(raw: Option<&str>) -> Option<Resource> {
+    let raw = raw?;
+    if raw.is_empty() {
+        return None;
+    }
+    let rest = raw.strip_prefix("noite:")?;
+    let mut parts = rest.split(':');
+    match parts.next()? {
+        "instance" => {
+            if parts.next().is_none() {
+                Some(Resource::Instance)
+            } else {
+                None
+            }
+        }
+        "project" => {
+            let id = parts.next()?;
+            if id.is_empty() || parts.next().is_some() {
+                return None;
+            }
+            Some(Resource::Project {
+                project_id: id.to_string(),
+            })
+        }
+        "target" => {
+            let pid = parts.next()?;
+            let tid = parts.next()?;
+            if pid.is_empty() || tid.is_empty() || parts.next().is_some() {
+                return None;
+            }
+            Some(Resource::Target {
+                project_id: pid.to_string(),
+                target_id: tid.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Every requested scope must be held on the exact resource: the union of the
+/// principal's live entitlements and unexpired bearers decides, never the
+/// session or the page's hidden fields.
+fn grantable(held: &[Access], scopes: &[Scope], resource: &Resource) -> bool {
+    let (rtype, pid, tid) = resource.parts();
+    let (project_id, target_id) = match rtype {
+        "instance" => (None, None),
+        _ => (pid, tid),
+    };
+    scopes
+        .iter()
+        .all(|s| held.iter().any(|a| a.allows(*s, project_id, target_id)))
+}
+
+/// Percent-encode one query value (codes are URL-safe already; `state` is
+/// caller-controlled and must not break the redirect target).
+fn enc(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Minimal HTML escape for client-supplied strings on the consent page
+/// (DCR `client_name`, `state` echo, scope names).
+fn esc(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn redirect_with_params(base: &str, query: &str) -> Response {
+    let loc = format!("{base}?{query}");
+    let res = (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response();
+    no_store(res)
+}
+
+fn error_redirect(
+    base: &str,
+    issuer: &str,
+    error: &str,
+    description: &str,
+    state: Option<&str>,
+) -> Response {
+    let mut query = format!(
+        "iss={}&error={error}&error_description={}",
+        enc(issuer),
+        enc(description)
+    );
+    if let Some(s) = state {
+        query.push_str("&state=");
+        query.push_str(&enc(s));
+    }
+    redirect_with_params(base, &query)
+}
+
+fn code_redirect(base: &str, issuer: &str, code: &str, state: Option<&str>) -> Response {
+    let mut query = format!("iss={}&code={}", enc(issuer), enc(code));
+    if let Some(s) = state {
+        query.push_str("&state=");
+        query.push_str(&enc(s));
+    }
+    redirect_with_params(base, &query)
+}
+
+fn oauth_400(message: &str) -> Response {
+    let mut res = no_store(page(
+        "OAuth error",
+        "OAuth request refused",
+        &format!("<p>{}</p>", esc(message)),
+        "",
+    ));
+    *res.status_mut() = StatusCode::BAD_REQUEST;
+    res
+}
+
+/// Validated authorize request: everything downstream (consent page, prompt
+/// handling, code minting) shares this so the checks cannot drift.
+struct ValidAuthorize {
+    client: ResolvedClient,
+    redirect_uri: String,
+    scopes: Vec<Scope>,
+    offline: bool,
+    resource: Resource,
+    state: Option<String>,
+    challenge: String,
+}
+
+/// Validate the query WITHOUT deciding interaction: client, redirect,
+/// response type, state size, PKCE shape, scopes, resource, prompt word,
+/// grantable-against-held, and the offline gate.
+fn validate_authorize(
+    q: &AuthorizeQuery,
+    client: ResolvedClient,
+    held: &[Access],
+    issuer: &str,
+) -> Result<ValidAuthorize, Box<Response>> {
+    let redirect_uri = q.redirect_uri.clone().unwrap_or_default();
+    if redirect_uri.is_empty() || !redirect_ok(&client, &redirect_uri) {
+        // No safe place to bounce: plain 400, never a redirect.
+        return Err(Box::new(oauth_400("unknown redirect_uri for this client")));
+    }
+    let err = |e: &str, d: &str| {
+        Box::new(error_redirect(
+            &redirect_uri,
+            issuer,
+            e,
+            d,
+            q.state.as_deref(),
+        ))
+    };
+    if q.response_type.as_deref() != Some("code") {
+        return Err(err(
+            "unsupported_response_type",
+            "response_type must be code",
+        ));
+    }
+    if q.state.as_ref().is_some_and(|s| s.len() > 2048) {
+        return Err(Box::new(oauth_400("state too long")));
+    }
+    let challenge = q.code_challenge.clone().unwrap_or_default();
+    if !oauth::pkce_shapes_ok(&challenge, q.code_challenge_method.as_deref()) {
+        return Err(err(
+            "invalid_request",
+            "code_challenge with method S256 required",
+        ));
+    }
+    let (scopes, offline) = match q.scope.as_deref().map(parse_scope_param) {
+        Some(Some(parsed)) => parsed,
+        _ => {
+            return Err(err(
+                "invalid_scope",
+                "scope must name at least one known scope",
+            ));
+        }
+    };
+    if scopes.is_empty() {
+        return Err(err(
+            "invalid_scope",
+            "scope must name at least one known scope",
+        ));
+    }
+    let resource = match &q.resource {
+        None => Resource::Instance,
+        Some(raw) => match parse_resource_param(Some(raw)) {
+            Some(r) => r,
+            None => {
+                return Err(err(
+                    "invalid_target",
+                    "resource must be noite:instance, noite:project:<id> or noite:target:<pid>:<tid>",
+                ));
+            }
+        },
+    };
+    match q.prompt.as_deref() {
+        None | Some("none") | Some("consent") | Some("login") => {}
+        _ => {
+            return Err(err(
+                "invalid_request",
+                "prompt must be none, consent or login",
+            ));
+        }
+    }
+    if !grantable(held, &scopes, &resource) {
+        return Err(err(
+            "invalid_scope",
+            "requested scope exceeds this principal's grants",
+        ));
+    }
+    if offline && !client.allow_refresh {
+        return Err(err(
+            "invalid_scope",
+            "offline_access is not offered to this client",
+        ));
+    }
+    Ok(ValidAuthorize {
+        client,
+        redirect_uri,
+        scopes,
+        offline,
+        resource,
+        state: q.state.clone(),
+        challenge,
+    })
+}
+
+async fn authorize_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Query(q): Query<AuthorizeQuery>,
+) -> Response {
+    // No live session: `prompt=none` returns `login_required` to the
+    // client's redirect (SPEC-V2 §4.4); an interactive request bounces to
+    // the login page with the full authorize URL as `?next=`.
+    let issuer = state.config.public_api_origin();
+    let Some(access) = oauth_session(&state.pool, &headers).await else {
+        let client_id = q.client_id.clone().unwrap_or_default();
+        let Some(client) = resolve_client(&state.pool, &client_id).await else {
+            return oauth_400("unknown client");
+        };
+        let redirect_uri = q.redirect_uri.clone().unwrap_or_default();
+        if redirect_uri.is_empty() || !redirect_ok(&client, &redirect_uri) {
+            return oauth_400("unknown redirect_uri for this client");
+        }
+        if q.prompt.as_deref() == Some("none") {
+            return error_redirect(
+                &redirect_uri,
+                &issuer,
+                "login_required",
+                "no live session",
+                q.state.as_deref(),
+            );
+        }
+        let next = uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/oauth/authorize");
+        return redirect_with_params("/auth/signin", &format!("next={}", enc(next)));
+    };
+    let client_id = q.client_id.clone().unwrap_or_default();
+    if client_id.is_empty() {
+        return oauth_400("unknown client");
+    }
+    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+        return oauth_400("unknown client");
+    };
+    let held = match held_access(&state.pool, &access.principal_id).await {
+        Ok(held) => held,
+        Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+    };
+    let valid = match validate_authorize(&q, client, &held, &issuer) {
+        Ok(valid) => valid,
+        Err(res) => return *res,
+    };
+    // Silent paths: prompt=none with stored consent covering the request,
+    // or a first-party client the principal already consented to (the
+    // dashboard never re-asks). Consent rows only ever widen the stored set
+    // up to what was approved, so coverage implies approval.
+    let covered =
+        match oauth::find_consent(&state.pool, &access.principal_id, &valid.client.id).await {
+            Ok(Some(view)) => {
+                let names: Vec<String> = valid
+                    .scopes
+                    .iter()
+                    .map(|sc| sc.as_str().to_string())
+                    .collect();
+                oauth::consent_covers(&view, &names, &valid.resource)
+            }
+            _ => false,
+        };
+    let silent = q.prompt.as_deref() == Some("none")
+        || (q.prompt.is_none()
+            && (valid.client.id == oauth::FIRST_PARTY_CLIENT_ID
+                || valid.client.id == oauth::DEV_CLIENT_ID)
+            && covered);
+    if silent {
+        if !covered {
+            // prompt=none without coverage: the standard error, not a page.
+            return error_redirect(
+                &valid.redirect_uri,
+                &issuer,
+                "consent_required",
+                "no stored consent covers this request",
+                valid.state.as_deref(),
+            );
+        }
+        return mint_code_redirect(&state.pool, &access.principal_id, &valid, &issuer).await;
+    }
+    if q.prompt.as_deref() == Some("login") {
+        // Force re-authentication: bounce through the login page with the
+        // full authorize URL as `next` (same-origin enforced there).
+        let next = uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/oauth/authorize");
+        return redirect_with_params("/auth/signin", &format!("next={}", enc(next)));
+    }
+    render_consent(&valid)
+}
+
+/// Mint the code and bounce to the client. Records the consent row (the
+/// approved set is exactly what was validated) and audits the mint in the
+/// same transaction as the code insert.
+async fn mint_code_redirect(
+    pool: &SqlitePool,
+    principal_id: &str,
+    valid: &ValidAuthorize,
+    issuer: &str,
+) -> Response {
+    let mut tx = match begin_immediate(pool).await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return error_redirect(
+                &valid.redirect_uri,
+                issuer,
+                "server_error",
+                "try again",
+                valid.state.as_deref(),
+            );
+        }
+    };
+    let stored_scopes: Vec<String> = valid
+        .scopes
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .chain(valid.offline.then(|| oauth::OFFLINE_SCOPE.to_string()))
+        .collect();
+    let code = oauth::NewCode {
+        client_id: valid.client.id.clone(),
+        principal_id: principal_id.to_string(),
+        redirect_uri: valid.redirect_uri.clone(),
+        challenge: valid.challenge.clone(),
+        scopes: stored_scopes,
+        resource: valid.resource.clone(),
+    };
+    let value = match oauth::issue_code(&mut *tx, &code).await {
+        Ok(value) => value,
+        Err(_) => {
+            return error_redirect(
+                &valid.redirect_uri,
+                issuer,
+                "server_error",
+                "try again",
+                valid.state.as_deref(),
+            );
+        }
+    };
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: principal_id.to_string(),
+            grant_id: String::new(),
+            action: "oauth.code".to_string(),
+            project_id: valid.resource.parts().1.map(str::to_owned),
+            target_id: valid.resource.parts().2.map(str::to_owned),
+            sha: None,
+            scopes: valid.scopes.clone(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if oauth::record_consent(
+        &mut *tx,
+        principal_id,
+        &valid.client.id,
+        &valid
+            .scopes
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect::<Vec<_>>(),
+        &valid.resource,
+    )
+    .await
+    .is_err()
+    {
+        return error_redirect(
+            &valid.redirect_uri,
+            issuer,
+            "server_error",
+            "try again",
+            valid.state.as_deref(),
+        );
+    }
+    if tx.commit().await.is_err() {
+        return error_redirect(
+            &valid.redirect_uri,
+            issuer,
+            "server_error",
+            "try again",
+            valid.state.as_deref(),
+        );
+    }
+    code_redirect(&valid.redirect_uri, issuer, &value, valid.state.as_deref())
+}
+
+fn render_consent(valid: &ValidAuthorize) -> Response {
+    let mut scopes_html = String::new();
+    for scope in &valid.scopes {
+        let name = scope.as_str();
+        scopes_html.push_str(&format!(
+            "<label><input type=\"checkbox\" name=\"scope\" value=\"{name}\" checked> <code>{name}</code></label><br>"
+        ));
+    }
+    if valid.offline {
+        let flag = oauth::OFFLINE_SCOPE;
+        scopes_html.push_str(&format!(
+            "<label><input type=\"checkbox\" name=\"scope\" value=\"{flag}\"> <code>{flag}</code> (stay signed in: refresh tokens)</label><br>"
+        ));
+    }
+    let resource_label = match &valid.resource {
+        Resource::Instance => "this instance".to_string(),
+        Resource::Project { project_id } => format!("project {}", esc(project_id)),
+        Resource::Target {
+            project_id,
+            target_id,
+        } => {
+            format!("target {} of project {}", esc(target_id), esc(project_id))
+        }
+    };
+    let hidden = |name: &str, value: &str| {
+        format!(
+            "<input type=\"hidden\" name=\"{name}\" value=\"{esc_value}\">",
+            esc_value = esc(value)
+        )
+    };
+    // No hidden `scope` copy: the checkboxes are the only scope source.
+    // A hidden copy would re-add anything the user unchecked (including
+    // `offline_access`, whose box defaults off), silently granting what
+    // was refused.
+    let body = format!(
+        "<p><strong>{client}</strong> asks for access to {resource} with these scopes. Uncheck anything you refuse; the token endpoint can never exceed what you leave checked.</p>\
+        <form method=\"post\" action=\"/oauth/consent\">\
+        {h_client}{h_redirect}{h_state}{h_challenge}{h_method}{h_resource}\
+        {scopes_html}\
+        <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button> \
+        <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
+        </form>",
+        client = esc(&valid.client.display),
+        resource = resource_label,
+        h_client = hidden("client_id", &valid.client.id),
+        h_redirect = hidden("redirect_uri", &valid.redirect_uri),
+        h_state = valid.state.as_ref().map(|s| hidden("state", s)).unwrap_or_default(),
+        h_challenge = hidden("code_challenge", &valid.challenge),
+        h_method = hidden("code_challenge_method", "S256"),
+        h_resource = hidden("resource", &resource_roundtrip(&valid.resource)),
+        scopes_html = scopes_html,
+    );
+    // The consent POST 302-bounces to the client's redirect, and Chromium
+    // enforces `form-action` on that hop: the page must allow the validated
+    // redirect origin or the navigation aborts. Fail closed when the
+    // redirect has no derivable origin (it already passed registration
+    // matching, so this is unreachable in practice).
+    let Some(action_origin) = oauth::redirect_origin(&valid.redirect_uri) else {
+        return oauth_400("unknown redirect_uri for this client");
+    };
+    no_store(page_with_form_action(
+        "Authorize access",
+        "Authorize access",
+        &body,
+        "",
+        &action_origin,
+    ))
+}
+
+fn resource_roundtrip(resource: &Resource) -> String {
+    match resource {
+        Resource::Instance => "noite:instance".to_string(),
+        Resource::Project { project_id } => format!("noite:project:{project_id}"),
+        Resource::Target {
+            project_id,
+            target_id,
+        } => {
+            format!("noite:target:{project_id}:{target_id}")
+        }
+    }
+}
+
+/// The consent decision: re-validates everything against live grants (the
+/// page's hidden fields are untrusted input), records narrowed consent, and
+/// mints the code — or bounces `access_denied`.
+async fn consent_decision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    if !same_origin(&state, &headers) {
+        return bad(StatusCode::FORBIDDEN, "same-origin only");
+    }
+    // POSTs never redirect to a login page: without a live session the
+    // decision is refused outright.
+    let issuer = state.config.public_api_origin();
+    let Some(access) = oauth_session(&state.pool, &headers).await else {
+        return bad(StatusCode::UNAUTHORIZED, "login required");
+    };
+    let one = |key: &str| {
+        form.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    // Client + redirect first: denial needs a safe place to bounce.
+    let client_id = one("client_id");
+    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+        return oauth_400("unknown client");
+    };
+    let redirect_uri = one("redirect_uri");
+    if redirect_uri.is_empty() || !redirect_ok(&client, &redirect_uri) {
+        return oauth_400("unknown redirect_uri for this client");
+    }
+    let state_echo = form
+        .iter()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.clone());
+    if one("decision") != "allow" {
+        return error_redirect(
+            &redirect_uri,
+            &issuer,
+            "access_denied",
+            "denied",
+            state_echo.as_deref(),
+        );
+    }
+    // Rebuild the authorize query from the posted fields and re-validate
+    // against LIVE grants: hidden fields prove nothing. The page carries
+    // no hidden scope copy, so the approved set is exactly the checked
+    // boxes — one `scope` pair per checked box.
+    let scope_raw = form
+        .iter()
+        .filter(|(k, _)| k == "scope")
+        .map(|(_, v)| v.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if scope_raw.split_whitespace().next().is_none() {
+        // Approving nothing is a denial, not an empty grant.
+        return error_redirect(
+            &redirect_uri,
+            &issuer,
+            "access_denied",
+            "no scopes approved",
+            state_echo.as_deref(),
+        );
+    }
+    let q = AuthorizeQuery {
+        client_id: Some(client_id),
+        redirect_uri: Some(redirect_uri.clone()),
+        response_type: Some("code".to_string()),
+        scope: Some(scope_raw.clone()),
+        state: state_echo.clone(),
+        code_challenge: Some(one("code_challenge")),
+        code_challenge_method: Some(one("code_challenge_method")),
+        resource: Some(one("resource")),
+        prompt: None,
+    };
+    let held = match held_access(&state.pool, &access.principal_id).await {
+        Ok(held) => held,
+        Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+    };
+    let mut valid = match validate_authorize(&q, client, &held, &issuer) {
+        Ok(valid) => valid,
+        Err(res) => return *res,
+    };
+    // The approved set is what the user left checked. "Requested" and
+    // "approved" share one source (the checkboxes), so the binding
+    // constraint is the live grants, re-read above. Anything beyond them
+    // is a tampered form.
+    let approved_offline = scope_raw
+        .split_whitespace()
+        .any(|w| w == oauth::OFFLINE_SCOPE);
+    let mut approved: Vec<Scope> = Vec::new();
+    for word in scope_raw.split_whitespace() {
+        if word == oauth::OFFLINE_SCOPE {
+            continue;
+        }
+        let Some(scope) = Scope::parse(word) else {
+            return error_redirect(
+                &redirect_uri,
+                &issuer,
+                "invalid_scope",
+                "unknown scope",
+                state_echo.as_deref(),
+            );
+        };
+        if !approved.contains(&scope) {
+            approved.push(scope);
+        }
+    }
+    if approved.is_empty() {
+        return error_redirect(
+            &redirect_uri,
+            &issuer,
+            "access_denied",
+            "no scopes approved",
+            state_echo.as_deref(),
+        );
+    }
+    if !grantable(&held, &approved, &valid.resource) {
+        return error_redirect(
+            &redirect_uri,
+            &issuer,
+            "invalid_scope",
+            "beyond held grants",
+            state_echo.as_deref(),
+        );
+    }
+    valid.scopes = approved;
+    valid.offline = approved_offline && valid.offline;
+    mint_code_redirect(&state.pool, &access.principal_id, &valid, &issuer).await
+}
+
+// ---------------------------------------------------------------------------
+// Token endpoint (RFC 6749 §4.1.3 + RFC 6749 §6)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct TokenForm {
+    grant_type: Option<String>,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    client_id: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+    scope: Option<String>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct TokenOk {
+    access_token: String,
+    token_type: String,
+    expires_in: i64,
+    scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct RevokeForm {
+    token: Option<String>,
+    // RFC 7009 §2.1: hints are advisory; the endpoint tries the access
+    // grant first either way, so the field is parsed and ignored.
+    #[allow(dead_code)]
+    token_type_hint: Option<String>,
+}
+
+fn token_err(status: StatusCode, error: &str, description: &str) -> Response {
+    no_store(
+        (
+            status,
+            Json(serde_json::json!({ "error": error, "error_description": description })),
+        )
+            .into_response(),
+    )
+}
+
+fn refused(client_id: &str, outcome: &str) -> AuditEntry {
+    AuditEntry {
+        actor_id: client_id.to_string(),
+        grant_id: String::new(),
+        action: "oauth.token".to_string(),
+        project_id: None,
+        target_id: None,
+        sha: None,
+        scopes: Vec::new(),
+        outcome: outcome.to_string(),
+    }
+}
+
+#[utoipa::path(post, path = "/oauth/token", request_body = TokenForm, responses((status = 200, description = "Tokens issued", body = TokenOk), (status = 400, description = "OAuth error"), (status = 429, description = "Rate limited")))]
+async fn token_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    if TOKEN_LIMITER
+        .decision(&client_ip(&headers), Instant::now())
+        .is_err()
+    {
+        return token_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow_down",
+            "too many token requests",
+        );
+    }
+    match form.grant_type.as_deref() {
+        Some("authorization_code") => code_exchange(state, form).await,
+        Some("refresh_token") => refresh_exchange(state, form).await,
+        _ => token_err(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "grant_type must be authorization_code or refresh_token",
+        ),
+    }
+}
+
+fn field_too_long(value: Option<&str>) -> bool {
+    value.as_ref().is_some_and(|v| v.len() > 2048)
+}
+
+async fn code_exchange(state: AppState, form: TokenForm) -> Response {
+    let client_id = form.client_id.clone().unwrap_or_default();
+    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+        return token_err(StatusCode::BAD_REQUEST, "invalid_client", "unknown client");
+    };
+    let (code, redirect_uri, verifier) = (
+        form.code.clone().unwrap_or_default(),
+        form.redirect_uri.clone().unwrap_or_default(),
+        form.code_verifier.clone().unwrap_or_default(),
+    );
+    if code.is_empty() || redirect_uri.is_empty() || verifier.is_empty() {
+        return token_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "code, redirect_uri and code_verifier are required",
+        );
+    }
+    if field_too_long(form.code.as_deref())
+        || field_too_long(form.redirect_uri.as_deref())
+        || field_too_long(form.code_verifier.as_deref())
+    {
+        return token_err(StatusCode::BAD_REQUEST, "invalid_request", "field too long");
+    }
+    let mut tx = match begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    // Single flight: the consuming UPDATE runs first, so a concurrent
+    // second presentation loses the race and reads `Consumed`. The handler
+    // only commits on success — every refusal below rolls the consumption
+    // back, so a verifier typo costs a retry, not the whole ceremony.
+    let claimed = match oauth::claim_code(&mut tx, &code).await {
+        Ok(view) => view,
+        Err(oauth::ClaimError::Expired) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_expired")).await;
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "code expired");
+        }
+        Err(oauth::ClaimError::Consumed) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_consumed")).await;
+            let _ = tx.rollback().await;
+            return token_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "code already used",
+            );
+        }
+        Err(_) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_unknown")).await;
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "unknown code");
+        }
+    };
+    let bad = |outcome: &str, description: &str| (outcome.to_string(), description.to_string());
+    let failure: Option<(String, String)> = if claimed.client_id != client_id {
+        Some(bad("refused_client", "code was issued to another client"))
+    } else if claimed.redirect_uri != redirect_uri {
+        Some(bad(
+            "refused_redirect",
+            "redirect_uri differs from the authorize request",
+        ))
+    } else if !oauth::pkce_verify(&verifier, &claimed.challenge) {
+        Some(bad("refused_verifier", "code_verifier mismatch"))
+    } else {
+        None
+    };
+    if let Some((outcome, description)) = failure {
+        let _ = write_audit(&mut *tx, &refused(&client_id, &outcome)).await;
+        let _ = tx.rollback().await;
+        return token_err(StatusCode::BAD_REQUEST, "invalid_grant", &description);
+    }
+    let offline = claimed.scopes.iter().any(|s| s == oauth::OFFLINE_SCOPE);
+    if offline && !client.allow_refresh {
+        let _ = write_audit(&mut *tx, &refused(&client_id, "refused_offline")).await;
+        let _ = tx.rollback().await;
+        return token_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "offline_access is not offered to this client",
+        );
+    }
+    let real: Vec<Scope> = claimed
+        .scopes
+        .iter()
+        .filter_map(|s| Scope::parse(s))
+        .collect();
+    if real.is_empty() {
+        let _ = tx.rollback().await;
+        return token_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "code carries no scope",
+        );
+    }
+    // Grants may have shrunk since authorize: re-check against live holdings.
+    let held = match held_access(&state.pool, &claimed.principal_id).await {
+        Ok(held) => held,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    if !grantable(&held, &real, &claimed.resource) {
+        let _ = write_audit(&mut *tx, &refused(&client_id, "refused_scope")).await;
+        let _ = tx.rollback().await;
+        return token_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "grants changed since authorize",
+        );
+    }
+    let words: Vec<String> = real.iter().map(|s| s.as_str().to_string()).collect();
+    let label = format!(
+        "oauth {}",
+        client.display.chars().take(56).collect::<String>()
+    );
+    let expires_at =
+        (chrono::Utc::now() + chrono::Duration::seconds(oauth::ACCESS_TTL_SECS)).to_rfc3339();
+    let (meta, bearer) = match create_grant(
+        &mut *tx,
+        &NewGrant {
+            principal_id: claimed.principal_id.clone(),
+            label,
+            scopes: real.clone(),
+            resource: claimed.resource.clone(),
+            expires_at: Some(expires_at),
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    let refresh_token = if offline {
+        match oauth::mint_refresh_family(
+            &mut tx,
+            &NewRefresh {
+                client_id: client.id.clone(),
+                principal_id: claimed.principal_id.clone(),
+                scopes: words.clone(),
+                resource: claimed.resource.clone(),
+            },
+        )
+        .await
+        {
+            Ok((_, token)) => Some(token),
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+            }
+        }
+    } else {
+        None
+    };
+    let (rtype, pid, tid) = claimed.resource.parts();
+    let pid = pid.map(str::to_owned);
+    let tid = tid.map(str::to_owned);
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: claimed.principal_id.clone(),
+            grant_id: meta.id.clone(),
+            action: "oauth.issue".to_string(),
+            project_id: if rtype == "instance" { None } else { pid },
+            target_id: tid,
+            sha: None,
+            scopes: real.clone(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+    }
+    no_store(
+        (
+            StatusCode::OK,
+            Json(TokenOk {
+                access_token: bearer,
+                token_type: "Bearer".to_string(),
+                expires_in: oauth::ACCESS_TTL_SECS,
+                scope: words.join(" "),
+                refresh_token,
+            }),
+        )
+            .into_response(),
+    )
+}
+
+async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
+    let client_id = form.client_id.clone().unwrap_or_default();
+    let Some(client) = resolve_client(&state.pool, &client_id).await else {
+        return token_err(StatusCode::BAD_REQUEST, "invalid_client", "unknown client");
+    };
+    let presented = form.refresh_token.clone().unwrap_or_default();
+    if presented.is_empty() {
+        return token_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "refresh_token is required",
+        );
+    }
+    if field_too_long(form.refresh_token.as_deref()) {
+        return token_err(StatusCode::BAD_REQUEST, "invalid_request", "field too long");
+    }
+    // Optional RFC 6749 §6 narrowing: the caller may ask for less than the
+    // family carries, never more. `offline_access` is not an access scope
+    // and is filtered out of the narrowing set, not refused.
+    let narrowed: Option<Vec<Scope>> = match form.scope.as_deref() {
+        None | Some("") => None,
+        Some(raw) => {
+            let mut scopes = Vec::new();
+            for word in raw.split_whitespace() {
+                if word == oauth::OFFLINE_SCOPE {
+                    continue;
+                }
+                let Some(scope) = Scope::parse(word) else {
+                    return token_err(StatusCode::BAD_REQUEST, "invalid_scope", "unknown scope");
+                };
+                if !scopes.contains(&scope) {
+                    scopes.push(scope);
+                }
+            }
+            Some(scopes)
+        }
+    };
+    let mut tx = match begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    let used = match oauth::use_refresh(&mut tx, &presented, &client_id).await {
+        Ok(used) => used,
+        Err(oauth::RefreshError::Reused) => {
+            // `use_refresh` already revoked the family inside the
+            // transaction: commit the kill, then report invalid_grant.
+            let outcome = "refused_reused";
+            let _ = write_audit(
+                &mut *tx,
+                &AuditEntry {
+                    actor_id: String::new(),
+                    grant_id: String::new(),
+                    action: "oauth.reuse_kill".to_string(),
+                    project_id: None,
+                    target_id: None,
+                    sha: None,
+                    scopes: Vec::new(),
+                    outcome: outcome.to_string(),
+                },
+            )
+            .await;
+            let _ = tx.commit().await;
+            return token_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "refresh token already used",
+            );
+        }
+        Err(oauth::RefreshError::Expired) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_expired")).await;
+            let _ = tx.rollback().await;
+            return token_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "refresh token expired",
+            );
+        }
+        Err(oauth::RefreshError::WrongClient) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_client")).await;
+            let _ = tx.rollback().await;
+            return token_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "refresh token belongs to another client",
+            );
+        }
+        Err(oauth::RefreshError::Revoked) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_revoked")).await;
+            let _ = tx.rollback().await;
+            return token_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "refresh token revoked",
+            );
+        }
+        Err(oauth::RefreshError::Unknown) => {
+            let _ = write_audit(&mut *tx, &refused(&client_id, "refused_unknown")).await;
+            let _ = tx.rollback().await;
+            return token_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "unknown refresh token",
+            );
+        }
+    };
+    let stored: Vec<Scope> = used.scopes.iter().filter_map(|s| Scope::parse(s)).collect();
+    let effective: Vec<Scope> = match narrowed {
+        Some(wanted) => {
+            if !wanted.iter().all(|s| stored.contains(s)) {
+                let _ = write_audit(&mut *tx, &refused(&client_id, "refused_scope")).await;
+                let _ = tx.rollback().await;
+                return token_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scope",
+                    "beyond the granted scope",
+                );
+            }
+            wanted
+        }
+        None => stored.clone(),
+    };
+    if effective.is_empty() {
+        let _ = write_audit(&mut *tx, &refused(&client_id, "refused_scope")).await;
+        let _ = tx.rollback().await;
+        return token_err(StatusCode::BAD_REQUEST, "invalid_scope", "no scope left");
+    }
+    let held = match held_access(&state.pool, &used.principal_id).await {
+        Ok(held) => held,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    if !grantable(&held, &effective, &used.resource) {
+        let _ = write_audit(&mut *tx, &refused(&client_id, "refused_scope")).await;
+        let _ = tx.rollback().await;
+        return token_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "grants changed since consent",
+        );
+    }
+    let words: Vec<String> = effective.iter().map(|s| s.as_str().to_string()).collect();
+    let label = format!(
+        "oauth {}",
+        client.display.chars().take(56).collect::<String>()
+    );
+    let expires_at =
+        (chrono::Utc::now() + chrono::Duration::seconds(oauth::ACCESS_TTL_SECS)).to_rfc3339();
+    let (meta, bearer) = match create_grant(
+        &mut *tx,
+        &NewGrant {
+            principal_id: used.principal_id.clone(),
+            label,
+            scopes: effective.clone(),
+            resource: used.resource.clone(),
+            expires_at: Some(expires_at),
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    // Rotation: the next refresh token carries the (possibly narrowed)
+    // effective scopes in the same family.
+    let (family_id, next) = match oauth::mint_refresh_in_family(
+        &mut tx,
+        &used.family_id,
+        &NewRefresh {
+            client_id: client.id.clone(),
+            principal_id: used.principal_id.clone(),
+            scopes: words.clone(),
+            resource: used.resource.clone(),
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+        }
+    };
+    let _ = family_id;
+    let (rtype, pid, tid) = used.resource.parts();
+    let pid = pid.map(str::to_owned);
+    let tid = tid.map(str::to_owned);
+    let _ = write_audit(
+        &mut *tx,
+        &AuditEntry {
+            actor_id: used.principal_id.clone(),
+            grant_id: meta.id.clone(),
+            action: "oauth.refresh".to_string(),
+            project_id: if rtype == "instance" { None } else { pid },
+            target_id: tid,
+            sha: None,
+            scopes: effective.clone(),
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    if tx.commit().await.is_err() {
+        return token_err(StatusCode::BAD_REQUEST, "invalid_grant", "try again");
+    }
+    no_store(
+        (
+            StatusCode::OK,
+            Json(TokenOk {
+                access_token: bearer,
+                token_type: "Bearer".to_string(),
+                expires_in: oauth::ACCESS_TTL_SECS,
+                scope: words.join(" "),
+                refresh_token: Some(next),
+            }),
+        )
+            .into_response(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Revocation (RFC 7009): always 200; unresolvable tokens audit and pass.
+// ---------------------------------------------------------------------------
+
+#[utoipa::path(post, path = "/oauth/revoke", request_body = RevokeForm, responses((status = 200, description = "Revocation accepted"), (status = 429, description = "Rate limited")))]
+async fn revoke_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    if TOKEN_LIMITER
+        .decision(&client_ip(&headers), Instant::now())
+        .is_err()
+    {
+        return token_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow_down",
+            "too many revocation requests",
+        );
+    }
+    let token = form.token.clone().unwrap_or_default();
+    if token.is_empty() || token.len() > 2048 {
+        return no_store((StatusCode::OK, Json(serde_json::json!({}))).into_response());
+    }
+    let mut tx = match begin_immediate(&state.pool).await {
+        Ok(tx) => tx,
+        Err(_) => return no_store((StatusCode::OK, Json(serde_json::json!({}))).into_response()),
+    };
+    // Access bearer first: resolve by digest and revoke in the same
+    // transaction, so the audit row and the kill commit together.
+    if let Some((grant_id, principal_id)) =
+        revoke_grant_by_digest(&mut tx, &bearer_digest(token.trim()))
+            .await
+            .unwrap_or(None)
+    {
+        let _ = write_audit(
+            &mut *tx,
+            &AuditEntry {
+                actor_id: principal_id,
+                grant_id,
+                action: "oauth.revoke".to_string(),
+                project_id: None,
+                target_id: None,
+                sha: None,
+                scopes: Vec::new(),
+                outcome: "ok".to_string(),
+            },
+        )
+        .await;
+        let _ = tx.commit().await;
+        return no_store((StatusCode::OK, Json(serde_json::json!({}))).into_response());
+    }
+    // Then the refresh family: a presented live token revokes the whole
+    // family; anything else audits and passes. The store takes the raw
+    // token and hashes once — passing the digest would hash twice and
+    // silently miss.
+    let digest = bearer_digest(token.trim());
+    let owner = oauth::refresh_owner(&mut tx, &digest).await.unwrap_or(None);
+    if owner.is_some() {
+        let _ = oauth::revoke_refresh_family(&mut tx, token.trim()).await;
+    }
+    if let Some((_, principal_id)) = owner {
+        let _ = write_audit(
+            &mut *tx,
+            &AuditEntry {
+                actor_id: principal_id,
+                grant_id: String::new(),
+                action: "oauth.revoke".to_string(),
+                project_id: None,
+                target_id: None,
+                sha: None,
+                scopes: Vec::new(),
+                outcome: "ok".to_string(),
+            },
+        )
+        .await;
+    } else {
+        let _ = write_audit(
+            &mut *tx,
+            &AuditEntry {
+                actor_id: "unknown".to_string(),
+                grant_id: String::new(),
+                action: "oauth.revoke".to_string(),
+                project_id: None,
+                target_id: None,
+                sha: None,
+                scopes: Vec::new(),
+                outcome: "refused_unknown".to_string(),
+            },
+        )
+        .await;
+    }
+    let _ = tx.commit().await;
+    no_store((StatusCode::OK, Json(serde_json::json!({}))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+    use crate::models::new_id;
+    use tower::ServiceExt;
+
+    const ORIGIN: &str = "http://api.localhost:9080";
+
+    async fn seed_admin(h: &Harness) -> (String, String) {
+        let id = new_id();
+        crate::authority::create_principal(&h.state.pool, &id, "operator", "test-op")
+            .await
+            .expect("principal");
+        crate::authority::create_entitlement(
+            &h.state.pool,
+            &crate::authority::NewEntitlement {
+                principal_id: id.clone(),
+                label: "test".to_string(),
+                scopes: vec![Scope::InstanceAdmin],
+                resource: Resource::Instance,
+            },
+        )
+        .await
+        .expect("entitlement");
+        let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
+            .await
+            .expect("session");
+        (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
+    }
+
+    async fn seed_bare(h: &Harness) -> (String, String) {
+        let id = new_id();
+        crate::authority::create_principal(&h.state.pool, &id, "operator", "bare-op")
+            .await
+            .expect("principal");
+        let (_sid, token) = crate::authority::create_session(&h.state.pool, &id)
+            .await
+            .expect("session");
+        (id, format!("{}={token}", crate::authority::SESSION_COOKIE))
+    }
+
+    const DASH_ORIGIN: &str = "https://app.noite.now";
+
+    async fn req(
+        h: &Harness,
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        form: Option<&str>,
+        origin: &str,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::ORIGIN, origin)
+            .header(header::REFERER, format!("{origin}/"));
+        if let Some(c) = cookie {
+            builder = builder.header(header::COOKIE, c);
+        }
+        let body = match form {
+            Some(f) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+                axum::body::Body::from(f.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("response");
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    fn location(headers: &HeaderMap) -> String {
+        headers
+            .get(header::LOCATION)
+            .expect("location")
+            .to_str()
+            .expect("ascii")
+            .to_string()
+    }
+
+    fn query_param(loc: &str, key: &str) -> Option<String> {
+        let q = loc.split('?').nth(1)?;
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then(|| v.to_string())
+        })
+    }
+
+    fn challenge_for(verifier: &str) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    }
+
+    fn form_body(pairs: &[(&str, &str)]) -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={}", enc(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-dBjftJeZ4CVP12";
+
+    #[test]
+    fn scope_param_splits_offline_and_refuses_unknown() {
+        let (scopes, offline) = parse_scope_param("project:read offline_access").expect("parse");
+        assert_eq!(scopes, vec![Scope::ProjectRead]);
+        assert!(offline);
+        assert!(parse_scope_param("project:read bogus:scope").is_none());
+        assert!(parse_scope_param("").is_none());
+        assert!(parse_scope_param("   ").is_none());
+    }
+
+    #[test]
+    fn resource_param_accepts_noite_uris_only() {
+        assert!(parse_resource_param(None).is_none());
+        assert_eq!(
+            parse_resource_param(Some("noite:instance")),
+            Some(Resource::Instance)
+        );
+        assert_eq!(
+            parse_resource_param(Some("noite:project:p1")),
+            Some(Resource::Project {
+                project_id: "p1".to_string()
+            })
+        );
+        assert_eq!(
+            parse_resource_param(Some("noite:target:p1:t2")),
+            Some(Resource::Target {
+                project_id: "p1".to_string(),
+                target_id: "t2".to_string()
+            })
+        );
+        for bad in [
+            "https://api.example/x",
+            "noite:",
+            "noite:project:",
+            "noite:target:p1",
+            "noite:target:p1:t2:extra",
+            "instance",
+        ] {
+            assert!(parse_resource_param(Some(bad)).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_endpoints_advertise_one_issuer() {
+        let h = Harness::new().await;
+        let (status, _, body) = req(
+            &h,
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            None,
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let meta: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let issuer = meta["issuer"].as_str().expect("issuer").to_string();
+        assert!(issuer.starts_with("http://api.localhost"));
+        assert_eq!(
+            meta["code_challenge_methods_supported"],
+            serde_json::json!(["S256"])
+        );
+        assert!(meta["scopes_supported"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|s| s == "offline_access"));
+        let (status, _, body) = req(
+            &h,
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            None,
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let protected: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(protected["resource"].as_str(), Some(issuer.as_str()));
+    }
+
+    #[tokio::test]
+    async fn dcr_registers_and_rejects_unusable_redirects() {
+        let h = Harness::new().await;
+        let body = serde_json::json!({
+            "redirect_uris": ["https://client.example/callback"],
+            "client_name": "Test client",
+        })
+        .to_string();
+        let builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header(header::CONTENT_TYPE, "application/json");
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let client_id = created["client_id"]
+            .as_str()
+            .expect("client_id")
+            .to_string();
+        assert!(client_id.starts_with("nc_"));
+        assert_eq!(created["token_endpoint_auth_method"].as_str(), Some("none"));
+        // javascript: and custom schemes are unusable redirect targets.
+        for bad in [
+            "javascript:alert(1)",
+            "myapp:/callback",
+            "https://client.example:8443/callback",
+        ] {
+            let body = serde_json::json!({ "redirect_uris": [bad] }).to_string();
+            let builder = axum::http::Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header(header::CONTENT_TYPE, "application/json");
+            let res = h
+                .router
+                .clone()
+                .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+                .await
+                .expect("res");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let _ = client_id;
+    }
+
+    /// First-party happy path: authorize renders the consent page on first
+    /// contact (no stored consent yet), allow mints a code, the token
+    /// exchange yields an access bearer with no refresh, and `prompt=none`
+    /// then goes silent on the stored consent.
+    #[tokio::test]
+    async fn first_party_authorize_consent_code_flow() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(client_id),
+            enc(redirect),
+            enc("project:read"),
+            enc("s1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        // No stored consent yet: the page renders (first-party auto-issue
+        // only kicks in once consent covers the request).
+        let (status, _, body) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = String::from_utf8(body).expect("utf8");
+        assert!(page.contains("project:read"), "{page}");
+        // Narrow nothing: approve everything, including no offline_access.
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("state", "s1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert!(loc.starts_with(redirect), "{loc}");
+        let code = query_param(&loc, "code").expect("code");
+        assert_eq!(query_param(&loc, "state").as_deref(), Some("s1"));
+        // Exchange the code for an access bearer (no refresh: first-party).
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let access = tokens["access_token"].as_str().expect("access").to_string();
+        assert!(access.starts_with("nt_"));
+        assert!(tokens.get("refresh_token").is_none());
+        assert_eq!(tokens["scope"].as_str(), Some("project:read"));
+        // The bearer authorizes a real API call.
+        let access_check = crate::authority::authenticate(&h.state.pool, &access).await;
+        assert!(access_check.expect("db").is_some());
+        // Replay burns: the same code is gone.
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body).contains("invalid_grant"));
+        // prompt=none is now silent: consent covers the request.
+        let silent = format!("{authz}&prompt=none");
+        let (status, headers, _) = req(&h, "GET", &silent, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(location(&headers).contains("code="));
+    }
+
+    /// Wrong verifier, wrong client, unknown code: every failure is
+    /// `invalid_grant` with no oracle between them.
+    #[tokio::test]
+    async fn code_exchange_failures_are_indistinguishable() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        async fn mint_code(h: &Harness, cookie: &str, challenge: &str, state: &str) -> String {
+            let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+            let redirect = "https://app.noite.now/oauth/callback";
+            let authz = format!(
+                "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+                enc(client_id),
+                enc(redirect),
+                enc("project:read"),
+                enc(state),
+                enc(challenge),
+            );
+            let (status, headers, _) = req(h, "GET", &authz, Some(cookie), None, DASH_ORIGIN).await;
+            if status == StatusCode::FOUND {
+                return query_param(&location(&headers), "code").expect("code");
+            }
+            assert_eq!(status, StatusCode::OK);
+            let (status, headers, _) = req(
+                h,
+                "POST",
+                "/oauth/consent",
+                Some(cookie),
+                Some(&form_body(&[
+                    ("client_id", client_id),
+                    ("redirect_uri", redirect),
+                    ("scope", "project:read"),
+                    ("state", state),
+                    ("code_challenge", challenge),
+                    ("code_challenge_method", "S256"),
+                    ("resource", "noite:instance"),
+                    ("decision", "allow"),
+                ])),
+                ORIGIN,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FOUND);
+            let loc_dbg = location(&headers);
+            eprintln!("LOC: {loc_dbg}");
+            query_param(&loc_dbg, "code").expect("code")
+        }
+        // Unknown code.
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", "oc_doesnotexist000000000000000000000001"),
+                ("redirect_uri", redirect),
+                ("client_id", client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Wrong verifier (fresh code stays single-use afterwards).
+        let code = mint_code(&h, &cookie, &challenge, "s2").await;
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", client_id),
+                (
+                    "code_verifier",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                ),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        // Wrong client id.
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", "https://evil.example"),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Third-party flow with `offline_access`: the token endpoint owes a
+    /// refresh family, rotation hands over, and replaying a rotated token
+    /// burns the family (the successor refuses too).
+    #[tokio::test]
+    async fn third_party_offline_rotation_and_reuse_kill() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        // Register a public client first.
+        let body = serde_json::json!({
+            "redirect_uris": ["https://client.example/callback"],
+            "client_name": "Third",
+        })
+        .to_string();
+        let builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header(header::CONTENT_TYPE, "application/json");
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let client_id = created["client_id"].as_str().expect("id").to_string();
+        let redirect = "https://client.example/callback";
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(&client_id),
+            enc(redirect),
+            enc("project:read offline_access"),
+            enc("s3"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        // Third-party: always the consent page, even with coverage later.
+        let (status, _, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", &client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("scope", "offline_access"),
+                ("state", "s3"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", &client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let first: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let refresh = first["refresh_token"]
+            .as_str()
+            .expect("refresh")
+            .to_string();
+        assert!(refresh.starts_with("rt_"));
+        // Rotate once.
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let second: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let refresh2 = second["refresh_token"]
+            .as_str()
+            .expect("refresh2")
+            .to_string();
+        assert_ne!(refresh, refresh2);
+        // Replay the rotated token: invalid_grant, and the family burns —
+        // even the latest successor refuses.
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh2),
+                ("client_id", &client_id),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        // Revoke the access bearer: it authorizes nothing afterwards.
+        let access = second["access_token"].as_str().expect("access").to_string();
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/revoke",
+            None,
+            Some(&form_body(&[("token", &access)])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let gone = crate::authority::authenticate(&h.state.pool, &access)
+            .await
+            .expect("db");
+        assert!(gone.is_none());
+        // Revoking the unknown is still 200.
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/revoke",
+            None,
+            Some(&form_body(&[(
+                "token",
+                "nt_unknown00000000000000000000001",
+            )])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The fetch surface rides the dashboard-origins CORS posture: an
+    /// allowed dashboard origin gets the echo, any other browser origin is
+    /// refused before the handler runs, and non-browser clients (no
+    /// `Origin`) pass through untouched.
+    #[tokio::test]
+    async fn dashboard_cors_posture() {
+        use tower::ServiceExt as _;
+        let h = Harness::new().await;
+        async fn get(h: &Harness, origin: Option<&str>) -> axum::response::Response {
+            let mut builder = axum::http::Request::builder()
+                .method("GET")
+                .uri("/.well-known/oauth-authorization-server");
+            if let Some(o) = origin {
+                builder = builder.header(header::ORIGIN, o);
+            }
+            h.router
+                .clone()
+                .oneshot(builder.body(axum::body::Body::empty()).expect("req"))
+                .await
+                .expect("res")
+        }
+        // Allowed dashboard origin: metadata answers with the echo.
+        let res = get(&h, Some("https://app.noite.now")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&axum::http::HeaderValue::from_static(
+                "https://app.noite.now"
+            ))
+        );
+        // Foreign browser origin: refused, with no echo.
+        let res = get(&h, Some("https://evil.example")).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&body).contains("origin_not_allowed"));
+        // No Origin at all (curl, CLIs, server-side): untouched.
+        let res = get(&h, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        // The token endpoint enforces the same gate before parsing.
+        let builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/token")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                builder
+                    .body(axum::body::Body::from("grant_type=refresh_token"))
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// No session: `prompt=none` returns `login_required` to the client
+    /// (SPEC-V2 §4.4), an interactive request bounces to the login page
+    /// with `?next=`, and a consent POST is refused outright — never a
+    /// bare 401 on a top-level navigation.
+    #[tokio::test]
+    async fn no_session_recovers_through_redirects() {
+        let h = Harness::new().await;
+        let challenge = challenge_for(VERIFIER);
+        let client_id = oauth::FIRST_PARTY_CLIENT_ID;
+        let redirect = "https://app.noite.now/oauth/callback";
+        let base = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(client_id),
+            enc(redirect),
+            enc("project:read"),
+            enc("s9"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, headers, _) = req(
+            &h,
+            "GET",
+            &format!("{base}&prompt=none"),
+            None,
+            None,
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert!(loc.contains("error=login_required"), "{loc}");
+        assert!(loc.starts_with(redirect), "{loc}");
+        let (status, headers, _) = req(&h, "GET", &base, None, None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert!(loc.starts_with("/auth/signin?next="), "{loc}");
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            None,
+            Some(&form_body(&[
+                ("client_id", client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// An OAuth-minted bearer authorizes the MCP endpoint, and the MCP
+    /// 401 carries the protected-resource discovery challenge: a DCR
+    /// client on a loopback redirect goes authorize → consent → token →
+    /// tools/list end to end.
+    #[tokio::test]
+    async fn oauth_bearer_authorizes_mcp_with_discovery_challenge() {
+        use tower::ServiceExt as _;
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let body = serde_json::json!({
+            "redirect_uris": ["http://localhost:5173/callback"],
+            "client_name": "MCP host",
+        })
+        .to_string();
+        let builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header(header::CONTENT_TYPE, "application/json");
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let client_id = created["client_id"].as_str().expect("id").to_string();
+        let redirect = "http://localhost:5173/callback";
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(&client_id),
+            enc(redirect),
+            enc("project:read"),
+            enc("mcp1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", &client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("state", "mcp1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", &client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let access = tokens["access_token"].as_str().expect("access").to_string();
+        // tools/list with the OAuth bearer: authorized, not a 401/403.
+        let rpc = axum::http::Request::post("/v2/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}
+                })
+                .to_string(),
+            ))
+            .expect("rpc");
+        let res = h.router.clone().oneshot(rpc).await.expect("mcp");
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let listed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(listed.get("result").is_some(), "{listed}");
+        // Without the bearer the same endpoint advertises discovery.
+        let anon = axum::http::Request::post("/v2/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{}"))
+            .expect("rpc");
+        let res = h.router.clone().oneshot(anon).await.expect("mcp");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let challenge = res
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .expect("challenge")
+            .to_str()
+            .expect("ascii");
+        assert!(challenge.contains("resource_metadata="), "{challenge}");
+    }
+
+    /// Unchecking a consent box (or leaving `offline_access` off) keeps
+    /// it out of the code: the page carries no hidden scope copy, so the
+    /// minted token holds exactly the checked boxes.
+    #[tokio::test]
+    async fn consent_narrowing_drops_unchecked_scopes() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let body = serde_json::json!({
+            "redirect_uris": ["http://localhost:9/cb"],
+            "client_name": "Narrow",
+        })
+        .to_string();
+        let builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header(header::CONTENT_TYPE, "application/json");
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let client_id = created["client_id"].as_str().expect("id").to_string();
+        let redirect = "http://localhost:9/cb";
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(&client_id),
+            enc(redirect),
+            enc("project:read project:deploy offline_access"),
+            enc("n1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        // Approve only project:read: deploy unchecked, offline left off.
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", &client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("state", "n1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let loc = location(&headers);
+        assert!(loc.contains("code="), "{loc}");
+        assert!(query_param(&loc, "iss").is_some(), "{loc}");
+        let code = query_param(&loc, "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", &client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let tokens: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(tokens["scope"].as_str(), Some("project:read"));
+        assert!(tokens.get("refresh_token").is_none());
+        // Approving nothing at all is a denial, not an empty grant.
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", &client_id),
+                ("redirect_uri", redirect),
+                ("state", "n1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(location(&headers).contains("error=access_denied"));
+    }
+
+    /// Revoking a refresh token kills the family: the successor exchange
+    /// fails closed with `invalid_grant`, and re-revoking stays 200.
+    #[tokio::test]
+    async fn revoke_refresh_kills_family() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let body = serde_json::json!({
+            "redirect_uris": ["http://localhost:9/cb2"],
+            "client_name": "Revoker",
+        })
+        .to_string();
+        let builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header(header::CONTENT_TYPE, "application/json");
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::from(body)).expect("req"))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let client_id = created["client_id"].as_str().expect("id").to_string();
+        let redirect = "http://localhost:9/cb2";
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256&resource={}",
+            enc(&client_id),
+            enc(redirect),
+            enc("project:read offline_access"),
+            enc("r1"),
+            enc(&challenge),
+            enc("noite:instance"),
+        );
+        let (status, _, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", &client_id),
+                ("redirect_uri", redirect),
+                ("scope", "project:read"),
+                ("scope", "offline_access"),
+                ("state", "r1"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("resource", "noite:instance"),
+                ("decision", "allow"),
+            ])),
+            ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let code = query_param(&location(&headers), "code").expect("code");
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("client_id", &client_id),
+                ("code_verifier", VERIFIER),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let first: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let refresh = first["refresh_token"]
+            .as_str()
+            .expect("refresh")
+            .to_string();
+        // Revoke the refresh token itself (not the access bearer).
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/revoke",
+            None,
+            Some(&form_body(&[("token", &refresh)])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // The family is dead: the revoked token no longer rotates.
+        let (status, _, body) = req(
+            &h,
+            "POST",
+            "/oauth/token",
+            None,
+            Some(&form_body(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            (serde_json::from_slice::<serde_json::Value>(&body).expect("json"))["error"],
+            serde_json::json!("invalid_grant")
+        );
+        // Re-revoking the same token stays 200 (idempotent).
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/revoke",
+            None,
+            Some(&form_body(&[("token", &refresh)])),
+            DASH_ORIGIN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Opaque origins stay refused: a form POST from a document that
+    /// hides its referrer arrives with `Origin: null` (real Chromium
+    /// behavior), and the same-origin gate must not mistake it for the
+    /// API origin. The pages send `Referrer-Policy: same-origin` so real
+    /// browsers carry the real `Origin` instead.
+    #[tokio::test]
+    async fn null_origin_consent_refused() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_admin(&h).await;
+        let (status, _, _) = req(
+            &h,
+            "POST",
+            "/oauth/consent",
+            Some(&cookie),
+            Some(&form_body(&[
+                ("client_id", oauth::FIRST_PARTY_CLIENT_ID),
+                ("redirect_uri", "https://app.noite.now/oauth/callback"),
+                ("scope", "project:read"),
+                ("decision", "allow"),
+            ])),
+            "null",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// A principal with no grants cannot authorize anything, and a bad
+    /// redirect never earns a bounce.
+    #[tokio::test]
+    async fn ungranted_scope_and_bad_redirect_refuse() {
+        let h = Harness::new().await;
+        let (_principal, cookie) = seed_bare(&h).await;
+        let challenge = challenge_for(VERIFIER);
+        let authz = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc("https://app.noite.now/oauth/callback"),
+            enc("project:read"),
+            enc(&challenge),
+        );
+        let (status, headers, _) = req(&h, "GET", &authz, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(location(&headers).contains("error=invalid_scope"));
+        // Bad redirect: plain 400, no Location to an attacker page.
+        let bad = format!(
+            "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256",
+            enc(oauth::FIRST_PARTY_CLIENT_ID),
+            enc("https://evil.example/callback"),
+            enc("project:read"),
+            enc(&challenge),
+        );
+        let (status, headers, _) = req(&h, "GET", &bad, Some(&cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get(header::LOCATION).is_none());
+        // prompt=none without stored consent: consent_required, not a page.
+        // (A fresh admin: grantable passes, but no consent row covers it.)
+        let (_admin2, admin_cookie) = seed_admin(&h).await;
+        let none = format!("{authz}&prompt=none");
+        let (status, headers, _) =
+            req(&h, "GET", &none, Some(&admin_cookie), None, DASH_ORIGIN).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert!(location(&headers).contains("error=consent_required"));
+    }
+}

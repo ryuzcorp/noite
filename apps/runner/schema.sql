@@ -404,6 +404,89 @@ CREATE TABLE IF NOT EXISTS entitlement (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entitlement_principal ON entitlement(principal_id);
+-- OAuth 2.1 authorization server (SPEC-V2 §4.4): dynamically registered
+-- public clients (RFC 7591). Pre-known (app.noite.now) and CIMD clients
+-- need no row — the client_id URL itself is the identity. `redirect_uris`
+-- is the exact-match set enforced at authorize time; `allow_refresh`
+-- gates the offline_access scope (the first-party dashboard never gets
+-- refresh tokens).
+CREATE TABLE IF NOT EXISTS oauth_client (
+  id TEXT PRIMARY KEY NOT NULL,
+  redirect_uris TEXT NOT NULL DEFAULT '[]',
+  name TEXT NOT NULL DEFAULT '',
+  allow_refresh INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+
+-- One-time authorization codes: bound to client + redirect_uri + PKCE
+-- challenge at mint; claimed atomically at redeem (`consumed_at` set by
+-- the single winning UPDATE). 10-minute TTL.
+CREATE TABLE IF NOT EXISTS oauth_code (
+  id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL UNIQUE,
+  client_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  challenge TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  resource_type TEXT NOT NULL DEFAULT 'instance',
+  project_id TEXT,
+  target_id TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_code_principal ON oauth_code(principal_id);
+
+-- Refresh token families (rotation + reuse-kill): one row per family holds
+-- the kill switch (`revoked_at`); each rotation consumes its row and mints
+-- the next in the same family. Any use of a consumed (non-latest) row
+-- revokes the whole family. Tokens bound to client + principal, 30 d
+-- absolute expiry; only digests stored.
+CREATE TABLE IF NOT EXISTS oauth_refresh_family (
+  family_id TEXT PRIMARY KEY NOT NULL,
+  client_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS oauth_refresh (
+  id TEXT PRIMARY KEY NOT NULL,
+  family_id TEXT NOT NULL REFERENCES oauth_refresh_family(family_id) ON DELETE CASCADE,
+  token_digest TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  resource_type TEXT NOT NULL DEFAULT 'instance',
+  project_id TEXT,
+  target_id TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_family ON oauth_refresh(family_id);
+
+-- Consent given per (principal, client): the scope + resource set the
+-- human approved. `prompt=none` re-issues only when the request fits
+-- inside a stored row (scopes subset, same resource).
+CREATE TABLE IF NOT EXISTS oauth_consent (
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  resource_type TEXT NOT NULL DEFAULT 'instance',
+  project_id TEXT,
+  target_id TEXT,
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (principal_id, client_id)
+);
+
+-- CIMD fetch cache (SPEC-V2 §4.4): the fetched document per client_id URL
+-- (`document` NULL = negative cache). SSRF-checked before every fetch;
+-- entries expire after 1 h (negative: 5 min).
+CREATE TABLE IF NOT EXISTS oauth_cimd_cache (
+  client_url TEXT PRIMARY KEY NOT NULL,
+  document TEXT,
+  fetched_at TEXT NOT NULL
+);
+
 
 CREATE INDEX IF NOT EXISTS idx_grant_principal ON grant(principal_id);
 CREATE INDEX IF NOT EXISTS idx_grant_digest ON grant(token_digest);
@@ -572,6 +655,15 @@ CREATE TABLE IF NOT EXISTS passkey_credential (
   last_used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_passkey_principal ON passkey_credential(principal_id);
+-- The `user.id` the registration options call sent for this credential
+-- (challenge bytes for invite redeems, the principal id for enrollments).
+-- A discoverable login echoes it as `userHandle`; the login check binds
+-- the echo to the ceremony that created the credential. Rows predate the
+-- table when absent: the check lets those legacy credentials through.
+CREATE TABLE IF NOT EXISTS passkey_user_handle (
+  cred_id TEXT PRIMARY KEY NOT NULL REFERENCES passkey_credential(cred_id) ON DELETE CASCADE,
+  user_handle BLOB NOT NULL
+);
 -- One row per live WebAuthn ceremony: registration or login options the
 -- server issued and the client has not completed yet. The `challenge` is
 -- the exact base64url string placed in the options; `consumed_at` makes it
