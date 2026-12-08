@@ -49,7 +49,7 @@ On a fresh Ubuntu or Debian server with ports 80 and 443 free:
 curl -fsSL https://noite.now/run.sh | bash -s install
 ```
 
-The installer asks for a base domain (press Enter to use `<server-ip>.sslip.io`, which needs no DNS), installs Docker if missing, generates secrets into `/opt/noite/.env`, and waits until Noite is ready. Re-run it to upgrade. Then open `https://app.<domain>` and register: **the first account becomes the admin**.
+The installer asks for a base domain (press Enter to use `<server-ip>.sslip.io`, which needs no DNS), installs Docker if missing, generates secrets into `/opt/noite/.env`, and waits until Noite is ready. Re-run it to upgrade. Then pair the dashboard at `https://app.noite.now` (point it at `https://api.<domain>`): mint the first operator grant on the server (`noite-runner admin init`) and approve the pairing challenge — Noite has no login page.
 
 ### On your machine
 

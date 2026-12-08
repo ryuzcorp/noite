@@ -23,7 +23,7 @@ From a fresh Ubuntu or Debian server to a live app. You need a server with a pub
     It prints the first operator grant's bearer once — keep it like a password. Noite has no accounts page: this grant is your identity.
   </Step>
   <Step title="Pair the dashboard">
-    Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve the pairing challenge from the server (`noite-runner admin approve create --principal <id> --challenge <challenge>`). The browser exchanges the one-use code for a grant it keeps in memory only. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
+    Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve the pairing challenge from the server — the dashboard shows the exact command to paste (`noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>`). The browser exchanges the one-use code for a grant it keeps in memory only. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
   </Step>
   <Step title="Create an app">
     In the paired dashboard, create an app and give it a slug (e.g. `hello`). Creating the app provisions its `git` remote. Then mint a push grant for it (`admin grant create`) — the grant's bearer is the password for `git push`.

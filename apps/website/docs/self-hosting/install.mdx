@@ -43,9 +43,9 @@ Noite has no login page: the runner trusts only grants it minted. After the inst
    ```bash
    cd /opt/noite && docker compose exec -T noite noite-runner admin init
    ```
-2. Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve its pairing challenge from the server:
+2. Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve its pairing challenge from the server (the dashboard shows the exact command — copy it, with its scopes and `--instance`):
    ```bash
-   cd /opt/noite && docker compose exec -T noite noite-runner admin approve create --principal <id> --challenge <challenge>
+   cd /opt/noite && docker compose exec -T noite noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>
    ```
    The browser exchanges the one-use code for a grant it keeps in memory only (`POST /v2/pairing/token`); reload = re-pair. Narrower grants for apps, CI and agents come from the same socket (`noite-runner admin grant create --principal <id> --scope … [--project <id>]`), and a lost grant is replaced with `noite-runner admin recover`.
 

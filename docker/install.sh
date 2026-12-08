@@ -272,7 +272,7 @@ choose_domain() {
   if [[ -n "${NOITE_DOMAIN:-}" ]]; then
     answer="$NOITE_DOMAIN"
   elif can_ask; then
-    info "Noite serves app.<domain>, api.<domain>, git.<domain> and *.<domain> (one per app)."
+    info "Noite serves api.<domain>, git.<domain> and *.<domain> (one per app)."
     info "Point them at ${ip:-this server}, or press Enter for sslip.io to try it without DNS."
     printf '    Base domain [%s]: ' "$default" >/dev/tty
     read -r answer </dev/tty || true
@@ -291,9 +291,9 @@ choose_domain() {
     *sslip.io | *nip.io) return 0 ;;
   esac
   local resolved
-  resolved=$(timeout 5 getent ahostsv4 "app.$DOMAIN" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
+  resolved=$(timeout 5 getent ahostsv4 "api.$DOMAIN" 2>/dev/null | awk 'NR == 1 { print $1 }') || true
   if [[ -n "$ip" && "$resolved" != "$ip" ]]; then
-    warn "app.$DOMAIN resolves to ${resolved:-nothing}, not $ip; certificates issue once DNS points here"
+    warn "api.$DOMAIN resolves to ${resolved:-nothing}, not $ip; certificates issue once DNS points here"
   fi
 }
 
@@ -570,7 +570,8 @@ first_run_note() {
   printf '%s\n' "On this server, create the first operator grant:"
   printf '%s\n' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin init"
   printf '%s\n' "Then open https://app.noite.now, point it at https://api.$DOMAIN, and approve its pairing"
-  printf '%s' "challenge with: cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin approve create --principal <id> --challenge <challenge>"
+  printf '%s\n' "challenge (the dashboard shows the exact command — copy it, with its scopes and --instance):"
+  printf '%s' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>"
 }
 
 # `run.sh` passes through whatever follows `install` (it consumes --pre

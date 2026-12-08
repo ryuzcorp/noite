@@ -181,6 +181,9 @@ DOMAIN="example.com"
     expect(result.stdout).toContain("https://app.noite.now");
     expect(result.stdout).toContain("https://api.example.com");
     expect(result.stdout).toContain("admin approve create");
+    expect(result.stdout).toContain("--scope project:read");
+    expect(result.stdout).toContain("--instance");
+    expect(result.stdout).toContain("--challenge <challenge>");
   });
 
   test("recovery points at admin recover, not a setup code", () => {

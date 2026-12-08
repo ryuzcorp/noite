@@ -114,6 +114,9 @@ jobs:
           restore-keys: |
             bun-${{ runner.os }}-
           path: ~/.bun/install/cache
+      - name: install root deps
+        timeout-minutes: 5
+        run: sh .github/scripts/bun-install.sh
       # `--base` is empty outside pull requests (merge queue, dispatch,
       # schedule): the script then skips the PR diff and plans the requested
       # suite with no extras.
