@@ -506,7 +506,7 @@ pub fn is_tenant_error(output: &str) -> bool {
 }
 
 /// What one cohosted script's stage did, for the deploy log.
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct CohostOutcome {
     pub script: &'static str,
     pub skipped: bool,
@@ -714,10 +714,8 @@ impl FleetDeployStats {
 /// (each skipped when unchanged), the tenant app last — with no pointer
 /// moved yet. [`activate_staged`] serves exactly this generation; anything
 /// the deploy runs between the two (the staged Void migrations) sees these
-/// versions and nothing else. Cloned for the static→worker divert: the
-/// activate consumes the staged generation, but the post-activation migrate
-/// invokes those same pins.
-#[derive(Debug, Clone)]
+/// staged versions and nothing else.
+#[derive(Debug)]
 pub struct StagedFleet {
     pub cohosted: Vec<CohostOutcome>,
     pub app_attempts: u32,

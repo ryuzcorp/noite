@@ -2834,10 +2834,11 @@ async fn deploy_inner_stages(
     };
     let mut migrated_staged = false;
     let mut migrated_tenant_staged = false;
-    // A diverted static→worker flip holds its route from the canary to the
+    // A diverted flip (static live, or a live worker missing a database the
+    // new generation migrates) holds its route from the canary to the
     // reload: hoisted here because the reload (and its failure path) runs
     // after both branches below join.
-    let mut divert_static = false;
+    let mut diverted = false;
     let mut route_hold: Option<crate::host::edge_table::RouteHold> = None;
     let mut old_pins: Option<(Vec<(String, String)>, String)> = None;
     // Void apps split the ordered deploy around their migrations: every
@@ -2899,21 +2900,24 @@ async fn deploy_inner_stages(
                     .await?;
                     // Staged migrations invoke the new worker on the live
                     // node through `cello invoke` — but only when the serving
-                    // version can run them: the live deployed config must
-                    // name a Worker (`main`) and declare every database
-                    // about to be migrated (a staged invoke against a
-                    // database the live version never bound fails the
-                    // deploy at `migrate` with `D1_ERROR: route RPC
-                    // __D1Database …` — proven live, the database only
-                    // exists once activation provisions it). A worker live
-                    // version binding every migrating database migrates
+                    // worker binds every database about to be migrated (a
+                    // staged invoke against a database the live version never
+                    // bound fails the deploy at `migrate` with `D1_ERROR:
+                    // route RPC __D1Database …` — proven live, the D1 route
+                    // has no store behind it until the new worker runs, and
+                    // only activation provisions the database). A worker
+                    // live version binding every migrating database migrates
                     // here, before activation, so the previous generation
-                    // keeps serving on any failure. A static/asset-only
-                    // live version diverts below: hold its route (503),
-                    // activate, then migrate through the staged pins —
-                    // provisioned now — before the reload republishes the
-                    // route. Anything else refuses rather than serving new
-                    // code on an old schema.
+                    // keeps serving on any failure. A static/asset-only live
+                    // version — or a live worker that never bound a migrating
+                    // database — diverts below: hold its route (503
+                    // Starting), activate, reload onto the new generation,
+                    // then migrate against that reloaded fleet before the
+                    // route publish below. New code never serves on an old
+                    // schema: the old version is replaced by 503s for the
+                    // window, never by the new worker unmigrated. Anything
+                    // else (missing or unparsable live config) refuses
+                    // rather than activating blind.
                     let live_json: Option<&str> = match target.environment() {
                         Some(env) => env.deployed_config.as_deref(),
                         None => app.deployed_config.as_deref(),
@@ -2962,10 +2966,22 @@ async fn deploy_inner_stages(
                             progress
                                 .log(
                                     DeployStatus::Deploying,
-                                    "migrate: the live version is static/asset-only (no worker); holding its route (503) while the new worker activates and migrates before serving traffic\n",
+                                    "migrate: the live version is static/asset-only (no worker); holding its route (503 Starting) while the new worker activates, reloads and migrates before serving traffic\n",
                                 )
                                 .await?;
-                            divert_static = true;
+                            diverted = true;
+                        }
+                        StagedDelivery::DivertUnbound(missing) => {
+                            progress
+                                .log(
+                                    DeployStatus::Deploying,
+                                    &format!(
+                                        "migrate: the live worker never bound {}; holding its route (503 Starting) while the new database is migrated — the app is briefly unavailable during activate→reload→migrate→publish, then serves the migrated generation\n",
+                                        quoted(&missing.iter().map(String::as_str).collect::<Vec<_>>())
+                                    ),
+                                )
+                                .await?;
+                            diverted = true;
                         }
                         StagedDelivery::Refuse(reason) => {
                             anyhow::bail!(
@@ -2997,18 +3013,15 @@ async fn deploy_inner_stages(
             &mut *progress,
         )
         .await?;
-        // A diverted static→worker flip holds its route from here: the hold
+        // A diverted flip holds its route from here: the hold
         // starts after the canary above, so a bad build fails with the
         // route untouched — and the serving pins are captured before the
         // activate moves the pointer, so a post-activate failure can
-        // reactivate them. Until the release after the reload below, the
+        // reactivate them. Until the release after the migrate below, the
         // held target's hosts answer 503 Starting instead of reaching the
         // new worker before its migrations complete.
 
-        // The activate consumes the staged generation, but a diverted flip
-        // migrates through those same pins after it: keep a copy.
-        let divert_staged: Option<void_cohost::StagedFleet> = divert_static.then(|| staged.clone());
-        if divert_static {
+        if diverted {
             let held_target = match target.environment() {
                 Some(env) => crate::host::edge_table::HeldTarget::Env(env.id.clone()),
                 None => crate::host::edge_table::HeldTarget::App(app.id.clone()),
@@ -3017,7 +3030,7 @@ async fn deploy_inner_stages(
             if let Err(e) = crate::host::edge_table::push_routes(pool, cfg).await {
                 drop(route_hold.take());
                 anyhow::bail!(
-                    "migrate: holding the route failed ({e:#}); nothing activated, the static site keeps serving"
+                    "migrate: holding the route failed ({e:#}); nothing activated, the previous version keeps serving"
                 );
             }
             match capture_serving_pins(&cello, &staged.primary).await {
@@ -3025,7 +3038,7 @@ async fn deploy_inner_stages(
                 Err(e) => {
                     release_divert_hold(pool, cfg, &mut route_hold, &mut *progress).await;
                     anyhow::bail!(
-                        "migrate: capturing the serving pins failed ({e:#}); nothing activated, the static site keeps serving"
+                        "migrate: capturing the serving pins failed ({e:#}); nothing activated, the previous version keeps serving"
                     );
                 }
             }
@@ -3039,67 +3052,6 @@ async fn deploy_inner_stages(
                 return Err(e);
             }
         };
-        if divert_static {
-            // The pointer moved above: the staged pins are provisioned now,
-            // so the staged delivery runs against them here — before the
-            // reload and the route publish below, so no traffic reaches the
-            // new worker unmigrated. The claim is the point of no return, as
-            // above: a stop past it is refused. A newer generation cannot
-            // exist here (same-app deploys serialize on the app claim), so a
-            // failure restores the captured pins below.
-            if let Err(e) = claim_migrating_stage(pool, fence, &mut *progress).await {
-                release_divert_hold(pool, cfg, &mut route_hold, &mut *progress).await;
-                return Err(e);
-            }
-            let diverted = divert_staged.expect("a diverted flip keeps its staged generation");
-            let migrate_result = migrate_void_app_staged(
-                MigrateInputs {
-                    pool,
-                    cfg,
-                    app,
-                    target,
-                    src_dir: &src_dir,
-                    deploy_root: &deploy_root,
-                    commit_sha: &commit_sha,
-                    progress: &mut *progress,
-                },
-                &cello,
-                &diverted,
-            )
-            .await;
-            if let Err(e) = migrate_result {
-                let held = route_hold
-                    .as_mut()
-                    .expect("a diverted flip holds its route until the reload");
-                return Err(abort_diverted_deploy(
-                    DivertAbort {
-                        pool,
-                        cfg,
-                        procs,
-                        logs,
-                        app,
-                        target,
-                        cello: &cello,
-                        old_pins: &old_pins,
-                        hold: held,
-                        progress: &mut *progress,
-                    },
-                    e,
-                )
-                .await);
-            }
-            migrated_staged = true;
-            seed_preview_after_migrate(
-                cfg,
-                &cello,
-                &scope_key,
-                &deploy_root,
-                &src_dir,
-                target,
-                &mut *progress,
-            )
-            .await?;
-        }
         (stats, environment)
     } else {
         // Non-Void apps stage the same ordered generation and run the tenant
@@ -3233,10 +3185,12 @@ async fn deploy_inner_stages(
 
     progress.check_cancel()?;
     progress.step = "start";
-    // A diverted flip reloads onto the migrated generation; a failed reload
-    // restores the captured pins (the pointer moved at the activate above),
-    // so the previous version keeps serving instead of stranding the new
-    // code behind the hold. Any other deploy fails open as before.
+    // A diverted flip reloads onto the new generation while the route stays
+    // held; the migrate below runs against that reloaded fleet, and a
+    // failure there restores the captured pins (the pointer moved at the
+    // activate above), so the previous version keeps serving instead of
+    // stranding the new code behind the hold. Any other deploy fails open
+    // as before.
     let reload_outcome: anyhow::Result<()> = async {
         match &environment {
             Some(_) => {
@@ -3263,7 +3217,7 @@ async fn deploy_inner_stages(
     }
     .await;
     if let Err(e) = reload_outcome {
-        if divert_static {
+        if diverted {
             let held = route_hold
                 .as_mut()
                 .expect("a diverted flip holds its route until the reload");
@@ -3286,12 +3240,16 @@ async fn deploy_inner_stages(
         }
         return Err(e);
     }
-    // The fleet runs the migrated generation: release the hold so the
-    // guarded publish below republishes the route. (The guard's drop is the
-    // backstop for any later `?` — the next tick then rebuilds the table
-    // with the route restored.)
-    if let Some(mut held) = route_hold.take() {
-        held.release();
+    // A non-diverted deploy releases here (no hold exists for it): the
+    // guarded publish below republishes the route. A diverted flip keeps
+    // its hold through the migrate below and releases there, so the
+    // publish only ever republishes a migrated generation. (The guard's
+    // drop is the backstop for any later `?` — the next tick then rebuilds
+    // the table with the route restored.)
+    if !diverted {
+        if let Some(mut held) = route_hold.take() {
+            held.release();
+        }
     }
 
     // "Running" (and this row's success) means the fleet answers its
@@ -3340,35 +3298,112 @@ async fn deploy_inner_stages(
         anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
     }
 
-    // D1 migrations for Void apps (SPEC, Deploy pipeline): a redeploy
-    // already ran them against the staged generation above, so only a
-    // first deploy — or a fleet no staged invoke could reach — runs them
-    // here, against the adopted fleet, before the deploy is marked
-    // success. A stop in the window skips them like it skips the gate
-    // (redeploy to run them); anything else failing fails the deploy.
+    // D1 migrations for Void apps (SPEC, Deploy pipeline): a staged-path
+    // redeploy already ran them against the staged generation above, so only
+    // a first deploy — a fleet no staged invoke could reach — or a diverted
+    // flip runs them here, against the adopted fleet, before the deploy is
+    // marked success. A diverted flip holds its route (503) across this, so
+    // public traffic never reaches the new worker unmigrated; a failure
+    // restores the captured pins. A stop in the window skips them like it
+    // skips the gate (redeploy to run them); anything else failing fails
+    // the deploy.
     if void_app && !migrated_staged && !fleet_stopped_early {
-        migrate_void_app(MigrateInputs {
-            pool,
-            cfg,
-            app,
-            target,
-            src_dir: &src_dir,
-            deploy_root: &deploy_root,
-            commit_sha: &commit_sha,
-            progress: &mut *progress,
-        })
-        .await?;
-        seed_preview_after_migrate(
-            cfg,
-            &cello,
-            &scope_key,
-            &deploy_root,
-            &src_dir,
-            target,
-            &mut *progress,
-        )
-        .await?;
+        if diverted {
+            // The first touch creates databases the live version never
+            // bound: a staged invoke cannot migrate them (the D1 route has
+            // no store behind it until the worker runs — proven live, the
+            // post-activate staged-pins invoke fails the same D1_ERROR as
+            // the pre-activation one), so the diverted delivery runs
+            // against the reloaded fleet, like a first deploy. The claim
+            // is the point of no return: a stop past it is refused, like
+            // the staged path. A newer generation cannot exist here
+            // (same-app deploys serialize on the app claim), so a failure
+            // restores the captured pins below.
+            let diverted_migrate: anyhow::Result<()> = async {
+                claim_migrating_stage(pool, fence, &mut *progress).await?;
+                migrate_void_app(MigrateInputs {
+                    pool,
+                    cfg,
+                    app,
+                    target,
+                    src_dir: &src_dir,
+                    deploy_root: &deploy_root,
+                    commit_sha: &commit_sha,
+                    progress: &mut *progress,
+                })
+                .await?;
+                seed_preview_after_migrate(
+                    cfg,
+                    &cello,
+                    &scope_key,
+                    &deploy_root,
+                    &src_dir,
+                    target,
+                    &mut *progress,
+                )
+                .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = diverted_migrate {
+                let held = route_hold
+                    .as_mut()
+                    .expect("a diverted flip holds its route until its migrate completes");
+                return Err(abort_diverted_deploy(
+                    DivertAbort {
+                        pool,
+                        cfg,
+                        procs,
+                        logs,
+                        app,
+                        target,
+                        cello: &cello,
+                        old_pins: &old_pins,
+                        hold: held,
+                        progress: &mut *progress,
+                    },
+                    e,
+                )
+                .await);
+            }
+            // The fleet runs the migrated generation: release the hold so
+            // the guarded publish below republishes the route.
+            if let Some(mut held) = route_hold.take() {
+                held.release();
+            }
+        } else {
+            migrate_void_app(MigrateInputs {
+                pool,
+                cfg,
+                app,
+                target,
+                src_dir: &src_dir,
+                deploy_root: &deploy_root,
+                commit_sha: &commit_sha,
+                progress: &mut *progress,
+            })
+            .await?;
+            seed_preview_after_migrate(
+                cfg,
+                &cello,
+                &scope_key,
+                &deploy_root,
+                &src_dir,
+                target,
+                &mut *progress,
+            )
+            .await?;
+        }
     } else if void_app && !migrated_staged {
+        if diverted {
+            // The fleet vanished mid-deploy (a teardown raced it): nothing
+            // can run the migrations, so unhold and let the publish below
+            // point the route at the new generation like any other deploy
+            // whose fleet stopped early — a redeploy recovers.
+            if let Some(mut held) = route_hold.take() {
+                held.release();
+            }
+        }
         progress
             .log(
                 DeployStatus::Deploying,
@@ -4459,11 +4494,13 @@ fn plan_snapshot_bindings(
     Ok(bindings)
 }
 /// Where a redeploy's D1 migrations run. The staged migrate invokes the new
-/// worker on the live node through `cello invoke`, so the live deployed
-/// config must name a Worker (`main`) and declare every database about to
-/// be migrated — proven live by experiments E1/E2 (both fail the staged
-/// invoke with `D1_ERROR: route RPC __D1Database …` when the database does
-/// not exist yet, which only activation provisions). An empty database list
+/// worker on the live node through `cello invoke`, so the live worker must
+/// declare every database about to be migrated — proven live by experiments
+/// E1/E2 (both fail the staged invoke with `D1_ERROR: route RPC
+/// __D1Database …` when the live version never bound the database: the D1
+/// route has no store behind it until the new worker runs, which only
+/// activation provisions). Either divert holds the route (503 Starting)
+/// across activate→reload→migrate→publish instead. An empty database list
 /// (no D1 declared) always stages: the delivery is a no-op log.
 #[derive(Debug, PartialEq, Eq)]
 enum StagedDelivery {
@@ -4471,27 +4508,33 @@ enum StagedDelivery {
     /// migrates): migrate against the staged generation before activation.
     Staged,
     /// The live version is static/asset-only (no `main`): hold the target's
-    /// route (its hosts answer 503 Starting), activate, then migrate through
-    /// the staged pins — now provisioned — before the reload publishes the
-    /// route again. Public traffic never reaches the new worker unmigrated:
-    /// the old static site is replaced by 503s for the window, never by new
-    /// code on an old schema.
+    /// route (its hosts answer 503 Starting), activate, reload onto the new
+    /// generation, then migrate against that reloaded fleet before the
+    /// route publish. Public traffic never reaches the new worker
+    /// unmigrated: the old static site is replaced by 503s for the window,
+    /// never by new code on an old schema.
     DivertStatic,
-    /// Refuse the deploy with the message: activating would serve new code
-    /// on an old schema (a worker that never bound the database), or the
-    /// live state cannot prove a worker/D1 route at all (missing or
-    /// unparsable config). The previous generation keeps serving.
+    /// The live worker never bound one of the migrating databases: the same
+    /// held-route divert as `DivertStatic` (503 Starting during
+    /// activate→reload→migrate→publish, restore the old pins on failure),
+    /// because the staged invoke has no D1 route for that database. The
+    /// deploy log names the databases and the brief unavailability.
+    DivertUnbound(Vec<String>),
+    /// Refuse the deploy with the message: the live state cannot prove a
+    /// worker/D1 route at all (missing or unparsable config). The previous
+    /// generation keeps serving.
     Refuse(String),
 }
 
 /// Decide where this redeploy's D1 migrations run: `Staged` when the live
-/// worker can run them, `DivertStatic` when the live version is static, or
-/// `Refuse` with an actionable message otherwise. The worker-missing-a-DB
-/// case refuses rather than migrating after activation: the post-activation
-/// window would serve the new worker against the old schema. Remediation for
-/// a refusal names itself: deploy the binding with no pending migrations
-/// first (so the live version binds the database, and a missing live config
-/// is re-recorded), then redeploy with the migrations.
+/// worker can run them, `DivertStatic` when the live version is static,
+/// `DivertUnbound` when the live worker never bound a migrating database, or
+/// `Refuse` with an actionable message otherwise. Both diverts hold the
+/// route (503 Starting) across activate→reload→migrate→publish and restore
+/// pins on failure, so new code never serves on an old schema. Remediation
+/// for a refusal names itself: deploy the binding with no pending migrations
+/// first (so a missing live config is re-recorded), then redeploy with the
+/// migrations.
 fn decide_staged_delivery(
     live_config_json: Option<&str>,
     migrating_dbs: &[String],
@@ -4538,10 +4581,7 @@ fn decide_staged_delivery(
     if missing.is_empty() {
         return StagedDelivery::Staged;
     }
-    StagedDelivery::Refuse(format!(
-        "the live version never bound {}; the staged invoke has no D1 route for it (deploy the binding with no pending migrations first, then redeploy)",
-        quoted(&missing)
-    ))
+    StagedDelivery::DivertUnbound(missing.iter().map(|name| name.to_string()).collect())
 }
 /// The serving generation's pins (`SCRIPT=VERSION` rows `cello versions
 /// --json` marks `current`) plus the script ingress serves (the lease row's
@@ -4833,8 +4873,9 @@ async fn release_divert_hold(
 /// them, so a database the live version never bound does not exist until
 /// the activate below — and the staged invoke has no D1 route for it
 /// (`D1_ERROR: route RPC __D1Database …`), which is why the decision above
-/// diverts (static live) or refuses (worker live) instead of staging.
-/// Upload-sourced trees never carry migration files beside the worker (they
+/// diverts (static live, or a live worker missing the database) instead of
+/// staging. Upload-sourced trees never carry migration files beside the
+/// worker (they
 /// ride inside the bundle the worker itself applies), so the pending-files
 /// plan would stay empty here and never divert: declaration is the signal.
 /// Blocking I/O, off the async workers like the other tree reads in this
@@ -7914,11 +7955,11 @@ mod tests {
         .is_empty());
     }
     /// The staged-delivery decision table: a worker live version binding
-    /// every migrating database stages; a static/asset-only live version
-    /// diverts (hold, activate, migrate through the provisioned staged
-    /// pins); a worker that never bound the database — or a missing or
-    /// unreadable live config — refuses with an actionable message, never a
-    /// post-activation window serving new code on an old schema.
+    /// every migrating database stages; a static/asset-only live version —
+    /// or a live worker that never bound a migrating database — diverts
+    /// (hold the route across activate→reload→migrate→publish, restore the
+    /// old pins on failure); a missing or unreadable live config refuses
+    /// with an actionable message, never a blind activation.
     #[test]
     fn staged_delivery_decides_divert_or_refusal() {
         let dbs = vec!["appdb".to_string()];
@@ -7933,18 +7974,28 @@ mod tests {
             decide_staged_delivery(Some(r#"{"name":"a"}"#), &dbs),
             StagedDelivery::DivertStatic
         );
-        // A worker live version that never bound the database: refuse,
-        // naming the database and the remediation.
-        let StagedDelivery::Refuse(reason) = decide_staged_delivery(
-            Some(
-                r#"{"name":"a","main":"w.js","d1_databases":[{"binding":"DB","database_name":"other"}]}"#,
+        // A worker live version that never bound the database: divert like
+        // the static case, carrying the missing databases for the log line.
+        assert_eq!(
+            decide_staged_delivery(
+                Some(
+                    r#"{"name":"a","main":"w.js","d1_databases":[{"binding":"DB","database_name":"other"}]}"#,
+                ),
+                &dbs
             ),
-            &dbs,
-        ) else {
-            panic!("unbound database must refuse");
-        };
-        assert!(reason.contains("never bound"), "{reason}");
-        assert!(reason.contains("appdb"), "{reason}");
+            StagedDelivery::DivertUnbound(vec!["appdb".to_string()])
+        );
+        // A worker live version binding one of two migrating databases:
+        // divert, carrying only the missing one for the log line.
+        assert_eq!(
+            decide_staged_delivery(
+                Some(
+                    r#"{"name":"a","main":"w.js","d1_databases":[{"binding":"DB","database_name":"appdb"}]}"#,
+                ),
+                &["appdb".to_string(), "newdb".to_string()],
+            ),
+            StagedDelivery::DivertUnbound(vec!["newdb".to_string()])
+        );
         // A worker live version binding the same database: staged runs.
         assert_eq!(
             decide_staged_delivery(
