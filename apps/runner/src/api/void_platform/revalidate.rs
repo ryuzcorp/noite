@@ -14,7 +14,7 @@
 //!
 //! Two phases, never partial: the full key list is read first (bounded — a
 //! cache past the cap fails loudly with nothing deleted), then the matched
-//! keys go out in one `cello kv bulk delete` per chunk. The per-node
+//! keys go out in a single `cello kv bulk delete` call. The per-node
 //! `caches.default` edge entries are out of reach from the runner (Cello
 //! keeps them in memory per node, purgeable only by URL from a worker), so
 //! a purge clears the KV source of truth and the edge follows on its own
@@ -215,26 +215,41 @@ async fn delete_keys(
     result
 }
 
-pub async fn revalidate_handler(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    Path(id): Path<String>,
-    Json(body): Json<RevalidateBody>,
-) -> impl IntoResponse {
-    let app = match app_or_404(&state.pool, &id).await {
-        Ok(app) => app,
-        Err(res) => return res,
-    };
-    // Scope before existence beyond the 404 above: `check` runs on the
-    // resolved row, so a grant for another project learns nothing about
-    // this one's cache (no cross-project oracle).
-    if let Err(res) = check(&access, Scope::ProjectDeploy, &app.id) {
-        return res;
-    }
+/// Refusal audit: denied and failed purges are recorded with the acting
+/// grant, like `void.project.delete`'s refusals.
+async fn audit_revalidate(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project_id: Option<&str>,
+    outcome: &str,
+) {
+    crate::authority::write_audit(
+        pool,
+        &crate::authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "void.revalidate".to_string(),
+            project_id: project_id.map(str::to_string),
+            target_id: None,
+            sha: None,
+            scopes: access.scopes.clone(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    .ok();
+}
+
+/// The purge itself, after auth: `all` wins over paths, two phases, never
+/// partial.
+async fn purge(
+    state: &AppState,
+    access: &Access,
+    app: &crate::models::App,
+    body: RevalidateBody,
+) -> axum::response::Response {
     let namespace = crate::host::void_deploy::ISR_CACHE_NAMESPACE_ID;
     let bucket = app.fleet_bucket.clone();
-
-    // `all: true` wins over paths (the proxy's historical behavior).
     let (prefixes, wanted): (Vec<&str>, Option<std::collections::HashSet<String>>) =
         if body.all == Some(true) {
             (vec![ISR_PREFIX, ISR_REGISTRY_PREFIX], None)
@@ -268,7 +283,7 @@ pub async fn revalidate_handler(
     // Phase one: list everything matched, bounded, before deleting a key.
     let mut matched: Vec<String> = Vec::new();
     for prefix in &prefixes {
-        match list_keys(&state, &app, &bucket, namespace, prefix).await {
+        match list_keys(state, app, &bucket, namespace, prefix).await {
             Ok(keys) => {
                 if let Some(wanted) = &wanted {
                     matched.extend(
@@ -281,10 +296,13 @@ pub async fn revalidate_handler(
             }
             Err(e) => {
                 tracing::error!(error = %e, "void revalidate list failed");
+                // The client gets a fixed message: the failure above
+                // carries the store path, bucket, and command output.
+                audit_revalidate(&state.pool, access, Some(&app.id), "failed").await;
                 return err(
                     StatusCode::BAD_GATEWAY,
                     "purge_failed",
-                    format!("cache purge failed: {e:#}"),
+                    "cache purge failed".to_string(),
                 );
             }
         }
@@ -296,29 +314,11 @@ pub async fn revalidate_handler(
             format!("too many cached keys (over {MAX_PURGE_KEYS}); refusing to half-purge"),
         );
     }
-    match delete_keys(&state, &app, &bucket, namespace, &matched).await {
+    match delete_keys(state, app, &bucket, namespace, &matched).await {
         Ok(()) => {
             let purged = matched.len();
             tracing::info!(project = %app.id, purged, "void revalidate purged ISR keys");
-            crate::authority::write_audit(
-                &state.pool,
-                &crate::authority::AuditEntry {
-                    actor_id: access.principal_id.clone(),
-                    grant_id: access.grant_id.clone(),
-                    action: "void.revalidate".to_string(),
-                    project_id: Some(app.id.clone()),
-                    target_id: Some(if body.all == Some(true) {
-                        "all".to_string()
-                    } else {
-                        "paths".to_string()
-                    }),
-                    sha: None,
-                    scopes: access.scopes.clone(),
-                    outcome: "ok".to_string(),
-                },
-            )
-            .await
-            .ok();
+            audit_revalidate(&state.pool, access, Some(&app.id), "ok").await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": true, "purged": purged })),
@@ -327,13 +327,39 @@ pub async fn revalidate_handler(
         }
         Err(e) => {
             tracing::error!(error = %e, "void revalidate delete failed");
+            audit_revalidate(&state.pool, access, Some(&app.id), "failed").await;
             err(
                 StatusCode::BAD_GATEWAY,
                 "purge_failed",
-                format!("cache purge failed: {e:#}"),
+                "cache purge failed".to_string(),
             )
         }
     }
+}
+
+pub async fn revalidate_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+    Json(body): Json<RevalidateBody>,
+) -> impl IntoResponse {
+    // Scope before existence: the row lookup runs first (the CLI addresses
+    // projects by row id, with slug aliases), but a grant that cannot
+    // deploy the resolved project reads the same 404 as a missing id —
+    // never a 403 that would confirm the id exists.
+    let app = match app_or_404(&state.pool, &id).await {
+        Ok(app) => app,
+        Err(res) => return res,
+    };
+    if check(&access, Scope::ProjectDeploy, &app.id).is_err() {
+        audit_revalidate(&state.pool, &access, Some(&app.id), "refused").await;
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "project not found".to_string(),
+        );
+    }
+    purge(&state, &access, &app, body).await
 }
 
 #[cfg(test)]
@@ -380,12 +406,278 @@ mod tests {
     #[test]
     fn registry_keys_purge_under_all_but_never_paths() {
         // `all` purges by prefix (registry included); paths only match
-        // versioned page keys, so a registry key never counts as a page.
-        assert!("void-isr-hosts/example.com"
-            .strip_prefix(ISR_PREFIX)
-            .is_none());
-        assert!("void-isr-hosts/example.com"
-            .strip_prefix(ISR_REGISTRY_PREFIX)
-            .is_some());
+        // versioned page keys through the matcher itself, so a registry
+        // key never counts as a page — asserted through the real matcher,
+        // not just prefix constants.
+        for wanted in [
+            std::collections::HashSet::from(["about".to_string()]),
+            std::collections::HashSet::from([
+                "void-isr-hosts".to_string(),
+                "example.com".to_string(),
+            ]),
+            std::collections::HashSet::from(["__index__".to_string()]),
+        ] {
+            assert!(!isr_key_matches_paths(
+                "void-isr-hosts/example.com",
+                &wanted
+            ));
+            assert!(!isr_key_matches_paths(
+                "void-isr-hosts/example.com#rw=0123456789abcdef",
+                &wanted
+            ));
+        }
+        // And a versioned page key does match its own path (the matcher
+        // is not just refusing everything).
+        let wanted: std::collections::HashSet<String> = ["about".to_string()].into_iter().collect();
+        assert!(isr_key_matches_paths(
+            "__void_direct__/isr/v3/d1/example.com/about",
+            &wanted
+        ));
+    }
+
+    fn now_iso() -> String {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    async fn void_test_state() -> AppState {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
+            .execute(&pool)
+            .await
+            .expect("base schema");
+        super::super::schema::apply_schema(&pool)
+            .await
+            .expect("void schema");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = std::env::temp_dir()
+            .join(format!("void-revalidate-test-{}", crate::models::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        let (tip_tx, _tip_rx) = crate::host::tips::channel();
+        let (log_notify, _log_rx) = tokio::sync::watch::channel(0u64);
+        AppState {
+            pool,
+            config: std::sync::Arc::new(cfg),
+            procs: crate::host::supervisor::new_procs(),
+            logs: crate::host::logs::new_state(),
+            deploying: crate::host::deploy::new_deploying(),
+            log_notify,
+            wal: crate::host::git_store::build_wal(&crate::config::config_for_tests()),
+            tip_tx,
+            ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            isolation: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::host::isolation::IsolationStatus::default(),
+            )),
+            state_sync: crate::host::state::StateSync::new(),
+            dns: std::sync::Arc::new(crate::dns::FakeResolver::default()),
+            bucket_ok: std::sync::Arc::new(tokio::sync::RwLock::new((
+                true,
+                String::new(),
+                std::time::Instant::now(),
+            ))),
+            started_at: chrono::Utc::now(),
+            source_maps: Default::default(),
+        }
+    }
+
+    async fn insert_app(state: &AppState, id: &str, slug: &str) {
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(slug)
+        .bind(slug)
+        .bind("g")
+        .bind(format!("bucket-{id}"))
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+    }
+
+    async fn mint(
+        state: &AppState,
+        principal: &str,
+        scopes: Vec<Scope>,
+        resource: crate::authority::Resource,
+    ) -> String {
+        sqlx::query("INSERT OR IGNORE INTO principal (id, created_at) VALUES (?, ?)")
+            .bind(principal)
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (_, bearer) = crate::authority::create_grant(
+            &state.pool,
+            &crate::authority::NewGrant {
+                principal_id: principal.to_string(),
+                label: "test".to_string(),
+                scopes,
+                resource,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        bearer
+    }
+
+    fn router_app(state: &AppState) -> axum::Router {
+        super::super::public_router()
+            .merge(super::super::router(state))
+            .with_state(state.clone())
+    }
+
+    async fn post_revalidate(
+        app: axum::Router,
+        id: &str,
+        token: &str,
+        ip: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/projects/{id}/revalidate"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-noite-client-ip", ip)
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let res = app.oneshot(req).await.expect("oneshot");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn refused_count(state: &AppState) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'void.revalidate' AND outcome = 'refused'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("audit count")
+    }
+
+    /// Scope before existence, through the real middleware: a read-only
+    /// grant, a grant for another project, and a missing id all read as
+    /// the same 404 — never a 403 that confirms the id exists. Both
+    /// denials are audited.
+    #[tokio::test]
+    async fn scope_failures_read_as_not_found_without_oracle() {
+        let state = void_test_state().await;
+        insert_app(&state, "app_1", "void-one").await;
+        insert_app(&state, "app_2", "void-two").await;
+        use crate::authority::Resource;
+        let read_only = mint(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let foreign = mint(
+            &state,
+            "other",
+            vec![Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_2".to_string(),
+            },
+        )
+        .await;
+        let missing = mint(
+            &state,
+            "ghost",
+            vec![Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_nope".to_string(),
+            },
+        )
+        .await;
+        let body = serde_json::json!({"all": true});
+        let (s1, b1) = post_revalidate(
+            router_app(&state),
+            "app_1",
+            &read_only,
+            "10.9.0.1",
+            body.clone(),
+        )
+        .await;
+        let (s2, b2) = post_revalidate(
+            router_app(&state),
+            "app_1",
+            &foreign,
+            "10.9.0.2",
+            body.clone(),
+        )
+        .await;
+        let (s3, b3) = post_revalidate(
+            router_app(&state),
+            "app_nope",
+            &missing,
+            "10.9.0.3",
+            body.clone(),
+        )
+        .await;
+        for (status, body) in [(s1, &b1), (s2, &b2), (s3, &b3)] {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(
+                body.get("error"),
+                Some(&serde_json::Value::from("not_found")),
+                "{body}"
+            );
+        }
+        assert_eq!(refused_count(&state).await, 2, "both denials audited");
+    }
+
+    /// `paths` over the limit is a 400 on the caller's own project.
+    #[tokio::test]
+    async fn paths_over_limit_rejected() {
+        let state = void_test_state().await;
+        insert_app(&state, "app_1", "void-one").await;
+        use crate::authority::Resource;
+        let token = mint(
+            &state,
+            "deployer",
+            vec![Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let paths: Vec<serde_json::Value> = (0..MAX_PATHS + 1)
+            .map(|i| serde_json::Value::from(format!("/p{i}")))
+            .collect();
+        let (status, body) = post_revalidate(
+            router_app(&state),
+            "app_1",
+            &token,
+            "10.9.0.4",
+            serde_json::json!({"paths": paths}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default()
+                .contains("exceeds"),
+            "{body}"
+        );
     }
 }
