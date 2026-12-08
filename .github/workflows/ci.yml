@@ -561,7 +561,9 @@ jobs:
   # secrets, and only main ships.
   dashboard-deploy:
     needs: [changes, ci-ok]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' && needs.changes.outputs.dashboard == 'true'
+    # `!cancelled()` replaces the implicit success(): docs-only pushes skip e2e
+    # upstream of ci-ok, and a skipped ancestor would otherwise skip this job.
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' && needs.changes.outputs.dashboard == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Deploys queue in push order; a running deploy is never cancelled.
