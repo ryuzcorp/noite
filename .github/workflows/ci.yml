@@ -280,6 +280,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       schema: ${{ steps.filter.outputs.schema }}
       voidcompat: ${{ steps.filter.outputs.voidcompat }}
+      dashboard: ${{ steps.filter.outputs.dashboard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -317,6 +318,9 @@ jobs:
             voidcompat:
               - 'apps/runner/src/api/void_platform/**'
               - 'docker/void-conformance.sh'
+            # The dogfooded dashboard (dashboard-deploy below).
+            dashboard:
+              - 'apps/dashboard/**'
 
   # Fast on code pull requests and code pushes to main, release on the `e2e`
   # label or by hand from the Actions tab, always release on merge_group.
@@ -586,3 +590,45 @@ jobs:
             exit 1
           fi
           echo "ci-ok: every needed job met its requirement."
+
+  # Dogfood: https://app.noite.now is apps/dashboard running on Noite prod as
+  # the upload project `app`. A green push to main that touches the
+  # dashboard redeploys it with the stock void CLI the app pins, using a
+  # project grant (project:read + project:deploy on `app` only, CI
+  # principal `github-actions-dashboard`). Never on PRs: forks get no
+  # secrets, and only main ships.
+  dashboard-deploy:
+    needs: [changes, ci-ok]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' && needs.changes.outputs.dashboard == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Deploys queue in push order; a running deploy is never cancelled.
+    concurrency:
+      group: dashboard-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        timeout-minutes: 3
+      - name: cache bun packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: bun-dashboard-${{ runner.os }}-${{ hashFiles('apps/dashboard/bun.lock') }}
+          restore-keys: |
+            bun-dashboard-${{ runner.os }}-
+          path: ~/.bun/install/cache
+      - name: install dashboard deps
+        timeout-minutes: 5
+        run: sh .github/scripts/bun-install.sh --cwd apps/dashboard
+      - name: deploy to app.noite.now
+        working-directory: apps/dashboard
+        env:
+          VOID_API_URL: https://api.noite.now
+          VOID_TOKEN: ${{ secrets.NOITE_DASHBOARD_VOID_TOKEN }}
+        run: |
+          ./node_modules/.bin/void connect --no-login "$VOID_API_URL" </dev/null
+          ./node_modules/.bin/void deploy --platform void --project app </dev/null
+      - name: smoke
+        run: curl -fsS -o /dev/null -w 'app.noite.now %{http_code}\n' https://app.noite.now/
