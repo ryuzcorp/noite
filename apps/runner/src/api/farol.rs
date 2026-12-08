@@ -212,6 +212,7 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(farol_streams::StreamsApi::openapi());
     api.merge(farol_workflows::WorkflowsApi::openapi());
     api.merge(farol_data::DataApi::openapi());
+    api.merge(super::farol_auth::AuthApi::openapi());
     api.components
         .get_or_insert_with(Default::default)
         .add_security_scheme(
@@ -240,6 +241,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_workflows::router())
         .merge(farol_data::router())
         .merge(farol_pairing::authenticated_router())
+        .merge(super::farol_auth::authenticated_router())
         .route("/v2/mcp", post(farol_mcp::handle))
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
         .merge(farol_pairing::router())

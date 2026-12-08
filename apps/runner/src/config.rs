@@ -1536,6 +1536,10 @@ pub struct Config {
     /// grace (their SHA is historical and the bundle can never land). Zero
     /// closes on the first tick past queueing.
     pub missing_bundle_grace_s: u64,
+    /// Per-key per-minute budget on `/auth/*` ceremony endpoints
+    /// (`NOITE_AUTH_RATE_PER_MIN`, 60): per-IP on options endpoints, per-IP
+    /// plus per-principal on complete endpoints.
+    pub auth_rate_per_min: u32,
     /// Malformed numeric env values seen by `from_env` (var, value and
     /// expected form per entry). `validate` refuses the boot with all of
     /// them at once; empty for configs built any other way.
@@ -1976,6 +1980,12 @@ impl Config {
                 "a non-negative integer",
                 &mut env_problems,
             ),
+            auth_rate_per_min: env_num(
+                "NOITE_AUTH_RATE_PER_MIN",
+                60,
+                "a positive integer",
+                &mut env_problems,
+            ),
             env_problems,
         };
         cfg.validate()?;
@@ -2073,6 +2083,9 @@ impl Config {
         }
         if self.otel_flush_ms < 1000 {
             problems.push("RUNNER_OTEL_FLUSH_MS must be >= 1000".into());
+        }
+        if self.auth_rate_per_min == 0 {
+            problems.push("NOITE_AUTH_RATE_PER_MIN must be >= 1".into());
         }
         // Farol project sandboxes (SPEC-V2 §8.2): the bounds are checked
         // even when disabled (a typo'd ceiling must fail loudly, never arm
@@ -2456,6 +2469,7 @@ pub(crate) fn config_for_tests() -> Config {
         deploy_probe_path: "/".into(),
         deploy_probe_timeout_s: 30,
         missing_bundle_grace_s: 900,
+        auth_rate_per_min: 10_000,
         env_problems: Vec::new(),
     }
 }

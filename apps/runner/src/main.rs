@@ -362,9 +362,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let admin_snapshot = state_sync.clone();
-    let admin = authority::launch_admin_socket(pool.clone(), &admin_dir, move || {
-        admin_snapshot.mark_dirty();
-    })?;
+    let admin_origin = config.public_api_origin();
+    let admin =
+        authority::launch_admin_socket(pool.clone(), &admin_dir, admin_origin, move || {
+            admin_snapshot.mark_dirty();
+        })?;
     // A dev install that changed its base domain (localhost → noite.localhost)
     // keeps links coherent: the stored subdomain is derived from the slug.
     match db::rebind_local_subdomains(&pool, &config.base_domain).await {

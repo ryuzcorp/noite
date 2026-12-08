@@ -24,13 +24,24 @@ use crate::models::now_iso;
 /// What [`create_approval`] reserves: the grant the code will mint on
 /// redemption. Browser approvals are operator-scoped by construction: the
 /// principal must be an `operator` (CI/agent keys can never sponsor a
-/// browser grant). `ttl_secs` bounds the code's lifetime.
+/// browser grant). `ttl_secs` bounds the code's lifetime (capped at 10 min);
+/// `grant_ttl_secs` bounds the minted grant's lifetime (SPEC-V2 §4.4: 24 h
+/// by default — the grant itself expires, not just the code).
 pub struct NewApproval {
     pub principal_id: String,
     pub scopes: Vec<Scope>,
     pub resource: Resource,
     pub ttl_secs: i64,
+    pub grant_ttl_secs: i64,
 }
+
+/// Default lifetime of a grant minted from a host approval (SPEC-V2 §4.4):
+/// 24 h. Pre-existing grants without an expiry keep working.
+pub const DEFAULT_PAIRING_GRANT_TTL_SECS: i64 = 86_400;
+
+/// The longest a pairing code stays redeemable: relayed out of band within
+/// seconds, a code older than 10 min is stale no matter the grant TTL.
+pub const MAX_APPROVAL_CODE_TTL_SECS: i64 = 600;
 
 /// Why issuance refused to reserve.
 #[derive(Debug, thiserror::Error)]
@@ -123,6 +134,14 @@ pub(crate) async fn create_approval_in(
     approval_principal_ok(&mut *conn, &approval.principal_id).await?;
     let code = mint_code();
     insert_approval(&mut *conn, approval, code_challenge, &code).await?;
+    sqlx::query(
+        "INSERT INTO approval_grant_ttl (code_digest, grant_ttl_secs, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(bearer_digest(&code))
+    .bind(approval.grant_ttl_secs)
+    .bind(now_iso())
+    .execute(&mut *conn)
+    .await?;
     Ok(code)
 }
 
@@ -152,8 +171,9 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
     let now = now_iso();
-    let expires = (Utc::now() + chrono::Duration::seconds(approval.ttl_secs))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires = (Utc::now()
+        + chrono::Duration::seconds(approval.ttl_secs.min(MAX_APPROVAL_CODE_TTL_SECS)))
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (resource_type, project_id, target_id) = approval.resource.parts();
     sqlx::query(
         "INSERT INTO approval (code_digest, code_challenge, principal_id, scopes, resource_type, \
@@ -300,6 +320,19 @@ pub async fn consume_approval(
             _ => ConsumeError::Expired,
         });
     }
+    let grant_ttl: Option<i64> =
+        sqlx::query_scalar("SELECT grant_ttl_secs FROM approval_grant_ttl WHERE code_digest = ?")
+            .bind(&digest)
+            .fetch_optional(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM approval_grant_ttl WHERE code_digest = ?")
+        .bind(&digest)
+        .execute(&mut *tx)
+        .await?;
+    // A missing row is a pre-feature approval: 24 h, like every new one.
+    let grant_ttl = grant_ttl.unwrap_or(DEFAULT_PAIRING_GRANT_TTL_SECS).max(1);
+    let grant_expires_at = (Utc::now() + chrono::Duration::seconds(grant_ttl))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (meta, bearer) = create_grant(
         &mut *tx,
         &NewGrant {
@@ -307,7 +340,7 @@ pub async fn consume_approval(
             label: String::new(),
             scopes: super::parse_scopes(&validated.scopes_json),
             resource: validated.resource,
-            expires_at: None,
+            expires_at: Some(grant_expires_at),
         },
     )
     .await?;
@@ -530,6 +563,7 @@ mod tests {
                 project_id: "proj-a".to_string(),
             },
             ttl_secs: 600,
+            grant_ttl_secs: DEFAULT_PAIRING_GRANT_TTL_SECS,
         }
     }
 

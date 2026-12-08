@@ -149,7 +149,6 @@ jobs:
         run: |
           rm -f /tmp/schema.db
           sqlite3 /tmp/schema.db < apps/runner/schema.sql
-          sqlite3 /tmp/schema.db < apps/runner/schema.sql
           sqlite3 /tmp/schema.db "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name" > /tmp/tables.txt
           diff /tmp/tables.txt - <<'EOF'
           app
@@ -162,14 +161,19 @@ jobs:
           app_purge
           app_user_prop
           approval
+          approval_grant_ttl
           audit_log
+          auth_session
+          auth_token
           deploy
           deployment_idempotency
+          entitlement
           environment
           environment_env
           fleet_operator_token
           grant
           instance_setting
+          passkey_credential
           principal
           scoped_credential
           telemetry_replay
@@ -179,6 +183,7 @@ jobs:
           void_login
           void_project
           void_upload
+          webauthn_challenge
           EOF
 
   # packages/cli ships to npm but no other lane builds it: guard the bundle,

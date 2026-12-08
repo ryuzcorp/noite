@@ -20,7 +20,7 @@
 //! in-flight cancel all refuse loudly or stay unwired; the deploy log says
 //! which.
 
-mod auth;
+pub(crate) mod auth;
 mod deploy;
 mod discovery;
 pub(crate) mod drive;

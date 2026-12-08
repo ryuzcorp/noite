@@ -16,6 +16,7 @@ pub mod environments;
 pub mod errors;
 pub mod events;
 pub(crate) mod farol;
+pub(crate) mod farol_auth;
 mod farol_data;
 pub(crate) mod farol_ingest;
 mod farol_mcp;

@@ -13,6 +13,22 @@
         ],
         "type": "object"
       },
+      "AuthError": {
+        "description": "Fixed-shape error body: machine word plus a generic description. Secrets\nnever appear here (or in the logs below: see `deny`).",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_description": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "error_description"
+        ],
+        "type": "object"
+      },
       "CancelView": {
         "description": "One cancelled run.",
         "properties": {
@@ -785,6 +801,128 @@
         },
         "required": [
           "port"
+        ],
+        "type": "object"
+      },
+      "InviteRequest": {
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InviteResource"
+              }
+            ]
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ttl_secs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "InviteResource": {
+        "description": "The grant an invite mints on redemption.",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "InviteResponse": {
+        "properties": {
+          "expires_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "invite_path": {
+            "type": "string"
+          },
+          "invite_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "invite_path",
+          "invite_url",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "InviteSummary": {
+        "properties": {
+          "consumed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "resource": {},
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "scopes",
+          "resource",
+          "created_at",
+          "expires_at"
         ],
         "type": "object"
       },
@@ -1645,6 +1783,17 @@
         "required": [
           "revoked",
           "grant_id"
+        ],
+        "type": "object"
+      },
+      "RevokedResponse": {
+        "properties": {
+          "revoked": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revoked"
         ],
         "type": "object"
       },
@@ -2820,6 +2969,210 @@
           }
         ],
         "summary": "Project event feed as server-sent events (`project:read` on the project).\nThe `projectId` selector is required: there is no instance-wide feed.\nBrowsers use `fetch`, not `EventSource`: the grant travels in the\n`Authorization` header and is rechecked on every frame.",
+        "tags": []
+      }
+    },
+    "/v2/invites": {
+      "get": {
+        "operationId": "list_invites",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/InviteSummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Invite history, newest first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`GET /v2/invites`: every invite this runner minted, newest first — digests\nand token values never leave the database.",
+        "tags": []
+      },
+      "post": {
+        "operationId": "create_invite",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteResponse"
+                }
+              }
+            },
+            "description": "Invite minted; token shown once"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Malformed scopes, resource, or TTL"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin or the invite exceeds their grant"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`POST /v2/invites`: mint an operator invite (`instance:admin` only). The\ninvite grants exactly the stored scopes/resource — never more than the\ninviting admin holds (enforced per scope below; an `instance:admin`\ntrivially holds everything, which is why only it may invite).",
+        "tags": []
+      }
+    },
+    "/v2/invites/{id}": {
+      "delete": {
+        "operationId": "revoke_invite",
+        "parameters": [
+          {
+            "description": "Invite id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokedResponse"
+                }
+              }
+            },
+            "description": "Invite revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "No live grant"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Caller is not an instance admin"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Unknown invite"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthError"
+                }
+              }
+            },
+            "description": "Runner authority unavailable"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "`DELETE /v2/invites/{id}`: kill an invite before it is redeemed. The\nconsumed marker doubles as the revocation marker: a redeemed invite is\nalready dead, so revoking one reads as done.",
         "tags": []
       }
     },

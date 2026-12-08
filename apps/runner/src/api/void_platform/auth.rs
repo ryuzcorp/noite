@@ -126,7 +126,7 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<String> {
 /// peer, not a client — so they must not share one bucket. Documentation
 /// and other reserved ranges still key normally: they are syntactically
 /// remote, and tests use them as visitor stand-ins.
-fn is_visitor_ip(raw: &str) -> bool {
+pub(crate) fn is_visitor_ip(raw: &str) -> bool {
     let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
         return false;
     };
@@ -1982,6 +1982,7 @@ mod tests {
                 scopes: HUMAN_SCOPES.to_vec(),
                 resource: Resource::Instance,
                 ttl_secs: 600,
+                grant_ttl_secs: crate::authority::approve::DEFAULT_PAIRING_GRANT_TTL_SECS,
             },
             &challenge,
         )
@@ -2051,6 +2052,7 @@ mod tests {
                     project_id: "app_1".to_string(),
                 },
                 ttl_secs: 600,
+                grant_ttl_secs: crate::authority::approve::DEFAULT_PAIRING_GRANT_TTL_SECS,
             },
             &challenge,
         )

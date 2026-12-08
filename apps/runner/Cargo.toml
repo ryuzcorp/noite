@@ -27,6 +27,12 @@ reqwest = { version = "0.13", default-features = false, features = [
   "stream",
 ] }
 ring = "0.17"
+# ES256 (P-256) verification only: ring's P-256 *verify* path is empirically
+# broken on Strix Halo (zen5) hardware — it rejects ring's own signatures
+# (cross-checked with node/openssl), while Ed25519/RSA verify fine. `p256`
+# is pure Rust (no asm dispatch), small, and already used for COSE keys; ring
+# keeps Ed25519 and RS256, both proven good on this machine.
+p256 = { version = "0.13", features = ["ecdsa"] }
 hmac = "0.13"
 anyhow = "1"
 libc = "0.2"

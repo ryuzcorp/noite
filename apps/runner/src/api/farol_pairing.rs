@@ -455,6 +455,7 @@ mod tests {
                 scopes,
                 resource,
                 ttl_secs: 600,
+                grant_ttl_secs: crate::authority::approve::DEFAULT_PAIRING_GRANT_TTL_SECS,
             },
             &challenge,
         )

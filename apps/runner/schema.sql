@@ -384,6 +384,27 @@ CREATE TABLE IF NOT EXISTS grant (
   created_at TEXT NOT NULL
 );
 
+-- Entitlements (SPEC-V2 §4.4 review): what a principal *holds*, with no
+-- bearer attached. Bearer rows in `grant` are capabilities (whoever holds
+-- the token may call); entitlement rows are the principal's standing
+-- (minted at `admin init`, invite redeem, OAuth consent) and never
+-- authenticate on their own. `recover --revoke-others`, last-passkey
+-- removal, and principal disable revoke every live *bearer* in the same
+-- transaction; entitlements stay, so the recovered human keeps working.
+CREATE TABLE IF NOT EXISTS entitlement (
+  id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  scopes TEXT NOT NULL,
+  resource_type TEXT NOT NULL CHECK (resource_type IN ('instance', 'project', 'target')),
+  project_id TEXT,
+  target_id TEXT,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_entitlement_principal ON entitlement(principal_id);
+
 CREATE INDEX IF NOT EXISTS idx_grant_principal ON grant(principal_id);
 CREATE INDEX IF NOT EXISTS idx_grant_digest ON grant(token_digest);
 
@@ -427,6 +448,16 @@ CREATE TABLE IF NOT EXISTS approval (
   target_id TEXT,
   expires_at TEXT NOT NULL,
   consumed_at TEXT,
+  created_at TEXT NOT NULL
+);
+-- The grant lifetime an approval code mints on redemption (SPEC-V2 §4.4):
+-- a companion row, never an ALTER of `approval`, so installs that predate
+-- it keep working (a missing row reads as the 24 h default). Deleted when
+-- its code is redeemed; orphan rows from crashed redemptions expire with
+-- their code and are never read again.
+CREATE TABLE IF NOT EXISTS approval_grant_ttl (
+  code_digest TEXT PRIMARY KEY NOT NULL REFERENCES approval(code_digest) ON DELETE CASCADE,
+  grant_ttl_secs INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
 
@@ -517,3 +548,85 @@ CREATE TABLE IF NOT EXISTS deployment_idempotency (
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_id, idem_key)
 );
+
+-- Human authentication (SPEC-V2 §4.4): runner-hosted passkeys, runner
+-- sessions, and enrollment/recovery/invite tokens. Owned by
+-- `authority::{passkey,session,webauthn}`. Like every table here: complete
+-- shape, idempotent CREATEs only, no ALTERs or DROPs.
+-- One row per enrolled passkey, keyed by its credential id (base64url,
+-- globally unique across principals — the PRIMARY KEY enforces it). The
+-- public key stays in COSE bytes (`cose_key`) with its algorithm (`alg`:
+-- -7 ES256, -8 EdDSA, -257 RS256); `sign_count` is the last verified
+-- counter. Secrets never land here: digests of session/token bearers live
+-- in their own tables below.
+CREATE TABLE IF NOT EXISTS passkey_credential (
+  cred_id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  alg INTEGER NOT NULL,
+  cose_key BLOB NOT NULL,
+  sign_count INTEGER NOT NULL DEFAULT 0,
+  transports TEXT NOT NULL DEFAULT '[]',
+  aaguid TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  last_used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_passkey_principal ON passkey_credential(principal_id);
+-- One row per live WebAuthn ceremony: registration or login options the
+-- server issued and the client has not completed yet. The `challenge` is
+-- the exact base64url string placed in the options; `consumed_at` makes it
+-- single use; `expires_at` bounds it to 5 minutes. `principal_id` names the
+-- enrolling principal for registration (NULL for username-less login);
+-- `token_digest` binds a registration ceremony to the enrollment/recovery/
+-- invite token it was issued under.
+CREATE TABLE IF NOT EXISTS webauthn_challenge (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('register', 'login')),
+  principal_id TEXT REFERENCES principal(id) ON DELETE CASCADE,
+  token_digest TEXT,
+  challenge TEXT NOT NULL,
+  rp_id TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+-- One row per live runner session (SPEC-V2 §4.4): the cookie
+-- `__Host-noite_session` carries the bearer, only its SHA-256 digest is
+-- stored. A session authorizes the runner's own `/auth` (and later
+-- `/oauth`) endpoints only — never `/v2` API calls. `last_seen_at` drives
+-- the 12 h idle expiry, `created_at` the 7 d absolute expiry.
+-- `revoked_at` is the synchronous kill on logout, passkey removal,
+-- principal disable, or admin revocation.
+CREATE TABLE IF NOT EXISTS auth_session (
+  id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  token_digest TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_auth_session_principal ON auth_session(principal_id);
+CREATE INDEX IF NOT EXISTS idx_auth_session_digest ON auth_session(token_digest);
+-- Fragment-borne one-time tokens (SPEC-V2 §4.4): enrollment (30 min),
+-- recovery (30 min), and operator invites (7 d). The token travels in the
+-- URL fragment, so it never reaches the server in a Referer or log; only
+-- its SHA-256 digest is stored. `consumed_at` makes redemption atomic and
+-- single use. Invites carry the exact grant to mint (`scopes`,
+-- `resource_type`, `project_id`, `target_id`); redeeming one creates an
+-- operator principal with exactly that grant set.
+CREATE TABLE IF NOT EXISTS auth_token (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK (kind IN ('enroll', 'recover', 'invite')),
+  principal_id TEXT REFERENCES principal(id) ON DELETE CASCADE,
+  scopes TEXT NOT NULL DEFAULT '[]',
+  resource_type TEXT CHECK (resource_type IN ('instance', 'project', 'target')),
+  project_id TEXT,
+  target_id TEXT,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_auth_token_principal ON auth_token(principal_id);

@@ -20,7 +20,7 @@ From a fresh Ubuntu or Debian server to a live app. You need a server with a pub
     ```bash
     cd /opt/noite && docker compose exec -T noite noite-runner admin init
     ```
-    It prints the first operator grant's bearer once — keep it like a password. Noite has no accounts page: this grant is your identity.
+    It prints the first operator grant's bearer once — keep it like a password — plus an enrollment link (`/auth/enroll#…`) for the operator's passkey. Open the link in your browser, create the passkey, and you sign in with it from then on; the bearer stays as the headless fallback. Noite has no accounts page: this grant is your identity.
   </Step>
   <Step title="Pair the dashboard">
     Open `https://app.noite.now`, point it at `https://api.<domain>`, and approve the pairing challenge from the server — the dashboard shows the exact command to paste (`noite-runner admin approve create --principal <id> --scope project:read --scope project:deploy --instance --challenge <challenge>`). The browser exchanges the one-use code for a grant it keeps in memory only. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).

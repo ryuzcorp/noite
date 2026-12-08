@@ -274,5 +274,18 @@ pub fn router_with_github(
         // posture as the ingest routes above.
         .merge(api::github_webhook::router(webhook_secret, reconcile_waker))
         .merge(crate::host::preview_auth::router())
+        // Human authentication (SPEC-V2 §4.4): runner-rendered pages plus
+        // the passkey ceremony endpoints. Same-origin by construction (the
+        // pages and their `fetch` calls share the API origin), so they mount
+        // outside the bearer/grant middlewares and the dashboard CORS
+        // layers — the module enforces sessions, tokens, and same-origin.
+        .merge(
+            api::farol_auth::public_router(api::farol_auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
+        )
+        .merge(
+            api::farol_auth::session_router(&state, api::farol_auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX)),
+        )
         .with_state(state)
 }

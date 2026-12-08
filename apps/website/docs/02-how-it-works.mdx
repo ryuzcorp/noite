@@ -60,4 +60,4 @@ Idle apps sleep and wake transparently; see [Observe](/apps/observe). Tenant iso
 
 ## Operating it
 
-Grants are the only credentials: `noite-runner admin init` mints the first operator grant on the server (`admin grant create` mints narrower ones, `admin recover` replaces a lost one), and the browser dashboard at `https://app.noite.now` pairs by exchanging a one-use code the operator approves over the same local admin socket. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).
+Grants are the only credentials: `noite-runner admin init` mints the first operator grant on the server (`admin grant create` mints narrower ones, `admin recover` replaces a lost one); `init` also prints an enrollment link for the operator's passkey (browser sign-in at `/auth/enroll`), and the browser dashboard at `https://app.noite.now` pairs by exchanging a one-use code the operator approves over the same local admin socket. See [Pair the dashboard](/self-hosting/install#pair-the-dashboard).

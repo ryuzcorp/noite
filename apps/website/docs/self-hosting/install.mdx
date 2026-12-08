@@ -54,7 +54,7 @@ Sandbox containers need a rootful engine either way: Cello's fence needs `NET_AD
 
 Noite has no login page: the runner trusts only grants it minted. After the install prints `Noite is running.`:
 
-1. On the server, mint the first operator grant (its bearer prints once — keep it like a password):
+1. On the server, mint the first operator grant (its bearer prints once — keep it like a password — plus an enrollment link for the operator's passkey; open it in your browser to sign in with the passkey from then on):
    ```bash
    cd /opt/noite && docker compose exec -T noite noite-runner admin init
    ```

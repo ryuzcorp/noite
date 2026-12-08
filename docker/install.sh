@@ -709,14 +709,15 @@ EOF
 
 # What the operator must do before any dashboard or CLI can talk to this
 # runner: mint the first operator grant on the server (`admin init` prints
-# the bearer once — keep it like a password), then pair the browser at
+# the bearer once — keep it like a password — plus an enrollment link for
+# the operator's passkey), then pair the browser at
 # https://app.noite.now by approving its challenge from the same server.
 first_run_note() {
   local files=""
   files=$(compose_hint)
   files=${files:+ $files}
   printf '%s\n' "${YELLOW}${BOLD}Pair the dashboard.${RESET} Noite has no login page: this runner trusts only grants it minted."
-  printf '%s\n' "On this server, create the first operator grant:"
+  printf '%s\n' "On this server, create the first operator grant (open its enrollment link in your browser to sign in with a passkey from then on):"
   printf '%s\n' "  cd $NOITE_DIR && docker compose$files exec -T noite noite-runner admin init"
   printf '%s\n' "Then open https://app.noite.now, point it at https://api.$DOMAIN, and approve its pairing"
   printf '%s\n' "challenge (the dashboard shows the exact command — copy it, with its scopes and --instance):"
