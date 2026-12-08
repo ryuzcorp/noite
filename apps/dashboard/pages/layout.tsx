@@ -3,11 +3,18 @@ import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
 import { colors } from "coatx/tokens.stylex";
-import { ErrorBoundary, h } from "ilha";
+import { ErrorBoundary, h, watch } from "ilha";
 import type { View } from "ilha";
 import type { JSX } from "ilha/jsx-runtime";
 import type { IconNode } from "lucide";
 
+import { browserEnv, startSilentReauth } from "./_lib/auth-flow.ts";
+import {
+  loadRememberedResource,
+  loadRememberedRunner,
+  loadRememberedScopes,
+} from "./_lib/remembered.ts";
+import { getSession } from "./_lib/session.ts";
 import { ReachabilityBanner } from "./_reachability.tsx";
 import { NAV } from "./_nav.ts";
 import { appBrand, initials, onAccent } from "./_brand.ts";
@@ -304,6 +311,32 @@ export default function Layout({ children }: { children?: View }) {
   // nav highlights the open page after a full load and client-side
   // navigation alike.
   const path = useRouter().path;
+  // Returning profile, no token in memory: one silent re-auth per page
+  // load (`prompt=none` preserves this route through the callback). Fresh
+  // profiles show the Sign-in button instead, and the callback page never
+  // silents (its error UI would lose the race with a redirect).
+  watch.once(() => {
+    const env = browserEnv();
+    if (env === null || path.startsWith("/oauth/callback")) {
+      return;
+    }
+    if (getSession() !== null) {
+      return;
+    }
+    const remembered = loadRememberedRunner();
+    if (remembered === null) {
+      return;
+    }
+    const scopes = loadRememberedScopes();
+    if (scopes.length === 0) {
+      return;
+    }
+    void startSilentReauth(env, {
+      runnerUrl: remembered,
+      scopes,
+      resource: loadRememberedResource(),
+    });
+  });
   return (
     // The theme mode is scoped on `<html>` (see `void.config.ts`); the brand
     // accent overrides scope here, so rebranding stays a `brand.json` edit.

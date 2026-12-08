@@ -20,7 +20,7 @@ import {
   shaError,
   startReplay,
 } from "./_lib/runner.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
 import type { ReplayDiff, ReplayDisplay, ReplayRunSummary, SchemaDump } from "./_lib/v2.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -370,7 +370,7 @@ export default function Replay() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Replay"
-        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
       />
       <ReplayPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>

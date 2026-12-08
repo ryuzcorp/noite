@@ -29,7 +29,7 @@ import {
   shaError,
   triggerDeployment,
 } from "./_lib/runner.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
 import type { Project, TargetAttempt } from "./_lib/v2.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -363,7 +363,7 @@ export default function Deploy() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Deploy"
-        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
       />
       <DeployPanel key={`deploy-${session.grantId}`} runnerUrl={session.runnerUrl} kind="deploy" />
       <DeployPanel

@@ -28,7 +28,7 @@ import {
   type OpsConfirm,
 } from "./_lib/machines.ts";
 import { getErrorDetail, listErrors, RunnerError, triageError } from "./_lib/runner.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
 import type { ErrorIssueDetail, ErrorIssueList } from "./_lib/v2.ts";
 import { Mono, NeedsScope, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -378,7 +378,7 @@ export default function Errors() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Errors"
-        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
       />
       <ErrorsPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>

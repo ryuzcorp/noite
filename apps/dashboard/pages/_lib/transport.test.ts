@@ -68,12 +68,14 @@ afterEach(() => {
 const pair = (): void => {
   setSession(
     {
+      kind: "pairing",
       expiresAt: null,
       grantId: "grant-1",
       principalId: "agent",
       runnerUrl: "https://runner.example",
       scope: "project:read",
       scopes: ["project:read"],
+      resource: null,
     },
     "secret-grant",
   );

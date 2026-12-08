@@ -3,15 +3,14 @@
 
 import { describe, expect, test } from "bun:test";
 
+import { newVerifier, s256Challenge } from "./oauth.ts";
 import {
   approveCommand,
   exchangeCode,
   newIdempotencyKey,
-  newVerifier,
   normalizeApiBase,
   RunnerError,
   runnerUrlError,
-  s256Challenge,
   shaError,
 } from "./runner.ts";
 import { forgetRunner, loadRememberedRunner, loadRememberedScopes } from "./remembered.ts";

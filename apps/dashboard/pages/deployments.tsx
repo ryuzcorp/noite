@@ -27,6 +27,7 @@ import {
   RunnerError,
 } from "./_lib/runner.ts";
 import { readSession } from "./_lib/store.ts";
+import { sessionGrantLabel } from "./_lib/session.ts";
 import type { DeploymentPage, TargetAttempt, TargetSummary } from "./_lib/v2.ts";
 import { Mono, NeedsScope, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -332,7 +333,7 @@ export default function Deployments() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Deployments"
-        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
       />
       <HistoryPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>

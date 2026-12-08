@@ -13,16 +13,18 @@ import {
   probeRunner,
   snapshotReachability,
 } from "./_lib/reachability.ts";
-import { clearSession, setSession } from "./_lib/session.ts";
+import { clearSession, setSession, type Session } from "./_lib/session.ts";
 import { ReachabilityBanner } from "./_reachability.tsx";
 
-const SESSION = {
+const SESSION: Session = {
+  kind: "pairing",
   expiresAt: null,
   grantId: "grant-1",
   principalId: "principal-1",
   runnerUrl: "http://api.noite.localhost:9080",
   scope: "project:read",
   scopes: ["project:read"],
+  resource: null,
 };
 
 let realFetch: typeof fetch | undefined;
@@ -69,7 +71,7 @@ test("an outage renders the retrying banner and keeps the session", async () => 
   ui.unmount();
 });
 
-test("a refusal ends the session and offers re-pair", async () => {
+test("a refusal ends the session and offers sign-in", async () => {
   reset();
   setSession(SESSION, "bearer-1");
   const ui = render(ReachabilityBanner);
@@ -78,7 +80,7 @@ test("a refusal ends the session and offers re-pair", async () => {
   await ui.settled();
   expect(ui.errors).toEqual([]);
   expect(ui.text()).toContain("Session ended");
-  expect(ui.text()).toContain("Pair again");
+  expect(ui.text()).toContain("Sign in");
   ui.unmount();
 });
 

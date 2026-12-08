@@ -38,7 +38,7 @@ import {
   verifyDomain,
 } from "./_lib/runner.ts";
 import { challengeName } from "./_lib/data.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
 import type { ProjectSettings, SettingsDomain } from "./_lib/v2.ts";
 import { NeedsScope, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -537,7 +537,7 @@ export default function ProjectSettingsPage() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Project"
-        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
       />
       <SettingsPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>

@@ -1,10 +1,10 @@
-// The runner-health banner: when the paired runner stops answering
+// The runner-health banner: when the signed-in runner stops answering
 // (refused connections, edge 502/504, timeouts — the nightly backup window
 // stops the stack ~15 s), the session stays put and this banner shows
-// "retrying" with backoff instead of kicking the user to pairing. Only a 401
-// (dead grant) ends the session, and then the banner says so with a re-pair
-// link into `/` (the remembered URL prefills there).
-
+// "retrying" with backoff instead of kicking the user to sign-in. Only a 401
+// (dead bearer, silent re-auth inapplicable) ends the session, and then the
+// banner says so with a sign-in link into `/` (the remembered URL prefills
+// there).
 import { Link } from "@ilha/void";
 import { watch } from "ilha";
 
@@ -93,16 +93,16 @@ export function ReachabilityBanner() {
   });
 
   if (session === null) {
-    // Unpaired with no refusal note: every page already shows its own
-    // pairing guard — the banner stays out of the way.
+    // Signed out with no refusal note: every page already shows its own
+    // sign-in guard — the banner stays out of the way.
     if (!status.refused) {
       return null;
     }
     return (
       <div role="status" aria-label="Session ended">
-        <Note title="Session ended — the runner refused the grant">
-          The pairing grant is gone (revoked or expired). Pair again — the runner URL is remembered,
-          so only the approve step repeats. <Link href="/">Pair again</Link>
+        <Note title="Session ended — sign in again">
+          The token is gone (revoked or expired) and automatic sign-in did not apply. Sign in again
+          — the runner URL is remembered, so it takes one click. <Link href="/">Sign in</Link>
         </Note>
       </div>
     );
@@ -119,8 +119,8 @@ export function ReachabilityBanner() {
   return (
     <div role="status" aria-label="Runner unreachable">
       <Note title="Runner unreachable — retrying">
-        The runner is not answering (outage or backup window). The pairing grant is kept — this page
-        retries automatically and recovers on its own. Nothing to re-pair.
+        The runner is not answering (outage or backup window). The session is kept — this page
+        retries automatically and recovers on its own. Nothing to sign in to.
       </Note>
     </div>
   );

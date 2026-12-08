@@ -2,8 +2,12 @@
 
 Noite Farol's browser-direct dashboard (`app.noite.now` M1) on the VICE app
 template. The Void server serves the shell only: NO page may add a loader
-or action that calls the runner, and NO page may persist the grant
-(no localStorage/sessionStorage/cookies/URLs — reload = re-pair).
+or action that calls the runner, and NO page may persist the bearer
+(no localStorage/sessionStorage/cookies/URLs for the token — a reload
+re-authorizes silently instead). The OAuth round-trip (`state`, PKCE
+verifier, endpoints, return route — never the token) lives in sessionStorage
+for the redirect and is consumed on return; the remembered runner URL,
+scopes, resource, and the was-signed-in flag live in localStorage.
 
 ## Start here
 

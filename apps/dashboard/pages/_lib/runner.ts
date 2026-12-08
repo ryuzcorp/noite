@@ -1,6 +1,6 @@
 // Browser-direct runner client: every call is a browser `fetch` straight
-// to the runner's /v2 API with the pairing grant in the `Authorization`
-// header. The Void server never sees the grant and serves no runner data:
+// to the runner's /v2 API with the session bearer in the `Authorization`
+// header. The Void server never sees the bearer and serves no runner data:
 // no loader or action in this app may import this module.
 //
 // Transport rules (mirroring `packages/cli/src/farol-projects.ts` and
@@ -11,9 +11,13 @@
 // - `redirect: "error"` (the bearer must never leak onto another origin),
 //   `credentials: "omit"`, `AbortSignal.timeout` (the runner bounds
 //   handling at 15 s).
-// - runner errors are `{code, message}`; the pairing endpoint answers with
-//   standardized OAuth errors instead.
-import { clearSession, getGrant, setSession } from "./session.ts";
+// - runner errors are `{code, message}`; the pairing and OAuth endpoints
+//   answer with standardized OAuth errors instead.
+// - OAuth sessions re-auth silently on expiry/401 (`auth-flow.ts`); the
+//   pre-expiry skew below starts the redirect just before the bearer dies.
+import { clearSession, getGrant, getSession, setSession } from "./session.ts";
+import { bumpSession } from "./store.ts";
+import { browserEnv, handleUnauthorized } from "./auth-flow.ts";
 import { noteHttpResponse, notePaired, noteRefused, noteTransportDown } from "./reachability.ts";
 import { rememberPairing } from "./remembered.ts";
 import type {
@@ -37,6 +41,9 @@ import type {
   EnvVarView,
   ErrorIssueDetail,
   ErrorIssueList,
+  InviteRequest,
+  InviteResponse,
+  InviteSummary,
   MetricsBreakdown,
   MetricsVersion,
   MutationResult,
@@ -75,6 +82,10 @@ import type {
 
 /** How long one v2 call may take. The runner bounds handling at 15 s. */
 export const V2_TIMEOUT_MS = 30_000;
+
+/** Re-auth starts this far before the bearer dies, so expiry never wins a
+ * race with a call in flight. */
+export const EXPIRY_SKEW_MS = 30_000;
 
 const LOOPBACK: Record<string, true> = {
   "::1": true,
@@ -198,6 +209,26 @@ interface CallOptions {
 }
 
 async function call<T>(runnerUrl: string, path: string, options: CallOptions = {}): Promise<T> {
+  const session = getSession();
+  if (
+    session?.kind === "oauth" &&
+    session.expiresAt !== null &&
+    Date.parse(session.expiresAt) - Date.now() < EXPIRY_SKEW_MS
+  ) {
+    // The bearer is (near-)expired: re-auth before sending a doomed call,
+    // preserving the current route. A dead runner keeps the session and
+    // reads as an outage instead.
+    const env = browserEnv();
+    const outcome = env === null ? "ended" : await handleUnauthorized(env);
+    if (outcome === "redirecting") {
+      throw new RunnerError(401, "reauth_redirect", "Signing in again — one moment.");
+    }
+    if (outcome === "offline") {
+      noteTransportDown();
+      throw new RunnerError(0, "network_error", "Cannot reach the runner.");
+    }
+    throw new RunnerError(401, "not_paired", "Sign in again.");
+  }
   const grant = options.grant ?? getGrant();
   if (grant === null || grant === "") {
     throw new RunnerError(401, "not_paired", "Pair with the runner first.");
@@ -234,9 +265,21 @@ async function call<T>(runnerUrl: string, path: string, options: CallOptions = {
   }
   if (!res.ok) {
     if (res.status === 401) {
-      // The grant is dead (revoked, expired, or unknown): only this ends
-      // the session — outages and scope denials never do.
-      noteRefused();
+      // The bearer is dead (revoked or expired): OAuth sessions re-auth
+      // silently, preserving the route; anything else ends the session so
+      // the banner offers sign-in. A 401 proves the runner is up, so even
+      // an unanswered discovery ends the session — outages never do.
+      noteHttpResponse(res.status);
+      const env = browserEnv();
+      const outcome = env === null ? "ended" : await handleUnauthorized(env);
+      if (outcome === "redirecting") {
+        throw new RunnerError(401, "reauth_redirect", "Signing in again — one moment.");
+      }
+      if (outcome === "offline") {
+        clearSession();
+        bumpSession();
+        noteRefused();
+      }
     } else {
       noteHttpResponse(res.status);
     }
@@ -244,27 +287,6 @@ async function call<T>(runnerUrl: string, path: string, options: CallOptions = {
   }
   noteHttpResponse(res.status);
   return (await res.json()) as T;
-}
-
-const enc = new TextEncoder();
-
-function base64url(bytes: Uint8Array): string {
-  let s = "";
-  for (const byte of bytes) {
-    s += String.fromCharCode(byte);
-  }
-  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-
-/** 64 random bytes → 86 base64url chars, inside the 43..128 RFC 7636 range. */
-export function newVerifier(): string {
-  return base64url(crypto.getRandomValues(new Uint8Array(64)));
-}
-
-/** S256 code challenge for a verifier (always 43 chars). */
-export async function s256Challenge(verifier: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode(verifier));
-  return base64url(new Uint8Array(digest));
 }
 
 /** Project ids are runner-issued (`[A-Za-z0-9_-]`): anything else is dropped
@@ -330,12 +352,14 @@ export async function exchangeCode(input: ExchangeInput): Promise<void> {
   const scopes = token.scope.split(" ").filter((scope) => scope !== "");
   setSession(
     {
+      kind: "pairing",
       expiresAt: token.expires_at ?? null,
       grantId: token.grant_id,
       principalId: token.principal_id,
       runnerUrl: input.runnerUrl,
       scope: token.scope,
       scopes,
+      resource: null,
     },
     token.access_token,
   );
@@ -352,6 +376,25 @@ export async function unpair(runnerUrl: string): Promise<void> {
   } finally {
     clearSession();
   }
+}
+
+// --- Invites (`instance:admin` only) ------------------------------------------
+
+/** Mint an operator invite. The token-bearing URL is in the response once. */
+export function createInvite(runnerUrl: string, body: InviteRequest): Promise<InviteResponse> {
+  return call<InviteResponse>(runnerUrl, "/v2/invites", { method: "POST", body });
+}
+
+/** List this runner's invites, newest first (digests only, never tokens). */
+export function listInvites(runnerUrl: string): Promise<InviteSummary[]> {
+  return call<InviteSummary[]>(runnerUrl, "/v2/invites");
+}
+
+/** Revoke an invite before it is redeemed. */
+export function revokeInvite(runnerUrl: string, id: string): Promise<{ revoked: boolean }> {
+  return call<{ revoked: boolean }>(runnerUrl, `/v2/invites/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
 }
 
 // --- Projects & production deploys -----------------------------------------

@@ -78,6 +78,12 @@ describe("routes the dashboard calls", () => {
     expect(pathItem("/v2/pairing/revoke").post?.security).toEqual([{ grant: [] }]);
   });
 
+  test("invites: mint, list, revoke (instance:admin)", () => {
+    expectMethod("/v2/invites", "post");
+    expectMethod("/v2/invites", "get");
+    expectMethod("/v2/invites/{id}", "delete");
+  });
+
   test("projects, sync status, and production deploys", () => {
     for (const path of [
       "/v2/projects",
@@ -216,6 +222,21 @@ describe("schemas the dashboard reads", () => {
   test("pairing DTOs (snake_case on the wire)", () => {
     expectFields("TokenResponse", ["access_token", "scope", "grant_id", "principal_id"]);
     expectFields("OAuthError", ["error", "error_description"]);
+  });
+
+  test("OAuth token and invite DTOs", () => {
+    expectFields("TokenOk", ["access_token", "token_type", "expires_in", "scope"]);
+    expectFields("InviteRequest", ["scopes", "resource"]);
+    expectFields("InviteResponse", ["id", "invite_path", "invite_url", "expires_at"]);
+    expectFields("InviteSummary", [
+      "id",
+      "label",
+      "scopes",
+      "resource",
+      "created_at",
+      "expires_at",
+      "consumed_at",
+    ]);
   });
 
   test("Replay and CI DTOs", () => {

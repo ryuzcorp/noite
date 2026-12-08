@@ -103,6 +103,50 @@ export interface OAuthError {
   error_description: string;
 }
 
+/** `POST /oauth/token` success body (RFC 6749 §5.1). The bearer is opaque
+ * (`nt_…`) and carries no id: the dashboard shows no grant or principal. */
+export interface OAuthTokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  scope: string;
+  refresh_token?: string;
+}
+
+/** `POST /v2/invites` body. The resource pins exactly what the invite may
+ * mint: `instance` takes no ids, `project` takes `project_id`, `target`
+ * takes both. `ttl_secs` defaults to 7 days (60..2592000). */
+export interface InviteRequest {
+  scopes: string[];
+  resource: {
+    type: string;
+    project_id?: string;
+    target_id?: string;
+  };
+  label?: string;
+  ttl_secs?: number;
+}
+
+/** `POST /v2/invites` success body. The token-bearing URL shows once here —
+ * the list endpoint never returns it. */
+export interface InviteResponse {
+  id: string;
+  invite_path: string;
+  invite_url: string;
+  expires_at: string;
+}
+
+/** `GET /v2/invites` row: digests and labels only, never token values. */
+export interface InviteSummary {
+  id: string;
+  label: string;
+  scopes: string[];
+  resource: unknown;
+  created_at: string;
+  expires_at: string;
+  consumed_at: string | null;
+}
+
 /** `POST /v2/replays` body. */
 export interface StartReplayBody {
   projectId: string;

@@ -4,16 +4,18 @@
 import { afterEach, expect, test } from "bun:test";
 import { render } from "ilha/test";
 
-import { clearSession, setSession } from "./_lib/session.ts";
+import { clearSession, setSession, type Session } from "./_lib/session.ts";
 import DataPage from "./data.tsx";
 
-const SESSION = {
+const SESSION: Session = {
+  kind: "pairing",
   expiresAt: null,
   grantId: "grant-1",
   principalId: "principal-1",
   runnerUrl: "http://api.noite.localhost:9080",
   scope: "project:read project:data:read project:data:write",
   scopes: ["project:read", "project:data:read", "project:data:write"],
+  resource: null,
 };
 
 const PRODUCTION = { id: "tgt-prod", kind: "production", sourceRef: "production" };

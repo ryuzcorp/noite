@@ -5,8 +5,10 @@ import { describe, expect, test } from "bun:test";
 
 import {
   forgetRunner,
+  loadRememberedResource,
   loadRememberedRunner,
   loadRememberedScopes,
+  REMEMBERED_RESOURCE_KEY,
   REMEMBERED_RUNNER_KEY,
   REMEMBERED_SCOPES_KEY,
   rememberPairing,
@@ -34,7 +36,12 @@ describe("remembered runner URL", () => {
 
   test("a pairing round-trips its origin and scopes", () => {
     const store = fakeStore();
-    rememberPairing("https://api.example.com", ["project:read", "project:data:read"], store);
+    rememberPairing(
+      "https://api.example.com",
+      ["project:read", "project:data:read"],
+      undefined,
+      store,
+    );
     expect(loadRememberedRunner(store)).toBe("https://api.example.com");
     expect(loadRememberedScopes(store)).toEqual(["project:read", "project:data:read"]);
     expect(store.getItem(REMEMBERED_RUNNER_KEY)).toBe("https://api.example.com");
@@ -43,7 +50,7 @@ describe("remembered runner URL", () => {
 
   test("forgetting drops both keys", () => {
     const store = fakeStore();
-    rememberPairing("https://api.example.com", ["project:read"], store);
+    rememberPairing("https://api.example.com", ["project:read"], undefined, store);
     forgetRunner(store);
     expect(loadRememberedRunner(store)).toBeNull();
     expect(loadRememberedScopes(store)).toEqual([]);
@@ -52,7 +59,7 @@ describe("remembered runner URL", () => {
   test("a null store reads empty and writes nothing", () => {
     expect(loadRememberedRunner(null)).toBeNull();
     expect(loadRememberedScopes(null)).toEqual([]);
-    rememberPairing("https://api.example.com", ["project:read"], null);
+    rememberPairing("https://api.example.com", ["project:read"], undefined, null);
     forgetRunner(null);
   });
 
@@ -75,7 +82,23 @@ describe("remembered runner URL", () => {
     } as unknown as Storage;
     expect(loadRememberedRunner(bad)).toBeNull();
     expect(loadRememberedScopes(bad)).toEqual([]);
-    rememberPairing("https://api.example.com", [], bad);
+    rememberPairing("https://api.example.com", [], undefined, bad);
     forgetRunner(bad);
+  });
+});
+
+describe("remembered authorize resource", () => {
+  test("absent entries default to the instance resource", () => {
+    expect(loadRememberedResource(fakeStore())).toBe("noite:instance");
+    expect(loadRememberedResource(null)).toBe("noite:instance");
+  });
+
+  test("a sign-in round-trips its resource; forgetting drops it", () => {
+    const store = fakeStore();
+    rememberPairing("https://api.example.com", ["project:read"], "noite:project:abc", store);
+    expect(loadRememberedResource(store)).toBe("noite:project:abc");
+    expect(store.getItem(REMEMBERED_RESOURCE_KEY)).toBe("noite:project:abc");
+    forgetRunner(store);
+    expect(loadRememberedResource(store)).toBe("noite:instance");
   });
 });

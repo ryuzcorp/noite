@@ -30,7 +30,7 @@ import {
   type OpsConfirm,
 } from "./_lib/machines.ts";
 import { deleteEnv, listEnv, listTargets, RunnerError, setEnv } from "./_lib/runner.ts";
-import { hasScope } from "./_lib/session.ts";
+import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
 import { readSession } from "./_lib/store.ts";
 import type { EnvVarView, TargetSummary } from "./_lib/v2.ts";
 import { NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
@@ -404,7 +404,7 @@ export default function Env() {
     <div class={stylex.attrs(styles.stack).class}>
       <PageHeader
         title="Env vars"
-        description={`Runner ${session.runnerUrl} · grant ${session.grantId}`}
+        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
       />
       <EnvPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>

@@ -4,21 +4,23 @@ import { render, renderHtml } from "ilha/test";
 
 import Home from "./index.tsx";
 
-test("the pairing page explains the trust model", async () => {
+test("the sign-in page explains the trust model", async () => {
   const html = await renderHtml(() => <Home />, { markers: false, snapshot: false });
-  expect(html).toContain("Pair with a runner");
+  expect(html).toContain("Sign in with a passkey");
   expect(html).toContain("Runner API origin");
   expect(html).toContain("lives in memory only");
-  // The grant lives in memory only: no persistence copy anywhere.
+  // The token lives in memory only: no persistence copy anywhere in markup.
   expect(html).not.toContain("localStorage");
   expect(html).not.toContain("sessionStorage");
+  // The headless path stays discoverable behind the collapsed section.
+  expect(html).toContain("headless break-glass pairing");
 });
 
 afterEach(() => {
   globalThis.localStorage.clear();
 });
 
-test("a remembered runner URL prefills the form for one-click re-pair", async () => {
+test("a remembered runner URL prefills the form for one-click sign-in", async () => {
   globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
   globalThis.localStorage.setItem("noite.runner-scopes", "project:read project:data:read");
   const ui = render(Home);
@@ -32,7 +34,7 @@ test("forgetting drops the remembered URL", async () => {
   globalThis.localStorage.setItem("noite.runner-url", "https://api.example.com");
   const ui = render(Home);
   await ui.settled();
-  await ui.click("section[aria-label='Connect'] button:nth-of-type(2)");
+  await ui.click("section[aria-label='Sign in'] button:nth-of-type(2)");
   expect(globalThis.localStorage.getItem("noite.runner-url")).toBeNull();
   expect(ui.text()).not.toContain("Forget remembered URL");
   ui.unmount();

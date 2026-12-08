@@ -1,10 +1,11 @@
-// Transport health for the paired runner. Consecutive network failures
+// Transport health for the signed-in runner. Consecutive network failures
 // (refused connections, DNS, timeouts — the nightly backup window stops the
 // stack ~15 s) mark the runner unreachable: the banner shows "retrying" with
-// backoff instead of dropping the grant. Any HTTP answer — even a refusal —
-// proves the runner is up. Only 401 ends the session (a dead grant); 403 is
-// a scope denial the pages render, never a session-ender; anything else
-// keeps the in-memory grant exactly where it is.
+// backoff instead of dropping the session. Any HTTP answer — even a refusal —
+// proves the runner is up. Only 401 ends the session (a dead bearer the
+// silent re-auth could not renew); 403 is a scope denial the pages render,
+// never a session-ender; anything else keeps the in-memory token exactly
+// where it is.
 
 import { atom, watch } from "ilha";
 
@@ -36,7 +37,7 @@ export function retryDelayMs(attempt: number): number {
 
 export type ProbeOutcome = "up" | "down" | "refused";
 
-/** Classify one probe/fetch ending: `refused` only for 401 (dead grant). */
+/** Classify one probe/fetch ending: `refused` only for 401 (dead bearer). */
 export function classifyStatus(status: number): ProbeOutcome {
   if (status === 401) {
     return "refused";
@@ -47,7 +48,7 @@ export function classifyStatus(status: number): ProbeOutcome {
 
 let health: Health = "online";
 let attempt = 0;
-/** The last 401 named a dead grant: the session is gone, re-pair. */
+/** The last 401 named a dead bearer: the session is gone, sign in again. */
 let refused = false;
 
 const bumps = new Set<() => void>();
@@ -98,8 +99,8 @@ export function noteTransportDown(): void {
   bump();
 }
 
-/** A 401 from the runner: the grant is dead, so the session ends here —
- * and only here. The remembered URL survives for one-click re-pair. */
+/** A 401 from the runner: the bearer is dead, so the session ends here —
+ * and only here. The remembered URL survives for one-click sign-in. */
 export function noteRefused(): void {
   if (getSession() === null && refused) {
     return;
@@ -112,7 +113,7 @@ export function noteRefused(): void {
   bumpSession();
 }
 
-/** A fresh pairing clears the refusal note: this session is alive. */
+/** A fresh sign-in clears the refusal note: this session is alive. */
 export function notePaired(): void {
   if (!refused && health === "online" && attempt === 0) {
     return;

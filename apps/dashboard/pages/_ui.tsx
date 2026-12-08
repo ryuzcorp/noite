@@ -91,17 +91,17 @@ export function Note({
 
 export function Unpaired({ what }: { what: string }) {
   return (
-    <section aria-label="Not paired" class={card()}>
+    <section aria-label="Not signed in" class={card()}>
       <div class={cardHeader()}>
-        <h2 class={cardTitle()}>Not paired yet</h2>
+        <h2 class={cardTitle()}>Not signed in yet</h2>
         <p class={cardDescription()}>
-          {what} needs a runner grant. Pairing takes a minute; only the runner URL is remembered in
-          this browser, never the grant.
+          {what} needs a runner sign-in. It takes a minute; only the runner URL is remembered in
+          this browser, never the token.
         </p>
       </div>
       <div class={cardContent()}>
         <Link href="/" class={button()}>
-          Pair with a runner
+          Sign in with a runner
         </Link>
       </div>
     </section>
