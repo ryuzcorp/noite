@@ -257,18 +257,33 @@ pub async fn drive_upload(
     let _ = tokio::fs::remove_dir_all(&work).await;
     // The strict advance re-checks the conflict inside the bump transaction:
     // two POSTs that both passed the pre-stage gate above cannot fork two
-    // attempts — the loser 409s naming the winner, in the same shape.
-    let outcome =
-        advance_desired_unless_in_flight(&state.pool, &target.id, &sha, TargetIntent::Upload)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "void advance failed");
-                err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "temporarily_unavailable",
-                    "authority unavailable".into(),
-                )
-            })?;
+    // attempts — the loser 409s naming the winner, in the same shape. The
+    // transaction shares the pre-check's orphan rule, so a dead attempt the
+    // sweep has not reached yet closes here instead of 409ing.
+    let orphan = crate::deployment_target::OrphanRule {
+        older_than_ms: crate::lifecycle::DEPLOY_STUCK_MS,
+        queued_older_than_ms: Some(crate::deployment_target::queued_orphan_budget_ms(
+            crate::lifecycle::DEPLOY_STUCK_MS,
+            state.config.missing_bundle_grace_s,
+        )),
+        has_token: &|id| crate::host::cancel::CANCELS.contains(id),
+    };
+    let outcome = advance_desired_unless_in_flight(
+        &state.pool,
+        &target.id,
+        &sha,
+        TargetIntent::Upload,
+        &orphan,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "void advance failed");
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authority unavailable".into(),
+        )
+    })?;
     let deployment_id = match outcome {
         AdvanceOutcome::Advanced { deployment_id, .. } => deployment_id,
         AdvanceOutcome::CoalescedSameSha { generation } => {

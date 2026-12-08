@@ -80,6 +80,6 @@ pub use store::{
     queued_orphan_budget_ms, record_attempt_deploy_id, record_pin, resume_target, routable_state,
     served_deployments,
     supersede_claim, sweep_orphaned_attempts, transition, try_activate, ActivationOutcome,
-    AdvanceOutcome, DeploymentTarget, FailQueuedOutcome, OrphanSweep, PinRecord, RoutableState,
-    TargetDeployment, TransitionOutcome,
+    AdvanceOutcome, DeploymentTarget, FailQueuedOutcome, OrphanRule, OrphanSweep, PinRecord,
+    RoutableState, TargetDeployment, TransitionOutcome,
 };

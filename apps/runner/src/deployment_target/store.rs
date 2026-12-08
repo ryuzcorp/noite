@@ -405,7 +405,7 @@ pub async fn advance_desired(
     intent: TargetIntent,
 ) -> sqlx::Result<AdvanceOutcome> {
     let mut tx = ImmediateTx::begin(pool).await?;
-    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, false).await;
+    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, None).await;
     finish(tx, outcome).await
 }
 
@@ -416,16 +416,31 @@ pub async fn advance_desired(
 /// conflict read and then fork two attempts: the loser names the winner in
 /// [`AdvanceOutcome::RefusedInFlight`]. The v2 trigger/rollback and fence
 /// entries keep the superseding entry point — newer upstream SHAs must win
-/// there, and only one legacy run holds the app lock at a time.
+/// there, and only one legacy run holds the app lock at a time. Rows the
+/// orphan sweep would close (no live token, no progress for the stall
+/// budget — a restart left them behind) do not refuse: they close in this
+/// same transaction and the bump proceeds, so the pre-check and the strict
+/// advance share one orphan rule instead of 409ing on a dead attempt the
+/// sweep has not reached yet.
 pub async fn advance_desired_unless_in_flight(
     pool: &SqlitePool,
     target_id: &str,
     sha: &str,
     intent: TargetIntent,
+    orphan: &OrphanRule<'_>,
 ) -> sqlx::Result<AdvanceOutcome> {
     let mut tx = ImmediateTx::begin(pool).await?;
-    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, true).await;
+    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, Some(orphan)).await;
     finish(tx, outcome).await
+}
+
+/// The orphan rule the strict advance shares with the 409 pre-check and the
+/// sweep: budgets plus the caller's cancel-registry lookup (this module owns
+/// no host handle).
+pub struct OrphanRule<'a> {
+    pub older_than_ms: i64,
+    pub queued_older_than_ms: Option<i64>,
+    pub has_token: &'a (dyn Fn(&str) -> bool + Send + Sync),
 }
 
 async fn advance_desired_inner(
@@ -433,7 +448,7 @@ async fn advance_desired_inner(
     target_id: &str,
     sha: &str,
     intent: TargetIntent,
-    refuse_in_flight: bool,
+    strict_orphan: Option<&OrphanRule<'_>>,
 ) -> sqlx::Result<AdvanceOutcome> {
     let target: Option<DeploymentTarget> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
@@ -465,20 +480,46 @@ async fn advance_desired_inner(
     // Strict entry only: a *different* SHA already driving the target
     // refuses here, inside the bump transaction, so the pre-stage conflict
     // read and the advance cannot race. The same-SHA coalesce above still
-    // wins first, so an idempotent retry replays the running attempt.
-    if refuse_in_flight {
-        let other: Option<(String,)> = sqlx::query_as(
-            "SELECT id FROM target_deployment \
+    // wins first, so an idempotent retry replays the running attempt. A row
+    // the orphan sweep would close (no live token, no progress — the 409
+    // pre-check spares exactly these) does not refuse: it closes in this
+    // same transaction and the bump below proceeds.
+    if let Some(orphan) = strict_orphan {
+        let other: Option<TargetDeployment> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DEPLOYMENT_COLS} FROM target_deployment \
              WHERE target_id = ? AND sha != ? \
              AND status IN ('queued','building','checking','staging','migrating','activating') \
              ORDER BY generation DESC, rowid DESC LIMIT 1",
-        )
+        )))
         .bind(target_id)
         .bind(sha)
         .fetch_optional(&mut **conn)
         .await?;
-        if let Some((deployment_id,)) = other {
-            return Ok(AdvanceOutcome::RefusedInFlight { deployment_id });
+        if let Some(row) = other {
+            let sweepable = orphan_eligible(
+                &row,
+                chrono::Utc::now().timestamp_millis(),
+                orphan.older_than_ms,
+                orphan.queued_older_than_ms,
+            ) && !(orphan.has_token)(&row.id);
+            if !sweepable {
+                return Ok(AdvanceOutcome::RefusedInFlight {
+                    deployment_id: row.id,
+                });
+            }
+            sqlx::query(
+                "UPDATE target_deployment SET status = 'failed', error = ?, updated_at = ? \
+                 WHERE id = ? AND status IN \
+                 ('queued','building','checking','staging','migrating','activating')",
+            )
+            .bind(
+                "superseded by a newer upload: the previous attempt's run is gone \
+                 (no live token, no progress for the stall budget); redeploy to retry",
+            )
+            .bind(now_iso())
+            .bind(&row.id)
+            .execute(&mut **conn)
+            .await?;
         }
     }
     // A pin names the rejected tip (the SHA reconciliation must not
@@ -2489,12 +2530,107 @@ mod tests {
             .await
             .expect("read")
             .is_none());
-        assert!(
-            advance_desired_unless_in_flight(&pool, &target.id, "ccc", TargetIntent::Upload)
-                .await
-                .expect("strict advance")
-                .is_applied()
+        let orphan = OrphanRule {
+            older_than_ms: 60_000,
+            queued_older_than_ms: Some(120_000),
+            has_token: &|_: &str| false,
+        };
+        assert!(advance_desired_unless_in_flight(
+            &pool,
+            &target.id,
+            "ccc",
+            TargetIntent::Upload,
+            &orphan
+        )
+        .await
+        .expect("strict advance")
+        .is_applied());
+    }
+
+    /// Should-fix 2: the strict advance shares the 409 pre-check's orphan
+    /// rule inside its own transaction. A stale, tokenless row closes there
+    /// and the upload proceeds (no 409 naming a dead attempt the sweep has
+    /// not reached yet); a row with a live token still refuses.
+    #[tokio::test]
+    async fn strict_advance_closes_tokenless_orphans_but_refuses_live_rows() {
+        let (pool, _guard) = file_pool("noite-target-strict-orphan").await;
+        seed_app(&pool, "strict").await;
+        let target = ensure_production_target(&pool, "strict")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            deployment_id: dead_id,
+            generation: dead_gen,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Upload)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &dead_id,
+                dead_gen,
+                TargetDeployStatus::Building,
+                None
+            )
+            .await
+            .expect("step"),
+            TransitionOutcome::Applied
         );
+        // The run died mid-build with no token behind its row.
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&dead_id)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+        let orphan = OrphanRule {
+            older_than_ms: 60_000,
+            queued_older_than_ms: Some(120_000),
+            has_token: &|_: &str| false,
+        };
+        assert!(advance_desired_unless_in_flight(
+            &pool,
+            &target.id,
+            "bbb",
+            TargetIntent::Upload,
+            &orphan
+        )
+        .await
+        .expect("strict advance over the orphan")
+        .is_applied());
+        assert_eq!(
+            get_deployment(&pool, &dead_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .status,
+            TargetDeployStatus::Failed
+        );
+        // A row with a live token behind it still refuses, naming the winner.
+        let AdvanceOutcome::Advanced {
+            deployment_id: live_id,
+            ..
+        } = advance_desired(&pool, &target.id, "ccc", TargetIntent::Upload)
+            .await
+            .expect("advance ccc")
+        else {
+            panic!("successor must allocate");
+        };
+        let live = OrphanRule {
+            older_than_ms: 60_000,
+            queued_older_than_ms: Some(120_000),
+            has_token: &|id: &str| id == live_id,
+        };
+        assert!(matches!(
+            advance_desired_unless_in_flight(&pool, &target.id, "ddd", TargetIntent::Upload, &live)
+                .await
+                .expect("strict advance over the live row"),
+            AdvanceOutcome::RefusedInFlight { deployment_id } if deployment_id == live_id
+        ));
     }
     /// The queued budget never closes a row before the missing-bundle grace:
     /// a queued attempt waits for the app claim behind a running deploy, and
@@ -2644,11 +2780,17 @@ mod tests {
             let pool = pool.clone();
             let target_id = target_id.clone();
             handles.push(tokio::spawn(async move {
+                let orphan = OrphanRule {
+                    older_than_ms: 60_000,
+                    queued_older_than_ms: Some(120_000),
+                    has_token: &|_: &str| false,
+                };
                 advance_desired_unless_in_flight(
                     &pool,
                     &target_id,
                     &format!("sha-{i}"),
                     TargetIntent::Upload,
+                    &orphan,
                 )
                 .await
                 .expect("strict advance")
@@ -2673,18 +2815,35 @@ mod tests {
             .expect("read")
             .expect("driving");
         assert_eq!(winner.id, advanced[0]);
+        let live = OrphanRule {
+            older_than_ms: 60_000,
+            queued_older_than_ms: Some(120_000),
+            has_token: &|_: &str| true,
+        };
         // The winner's own SHA retries coalesce; a new SHA still refuses.
         let winner_sha = winner.sha.clone();
         assert!(matches!(
-            advance_desired_unless_in_flight(&pool, &target_id, &winner_sha, TargetIntent::Upload)
-                .await
-                .expect("retry"),
+            advance_desired_unless_in_flight(
+                &pool,
+                &target_id,
+                &winner_sha,
+                TargetIntent::Upload,
+                &live
+            )
+            .await
+            .expect("retry"),
             AdvanceOutcome::CoalescedSameSha { .. }
         ));
         assert!(matches!(
-            advance_desired_unless_in_flight(&pool, &target_id, "sha-new", TargetIntent::Upload)
-                .await
-                .expect("late"),
+            advance_desired_unless_in_flight(
+                &pool,
+                &target_id,
+                "sha-new",
+                TargetIntent::Upload,
+                &live
+            )
+            .await
+            .expect("late"),
             AdvanceOutcome::RefusedInFlight { .. }
         ));
     }
