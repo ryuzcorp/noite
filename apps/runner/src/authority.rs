@@ -26,7 +26,10 @@ pub use approve::{
 #[cfg(test)]
 pub use approve::{create_approval, NewApproval};
 pub use audit::{write_audit, AuditEntry};
-pub use grants::{create_grant, get_grant, list_grants, revoke_grant, GrantMeta, NewGrant};
+pub use grants::{
+    create_grant, get_grant, list_grants, revoke_grant, revoke_grant_match, GrantMeta, NewGrant,
+    RevokeResolution,
+};
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;

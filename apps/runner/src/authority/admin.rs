@@ -30,8 +30,9 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::approve::{create_approval_in, ConsumeError, NewApproval};
 use super::{
-    begin_immediate, consume_approval, create_grant, create_principal, list_grants, revoke_grant,
-    write_audit, AuditEntry, GrantMeta, NewGrant, Resource, Scope, ADMIN_MUTATE,
+    begin_immediate, consume_approval, create_grant, create_principal, list_grants,
+    revoke_grant_match, write_audit, AuditEntry, GrantMeta, NewGrant, Resource, RevokeResolution,
+    Scope, ADMIN_MUTATE,
 };
 use crate::host::master_key::MasterKey;
 use crate::models::new_id;
@@ -730,6 +731,7 @@ fn grant_wire(meta: &GrantMeta) -> serde_json::Value {
         "project_id": project_id,
         "target_id": target_id,
         "expires_at": meta.expires_at,
+        "revoked_at": meta.revoked_at,
         "created_at": meta.created_at,
     })
 }
@@ -940,21 +942,39 @@ async fn mutate_in(
             bail!("grant list is not a mutation")
         }
         Op::GrantRevoke { id } => {
-            if !revoke_grant(&mut **conn, id).await? {
-                bail!("unknown grant `{id}`");
-            }
+            // Prefixes resolve to one grant; ambiguity, a repeat, and a miss
+            // each refuse with their own sentence, so the operator never
+            // wonders whether the grant is gone.
+            let full = match revoke_grant_match(&mut *conn, id).await? {
+                RevokeResolution::Revoked(full) => full,
+                RevokeResolution::AlreadyRevoked(full) => {
+                    bail!("grant `{full}` is already revoked");
+                }
+                RevokeResolution::Unknown => {
+                    bail!("unknown grant `{id}`");
+                }
+                RevokeResolution::Ambiguous(hits) => {
+                    bail!(
+                        "ambiguous grant `{id}`: matches {}; repeat with more characters",
+                        hits.iter()
+                            .map(|hit| format!("`{hit}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            };
             // Capture the revoked grant's scopes while still in-tx: the audit
             // row names what was taken away, not just that something was.
             let scopes: Option<String> =
                 sqlx::query_scalar("SELECT scopes FROM grant WHERE id = ?")
-                    .bind(id)
+                    .bind(&full)
                     .fetch_optional(&mut **conn)
                     .await?;
             write_audit(
                 &mut **conn,
                 &AuditEntry {
                     actor_id: actor.to_string(),
-                    grant_id: id.clone(),
+                    grant_id: full.clone(),
                     action: "grant.revoke".to_string(),
                     project_id: None,
                     target_id: None,
@@ -964,7 +984,7 @@ async fn mutate_in(
                 },
             )
             .await?;
-            Ok(serde_json::json!({ "revoked": id }))
+            Ok(serde_json::json!({ "revoked": full }))
         }
         Op::Recover { principal, display } => {
             let principal_id = match principal {
