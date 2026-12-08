@@ -33,7 +33,7 @@ Flags fall back to env, then to GitHub Actions context:
 | `--message` | — | `deploy <sha12>` |
 | `--comment` | — | `update` (`create` / `off`) |
 
-A slug that spells a platform host is refused: `api`/`git` under every tenant base, the control subdomain when the install sets one, and the hidden pod labels. Otherwise the tree carries `dist/*` + `wrangler.jsonc` with no `package.json`, so the runner skips to release → `cello deploy`. Commits parent the remote tip (fast-forward); values are never logged, and the token is passed to `git` as its HTTP Basic auth header through the environment — never in the remote URL, the process arguments or the workdir's `.git/config`, so a retained temp dir holds no key.
+A slug that spells a platform host is refused: `api`/`git` under every tenant base, and the hidden pod labels. Otherwise the tree carries `dist/*` + `wrangler.jsonc` with no `package.json`, so the runner skips to release → `cello deploy`. Commits parent the remote tip (fast-forward); values are never logged, and the token is passed to `git` as its HTTP Basic auth header through the environment — never in the remote URL, the process arguments or the workdir's `.git/config`, so a retained temp dir holds no key.
 
 ## Workflow
 
@@ -55,62 +55,27 @@ In Actions it writes `url=` + `sha=` to `$GITHUB_OUTPUT` for downstream steps, a
 
 Reporting soft-fails: a missing `gh`, a missing token, a non-zero `gh` exit, no PR number, or a `$GITHUB_OUTPUT` write error only warns — by then the deploy is already live.
 
-## Environments
+## Preview environments
 
-`noite environments` manages an app's [preview environments](/apps/environments) — list, create, delete, redeploy, public toggle and variable overrides:
-
-```bash
-noite environments list --slug my-app
-noite environments create --slug my-app --branch feature-x
-noite environments deploy staging --slug my-app
-noite environments public staging on --slug my-app      # or `off`
-noite environments vars get staging --slug my-app
-noite environments vars set staging API_URL https://api.example.com --slug my-app
-noite environments vars unset staging API_URL --slug my-app
-noite environments delete staging --slug my-app
-```
-
-An environment is named by its **label** (e.g. `staging`) or its id. The app is resolved from `--slug`/`NOITE_SLUG`/the repo name, and the grant from `--token`/`NOITE_API_KEY` — the same grant `deploy` uses, which needs `project:read` to read, `project:deploy` to create, redeploy or set overrides, and `project:deploy` on the project plus an instance grant to delete or toggle public.
-
-These commands do not use Git: they talk to the install's MCP endpoint, so they need the app **origin** rather than the git base. `--app-url`/`NOITE_APP_URL` names it; without either it is derived from `--url`: `https://git.<domain>` → `https://app.<domain>`, and the bare base on a localhost install (`http://git.noite.localhost:9080` → `http://noite.localhost:9080`).
-
-The same flags (`--slug`, `--token`, `--url`, `--app-url`) apply to every subcommand. Nothing is written to `$GITHUB_OUTPUT`, and no PR comment is posted: these are interactive commands, not the deploy step.
-
-## The agent loop from a terminal
-
-Every command below is a thin client of the [MCP tools](/reference/mcp#the-agent-loop): the role gates, the merge rules and the wording are the server's own, so the CLI and an agent cannot disagree.
-
-```bash
-noite pr list --slug my-app                    # --state open|closed|merged|all, --limit N
-noite pr view 12 --slug my-app                 # state, mergeability, reviews, checks, preview
-noite pr create --head feature-x --title "Add the thing" --slug my-app
-noite pr merge 12 --slug my-app --delete-branch
-noite logs --slug my-app --limit 100           # --environment staging for a preview
-noite rollback --sha 1a2b3c4 --slug my-app     # --environment staging for a preview
-```
-
-`noite deploy` keeps its push behaviour and gains two subcommands, which carry the same connection flags as every other command:
-
-```bash
-noite deploy status --slug my-app              # this app's deploy state and recent deploys
-noite deploy wait --slug my-app                # bounded long poll, re-armed until it settles
-noite deploy wait --slug my-app --sha 1a2b3c4 --max-wait 25 --timeout 900
-noite deploy wait --slug my-app --environment staging
-```
-
-`deploy wait` re-calls `wait_for_deploy` (at most 25 s per call by default) until the deploy reaches a terminal status, then prints it; `--timeout` (default 900 s) bounds the whole wait. `--deploy-id`, `--sha` and `--environment` choose which row it follows.
-
-Every one of these talks to the install's MCP endpoint, so they need the app origin rather than the git base: `--app-url`/`NOITE_APP_URL`, else derived from `--url` as described above.
+Preview environments are managed on the app page (Deployments tab) — the CLI has no environment subcommands. Agents get the same surface over the [MCP tools](/reference/mcp): `list_previews`, `create_preview`, `delete_preview` and `get_preview_url`, scoped by the grant exactly like the `/v2` routes.
 
 ## The runner API from a terminal
 
-The Farol-native commands talk to the runner's `/v2` API directly — no app origin involved. They take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history:
+The remaining commands talk to the runner's `/v2` API directly. They take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history:
 
 ```bash
 export NOITE_RUNNER_URL=https://api.<domain> NOITE_GRANT=<grant>
-noite project list
-noite project deploy --project <id> --sha <sha>
-noite project rollback --project <id> --sha <sha>
+noite project list                        # every project the grant sees
+noite project get <project>                # status and serving SHA
+noite project deploy <sha> <project>       # queue one production attempt (--idempotency-key for safe retries)
+noite project deploy-status <attempt> <project>
+noite project deploy-log <attempt> <project>
+noite project rollback <sha> <project>     # roll production back to a SHA, pinning the rejected tip
+noite project sync-status <project>        # GitHub observe loop and production pointers
+noite sandbox open --project <id> --sha <sha> --image <name@sha256:…>  # then exec/ports/close
+noite replay run <base> <head> --project <id>                         # then status/diff/display
+noite ci run --project <id> --sha <sha>    # standalone noite.ci.yaml runs; watch/logs/rerun/migrate
+noite doctor --project <id>                # cutover preflight (exit 0 ready, 1 not-ready, 2 probe failed)
 noite init --display operator     # on the server: bootstraps over the local admin socket
 noite grant create --principal <id> --scope project:deploy --project <id>   # on the server: mints a scoped grant
 ```

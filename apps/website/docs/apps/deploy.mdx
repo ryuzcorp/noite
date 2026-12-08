@@ -78,7 +78,7 @@ Postgres/MySQL apps are refused at this step: their migrations need a Hyperdrive
 
 ## Deploy from CI
 
-`@noitenow/cli` pushes a prebuilt `dist/` plus `wrangler.jsonc` as a synthetic fast-forward commit — no server build, `push` role suffices, never force-pushes.
+`@noitenow/cli` pushes a prebuilt `dist/` plus `wrangler.jsonc` as a synthetic fast-forward commit — no server build, a grant carrying `project:deploy` suffices, never force-pushes.
 
 ```bash
 bunx @noitenow/cli deploy --slug <slug> --url https://git.<domain> --token "$NOITE_API_KEY"

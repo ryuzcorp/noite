@@ -1,7 +1,6 @@
-/** Shared resolution for every command's connection flags: the app slug, the
- * profile API key, the public git base and the control UI's origin. Each flag
- * falls back to its environment variable, exactly as the reference documents
- * them.
+/** Shared resolution for the git-push deploy's connection flags: the app slug,
+ * the grant bearer and the public git base. Each flag falls back to its
+ * environment variable, exactly as the reference documents them.
  *
  * Connection resolution is one pure function (`resolveConnection`) over one
  * closed result type:
@@ -10,12 +9,12 @@
  * stateDiagram-v2
  *   [*] --> Checking: flags + env + GITHUB_REPOSITORY
  *   Checking --> Refused: MissingSlug | MissingKey | MalformedBase
- *   Checking --> Resolved: slug + token + one Base (Local | Prod | Custom)
+ *   Checking --> Resolved: slug + token + git base
  * ```
  *
- * The control base is itself a closed union, so "local install", "prod
- * install" and "explicitly named origin" are observable instead of being
- * inferred from a hostname string at every call site. */
+ * Farol-native commands (`project`, `sandbox`, `replay`, `ci`, `grant`) do
+ * not use this: they resolve `--runner-url`/`NOITE_RUNNER_URL` plus the
+ * `NOITE_GRANT` bearer through `v2Connection` in `farol-projects.ts`. */
 import { Data, Effect } from "effect";
 
 /** Lowercase slug-safe. Mirrors the server's naming rule loosely; the
@@ -46,22 +45,8 @@ export const resolveSlug = (
   return sanitizeSlug(repo.split("/")[1] ?? "");
 };
 
-/** Where the control UI lives, classified once. `Local` is the dev install
- * (control on the bare base host), `Prod` is the documented `app.<domain>`
- * shape, and `Custom` is an explicitly named `--app-url`/`NOITE_APP_URL`
- * origin. */
-export type Base = Data.TaggedEnum<{
-  Custom: { readonly origin: string };
-  Local: { readonly origin: string };
-  Prod: { readonly origin: string };
-}>;
-
-const { Custom, Local, Prod } = Data.taggedEnum<Base>();
-
-/** Everything a platform command needs, resolved and validated. */
+/** Everything the git-push deploy needs, resolved and validated. */
 export interface Connection {
-  readonly appUrl: string;
-  readonly base: Base;
   readonly gitBase: string;
   readonly slug: string;
   readonly token: string;
@@ -87,7 +72,7 @@ export const connectionErrorMessage = (error: ConnectionError): string => {
     }
 
     case "MissingKey": {
-      return "API key required: --token, NOITE_API_KEY or NOITE_GIT_TOKEN (Account → API keys)";
+      return "grant required: --token, NOITE_API_KEY or NOITE_GIT_TOKEN (a grant carrying project:deploy)";
     }
 
     case "MissingSlug": {
@@ -102,42 +87,6 @@ export const connectionErrorMessage = (error: ConnectionError): string => {
   }
 };
 
-/** The control origin, derived from the git base — the one URL every install
- * documents: `<protocol>://git.<domain>` → `<protocol>://app.<domain>`, and
- * the bare base on a localhost install (the dev default; `.env.example`:
- * control is `http://noite.localhost:9080` locally, `https://app.noite.now` in
- * prod, because `CONTROL_SUBDOMAIN` is `app` there). An explicit origin wins.
- * `null` when the git base is not a URL and no origin was named. */
-export const controlBase = (gitBase: string, named: string): Base | null => {
-  if (named !== "") {
-    return Custom({ origin: named.replace(/\/+$/u, "") });
-  }
-
-  let url: URL;
-
-  try {
-    url = new URL(gitBase);
-  } catch {
-    return null;
-  }
-
-  const host = url.hostname.startsWith("git.")
-    ? url.hostname.slice("git.".length)
-    : url.hostname;
-
-  const local =
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "127.0.0.1" ||
-    host === "[::1]";
-
-  const origin = `${url.protocol}//${local ? host : `app.${host}`}${
-    url.port === "" ? "" : `:${url.port}`
-  }`;
-
-  return local ? Local({ origin }) : Prod({ origin });
-};
-
 /** The resolved-or-refused outcome of one connection attempt. */
 export type Resolution = Data.TaggedEnum<{
   Refused: { readonly error: ConnectionError };
@@ -146,11 +95,10 @@ export type Resolution = Data.TaggedEnum<{
 
 const { Refused, Resolved } = Data.taggedEnum<Resolution>();
 
-/** Resolve every flag in one place: slug, then token, then the git base and
- * its control origin. Order is the refusal precedence the CLI documents. */
+/** Resolve every flag in one place: slug, then token, then the git base.
+ * Order is the refusal precedence the CLI documents. */
 export const resolveConnection = (
   flags: {
-    readonly appUrl?: string;
     readonly slug: string;
     readonly token: string;
     readonly url: string;
@@ -181,27 +129,20 @@ export const resolveConnection = (
       : flags.url
   ).replace(/\/+$/u, "");
 
-  const named = (flags.appUrl ?? "") || (env.NOITE_APP_URL ?? "");
-  const base = controlBase(gitBase, named);
-
-  if (base === null) {
+  if (!URL.canParse(gitBase)) {
     return Refused({
       error: MalformedBase({ gitBase }),
     });
   }
 
   return Resolved({
-    connection: { appUrl: base.origin, base, gitBase, slug, token },
+    connection: { gitBase, slug, token },
   });
 };
 
-/** Resolve the connection flags, or fail with the message the user needs.
- * `appUrl` is the origin every non-git command talks to (the account pages and
- * the MCP endpoint); `--app-url`/`NOITE_APP_URL` names it, else it is derived
- * from the git base. */
+/** Resolve the connection flags, or fail with the message the user needs. */
 export const connection = (
   flags: {
-    readonly appUrl?: string;
     readonly slug: string;
     readonly token: string;
     readonly url: string;

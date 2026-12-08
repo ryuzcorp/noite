@@ -52,18 +52,7 @@ Each environment host needs its own certificate: the edge mints one on demand, a
 
 ## CLI and agents
 
-```sh
-noite environments list --slug my-app
-noite environments create --slug my-app --branch feature-x
-noite environments public staging on --slug my-app
-noite environments deploy staging --slug my-app
-noite environments vars get staging --slug my-app
-noite environments vars set staging API_URL https://api.example.com --slug my-app
-noite environments vars unset staging API_URL --slug my-app
-noite environments delete staging --slug my-app
-```
-
-The commands are thin clients over the install's MCP endpoint ([CLI](/reference/cli)), so an agent gets the same surface: `list_environments`, `create_environment`, `delete_environment`, `deploy_environment`, `set_environment_public`, `environment_env_list`, `environment_env_set` and `environment_env_unset` ([Agents](/reference/mcp)).
+Environments are managed on the app page (Deployments tab) — the CLI has no environment subcommands ([CLI](/reference/cli)). Agents get the same surface over the [MCP tools](/reference/mcp): `list_previews`, `create_preview`, `delete_preview` and `get_preview_url`, scoped by the grant exactly like the `/v2` routes.
 
 ## Limitations
 
