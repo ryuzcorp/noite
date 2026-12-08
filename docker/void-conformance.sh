@@ -727,11 +727,11 @@ revoke_tmp() {
 trap revoke_tmp EXIT
 (cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | tr '\n' ' ' | tr -s ' ' | grep -q " active ") \
   && echo "token list: ok" || { echo "FAIL: token list"; exit 1; }
-TMP_JSON=$((cd "$WORK/$APP" && "$VOID_BIN" project token create --name conformance-tmp --json 2>&1) | tail -1)
+TMP_JSON=$( (cd "$WORK/$APP" && "$VOID_BIN" project token create --name conformance-tmp --json 2>&1) | tail -1)
 TMP_ID=$(echo "$TMP_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
 (cd "$WORK/$APP" && "$VOID_BIN" project token list 2>&1 | grep -q "conformance-tmp") \
   && echo "token list shows tmp: ok" || { echo "FAIL: token list shows tmp"; exit 1; }
-RENEW_JSON=$((cd "$WORK/$APP" && "$VOID_BIN" project token renew "$TMP_ID" --json 2>&1) | tail -1)
+RENEW_JSON=$( (cd "$WORK/$APP" && "$VOID_BIN" project token renew "$TMP_ID" --json 2>&1) | tail -1)
 echo "$RENEW_JSON" | grep -q '"token"' \
   && echo "token renew: ok" || { echo "FAIL: token renew"; exit 1; }
 NEW_ID=$(echo "$RENEW_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
