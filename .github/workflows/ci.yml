@@ -584,6 +584,14 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      # Mint a GitHub OIDC ID token for the runner and exchange it for a
+      # short-lived deploy grant: no long-lived token in secrets. Requires
+      # a trust policy on prod (run once per install):
+      #   noite-runner admin oidc-trust add --repository ryuzcorp/noite \
+      #     --repository-id <numeric id> --ref refs/heads/main \
+      #     --job-workflow-ref 'ryuzcorp/noite/.github/workflows/ci.yml@refs/heads/main' \
+      #     --scope project:read --scope project:deploy --project app
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -602,9 +610,18 @@ jobs:
         working-directory: apps/dashboard
         env:
           VOID_API_URL: https://api.noite.now
-          VOID_TOKEN: ${{ secrets.NOITE_DASHBOARD_VOID_TOKEN }}
         run: |
+          # GitHub-minted ID token for the runner API audience — short-lived,
+          # never stored. `ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN` are provided
+          # by the Actions runtime when `id-token: write` is granted.
+          id_token="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://api.noite.now" | jq -r .value)"
+          grant="$(curl -fsS "$VOID_API_URL/oauth/token" \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+            --data-urlencode "subject_token=$id_token" | jq -r .access_token)"
+          test -n "$grant" && test "$grant" != "null" || { echo "token exchange returned no grant" >&2; exit 1; }
           ./node_modules/.bin/void connect --no-login "$VOID_API_URL" </dev/null
-          ./node_modules/.bin/void deploy --platform void --project app </dev/null
+          VOID_TOKEN="$grant" ./node_modules/.bin/void deploy --platform void --project app </dev/null
       - name: smoke
         run: curl -fsS -o /dev/null -w 'app.noite.now %{http_code}\n' https://app.noite.now/
