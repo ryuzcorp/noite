@@ -3561,12 +3561,14 @@ mod tests {
         // Malformed subject token fails at shape-peek through the real
         // route: no JWKS fetch, no network, same generic error.
         let form = exchange_body("not-a-jwt", oidc::ID_TOKEN_TYPE);
-        let (status, _, bytes) = req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         invalid_grant(&bytes);
         // Wrong subject token type: same, before any fetch.
         let form = exchange_body("x.y.z", "urn:ietf:params:oauth:token-type:access_token");
-        let (status, _, bytes) = req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
+        let (status, _, bytes) =
+            req(&h, "POST", "/oauth/token", None, Some(&form), DASH_ORIGIN).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         invalid_grant(&bytes);
     }
