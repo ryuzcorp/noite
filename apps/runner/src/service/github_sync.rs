@@ -33,7 +33,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::api_error::ApiError;
 use crate::host::{exec, forge, git_identity, import};
@@ -58,15 +57,13 @@ const CHANNEL: &str = "sync";
 /// (`None` when that lookup fails — the local counts stay authoritative).
 /// No clone, so no `upToDate`: the sync answer itself says whether the
 /// origin moved.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GithubSyncStatus {
     pub imported: bool,
     pub owner: Option<String>,
     pub repo: Option<String>,
     #[serde(default, rename = "ref")]
-    #[ts(optional)]
     pub reference: Option<String>,
     pub path: Option<String>,
     pub last_sync_sha: Option<String>,
@@ -79,24 +76,20 @@ pub struct GithubSyncStatus {
 /// Noite commits; `expectedTip` is the compare-and-set the status showed, so
 /// a push that raced the confirmation is refused instead of being silently
 /// built upon. `role` is the caller's app role for the protected-branch rule.
-#[derive(Debug, Clone, Deserialize, TS)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GithubSyncBody {
     #[serde(default)]
-    #[ts(optional)]
     pub expected_tip: Option<String>,
     #[serde(default)]
     pub confirm: bool,
     #[serde(default)]
-    #[ts(optional)]
     pub role: Option<String>,
 }
 
 /// One new commit with the origin's tree, on top of the previous tip.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct SyncedDetail {
     pub sha: String,
     pub origin_sha: String,
@@ -104,9 +97,8 @@ pub struct SyncedDetail {
 }
 
 /// The origin's tree already matches the branch: no commit, no deploy.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct UpToDateDetail {
     pub sha: String,
     pub origin_sha: String,
@@ -115,9 +107,8 @@ pub struct UpToDateDetail {
 /// What a sync did, as the UI's button states read it: `synced` (new commit
 /// + deploy), `upToDate` (no-op), or a 409 (`confirmRequired` count, `tip
 /// moved`, import running, protected branch).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
-#[ts(export)]
 pub enum GithubSyncOutcome {
     Synced(SyncedDetail),
     UpToDate(UpToDateDetail),

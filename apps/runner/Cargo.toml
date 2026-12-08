@@ -62,10 +62,6 @@ instant-xml = "0.7.7"
 # deps). Pinned by the lockfile; `cargo build --locked` enforces it.
 sourcemap = "9"
 utoipa = "5"
-# Generates the TypeScript bindings the UI consumes (apps/noite/src/lib/runner-types)
-# from the structs that cross the JSON boundary. `no-serde-warnings` silences
-# warnings for serde attrs ts-rs does not model (e.g. `alias`).
-ts-rs = { version = "12", features = ["no-serde-warnings"] }
 hickory-resolver = "0.26.3"
 argon2 = "0.6.0"
 # Per-fleet engine proxy (`host::sandbox::engine`): a unix-socket HTTP/1.1

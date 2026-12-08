@@ -21,7 +21,6 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use ts_rs::TS;
 
 use crate::config::Config;
 use crate::db;
@@ -72,9 +71,8 @@ impl Release {
 
 /// `instance.update_status` / `GET /v1/admin/update`: the toggle state, the
 /// running version, and the newest release seen (if any is newer).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct UpdateStatus {
     /// Effective state: stored preference AND not locked off.
     pub enabled: bool,

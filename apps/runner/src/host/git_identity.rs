@@ -6,7 +6,6 @@
 //! which is stable, reveals no address, and keeps the repository's history
 //! attributable to a real account.
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::config::Config;
 
@@ -19,9 +18,8 @@ pub struct Identity {
 /// The `actor` every commit-making route takes (camelCase JSON): the session
 /// user the commit is attributed to. The UI fills it from `sessionUser()`;
 /// creation stores it on the app row, so it serializes too.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct Actor {
     pub user_id: String,
     pub name: String,

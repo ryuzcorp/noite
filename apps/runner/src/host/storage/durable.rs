@@ -4,16 +4,14 @@ use std::time::Duration;
 use anyhow::Context;
 use futures::StreamExt as _;
 use serde::Serialize;
-use ts_rs::TS;
 
 use super::TargetStore;
 use crate::config::Config;
 use crate::host::{exec, s3};
 use sqlx::SqlitePool;
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct DoInstance {
     pub id: String,
     pub scope: String,
@@ -23,9 +21,8 @@ pub struct DoInstance {
     pub preview: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct DoPreview {
     pub app_id: String,
     pub app_slug: String,

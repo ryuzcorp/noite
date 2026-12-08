@@ -31,7 +31,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use ts_rs::TS;
 
 use crate::db;
 
@@ -57,9 +56,8 @@ const FINGERPRINT_FRAMES: usize = 5;
 const REQUEST_TTL: Duration = Duration::from_secs(15 * 60);
 const REQUEST_CAP: usize = 50_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct Frame {
     pub function: String,
     pub location: String,

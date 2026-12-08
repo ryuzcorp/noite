@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use ts_rs::TS;
 
 use crate::api_error::ApiError;
 use crate::host::forge::{self, GitBranch, GitCommitDetail, GitCompare, GitLog, GitRefs};
@@ -19,9 +18,8 @@ use super::apps::app_or_404;
 
 /// Clone/browse coordinates. `url` is the stock remote; `s3Remote` is the
 /// internal layout (debug).
-#[derive(Serialize, TS)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitRemote {
     pub url: String,
     pub username: String,

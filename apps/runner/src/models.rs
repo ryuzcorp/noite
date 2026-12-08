@@ -1,7 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::host::git_identity::Actor;
@@ -19,10 +18,9 @@ use crate::host::git_identity::Actor;
 /// ([`AppStatus`]) follows it a tick later, and every observed write made on
 /// behalf of a deploy/wake/confirm requires `desired_state='running'`, so a
 /// stop always wins the race.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum DesiredState {
     Running,
     Stopped,
@@ -80,10 +78,9 @@ impl DesiredState {
 /// Every write goes through `db::write_app_status` (or
 /// `db::write_environment_status`), which refuses a transition the table
 /// below does not allow and reports it; nothing writes the column directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum AppStatus {
     /// The schema default (`app.status DEFAULT 'pending'`): a row that was
     /// inserted without an observed status. A preview environment is created
@@ -190,10 +187,9 @@ impl AppStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum DeployStatus {
     /// Obliged to run and waiting for the app's in-flight deploy to release
     /// the claim (`claim_wait`); the pipeline's first step moves it on.
@@ -331,9 +327,8 @@ impl DeployWrite {
 /// supervisor's crash or OOM backoff. Its own type because it is process
 /// state — never a column, and never folded into [`AppStatus`], which is
 /// about what the app is doing, not about why the runner is waiting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub enum FleetHold {
     /// The child exited on its own; the next spawn backs off 5 s … 60 s.
     Crash,
@@ -343,18 +338,16 @@ pub enum FleetHold {
 
 /// A held fleet as the API serves it: the reason plus the instant the next
 /// spawn attempt is due. Carried by [`App::fleet_hold`] only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct FleetHoldInfo {
     pub hold: FleetHold,
     /// RFC 3339 instant the next spawn attempt is due.
     pub retry_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct App {
     pub id: String,
     pub slug: String,
@@ -398,7 +391,6 @@ pub struct App {
     /// state, never a column, and it never changes [`AppStatus`].
     #[sqlx(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub fleet_hold: Option<FleetHoldInfo>,
     /// Whether the runner may still deploy the git tip on its own
     /// ([`AutoDeploy`]). Derived from the deploy rows on every read, so it is
@@ -426,9 +418,8 @@ impl App {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct Deploy {
     pub id: String,
     pub app_id: String,
@@ -474,10 +465,9 @@ pub struct Deploy {
 /// The intent is set once, when the row is created, and never changes: it
 /// describes the request that started the run, so a rollback whose pipeline
 /// then fails is still a rollback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum DeployIntent {
     /// A push to the app's branch, a web commit, or the reconcile sweep
     /// catching up with the tip.
@@ -549,9 +539,8 @@ impl DeployIntent {
 ///
 /// `Eligible` and `Failing` allow an automatic deploy; `Exhausted` and
 /// `Stopped` block one **for the sha they name** — a new sha is a new start.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", tag = "state")]
-#[ts(export)]
 pub enum AutoDeploy {
     /// No blocking history: the tip may deploy.
     #[default]
@@ -600,9 +589,8 @@ impl AutoDeploy {
 /// A value outside this set cannot be decoded: a hand-edited marker fails
 /// loudly at read instead of silently routing a secret through the wrong
 /// merge (the bug this type closes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(rename_all = "kebab-case")]
-#[ts(export)]
 pub enum EnvSource {
     /// Operator-written (`''`).
     #[serde(rename = "")]
@@ -644,9 +632,8 @@ impl EnvSource {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppEnv {
     pub app_id: String,
     pub name: String,
@@ -660,10 +647,9 @@ pub struct AppEnv {
 /// What an environment was created from: a pushed branch. It stays a closed
 /// type (and a column) because installed rows carry it; the retired
 /// `workspace` value is torn down at boot and can no longer be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum EnvironmentKind {
     Branch,
 }
@@ -683,9 +669,8 @@ impl EnvironmentKind {
 /// One preview environment: its own cello fleet at `<label>.<slug>.<base>`,
 /// with its own bucket prefix (`envs/<slug>/<label>`) and its own storage.
 /// `main` is the app itself, never an environment.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct Environment {
     pub id: String,
     pub app_id: String,
@@ -731,9 +716,8 @@ pub struct Environment {
 /// One app's live state: its row and its preview environments, as the
 /// control UI's status badges show them (`GET /v1/apps/{id}/state/stream`
 /// re-sends it whenever either changes).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppStateFrame {
     pub app: App,
     pub environments: Vec<Environment>,
@@ -768,10 +752,9 @@ impl Environment {
 /// pending -> absent     (rival verified first; its verify drops our row)
 /// any     -> absent     (explicit remove)
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum DomainStatus {
     Pending,
     Verified,
@@ -783,9 +766,8 @@ impl DomainStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppDomain {
     pub app_id: String,
     pub hostname: String,
@@ -824,9 +806,8 @@ pub struct AppLimit {
 /// percentiles are the edges' own (p50/p95 over that hour's served requests,
 /// from the log-scale histogram) and the memory is the fleet cgroup's peak and
 /// mean over the hour — no sums the reader has to divide.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppMetric {
     pub app_id: String,
     /// The hour this row counts (`…T07:00:00Z`).
@@ -845,9 +826,8 @@ pub struct AppMetric {
 /// privacy-trimmed at write time — a coarse browser/OS name, the query-less
 /// path, the host-only referrer — and the window fold keeps the top 10 per
 /// kind with the rest under `(other)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct BreakdownEntry {
     pub value: String,
     pub requests: i64,
@@ -856,9 +836,8 @@ pub struct BreakdownEntry {
 /// The Metrics tab's Analytics cards over one window: per-kind entries
 /// sorted by requests desc, each already folded to its top 10 plus a
 /// trailing `(other)`. Served by `GET /v1/apps/{id}/metrics/breakdown`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct MetricsBreakdown {
     pub browsers: Vec<BreakdownEntry>,
     pub os: Vec<BreakdownEntry>,
@@ -877,10 +856,9 @@ pub struct MetricsBreakdown {
 /// open -> ignored   -> open  (an occurrence after ignore: regressed)
 /// resolved <-> ignored       (explicit triage)
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-#[ts(export)]
 pub enum IssueStatus {
     Open,
     Resolved,
@@ -900,9 +878,8 @@ impl IssueStatus {
 
 /// One grouped error (host/errors.rs): every occurrence with the same
 /// fingerprint. `regressed` marks a resolved issue that fired again.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct ErrorIssue {
     pub fingerprint: String,
     pub kind: String,
@@ -949,9 +926,8 @@ pub struct ErrorEvent {
     pub environment: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppEvent {
     pub id: String,
     pub app_id: String,
@@ -964,9 +940,8 @@ pub struct AppEvent {
     pub ts: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppUserProps {
     pub app_id: String,
     pub user_id: String,
@@ -974,9 +949,8 @@ pub struct AppUserProps {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct AppInsight {
     pub app_id: String,
     pub title: String,

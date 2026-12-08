@@ -85,20 +85,17 @@ pub async fn blob(
 
 /// One browser-edited file: validated path + content, text or a base64
 /// upload (`encoding` absent means `utf8`).
-#[derive(serde::Deserialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(serde::Deserialize)]
 pub struct SourceCommitFile {
     pub path: String,
     pub content: String,
     #[serde(default)]
-    #[ts(optional)]
     pub encoding: Option<web_commit::WebEncoding>,
 }
 
 /// One browser file move: the blob at `from` is re-pointed at `to` without
 /// reading it.
-#[derive(serde::Deserialize, ts_rs::TS)]
-#[ts(export)]
+#[derive(serde::Deserialize)]
 pub struct SourceCommitMove {
     pub from: String,
     pub to: String,
@@ -108,37 +105,30 @@ pub struct SourceCommitMove {
 /// and the paths to delete, a short message, the session user the commit is
 /// attributed to, and — when the UI commits to something other than `main` —
 /// the target branch, plus the ref a new branch starts from.
-#[derive(serde::Deserialize, ts_rs::TS)]
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct SourceCommitBody {
     pub actor: git_identity::Actor,
     pub files: Vec<SourceCommitFile>,
     /// File moves; absent or empty means none.
     #[serde(default)]
-    #[ts(as = "Option<Vec<SourceCommitMove>>", optional)]
     pub moves: Vec<SourceCommitMove>,
     /// Paths to delete; absent or empty means none.
     #[serde(default)]
-    #[ts(as = "Option<Vec<String>>", optional)]
     pub deletes: Vec<String>,
     pub message: String,
     #[serde(default)]
-    #[ts(optional)]
     pub branch: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub from_sha: Option<String>,
     /// The caller's compare-and-set precondition: the branch must still be at
     /// this commit (a ref or sha resolving to it) or the commit is refused with
     /// "tip moved". Absent keeps the browser's read-then-write behaviour.
     #[serde(default)]
-    #[ts(optional)]
     pub expected_tip: Option<String>,
     /// The caller's app role; `require_pr` blocks a non-admin commit to
     /// `main` (`None` counts as a non-admin).
     #[serde(default)]
-    #[ts(optional)]
     pub role: Option<String>,
 }
 

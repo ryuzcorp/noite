@@ -18,7 +18,6 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use ts_rs::TS;
 
 use crate::config::{Config, CONTROL_UPSTREAM_URL};
 use crate::db;
@@ -42,8 +41,7 @@ const RESEND_AFTER_HOURS: i64 = 24;
 /// The exact PostHog capture body. `api_key`/`distinct_id` are PostHog's own
 /// snake_case body keys, and `properties` carries the heartbeat facts plus the
 /// two `$`-prefixed PostHog controls. Serialized as-is into the request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TelemetryEvent {
     pub api_key: String,
     pub event: String,
@@ -53,8 +51,7 @@ pub struct TelemetryEvent {
 }
 
 /// The heartbeat facts. Property names are the contract's, exactly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TelemetryProperties {
     pub version: String,
     pub cello_version: String,
@@ -82,9 +79,8 @@ pub struct TelemetryProperties {
 /// `telemetry.get` / `GET /v1/admin/telemetry` and the `set` reply. `enabled`
 /// is the effective state (stored preference AND not locked); `setting` is
 /// what the operator stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct TelemetryStatus {
     pub enabled: bool,
     pub setting: bool,

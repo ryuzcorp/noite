@@ -6,7 +6,7 @@ Every lifecycle in the product is one closed type with one transition point (dec
 
 - Never compare status strings or combine flags to infer a state. Read the type, branch with an exhaustive `match`/`switch` (`satisfies Record<Tag, …>` tables in TS), and add new states as variants.
 - Adding a variant means updating its transition table/diagram in the module doc and its table test in the same change. Every machine module documents its states (mermaid `stateDiagram-v2` or a table) and has a `*.test.ts`/`#[test]` transition table.
-- Persisted state keeps its wire/DB strings. Runner statuses are Rust enums (sqlx TEXT, ts-rs unions in `apps/noite/src/lib/runner-types/`) written only by guarded `UPDATE … WHERE status IN (predecessors)` writers that report `Applied`/`Refused`, never by an unconditional `SET status`.
+- Persisted state keeps its wire/DB strings. Runner statuses are Rust enums (sqlx TEXT, mirrored as unions in `apps/noite/src/lib/runner-types/`) written only by guarded `UPDATE … WHERE status IN (predecessors)` writers that report `Applied`/`Refused`, never by an unconditional `SET status`.
 - A stale async answer is refused by a token, epoch or generation carried in the state (`pane-view.ts` token, `FleetEntry` epoch, sandbox lease generation, `swrEpoch`), never by a "still mounted" flag.
 
 Runner paths are under `apps/runner/src/`; control paths (`http/`, `lib/`) under `apps/noite/src/`.

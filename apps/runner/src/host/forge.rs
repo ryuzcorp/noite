@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use serde::Serialize;
-use ts_rs::TS;
 
 use crate::config::Config;
 use crate::host::exec;
@@ -39,9 +38,8 @@ const MAX_COMPARE_COMMITS: usize = 250;
 const US: char = '\u{1f}';
 
 /// One commit's metadata, as the UI lists it.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitCommitSummary {
     pub sha: String,
     pub parents: Vec<String>,
@@ -54,9 +52,8 @@ pub struct GitCommitSummary {
 }
 
 /// One branch tip, with its distance from `main`.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitBranch {
     pub name: String,
     pub sha: String,
@@ -69,9 +66,8 @@ pub struct GitBranch {
 
 /// Every branch plus what the Source page needs to pick a default: the
 /// deployed sha when there is one.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitRefs {
     pub default_branch: String,
     pub deployed_sha: Option<String>,
@@ -79,18 +75,16 @@ pub struct GitRefs {
 }
 
 /// One page of history. `nextSkip` is null on the last page.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitLog {
     pub commits: Vec<GitCommitSummary>,
     pub next_skip: Option<i64>,
 }
 
 /// How one file changed between two trees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export)]
 pub enum GitFileStatus {
     Added,
     Modified,
@@ -99,9 +93,8 @@ pub enum GitFileStatus {
 }
 
 /// One file in a diff. `additions`/`deletions` are null for a binary file.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitFileStat {
     pub path: String,
     pub old_path: Option<String>,
@@ -112,9 +105,8 @@ pub struct GitFileStat {
 
 /// One commit: metadata, body, files and the patch against its first parent
 /// (or the empty tree for a root commit).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitCommitDetail {
     pub commit: GitCommitSummary,
     pub body: String,
@@ -125,9 +117,8 @@ pub struct GitCommitDetail {
 
 /// `base..head`: the commits only on `head`, the three-dot file list and
 /// patch, and whether a squash merge would land cleanly.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct GitCompare {
     pub base: String,
     pub head: String,

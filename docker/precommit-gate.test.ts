@@ -13,7 +13,6 @@ import path from "node:path";
 
 import {
   areaOf,
-  diffManifests,
   extractSchemaAllowlist,
   initScratchRepo,
   materializeCandidate,
@@ -21,7 +20,6 @@ import {
   resolveHookTargetDir,
   runGate,
   rustPlan,
-  snapshotTypes,
   verifyCandidate,
 } from "./precommit-gate";
 import type { GateEnv } from "./precommit-gate";
@@ -498,7 +496,7 @@ describe("runGate", () => {
     expect(compose?.detail).toMatch(/docker-xyz/u);
   });
 
-  test("runs the full Rust chain plus parity when runner files are staged", () => {
+  test("runs the full Rust chain when runner files are staged", () => {
     const runnerRepo = makeRepo();
     commitFixtures(runnerRepo);
     stage(runnerRepo, "apps/runner/src/x.rs", "fn x() {}\n");
@@ -518,7 +516,6 @@ describe("runGate", () => {
       "cargo check",
       "cargo clippy",
       "cargo test",
-      "runner contract parity",
     ]) {
       expect(
         withRunner.outcomes.some(
@@ -543,7 +540,6 @@ describe("runGate", () => {
       "cargo check",
       "cargo clippy",
       "cargo test",
-      "runner contract parity",
     ]) {
       expect(
         withoutRunner.outcomes.some(
@@ -674,11 +670,9 @@ describe("runGate", () => {
     ).toBe(true);
   });
 
-  test("rustPlan picks full, export-only, or skip", () => {
-    expect(rustPlan(true, false)).toBe("full");
-    expect(rustPlan(true, true)).toBe("full");
-    expect(rustPlan(false, true)).toBe("export-only");
-    expect(rustPlan(false, false)).toBe("skip");
+  test("rustPlan picks full or skip", () => {
+    expect(rustPlan(true)).toBe("full");
+    expect(rustPlan(false)).toBe("skip");
   });
 
   test("extracts the indented heredoc allowlist", () => {
@@ -724,23 +718,6 @@ describe("runGate", () => {
         process.env.XDG_CACHE_HOME = saved;
       }
     }
-  });
-
-  test("type manifests detect added, removed, and changed files", () => {
-    const types = path.join(dir, "types");
-    mkdirSync(types, { recursive: true });
-    writeFileSync(path.join(types, "A.ts"), "a");
-    writeFileSync(path.join(types, "B.ts"), "b");
-    const before = snapshotTypes(types);
-    expect(diffManifests(before, snapshotTypes(types))).toEqual([]);
-    writeFileSync(path.join(types, "A.ts"), "changed");
-    writeFileSync(path.join(types, "C.ts"), "new");
-    rmSync(path.join(types, "B.ts"));
-    expect(diffManifests(before, snapshotTypes(types))).toEqual([
-      "A.ts",
-      "B.ts",
-      "C.ts",
-    ]);
   });
 
   test("schema allowlist mismatch fails naming got versus want", () => {
@@ -830,45 +807,7 @@ describe("runGate", () => {
     expect(shared.startsWith(repo)).toBe(false);
   });
 
-  test("types-only staging runs just the export test plus parity", () => {
-    const repo = makeRepo();
-    commitFixtures(repo);
-    stage(
-      repo,
-      "apps/noite/src/lib/runner-types/Foo.ts",
-      "export const x = 1;\n"
-    );
-
-    const { bun, bunx, cargo, docker, sqlite3 } = passFakes();
-
-    const report = runGate({
-      pathPrefix: fakeBin,
-      root: repo,
-      targetDir: targetDir(),
-      tools: { bun, bunx, cargo, docker, sqlite3 },
-    });
-
-    expect(report.code).toBe(0);
-    expect(
-      report.outcomes.some(
-        (outcome) => outcome.name === "cargo test" && outcome.status === "pass"
-      )
-    ).toBe(true);
-    expect(
-      report.outcomes.some(
-        (outcome) =>
-          outcome.name === "runner contract parity" && outcome.status === "pass"
-      )
-    ).toBe(true);
-    expect(report.outcomes.some(({ name }) => name === "cargo check")).toBe(
-      false
-    );
-    expect(report.outcomes.some(({ name }) => name === "cargo clippy")).toBe(
-      false
-    );
-  });
-
-  test("gate env scrubs service pointers, ts-rs controls, and ports", () => {
+  test("gate env scrubs service pointers and ports", () => {
     const repo = makeRepo();
     commitFixtures(repo);
     stage(repo, "apps/runner/src/x.rs", "fn x() {}\n");
@@ -879,7 +818,7 @@ describe("runGate", () => {
     // Created after passFakes so this recording fake wins fakeBin/cargo.
     const cargo = writeFake(
       "cargo",
-      `echo "ARGS=$* TARGET=\${CARGO_TARGET_DIR:-unset} RUSTFS=\${NOITE_TEST_RUSTFS_ENDPOINT:-unset} KEYS=\${NOITE_TEST_RUSTFS_KEYS:-unset} S3=\${S3_ENDPOINT:-unset} AWS=\${AWS_SECRET_ACCESS_KEY:-unset} TSRSEXP=\${TS_RS_EXPORT_DIR:-unset} TSRSLI=\${TS_RS_LARGE_INT:-unset} HP=\${HTTP_PORT:-unset} HPS=\${HTTPS_PORT:-unset} GH=\${GH_TOKEN:-unset}" >> "${record}"\nexit 0`
+      `echo "ARGS=$* TARGET=\${CARGO_TARGET_DIR:-unset} RUSTFS=\${NOITE_TEST_RUSTFS_ENDPOINT:-unset} KEYS=\${NOITE_TEST_RUSTFS_KEYS:-unset} S3=\${S3_ENDPOINT:-unset} AWS=\${AWS_SECRET_ACCESS_KEY:-unset} HP=\${HTTP_PORT:-unset} HPS=\${HTTPS_PORT:-unset} GH=\${GH_TOKEN:-unset}" >> "${record}"\nexit 0`
     );
 
     const saved = {
@@ -890,16 +829,12 @@ describe("runGate", () => {
       NOITE_TEST_RUSTFS_ENDPOINT: process.env.NOITE_TEST_RUSTFS_ENDPOINT,
       NOITE_TEST_RUSTFS_KEYS: process.env.NOITE_TEST_RUSTFS_KEYS,
       S3_ENDPOINT: process.env.S3_ENDPOINT,
-      TS_RS_EXPORT_DIR: process.env.TS_RS_EXPORT_DIR,
-      TS_RS_LARGE_INT: process.env.TS_RS_LARGE_INT,
     };
 
     process.env.NOITE_TEST_RUSTFS_ENDPOINT = "http://prod-internal:9000";
     process.env.NOITE_TEST_RUSTFS_KEYS = "root:secret";
     process.env.S3_ENDPOINT = "http://prod-internal:9000";
     process.env.AWS_SECRET_ACCESS_KEY = "prod-secret";
-    process.env.TS_RS_EXPORT_DIR = "/tmp/escape-hatch";
-    process.env.TS_RS_LARGE_INT = "bigint";
     process.env.HTTP_PORT = "8090";
     process.env.HTTPS_PORT = "8443";
     process.env.GH_TOKEN = "prod-token";
@@ -924,8 +859,6 @@ describe("runGate", () => {
         expect(line).toContain("KEYS=unset");
         expect(line).toContain("S3=unset");
         expect(line).toContain("AWS=unset");
-        expect(line).toContain("TSRSEXP=unset");
-        expect(line).toContain("TSRSLI=unset");
         expect(line).toContain("HP=unset");
         expect(line).toContain("HPS=unset");
         expect(line).toContain("GH=unset");

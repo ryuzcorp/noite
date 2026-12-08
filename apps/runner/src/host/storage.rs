@@ -3,7 +3,6 @@
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
-use ts_rs::TS;
 
 use crate::config::Config;
 use crate::host::credentials::Scope;
@@ -71,9 +70,8 @@ impl<'a> TargetStore<'a> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct StorageItem {
     pub app_id: String,
     pub app_slug: String,

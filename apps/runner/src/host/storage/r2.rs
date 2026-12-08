@@ -14,7 +14,6 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::Deserialize;
 use serde::Serialize;
-use ts_rs::TS;
 
 use super::TargetStore;
 use crate::config::Config;
@@ -42,18 +41,16 @@ const R2_PREVIEW_FETCH_CAP: u64 = 1_048_576;
 const CELD_TIMEOUT: Duration = Duration::from_secs(120);
 const CELD_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct R2Folder {
     pub name: String,
     /// Key prefix of the folder, including its trailing `/`.
     pub prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct R2Object {
     pub key: String,
     pub name: String,
@@ -63,9 +60,8 @@ pub struct R2Object {
     pub etag: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct R2Preview {
     pub app_id: String,
     pub app_slug: String,
@@ -78,9 +74,8 @@ pub struct R2Preview {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct R2File {
     pub key: String,
     pub size: i64,

@@ -36,9 +36,8 @@ pub const MAX_COMMIT_BODY_BYTES: usize = 40 * 1024 * 1024;
 
 /// How a commit file's `content` is carried: `utf8` (or absent) is text,
 /// `base64` is raw uploaded bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export)]
 pub enum WebEncoding {
     Utf8,
     Base64,

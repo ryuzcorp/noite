@@ -2,7 +2,6 @@
 //! hourly/series shaping the errors SSE stream also consumes.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::api_error::ApiError;
 use crate::db;
@@ -13,8 +12,7 @@ use crate::AppState;
 use super::environments::role_ok;
 
 /// Per-status issue counts.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Serialize)]
 pub struct ErrorCounts {
     pub open: i64,
     pub resolved: i64,
@@ -22,9 +20,8 @@ pub struct ErrorCounts {
 }
 
 /// One issue plus its 24-hour series (the `hourly` field the routes inline).
-#[derive(Debug, Serialize, TS)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct ErrorIssueView {
     #[serde(flatten)]
     pub issue: ErrorIssue,
@@ -32,17 +29,15 @@ pub struct ErrorIssueView {
 }
 
 /// The `errors.list` result and the errors stream frame.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Serialize)]
 pub struct ErrorIssueList {
     pub issues: Vec<ErrorIssueView>,
     pub counts: ErrorCounts,
 }
 
 /// One stored occurrence with its frames/logs parsed from their JSON text.
-#[derive(Debug, Serialize, TS)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct ErrorEventView {
     pub ts_us: i64,
     pub trace_id: String,
@@ -68,8 +63,7 @@ pub struct ErrorEventView {
 }
 
 /// The `errors.get` result: the issue plus its recent events.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Serialize)]
 pub struct ErrorIssueDetail {
     pub issue: ErrorIssueView,
     pub events: Vec<ErrorEventView>,
@@ -284,9 +278,8 @@ pub async fn set_status(
 
 /// An app's public error-ingest identity: the stable numeric project id in
 /// its DSN and envelope path, plus the key that authenticates envelope posts.
-#[derive(Debug, Serialize, TS)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct IngestKeyView {
     pub project_id: i64,
     pub key: String,

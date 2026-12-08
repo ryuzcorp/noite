@@ -4,8 +4,8 @@ import core from "ultracite/oxlint/core";
 
 export default defineConfig({
   extends: [core, antiSlop],
-  // ts-rs bindings are generated (apps/runner -> src/lib/runner-types) and
-  // checked for drift in CI; reformatting them would fight the generator.
+  // runner-types/ stays generated until slice 3 deletes apps/noite; linting
+  // it would fight the checked-in output.
   // apps/dashboard is a standalone VICE app with its own oxlint config and
   // plugins (installed from its own lockfile), checked by its own gate.
   ignorePatterns: [

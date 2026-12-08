@@ -13,14 +13,14 @@
  *   partial staging or a concurrent worktree edit cannot leak in. The temp
  *   checkout itself stays exact: only cargo's own cache lives elsewhere.
  * - Gates run with GIT, cargo target-dir, service-pointer (RustFS/S3/AWS),
- *   ts-rs export-control, compose-port, and token variables scrubbed, from
+ *   compose-port, and token variables scrubbed, from
  *   outside any work tree, so nothing they spawn can act on the real index
- *   or worktree, point integration tests at a live store, redirect the
- *   bindings export, or inherit the operator's ports.
+ *   or worktree, point integration tests at a live store,
+ *   or inherit the operator's ports.
  * - Every gate reuses the exact CI command (same script, same flags). The
  *   frozen root/UI installs go through `.github/scripts/bun-install.sh`
  *   itself, with CI's `--frozen-lockfile --prefer-offline` flags.
- * - Rust gates (`fmt`, `check`, `clippy`, `test`, contract parity) run on
+ * - Rust gates (`fmt`, `check`, `clippy`, `test`) run on
  *   runner changes with a hook-owned `CARGO_TARGET_DIR` under the per-repo
  *   XDG cache — never the worktree's `target/`, never another agent's
  *   build. The first run warms dependency artifacts; later commits reuse
@@ -118,20 +118,12 @@ export const areaOf = (file: string): GateArea => {
 };
 
 /**
- * Which Rust validation a candidate needs: the full job when the generator
- * changed, just the bindings export test when only the generated files are
- * staged, nothing otherwise. Exported for tests.
+ * Whether a candidate needs Rust validation: the full job when the runner
+ * changed, nothing otherwise. Exported for tests.
  */
-export const rustPlan = (
-  runnerStaged: boolean,
-  typesStaged: boolean
-): "export-only" | "full" | "skip" => {
+export const rustPlan = (runnerStaged: boolean): "full" | "skip" => {
   if (runnerStaged) {
     return "full";
-  }
-
-  if (typesStaged) {
-    return "export-only";
   }
 
   return "skip";
@@ -276,61 +268,6 @@ export const extractSchemaAllowlist = (checkYml: string): string[] => {
   );
 };
 
-/** Content manifest (relative path + sha256) of the generated TS bindings. */
-export const snapshotTypes = (typesDir: string): Map<string, string> => {
-  const manifest = new Map<string, string>();
-
-  const walk = (dir: string, rel: string): void => {
-    let names: string[] = [];
-
-    try {
-      names = readdirSync(dir);
-    } catch {
-      return;
-    }
-
-    for (const name of names.toSorted()) {
-      const full = path.join(dir, name);
-      const key = rel === "" ? name : `${rel}/${name}`;
-
-      if (lstatSync(full).isDirectory()) {
-        walk(full, key);
-      } else if (lstatSync(full).isFile()) {
-        manifest.set(
-          key,
-          createHash("sha256").update(readFileSync(full)).digest("hex")
-        );
-      }
-    }
-  };
-
-  walk(typesDir, "");
-
-  return manifest;
-};
-
-/** Names added, removed, or changed between two type manifests. */
-export const diffManifests = (
-  before: Map<string, string>,
-  after: Map<string, string>
-): string[] => {
-  const changed: string[] = [];
-
-  for (const [name, hash] of before) {
-    if (after.get(name) !== hash) {
-      changed.push(name);
-    }
-  }
-
-  for (const name of after.keys()) {
-    if (!before.has(name)) {
-      changed.push(name);
-    }
-  }
-
-  return changed.toSorted();
-};
-
 export interface GateOutcome {
   detail: string;
   name: string;
@@ -424,9 +361,7 @@ const tail = (out: string): string => out.split("\n").slice(-20).join("\n");
  * provisions a store: a user env must not redirect the runner integration
  * tests at production or a shared bucket — they skip without an endpoint,
  * exactly like CI without its service; hosted qualification keeps its own
- * isolated container), minus the ts-rs export controls (the candidate's
- * `.cargo/config.toml` must govern where bindings land and how ints
- * render), and minus the compose ports (the base render asserts the
+ * isolated container), and minus the compose ports (the base render asserts the
  * defaults; the TLS/e2e legs pass explicit overrides per invocation).
  * The candidate dir sits outside any work tree, so a gate that shells out
  * to git anyway fails loudly instead of touching the repo. */
@@ -445,8 +380,6 @@ const gateEnv = (pathPrefix?: string): GateEnv => {
     AWS_ACCESS_KEY_ID: true,
     AWS_SECRET_ACCESS_KEY: true,
     AWS_SESSION_TOKEN: true,
-    TS_RS_EXPORT_DIR: true,
-    TS_RS_LARGE_INT: true,
     HTTP_PORT: true,
     HTTPS_PORT: true,
     GH_TOKEN: true,
@@ -588,7 +521,6 @@ interface SectionContext {
   fail: NoteFn;
   gate: GateFn;
   has: AreaFn;
-  hasTypesStaged: boolean;
   installer: string;
   pass: NoteFn;
   root: string;
@@ -921,52 +853,10 @@ const runComposeGate = (ctx: SectionContext): void => {
   }
 };
 
-const checkContractParity = (
-  typesDir: string,
-  baseline: Map<string, string>,
-  fail: NoteFn,
-  pass: NoteFn
-): void => {
-  let changed: string[];
-
-  try {
-    changed = diffManifests(baseline, snapshotTypes(typesDir));
-  } catch (error) {
-    fail(
-      "runner contract parity",
-      error instanceof Error ? error.message : String(error)
-    );
-
-    return;
-  }
-
-  if (changed.length === 0) {
-    pass("runner contract parity", "bindings match the generator");
-
-    return;
-  }
-
-  fail(
-    "runner contract parity",
-    `regenerated bindings differ from the staged tree (${changed.join(", ")}): regenerate with \`cargo test --locked\` in apps/runner and stage the result`
-  );
-};
-
 const runRustGates = (ctx: SectionContext): void => {
-  const {
-    fail,
-    gate,
-    has,
-    hasTypesStaged,
-    pass,
-    root,
-    skip,
-    targetDirOverride,
-    tmp,
-    tools,
-  } = ctx;
+  const { fail, gate, has, root, skip, targetDirOverride, tmp, tools } = ctx;
 
-  const plan = rustPlan(has("runner"), hasTypesStaged);
+  const plan = rustPlan(has("runner"));
 
   if (plan === "skip") {
     for (const name of [
@@ -974,12 +864,8 @@ const runRustGates = (ctx: SectionContext): void => {
       "cargo check",
       "cargo clippy",
       "cargo test",
-      "runner contract parity",
     ]) {
-      skip(
-        name,
-        "no apps/runner/** or runner-types staged (main CI covers the Rust job)"
-      );
+      skip(name, "no apps/runner/** staged (main CI covers the Rust job)");
     }
 
     return;
@@ -997,7 +883,6 @@ const runRustGates = (ctx: SectionContext): void => {
   }
 
   const runner = path.join(tmp, "apps/runner");
-  const typesDir = path.join(tmp, "apps/noite/src/lib/runner-types");
   const targetDir = resolveHookTargetDir(root, targetDirOverride);
   const cargoEnv = { CARGO_TARGET_DIR: targetDir };
   let targetReady = true;
@@ -1018,7 +903,6 @@ const runRustGates = (ctx: SectionContext): void => {
       "cargo check",
       "cargo clippy",
       "cargo test",
-      "runner contract parity",
     ]) {
       skip(name, "hook target dir unavailable (see cargo check failure above)");
     }
@@ -1026,39 +910,26 @@ const runRustGates = (ctx: SectionContext): void => {
     return;
   }
 
-  if (plan === "full") {
-    const formatted =
-      gate("cargo fmt", [cargo, "fmt", "--check"], runner) &&
-      gate(
-        "cargo check",
-        [cargo, "check", "--locked", "--all-targets"],
-        runner,
-        cargoEnv
-      ) &&
-      gate(
-        "cargo clippy",
-        [cargo, "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
-        runner,
-        cargoEnv
-      );
+  const formatted =
+    gate("cargo fmt", [cargo, "fmt", "--check"], runner) &&
+    gate(
+      "cargo check",
+      [cargo, "check", "--locked", "--all-targets"],
+      runner,
+      cargoEnv
+    ) &&
+    gate(
+      "cargo clippy",
+      [cargo, "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
+      runner,
+      cargoEnv
+    );
 
-    if (!formatted) {
-      return;
-    }
-  }
-
-  const testArgs =
-    plan === "full"
-      ? ["test", "--locked"]
-      : ["test", "--locked", "export_bindings"];
-
-  const baseline = snapshotTypes(typesDir);
-
-  if (!gate("cargo test", [cargo, ...testArgs], runner, cargoEnv)) {
+  if (!formatted) {
     return;
   }
 
-  checkContractParity(typesDir, baseline, fail, pass);
+  gate("cargo test", [cargo, "test", "--locked"], runner, cargoEnv);
 };
 
 const runUiGates = (ctx: SectionContext): void => {
@@ -1233,9 +1104,9 @@ const runDashboardGates = (ctx: SectionContext): void => {
  * node_modules): record the rest as explicit skips instead of piling
  * missing-dependency noise onto the real failure. */
 const skipAbortedInstall = (
-  ctx: Pick<SectionContext, "has" | "hasTypesStaged" | "skip">
+  ctx: Pick<SectionContext, "has" | "skip">
 ): void => {
-  const { has, hasTypesStaged, skip } = ctx;
+  const { has, skip } = ctx;
 
   for (const name of [
     "lint + format (ultracite check)",
@@ -1256,13 +1127,12 @@ const skipAbortedInstall = (
     skip("script unit tests", "aborted: root install failed");
   }
 
-  if (rustPlan(has("runner"), hasTypesStaged) !== "skip") {
+  if (rustPlan(has("runner")) !== "skip") {
     for (const name of [
       "cargo fmt",
       "cargo check",
       "cargo clippy",
       "cargo test",
-      "runner contract parity",
     ]) {
       skip(name, "aborted: root install failed");
     }
@@ -1369,11 +1239,6 @@ export const runGate = (options: GateOptions): GateReport => {
 
   const has = (area: GateArea): boolean => (counts.get(area) ?? 0) > 0;
 
-  /** Generated bindings staged directly (hand-edit or regen without the generator change). */
-  const hasTypesStaged = files.some((file) =>
-    file.startsWith("apps/noite/src/lib/runner-types/")
-  );
-
   const areaSummary = [...counts.entries()]
     .map(([area, count]) => `${area}×${count}`)
     .join(" ");
@@ -1457,7 +1322,6 @@ export const runGate = (options: GateOptions): GateReport => {
       fail,
       gate,
       has,
-      hasTypesStaged,
       installer,
       pass,
       root,
@@ -1469,7 +1333,7 @@ export const runGate = (options: GateOptions): GateReport => {
     };
 
     if (!gate("root deps (frozen)", [sh, installer], tmp)) {
-      skipAbortedInstall({ has, hasTypesStaged, skip });
+      skipAbortedInstall({ has, skip });
 
       return finish();
     }

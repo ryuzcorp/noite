@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::bail;
 use serde::Serialize;
-use ts_rs::TS;
 
 use crate::config::Config;
 use crate::host::{exec, forge, rehydrate};
@@ -20,31 +19,27 @@ pub const MAX_PATCH: usize = 1024 * 1024;
 /// tree), not a checkout size. `truncated` marks a capped listing.
 pub const MAX_TREE_FILES: usize = 5_000;
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct TreeEntry {
     pub path: String,
     pub size: u64,
     /// Git blob id (40 hex): the Workspace hashes its checkout against it.
     pub sha: String,
     /// Blob mode: `100644`, `100755` or `120000` (symlink).
-    #[ts(type = "\"100644\" | \"100755\" | \"120000\"")]
     pub mode: String,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct TreeResponse {
     pub sha: String,
     pub files: Vec<TreeEntry>,
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct BlobResponse {
     pub sha: String,
     pub path: String,

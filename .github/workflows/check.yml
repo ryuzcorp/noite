@@ -192,34 +192,6 @@ jobs:
           void_upload
           EOF
 
-  # The UI's runner contract is generated from the Rust structs (apps/runner
-  # `#[ts(export)]` derives -> apps/noite/src/lib/runner-types). A Rust change
-  # that is not regenerated would ship a stale contract, so regenerate and
-  # fail on any diff there. Both callers (ci.yml on PRs, images.yml on main
-  # and release tags) get it, which is why it lives in this shared workflow
-  # rather than ci.yml's `rust` job.
-  types:
-    runs-on: ubuntu-latest
-    # ~3x the 1.4 min p95 (50 runs, 2026-11-11), floor 10.
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: apps/runner
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # The Rust workspace lives at apps/runner, not the repo root.
-          workspaces: apps/runner
-      - name: regenerate TypeScript bindings
-        run: cargo test --locked export_bindings
-      - name: generated types are committed and current
-        working-directory: .
-        run: |
-          git diff --exit-code -- apps/noite/src/lib/runner-types
-          test -z "$(git status --porcelain apps/noite/src/lib/runner-types)"
-
   # The control UI's unit tests, from a checkout: among them the guard that
   # every `/api/...` path the browser requests has a committed route file
   # (alpha.6 shipped without the logs stream route because `.gitignore` hid

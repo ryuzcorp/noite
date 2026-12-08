@@ -8,7 +8,6 @@
 //! environment" into a token only the runner can mint.
 
 use serde::Serialize;
-use ts_rs::TS;
 
 use crate::api_error::ApiError;
 use crate::host::env_gate;
@@ -17,9 +16,8 @@ use crate::AppState;
 use super::apps::app_or_404;
 
 /// The token the control UI hands back on `<env host>/__noite/auth?token=`.
-#[derive(Serialize, TS)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct EnvGrant {
     pub token: String,
 }

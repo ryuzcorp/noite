@@ -17,7 +17,6 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use ts_rs::TS;
 
 use super::TargetStore;
 use crate::config::Config;
@@ -39,25 +38,22 @@ pub const MAX_PAGE_SIZE: i64 = 100;
 // Outputs (camelCase JSON, mirrored by `apps/noite/src/lib/runner.ts`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1TableInfo {
     pub name: String,
     pub row_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1Tables {
     pub database_id: String,
     pub tables: Vec<D1TableInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1Column {
     pub name: String,
     /// Declared type; "" when the DDL has none.
@@ -70,27 +66,24 @@ pub struct D1Column {
     pub pk: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1ForeignKey {
     pub from: String,
     pub table: String,
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1Index {
     pub name: String,
     pub unique: bool,
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1TableSchemaRaw {
     pub table: String,
     pub columns: Vec<D1Column>,
@@ -99,9 +92,8 @@ pub struct D1TableSchemaRaw {
     pub sql: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct D1Rows {
     pub table: String,
     /// Column order of `rows`.
@@ -117,9 +109,8 @@ pub struct D1Rows {
 // Inputs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum D1FilterOp {
     Eq,
     Neq,
@@ -132,8 +123,7 @@ pub enum D1FilterOp {
     NotNull,
 }
 
-#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
-#[ts(export)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct D1Filter {
     pub column: String,
     pub op: D1FilterOp,
@@ -143,8 +133,7 @@ pub struct D1Filter {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
-#[ts(export)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct D1Sort {
     pub column: String,
     #[serde(default)]
@@ -190,9 +179,8 @@ pub struct D1RowsBody {
     pub search: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
-#[ts(export)]
 pub enum D1WriteOp {
     Insert,
     Update,
@@ -209,22 +197,19 @@ impl D1WriteOp {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
-#[ts(export)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct D1WriteBody {
     pub op: D1WriteOp,
     pub table: String,
     /// update/delete row identity.
     #[serde(default)]
-    #[ts(as = "Option<BTreeMap<String, Option<String>>>", optional)]
     pub key: BTreeMap<String, Option<String>>,
     /// insert/update; null = SQL NULL, "" = empty string.
     #[serde(default)]
     pub values: BTreeMap<String, Option<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize, TS, utoipa::ToSchema)]
-#[ts(export)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct D1DeleteRowsBody {
     pub table: String,
     pub keys: Vec<BTreeMap<String, Option<String>>>,
@@ -1683,9 +1668,8 @@ pub async fn d1_delete_rows(
 /// first-seen order, then every row's cells in that order (`None` = SQL
 /// NULL). `truncated` is true when the row or byte cap cut the tail, so a
 /// capped page never passes as complete.
-#[derive(Debug, Clone, Serialize, TS, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct RawQueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
