@@ -613,6 +613,92 @@ async fn push_live(cfg: &Config, table: &EdgeTable) -> Pushed {
 static PUSH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// A deploy target whose routes stay out of the pushed table while a deploy
+/// holds it: production names its app id, an environment its environment
+/// id. The set is in-memory and process-local — a restart drops every hold,
+/// and the next tick rebuilds the table from the DB rows, so a hold can
+/// never strand a route past a restart. Ticks filter through
+/// [`push_routes_inner`], so a held target stays unrouted (its hosts answer
+/// the edge fallback's 503 Starting) until the deploy releases it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum HeldTarget {
+    App(String),
+    Env(String),
+}
+
+/// The currently held targets. A plain mutex: every critical section is
+/// brief and never held across await (the same shape as PUSH_LOCK's guard
+/// split — here the data itself is the whole section).
+static HELD_TARGETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<HeldTarget>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Drop held targets from the rows a table builds from: the held target's
+/// hosts fall through to the edge fallback (503 Starting for a deployed
+/// target) instead of proxying to its fleet. Custom domains resolve through
+/// their app row, so excluding the app excludes its domains too.
+fn apply_hold(
+    apps: &mut Vec<App>,
+    envs: &mut Vec<EnvironmentRoute>,
+    held: &std::collections::HashSet<HeldTarget>,
+) {
+    if held.is_empty() {
+        return;
+    }
+    apps.retain(|app| !held.contains(&HeldTarget::App(app.id.clone())));
+    envs.retain(|env| !held.contains(&HeldTarget::Env(env.id.clone())));
+}
+
+/// Insert one held target. Idempotent: holding twice releases once.
+pub(crate) fn hold_target(target: HeldTarget) {
+    HELD_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(target);
+}
+
+/// Release one held target. Idempotent: releasing a target no deploy holds
+/// is a no-op.
+pub(crate) fn release_target(target: &HeldTarget) {
+    HELD_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(target);
+}
+
+/// A deploy's route hold: inserts on creation, removes on drop unless
+/// [`RouteHold::release`] ran first. The drop only removes the set entry —
+/// it cannot push — so the deploy's own paths push explicitly after
+/// releasing; the drop is the backstop for an unexpected early return (the
+/// next tick then rebuilds the table with the route restored).
+pub(crate) struct RouteHold {
+    target: Option<HeldTarget>,
+}
+
+impl RouteHold {
+    pub(crate) fn hold(target: HeldTarget) -> Self {
+        hold_target(target.clone());
+        Self {
+            target: Some(target),
+        }
+    }
+
+    /// Release the hold without pushing: the caller pushes next, so the
+    /// restored route reaches the edge in the same step.
+    pub(crate) fn release(&mut self) {
+        if let Some(target) = self.target.take() {
+            release_target(&target);
+        }
+    }
+}
+
+impl Drop for RouteHold {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take() {
+            release_target(&target);
+        }
+    }
+}
+
 /// Fold a fresh build onto the previous file state: keep the old generation
 /// when nothing changed (and skip the write), else bump it.
 fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bool) {
@@ -703,10 +789,20 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
     // Every read propagates: a transient DB error (SQLITE_BUSY) must keep
     // the previous table serving, never push a table with silently
     // dropped domains, limits or environments.
-    let apps = db::list_apps(pool).await?;
+    let mut apps = db::list_apps(pool).await?;
     let domains = db::list_app_domains(pool).await?;
     let limits = db::list_app_limits(pool).await?;
-    let envs = db::list_environment_routes(pool).await?;
+    let mut envs = db::list_environment_routes(pool).await?;
+    // A deploy holding its target for a static→worker migration keeps the
+    // target out of every push — including these reconcile ticks — until it
+    // releases the hold. The held target's hosts answer the edge fallback
+    // (503 Starting) instead of reaching the new worker before its D1
+    // migrations complete.
+    let held = HELD_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    apply_hold(&mut apps, &mut envs, &held);
     warn_if_blind(cfg, &limits);
     let fresh = build_table(cfg, &apps, &domains, &limits, &envs);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
@@ -1637,5 +1733,72 @@ mod tests {
             "the legacy mark ran in the guard"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn hold_drops_only_the_held_target() {
+        let held_app = test_app("held");
+        let other_app = test_app("other");
+        let held_env = test_env(&other_app, "preview");
+        let mut apps = vec![held_app.clone(), other_app.clone()];
+        let mut envs = vec![held_env.clone()];
+        let mut held = std::collections::HashSet::new();
+        // Nothing held: rows pass through untouched.
+        apply_hold(&mut apps, &mut envs, &held);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(envs.len(), 1);
+        // Holding production drops its app row (and with it the app's
+        // custom domains, which resolve through the row) but spares the
+        // other app and the environment.
+        held.insert(HeldTarget::App(held_app.id.clone()));
+        apply_hold(&mut apps, &mut envs, &held);
+        assert_eq!(
+            apps.iter().map(|app| &app.id).collect::<Vec<_>>(),
+            [&other_app.id]
+        );
+        assert_eq!(envs.len(), 1);
+        // Holding the environment drops its row but keeps the app routed.
+        held.insert(HeldTarget::Env(held_env.id.clone()));
+        apply_hold(&mut apps, &mut envs, &held);
+        assert_eq!(
+            apps.iter().map(|app| &app.id).collect::<Vec<_>>(),
+            [&other_app.id]
+        );
+
+        assert!(envs.is_empty());
+    }
+
+    #[test]
+    fn route_hold_releases_on_drop() {
+        let target = HeldTarget::App("app-hold-drop".to_string());
+        {
+            let mut guard = RouteHold::hold(target.clone());
+            assert!(HELD_TARGETS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&target));
+            guard.release();
+            assert!(!HELD_TARGETS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&target));
+        }
+        // Released before drop: dropping stays released.
+        assert!(!HELD_TARGETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&target));
+        {
+            let _guard = RouteHold::hold(target.clone());
+            assert!(HELD_TARGETS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&target));
+        }
+        // The backstop: an unreleased guard's drop removes the hold, so an
+        // unexpected early return cannot strand a route past the next tick.
+        assert!(!HELD_TARGETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&target));
     }
 }
