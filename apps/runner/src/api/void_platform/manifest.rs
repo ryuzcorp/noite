@@ -279,6 +279,47 @@ pub fn validate_manifest(
     })
 }
 
+/// Header rules ride the same per-request dispatch as the routing lists,
+/// so they share the 2000-entry per-list bound.
+const MAX_HEADER_RULES: usize = 2000;
+/// Header pairs inside one rule: each is set on every matching response.
+const MAX_HEADERS_PER_RULE: usize = 100;
+
+/// Token check mirroring RFC 9110 §5.1: the wrapper's `headers.set` throws
+/// on anything else and would 500 every matching response.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Visible ASCII plus obs-text, no CTLs: `headers.set` throws on `\r`, `\n`
+/// and `\0` (and browsers reject the rest), so refuse at deploy instead of
+/// 500ing the response.
+fn is_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+}
+
 /// Literal-hostname check mirroring `@void/deploy-core`'s
 /// `LITERAL_HOSTNAME_REGEX` (`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$`):
 /// a scheme, port, path or wildcard never reaches the edge matcher.
@@ -424,6 +465,15 @@ fn validate_edge(
         let Some(rules) = rules.as_array() else {
             return Err(malformed("headerRules must be an array"));
         };
+        // The wrapper checks every header rule on every request, so the
+        // list and the pairs per rule are bounded like the routing lists
+        // (upstream leaves them unbounded; the dispatch pays per rule).
+        if rules.len() > MAX_HEADER_RULES {
+            return Err(malformed(&format!(
+                "headerRules has {} entries, exceeds the {MAX_HEADER_RULES} per-list limit",
+                rules.len()
+            )));
+        }
         for rule in rules {
             let Some(rule) = rule.as_object() else {
                 return Err(malformed("headerRules entries must be objects"));
@@ -434,14 +484,43 @@ fn validate_edge(
             let Some(headers) = rule.get("headers").and_then(Value::as_array) else {
                 return Err(malformed("headerRules entries must have a headers array"));
             };
+            if headers.len() > MAX_HEADERS_PER_RULE {
+                return Err(malformed(&format!(
+                    "headerRules entry has {} headers, exceeds the {MAX_HEADERS_PER_RULE} per-rule limit",
+                    headers.len()
+                )));
+            }
             for pair in headers {
-                let ok = pair
-                    .as_array()
-                    .is_some_and(|pair| pair.len() == 2 && pair.iter().all(Value::is_string));
-                if !ok {
+                let mut parts = pair.as_array().map(|pair| pair.iter());
+                let pair_ok = parts.as_mut().is_some_and(|parts| {
+                    matches!(
+                        (parts.next(), parts.next(), parts.next()),
+                        (Some(Value::String(_)), Some(Value::String(_)), None)
+                    )
+                });
+                if !pair_ok {
                     return Err(malformed(
                         "headerRules headers entries must be [name, value] string pairs",
                     ));
+                }
+                let pair = pair.as_array().expect("checked above");
+                let (name, value) = (
+                    pair[0].as_str().expect("checked above"),
+                    pair[1].as_str().expect("checked above"),
+                );
+                // A malformed name or value would throw in `headers.set`
+                // and 500 every matching response, so refuse it at deploy.
+                if !is_header_name(name) {
+                    return Err(malformed(&format!(
+                        "headerRules headers entry {} is not a valid header name",
+                        serde_json::to_string(&name).unwrap_or_default()
+                    )));
+                }
+                if !is_header_value(value) {
+                    return Err(malformed(&format!(
+                        "headerRules headers entry {} has an invalid header value",
+                        serde_json::to_string(&name).unwrap_or_default()
+                    )));
                 }
             }
         }
@@ -1128,6 +1207,75 @@ mod tests {
                 "{body}"
             );
         }
+    }
+    #[test]
+    fn header_rules_are_capped_and_validated() {
+        // 2001 rules trip the per-list bound (every rule runs per request).
+        let many: Vec<Value> = (0..2001)
+            .map(|i| json!({"pattern": format!("/a{i}"), "headers": [["x-a", "b"]]}))
+            .collect();
+        let err =
+            validate_manifest(&json!({"version": 7, "headerRules": many}), false).unwrap_err();
+        assert!(
+            err.body()
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("exceeds the 2000 per-list limit"),
+            "{}",
+            err.body()
+        );
+        // 101 pairs in one rule trip the per-rule bound.
+        let pairs: Vec<Value> = (0..101).map(|i| json!([format!("x-h{i}"), "v"])).collect();
+        let err = validate_manifest(
+            &json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": pairs}]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.body()
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("exceeds the 100 per-rule limit"),
+            "{}",
+            err.body()
+        );
+        // A bad name or a CR in the value would throw in `headers.set`
+        // and 500 every matching response: refused at deploy.
+        for (headers, fragment) in [
+            (json!([["not a name", "v"]]), "not a valid header name"),
+            (json!([["x-a", "v\r\nInjected: 1"]]), "invalid header value"),
+            (json!([["x-a", "v\0"]]), "invalid header value"),
+        ] {
+            let err = validate_manifest(
+                &json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": headers}]}),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.body()
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains(fragment),
+                "{}",
+                err.body()
+            );
+        }
+        // Boundary passes: 2000 rules, 100 pairs, token names, tab/obs-text.
+        let many: Vec<Value> = (0..2000)
+            .map(|i| json!({"pattern": format!("/a{i}"), "headers": [["x-a", "b"]]}))
+            .collect();
+        assert!(validate_manifest(&json!({"version": 7, "headerRules": many}), false).is_ok());
+        let pairs: Vec<Value> = (0..100)
+            .map(|i| json!([format!("x-h{i}"), "v\tü"]))
+            .collect();
+        assert!(validate_manifest(
+            &json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": pairs}]}),
+            false,
+        )
+        .is_ok());
     }
 
     #[test]
