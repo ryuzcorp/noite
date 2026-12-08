@@ -16,7 +16,8 @@ const OPTIONS = { inactivityTimeoutMs: 600_000 };
 // from zero live sandboxes.
 const OPS_CELL = "e2e-ops";
 
-const sandbox = (env, id) => env.__VOID_SANDBOX.getSandbox(id, OPTIONS);
+const sandbox = (env, id, options = {}) =>
+  env.__VOID_SANDBOX.getSandbox(id, { ...OPTIONS, ...options });
 
 // Best-effort reset of one cell: a test-1 failure can strand its shared
 // cell, and on contained fleets even one leftover can push the next create
@@ -332,10 +333,12 @@ const OPS = {
       );
     }
   },
-  // DNS resolution + one external HTTPS fetch (opt-in in the spec:
-  // E2E_SANDBOX_EGRESS=1; skipped on Podman regardless).
+  // DNS resolution + one external HTTPS fetch, with the app opting in
+  // to egress (`enableInternet: true`): Void sandboxes are offline
+  // unless the app opts in, and the runner attaches an opted-out cell
+  // to the internal no-egress bridge.
   egress: async (env) => {
-    const cell = await sandbox(env, "e2e-egress");
+    const cell = await sandbox(env, "e2e-egress", { enableInternet: true });
 
     const proc = await withTimeout(
       cell.invoke("exec", [
@@ -350,7 +353,34 @@ const OPS = {
       "egress exec"
     );
 
-    return { ok: true, ...(await outputOf(proc)) };
+    const out = { ok: true, ...(await outputOf(proc)) };
+    await cell.invoke("destroy", []).catch(() => null);
+
+    return out;
+  },
+  // Offline by default: without the opt-in the same fetch must fail
+  // (pins the Void opt-in contract). The cell is closed afterwards so
+  // the file never holds more than the admission cap live.
+  noegress: async (env) => {
+    const cell = await sandbox(env, "e2e-noegress");
+
+    const proc = await withTimeout(
+      cell.invoke("exec", [
+        [
+          "node",
+          "-e",
+          "fetch('https://example.com/',{signal:AbortSignal.timeout(20000)}).then(async r=>{console.log('STATUS:'+r.status)}).catch(e=>{console.error('ERR:'+e.message);process.exit(3)})",
+        ],
+        {},
+      ]),
+      25_000,
+      "noegress exec"
+    );
+
+    const out = { ok: true, ...(await outputOf(proc)) };
+    await cell.invoke("destroy", []).catch(() => null);
+
+    return out;
   },
 };
 

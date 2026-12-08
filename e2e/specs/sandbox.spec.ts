@@ -17,11 +17,14 @@ const SANDBOX_SLUG = "e2e-sandbox";
 // `getSandbox` deployed via git push (the controller stages from the built
 // `dist/ssr/wrangler.json`'s `containers[]` entry), asserting run/exec
 // output, file write/read, startProcess + port fetch, PTY + resize, kill and
-// abort settling fast, destroy, and the admission cap. DNS/egress runs
-// unless `E2E_SANDBOX_EGRESS=0`. Kill, abort, DNS and egress are
-// engine-limited and fail on Podman until Cello ships its fixes — those
-// cases skip on Podman (// cello-podman-fixes) while everything else must
-// pass on both engines.
+// abort settling fast, destroy, and the admission cap. Egress is opt-in
+// per sandbox (`enableInternet: true`): the opted-in fetch must answer
+// 200, and the same fetch without the opt-in must fail (offline by
+// default). Kill, abort and the opted-in fetch are engine-limited and
+// fail on Podman until Cello ships its fixes — those cases skip on
+// Podman (// cello-podman-fixes) while everything else must pass on both
+// engines. The offline-by-default case holds on every engine (a Podman
+// cell cannot resolve either way) and never skips.
 //
 // The fixture (`e2e/sandbox/`) builds with zero deps (plain `bun build.mjs`
 // writes Void's `dist/ssr/wrangler.json` shape) and talks to the managed
@@ -254,12 +257,9 @@ test("sandbox conformance: kill and abort settle under 10 s", async ({
   expect(Number(abort.elapsedMs)).toBeLessThan(10_000);
 });
 
-// DNS resolution + one external HTTPS fetch from inside a sandbox.
-// Engine-limited (netavark gateway + isolate on Podman; CelloDNS is
-// investigating Docker cell egress too — 2026-12-08: fetch fails inside
-// the managed cell while the same image and bridge fetch fine outside
-// it). The live-external-fetch case is explicit opt-in until Cello fixes
-// cell egress: E2E_SANDBOX_EGRESS=1 enables it, otherwise it skips.
+// DNS resolution + one external HTTPS fetch from inside a sandbox whose
+// app opted in to egress: the runner attaches the opted-in cell to the
+// open bridge. Skips on Podman until the Cello fixes land.
 // cello-podman-fixes
 test("sandbox conformance: DNS + external HTTPS fetch", async ({ request }) => {
   expect(
@@ -272,16 +272,31 @@ test("sandbox conformance: DNS + external HTTPS fetch", async ({ request }) => {
     plane.engineName === "podman",
     "sandbox DNS/egress is dead on Podman until the Cello fixes land"
   );
-  test.skip(
-    process.env.E2E_SANDBOX_EGRESS !== "1",
-    "egress is opt-in (E2E_SANDBOX_EGRESS=1) until Cello fixes cell egress"
-  );
-
   const egress = await callOp(request, "egress");
+
   expect(egress.ok, `egress: ${egress.error}`).toBe(true);
   expect(
     egress.exitCode,
     `egress stdout: ${egress.stdout} stderr: ${egress.stderr}`
   ).toBe(0);
   expect(String(egress.stdout)).toContain("STATUS:200");
+});
+
+// Offline by default: the same fetch without the opt-in must fail.
+// This pins the Void opt-in contract (no `enableInternet` key means no
+// egress) and holds on every engine — a Podman cell cannot resolve
+// either way — so it never skips.
+test("sandbox conformance: no egress without opt-in", async ({ request }) => {
+  expect(
+    await findAppId(request, SANDBOX_SLUG),
+    "sandbox app vanished before the no-egress test (deleted mid-file)"
+  ).not.toBeNull();
+
+  const offline = await callOp(request, "noegress");
+  expect(offline.ok, `noegress: ${offline.error}`).toBe(true);
+  expect(
+    offline.exitCode,
+    `noegress stdout: ${offline.stdout} stderr: ${offline.stderr}`
+  ).not.toBe(0);
+  expect(String(offline.stdout)).not.toContain("STATUS:200");
 });
