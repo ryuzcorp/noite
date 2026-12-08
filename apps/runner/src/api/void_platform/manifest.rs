@@ -66,12 +66,69 @@ impl Refusal {
     }
 }
 
+/// A validated `manifest.sandbox` (SPEC-V2 §14 slice 2): the stock CLI's
+/// managed-sandbox declaration, normalized for the stock pipeline. `image`
+/// is either a digest-pinned registry ref (the existing
+/// `check_registry_pin` vetting applies at staging) or the runner default
+/// (built from [`SANDBOX_DEFAULT_DOCKERFILE`] through the existing
+/// Dockerfile prepare path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSandbox {
+    pub binding: String,
+    pub class: String,
+    pub container: String,
+    pub protocol: u64,
+    pub image: SandboxImage,
+}
+
+/// Where the staged controller's image comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxImage {
+    /// A digest-pinned registry ref, used verbatim.
+    Registry(String),
+    /// The runner's pinned default recipe ([`SANDBOX_DEFAULT_DOCKERFILE`]).
+    RunnerDefault,
+}
+
+/// Sandbox controller protocols this platform speaks. 2 is the only
+/// protocol any current `void` emits (the CLI stamps
+/// `manifest.sandbox.controllerProtocol: 2`, and the runner-owned
+/// controller bundle speaks 2 — see `apps/void-sandbox/src/meta.ts`).
+pub const SUPPORTED_SANDBOX_PROTOCOL: u64 = 2;
+
+/// The CLI's default `platformImage` (`resolveSandboxConfig`): Cloudflare's
+/// managed Node.js image shorthand, unresolvable outside Cloudflare. A
+/// stock-CLI manifest carrying it gets the runner default instead; any
+/// other unpinned image is refused.
+pub const SANDBOX_DEFAULT_PLATFORM_IMAGE: &str = "cloudflare/debian-trixie";
+
+/// File name of the runner's default sandbox image recipe inside a staged
+/// upload tree (`dist/ssr/`): the CLI-stripped `containers[]` entry never
+/// reaches the runner, so the default image builds from this vendored
+/// recipe instead of the CLI package's Dockerfile path (which names a file
+/// on the developer's machine, not the runner).
+pub const SANDBOX_DEFAULT_DOCKERFILE_NAME: &str = ".noite-sandbox-default.Dockerfile";
+
+/// The runner's default sandbox image recipe: void's own
+/// `sandbox.Dockerfile` composition (Node 26 on Debian Trixie plus the
+/// `@cloudflare/sandbox` 1.0.3 shim), both layers digest-pinned. It goes
+/// through the existing Dockerfile vetting and build (`prepare` pins and
+/// checks every base; `ONBUILD` is refused) rather than bypassing it like
+/// a bare registry ref would.
+pub const SANDBOX_DEFAULT_DOCKERFILE: &str = "# Written by Noite: the default sandbox image (void's own\n# sandbox.Dockerfile composition, both layers digest-pinned).\nFROM docker.io/library/node:26.12.1-trixie-slim@sha256:94816674c62774da0d099a947bf4613b9e1972a2733abd0d0cd80e795f8411d0\nCOPY --from=docker.io/cloudflare/sandbox:1.0.3@sha256:fc1740c3cba26461f0ab1771287c84018ab2cca43a70ebb823087c85d780aaec /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim\nWORKDIR /workspace\nCMD [\"sleep\", \"infinity\"]\n";
+
 /// The validated manifest plus its canonical digest (the deployment's
 /// `manifest` pointer in listings).
 #[derive(Debug)]
 pub struct Validated {
     pub manifest: Value,
     pub artifact_digest: String,
+    /// The validated sandbox declaration, if the manifest carries one.
+    /// `cello_config` synthesizes the `containers[]` entry and the app's
+    /// sandbox binding from it (the same result as the git-built path's
+    /// `take_sandbox_entry`), and the driver stages the default recipe
+    /// when `image` is [`SandboxImage::RunnerDefault`].
+    pub sandbox: Option<ValidatedSandbox>,
     /// Edge sections the deploy carries (for the deploy log): redirect,
     /// header and fallback rules ride in the uploaded worker bundle, timed
     /// ISR rides in the app worker against its ISR KV namespace, and
@@ -225,6 +282,7 @@ fn str_array(value: &Value) -> Option<Vec<String>> {
 pub fn validate_manifest(
     manifest: &Value,
     edge_enforces_https: bool,
+    sandbox_enabled: bool,
 ) -> Result<Validated, Refusal> {
     let obj = manifest
         .as_object()
@@ -305,12 +363,12 @@ pub fn validate_manifest(
             message: "This Void platform does not enable feature flags.".into(),
         });
     }
-    if obj.contains_key("sandbox") {
-        return Err(Refusal::Capability {
-            capability: "sandbox",
-            message: "This Void platform does not enable sandboxes.".into(),
-        });
-    }
+    // Managed sandboxes (SPEC-V2 §14 slice 2): the stock CLI sends
+    // `manifest.sandbox` (`controllerProtocol`, `bindingName`, `className`,
+    // `containerName`, `image`). Accepted exactly when this install runs
+    // the sandbox plane; otherwise the deploy fails instead of shipping
+    // the app without its sandbox.
+    let sandbox = validate_sandbox(obj, sandbox_enabled)?;
     // Workflows (v7+): validated exactly like upstream (`@void/deploy-core`
     // `validateDeployManifest`) — unique `WORKFLOW_*` bindings and classes
     // across every other binding — then checked against what Cello models.
@@ -439,7 +497,13 @@ pub fn validate_manifest(
     // that needs a Worker is refused instead of deploying a site without
     // it (silent drops are what both contracts forbid).
     if matches!(manifest_type(manifest), "static" | "spa") {
-        for key in ["durableObjects", "websocket", "live", "migrations"] {
+        for key in [
+            "durableObjects",
+            "websocket",
+            "live",
+            "migrations",
+            "sandbox",
+        ] {
             if obj.contains_key(key) {
                 return Err(Refusal::Malformed(format!(
                     "manifest declares `{key}`, which needs a Worker; static/spa deployments carry none"
@@ -585,8 +649,313 @@ pub fn validate_manifest(
     Ok(Validated {
         manifest: manifest.clone(),
         artifact_digest: digest(&canonical_json),
+        sandbox,
         deferred_edge,
     })
+}
+
+/// Validate `manifest.sandbox` (SPEC-V2 §14 slice 2). `None` when the
+/// manifest declares no sandbox. A present declaration is accepted exactly
+/// when the sandbox plane is enabled; otherwise the deploy fails with the
+/// platform-capability 501 instead of shipping the app without its
+/// sandbox. The returned declaration is normalized: the CLI default image
+/// becomes [`SandboxImage::RunnerDefault`], a digest-pinned registry ref
+/// passes through for the existing staging vetting, and anything else is
+/// refused.
+///
+/// Fail-closed notes: an unknown `controllerProtocol` refuses (newer than
+/// us names the platform upgrade, anything else names the CLI upgrade);
+/// the binding must not be the runner-owned `__VOID_SANDBOX` and must not
+/// collide with any other binding, var, or workflow the manifest declares;
+/// an unknown key refuses (it could be a capability this platform cannot
+/// honour); `instanceType` is dropped when it names a known size (the
+/// controller runs the install default, exactly like the git-built path's
+/// `map_entry`) and refused otherwise.
+fn validate_sandbox(
+    obj: &serde_json::Map<String, Value>,
+    sandbox_enabled: bool,
+) -> Result<Option<ValidatedSandbox>, Refusal> {
+    let Some(declared) = obj.get("sandbox") else {
+        return Ok(None);
+    };
+    if !sandbox_enabled {
+        return Err(Refusal::Capability {
+            capability: "sandbox",
+            message: "This Void platform does not enable sandboxes.".into(),
+        });
+    }
+    let malformed = |detail: String| Refusal::Malformed(detail);
+    let shape = declared
+        .as_object()
+        .ok_or_else(|| malformed("invalid manifest shape: sandbox must be an object".into()))?;
+    // Unknown protocol refuses, mirroring the manifest-version negotiation
+    // above: a newer controllerProtocol names the platform upgrade,
+    // anything else (older, missing, mistyped) names the CLI upgrade.
+    match shape.get("controllerProtocol").and_then(Value::as_u64) {
+        Some(SUPPORTED_SANDBOX_PROTOCOL) => {}
+        Some(other) if other > SUPPORTED_SANDBOX_PROTOCOL => {
+            return Err(malformed(format!(
+                "unsupported sandbox controllerProtocol {other} (this platform speaks {SUPPORTED_SANDBOX_PROTOCOL}); ask its administrator to upgrade the platform"
+            )));
+        }
+        _ => {
+            return Err(malformed(format!(
+                "invalid manifest shape: sandbox.controllerProtocol must be the number {SUPPORTED_SANDBOX_PROTOCOL}; update void and deploy again"
+            )));
+        }
+    }
+    for key in shape.keys() {
+        if !matches!(
+            key.as_str(),
+            "controllerProtocol"
+                | "bindingName"
+                | "className"
+                | "containerName"
+                | "image"
+                | "instanceType"
+        ) {
+            return Err(malformed(format!(
+                "manifest sandbox.{key} is not supported on this platform"
+            )));
+        }
+    }
+    let name = |key: &str| -> Result<&str, Refusal> {
+        shape
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                malformed(format!(
+                    "invalid manifest shape: sandbox.{key} must be a non-empty string"
+                ))
+            })
+    };
+    let binding = name("bindingName")?;
+    let class = name("className")?;
+    let container = name("containerName")?;
+    // Worker binding and class names (letters, digits, `_`, leading
+    // letter/`_`) and lowercase container names: anything else never
+    // survives the deploy, so refuse it here with the rule attached.
+    let is_binding_name = |s: &str, limit: usize| {
+        s.len() <= limit
+            && s.bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if !is_binding_name(binding, 64) {
+        return Err(malformed(
+            "invalid manifest shape: sandbox.bindingName must start with a letter or `_` and hold only letters, digits and `_` (at most 64)".into(),
+        ));
+    }
+    if !is_binding_name(class, 127) {
+        return Err(malformed(
+            "invalid manifest shape: sandbox.className must start with a letter or `_` and hold only letters, digits and `_` (at most 127)".into(),
+        ));
+    }
+    if container.len() > 63
+        || !container
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(malformed(
+            "invalid manifest shape: sandbox.containerName must hold only lowercase letters, digits and `-` (at most 63)".into(),
+        ));
+    }
+    // The runner-owned injection: a tenant binding under that name would
+    // alias the controller's pointer, so it fails the deploy like the
+    // script-name reservation in `void_sandbox`.
+    if binding == crate::host::void_sandbox::SANDBOX_BINDING {
+        return Err(malformed(format!(
+            "manifest sandbox.bindingName {binding:?} is reserved for the platform"
+        )));
+    }
+    // Every other name this deploy binds into the worker's env: the
+    // sandbox binding must not alias one, and its class must not alias a
+    // declared Durable Object class (their migrations would collide).
+    let bindings = obj.get("bindings").and_then(Value::as_object);
+    let str_list = |key: &str| -> Vec<String> {
+        bindings
+            .and_then(|b| b.get(key))
+            .and_then(str_array)
+            .unwrap_or_default()
+    };
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for key in ["d1", "kv", "r2", "hyperdrive"] {
+        taken.extend(str_list(key));
+    }
+    if let Some(browser) = bindings
+        .and_then(|b| b.get("browser"))
+        .and_then(Value::as_str)
+    {
+        taken.insert(browser.to_string());
+    }
+    if let Some(vars) = obj.get("vars").and_then(Value::as_object) {
+        taken.extend(vars.keys().cloned());
+    }
+    let mut classes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(declared_do) = obj
+        .get("durableObjects")
+        .and_then(|d| d.get("bindings"))
+        .and_then(Value::as_array)
+    {
+        for entry in declared_do {
+            if let Some(name) = entry.get("bindingName").and_then(Value::as_str) {
+                taken.insert(name.to_string());
+            }
+            if let Some(class) = entry.get("className").and_then(Value::as_str) {
+                classes.insert(class.to_string());
+            }
+        }
+    }
+    if let Some(ws) = obj.get("websocket") {
+        for route in ws
+            .get("routes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            // The CLI omits `bindingName` on websocket routes (see
+            // `cello_config`): the class doubles as the binding name.
+            if let Some(class) = route.get("className").and_then(Value::as_str) {
+                taken.insert(
+                    route
+                        .get("bindingName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(class)
+                        .to_string(),
+                );
+                classes.insert(class.to_string());
+            }
+        }
+        if let Some(list) = ws.get("classes").and_then(str_array) {
+            classes.extend(list);
+        }
+    }
+    if let Some(live) = obj.get("live") {
+        if let Some(name) = live.get("bindingName").and_then(Value::as_str) {
+            taken.insert(name.to_string());
+        }
+        if let Some(class) = live.get("className").and_then(Value::as_str) {
+            classes.insert(class.to_string());
+        }
+        if let Some(list) = live.get("classes").and_then(str_array) {
+            classes.extend(list);
+        }
+    }
+    if taken.contains(binding) {
+        return Err(malformed(format!(
+            "manifest sandbox.bindingName {binding:?} collides with another binding or var this deploy declares"
+        )));
+    }
+    if classes.contains(class) {
+        return Err(malformed(format!(
+            "manifest sandbox.className {class:?} collides with another Durable Object class this deploy declares"
+        )));
+    }
+    if let Some(instance_type) = shape.get("instanceType") {
+        let known = instance_type.as_str().is_some_and(|t| {
+            matches!(
+                t,
+                "lite" | "basic" | "standard-1" | "standard-2" | "standard-3" | "standard-4"
+            )
+        });
+        if !known {
+            return Err(malformed(
+                "invalid manifest shape: sandbox.instanceType must be one of lite, basic, standard-1, standard-2, standard-3, standard-4".into(),
+            ));
+        }
+        // Dropped: the controller runs the install default, exactly like
+        // the git-built path's `map_entry`.
+    }
+    let image = name("image")?;
+    let image = if image == SANDBOX_DEFAULT_PLATFORM_IMAGE {
+        // The CLI default: Cloudflare's managed-image shorthand, which no
+        // engine outside Cloudflare can pull. The runner builds its pinned
+        // default recipe instead (never the CLI package's Dockerfile path,
+        // which names a file on the developer's machine).
+        SandboxImage::RunnerDefault
+    } else if let Some(reference) = as_pinned_registry_ref(image) {
+        SandboxImage::Registry(reference.to_string())
+    } else if looks_like_registry_ref(image) {
+        // A registry ref that is not digest-pinned (a tag, a bare name, a
+        // bad digest): the staging vetting would refuse it, so refuse it
+        // here with the rule attached.
+        return Err(malformed(format!(
+            "manifest sandbox.image {image:?} is not a digest-pinned registry image (name@sha256:<64 hex>); set sandbox.platformImage to one, or leave the platform default"
+        )));
+    } else if is_local_sandbox_image(image) {
+        // A local Dockerfile path can never be honoured from an upload
+        // (the bytes are not in the bundle); only the CLI default above
+        // substitutes, everything else is refused.
+        return Err(malformed(
+            "manifest sandbox.image names a local Dockerfile, which `void deploy` cannot ship; set sandbox.platformImage to a digest-pinned registry image instead".into(),
+        ));
+    } else {
+        return Err(malformed(format!(
+            "manifest sandbox.image {image:?} is not a digest-pinned registry image (name@sha256:<64 hex>); set sandbox.platformImage to one, or leave the platform default"
+        )));
+    };
+    Ok(Some(ValidatedSandbox {
+        binding: binding.to_string(),
+        class: class.to_string(),
+        container: container.to_string(),
+        protocol: SUPPORTED_SANDBOX_PROTOCOL,
+        image,
+    }))
+}
+
+/// The CLI's local-image shapes (`resolveSandboxConfig`): an absolute
+/// path, an explicitly relative one, or anything naming a Dockerfile. Only
+/// consulted for non-registry shapes (see [`looks_like_registry_ref`]): a
+/// digest-pinned registry repo may itself contain "dockerfile".
+fn is_local_sandbox_image(image: &str) -> bool {
+    image.starts_with('/')
+        || image.starts_with("./")
+        || image.starts_with("../")
+        || image.to_lowercase().contains("dockerfile")
+}
+
+/// Docker's registry test: the first path component holds `.`/`:` (or is
+/// `localhost`), or the ref carries `@`. Such an image names a registry
+/// and must arrive digest-pinned; anything else shaped is a local path.
+fn looks_like_registry_ref(image: &str) -> bool {
+    if image.contains('@') {
+        return true;
+    }
+    let first = image.split('/').next().unwrap_or("");
+    first.contains('.') || first.contains(':') || first == "localhost"
+}
+
+/// A digest-pinned registry ref (`name@sha256:` plus 64 lowercase hex)
+/// with a tight registry-name shape: Void's own pin shape, and the only
+/// registry shape the staging vetting accepts. The name carries no tag (a
+/// tag beside a digest defeats the pin), no uppercase, no whitespace, and
+/// no empty, dot-dot, or separator-framed segments.
+fn as_pinned_registry_ref(image: &str) -> Option<&str> {
+    let (name, digest) = image.rsplit_once("@sha256:")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    if name.is_empty() || name.len() > 255 || name.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if name.bytes().any(|b| {
+        !(b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    }) {
+        return None;
+    }
+    if name.split('/').any(|s| {
+        let framed = |c: char| matches!(c, '.' | '-' | '_');
+        s.is_empty() || s == "." || s == ".." || s.starts_with(framed) || s.ends_with(framed)
+    }) {
+        return None;
+    }
+    Some(image)
 }
 
 /// Header rules ride the same per-request dispatch as the routing lists,
@@ -1080,6 +1449,17 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         }
     }
 
+    // A validated sandbox declaration synthesizes the app side of the
+    // managed sandbox (SPEC-V2 §14 slice 2): the app's own Durable Object
+    // binding plus its class in the migration set — the same entries a
+    // git-built config carries, so `take_sandbox_entry` and the controller
+    // staging below see one shape from both paths. Collisions were refused
+    // in validation, so these pushes cannot alias another declaration.
+    if let Some(sb) = validated.sandbox.as_ref() {
+        do_bindings.push(serde_json::json!({ "name": sb.binding, "class_name": sb.class }));
+        do_classes.push(sb.class.clone());
+    }
+
     // Queues and cron.
     let mut producers = Vec::new();
     let mut consumers = Vec::new();
@@ -1244,6 +1624,30 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
             serde_json::json!([{ "tag": "v1", "new_sqlite_classes": do_classes }]),
         );
     }
+    // The controller side of a validated sandbox declaration: the managed
+    // entry in Void's own shape (`scheduling_policy: "durable_object"`,
+    // `images.default`), exactly what the git-built path's CLI emits, so
+    // the existing `take_sandbox_entry` finds it and the controller stages
+    // through the same plan, vet, and pin steps. A digest-pinned registry
+    // ref rides verbatim; the CLI default builds from the runner's pinned
+    // recipe (staged beside the config by the driver).
+    if let Some(sb) = validated.sandbox.as_ref() {
+        let default_image = match &sb.image {
+            SandboxImage::Registry(reference) => serde_json::json!({ "image": reference }),
+            SandboxImage::RunnerDefault => {
+                serde_json::json!({ "dockerfile": SANDBOX_DEFAULT_DOCKERFILE_NAME })
+            }
+        };
+        config.insert(
+            "containers".into(),
+            serde_json::json!([{
+                "name": sb.container,
+                "class_name": sb.class,
+                "scheduling_policy": "durable_object",
+                "images": { "default": default_image },
+            }]),
+        );
+    }
     // Workflows are validated above (unique `WORKFLOW_*` bindings and
     // classes, no settings Cello cannot model): the name is derived from
     // the binding, scoped to this fleet like every other resource here.
@@ -1293,7 +1697,7 @@ mod tests {
     fn supported_versions_pass() {
         for version in [3, 4, 5, 6, 7, 8] {
             assert!(
-                validate_manifest(&minimal(version), false).is_ok(),
+                validate_manifest(&minimal(version), false, true).is_ok(),
                 "{version}"
             );
         }
@@ -1301,7 +1705,7 @@ mod tests {
 
     #[test]
     fn future_version_names_platform_upgrade() {
-        let err = validate_manifest(&minimal(9), false).unwrap_err();
+        let err = validate_manifest(&minimal(9), false, true).unwrap_err();
         let body = err.body();
         assert_eq!(
             body.get("error"),
@@ -1318,7 +1722,7 @@ mod tests {
 
     #[test]
     fn ancient_version_names_cli_update() {
-        let err = validate_manifest(&minimal(2), false).unwrap_err();
+        let err = validate_manifest(&minimal(2), false, true).unwrap_err();
         assert!(err
             .body()
             .get("message")
@@ -1329,18 +1733,23 @@ mod tests {
 
     #[test]
     fn non_object_manifest_refused() {
-        assert!(validate_manifest(&json!([1, 2]), false).is_err());
+        assert!(validate_manifest(&json!([1, 2]), false, true).is_err());
     }
 
     #[test]
     fn ai_and_email_refused_as_capabilities() {
-        let ai = validate_manifest(&json!({ "version": 7, "bindings": { "ai": true } }), false)
-            .unwrap_err();
+        let ai = validate_manifest(
+            &json!({ "version": 7, "bindings": { "ai": true } }),
+            false,
+            true,
+        )
+        .unwrap_err();
         assert_eq!(ai.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
         assert_eq!(ai.body().get("capability"), Some(&Value::from("ai")));
         let email = validate_manifest(
             &json!({ "version": 7, "auth": true, "bindings": {} }),
             false,
+            true,
         )
         .unwrap_err();
         assert_eq!(email.body().get("capability"), Some(&Value::from("email")));
@@ -1353,8 +1762,242 @@ mod tests {
             json!({ "version": 6, "bindings": { "browser": "BROWSER" } }),
             json!({ "version": 7, "bindings": {}, "sandbox": {} }),
         ] {
-            assert!(validate_manifest(&manifest, false).is_err(), "{manifest}");
+            assert!(
+                validate_manifest(&manifest, false, true).is_err(),
+                "{manifest}"
+            );
         }
+    }
+
+    fn sandbox_manifest() -> Value {
+        json!({
+            "version": 7,
+            "bindings": {},
+            "sandbox": {
+                "controllerProtocol": 2,
+                "bindingName": "SANDBOX",
+                "className": "SandboxV1",
+                "containerName": "void-sandbox-v1",
+                "image": "cloudflare/debian-trixie",
+            },
+        })
+    }
+
+    #[test]
+    fn sandbox_accepted_when_plane_enabled() {
+        let validated = validate_manifest(&sandbox_manifest(), false, true).unwrap();
+        let sb = validated.sandbox.as_ref().expect("sandbox validates");
+        assert_eq!(sb.binding, "SANDBOX");
+        assert_eq!(sb.class, "SandboxV1");
+        assert_eq!(sb.container, "void-sandbox-v1");
+        assert_eq!(sb.protocol, SUPPORTED_SANDBOX_PROTOCOL);
+        assert_eq!(sb.image, SandboxImage::RunnerDefault);
+        // The synthesized config carries both sides: the app's binding +
+        // migration and the controller's managed entry in Void's shape.
+        let config = cello_config("x", &validated, "index.js");
+        assert_eq!(
+            config["durable_objects"]["bindings"],
+            json!([{ "name": "SANDBOX", "class_name": "SandboxV1" }]),
+        );
+        assert_eq!(
+            config["migrations"],
+            json!([{ "tag": "v1", "new_sqlite_classes": ["SandboxV1"] }]),
+        );
+        assert_eq!(
+            config["containers"],
+            json!([{
+                "name": "void-sandbox-v1",
+                "class_name": "SandboxV1",
+                "scheduling_policy": "durable_object",
+                "images": { "default": { "dockerfile": SANDBOX_DEFAULT_DOCKERFILE_NAME } },
+            }]),
+        );
+    }
+
+    #[test]
+    fn sandbox_pinned_registry_image_rides_verbatim() {
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["image"] =
+            json!("registry.example/sandbox@sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        let validated = validate_manifest(&manifest, false, true).unwrap();
+        assert_eq!(
+            validated.sandbox.as_ref().expect("sandbox validates").image.clone(),
+            SandboxImage::Registry(
+                "registry.example/sandbox@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string()
+            ),
+        );
+        let config = cello_config("x", &validated, "index.js");
+        assert_eq!(
+            config["containers"][0]["images"]["default"],
+            json!({ "image": "registry.example/sandbox@sha256:0000000000000000000000000000000000000000000000000000000000000000" }),
+        );
+    }
+
+    #[test]
+    fn sandbox_pinned_name_shapes() {
+        // A digest-pinned registry repo may itself contain "dockerfile":
+        // the pin decides, not the substring.
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["image"] =
+            json!("registry.example/dockerfile-cache@sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        let validated = validate_manifest(&manifest, false, true).unwrap();
+        assert!(matches!(
+            validated.sandbox.expect("sandbox validates").image,
+            SandboxImage::Registry(_)
+        ));
+        // Tight names refuse at the boundary: uppercase, tags, dot-dot,
+        // empty segments, separator-framed labels, whitespace.
+        for image in [
+            "Registry.example/x@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "registry.example/x:tag@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "example.com/../x@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "example.com//x@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "example.com/-x@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "example.com/x @sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let mut manifest = sandbox_manifest();
+            manifest["sandbox"]["image"] = json!(image);
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert!(matches!(err, Refusal::Malformed(_)), "{image}: {err:?}");
+        }
+        // Registry-shaped but unpinned names exactly the pin rule, never
+        // the local-Dockerfile sentence.
+        for image in [
+            "evil.example/sandbox:latest",
+            "example.com/dockerfiles/x:latest",
+            "registry.example/x@sha256:ZZZZ",
+        ] {
+            let mut manifest = sandbox_manifest();
+            manifest["sandbox"]["image"] = json!(image);
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert!(
+                err.body()["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("digest-pinned"),
+                "{image}: {err:?}"
+            );
+        }
+        // Local paths keep the local-Dockerfile sentence.
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["image"] = json!("/home/user/app/sandbox.Dockerfile");
+        let err = validate_manifest(&manifest, false, true).unwrap_err();
+        assert!(
+            err.body()["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("local Dockerfile"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_disabled_is_501_capability() {
+        let err = validate_manifest(&sandbox_manifest(), false, false).unwrap_err();
+        assert!(matches!(
+            err,
+            Refusal::Capability {
+                capability: "sandbox",
+                ..
+            }
+        ));
+        assert_eq!(err.status(), axum::http::StatusCode::NOT_IMPLEMENTED,);
+    }
+
+    #[test]
+    fn sandbox_unknown_protocol_refused() {
+        // A newer protocol names the platform upgrade ...
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["controllerProtocol"] = json!(3);
+        let err = validate_manifest(&manifest, false, true).unwrap_err();
+        assert!(
+            err.body()["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("upgrade the platform"),
+            "{err:?}"
+        );
+        // ... anything else (older, missing, mistyped) names the CLI upgrade.
+        for protocol in [json!(1), Value::Null, json!("2")] {
+            let mut manifest = sandbox_manifest();
+            manifest["sandbox"]["controllerProtocol"] = protocol;
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert!(
+                err.body()["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("update void"),
+                "{err:?}"
+            );
+        }
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]
+            .as_object_mut()
+            .unwrap()
+            .remove("controllerProtocol");
+        assert!(validate_manifest(&manifest, false, true).is_err());
+    }
+
+    #[test]
+    fn sandbox_hostile_images_refused() {
+        for image in [
+            // Unpinned registry refs (typos and mutable tags alike) never
+            // reach the staging vetting.
+            json!("evil.example/sandbox:latest"),
+            json!("registry.cloudflare.com/acct/sandbox@sha256:ZZZZ"),
+            // Local Dockerfile paths name files on the developer's
+            // machine; only the CLI default substitutes.
+            json!("/home/user/app/sandbox.Dockerfile"),
+            json!("./Dockerfile.sandbox"),
+            json!("void/dist/sandbox.Dockerfile"),
+        ] {
+            let mut manifest = sandbox_manifest();
+            manifest["sandbox"]["image"] = image;
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
+            assert!(matches!(err, Refusal::Malformed(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn sandbox_reserved_and_colliding_names_refused() {
+        // The runner-owned injection.
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["bindingName"] = json!("__VOID_SANDBOX");
+        assert!(validate_manifest(&manifest, false, true).is_err());
+        // A binding or class the deploy already declares.
+        for patch in [
+            json!({ "bindings": { "d1": ["SANDBOX"] } }),
+            json!({ "vars": { "SANDBOX": "x" } }),
+            json!({ "durableObjects": { "bindings": [{ "bindingName": "OTHER", "className": "SandboxV1" }] } }),
+            json!({ "websocket": { "routes": [{ "pattern": "/ws", "className": "SandboxV1" }] } }),
+        ] {
+            let mut manifest = sandbox_manifest();
+            for (k, v) in patch.as_object().unwrap() {
+                manifest[k] = v.clone();
+            }
+            assert!(
+                validate_manifest(&manifest, false, true).is_err(),
+                "{patch}"
+            );
+        }
+        // Unknown keys and sizes fail closed.
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["instanceType"] = json!("xxlarge");
+        assert!(validate_manifest(&manifest, false, true).is_err());
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["future"] = json!(true);
+        assert!(validate_manifest(&manifest, false, true).is_err());
+        // Known sizes are accepted (and dropped: the cello config carries
+        // no instance type, the controller runs the install default).
+        let mut manifest = sandbox_manifest();
+        manifest["sandbox"]["instanceType"] = json!("standard-1");
+        let validated = validate_manifest(&manifest, false, true).unwrap();
+        assert!(validated.sandbox.is_some());
+        // Workerless targets carry no Worker for the sandbox.
+        let mut manifest = sandbox_manifest();
+        manifest["type"] = json!("static");
+        assert!(validate_manifest(&manifest, false, true).is_err());
     }
 
     fn workflow_manifest(entries: Value) -> Value {
@@ -1377,7 +2020,7 @@ mod tests {
                 "version": 7, "type": "spa", "bindings": {}, "workflows": one_workflow(),
             }),
         ] {
-            let err = validate_manifest(&manifest, false).unwrap_err();
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
             assert!(
                 err.body()
                     .get("message")
@@ -1387,7 +2030,7 @@ mod tests {
                 "{manifest}"
             );
         }
-        assert!(validate_manifest(&workflow_manifest(one_workflow()), false).is_ok());
+        assert!(validate_manifest(&workflow_manifest(one_workflow()), false, true).is_ok());
     }
 
     #[test]
@@ -1409,7 +2052,7 @@ mod tests {
             ]),
         ] {
             let manifest = workflow_manifest(entries);
-            let err = validate_manifest(&manifest, false).unwrap_err();
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
             assert!(
                 err.body()
                     .get("message")
@@ -1427,6 +2070,7 @@ mod tests {
                 "workflows": [{ "bindingName": "WORKFLOW_DUP", "className": "DupWorkflow" }],
             }),
             false,
+            true,
         )
         .unwrap_err();
         assert!(
@@ -1452,6 +2096,7 @@ mod tests {
                 "settings": { "schedules": [{ "cron": "0 0 * * *" }] },
             }])),
             false,
+            true,
         )
         .unwrap_err();
         assert!(
@@ -1471,6 +2116,7 @@ mod tests {
                 "className": "LongWorkflow",
             }])),
             false,
+            true,
         )
         .unwrap_err();
         assert!(
@@ -1490,7 +2136,8 @@ mod tests {
                 "className": "ReportWorkflow",
                 "settings": {},
             }])),
-            false
+            false,
+            true
         )
         .is_ok());
     }
@@ -1507,6 +2154,7 @@ mod tests {
                 ],
             }),
             false,
+            true,
         )
         .unwrap();
         let workflows = cello_config("my-app", &validated, "index.js")
@@ -1538,7 +2186,7 @@ mod tests {
             json!({ "version": 3, "type": "static", "bindings": {}, "fallbackRules": [{ "source": "/app/*", "destination": "/app", "status": 200 }] }),
             json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "run_worker_first": ["/api/*"] } }),
         ] {
-            let err = validate_manifest(&manifest, false).unwrap_err();
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
             assert!(
                 err.body()
                     .get("message")
@@ -1557,7 +2205,10 @@ mod tests {
             json!({ "version": 3, "type": "static", "bindings": {}, "redirectRules": [], "headerRules": [], "fallbackRules": [] }),
             json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "not_found_handling": "404-page", "html_handling": "none" } }),
         ] {
-            assert!(validate_manifest(&manifest, false).is_ok(), "{manifest}");
+            assert!(
+                validate_manifest(&manifest, false, true).is_ok(),
+                "{manifest}"
+            );
         }
     }
 
@@ -1566,6 +2217,7 @@ mod tests {
         let validated = validate_manifest(
             &json!({ "version": 3, "type": "static", "bindings": {} }),
             false,
+            true,
         )
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
@@ -1580,6 +2232,7 @@ mod tests {
         let validated = validate_manifest(
             &json!({ "version": 3, "type": "spa", "bindings": {} }),
             false,
+            true,
         )
         .unwrap();
         let assets = cello_config("my-app", &validated, "index.js")
@@ -1594,9 +2247,7 @@ mod tests {
         // no wrapper is ever staged for these types (validation refused any
         // rule that would need one).
         let validated = validate_manifest(
-            &json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "not_found_handling": "404-page", "html_handling": "none" } }),
-            false,
-        )
+            &json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "not_found_handling": "404-page", "html_handling": "none" } }), false, true)
         .unwrap();
         assert!(!crate::api::void_platform::edge_wrap::needs_wrapper(
             &validated.manifest
@@ -1621,6 +2272,7 @@ mod tests {
                 "compatibilityFlags": ["export_commonjs_default"],
             }),
             false,
+            true,
         )
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
@@ -1669,7 +2321,7 @@ mod tests {
                 "routes": [{ "pattern": "/notes", "filePath": "routes/notes.ws.ts", "className": "NotesWs", "mode": "room" }],
                 "classes": ["NotesWs"],
             },
-        }), false)
+        }), false, true)
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         let migrations = config.get("migrations").and_then(Value::as_array).unwrap();
@@ -1692,10 +2344,10 @@ mod tests {
 
     #[test]
     fn artifact_digest_is_stable() {
-        let first = validate_manifest(&minimal(7), false)
+        let first = validate_manifest(&minimal(7), false, true)
             .unwrap()
             .artifact_digest;
-        let second = validate_manifest(&minimal(7), false)
+        let second = validate_manifest(&minimal(7), false, true)
             .unwrap()
             .artifact_digest;
         assert_eq!(first, second);
@@ -1712,6 +2364,7 @@ mod tests {
                 "revalidateQueryAllowlist": ["page"],
             }),
             false,
+            true,
         )
         .unwrap();
         assert!(validated.deferred_edge.contains(&"revalidate".to_string()));
@@ -1729,6 +2382,7 @@ mod tests {
                 "limits": { "cpuMs": 10_000 },
             }),
             false,
+            true,
         )
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
@@ -1736,7 +2390,7 @@ mod tests {
         // Absent limits means Cello's default: no key emitted.
         let plain = cello_config(
             "my-app",
-            &validate_manifest(&minimal(7), false).unwrap(),
+            &validate_manifest(&minimal(7), false, true).unwrap(),
             "index.js",
         );
         assert!(plain.get("limits").is_none());
@@ -1757,6 +2411,7 @@ mod tests {
                     "limits": limits,
                 }),
                 false,
+                true,
             )
             .unwrap_err();
             assert_eq!(
@@ -1819,7 +2474,7 @@ mod tests {
                 "prerender must be an array of strings",
             ),
         ] {
-            let err = validate_manifest(&manifest, false).unwrap_err();
+            let err = validate_manifest(&manifest, false, true).unwrap_err();
             let body = err.body();
             assert_eq!(
                 body.get("error"),
@@ -1841,8 +2496,8 @@ mod tests {
         let many: Vec<Value> = (0..2001)
             .map(|i| json!({"pattern": format!("/a{i}"), "headers": [["x-a", "b"]]}))
             .collect();
-        let err =
-            validate_manifest(&json!({"version": 7, "headerRules": many}), false).unwrap_err();
+        let err = validate_manifest(&json!({"version": 7, "headerRules": many}), false, true)
+            .unwrap_err();
         assert!(
             err.body()
                 .get("message")
@@ -1857,6 +2512,7 @@ mod tests {
         let err = validate_manifest(
             &json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": pairs}]}),
             false,
+            true,
         )
         .unwrap_err();
         assert!(
@@ -1878,6 +2534,7 @@ mod tests {
             let err = validate_manifest(
                 &json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": headers}]}),
                 false,
+                true,
             )
             .unwrap_err();
             assert!(
@@ -1894,21 +2551,24 @@ mod tests {
         let many: Vec<Value> = (0..2000)
             .map(|i| json!({"pattern": format!("/a{i}"), "headers": [["x-a", "b"]]}))
             .collect();
-        assert!(validate_manifest(&json!({"version": 7, "headerRules": many}), false).is_ok());
+        assert!(
+            validate_manifest(&json!({"version": 7, "headerRules": many}), false, true).is_ok()
+        );
         let pairs: Vec<Value> = (0..100)
             .map(|i| json!([format!("x-h{i}"), "v\tü"]))
             .collect();
         assert!(validate_manifest(
             &json!({"version": 7, "headerRules": [{"pattern": "/a", "headers": pairs}]}),
             false,
+            true
         )
         .is_ok());
     }
 
     #[test]
     fn always_use_https_true_refused_on_plain_http() {
-        let err =
-            validate_manifest(&json!({"version": 7, "alwaysUseHttps": true}), false).unwrap_err();
+        let err = validate_manifest(&json!({"version": 7, "alwaysUseHttps": true}), false, true)
+            .unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(
             err.body()
@@ -1920,7 +2580,9 @@ mod tests {
             err.body()
         );
         // Off (or absent) passes: the worker enforces nothing then.
-        assert!(validate_manifest(&json!({"version": 7, "alwaysUseHttps": false}), false).is_ok());
+        assert!(
+            validate_manifest(&json!({"version": 7, "alwaysUseHttps": false}), false, true).is_ok()
+        );
     }
 
     #[test]
@@ -1928,7 +2590,7 @@ mod tests {
         // The public edge upgrades HTTP itself, so the worker's own upgrade
         // never fires and the deploy proceeds.
         let validated =
-            validate_manifest(&json!({"version": 7, "alwaysUseHttps": true}), true).unwrap();
+            validate_manifest(&json!({"version": 7, "alwaysUseHttps": true}), true, true).unwrap();
         assert!(validated
             .deferred_edge
             .contains(&"alwaysUseHttps".to_string()));
@@ -1947,7 +2609,7 @@ mod tests {
             "pages": [{"pattern": "/blog/*", "revalidate": 60}],
             "prerender": ["/about"],
             "hashedAssetsPrefix": "assets",
-        }), false)
+        }), false, true)
         .unwrap();
         for key in [
             "redirectRules",
@@ -1984,7 +2646,7 @@ mod tests {
         let validated = validate_manifest(&json!({
             "version": 7,
             "redirectRules": [{"source": "/o", "destination": "/n", "status": 302, "host": "WWW.EXAMPLE.COM"}],
-        }), false)
+        }), false, true)
         .unwrap();
         assert!(crate::api::void_platform::edge_wrap::needs_wrapper(
             &validated.manifest
@@ -2007,6 +2669,7 @@ mod tests {
                     "redirectRules": [{"source": "/old", "destination": "/new", "status": 308}],
                 }),
                 false,
+                true,
             )
             .unwrap();
             let config = cello_config("my-app", &validated, "index.js");
@@ -2024,6 +2687,7 @@ mod tests {
                 "assetConfig": {"run_worker_first": ["/api", "/api/*"]},
             }),
             false,
+            true,
         )
         .unwrap();
         let config = cello_config("my-app", &validated, "index.js");
@@ -2035,7 +2699,7 @@ mod tests {
 
     #[test]
     fn asset_defaults_stay_when_unmentioned() {
-        let validated = validate_manifest(&minimal(7), false).unwrap();
+        let validated = validate_manifest(&minimal(7), false, true).unwrap();
         assert!(validated.deferred_edge.is_empty());
         let config = cello_config("my-app", &validated, "index.js");
         let assets = config.get("assets").unwrap();

@@ -529,6 +529,14 @@ pub struct StageInputs<'a> {
     pub src_dir: &'a Path,
     pub bundle_dir: &'a Path,
     pub max_concurrent: u32,
+    /// The deploy tree was staged from a stock-CLI upload whose manifest
+    /// passed the deploy-boundary validation (protocol, image, admission):
+    /// the `package.json` major check below is inapplicable (uploads carry
+    /// no `package.json`), and the manifest protocol already binds the app
+    /// to this controller. Set from the deploy's fetch shape (an
+    /// `refs/noite/uploads/` ref), never from the app's persistent project
+    /// marker, so a git-built tree keeps its check wherever it comes from.
+    pub from_validated_manifest: bool,
 }
 
 impl StagedSandbox {
@@ -546,7 +554,15 @@ impl StagedSandbox {
     ) -> anyhow::Result<Self> {
         let bundle = load_bundle(inputs.bundle_dir)?;
         let app_spec = app_void_spec(inputs.src_dir);
-        assert_compatible_void_version(app_spec.as_deref(), &bundle.meta.void)?;
+        match app_spec {
+            Some(_) => assert_compatible_void_version(app_spec.as_deref(), &bundle.meta.void)?,
+            // Upload-staged trees carry no `package.json`: the protocol
+            // was already enforced on the validated upload manifest at the
+            // deploy boundary (`validate_manifest`), which only accepts the
+            // protocol this bundle speaks.
+            None if inputs.from_validated_manifest => {}
+            None => assert_compatible_void_version(None, &bundle.meta.void)?,
+        }
         let (admission_name, _) = ensure_admission_name(pool, app_id, environment_id).await?;
         let mapped = map_entry(inputs.entry.clone(), inputs.app_root, inputs.max_concurrent);
         let dir: PathBuf =
@@ -1128,6 +1144,7 @@ mod tests {
             src_dir: src,
             bundle_dir: bundle,
             max_concurrent: cap,
+            from_validated_manifest: false,
         }
     }
 

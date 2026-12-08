@@ -6,7 +6,8 @@
 #   [VICE_CREATE="bun ~/Developer/vice/packages/create-vice/dist/cli.js"]
 #   PROJECT=voidsec sh docker/void-conformance.sh 2>&1 | tee /tmp/voidconform.log
 #
-# Prerequisites: the dev stack is up (`PROJECT=voidsec make dev`, with
+# Prerequisites: a stack is up with the runner API on RUNNER (the CI lane
+# boots the release image; `PROJECT=voidsec make dev` works too, with
 # RUNNER_PORT/HTTP_PORT/HTTPS_PORT/RUSTFS_API_PORT offset when another stack
 # holds the defaults), and APPROVE_TOKEN is an instance-scoped grant of an
 # existing operator principal (mint over the admin socket, e.g.
@@ -189,14 +190,21 @@ print(' '.join(x['id'][:8] + ':' + str(x.get('status')) for x in open_rows))")"
 
 cd "$WORK"
 log "1. discovery"
-curl -s "$RUNNER/.well-known/void-platform" | python3 -c "
+curl -s "$RUNNER/.well-known/void-platform" | tee "$WORK/discovery.json" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
 assert d['authenticationProviders'] == ['noite'], d
 assert d['directWorkerUpload'] is True, d
-assert all(v is False for v in d['capabilities'].values()), d['capabilities']
-print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'])
+# Every capability stays off except the sandbox plane (SPEC-V2 §14 slice 2),
+# which follows the install's sandbox flag.
+caps = d['capabilities']
+assert all(v is False for k, v in caps.items() if k != 'sandbox'), caps
+assert isinstance(caps.get('sandbox'), bool), caps
+print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'])
 "
+# Step 12c runs only where the plane is advertised; a genuinely planeless
+# stack skips it with an explicit line instead of failing the gate.
+SBX_PLANE=$(python3 -c "import json; print('1' if json.load(open('$WORK/discovery.json'))['capabilities']['sandbox'] else '')")
 
 log "2. connect + browser login (fake browser completes approval)"
 # The CLI only attempts the browser flow on a TTY (otherwise it bails with
@@ -458,7 +466,9 @@ rm -f "$MIGDIR/$NEXT" "$MIGDIR/$NEXT2"
 # this step takes just over a minute when aligned unluckily.
 WFAPP="$APP-wf"
 mkdir -p "$WORK/$WFAPP"
-for f in "$WORK/$APP"/* "$WORK/$APP"/.[^.]*; do
+# POSIX bracket negation is `[!.]`: dash reads `[^.]` as "^ or .", which
+# matches `..` (cp into itself) and skips real dotfiles.
+for f in "$WORK/$APP"/* "$WORK/$APP"/.[!.]*; do
   [ -e "$f" ] || continue
   case "$f" in
     */node_modules|*/dist|*/.git|*/.void) continue;;
@@ -968,6 +978,95 @@ PYEOF
 )
 printf '%s\n' "$WS_HEAD" | head -1 | grep -q " 101 " \
   && echo "ws upgrades 101 through wrapper: ok" || { echo "FAIL: ws upgrade: $WS_HEAD"; exit 1; }
+
+if [ -n "$SBX_PLANE" ]; then
+log "12c. sandbox (SPEC-V2 §14 slice 2: stock void deploy of a getSandbox app)"
+# A second project carrying `void/sandbox`: the CLI sends
+# manifest.sandbox, the runner validates it (F2), synthesizes the
+# controller entry the CLI strips from the staged config (F3), builds the
+# pinned default recipe instead of the CLI package's Dockerfile path (F4),
+# and the live route proves exec + file roundtrip over HTTP. Runs once per
+# CLI in the void-compat matrix (1.13.1 and latest).
+SBX="$APP-sbx"
+rm -rf "$WORK/$SBX" && cp -r "$WORK/$APP" "$WORK/$SBX"
+# Explicit platformImage passes the CLI's local-image gate
+# (`sandbox.image` may not name a local Dockerfile for `void deploy`);
+# the value is the CLI default, which the runner substitutes with its
+# pinned default recipe instead of the package's Dockerfile path.
+python3 - "$WORK/$SBX/void.config.ts" <<'PYEOF'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+anchor = "export default defineConfig({"
+assert anchor in text, "void.config.ts has no defineConfig"
+sandbox = "  sandbox: { platformImage: 'cloudflare/debian-trixie' },\n"
+assert "sandbox:" not in text, "template already declares sandbox"
+text = text.replace(anchor, anchor + "\n" + sandbox, 1)
+open(path, "w").write(text)
+print("sandbox appended")
+PYEOF
+mkdir -p "$WORK/$SBX/routes/api"
+cat > "$WORK/$SBX/routes/api/sbx.ts" <<'TS'
+import { defineHandler } from 'void';
+import { getSandbox } from 'void/sandbox';
+
+export const GET = defineHandler(async () => {
+  const sandbox = await getSandbox('conformance');
+  const run = await sandbox.run(['node', '--version']);
+  const node = new TextDecoder().decode(run.stdout).trim();
+  await sandbox.files.writeFile('/workspace/sbx-live.txt', 'sandbox-live');
+  const roundtrip = (await (await sandbox.files.readFile('/workspace/sbx-live.txt')).text()).trim();
+  return { node, roundtrip };
+});
+TS
+SBX_BINS="$VOID_BIN"
+if command -v npm >/dev/null 2>&1; then
+  if [ ! -x "$WORK/void-latest/node_modules/.bin/void" ]; then
+    npm --prefix "$WORK/void-latest" install --no-audit --no-fund 'void@latest' >"$WORK/void-latest-install.log" 2>&1 \
+      || { echo "FAIL: void@latest install"; tail -20 "$WORK/void-latest-install.log"; exit 1; }
+  fi
+  "$WORK/void-latest/node_modules/.bin/void" --version >"$WORK/void-latest-version.log" 2>&1
+  cat "$WORK/void-latest-version.log"
+  SBX_BINS="$SBX_BINS $WORK/void-latest/node_modules/.bin/void"
+else
+  echo "npm missing: sandbox matrix runs $VOID_BIN only"
+fi
+# shellcheck disable=SC2086: SBX_BINS is a word-split bin list.
+for SBX_VOID in $SBX_BINS; do
+  log "sandbox deploy with $($SBX_VOID --version 2>/dev/null || echo "$SBX_VOID")"
+  # First iteration creates the project (stdin closed auto-creates, like
+  # step 4); only settle a project that already exists.
+  if curl -s "$RUNNER/projects" -H "Authorization: Bearer $APPROVE_TOKEN" | python3 -c "import json,sys; sys.exit(0 if any(p['slug'] == '$SBX' for p in json.load(sys.stdin)) else 1)"; then
+    wait_settled "$SBX"
+  fi
+  script -qfec "$SBX_VOID connect $RUNNER" /dev/null >"$WORK/sbx-connect.log" 2>&1 || true
+  (cd "$WORK/$SBX" && "$SBX_VOID" deploy --platform void --project "$SBX" </dev/null 2>&1 | tail -4)
+  SBX_URL=$(proj_slug_field "$SBX" url)
+  echo "sandbox url: $SBX_URL"
+  # First boot builds the default image and starts the container: poll for
+  # the roundtrip with a deadline instead of sleeping blind.
+  SBX_OK=""
+  i=0
+  while [ "$i" -lt 120 ]; do
+    if curl -s --max-time 25 "$SBX_URL/api/sbx" >"$WORK/sbx.json" 2>/dev/null \
+      && python3 - "$WORK/sbx.json" <<'PYEOF2'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["roundtrip"] == "sandbox-live", d
+assert d["node"].startswith("v"), d
+print("sandbox live:", d["node"], d["roundtrip"])
+PYEOF2
+    then SBX_OK=1; break; fi
+    sleep 10
+    i=$((i + 1))
+  done
+  [ -n "$SBX_OK" ] && echo "sandbox exec + file roundtrip ($SBX_VOID): ok" \
+    || { echo "FAIL: sandbox roundtrip ($SBX_VOID)"; cat "$WORK/sbx.json"; exit 1; }
+done
+
+else
+  echo "SKIP: sandbox case needs the sandbox plane (discovery sandbox:false on this stack)"
+fi
 
 log "13. logout + no-trace check (real ~/.void and keychain keep nothing)"
 "$VOID_BIN" account logout 2>&1 | tail -1

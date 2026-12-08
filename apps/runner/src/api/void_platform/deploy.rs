@@ -362,6 +362,12 @@ fn module_name_error(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("metadata") {
         return Some("is reserved");
     }
+    // The staged default sandbox recipe (SPEC-V2 §14 slice 2): the driver
+    // writes it beside the generated config, so a module under this name
+    // would replace the pinned image with tenant bytes.
+    if name.eq_ignore_ascii_case(super::manifest::SANDBOX_DEFAULT_DOCKERFILE_NAME) {
+        return Some("is reserved");
+    }
     let lower = name.to_lowercase();
     if !(lower.ends_with(".js")
         || lower.ends_with(".mjs")
@@ -987,7 +993,11 @@ pub async fn deploy_handler(
             ),
         );
     }
-    let validated = match validate_manifest(&manifest, edge_enforces_https(&state.config)) {
+    let validated = match validate_manifest(
+        &manifest,
+        edge_enforces_https(&state.config),
+        !state.config.sandbox_disabled,
+    ) {
         Ok(validated) => validated,
         Err(refusal) => return refusal_response(&refusal),
     };

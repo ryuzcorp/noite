@@ -2645,6 +2645,16 @@ async fn deploy_inner_stages(
     // controller): protocol check, bundle load, admission name, and the
     // mapped entry written to a staging dir. Only for a merged root: a
     // TOML-only root stages nothing (Cello refuses it, as before).
+    //
+    // Stock-CLI upload trees carry no `package.json`, so the bundle's
+    // `void`-major check cannot run on them: an upload-staged tree was
+    // laid from a manifest the deploy boundary already validated
+    // (protocol, image, admission), which is the upload path's
+    // compatibility evidence. The flag names this deploy's fetch shape —
+    // an `refs/noite/uploads/` ref only ever stages validated uploads —
+    // never the app's persistent project marker, so a git-built tree (one
+    // with a `package.json`) keeps the spec check wherever it comes from.
+    let from_validated_manifest = crate::api::void_platform::drive::is_upload_ref(fetch_ref);
     let staged_sandbox = match (&void_proxy_token, sandbox_entry) {
         (Some(_), Some(entry)) => {
             let staged = void_sandbox::StagedSandbox::stage(
@@ -2657,6 +2667,7 @@ async fn deploy_inner_stages(
                     src_dir: &src_dir,
                     bundle_dir: Path::new(&cfg.void_sandbox_bundle_dir),
                     max_concurrent: cfg.void_sandbox_max_concurrent,
+                    from_validated_manifest,
                 },
             )
             .await?;

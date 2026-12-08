@@ -22,6 +22,9 @@ pub const PLATFORM_VERSION: &str = "1.13.1";
 
 /// Every capability Cello-backed Noite cannot serve stays off; each route
 /// behind one answers the standard 501 instead of silently ignoring it.
+/// `sandbox` follows the install's sandbox plane (`NOITE_SANDBOX`, SPEC-V2
+/// §14 slice 2): the runner accepts and stages `manifest.sandbox` exactly
+/// when it advertises `true` here.
 pub const CAPABILITIES: &[(&str, bool)] = &[
     ("ai", false),
     ("customDomains", false),
@@ -35,10 +38,15 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("flagship", false),
 ];
 
-fn capabilities_json() -> Value {
+fn capabilities_json(sandbox_enabled: bool) -> Value {
     let mut map = serde_json::Map::new();
     for (name, on) in CAPABILITIES {
-        map.insert((*name).to_string(), Value::Bool(*on));
+        let on = if *name == "sandbox" {
+            sandbox_enabled
+        } else {
+            *on
+        };
+        map.insert((*name).to_string(), Value::Bool(on));
     }
     Value::Object(map)
 }
@@ -122,7 +130,7 @@ pub async fn discovery_handler(
                 ],
                 "protectedByAccess": false,
             },
-            "capabilities": capabilities_json(),
+            "capabilities": capabilities_json(!state.config.sandbox_disabled),
             "displayName": "Noite",
             "directWorkerUpload": true,
             "installationId": null,
@@ -178,11 +186,18 @@ mod tests {
 
     #[test]
     fn discovery_advertises_noite_login_schema_3() {
-        let caps = capabilities_json();
-        for (name, on) in CAPABILITIES {
-            assert_eq!(caps.get(*name), Some(&Value::Bool(*on)), "{name}");
+        for sandbox_enabled in [false, true] {
+            let caps = capabilities_json(sandbox_enabled);
+            for (name, on) in CAPABILITIES {
+                let want = if *name == "sandbox" {
+                    sandbox_enabled
+                } else {
+                    *on
+                };
+                assert_eq!(caps.get(*name), Some(&Value::Bool(want)), "{name}");
+            }
+            assert!(caps.get("flagship").is_some());
         }
-        assert!(caps.get("flagship").is_some());
     }
 
     #[test]

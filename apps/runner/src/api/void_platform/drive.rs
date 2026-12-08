@@ -65,7 +65,19 @@ pub(crate) fn upload_bundle_prefix(app_slug: &str, app_id: &str) -> String {
 /// target's serving SHA/artifact digest come from the upload, and no git
 /// history is rewritten.
 pub(crate) fn upload_ref(sha: &str) -> String {
-    format!("refs/noite/uploads/{sha}")
+    format!("{UPLOAD_REF_PREFIX}{sha}")
+}
+
+/// Prefix of an upload-staged fetch ref ([`upload_ref`]): the deploy tree
+/// for such a ref was staged from a deploy-boundary-validated upload
+/// manifest by [`drive_upload`](self::drive_upload), never from a git
+/// checkout.
+pub(crate) const UPLOAD_REF_PREFIX: &str = "refs/noite/uploads/";
+
+/// Whether this fetch ref names an upload-staged tree (see [`upload_ref`]
+/// and [`UPLOAD_REF_PREFIX`]).
+pub(crate) fn is_upload_ref(fetch_ref: &str) -> bool {
+    fetch_ref.starts_with(UPLOAD_REF_PREFIX)
 }
 
 /// Whether this app was created through the Void contract (upload-sourced).
@@ -236,11 +248,30 @@ pub async fn drive_upload(
         entry.clone()
     };
     let config = super::manifest::cello_config(&app.slug, &validated, &main);
+    // The default sandbox recipe, staged beside the generated config when
+    // the validated manifest asks for the runner default (SPEC-V2 §14
+    // slice 2): the CLI-stripped `containers[]` entry never reaches the
+    // runner, so the default image builds from this vendored recipe, never
+    // the CLI package's Dockerfile path.
+    let sandbox_default_recipe = validated
+        .sandbox
+        .as_ref()
+        .filter(|sb| matches!(sb.image, super::manifest::SandboxImage::RunnerDefault))
+        .map(|_| super::manifest::SANDBOX_DEFAULT_DOCKERFILE);
     // A fresh random work directory per deploy: the staging id is client
     // input for uploaded modules, so it must never name the temp tree.
     let work = std::env::temp_dir().join(format!("void-stage-{}", crate::models::new_id()));
     let tree = work.join("tree");
-    if let Err(e) = stage_tree(&tree, &app.slug, &config, &modules, &assets).await {
+    if let Err(e) = stage_tree(
+        &tree,
+        &app.slug,
+        &config,
+        &modules,
+        &assets,
+        sandbox_default_recipe,
+    )
+    .await
+    {
         let _ = tokio::fs::remove_dir_all(&work).await;
         tracing::error!(error = %e, "void stage failed");
         return Err(err(
@@ -408,6 +439,7 @@ async fn stage_tree(
     config: &Value,
     modules: &[(String, Vec<u8>)],
     assets: &[(String, Vec<u8>)],
+    sandbox_default_recipe: Option<&str>,
 ) -> anyhow::Result<()> {
     // Collision guard: the two `wrangler.json` configs land first, so a
     // module or asset naming the same staged path would silently replace
@@ -419,6 +451,12 @@ async fn stage_tree(
             "wrangler.json".to_string(),
             "dist/ssr/wrangler.json".to_string(),
         ]);
+        if sandbox_default_recipe.is_some() {
+            staged.insert(format!(
+                "dist/ssr/{}",
+                super::manifest::SANDBOX_DEFAULT_DOCKERFILE_NAME
+            ));
+        }
         for (name, _) in modules {
             if !staged.insert(format!("dist/ssr/{name}")) {
                 anyhow::bail!("worker module {name:?} collides with a staged path");
@@ -449,6 +487,13 @@ async fn stage_tree(
         serde_json::to_vec_pretty(config)?,
     )
     .await?;
+    if let Some(recipe) = sandbox_default_recipe {
+        tokio::fs::write(
+            ssr.join(super::manifest::SANDBOX_DEFAULT_DOCKERFILE_NAME),
+            recipe,
+        )
+        .await?;
+    }
     for (name, bytes) in modules {
         let dest = ssr.join(name);
         if let Some(parent) = dest.parent() {
@@ -891,6 +936,7 @@ mod tests {
             &serde_json::json!({}),
             &[("wrangler.json".to_string(), b"{}".to_vec())],
             &[],
+            None,
         )
         .await
         .expect_err("config collision must fail the deploy");
@@ -905,7 +951,7 @@ mod tests {
         // the D1 plane materializes.
         let dir = std::env::temp_dir().join(format!("void-stage-test-{}", crate::models::new_id()));
         let tree = dir.join("tree");
-        stage_tree(&tree, "vcb", &serde_json::json!({}), &[], &[])
+        stage_tree(&tree, "vcb", &serde_json::json!({}), &[], &[], None)
             .await
             .expect("stage");
         let root: serde_json::Value = serde_json::from_slice(
