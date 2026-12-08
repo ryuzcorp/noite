@@ -7213,14 +7213,16 @@ mod tests {
         );
     }
 
-    /// The same empty tree without hyperdrive still skips quietly: the
-    /// refusal moved, the skip did not go away.
+    /// The same empty tree with D1 is refused when the probe answers: with
+    /// no db/migrations files the bundled migrations cannot be verified any
+    /// other way, so a legacy 404 fails the deploy instead of logging
+    /// "no migrations to run".
     #[tokio::test]
-    async fn legacy_empty_sqlite_tree_skips_migrations() {
-        let (outcome, log) =
+    async fn legacy_empty_sqlite_tree_with_d1_is_refused() {
+        let (outcome, _) =
             run_migrate_once("sqlite", r#"{"d1_databases": [{"binding": "DB"}]}"#).await;
-        outcome.expect("an empty sqlite tree skips the step");
-        assert!(log.contains("migrate: no migrations to run"), "{}", log);
+        let err = outcome.unwrap_err();
+        assert!(err.contains("pushes no db/migrations tree"), "{err}");
     }
 
     // --- tenant D1 migrations -------------------------------------------------

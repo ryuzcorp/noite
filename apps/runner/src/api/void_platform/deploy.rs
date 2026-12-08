@@ -1272,6 +1272,10 @@ mod tests {
         use base64::Engine as _;
         use tower::ServiceExt;
         let state = void_test_state().await;
+        sqlx::raw_sql(crate::deployment_target::store::SCHEMA_TARGETS)
+            .execute(&state.pool)
+            .await
+            .expect("targets schema");
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
              VALUES ('app_1', 'void-one', 't', 'void-one', 'g', 'b', ?, ?)",

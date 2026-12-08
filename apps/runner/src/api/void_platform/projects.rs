@@ -20,7 +20,6 @@ use crate::{
 
 use super::{err, schema::apply_schema};
 
-#[allow(clippy::result_large_err)] // Response is the natural error type for these handlers.
 /// Resolve the addressed project with the scope check first: the grant is
 /// tested against the resolved row id before any row is named, so a grant
 /// that cannot touch the project learns nothing about which rows exist

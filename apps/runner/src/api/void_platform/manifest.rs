@@ -1342,7 +1342,7 @@ mod tests {
                 "version": 7, "type": "spa", "bindings": {}, "workflows": one_workflow(),
             }),
         ] {
-            let err = validate_manifest(&manifest).unwrap_err();
+            let err = validate_manifest(&manifest, false).unwrap_err();
             assert!(
                 err.body()
                     .get("message")
@@ -1352,7 +1352,7 @@ mod tests {
                 "{manifest}"
             );
         }
-        assert!(validate_manifest(&workflow_manifest(one_workflow())).is_ok());
+        assert!(validate_manifest(&workflow_manifest(one_workflow()), false).is_ok());
     }
 
     #[test]
@@ -1374,7 +1374,7 @@ mod tests {
             ]),
         ] {
             let manifest = workflow_manifest(entries);
-            let err = validate_manifest(&manifest).unwrap_err();
+            let err = validate_manifest(&manifest, false).unwrap_err();
             assert!(
                 err.body()
                     .get("message")
@@ -1389,7 +1389,7 @@ mod tests {
             "version": 7,
             "bindings": { "kv": ["WORKFLOW_DUP"] },
             "workflows": [{ "bindingName": "WORKFLOW_DUP", "className": "DupWorkflow" }],
-        }))
+        }), false)
         .unwrap_err();
         assert!(
             clash
@@ -1411,7 +1411,7 @@ mod tests {
             "bindingName": "WORKFLOW_REPORTS",
             "className": "ReportWorkflow",
             "settings": { "schedules": [{ "cron": "0 0 * * *" }] },
-        }])))
+        }])), false)
         .unwrap_err();
         assert!(
             settings
@@ -1427,7 +1427,7 @@ mod tests {
         let too_long = validate_manifest(&workflow_manifest(json!([{
             "bindingName": long,
             "className": "LongWorkflow",
-        }])))
+        }])), false)
         .unwrap_err();
         assert!(
             too_long
@@ -1444,7 +1444,7 @@ mod tests {
             "bindingName": "WORKFLOW_REPORTS",
             "className": "ReportWorkflow",
             "settings": {},
-        }])))
+        }])), false)
         .is_ok());
     }
 
@@ -1457,7 +1457,7 @@ mod tests {
                 { "bindingName": "WORKFLOW_REPORTS", "className": "ReportWorkflow" },
                 { "bindingName": "WORKFLOW_MAIL_2", "className": "MailWorkflow" },
             ],
-        }))
+        }), false)
         .unwrap();
         let workflows = cello_config("my-app", &validated, "index.js")
             .get("workflows")
@@ -1484,7 +1484,7 @@ mod tests {
             json!({ "version": 3, "type": "static", "bindings": {}, "migrations": { "pending": 1 } }),
             json!({ "version": 3, "type": "static", "bindings": {}, "durableObjects": { "bindings": [] } }),
         ] {
-            let err = validate_manifest(&manifest).unwrap_err();
+            let err = validate_manifest(&manifest, false).unwrap_err();
             assert!(
                 err.body()
                     .get("message")
@@ -1498,14 +1498,14 @@ mod tests {
             json!({ "version": 3, "type": "static", "bindings": {} }),
             json!({ "version": 3, "type": "spa", "bindings": {} }),
         ] {
-            assert!(validate_manifest(&manifest).is_ok(), "{manifest}");
+            assert!(validate_manifest(&manifest, false).is_ok(), "{manifest}");
         }
     }
 
     #[test]
     fn static_config_is_workerless_with_spa_fallback() {
         let validated =
-            validate_manifest(&json!({ "version": 3, "type": "static", "bindings": {} })).unwrap();
+            validate_manifest(&json!({ "version": 3, "type": "static", "bindings": {} }), false).unwrap();
         let config = cello_config("my-app", &validated, "index.js");
         assert_eq!(config.get("main"), None);
         assert_eq!(config.get("no_bundle"), None);
@@ -1516,7 +1516,7 @@ mod tests {
         assert_eq!(assets.get("directory"), Some(&json!("../client")));
 
         let validated =
-            validate_manifest(&json!({ "version": 3, "type": "spa", "bindings": {} })).unwrap();
+            validate_manifest(&json!({ "version": 3, "type": "spa", "bindings": {} }), false).unwrap();
         let assets = cello_config("my-app", &validated, "index.js")
             .get("assets")
             .cloned()
