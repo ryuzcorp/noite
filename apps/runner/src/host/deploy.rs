@@ -3305,12 +3305,36 @@ async fn begin_migrate(
     Ok(MigrateSetup { files, proxy_token })
 }
 
-/// Run the migration protocol over one delivery: the capabilities probe
-/// (retried twice on transport failure), then v2 against the staged or
-/// new worker (negotiated against the pushed tree) or the legacy endpoint
-/// for older sqlite runtimes, with the Hyperdrive refusal before the
-/// empty-tree return. The attempt/reconcile semantics live in the client;
-/// this drives the same sequence for both deliveries.
+/// Fail-closed probe-miss classification: when the deploy has pending
+/// migrations (pushed `db/migrations` files, or D1 bindings whose bundled
+/// migrations only the worker knows), an answered probe that is not the v2
+/// migration endpoint fails the deploy instead of falling through to "no
+/// migrations to run" and activating new code over the old schema. A 3xx
+/// means a redirect rule caught the probe path; a 2xx without the v2 shape
+/// (including a page served by a rewrite) means the worker is not answering
+/// its own migration endpoint. Anything else (a legacy-only runtime's 404,
+/// a 5xx) keeps the tree-driven decision below.
+fn refuse_probe_miss(miss: &void_migrate::ProbeError, has_pending: bool) -> Option<String> {
+    if !has_pending {
+        return None;
+    }
+    match miss {
+        void_migrate::ProbeError::Http { status, preview } if (300..400).contains(status) => {
+            Some(format!(
+                "migration capabilities probe was redirected (HTTP {status}): a redirect rule is catching the worker's /__void/migrate/* endpoints, so the deploy cannot verify migrations ran and fails instead of serving new code over the old schema ({})",
+                void_migrate::one_line(preview)
+            ))
+        }
+        void_migrate::ProbeError::Shape { preview } => Some(format!(
+            "migration capabilities probe answered without the v2 migration shape while this deploy has pending migrations: a rewrite rule may be serving a page at /__void/migrate/*, or the worker is not serving its own code ({})",
+            void_migrate::one_line(preview)
+        )),
+        void_migrate::ProbeError::Http { .. }
+        | void_migrate::ProbeError::TooLarge { .. }
+        | void_migrate::ProbeError::Transport { .. } => None,
+    }
+}
+
 async fn drive_migration_protocol(
     progress: &mut Progress<'_>,
     fleet: &str,
@@ -3319,12 +3343,14 @@ async fn drive_migration_protocol(
     deploy_root: &Path,
     deployment_id: &str,
 ) -> anyhow::Result<()> {
-    // Any answered probe without a v2 shape means no v2 handler (a 404
+    // An answered probe without a v2 shape means no v2 handler (a 404
     // from the inputs.app router, a legacy-only runtime), decided below
-    // from the tree; a transport failure retries the probe twice before
-    // the deploy fails.
+    // from the tree — unless the answer is a redirect or a page while the
+    // deploy has pending migrations, which fails closed (see
+    // `refuse_probe_miss`). A transport failure retries the probe twice
+    // before the deploy fails.
     let mut capabilities = None;
-    let mut answered_without_v2 = false;
+    let mut answered_without_v2: Option<void_migrate::ProbeError> = None;
     let mut unreachable = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -3347,8 +3373,8 @@ async fn drive_migration_protocol(
             Err(void_migrate::ProbeError::TooLarge { message }) => {
                 anyhow::bail!("migration capabilities response too large: {}", message);
             }
-            Err(_) => {
-                answered_without_v2 = true;
+            Err(other) => {
+                answered_without_v2 = Some(other);
                 break;
             }
         }
@@ -3423,12 +3449,12 @@ async fn drive_migration_protocol(
         }
         return Ok(());
     }
-    if !answered_without_v2 {
+    let Some(miss) = answered_without_v2 else {
         anyhow::bail!(
             "could not reach the new worker's migration endpoint: {}",
             unreachable
         );
-    }
+    };
     // No v2 handler: an older sqlite runtime — or a Postgres/MySQL app,
     // whose handlers serve the legacy endpoint only and need Hyperdrive.
     // The refusal runs before the empty-tree early return, so a prebuilt pg
@@ -3439,6 +3465,14 @@ async fn drive_migration_protocol(
         .ok_or_else(|| {
             anyhow::anyhow!("cannot run migrations: the deployed config could not be read back")
         })?;
+    // Fail closed when the probe answered but not with the migration
+    // endpoint while the deploy has pending work: pushed `db/migrations`
+    // files, or D1 bindings whose bundled migrations only the worker knows
+    // (a CLI deploy of a prebuilt bundle has no tree files to check).
+    let has_pending = !files.is_empty() || void_migrate::config_has_d1(&config);
+    if let Some(reason) = refuse_probe_miss(&miss, has_pending) {
+        anyhow::bail!("{reason}");
+    }
     if void_migrate::config_has_hyperdrive(&config) && !void_migrate::config_has_d1(&config) {
         anyhow::bail!(
             "this Void app's migrations target Postgres/MySQL (the config has a `hyperdrive` binding and no D1), which Noite does not run; refusing to deploy with an empty database (move the app to D1: `database.dialect: \"sqlite\"` in void.json)"
@@ -5024,7 +5058,7 @@ mod tests {
         convert_failure_detail, export_d1_database, failure_summary, go_arch, has_build_script,
         has_pending_tenant_migrations, has_pending_void_migrations, log_migrate_warnings,
         migrate_void_app, migrate_void_app_staged, parse_wrangler_build,
-        pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted,
+        pre_migration_snapshot_dirs_to_prune, probe_staged_generation, quoted, refuse_probe_miss,
         refuse_staged_unavailable, sanitize_snapshot_name, seed_preview_after_migrate,
         snapshot_object_key, snapshot_production_d1_before_migrate, translate_wrangler_config,
         wipe_worktree, DeployTarget, DeployTrigger, HeavyGate, HeavyPriority, MigrateInputs,
@@ -5032,6 +5066,42 @@ mod tests {
     };
     use crate::models::DeployStatus;
     use serde_json::json;
+    /// A redirected or paged probe with pending migrations fails the deploy
+    /// instead of logging "no migrations to run": the exact shape that used
+    /// to activate new code over the old schema. A legacy 404 with pending
+    /// files still falls through to the legacy endpoint, and anything at
+    /// all passes when nothing is pending.
+    #[test]
+    fn probe_miss_fails_closed_only_with_pending_migrations() {
+        use crate::host::void_migrate::ProbeError;
+        let redirected = ProbeError::Http {
+            status: 308,
+            preview: "https://new.example/x".to_string(),
+        };
+        let paged = ProbeError::Shape {
+            preview: "<!doctype html>".to_string(),
+        };
+        let legacy_404 = ProbeError::Http {
+            status: 404,
+            preview: "not found".to_string(),
+        };
+        let reason = refuse_probe_miss(&redirected, true).expect("3xx with pending fails");
+        assert!(reason.contains("redirected"), "{reason}");
+        let reason = refuse_probe_miss(&paged, true).expect("page with pending fails");
+        assert!(
+            reason.contains("without the v2 migration shape"),
+            "{reason}"
+        );
+        assert!(
+            refuse_probe_miss(&legacy_404, true).is_none(),
+            "legacy 404 keeps the legacy-endpoint path"
+        );
+        assert!(
+            refuse_probe_miss(&redirected, false).is_none()
+                && refuse_probe_miss(&paged, false).is_none(),
+            "no pending work, no failure"
+        );
+    }
 
     /// The CI lane sizes its flags from the container's own budget, never the
     /// cgroup globals: a capped leaf on a 32-thread box gets heap 459 and 1
