@@ -12,10 +12,16 @@ describe("classifyStatus", () => {
     [403, "up"],
     [404, "up"],
     [429, "up"],
-    [503, "up"],
     [401, "refused"],
+    [500, "down"],
     [502, "down"],
+    [503, "down"],
     [504, "down"],
+    [520, "down"],
+    [522, "down"],
+    [527, "down"],
+    [530, "down"],
+    [599, "down"],
     [0, "up"],
   ];
   for (const [status, expected] of cases) {

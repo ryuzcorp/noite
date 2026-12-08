@@ -170,3 +170,22 @@ test("a failed list surfaces the runner error instead of silence", async () => {
   expect(ui.text()).toContain("Load databases");
   ui.unmount();
 });
+
+test("typing a new project id does not remount the loaded views", async () => {
+  stubFetch();
+  const ui = await pairAndLoadTargets();
+  await ui.click('section[aria-label="D1 databases"] button');
+  await ui.settled();
+  expect(ui.text()).toContain("No D1 databases in this target's storage yet.");
+
+  // Panels key on the last loaded project, never on the live input: the
+  // in-progress id must neither remount the panels nor hide the combobox.
+  await ui.input("#data-project", "proj-2");
+  await ui.settled();
+  expect(ui.errors).toEqual([]);
+  expect(ui.query("#data-target")).not.toBeNull();
+  expect(ui.queryAll("#data-target option")).toHaveLength(2);
+  expect(ui.text()).toContain("No D1 databases in this target's storage yet.");
+  expect(ui.text()).toContain("Reload databases");
+  ui.unmount();
+});

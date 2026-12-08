@@ -29,9 +29,10 @@ export function retryDelayMs(attempt: number): number {
 
 /** Statuses that prove the runner is up even though the call failed: the
  * runner sheds load with 503 (`transfer_busy`), and scope denials (403)
- * answer from a live runner. 502/504 are the tunnel/edge failing, not the
- * runner — those read as down. */
-const DOWN_STATUSES: ReadonlySet<number> = new Set([502, 504]);
+ * answer from a live runner. Every 5xx reads as down: the runner's own
+ * errors (500), its shed-load refusal (503), and the tunnel/edge failures
+ * in between (502/504, Cloudflare 520–527/530) all mean the request never
+ * reached a healthy runner. */
 
 export type ProbeOutcome = "up" | "down" | "refused";
 
@@ -40,9 +41,8 @@ export function classifyStatus(status: number): ProbeOutcome {
   if (status === 401) {
     return "refused";
   }
-  return DOWN_STATUSES.has(status) ? "down" : "up";
+  return status >= 500 && status <= 599 ? "down" : "up";
 }
-
 // --- Live wiring (module state + subscriber bumps, mirroring store.ts) ------
 
 let health: Health = "online";
@@ -148,10 +148,7 @@ export async function probeRunner(runnerUrl: string): Promise<ProbeOutcome> {
   } catch {
     return "down";
   }
-  if (res.status === 401) {
-    return "refused";
-  }
-  return DOWN_STATUSES.has(res.status) ? "down" : "up";
+  return classifyStatus(res.status);
 }
 
 /** Non-reactive snapshot for loops and probes (components use `readReachability`). */

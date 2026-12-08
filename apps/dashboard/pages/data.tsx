@@ -37,6 +37,10 @@ function DataPanels({ runnerUrl }: { runnerUrl: string }) {
   const failure = atom<string | null>(null);
   const working = atom(false);
 
+  // The project the targets list (and every panel below) was loaded for.
+  // Panels key on this, never on the live input: typing a new id must not
+  // remount — and wipe — the loaded views before Load is pressed.
+  const loadedProject = atom("");
   async function loadTargets(): Promise<void> {
     const id = projectInput().trim();
     if (id === "") {
@@ -48,6 +52,7 @@ function DataPanels({ runnerUrl }: { runnerUrl: string }) {
     try {
       const next = await listTargets(runnerUrl, id);
       targets.set(next);
+      loadedProject.set(id);
       // Reloading the list must not disturb the combobox: keep the selected
       // target when it is still there, fall back to production otherwise.
       if (!next.some((target) => target.id === targetInput())) {
@@ -60,7 +65,7 @@ function DataPanels({ runnerUrl }: { runnerUrl: string }) {
     }
   }
 
-  const projectId = projectInput().trim();
+  const projectId = loadedProject();
   const targetId = targetInput() === "" ? undefined : targetInput();
   const panelKey = `${projectId}::${targetInput()}`;
   const failureSnapshot = failure();
