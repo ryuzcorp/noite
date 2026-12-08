@@ -270,10 +270,10 @@ pub fn router_with_github(
         .merge(api::void_platform::public_router())
         .merge(api::void_platform::router(&state))
         // Signed GitHub deliveries (own HMAC auth) and the public preview-auth
-        // grant exchange: both mount outside the v1 bearer middleware, same
-        // posture as the ingest routes above.
+        // browser flow (passkey session + one-time codes): both mount outside
+        // the v1 bearer middleware, same posture as the ingest routes.
         .merge(api::github_webhook::router(webhook_secret, reconcile_waker))
-        .merge(crate::host::preview_auth::router())
+        .merge(crate::host::preview_auth::router(&state))
         // Human authentication (SPEC-V2 §4.4): runner-rendered pages plus
         // the passkey ceremony endpoints. Same-origin by construction (the
         // pages and their `fetch` calls share the API origin), so they mount

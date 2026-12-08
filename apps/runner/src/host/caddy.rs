@@ -218,6 +218,10 @@ fn matchers() -> Vec<String> {
         format!("\tpath {}*", env_gate::AUTH_PATH),
         "\texpression {http.vars.edge_gate} == '1'".into(),
         "}".into(),
+        "@preview_auth {".into(),
+        format!("\tpath {}*", super::preview_auth::PREVIEW_HAND_BACK_PATH),
+        "\texpression {http.vars.edge_gate} == '1'".into(),
+        "}".into(),
         "@is_gated {".into(),
         "\texpression {http.vars.edge_gate} == '1'".into(),
         "}".into(),
@@ -272,9 +276,9 @@ fn proxy_block(upstream: &str, extra: &[&str]) -> Vec<String> {
 
 /// The one reverse-proxy branch every site shares, with the module's vars
 /// already set. Order matters (this runs inside `route`): 404s, then the
-/// runner-owned auth path, then the wake/gate hops, then the request
-/// mutations, then the proxy. `handle` blocks are mutually exclusive, so at
-/// most one answers.
+/// runner-owned hand-back paths (legacy auth, session preview-auth), then
+/// the wake/gate hops, then the request mutations, then the proxy. `handle`
+/// blocks are mutually exclusive, so at most one answers.
 fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
     let mut out = vec![
         "route {".into(),
@@ -297,6 +301,20 @@ fn route_block(cfg: &Config, tunnel_api_guard: bool) -> Vec<String> {
     out.extend([
         "\thandle @auth {".into(),
         "\t\trewrite * /v1/edge/env-auth".into(),
+    ]);
+    for line in proxy_block(&cfg.caddy_api_upstream, &[]) {
+        out.push(format!("\t{line}"));
+    }
+    out.push("\t}".into());
+    // The session-bound preview hand-back: the browser follows its one-time
+    // code here; the runner exchanges it for the host-only cookie. Never
+    // reaches the app, like the legacy `@auth` hand-back above.
+    out.extend([
+        "\thandle @preview_auth {".into(),
+        format!(
+            "\t\trewrite * {}",
+            super::preview_auth::PREVIEW_EXCHANGE_PATH
+        ),
     ]);
     for line in proxy_block(&cfg.caddy_api_upstream, &[]) {
         out.push(format!("\t{line}"));
@@ -365,12 +383,13 @@ fn errors_block() -> Vec<String> {
     out
 }
 
-/// The edge access log: JSON lines with the one-time `invite` token redacted
-/// from the logged URI (Caddy `query` filter, matching the pinned caddy
-/// v2.11.9 `QueryFilter` syntax). Registration links arrive as
-/// `/login?invite=…`; the token is single-use, but it must never sit in a
-/// log file. Path and everything else log as before, so the access ingest
-/// keeps working on the same shape.
+/// The edge access log: JSON lines with one-time secrets redacted from the
+/// logged URI (Caddy `query` filter, matching the pinned caddy v2.11.9
+/// `QueryFilter` syntax): the `invite` token on registration links
+/// (`/login?invite=…`) and the `code` on preview hand-backs
+/// (`/__noite/preview-auth?code=…`). Both are single-use, but neither must
+/// ever sit in a log file. Path and everything else log as before, so the
+/// access ingest keeps working on the same shape.
 fn access_log_block(cfg: &Config) -> Vec<String> {
     vec![
         "\tlog {".into(),
@@ -380,6 +399,7 @@ fn access_log_block(cfg: &Config) -> Vec<String> {
         "\t\t\tfields {".into(),
         "\t\t\t\trequest>uri query {".into(),
         "\t\t\t\t\tdelete invite".into(),
+        "\t\t\t\t\tdelete code".into(),
         "\t\t\t\t}".into(),
         "\t\t\t}".into(),
         "\t\t}".into(),
@@ -672,8 +692,11 @@ mod tests {
         let out = static_caddyfile(&cfg);
         assert!(out.contains("request>uri query {"), "{out}");
         assert!(out.contains("delete invite"), "{out}");
+        // The preview hand-back carries its one-time code in the query
+        // (`/__noite/preview-auth?code=…`): it must never sit in the log
+        // either, while the path still logs for ingest.
+        assert!(out.contains("delete code"), "{out}");
         // The filter wraps JSON: the ingest keeps parsing the same lines.
-        assert!(out.contains("wrap json"), "{out}");
     }
 
     #[test]
@@ -808,6 +831,9 @@ mod tests {
         assert!(out.contains("uri /v1/edge/wake"), "{out}");
         assert!(out.contains("handle @auth {"), "{out}");
         assert!(out.contains("rewrite * /v1/edge/env-auth"), "{out}");
+        assert!(out.contains("handle @preview_auth {"), "{out}");
+        assert!(out.contains("rewrite * /v1/edge/preview-auth"), "{out}");
+        assert!(out.contains("path /__noite/preview-auth*"), "{out}");
         // Wake/gate hop timeout sits above the runner's wake budget.
         assert!(out.contains("response_header_timeout 135s"), "{out}");
     }

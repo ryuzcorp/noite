@@ -23,8 +23,11 @@ pub async fn require_bearer(state: AppState, req: Request, next: Next) -> Respon
     // The preview-environment gate pair is the same shape: Caddy's
     // `forward_auth` calls `/v1/edge/env-gate` for a members-only environment
     // site, and `/v1/edge/env-auth` is the hand-off the control UI redirects
-    // to. Neither carries the runner token; both verify their own credential
-    // (the signed short-lived token), which is why they are public here.
+    // to. The session-bound hand-back (`/__noite/preview-auth` on the
+    // preview host, rewritten to `/v1/edge/preview-auth`) is the same
+    // shape for the new flow: the one-time code in the query is the
+    // credential. None carries the runner token; each verifies its own
+    // credential, which is why they are public here.
     if path == "/health"
         || path == "/ready"
         || path.starts_with("/v1/git/")
@@ -33,6 +36,7 @@ pub async fn require_bearer(state: AppState, req: Request, next: Next) -> Respon
         || path == "/v1/edge/wake"
         || path == "/v1/edge/env-gate"
         || path == "/v1/edge/env-auth"
+        || path == "/v1/edge/preview-auth"
     {
         return next.run(req).await;
     }

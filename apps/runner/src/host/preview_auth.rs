@@ -1,4 +1,4 @@
-//! Flat preview hostnames + runner preview-auth (SPEC-V2 §5.3).
+//! Flat preview hostnames + runner-owned preview auth (SPEC-V2 §5.3).
 //!
 //! Cloudflare Universal SSL covers `*.<base>` (one DNS label), never
 //! `*.*.<base>`, so every v2 preview serves on a single flat label:
@@ -17,29 +17,56 @@
 //! table carries the flat host beside the legacy two-level host; the gate
 //! accepts either, but the flat host is canonical for new previews.
 //!
-//! Unauthenticated hits to a private preview redirect to the runner's own
-//! [`PREVIEW_AUTH_PATH`] on `api.<base>` (no hosted sign-in involved), which
-//! verifies the caller's preview grant token and bounces them back to the
-//! preview host's `/__noite/auth` — the one place that can set the
-//! host-only `__noite_preview` cookie.
+//! Unauthenticated hits to a private preview bounce to the runner's own
+//! [`PREVIEW_AUTH_PATH`] on `api.<base>`, which authorizes the visitor's
+//! passkey session (never a bearer: sessions carry standing, bearers carry
+//! capabilities, and this endpoint mints standing-bound codes) against its
+//! live `project:preview` entitlement and — when held — mints a one-time
+//! code bound to (host, environment, target, principal). The browser
+//! follows the code to the preview host's [`PREVIEW_HAND_BACK_PATH`],
+//! which Caddy rewrites to [`PREVIEW_EXCHANGE_PATH`]: the exchange consumes
+//! the code exactly once, re-checks the principal and its entitlement, and
+//! sets the host-only `__noite_preview` cookie. Without a session the
+//! visitor gets the passkey sign-in page first (with a same-origin `next`
+//! hop back here). Bearer `Authorization` access for programmatic clients
+//! never touches this flow: the gate admits live `project:preview` grants
+//! directly.
 
 use axum::{
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
 
+use crate::api::farol_auth::{self, AuthLimits};
+use crate::authority::{self, Access, Scope};
 use crate::config::is_localhost_domain;
+use crate::models::{new_id, now_iso};
 use crate::{db, AppState};
 
+use super::edge::page;
 use super::env_gate;
 
 /// Runner-owned auth bounce for private previews (SPEC-V2 §5.3): reached at
 /// [`crate::config::Config::public_api_origin`] + [`PREVIEW_AUTH_PATH`]
 /// (`https://api.<base>` under every tenant base), public (it authenticates
-/// with the caller's grant token, never a runner bearer).
+/// with the visitor's passkey session cookie, never a runner bearer; a
+/// browser following the gate redirect carries no bearer).
 pub const PREVIEW_AUTH_PATH: &str = "/v2/preview-auth";
+
+/// Server-side code exchange, reached only through Caddy's rewrite of the
+/// preview host's [`PREVIEW_HAND_BACK_PATH`]. Public like the other edge
+/// hand-offs: the one-time code in the query is the credential, and the
+/// handler consumes it before admitting anyone.
+pub const PREVIEW_EXCHANGE_PATH: &str = "/v1/edge/preview-auth";
+
+/// The hand-back path on every gated preview host (Caddy `handle`).
+pub const PREVIEW_HAND_BACK_PATH: &str = "/__noite/preview-auth";
+
+/// One-time code TTL: one browser redirect, so seconds.
+pub const PREVIEW_CODE_TTL_S: i64 = 60;
 
 /// Longest slug prefix in a flat hostname: 48 + `-p-` (3) + hash (8) = 59,
 /// inside the 63-char DNS label limit.
@@ -210,86 +237,607 @@ pub async fn resolve_environment_route(
     None
 }
 
-#[derive(serde::Deserialize)]
-struct PreviewAuthQuery {
-    host: String,
-    token: String,
-    #[serde(default)]
-    ret: String,
+/// Normalize a preview host the way the edge does: strip any port, trim
+/// dots, lowercase. The gate and the exchange compare normalized hosts, so
+/// a code minted for `host` never validates on `other-host` (or on `host`
+/// with a smuggled port/path).
+pub(crate) fn normalize_preview_host(host: &str) -> String {
+    host.split_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim()
+        .trim_matches('.')
+        .to_lowercase()
 }
 
-/// `GET /v2/preview-auth?host=&token=[&return=]`: verify the grant the
-/// dashboard or CLI handed the caller, then bounce them to the preview
-/// host's `/__noite/auth`, which sets the host-only cookie there. A token
-/// for another environment — or a host that is not that environment's flat
-/// or legacy hostname — is a 404, never a bounce (unknown/fork refs never
-/// execute and never learn which refs exist).
-async fn preview_auth(
-    State(state): State<AppState>,
-    Query(q): Query<PreviewAuthQuery>,
-) -> Response {
-    let cfg = &state.config;
-    let (env_id, _user) = match env_gate::verify_grant(cfg, q.token.trim()) {
-        Some(pair) => pair,
-        None => return StatusCode::NOT_FOUND.into_response(),
+/// The live preview target backing an environment row, if the unified
+/// target exists: `deployment_target[app_id, source_ref = env.git_ref]`.
+/// `None` for legacy environments with no target row — then only a
+/// project-level entitlement admits. `Err` is a database failure, never a
+/// verdict: callers fail closed.
+pub(crate) async fn preview_target_id(
+    pool: &sqlx::SqlitePool,
+    env: &db::EnvironmentRoute,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM deployment_target WHERE app_id = ? AND source_ref = ? LIMIT 1",
+    )
+    .bind(&env.app_id)
+    .bind(&env.git_ref)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether a principal may open a private preview of this environment
+/// right now: the principal exists and is not disabled, and a live
+/// entitlement carries `project:preview` on the project — or on this
+/// target when the unified target exists (a project grant covers its
+/// targets; a target grant never widens). Entitlements only (standing):
+/// bearer grants never authorize the browser flow. `Err` is a database
+/// failure, never a verdict: callers fail closed.
+pub(crate) async fn principal_may_preview(
+    pool: &sqlx::SqlitePool,
+    principal_id: &str,
+    project_id: &str,
+    target_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let info = authority::principal_info(pool, principal_id).await?;
+    let Some(info) = info else {
+        return Ok(false);
     };
-    let envs = match db::list_environment_routes(&state.pool).await {
-        Ok(envs) => envs,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let Some(env) = envs.iter().find(|e| e.id == env_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let host = q.host.trim().trim_matches('.').to_lowercase();
-    let bases = cfg.tenant_bases();
-    let mut ok = false;
-    for base in &bases {
-        let base = base.trim().trim_matches('.').to_lowercase();
-        if base.is_empty() {
-            continue;
+    if info.disabled {
+        return Ok(false);
+    }
+    let held = authority::grants::entitlements_for_principal(pool, principal_id).await?;
+    Ok(held.iter().any(|e| {
+        Access {
+            grant_id: e.id.clone(),
+            principal_id: principal_id.to_string(),
+            scopes: e.scopes.clone(),
+            resource: e.resource.clone(),
+            expires_at: None,
         }
-        if host == flat_preview_hostname(&env.app_slug, &env.app_id, &env.git_ref, &base)
-            || host == format!("{}.{}.{base}", env.label, env.app_slug).to_lowercase()
-        {
-            ok = true;
-            break;
-        }
+        .allows(Scope::ProjectPreview, Some(project_id), target_id)
+    }))
+}
+
+fn mint_preview_code() -> String {
+    let bytes: [u8; 32] = rand::random();
+    let mut out = String::with_capacity(67);
+    out.push_str("pc_");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
     }
-    if !ok {
-        return StatusCode::NOT_FOUND.into_response();
+    out
+}
+
+fn mint_preview_session_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    let mut out = String::with_capacity(67);
+    out.push_str("ps_");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
     }
-    // The matched host must still belong to the preview: a flat host taken
-    // by a tenant slug host or a verified custom domain serves the tenant
-    // on the edge, so bouncing the grant there would hand a preview token
-    // to a tenant-owned host. A database error refuses the bounce.
-    if flat_host_shadowed(&state.pool, &bases, &host)
-        .await
-        .unwrap_or(true)
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let scheme = if is_localhost_domain(&cfg.base_domain) {
+    out
+}
+
+fn preview_scheme(state: &AppState) -> &'static str {
+    if is_localhost_domain(&state.config.base_domain) {
         "http"
     } else {
         "https"
-    };
-    let dest = format!(
-        "{scheme}://{host}{}?token={}&return={}",
-        env_gate::AUTH_PATH,
-        percent_encode(q.token.trim()),
-        percent_encode(&env_gate::safe_return_path(Some(&q.ret))),
-    );
+    }
+}
+
+/// A 302 whose `Location` may carry attacker-shaped query material: the
+/// value is already percent-encoded by the caller, and an unrepresentable
+/// value is a bug, never something to forward. `no-store` throughout:
+/// these redirects carry or follow single-use secrets.
+fn bounce(location: &str) -> Response {
     let mut resp = StatusCode::FOUND.into_response();
-    let headers = resp.headers_mut();
-    headers.insert(
+    resp.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
-    match header::HeaderValue::from_str(&dest) {
-        Ok(value) => headers.insert(header::LOCATION, value),
+    match header::HeaderValue::from_str(location) {
+        Ok(value) => {
+            resp.headers_mut().insert(header::LOCATION, value);
+        }
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    }
     resp
+}
+
+/// No live session: send the visitor to the passkey sign-in page with a
+/// same-origin `next` hop back to this exact authorize URL. The login
+/// page only follows `next` when it is a rooted same-host path, and the
+/// server builds it from a validated host + sanitized return — the raw
+/// query is never reflected.
+fn signin_bounce(host: &str, ret: &str) -> Response {
+    let next = format!(
+        "{PREVIEW_AUTH_PATH}?host={}&return={}",
+        percent_encode(host),
+        percent_encode(&env_gate::safe_return_path(Some(ret))),
+    );
+    bounce(&format!("/auth/signin?next={}", percent_encode(&next)))
+}
+
+fn auth_unavailable() -> Response {
+    farol_auth::deny(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "authority_unavailable",
+        "Runner authority unavailable",
+        None,
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct PreviewAuthQuery {
+    host: String,
+    #[serde(default, rename = "return")]
+    ret: String,
+}
+
+/// `GET /v2/preview-auth?host=&return=`: the gate's challenge target.
+/// Authorizes the visitor's passkey session — never a bearer — against its
+/// live `project:preview` entitlement on this preview's project (or
+/// target), then mints a one-time code bound to (host, environment,
+/// target, principal) and bounces the browser to the preview host's
+/// hand-back path. No session → the sign-in page (with a `next` hop back
+/// here); unknown host → 404; no entitlement → 403. A public preview needs
+/// no code and bounces straight back to the requested path.
+async fn preview_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PreviewAuthQuery>,
+) -> Response {
+    let host = normalize_preview_host(&q.host);
+    if host.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let token = match farol_auth::session_token_from(&headers) {
+        Some(token) => token,
+        None => return signin_bounce(&host, &q.ret),
+    };
+    let session = match authority::load_session(&state.pool, &token).await {
+        Ok(session) => session,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "preview-auth session lookup failed"
+            );
+            return auth_unavailable();
+        }
+    };
+    let Some(info) = session else {
+        return signin_bounce(&host, &q.ret);
+    };
+    let bases = state.config.tenant_bases();
+    let Some(route) = resolve_environment_route(&state.pool, &bases, &host).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let back = env_gate::safe_return_path(Some(&q.ret));
+    if route.public {
+        // Public previews render no gate; a signed-in visitor asking for a
+        // code gets a straight bounce instead of a needless secret.
+        return bounce(&format!("{}://{host}{back}", preview_scheme(&state)));
+    }
+    let target = match preview_target_id(&state.pool, &route).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "preview-auth target lookup failed"
+            );
+            return auth_unavailable();
+        }
+    };
+    let allowed = match principal_may_preview(
+        &state.pool,
+        &info.principal_id,
+        &route.app_id,
+        target.as_deref(),
+    )
+    .await
+    {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "preview-auth entitlement lookup failed"
+            );
+            return auth_unavailable();
+        }
+    };
+    if !allowed {
+        let _ = authority::write_audit(
+            &state.pool,
+            &authority::AuditEntry {
+                actor_id: info.principal_id.clone(),
+                grant_id: String::new(),
+                action: "preview_auth.issue".to_string(),
+                project_id: Some(route.app_id.clone()),
+                target_id: target.clone(),
+                sha: None,
+                scopes: vec![Scope::ProjectPreview],
+                outcome: "refused_no_entitlement".to_string(),
+            },
+        )
+        .await;
+        return page(
+            StatusCode::FORBIDDEN,
+            "Private preview",
+            "<p>This preview is private and your passkey identity holds no \
+             <code>project:preview</code> access on it. Ask an operator for \
+             access, then reopen the preview.</p>",
+            &state.config.public_api_origin(),
+        )
+        .into_response();
+    }
+    let code = mint_preview_code();
+    let now = now_iso();
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(PREVIEW_CODE_TTL_S)).to_rfc3339();
+    if let Err(e) = sqlx::query(
+        "INSERT INTO preview_auth_code (id, code_digest, host, env_id, target_id, \
+         principal_id, return_path, created_at, expires_at, consumed_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+    )
+    .bind(new_id())
+    .bind(authority::bearer_digest(&code))
+    .bind(&host)
+    .bind(&route.id)
+    .bind(&target)
+    .bind(&info.principal_id)
+    .bind(&back)
+    .bind(&now)
+    .bind(&expires)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!(error = format!("{e:#}"), "preview-auth code mint failed");
+        return auth_unavailable();
+    }
+    let _ = authority::write_audit(
+        &state.pool,
+        &authority::AuditEntry {
+            actor_id: info.principal_id.clone(),
+            grant_id: String::new(),
+            action: "preview_auth.issue".to_string(),
+            project_id: Some(route.app_id.clone()),
+            target_id: target.clone(),
+            sha: None,
+            scopes: vec![Scope::ProjectPreview],
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    bounce(&format!(
+        "{}://{host}{}?code={}",
+        preview_scheme(&state),
+        PREVIEW_HAND_BACK_PATH,
+        percent_encode(&code),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct PreviewExchangeQuery {
+    code: String,
+}
+
+#[allow(clippy::type_complexity)]
+type StoredCode = (
+    String,         // id
+    String,         // host
+    String,         // env_id
+    Option<String>, // target_id
+    String,         // principal_id
+    String,         // return_path
+    String,         // expires_at (NOT NULL)
+    Option<String>, // consumed_at
+);
+
+/// `GET /v1/edge/preview-auth?code=`: the preview host's hand-back,
+/// reached only through Caddy's rewrite. Resolves the held host to its
+/// environment first (unknown → 404), then claims the code atomically:
+/// the single winning `UPDATE ... WHERE consumed_at IS NULL` exchanges,
+/// every loser reads "already used". The winner re-checks the principal
+/// (not disabled), its live entitlement, AND that the target still equals
+/// the one bound at mint — a post-issue revocation or retarget burns the
+/// code and admits nobody — then mints the host-only cookie session and
+/// redirects to the return path stored at mint (the query carries no
+/// return; nothing attacker-supplied is reflected). A code for another
+/// host is a 404, never a bounce.
+async fn preview_exchange(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PreviewExchangeQuery>,
+) -> Response {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_preview_host)
+        .unwrap_or_default();
+    let bases = state.config.tenant_bases();
+    let Some(route) = resolve_environment_route(&state.pool, &bases, &host).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let home = state.config.public_api_origin();
+    let code = q.code.trim();
+    if code.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let digest = authority::bearer_digest(code);
+    let row: Option<StoredCode> = sqlx::query_as(
+        "SELECT id, host, env_id, target_id, principal_id, return_path, expires_at, consumed_at \
+         FROM preview_auth_code WHERE code_digest = ?",
+    )
+    .bind(&digest)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    let Some((
+        id,
+        code_host,
+        env_id,
+        stored_target,
+        principal_id,
+        return_path,
+        expires_at,
+        consumed,
+    )) = row
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if code_host != host || env_id != route.id {
+        // A code for another host (or another environment on this host,
+        // which the resolver above already pins) never exchanges here.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if consumed.is_some() {
+        let _ = authority::write_audit(
+            &state.pool,
+            &authority::AuditEntry {
+                actor_id: principal_id.clone(),
+                grant_id: String::new(),
+                action: "preview_auth.exchange".to_string(),
+                project_id: Some(route.app_id.clone()),
+                target_id: None,
+                sha: None,
+                scopes: vec![Scope::ProjectPreview],
+                outcome: "refused_consumed".to_string(),
+            },
+        )
+        .await;
+        return page(
+            StatusCode::BAD_REQUEST,
+            "Preview link used",
+            "<p>This preview sign-in link was already used. Reopen the preview \
+             to sign in again.</p>",
+            &home,
+        )
+        .into_response();
+    }
+    if expires_at <= now_iso() {
+        let _ = authority::write_audit(
+            &state.pool,
+            &authority::AuditEntry {
+                actor_id: principal_id.clone(),
+                grant_id: String::new(),
+                action: "preview_auth.exchange".to_string(),
+                project_id: Some(route.app_id.clone()),
+                target_id: None,
+                sha: None,
+                scopes: vec![Scope::ProjectPreview],
+                outcome: "refused_expired".to_string(),
+            },
+        )
+        .await;
+        return page(
+            StatusCode::BAD_REQUEST,
+            "Preview link expired",
+            "<p>This preview sign-in link expired. Reopen the preview to sign \
+             in again.</p>",
+            &home,
+        )
+        .into_response();
+    }
+    // Atomic single-use: exactly one exchange wins the claim; concurrent
+    // losers (and replays) read "already used".
+    let won: Option<String> = sqlx::query_scalar(
+        "UPDATE preview_auth_code SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL \
+         RETURNING id",
+    )
+    .bind(now_iso())
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    if won.is_none() {
+        return page(
+            StatusCode::BAD_REQUEST,
+            "Preview link used",
+            "<p>This preview sign-in link was already used. Reopen the preview \
+             to sign in again.</p>",
+            &home,
+        )
+        .into_response();
+    }
+    // Post-claim liveness: a principal disabled — or an entitlement revoked —
+    // after the mint burns the code and admits nobody (fail closed; the
+    // visitor re-issues once access is restored).
+    let live = match preview_target_id(&state.pool, &route).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "preview exchange target lookup failed"
+            );
+            return page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Preview unavailable",
+                "<p>The preview authority is unavailable. Try again in a moment.</p>",
+                &home,
+            )
+            .into_response();
+        }
+    };
+    // The code binds the target seen at mint: a retarget (deleted and
+    // recreated target row) between mint and exchange fails closed — the
+    // visitor re-issues against the current target.
+    if stored_target != live {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let allowed =
+        match principal_may_preview(&state.pool, &principal_id, &route.app_id, live.as_deref())
+            .await
+        {
+            Ok(allowed) => allowed,
+            Err(e) => {
+                tracing::error!(
+                    error = format!("{e:#}"),
+                    "preview exchange entitlement lookup failed"
+                );
+                return page(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Preview unavailable",
+                    "<p>The preview authority is unavailable. Try again in a moment.</p>",
+                    &home,
+                )
+                .into_response();
+            }
+        };
+    if !allowed {
+        let _ = authority::write_audit(
+            &state.pool,
+            &authority::AuditEntry {
+                actor_id: principal_id.clone(),
+                grant_id: String::new(),
+                action: "preview_auth.exchange".to_string(),
+                project_id: Some(route.app_id.clone()),
+                target_id: live.clone(),
+                sha: None,
+                scopes: vec![Scope::ProjectPreview],
+                outcome: "refused_no_entitlement".to_string(),
+            },
+        )
+        .await;
+        return page(
+            StatusCode::FORBIDDEN,
+            "Private preview",
+            "<p>Your passkey identity no longer holds <code>project:preview</code> \
+             access on this preview. Ask an operator for access, then reopen \
+             the preview.</p>",
+            &home,
+        )
+        .into_response();
+    }
+    let token = mint_preview_session_token();
+    let now = now_iso();
+    let expires =
+        (chrono::Utc::now() + chrono::Duration::seconds(env_gate::COOKIE_TTL_S)).to_rfc3339();
+    if let Err(e) = sqlx::query(
+        "INSERT INTO preview_session (id, token_digest, env_id, target_id, principal_id, \
+         created_at, expires_at, revoked_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+    )
+    .bind(new_id())
+    .bind(authority::bearer_digest(&token))
+    .bind(&route.id)
+    .bind(&live)
+    .bind(&principal_id)
+    .bind(&now)
+    .bind(&expires)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::error!(error = format!("{e:#}"), "preview session mint failed");
+        return page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Preview unavailable",
+            "<p>The preview authority is unavailable. Try again in a moment.</p>",
+            &home,
+        )
+        .into_response();
+    }
+    let _ = authority::write_audit(
+        &state.pool,
+        &authority::AuditEntry {
+            actor_id: principal_id.clone(),
+            grant_id: String::new(),
+            action: "preview_auth.exchange".to_string(),
+            project_id: Some(route.app_id.clone()),
+            target_id: live.clone(),
+            sha: None,
+            scopes: vec![Scope::ProjectPreview],
+            outcome: "ok".to_string(),
+        },
+    )
+    .await;
+    let mut resp = bounce(&return_path);
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&env_gate::cookie_header(&state.config, &token))
+            .expect("preview session token is hex"),
+    );
+    resp
+}
+
+/// Admit one request on a preview session cookie: the row must be live and
+/// unexpired, bound to this environment, and the principal must still hold
+/// `project:preview` here (not disabled). A revoked entitlement, a disabled
+/// principal, an expired row, or a deleted target kills the cookie on the
+/// very next request. Legacy HMAC cookies are NOT admitted here — see the
+/// gate's fallback — so this verdict is always revocation-checked.
+pub(crate) async fn verify_preview_session(
+    pool: &sqlx::SqlitePool,
+    route: &db::EnvironmentRoute,
+    value: &str,
+) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let digest = authority::bearer_digest(value);
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT env_id, principal_id, expires_at, revoked_at FROM preview_session \
+         WHERE token_digest = ?",
+    )
+    .bind(&digest)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some((env_id, principal_id, expires_at, revoked_at)) = row else {
+        return false;
+    };
+    if revoked_at.is_some() || expires_at <= now_iso() || env_id != route.id {
+        return false;
+    }
+    let target = match preview_target_id(pool, route).await {
+        Ok(target) => target,
+        Err(_) => return false,
+    };
+    principal_may_preview(pool, &principal_id, &route.app_id, target.as_deref())
+        .await
+        .unwrap_or(false)
+}
+
+/// Per-IP backstop for the public preview-auth endpoints (same posture as
+/// the `/auth` ceremony pages): the key is Caddy's `X-Noite-Client-Ip`
+/// (validated visitor IP, overwriting client input); XFF is never read.
+async fn backstop(
+    State(limits): State<AuthLimits>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let key = farol_auth::client_ip(req.headers());
+    if let Some(denied) = farol_auth::limited(&limits, &key).await {
+        return denied;
+    }
+    next.run(req).await
 }
 
 /// Percent-encode a query value (RFC 3986 unreserved set).
@@ -312,7 +860,7 @@ pub struct ShadowQuery {
 
 /// `GET /v1/preview-host-shadowed?host=`: whether the host is taken by a
 /// tenant slug host or a verified custom domain (the same
-/// `flat_host_shadowed` rule the edge and the resolvers use). The control UI
+/// `flat_host_shadowed` rule the edge and the resolvers use). The dashboard
 /// asks before bouncing a browser at a flat preview host, so a grant token
 /// never lands on a tenant-owned host. Bearer-gated, unlike preview-auth
 /// (this names no environment, but it is control-plane only). A database
@@ -328,10 +876,15 @@ pub async fn preview_host_shadowed(
 }
 
 /// Public preview-auth routes. Mounted **outside** the bearer middleware
-/// (same posture as the GitHub webhook): it authenticates with the caller's
-/// grant token, and a browser following the gate redirect carries no bearer.
-pub fn router() -> axum::Router<AppState> {
-    axum::Router::new().route(PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
+/// (same posture as the GitHub webhook): the browser flow authenticates
+/// with the visitor's passkey session and one-time codes, and a browser
+/// following the gate redirect carries no bearer.
+pub fn router(state: &AppState) -> axum::Router<AppState> {
+    let limits = farol_auth::limits_for(state);
+    axum::Router::new()
+        .route(PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
+        .route(PREVIEW_EXCHANGE_PATH, axum::routing::get(preview_exchange))
+        .route_layer(middleware::from_fn_with_state(limits, backstop))
 }
 
 #[cfg(test)]

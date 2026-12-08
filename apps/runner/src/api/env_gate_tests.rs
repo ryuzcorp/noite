@@ -15,6 +15,7 @@ use serde_json::json;
 use tower::ServiceExt as _;
 
 use crate::api::tests::Harness;
+use crate::authority::{self, Resource, Scope};
 use crate::host::env_gate;
 use crate::host::preview_auth::{
     flat_host_shadowed, flat_preview_hostname, resolve_environment_route,
@@ -110,6 +111,137 @@ fn set_cookie(resp: &Response) -> String {
         .to_string()
 }
 
+async fn body_text(resp: Response) -> (StatusCode, String) {
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A human operator principal (passkey ceremony stand-in: the tests mint
+/// sessions directly, the same rows the login handlers write).
+async fn seed_preview_principal(harness: &Harness, display: &str) -> String {
+    let id = crate::models::new_id();
+    authority::create_principal(&harness.state.pool, &id, "operator", display)
+        .await
+        .expect("principal");
+    id
+}
+
+/// Standing `project:preview` on a project (or on one target when
+/// `target` is `Some`): what the session flow authorizes against.
+async fn grant_project_preview(
+    harness: &Harness,
+    principal: &str,
+    project: &str,
+    target: Option<&str>,
+) {
+    let resource = match target {
+        Some(target) => Resource::Target {
+            project_id: project.to_string(),
+            target_id: target.to_string(),
+        },
+        None => Resource::Project {
+            project_id: project.to_string(),
+        },
+    };
+    authority::create_entitlement(
+        &harness.state.pool,
+        &authority::NewEntitlement {
+            principal_id: principal.to_string(),
+            label: "test-preview".to_string(),
+            scopes: vec![Scope::ProjectPreview],
+            resource,
+        },
+    )
+    .await
+    .expect("entitlement");
+}
+
+async fn session_cookie_for(harness: &Harness, principal: &str) -> String {
+    let (_, token) = authority::create_session(&harness.state.pool, principal)
+        .await
+        .expect("session");
+    format!("{}={token}", authority::SESSION_COOKIE)
+}
+
+/// `GET /v2/preview-auth?host=&return=` (`return` pre-encoded by the
+/// caller), optionally carrying the session cookie.
+async fn issue(harness: &Harness, host: &str, ret: &str, cookie: Option<&str>) -> Response {
+    let mut builder = Request::builder().uri(format!("/v2/preview-auth?host={host}&return={ret}"));
+    if let Some(cookie) = cookie {
+        builder = builder.header("cookie", cookie);
+    }
+    harness
+        .router
+        .clone()
+        .oneshot(builder.body(Body::empty()).expect("request"))
+        .await
+        .expect("preview-auth")
+}
+
+/// `GET /v1/edge/preview-auth?code=` as Caddy calls it on the preview host.
+async fn exchange(harness: &Harness, host: &str, code: &str) -> Response {
+    let mut request = Request::builder()
+        .uri(format!("/v1/edge/preview-auth?code={code}"))
+        .body(Body::empty())
+        .expect("request");
+    for (name, value) in caddy_headers(host, "/__noite/preview-auth") {
+        if let Some(name) = name {
+            request.headers_mut().insert(name, value);
+        }
+    }
+    harness
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("preview exchange")
+}
+
+fn code_from_location(dest: &str) -> String {
+    dest.rsplit("code=")
+        .next()
+        .expect("code in location")
+        .to_string()
+}
+
+fn preview_cookie_value(resp: &Response) -> String {
+    set_cookie(resp)
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, v)| v.to_string())
+        .expect("preview cookie value")
+}
+
+/// The gate's verdict for one preview cookie value on one host.
+async fn gated_with_cookie(state: &AppState, host: &str, value: &str) -> StatusCode {
+    let mut headers = caddy_headers(host, "/dash");
+    headers.insert("cookie", cookie_header(value));
+    gate(state, headers).await.status()
+}
+
+/// Issue a code and exchange it: the admitted cookie value. The exchange
+/// must answer 302 — callers use this only on the happy path.
+async fn issue_and_exchange(harness: &Harness, host: &str, cookie: &str) -> String {
+    let dest = location(&issue(harness, host, "%2Fdash", Some(cookie)).await);
+    let exchanged = exchange(harness, host, &code_from_location(&dest)).await;
+    assert_eq!(exchanged.status(), StatusCode::FOUND);
+    preview_cookie_value(&exchanged)
+}
+
+/// The gate's verdict for one bearer credential on one preview host.
+async fn gated_with_bearer(state: &AppState, bearer: &str, host: &str) -> StatusCode {
+    let mut headers = caddy_headers(host, "/dash");
+    headers.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {bearer}")).expect("bearer"),
+    );
+    gate(state, headers).await.status()
+}
+
 #[tokio::test]
 async fn tls_ask_admits_existing_environment_hosts_only() {
     let harness = Harness::new().await;
@@ -161,15 +293,15 @@ async fn the_gate_redirects_unauthenticated_visitors() {
     let env = seed_environment(&harness, &app, "feat-x").await;
     let state = &harness.state;
 
-    // No cookie: the visitor is sent to the grant page with the environment,
-    // its app and the exact URL they asked for.
+    // No cookie and no bearer: the visitor is sent to the runner-owned
+    // authorize endpoint with the preview host and the exact path they
+    // asked for (SPEC-V2 §5.3).
     let resp = gate(state, caddy_headers(ENV_HOST, "/dash?tab=1")).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         location(&resp),
         format!(
-            "//localhost/api/env-auth?env={}&app={}&return=http%3A%2F%2F{ENV_HOST}%2Fdash%3Ftab%3D1",
-            env.id, app.id
+            "http://api.localhost:9080/v2/preview-auth?host={ENV_HOST}&return=%2Fdash%3Ftab%3D1"
         )
     );
     // A tampered or foreign cookie is the same as none.
@@ -432,17 +564,14 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     assert_eq!(tls_ask(state, &flat).await, StatusCode::OK);
     assert_eq!(tls_ask(state, &unknown).await, StatusCode::NOT_FOUND);
 
-    // The gate challenges on the flat host (302 to the grant page), never
-    // 404s — with the flat host as the return URL — and a valid cookie
-    // admits the request.
+    // The gate challenges on the flat host (302 to the runner-owned
+    // authorize endpoint), never 404s — with the flat host and the
+    // requested path — and a valid cookie admits the request.
     let resp = gate(state, caddy_headers(&flat, "/dash?tab=1")).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         location(&resp),
-        format!(
-            "//localhost/api/env-auth?env={}&app={}&return=http%3A%2F%2F{flat}%2Fdash%3Ftab%3D1",
-            env.id, app.id
-        )
+        format!("http://api.localhost:9080/v2/preview-auth?host={flat}&return=%2Fdash%3Ftab%3D1")
     );
     let mut headers = caddy_headers(&flat, "/dash");
     headers.insert(
@@ -477,46 +606,33 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     headers.insert("cookie", cookie_header(&value));
     assert_eq!(gate(state, headers).await.status(), StatusCode::OK);
 
-    // The runner-owned preview-auth bounces a valid grant to either of the
-    // environment's own hosts (flat or legacy). A forged token, or a token
-    // for another environment, is a 404 that never names a host.
-    let bounce = |host: &str, token: &str| {
-        let router = harness.router.clone();
-        let uri = format!("/v2/preview-auth?host={host}&token={token}&ret=%2Fdash");
-        async move {
-            router
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("preview-auth")
-        }
-    };
-    let resp = bounce(&flat, &token).await;
+    // The runner-owned preview-auth issues a one-time code for either of
+    // the environment's own hosts (flat or legacy) when the session holds
+    // preview access. No session, and an unknown host, never mint.
+    let principal = seed_preview_principal(&harness, "flat-viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+    for host in [&flat, ENV_HOST] {
+        let resp = issue(&harness, host, "%2Fdash", Some(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{host}");
+        let dest = location(&resp);
+        assert!(
+            dest.starts_with(&format!("http://{host}/__noite/preview-auth?code=")),
+            "{dest}"
+        );
+    }
+    // No session: the sign-in page with a same-origin hop back.
+    let resp = issue(&harness, &flat, "%2Fdash", None).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        location(&resp),
-        format!("http://{flat}/__noite/auth?token={token}&return=%2Fdash")
+    let dest = location(&resp);
+    assert!(
+        dest.starts_with("/auth/signin?next=%2Fv2%2Fpreview-auth"),
+        "{dest}"
     );
-    let resp = bounce(ENV_HOST, &token).await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(
-        location(&resp),
-        format!("http://{ENV_HOST}/__noite/auth?token={token}&return=%2Fdash")
-    );
-    assert_eq!(
-        bounce(&flat, "garbage").await.status(),
-        StatusCode::NOT_FOUND
-    );
-    let other = seed_environment(&harness, &app, "other").await;
-    let foreign = env_gate::mint_grant(&state.config, &other.id, "user-1");
-    assert_eq!(
-        bounce(&flat, &foreign).await.status(),
-        StatusCode::NOT_FOUND
-    );
+    assert!(!dest.contains("://"), "no absolute URL in next: {dest}");
+    // Unknown host with a live session: 404, never a bounce.
+    let resp = issue(&harness, &unknown, "%2Fdash", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     harness.finish().await;
 }
 
@@ -528,7 +644,7 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
 async fn shadowed_flat_host_resolves_nowhere_and_bounces_nowhere() {
     let harness = Harness::new().await;
     let app = harness.seed_app("shadowed").await;
-    let env = seed_environment(&harness, &app, "feat-x").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
     let state = &harness.state;
     let bases = state.config.tenant_bases();
     let base = bases.first().cloned().expect("tenant base");
@@ -575,20 +691,458 @@ async fn shadowed_flat_host_resolves_nowhere_and_bounces_nowhere() {
             .is_some(),
         "legacy host keeps resolving"
     );
-    // A valid grant for the environment bounces nowhere on the lost host.
-    let token = env_gate::mint_grant(&state.config, &env.id, "user-1");
-    let uri = format!("/v2/preview-auth?host={flat}&token={token}&ret=%2Fdash");
+    // A session with preview access still bounces nowhere on the lost
+    // host: the resolver hands it to the tenant, so authorize 404s — while
+    // the legacy host keeps issuing codes.
+    let principal = seed_preview_principal(&harness, "shadowed-viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+    let resp = issue(&harness, &flat, "%2Fdash", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = issue(&harness, &legacy, "%2Fdash", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let dest = location(&resp);
+    assert!(
+        dest.starts_with(&format!("http://{legacy}/__noite/preview-auth?code=")),
+        "{dest}"
+    );
+    harness.finish().await;
+}
+
+/// Mint a live bearer grant for tests: returns (grant id, bearer).
+async fn mint_preview_bearer_for(
+    harness: &Harness,
+    principal: &str,
+    project: &str,
+    target: Option<&str>,
+    scopes: Vec<Scope>,
+) -> (String, String) {
+    let resource = match target {
+        Some(target) => Resource::Target {
+            project_id: project.to_string(),
+            target_id: target.to_string(),
+        },
+        None => Resource::Project {
+            project_id: project.to_string(),
+        },
+    };
+    let (meta, bearer) = authority::create_grant(
+        &harness.state.pool,
+        &authority::NewGrant {
+            principal_id: principal.to_string(),
+            label: "test-bearer".to_string(),
+            scopes,
+            resource,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("grant");
+    (meta.id, bearer)
+}
+
+/// The full browser flow (SPEC-V2 §5.3): issue a code with the session,
+/// exchange it on the preview host for a host-only cookie, pass the gate,
+/// then prove the code is single-use, host-bound, and open-redirect-proof.
+#[tokio::test]
+async fn preview_browser_flow_issues_exchanges_and_admits() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let _other = seed_environment(&harness, &app, "other").await;
+    let state = &harness.state;
+    let principal = seed_preview_principal(&harness, "viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+
+    // Issue: a 302 to the preview host hand-back carrying the one-time code.
+    let resp = issue(&harness, ENV_HOST, "%2Fdash%3Ftab%3D1", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let dest = location(&resp);
+    assert!(
+        dest.starts_with(&format!("http://{ENV_HOST}/__noite/preview-auth?code=")),
+        "{dest}"
+    );
+    let code = code_from_location(&dest);
+    assert!(code.starts_with("pc_"), "{code}");
+
+    // Exchange: a 302 to the stored return with a host-only cookie.
+    let resp = exchange(&harness, ENV_HOST, &code).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(location(&resp), "/dash?tab=1");
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let set = set_cookie(&resp);
+    assert!(
+        set.starts_with(&format!("{}=", env_gate::COOKIE_NAME)),
+        "{set}"
+    );
+    assert!(set.contains("HttpOnly"), "{set}");
+    assert!(set.contains("SameSite=Lax"), "{set}");
+    assert!(set.contains("Path=/"), "{set}");
+    assert!(!set.contains("Domain="), "host-only: {set}");
+    assert!(!set.contains("Secure"), "localhost lane is http: {set}");
+
+    // The cookie admits the very next request on this host.
+    let value = preview_cookie_value(&resp);
+    let mut headers = caddy_headers(ENV_HOST, "/dash");
+    headers.insert("cookie", cookie_header(&value));
+    assert_eq!(gate(state, headers).await.status(), StatusCode::OK);
+
+    // Single-use: the exchanged code is spent.
+    let (status, page) = body_text(exchange(&harness, ENV_HOST, &code).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{page}");
+    assert!(page.contains("already used"), "{page}");
+
+    // Host-bound: a code for another environment's host never exchanges
+    // here. Mint on `other`, exchange on the first host.
+    let other_host = format!("other.{}.localhost", app.slug);
+    let resp = issue(&harness, &other_host, "%2Fdash", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let foreign = code_from_location(&location(&resp));
+    assert_eq!(
+        exchange(&harness, ENV_HOST, &foreign).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // Unknown codes are 404 without a verdict to mine.
+    assert_eq!(
+        exchange(&harness, ENV_HOST, "pc_deadbeef").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    harness.finish().await;
+}
+
+/// Open-redirect proofing: hostile `return` values collapse to `/` at
+/// mint, and the exchange redirects to the stored path only.
+#[tokio::test]
+async fn preview_return_collapses_hostile_values() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let principal = seed_preview_principal(&harness, "viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+    for hostile in [
+        "%2F%2Fevil.com",
+        "https%3A%2F%2Fevil.com%2Fx",
+        "%2F%5Cevil.com",
+        "%2Fdash%23frag",
+    ] {
+        let resp = issue(&harness, ENV_HOST, hostile, Some(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{hostile}");
+        let code = code_from_location(&location(&resp));
+        let resp = exchange(&harness, ENV_HOST, &code).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{hostile}");
+        assert_eq!(location(&resp), "/", "{hostile}");
+    }
+    harness.finish().await;
+}
+
+/// The authorize endpoint authorizes sessions, never bearers: a principal
+/// without entitlement gets 403, a bare bearer gets the sign-in page, and
+/// an unknown host is a 404 even for a live session.
+#[tokio::test]
+async fn preview_issue_refuses_without_entitlement_and_ignores_bearers() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let principal = seed_preview_principal(&harness, "stranger").await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+
+    // Live session, no entitlement: 403 naming the missing scope.
+    let (status, page) = body_text(issue(&harness, ENV_HOST, "%2Fdash", Some(&cookie)).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{page}");
+    assert!(page.contains("project:preview"), "{page}");
+
+    // A live bearer with preview access is still not a session: the
+    // endpoint answers the sign-in bounce, never a code.
+    let operator = seed_preview_principal(&harness, "operator").await;
+    grant_project_preview(&harness, &operator, &app.id, None).await;
+    let (_, bearer) = mint_preview_bearer_for(
+        &harness,
+        &operator,
+        &app.id,
+        None,
+        vec![Scope::ProjectPreview],
+    )
+    .await;
     let resp = harness
         .router
         .clone()
         .oneshot(
             Request::builder()
-                .uri(uri)
+                .uri(format!("/v2/preview-auth?host={ENV_HOST}&return=%2Fdash"))
+                .header("authorization", format!("Bearer {bearer}"))
                 .body(Body::empty())
                 .expect("request"),
         )
         .await
         .expect("preview-auth");
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert!(
+        location(&resp).starts_with("/auth/signin?next="),
+        "{}",
+        location(&resp)
+    );
+
+    // Unknown host with a live, entitled session: 404.
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let resp = issue(&harness, "nope.test.localhost", "%2Fdash", Some(&cookie)).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    harness.finish().await;
+}
+
+/// A preview cookie dies on the next request when its standing goes away:
+/// revoked entitlement, disabled principal, or an expired row. The gate
+/// challenges instead of admitting.
+#[tokio::test]
+async fn preview_cookie_dies_on_revocation_and_expiry() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let state = &harness.state;
+    let principal = seed_preview_principal(&harness, "viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+
+    let now = crate::models::now_iso();
+
+    // Baseline: the cookie admits.
+    let value = issue_and_exchange(&harness, ENV_HOST, &cookie).await;
+    assert_eq!(
+        gated_with_cookie(state, ENV_HOST, &value).await,
+        StatusCode::OK
+    );
+
+    // Revoke the entitlement: the very next request challenges.
+    sqlx::query("UPDATE entitlement SET revoked_at = ? WHERE principal_id = ?")
+        .bind(&now)
+        .bind(&principal)
+        .execute(&state.pool)
+        .await
+        .expect("revoke");
+    assert_eq!(
+        gated_with_cookie(state, ENV_HOST, &value).await,
+        StatusCode::FOUND
+    );
+    // And no new code issues either.
+    let (status, _) = body_text(issue(&harness, ENV_HOST, "%2Fdash", Some(&cookie)).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Restore standing, mint fresh: disable the principal instead.
+    sqlx::query("UPDATE entitlement SET revoked_at = NULL WHERE principal_id = ?")
+        .bind(&principal)
+        .execute(&state.pool)
+        .await
+        .expect("restore");
+    let value = issue_and_exchange(&harness, ENV_HOST, &cookie).await;
+    assert_eq!(
+        gated_with_cookie(state, ENV_HOST, &value).await,
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE principal SET disabled_at = ? WHERE id = ?")
+        .bind(&now)
+        .bind(&principal)
+        .execute(&state.pool)
+        .await
+        .expect("disable");
+    assert_eq!(
+        gated_with_cookie(state, ENV_HOST, &value).await,
+        StatusCode::FOUND
+    );
+    sqlx::query("UPDATE principal SET disabled_at = NULL WHERE id = ?")
+        .bind(&principal)
+        .execute(&state.pool)
+        .await
+        .expect("enable");
+
+    // Expire the row itself: challenges like a revocation.
+    let value = issue_and_exchange(&harness, ENV_HOST, &cookie).await;
+    assert_eq!(
+        gated_with_cookie(state, ENV_HOST, &value).await,
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE preview_session SET expires_at = '2000-01-01T00:00:00.000Z'")
+        .execute(&state.pool)
+        .await
+        .expect("expire");
+    assert_eq!(
+        gated_with_cookie(state, ENV_HOST, &value).await,
+        StatusCode::FOUND
+    );
+    harness.finish().await;
+}
+
+/// Programmatic clients keep working: a live bearer grant with
+/// `project:preview` admits through the gate with no cookie. Anything
+/// else — wrong scope, wrong target, revoked grant — challenges.
+#[tokio::test]
+async fn preview_bearer_grant_admits_programmatic_clients() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let _other = seed_environment(&harness, &app, "other").await;
+    let state = &harness.state;
+    let target =
+        crate::deployment_target::ensure_preview_target(&state.pool, &app.id, "refs/heads/feat-x")
+            .await
+            .expect("target")
+            .id;
+    let other_target =
+        crate::deployment_target::ensure_preview_target(&state.pool, &app.id, "refs/heads/other")
+            .await
+            .expect("target")
+            .id;
+    let principal = seed_preview_principal(&harness, "agent").await;
+
+    // Project-scoped preview grant: admits. Read-only grant: challenges.
+    let (_, preview) = mint_preview_bearer_for(
+        &harness,
+        &principal,
+        &app.id,
+        None,
+        vec![Scope::ProjectPreview],
+    )
+    .await;
+    assert_eq!(
+        gated_with_bearer(state, &preview, ENV_HOST).await,
+        StatusCode::OK
+    );
+    let (_, reader) = mint_preview_bearer_for(
+        &harness,
+        &principal,
+        &app.id,
+        None,
+        vec![Scope::ProjectRead],
+    )
+    .await;
+    assert_eq!(
+        gated_with_bearer(state, &reader, ENV_HOST).await,
+        StatusCode::FOUND
+    );
+
+    // Target-scoped grant: admits its own target, challenges the sibling.
+    let (_, scoped) = mint_preview_bearer_for(
+        &harness,
+        &principal,
+        &app.id,
+        Some(&target),
+        vec![Scope::ProjectPreview],
+    )
+    .await;
+    assert_eq!(
+        gated_with_bearer(state, &scoped, ENV_HOST).await,
+        StatusCode::OK
+    );
+    let other_host = format!("other.{}.localhost", app.slug);
+    assert_eq!(
+        gated_with_bearer(state, &scoped, &other_host).await,
+        StatusCode::FOUND
+    );
+    let (_, scoped_other) = mint_preview_bearer_for(
+        &harness,
+        &principal,
+        &app.id,
+        Some(&other_target),
+        vec![Scope::ProjectPreview],
+    )
+    .await;
+    assert_eq!(
+        gated_with_bearer(state, &scoped_other, ENV_HOST).await,
+        StatusCode::FOUND
+    );
+
+    // Revoked grant: a stale programmatic credential challenges.
+    let (grant_id, doomed) = mint_preview_bearer_for(
+        &harness,
+        &principal,
+        &app.id,
+        None,
+        vec![Scope::ProjectPreview],
+    )
+    .await;
+    assert_eq!(
+        gated_with_bearer(state, &doomed, ENV_HOST).await,
+        StatusCode::OK
+    );
+    authority::revoke_grant(&state.pool, &grant_id)
+        .await
+        .expect("revoke");
+    assert_eq!(
+        gated_with_bearer(state, &doomed, ENV_HOST).await,
+        StatusCode::FOUND
+    );
+    harness.finish().await;
+}
+
+/// Target-scoped entitlements pin the session flow to one preview: the
+/// entitled host issues, the sibling 403s. A project entitlement covers
+/// both siblings.
+#[tokio::test]
+async fn preview_target_scoped_entitlement_is_pinned() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let _other = seed_environment(&harness, &app, "other").await;
+    let state = &harness.state;
+    let target =
+        crate::deployment_target::ensure_preview_target(&state.pool, &app.id, "refs/heads/feat-x")
+            .await
+            .expect("target")
+            .id;
+    let other_host = format!("other.{}.localhost", app.slug);
+    let principal = seed_preview_principal(&harness, "scoped-viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, Some(&target)).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+
+    let resp = issue(&harness, ENV_HOST, "%2Fdash", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let (status, _) = body_text(issue(&harness, &other_host, "%2Fdash", Some(&cookie)).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    harness.finish().await;
+}
+
+/// The code binds the target seen at mint: deleting and recreating the
+/// target between issue and exchange (a retarget — a new row id) burns the
+/// code instead of admitting against the new target.
+#[tokio::test]
+async fn preview_exchange_refuses_a_retargeted_preview() {
+    let harness = Harness::new().await;
+    let app = harness.seed_app("test").await;
+    let _env = seed_environment(&harness, &app, "feat-x").await;
+    let state = &harness.state;
+    let target =
+        crate::deployment_target::ensure_preview_target(&state.pool, &app.id, "refs/heads/feat-x")
+            .await
+            .expect("target")
+            .id;
+    let principal = seed_preview_principal(&harness, "viewer").await;
+    grant_project_preview(&harness, &principal, &app.id, None).await;
+    let cookie = session_cookie_for(&harness, &principal).await;
+
+    let resp = issue(&harness, ENV_HOST, "%2Fdash", Some(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let code = code_from_location(&location(&resp));
+
+    // Retarget: the row the code bound is gone, a fresh row serves the same
+    // ref under a new id.
+    crate::deployment_target::delete_target(&state.pool, &target)
+        .await
+        .expect("delete target");
+    let fresh =
+        crate::deployment_target::ensure_preview_target(&state.pool, &app.id, "refs/heads/feat-x")
+            .await
+            .expect("target")
+            .id;
+    assert_ne!(fresh, target, "recreated target has a new id");
+
+    assert_eq!(
+        exchange(&harness, ENV_HOST, &code).await.status(),
+        StatusCode::NOT_FOUND
+    );
     harness.finish().await;
 }

@@ -181,6 +181,8 @@ jobs:
           oauth_refresh_family
           passkey_credential
           passkey_user_handle
+          preview_auth_code
+          preview_session
           principal
           scoped_credential
           telemetry_replay

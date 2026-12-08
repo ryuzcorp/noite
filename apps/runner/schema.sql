@@ -700,6 +700,42 @@ CREATE TABLE IF NOT EXISTS auth_session (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_session_principal ON auth_session(principal_id);
 CREATE INDEX IF NOT EXISTS idx_auth_session_digest ON auth_session(token_digest);
+-- Private preview browser sign-in (SPEC-V2 §5.3): one-time codes plus
+-- host-bound preview sessions. A code is minted by
+-- `GET /v2/preview-auth` for one session-authenticated principal and
+-- exchanged once on the preview host for a `preview_session` row; the
+-- `__noite_preview` cookie carries that row's bearer. Only digests are
+-- stored. Codes bind (host, env, target, principal) with a 60 s TTL and
+-- die on first exchange (`consumed_at` set by the single winning UPDATE);
+-- sessions bind (env, principal) with a 12 h TTL and carry no standing
+-- of their own — every admission re-checks the principal (not disabled)
+-- and its live `project:preview` entitlement, so revocation lands on the
+-- next request. No FK to environments/targets: a deleted preview resolves
+-- nowhere and fails closed instead of cascading.
+CREATE TABLE IF NOT EXISTS preview_auth_code (
+  id TEXT PRIMARY KEY NOT NULL,
+  code_digest TEXT NOT NULL UNIQUE,
+  host TEXT NOT NULL,
+  env_id TEXT NOT NULL,
+  target_id TEXT,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  return_path TEXT NOT NULL DEFAULT '/',
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_preview_auth_code_digest ON preview_auth_code(code_digest);
+CREATE TABLE IF NOT EXISTS preview_session (
+  id TEXT PRIMARY KEY NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  env_id TEXT NOT NULL,
+  target_id TEXT,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_preview_session_digest ON preview_session(token_digest);
 -- Fragment-borne one-time tokens (SPEC-V2 §4.4): enrollment (30 min),
 -- recovery (30 min), and operator invites (7 d). The token travels in the
 -- URL fragment, so it never reaches the server in a Referer or log; only

@@ -38,6 +38,7 @@ use axum::{
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+use crate::authority;
 use crate::config::{is_localhost_domain, Config};
 use crate::AppState;
 
@@ -226,39 +227,12 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-/// The origin (scheme + host) of the request Caddy is holding.
-fn request_origin(cfg: &Config, headers: &HeaderMap, host: &str) -> String {
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| *s == "http" || *s == "https")
-        .unwrap_or(if is_localhost_domain(&cfg.base_domain) {
-            "http"
-        } else {
-            "https"
-        });
-    format!("{scheme}://{host}")
-}
-
-/// The absolute URL of the request Caddy is holding (origin + path): what the
-/// visitor asked for, so the control UI can send them back to it after signing
-/// in.
-fn absolute_url(cfg: &Config, headers: &HeaderMap, host: &str) -> String {
-    // Caddy sets `X-Forwarded-Uri` from the request line; a client that sent an
-    // absolute-form target lands outside `/`, so anything not rooted is dropped
-    // rather than pasted into a redirect.
-    let uri = headers
-        .get("x-forwarded-uri")
-        .and_then(|v| v.to_str().ok())
-        .filter(|u| u.starts_with('/'))
-        .unwrap_or("/");
-    format!("{}{uri}", request_origin(cfg, headers, host))
-}
-
 /// `Set-Cookie` for the gate cookie: host-only on the environment (no
 /// `Domain`), unreadable by scripts, `Lax` so the hand-back redirect carries it
-/// while cross-site subresource requests do not.
-fn cookie_header(cfg: &Config, value: &str) -> String {
+/// while cross-site subresource requests do not. Shared with the
+/// session-bound preview cookies ([`super::preview_auth`]): same name, TTL
+/// and flags, only the value domain differs (HMAC vs. digest-keyed row).
+pub(crate) fn cookie_header(cfg: &Config, value: &str) -> String {
     let secure = if is_localhost_domain(&cfg.base_domain) {
         ""
     } else {
@@ -291,10 +265,15 @@ fn redirect(location: &str, set_cookie: Option<&str>) -> Response {
 
 /// Caddy `forward_auth` for a members-only environment site.
 ///
-/// Anything but a valid cookie is a 302 into the control UI's hand-off route;
-/// a valid one is a 200 and Caddy proxies the held request unchanged. An
-/// environment that is asleep is woken *after* the cookie check, so an
-/// unauthenticated visitor can never spawn someone else's preview fleet.
+/// Admission, in order: a live bearer grant with `project:preview` on this
+/// preview (programmatic clients, no cookie round trip); a live,
+/// revocation-checked preview session cookie (the browser flow,
+/// [`super::preview_auth`]); a legacy operator-minted HMAC cookie (bounded
+/// 12 h TTL, kept for the `environments.grant` hand-back). Anything else is
+/// a 302 to the runner-owned [`super::preview_auth::PREVIEW_AUTH_PATH`] on
+/// `api.<base>`. An environment that is asleep is woken *after* the checks,
+/// so an unauthenticated visitor can never spawn someone else's preview
+/// fleet.
 pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let cfg = &state.config;
     let host = headers
@@ -313,27 +292,84 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if route.public {
         return StatusCode::OK.into_response();
     }
-    let admitted = cookie_value(&headers).and_then(|value| verify_cookie(cfg, value));
-    if admitted.as_deref() != Some(route.id.as_str()) {
-        let home = home_url(host, &cfg.base_domain, &cfg.tenant_bases());
-        // Scheme-relative: the browser keeps the scheme it reached this
-        // environment on. Behind a TLS-terminating proxy Caddy only sees http,
-        // and an `http://` hop inside the Code mode frame (an https page) is
-        // mixed content the browser refuses to navigate to.
-        let home_authority = home
-            .split_once("://")
-            .map_or(home.as_str(), |(_, rest)| rest);
-        // The environment row is the runner's, so the app id travels beside
-        // the environment id for the grant check to resolve its `view` role
-        // with before calling `environments.grant`.
+    if bearer_admits_preview(&state, &headers, &route).await {
+        return admit_awake(&state, &route, host).await;
+    }
+    let mut admitted = false;
+    if let Some(value) = cookie_value(&headers) {
+        if super::preview_auth::verify_preview_session(&state.pool, &route, value).await {
+            admitted = true;
+        } else if verify_cookie(cfg, value).as_deref() == Some(route.id.as_str()) {
+            // Legacy operator-minted HMAC cookie: bounded TTL, no principal
+            // binding, kept for the `environments.grant` hand-back.
+            admitted = true;
+        }
+    }
+    if !admitted {
+        // SPEC-V2 §5.3: the runner owns the challenge. Only the requested
+        // path travels here (sanitized again at mint); the authorize
+        // endpoint rebuilds the preview origin it redirects back to.
+        let return_path = headers
+            .get("x-forwarded-uri")
+            .and_then(|v| v.to_str().ok())
+            .filter(|u| u.starts_with('/'))
+            .unwrap_or("/");
         let target = format!(
-            "//{home_authority}/api/env-auth?env={}&app={}&return={}",
-            percent_encode(&route.id),
-            percent_encode(&route.app_id),
-            percent_encode(&absolute_url(cfg, &headers, host))
+            "{}/v2/preview-auth?host={}&return={}",
+            state.config.public_api_origin(),
+            percent_encode(&super::preview_auth::normalize_preview_host(host)),
+            percent_encode(return_path),
         );
         return redirect(&target, None);
     }
+    admit_awake(&state, &route, host).await
+}
+
+/// Programmatic access: a live bearer grant carrying `project:preview` on
+/// this preview's project (or on this target when the unified target
+/// exists) admits without any cookie. Unknown, revoked, expired, and
+/// disabled-principal bearers all read as refused — and a refused bearer
+/// falls through to the cookie/challenge path, never to 200.
+async fn bearer_admits_preview(
+    state: &AppState,
+    headers: &HeaderMap,
+    route: &crate::db::EnvironmentRoute,
+) -> bool {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return false;
+    }
+    let access = match authority::authenticate(&state.pool, token).await {
+        Ok(access) => access,
+        Err(_) => return false,
+    };
+    let Some(access) = access else {
+        return false;
+    };
+    // A database failure resolving the target fails closed to the
+    // project-level check (a target-scoped grant then challenges).
+    let target = super::preview_auth::preview_target_id(&state.pool, route)
+        .await
+        .ok()
+        .flatten();
+    access.allows(
+        authority::Scope::ProjectPreview,
+        Some(&route.app_id),
+        target.as_deref(),
+    )
+}
+
+/// Admit an authorized request: wake an asleep environment first (and only
+/// then), else proxy on.
+async fn admit_awake(
+    state: &AppState,
+    route: &crate::db::EnvironmentRoute,
+    host: &str,
+) -> Response {
+    let cfg = &state.config;
     if route.asleep_since.is_some() {
         if let Err(e) = crate::host::sleep::wake_environment(
             &state.pool,
