@@ -474,6 +474,29 @@ pub fn validate_manifest(
                 )));
             }
         }
+        for key in ["redirectRules", "headerRules", "fallbackRules"] {
+            if obj
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Err(Refusal::Malformed(format!(
+                    "manifest declares `{key}`, which needs a Worker; static/spa deployments carry none"
+                )));
+            }
+        }
+        // `assetConfig.not_found_handling` and `html_handling` translate
+        // key-for-key into the workerless assets block below; anything that
+        // needs a Worker (`run_worker_first`) is refused instead of
+        // deploying a site without it.
+        if let Some(edge) = obj.get("assetConfig").and_then(Value::as_object) {
+            if edge.contains_key("run_worker_first") {
+                return Err(Refusal::Malformed(
+                    "manifest declares `assetConfig.run_worker_first`, which needs a Worker; static/spa deployments carry none"
+                        .into(),
+                ));
+            }
+        }
     }
     if obj.get("migrationMode").and_then(Value::as_str) == Some("skip") {
         return Err(Refusal::Malformed(
@@ -1164,18 +1187,30 @@ pub fn cello_config(slug: &str, validated: &Validated, entry: &str) -> Value {
         }
         config.insert("assets".into(), assets);
     } else {
-        config.insert(
-            "assets".into(),
-            serde_json::json!({
-                "binding": "ASSETS",
-                "not_found_handling": if manifest_type(manifest) == "spa" {
-                    "single-page-application"
-                } else {
-                    "none"
-                },
-                "directory": "../client",
-            }),
-        );
+        // Workerless targets have no Worker to run first (any
+        // `run_worker_first` was refused above), but `not_found_handling`
+        // and `html_handling` name the same asset behaviour with or without
+        // one, so they translate key-for-key; the spa/static default fills
+        // what the manifest leaves out. Anything else in `assetConfig` was
+        // refused by `validate_edge` shape checks.
+        let mut assets = serde_json::json!({
+            "binding": "ASSETS",
+            "not_found_handling": if manifest_type(manifest) == "spa" {
+                "single-page-application"
+            } else {
+                "none"
+            },
+            "directory": "../client",
+        });
+        if let Some(edge) = manifest.get("assetConfig").and_then(Value::as_object) {
+            if let Some(not_found) = edge.get("not_found_handling") {
+                assets["not_found_handling"] = not_found.clone();
+            }
+            if let Some(html) = edge.get("html_handling") {
+                assets["html_handling"] = html.clone();
+            }
+        }
+        config.insert("assets".into(), assets);
     }
     if !d1.is_empty() {
         config.insert("d1_databases".into(), Value::Array(d1));
@@ -1498,6 +1533,10 @@ mod tests {
             json!({ "version": 3, "type": "static", "bindings": {}, "schedules": [{ "cron": "* * * * *" }] }),
             json!({ "version": 3, "type": "static", "bindings": {}, "migrations": { "pending": 1 } }),
             json!({ "version": 3, "type": "static", "bindings": {}, "durableObjects": { "bindings": [] } }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "redirectRules": [{ "source": "/old", "destination": "/new", "status": 308 }] }),
+            json!({ "version": 3, "type": "spa", "bindings": {}, "headerRules": [{ "pattern": "/a", "headers": [["x-a", "b"]] }] }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "fallbackRules": [{ "source": "/app/*", "destination": "/app", "status": 200 }] }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "run_worker_first": ["/api/*"] } }),
         ] {
             let err = validate_manifest(&manifest, false).unwrap_err();
             assert!(
@@ -1512,6 +1551,11 @@ mod tests {
         for manifest in [
             json!({ "version": 3, "type": "static", "bindings": {} }),
             json!({ "version": 3, "type": "spa", "bindings": {} }),
+            // Empty rule lists carry nothing to enforce, so they pass;
+            // `not_found_handling`/`html_handling` translate into the
+            // workerless assets block.
+            json!({ "version": 3, "type": "static", "bindings": {}, "redirectRules": [], "headerRules": [], "fallbackRules": [] }),
+            json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "not_found_handling": "404-page", "html_handling": "none" } }),
         ] {
             assert!(validate_manifest(&manifest, false).is_ok(), "{manifest}");
         }
@@ -1546,6 +1590,24 @@ mod tests {
             assets.get("not_found_handling"),
             Some(&json!("single-page-application"))
         );
+        // `assetConfig` translates key-for-key into the workerless block;
+        // no wrapper is ever staged for these types (validation refused any
+        // rule that would need one).
+        let validated = validate_manifest(
+            &json!({ "version": 3, "type": "static", "bindings": {}, "assetConfig": { "not_found_handling": "404-page", "html_handling": "none" } }),
+            false,
+        )
+        .unwrap();
+        assert!(!crate::api::void_platform::edge_wrap::needs_wrapper(
+            &validated.manifest
+        ));
+        let assets = cello_config("my-app", &validated, "index.js")
+            .get("assets")
+            .cloned()
+            .unwrap();
+        assert_eq!(assets.get("not_found_handling"), Some(&json!("404-page")));
+        assert_eq!(assets.get("html_handling"), Some(&json!("none")));
+        assert_eq!(assets.get("run_worker_first"), None);
     }
 
     #[test]

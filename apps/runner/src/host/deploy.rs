@@ -4131,19 +4131,22 @@ async fn recover_dead_lock_in_db(
 /// migrations, an answered probe that is not the v2 migration endpoint
 /// fails the deploy instead of falling through to "no migrations to run"
 /// and activating new code over the old schema. Two pending shapes:
-/// pushed `db/migrations` files, or D1 bindings on a prebuilt bundle whose
-/// bundled migrations only the worker knows (a CLI deploy of a prebuilt
-/// bundle has no tree files to check). A 3xx means a redirect rule caught
+/// pushed `db/migrations` files, or D1 bindings on a prebuilt upload bundle
+/// whose bundled migrations only the worker knows (an upload-sourced
+/// project has no tree files to check). A 3xx means a redirect rule caught
 /// the probe path; a 2xx without the v2 shape (including a page served by
 /// a rewrite) means the worker is not answering its own migration
 /// endpoint. Anything else (a legacy-only runtime's 404, a 5xx) keeps the
-/// tree-driven decision below — except the prebuilt+D1 shape, which has
-/// no tree to fall back on: any answered miss leaves its bundled
+/// tree-driven decision below — except the prebuilt-upload+D1 shape, which
+/// has no tree to fall back on: any answered miss leaves its bundled
 /// migrations unverifiable, so it refuses instead of going green.
+/// Git-built trees are never in that shape: their empty tree falls through
+/// to the legacy path below like on main.
 fn refuse_probe_miss(
     miss: &void_migrate::ProbeError,
     files_empty: bool,
     config_has_d1: bool,
+    upload_sourced: bool,
 ) -> Option<String> {
     match miss {
         void_migrate::ProbeError::Http { status, preview }
@@ -4160,14 +4163,16 @@ fn refuse_probe_miss(
                 void_migrate::one_line(preview)
             ))
         }
-        // Prebuilt bundle with D1 and no tree: a legacy runtime's 404 (or
-        // any other answered miss) still leaves the bundled migrations
+        // Prebuilt upload bundle with D1 and no tree: a legacy runtime's 404
+        // (or any other answered miss) still leaves the bundled migrations
         // unverifiable, so refuse instead of logging "no migrations to run".
+        // Git-built trees keep main's behaviour here: an empty tree with D1
+        // falls through to the legacy path, which logs the quiet skip.
         void_migrate::ProbeError::Http { status, preview }
-            if files_empty && config_has_d1 =>
+            if files_empty && config_has_d1 && upload_sourced =>
         {
             Some(format!(
-                "migration capabilities probe answered HTTP {status} while this deploy pushes no db/migrations tree but declares D1 bindings: the worker bundle's migrations cannot be verified, so the deploy fails instead of serving new code over an unmigrated schema ({})",
+                "migration capabilities probe answered HTTP {status} while this upload pushes no db/migrations tree but declares D1 bindings: the worker bundle's migrations cannot be verified, so the deploy fails instead of serving new code over an unmigrated schema ({})",
                 void_migrate::one_line(preview)
             ))
         }
@@ -4336,13 +4341,20 @@ async fn drive_migration_protocol(
     // Fail closed when the probe answered but not with the migration
     // endpoint while the deploy has pending work: pushed `db/migrations`
     // files (refuse on redirect/page answers; a legacy 404 keeps the
-    // tree-driven legacy path), or D1 bindings on a prebuilt bundle with no
-    // tree (any answered miss refuses — the bundled migrations cannot be
-    // verified any other way).
+    // tree-driven legacy path), or D1 bindings on a prebuilt upload bundle
+    // with no tree (any answered miss refuses — the bundled migrations
+    // cannot be verified any other way). Git-built trees with D1 but no
+    // `db/migrations` keep main's behaviour: the legacy path below logs
+    // the quiet skip.
+    let upload_sourced =
+        crate::api::void_platform::drive::is_void_project(progress.pool, progress.app_id)
+            .await
+            .unwrap_or(false);
     if let Some(reason) = refuse_probe_miss(
         &miss,
         files.is_empty(),
         void_migrate::config_has_d1(&config),
+        upload_sourced,
     ) {
         anyhow::bail!("{reason}");
     }
@@ -6588,9 +6600,11 @@ mod tests {
     /// instead of logging "no migrations to run": the exact shape that used
     /// to activate new code over the old schema. A legacy 404 with tree
     /// files still falls through to the legacy endpoint, while a prebuilt
-    /// bundle (no tree) with D1 refuses on any answered miss — its bundled
-    /// migrations cannot be verified any other way. Anything at all passes
-    /// when nothing is pending (empty tree, no D1).
+    /// upload bundle (no tree) with D1 refuses on any answered miss — its
+    /// bundled migrations cannot be verified any other way. A git-built tree
+    /// with D1 but no `db/migrations` keeps main's quiet skip: only
+    /// upload-sourced projects refuse there. Anything at all passes when
+    /// nothing is pending (empty tree, no D1).
     #[test]
     fn probe_miss_fails_closed_only_with_pending_migrations() {
         use crate::host::void_migrate::ProbeError;
@@ -6607,9 +6621,10 @@ mod tests {
         };
         // Tree files pending: redirect and page answers fail closed.
         let reason =
-            refuse_probe_miss(&redirected, false, false).expect("3xx with tree files fails");
+            refuse_probe_miss(&redirected, false, false, false).expect("3xx with tree files fails");
         assert!(reason.contains("redirected"), "{reason}");
-        let reason = refuse_probe_miss(&paged, false, false).expect("page with tree files fails");
+        let reason =
+            refuse_probe_miss(&paged, false, false, false).expect("page with tree files fails");
         assert!(
             reason.contains("without the v2 migration shape"),
             "{reason}"
@@ -6617,26 +6632,33 @@ mod tests {
         // Tree files + legacy 404: the legacy-endpoint path, not a refusal —
         // pre-v2 runtimes keep working.
         assert!(
-            refuse_probe_miss(&legacy_404, false, false).is_none(),
+            refuse_probe_miss(&legacy_404, false, false, false).is_none(),
             "legacy 404 with tree files keeps the legacy-endpoint path"
         );
         assert!(
-            refuse_probe_miss(&legacy_404, false, true).is_none(),
+            refuse_probe_miss(&legacy_404, false, true, false).is_none(),
             "legacy 404 with tree files keeps the legacy-endpoint path even with D1"
         );
-        // Prebuilt bundle with D1 (no tree): any answered miss refuses.
-        let reason = refuse_probe_miss(&legacy_404, true, true).expect("prebuilt+D1 404 fails");
+        // Git-built tree with D1 but no `db/migrations`: the legacy path
+        // logs the quiet skip, like on main — even on a 404.
+        assert!(
+            refuse_probe_miss(&legacy_404, true, true, false).is_none(),
+            "git tree with D1 but no migrations keeps the legacy skip"
+        );
+        // Prebuilt upload bundle with D1 (no tree): any answered miss refuses.
+        let reason =
+            refuse_probe_miss(&legacy_404, true, true, true).expect("prebuilt-upload+D1 404 fails");
         assert!(reason.contains("no db/migrations tree"), "{reason}");
         assert!(
-            refuse_probe_miss(&redirected, true, true).is_some()
-                && refuse_probe_miss(&paged, true, true).is_some(),
-            "prebuilt+D1 redirect/page fail too"
+            refuse_probe_miss(&redirected, true, true, true).is_some()
+                && refuse_probe_miss(&paged, true, true, true).is_some(),
+            "prebuilt-upload+D1 redirect/page fail too"
         );
         // Nothing pending (empty tree, no D1): every miss passes through.
         assert!(
-            refuse_probe_miss(&redirected, true, false).is_none()
-                && refuse_probe_miss(&paged, true, false).is_none()
-                && refuse_probe_miss(&legacy_404, true, false).is_none(),
+            refuse_probe_miss(&redirected, true, false, true).is_none()
+                && refuse_probe_miss(&paged, true, false, true).is_none()
+                && refuse_probe_miss(&legacy_404, true, false, true).is_none(),
             "no pending work, no failure"
         );
     }
@@ -7493,8 +7515,15 @@ mod tests {
 
     /// One `migrate` step against a fake worker with no v2 handler (every
     /// probe 404s, so the step takes the legacy path) and an empty pushed
-    /// tree: returns the step's outcome and the deploy log.
-    async fn run_migrate_once(tag: &str, wrangler_json: &str) -> (Result<(), String>, String) {
+    /// tree: returns the step's outcome and the deploy log. `upload` marks
+    /// the app upload-sourced (a `void_project` row, like `void deploy`
+    /// leaves), so the prebuilt-upload+D1 refusal applies; git-built trees
+    /// keep main's quiet skip.
+    async fn run_migrate_once(
+        tag: &str,
+        wrangler_json: &str,
+        upload: bool,
+    ) -> (Result<(), String>, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = tokio::spawn(async move {
@@ -7516,6 +7545,14 @@ mod tests {
         )
         .await
         .unwrap();
+        if upload {
+            sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES (?, ?)")
+                .bind(&app.id)
+                .bind("2026-01-01T00:00:00Z")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         let base =
             std::env::temp_dir().join(format!("noite-migrate-{}-{}", tag, crate::models::new_id()));
         let src = base.join("src");
@@ -7561,8 +7598,12 @@ mod tests {
     /// empty database.
     #[tokio::test]
     async fn legacy_pg_app_with_no_tree_files_is_still_refused() {
-        let (outcome, _) =
-            run_migrate_once("pg", r#"{"hyperdrive": [{"binding": "HYPERDRIVE"}]}"#).await;
+        let (outcome, _) = run_migrate_once(
+            "pg",
+            r#"{"hyperdrive": [{"binding": "HYPERDRIVE"}]}"#,
+            false,
+        )
+        .await;
         let err = outcome.unwrap_err();
         assert!(
             err.contains("refusing to deploy with an empty database"),
@@ -7571,14 +7612,29 @@ mod tests {
         );
     }
 
-    /// The same empty tree with D1 is refused when the probe answers: with
-    /// no db/migrations files the bundled migrations cannot be verified any
+    /// The same empty tree without hyperdrive still skips quietly (main
+    /// #138, faa159d): a git-built tree with D1 but no `db/migrations`
+    /// takes the legacy path, which logs "no migrations to run".
+    #[tokio::test]
+    async fn legacy_empty_sqlite_tree_skips_migrations() {
+        let (outcome, log) =
+            run_migrate_once("sqlite", r#"{"d1_databases": [{"binding": "DB"}]}"#, false).await;
+        outcome.expect("an empty sqlite tree skips the step");
+        assert!(log.contains("migrate: no migrations to run"), "{}", log);
+    }
+
+    /// The same empty tree on an upload-sourced project is refused: with no
+    /// db/migrations files the bundled migrations cannot be verified any
     /// other way, so a legacy 404 fails the deploy instead of logging
     /// "no migrations to run".
     #[tokio::test]
-    async fn legacy_empty_sqlite_tree_with_d1_is_refused() {
-        let (outcome, _) =
-            run_migrate_once("sqlite", r#"{"d1_databases": [{"binding": "DB"}]}"#).await;
+    async fn legacy_empty_sqlite_upload_tree_with_d1_is_refused() {
+        let (outcome, _) = run_migrate_once(
+            "sqlite-upload",
+            r#"{"d1_databases": [{"binding": "DB"}]}"#,
+            true,
+        )
+        .await;
         let err = outcome.unwrap_err();
         assert!(err.contains("pushes no db/migrations tree"), "{err}");
     }

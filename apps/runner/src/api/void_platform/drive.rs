@@ -197,14 +197,21 @@ pub async fn drive_upload(
     }
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
-    if !validated.deferred_edge.is_empty() {
+    // Workerless targets (`type: static/spa`) carry no Worker: rules that
+    // need one are refused in validation, so no wrapper is ever staged for
+    // them — the assets block alone serves the site.
+    let needs_edge_wrapper = !matches!(super::manifest::manifest_type(&manifest), "static" | "spa")
+        && super::edge_wrap::needs_wrapper(&manifest);
+    if needs_edge_wrapper {
         tracing::info!(edge = ?validated.deferred_edge, "void deploy wraps the worker with the generated edge dispatcher (redirects before fetch, headers on every response); run_worker_first forced /**; assetConfig translated into the Cello assets block");
+    } else if !validated.deferred_edge.is_empty() {
+        tracing::info!(edge = ?validated.deferred_edge, "void deploy carries edge fields the target serves without a dispatcher; no edge wrapper staged");
     }
     // The edge wrapper (see `edge_wrap`): staged as Cello `main` when the
     // manifest carries rules the worker bundle does not enforce. An upload
     // colliding with the wrapper name (or the entry itself naming it) fails
     // the deploy instead of silently replacing the generated dispatch.
-    let main = if super::edge_wrap::needs_wrapper(&manifest) {
+    let main = if needs_edge_wrapper {
         if entry == super::edge_wrap::WRAPPER_FILE {
             return Err(fail(format!(
                 "workerMain {:?} is reserved for the generated edge dispatcher",
