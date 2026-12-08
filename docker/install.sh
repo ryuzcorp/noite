@@ -33,6 +33,11 @@
 #                      pin, which the installer refuses (reinstall instead);
 #                      `run.sh … install --pre` pins the newest release,
 #                      pre-releases included)
+#   NOITE_ENGINE       container engine for Sandbox containers: `docker`
+#                      (default) or `podman` (rootful Podman, socket-activated,
+#                      zero idle daemon). Podman installs mount the Podman
+#                      socket and compose against it; `docker compose` keeps
+#                      working through a `noite-podman` CLI context.
 #   NOITE_REF          git ref the installer and compose.yaml come from (default: main)
 #   NOITE_DIR          install directory (default: /opt/noite)
 #   NOITE_YES=1        skip the upgrade confirmation (`bash -s install --yes`
@@ -106,6 +111,37 @@ check_system() {
   ((mem_mb >= MIN_MEM_MB)) || warn "${mem_mb} MB of memory; 2 GB or more is recommended"
 }
 
+# Which container engine the sandbox plane runs on (`NOITE_ENGINE`,
+# default `docker`): validate early so a typo refuses before anything is
+# installed, and default the engine from the first run into `.env` (see
+# write_config) so later re-runs and the runner agree.
+resolve_engine() {
+  if [[ -n "${NOITE_ENGINE:-}" ]]; then
+    NOITE_ENGINE_WAS_SET=1
+  else
+    NOITE_ENGINE_WAS_SET=0
+  fi
+  NOITE_ENGINE="$(printf '%s' "${NOITE_ENGINE:-docker}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+  case "$NOITE_ENGINE" in
+    docker | podman) ;;
+    *)
+      die "NOITE_ENGINE=\"$NOITE_ENGINE\": want docker or podman (unset stays docker)"
+      ;;
+  esac
+  export NOITE_ENGINE NOITE_ENGINE_WAS_SET
+}
+
+# Podman socket the `docker` CLI composes against in podman mode.
+PODMAN_SOCKET="${PODMAN_SOCKET:-/run/podman/podman.sock}"
+
+setup_engine() {
+  if [[ "$NOITE_ENGINE" == "podman" ]]; then
+    setup_podman
+  else
+    install_docker
+  fi
+}
+
 install_docker() {
   step "Checking Docker"
   if ! have docker; then
@@ -118,6 +154,72 @@ install_docker() {
   docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is missing: apt-get install docker-compose-plugin"
   docker info >/dev/null 2>&1 || die "the Docker daemon is not running: systemctl start docker"
   info "$(docker --version)"
+}
+
+# Rootful Podman as the container engine (SPEC-V2 §14): socket-activated
+# (zero idle daemon), composed against through the `docker` CLI — the
+# installer's compose helper, the upgrade checks and every printed operator
+# command keep saying `docker compose`. A `noite-podman` CLI context points
+# the CLI at the Podman socket (never DOCKER_HOST: compose.yaml
+# interpolates that into the runner container, where the in-container
+# socket path must stay /var/run/docker.sock).
+setup_podman() {
+  step "Checking Podman"
+  if ! have podman; then
+    if have apt-get; then
+      info "installing Podman from apt"
+      apt-get update -qq >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman >/dev/null || die "could not install podman (apt-get install podman)"
+    else
+      die "podman is not installed: install Podman 4.1+ with socket activation (apt-get install podman), then re-run"
+    fi
+  fi
+  if have systemctl; then
+    systemctl enable --now podman.socket >/dev/null 2>&1 || die "could not start podman.socket: systemctl enable --now podman.socket"
+  fi
+  [[ -S "$PODMAN_SOCKET" ]] || die "no Podman socket at $PODMAN_SOCKET: systemctl enable --now podman.socket (or set PODMAN_SOCKET)"
+  info "$(podman --version), socket $PODMAN_SOCKET"
+  ensure_docker_cli
+  if docker context inspect noite-podman >/dev/null 2>&1; then
+    docker context update noite-podman --docker "host=unix://$PODMAN_SOCKET" >/dev/null
+  else
+    docker context create noite-podman --docker "host=unix://$PODMAN_SOCKET" >/dev/null
+  fi
+  docker context use noite-podman >/dev/null
+  info "docker CLI talks to Podman through the noite-podman context"
+  docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is missing: apt-get install docker-compose-plugin"
+  docker info >/dev/null 2>&1 || die "the Podman socket does not answer through the docker CLI: curl --unix-socket $PODMAN_SOCKET http://localhost/_ping"
+}
+
+# The `docker` CLI (with the Compose plugin) is the operator interface even
+# in podman mode: compose, the upgrade checks and the printed commands all
+# go through it. Install only the CLI and the plugin from Docker's apt repo:
+# never the daemon (docker-ce) or containerd — the point of Podman is no
+# resident daemon. Non-apt hosts install them by hand and re-run.
+ensure_docker_cli() {
+  if have docker && docker compose version >/dev/null 2>&1; then
+    return 0
+  fi
+  have apt-get || die "the docker CLI is missing: install docker-ce-cli and the compose plugin by hand (https://docs.docker.com/engine/install), then re-run"
+  info "installing the Docker CLI and Compose plugin only (no daemon)"
+  # Overridable for tests (the defaults are the system paths).
+  local keyring="${DOCKER_APT_KEYRING:-/etc/apt/keyrings/docker.asc}"
+  local source_list="${DOCKER_APT_SOURCE:-/etc/apt/sources.list.d/docker.list}"
+  install -m 0755 -d "$(dirname "$keyring")"
+  local distro="${DOCKER_DISTRO:-}"
+  if [[ -z "$distro" ]]; then
+    distro=$(. /etc/os-release && printf '%s' "${ID:-}") || die "cannot read /etc/os-release for the Docker apt repo"
+  fi
+  case "$distro" in
+    debian | ubuntu | raspbian) ;;
+    *) die "the docker CLI is missing and $distro is not Debian/Ubuntu: install docker-ce-cli and the compose plugin by hand (https://docs.docker.com/engine/install), then re-run" ;;
+  esac
+  curl -fsSL "https://download.docker.com/linux/$distro/gpg" -o "$keyring" || die "could not download the Docker apt key"
+  chmod a+r "$keyring"
+  printf '%s\n' "deb [arch=$(dpkg --print-architecture) signed-by=$keyring] https://download.docker.com/linux/$distro $(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}") stable" > "$source_list" || die "cannot write the Docker apt source"
+  apt-get update -qq >/dev/null 2>&1 || die "apt-get update failed for the Docker apt repo"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-ce-cli docker-compose-plugin >/dev/null || die "could not install docker-ce-cli docker-compose-plugin"
+  docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is still missing after installing docker-compose-plugin"
 }
 
 # A host under 4 GB builds while serving; one transient peak (a build step or
@@ -368,6 +470,9 @@ ensure_env_defaults() {
   case "$DOMAIN" in
   localhost | *.localhost) return 0 ;;
   esac
+  # `resolve_engine` normalizes this in the real flow; tests and hand runs
+  # of `write_config` alone get the same default here.
+  NOITE_ENGINE="${NOITE_ENGINE:-docker}"
   env_default BASE_DOMAIN "$DOMAIN"
   env_default GIT_PUBLIC_BASE "https://git.$DOMAIN"
   env_default HTTP_PORT 80
@@ -375,7 +480,46 @@ ensure_env_defaults() {
   env_secret RUNNER_TOKEN "$(rand_hex 32)" "dev-runner-token"
   env_secret RUSTFS_ACCESS_KEY "noite$(rand_hex 8)" "noiteaccess"
   env_secret RUSTFS_SECRET_KEY "$(rand_hex 24)" "noitesecretnoitesecretnoite12"
+  # An explicit NOITE_ENGINE on this run switches the install (it wins over
+  # the stored value); otherwise the stored value survives the re-run.
+  if [[ "${NOITE_ENGINE_WAS_SET:-0}" == "1" ]]; then
+    env_set NOITE_ENGINE "$NOITE_ENGINE"
+  else
+    env_default NOITE_ENGINE "$NOITE_ENGINE"
+  fi
+  sync_engine_socket
 }
+
+# Keep DOCKER_SOCKET (the host path mounted at /var/run/docker.sock) on the
+# current engine's default. A missing value is only written for podman
+# (docker is compose.yaml's default, so a fresh docker install stays
+# minimal); a value equal to either engine's default follows an engine
+# switch automatically; a deliberate custom path is never touched.
+sync_engine_socket() {
+  local current default
+  if [[ "$NOITE_ENGINE" == "podman" ]]; then
+    default="$PODMAN_SOCKET"
+  else
+    default="/var/run/docker.sock"
+  fi
+  current="$(env_get DOCKER_SOCKET)"
+  if [[ -z "$current" ]]; then
+    if [[ "$NOITE_ENGINE" == "podman" ]]; then
+      env_set DOCKER_SOCKET "$default"
+      ENV_ADDED+=("DOCKER_SOCKET")
+    fi
+    return 0
+  fi
+  case "$current" in
+    /var/run/docker.sock | /run/podman/podman.sock | "$PODMAN_SOCKET")
+      if [[ "$current" != "$default" ]]; then
+        env_set DOCKER_SOCKET "$default"
+        ENV_ADDED+=("DOCKER_SOCKET")
+      fi
+      ;;
+  esac
+}
+
 write_config() {
   step "Writing $NOITE_DIR"
   mkdir -p "$NOITE_DIR"
@@ -533,6 +677,10 @@ summary() {
   local files=""
   files=$(compose_hint)
   files=${files:+ $files}
+  local engine_note=""
+  if [[ "${NOITE_ENGINE:-docker}" == "podman" ]]; then
+    engine_note="  Engine       rootful Podman ($PODMAN_SOCKET) via the noite-podman docker context"
+  fi
   cat <<EOF
 
 ${GREEN}${BOLD}Noite is running.${RESET}
@@ -540,6 +688,7 @@ ${GREEN}${BOLD}Noite is running.${RESET}
   Apps         https://<slug>.$DOMAIN
   Git          https://git.$DOMAIN/<slug>
   API          https://api.$DOMAIN
+${engine_note:+$engine_note}
 
 $(first_run_note)
 
@@ -590,7 +739,8 @@ main() {
   parse_args "$@"
   check_system
   refuse_prereset_install
-  install_docker
+  resolve_engine
+  setup_engine
   ensure_swap
   check_ports
   write_config

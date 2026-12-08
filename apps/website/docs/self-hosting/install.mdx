@@ -30,10 +30,25 @@ Re-running the script is the upgrade: it refreshes `compose.yaml`, keeps `.env` 
 | `NOITE_REF` | `main` | git ref the installer and `compose.yaml` are fetched from |
 | `NOITE_YES` | none | `1` = skip the upgrade confirmation (same as `--yes`; `NOITE_CONFIRM=1` works too) |
 | `NOITE_SWAP` | unset = on under 4 GB | `0` = do not create the small-host `/noite.swap` swapfile |
+| `NOITE_ENGINE` | `docker` | `podman` runs the sandbox plane on rootful Podman instead of Docker (see [Container engine](#container-engine)) |
 
 The script always runs the installer from the ref's latest commit, so a CDN-cached copy is never stale. `bash -s install --pre` installs the newest release, pre-releases included, before it reaches the `alpha` channel (see [Releases and channels](/self-hosting/operations#releases-and-channels)); an explicit `NOITE_VERSION` or `NOITE_REF` wins over it.
 
 Before you let anyone push, read [Known limits](/self-hosting/known-limits): Noite is alpha, and tenant isolation is not a hard boundary yet.
+
+## Container engine [#container-engine]
+
+Sandbox containers (Cello `containers` classes, the agent template's `getSandbox()`) run on the host's container engine as fenced siblings; the runner only ever holds the socket. Docker is the default. For rootful Podman instead (socket-activated, zero idle daemon — Podman 4.1 or newer with `podman.socket`):
+
+```bash
+curl -fsSL https://noite.now/run.sh | NOITE_ENGINE=podman bash -s install
+```
+
+The installer mounts `/run/podman/podman.sock` into the runner, points a `noite-podman` Docker CLI context at it (so every `docker compose` command below keeps working — never export `DOCKER_HOST` yourself: `compose.yaml` interpolates that into the runner container, where the in-container socket path must stay `/var/run/docker.sock`), and records the choice in `/opt/noite/.env`. `/ready` reports it as `sandbox.engineName` (`"docker"` or `"podman"`). Switching later is a re-run with the other value: a `DOCKER_SOCKET` still on either engine's default follows the switch, a deliberate custom path is never touched.
+
+By hand (no installer): set `NOITE_ENGINE=podman` and `DOCKER_SOCKET=/run/podman/podman.sock` in `.env`, export nothing, and compose with `docker context` pointed at the socket (`docker context create podman --docker host=unix:///run/podman/podman.sock && docker context use podman`).
+
+Sandbox containers need a rootful engine either way: Cello's fence needs `NET_ADMIN` in the host netns, which neither rootless Podman nor rootless Docker can grant (see [Sandbox containers](/self-hosting/tenancy#sandbox-containers)).
 
 ## Pair the dashboard [#pair-the-dashboard]
 

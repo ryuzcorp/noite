@@ -147,13 +147,46 @@ fn bridge_matches(json: &str, name: &str, internal: bool, bridge: &str) -> bool 
         && network.options.get(BRIDGE_NAME_OPTION).map(String::as_str) == Some(bridge)
 }
 
-/// How `/data` reaches this container: a named volume (share just the relay
-/// directory via `volume-subpath`) or a bind (share just the relay
-/// subdirectory). Anything else (tmpfs, unmounted) cannot carry the socket.
+/// How the relay's socket directory reaches this container, and what the
+/// relay container mounts at `/relay`:
+/// - `Volume(name)`: a dedicated relay volume, mounted at
+///   `/data/sandbox-relay` here and whole at `/relay` there. The only layout
+///   that works on both Docker and Podman: Podman ignores Docker's
+///   `volume-subpath`, so a subpath mount hands the relay the volume root
+///   (owned by root) and the relay uid gets `EACCES` on its socket.
+/// - `Bind(dir)`: a host directory mounted at `/data/sandbox-relay` here;
+///   the relay bind-mounts that same directory at `/relay` (binds work on
+///   both engines).
+/// - `LegacyVolume(vol)`: pre-upgrade installs, where `/data` itself is the
+///   named volume and the relay shares only `sandbox-relay/` inside it via
+///   `volume-subpath`. Docker-only; kept so an install whose compose file
+///   predates the dedicated relay volume keeps serving until the installer
+///   refreshes it.
+/// - `LegacyBind(dir)`: pre-upgrade installs (and dev binds) where `/data`
+///   is a host directory; the relay bind-mounts `<dir>/sandbox-relay`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataMount {
     Volume(String),
     Bind(String),
+    LegacyVolume(String),
+    LegacyBind(String),
+}
+
+impl DataMount {
+    /// Value of the `noite.relay-mount` label the relay container carries:
+    /// the layout plus what it mounts, so `ensure` replaces a relay from
+    /// before the dedicated-volume migration (which has no label, or a
+    /// legacy one) instead of adopting it. `docker inspect` reports a
+    /// volume-subpath mount under the same name as a whole-volume mount,
+    /// so the mount source alone cannot tell them apart — the label can.
+    pub fn relay_tag(&self) -> String {
+        match self {
+            DataMount::Volume(vol) => format!("volume:{vol}"),
+            DataMount::Bind(dir) => format!("bind:{dir}"),
+            DataMount::LegacyVolume(vol) => format!("legacy-volume:{vol}"),
+            DataMount::LegacyBind(dir) => format!("legacy-bind:{dir}"),
+        }
+    }
 }
 
 /// This container, as the relay lifecycle needs it: full id (the hostname),
@@ -167,8 +200,10 @@ pub struct OwnContainer {
     pub data: DataMount,
 }
 
-/// Parse `docker inspect <own id>` output: `.Image` plus the `/data` mount.
-/// `None` when the shape is wrong or `/data` is not a volume or bind mount.
+/// Parse `docker inspect <own id>` output: `.Image` plus the relay socket
+/// mount — the dedicated relay volume at `/data/sandbox-relay` when the
+/// compose file provides it, else the legacy `/data` mount (volume or
+/// bind). `None` when the shape is wrong or neither is shareable.
 pub fn parse_own_container(hostname: &str, json: &str) -> Option<OwnContainer> {
     if hostname.is_empty() {
         return None;
@@ -179,16 +214,32 @@ pub fn parse_own_container(hostname: &str, json: &str) -> Option<OwnContainer> {
         return None;
     }
     let mounts = value.pointer("/0/Mounts")?.as_array()?;
-    let data = mounts.iter().find_map(|m| {
-        if m.get("Destination")?.as_str()? != "/data" {
-            return None;
-        }
-        match m.get("Type")?.as_str()? {
-            "volume" => Some(DataMount::Volume(m.get("Name")?.as_str()?.to_string())),
-            "bind" => Some(DataMount::Bind(m.get("Source")?.as_str()?.to_string())),
-            _ => None,
-        }
-    })?;
+    let mount_at = |destination: &str| {
+        mounts.iter().find_map(|m| {
+            if m.get("Destination")?.as_str()? != destination {
+                return None;
+            }
+            let kind = m.get("Type")?.as_str()?;
+            let source = match kind {
+                "volume" => m.get("Name")?.as_str()?.to_string(),
+                "bind" => m.get("Source")?.as_str()?.to_string(),
+                _ => return None,
+            };
+            Some((kind.to_string(), source))
+        })
+    };
+    // The dedicated relay volume (Podman-safe) wins; the legacy `/data`
+    // mount keeps pre-upgrade installs serving until the installer
+    // refreshes their compose file.
+    let data = match mount_at("/data/sandbox-relay") {
+        Some((kind, source)) if kind == "volume" => DataMount::Volume(source),
+        Some((_, source)) => DataMount::Bind(source),
+        None => match mount_at("/data") {
+            Some((kind, source)) if kind == "volume" => DataMount::LegacyVolume(source),
+            Some((_, source)) => DataMount::LegacyBind(source),
+            None => return None,
+        },
+    };
     let short_id: String = hostname.chars().take(12).collect();
     Some(OwnContainer {
         id: hostname.to_string(),
@@ -327,6 +378,22 @@ pub async fn ensure_networks() -> PlaneNets {
     nets
 }
 
+/// The container engine behind the plane (`NOITE_ENGINE`, set once at boot
+/// from the config). `OnceLock` holds runtime input here (the rule's keep
+/// case): the engine is only known from the config at boot, never at
+/// declaration time. Unset reads back as Docker, the default the installer
+/// writes.
+static ENGINE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Record this install's container engine for `/ready`. Called once at boot.
+pub fn set_engine_name(name: &str) {
+    let _ = ENGINE_NAME.set(name.to_string());
+}
+
+/// This install's container engine (`docker`/`podman`); Docker when unset.
+pub fn engine_name() -> &'static str {
+    ENGINE_NAME.get().map_or("docker", String::as_str)
+}
 /// The `/ready` sandbox surface (informational only: it never fails the
 /// gate). Written by the boot/refresh passes, read by the handler.
 #[derive(Clone, Debug, Default)]
@@ -359,14 +426,16 @@ pub fn record(engine: bool, subnets: Vec<String>, relay: bool, gateway_table: bo
     }
 }
 
-/// The `/ready` `sandbox` object: enabled/engine/relay booleans, the known
-/// subnets, and the first problem (or `ok`).
+/// The `/ready` `sandbox` object: enabled/engine/relay booleans, the engine
+/// name (`docker`/`podman`, for lanes that must skip engine-specific cases),
+/// the known subnets, and the first problem (or `ok`).
 pub fn sandbox_status(sandbox_disabled: bool) -> serde_json::Value {
     if sandbox_disabled {
         return serde_json::json!({
             "enabled": false,
             "engine": false,
             "relay": false,
+            "engineName": engine_name(),
             "subnets": Vec::<String>::new(),
             "detail": "sandbox disabled (NOITE_SANDBOX=off)",
         });
@@ -389,6 +458,7 @@ pub fn sandbox_status(sandbox_disabled: bool) -> serde_json::Value {
         "enabled": true,
         "engine": probe.engine,
         "relay": probe.relay,
+        "engineName": engine_name(),
         "subnets": probe.subnets,
         "detail": detail,
     })
@@ -546,12 +616,15 @@ mod tests {
     }
 
     #[test]
-    fn own_container_reads_image_and_data_mount() {
+    fn own_container_reads_image_and_relay_mount() {
+        // New layout: the dedicated relay volume at `/data/sandbox-relay`
+        // wins over the `/data` mount beside it.
         let json = r#"[{
           "Image": "sha256:abc123",
           "Mounts": [
             {"Type": "bind", "Source": "/run/docker.sock", "Destination": "/run/docker.sock"},
-            {"Type": "volume", "Name": "noite_data", "Destination": "/data"}
+            {"Type": "volume", "Name": "noite_data", "Destination": "/data"},
+            {"Type": "volume", "Name": "noite_relay", "Destination": "/data/sandbox-relay"}
           ]
         }]"#;
         assert_eq!(
@@ -560,8 +633,33 @@ mod tests {
                 id: "9f2c4b1a8e03".to_string(),
                 short_id: "9f2c4b1a8e03".to_string(),
                 image: "sha256:abc123".to_string(),
-                data: DataMount::Volume("noite_data".to_string()),
+                data: DataMount::Volume("noite_relay".to_string()),
             })
+        );
+        // A host directory mounted exactly at the relay dir (custom setups).
+        let relay_bind = r#"[{
+          "Image": "sha256:abc123",
+          "Mounts": [
+            {"Type": "volume", "Name": "noite_data", "Destination": "/data"},
+            {"Type": "bind", "Source": "/srv/noite/relay", "Destination": "/data/sandbox-relay"}
+          ]
+        }]"#;
+        assert_eq!(
+            parse_own_container("9f2c4b1a8e03", relay_bind).map(|o| o.data),
+            Some(DataMount::Bind("/srv/noite/relay".to_string()))
+        );
+        // Pre-upgrade installs: only `/data` is mounted. The volume layout
+        // keeps the old `volume-subpath` relay mount working on Docker.
+        let legacy = r#"[{
+          "Image": "sha256:abc123",
+          "Mounts": [
+            {"Type": "bind", "Source": "/run/docker.sock", "Destination": "/run/docker.sock"},
+            {"Type": "volume", "Name": "noite_data", "Destination": "/data"}
+          ]
+        }]"#;
+        assert_eq!(
+            parse_own_container("9f2c4b1a8e03", legacy).map(|o| o.data),
+            Some(DataMount::LegacyVolume("noite_data".to_string()))
         );
         let bind = r#"[{
           "Image": "sha256:abc123",
@@ -571,8 +669,22 @@ mod tests {
             parse_own_container("9f2c4b1a8e03extra", bind).map(|o| (o.short_id, o.data)),
             Some((
                 "9f2c4b1a8e03".to_string(),
-                DataMount::Bind("/srv/noite".to_string())
+                DataMount::LegacyBind("/srv/noite".to_string())
             ))
+        );
+        // Relay tags tell the layouts apart: the migration replaces an old
+        // subpath relay instead of adopting it.
+        assert_eq!(
+            DataMount::Volume("noite_relay".to_string()).relay_tag(),
+            "volume:noite_relay"
+        );
+        assert_eq!(
+            DataMount::LegacyVolume("noite_data".to_string()).relay_tag(),
+            "legacy-volume:noite_data"
+        );
+        assert_eq!(
+            DataMount::LegacyBind("/srv/noite".to_string()).relay_tag(),
+            "legacy-bind:/srv/noite"
         );
         // No /data mount, tmpfs /data, empty image, garbage: all None.
         let nomount = r#"[{"Image": "sha256:abc123", "Mounts": []}]"#;

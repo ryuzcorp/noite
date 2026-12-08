@@ -92,3 +92,9 @@ pub fn owner(fleet: &str) -> String {
 
 /// Label on the relay container (value: the noite container's id).
 pub const RELAY_LABEL: &str = "noite.relay";
+
+/// Label on the relay container (value: the `DataMount::relay_tag` the
+/// container was created with). `ensure` replaces a relay whose tag differs
+/// instead of adopting it — the migration from the pre-upgrade Docker-only
+/// `volume-subpath` mount to the dedicated relay volume.
+pub const RELAY_MOUNT_LABEL: &str = "noite.relay-mount";

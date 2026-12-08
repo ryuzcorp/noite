@@ -1,0 +1,143 @@
+# Sandbox conformance on rootful Podman (SPEC-V2 §14 slice 1): the same
+# `e2e/specs/sandbox.spec.ts` block the Docker lanes run, against the
+# Podman socket instead of dockerd. Kill/abort/DNS/egress cases skip on
+# Podman (// cello-podman-fixes) until Cello ships its fixes; everything
+# else must pass.
+#
+# Manual dispatch plus a nightly schedule (schedules only fire from the
+# default branch, so this activates on merge). Never on push: the Docker
+# lanes own every-push coverage.
+name: sandbox-podman
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: sandbox spec on rootful podman
+    runs-on: ubuntu-24.04
+    # Image build (~8 min cold) + stack boot + the server-side sandbox image
+    # build + the spec, with headroom for slow pulls.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        timeout-minutes: 3
+      - name: cache bun packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+          path: ~/.bun/install/cache
+      - name: install root deps
+        timeout-minutes: 5
+        run: sh .github/scripts/bun-install.sh
+      - name: cache playwright browsers
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: playwright-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          path: ~/.cache/ms-playwright
+      - name: playwright chromium
+        working-directory: e2e
+        timeout-minutes: 10
+        run: bunx playwright install chromium
+      # The lane image, built by the host's dockerd (the Dockerfile needs
+      # BuildKit), then handed to rootful podman's storage. Building with
+      - name: build lane image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          # Read-only GHA cache (what ci.yml/e2e.yml write): the docker
+          # driver cannot export, so no cache-to here.
+          cache-from: type=gha,scope=noite-linux/amd64
+          context: .
+          file: docker/Dockerfile
+          load: true
+          tags: noite:sandbox
+          target: noite
+      # Rootful Podman over its unix socket as the runner user (the socket
+      # is world-accessible for the job's duration: an ephemeral runner, no
+      # secrets). The daemon is started directly, not through the systemd
+      # socket unit: the unit reports listening while its socket file never
+      # appears on these runners (same finding as ryuzcorp/cello's podman
+      # lane, which this step mirrors). No error is swallowed: a missing
+      # socket at the end dumps the service log before failing.
+      - name: start rootful podman socket
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null || sudo apt-get install -y podman
+          podman --version
+          SOCK=/run/podman/podman.sock
+          sudo systemctl stop podman.socket podman.service 2>/dev/null || true
+          sudo mkdir -p /run/podman
+          sudo chmod 755 /run/podman
+          sudo rm -f "$SOCK"
+          # Foreground smoke first: surfaces config/bind errors directly
+          # instead of hiding them in a background log (124 = it served
+          # until the timeout killed it; anything else is the error above).
+          set +e
+          sudo timeout 8 podman system service --time=0 "unix://$SOCK"
+          smoke=$?
+          set -e
+          echo "foreground smoke exited $smoke (124 means it served, anything else is the error above)" >&2
+          sudo nohup podman system service --time=0 "unix://$SOCK" >/tmp/podman-service.log 2>&1 &
+          echo "service pid $!" >&2
+          sleep 2
+          pgrep -af "podman system service" || echo "no service process" >&2
+          ls -la /tmp/podman-service.log /run/podman/ 2>&1 || true
+          for i in $(seq 1 60); do
+            [ -S "$SOCK" ] && break
+            sleep 1
+          done
+          if [ ! -S "$SOCK" ]; then
+            echo "podman socket never appeared" >&2
+            cat /tmp/podman-service.log 2>/dev/null || true
+            exit 1
+          fi
+          sudo chmod 666 "$SOCK"
+          curl -s --unix-socket "$SOCK" http://localhost/_ping
+          echo
+          echo "podman socket ready"
+      - name: load lane image into podman
+        run: docker save noite:sandbox | sudo podman load
+      # The conformance block only (E2E_SPECS), release suite, slot 0: the
+      # lane boots `docker/compose.yaml` + `compose.e2e.yaml` against the
+      # Podman socket via a `podman-ci` CLI context — never DOCKER_HOST:
+      # compose.yaml interpolates that into the runner container, where the
+      # in-container socket path must stay /var/run/docker.sock (same rule
+      # as install.sh's noite-podman context). E2E_ENGINE=podman is what
+      # /ready reports as sandbox.engineName, and what the spec skips on.
+      - name: point docker CLI at podman
+        run: |
+          if docker context inspect podman-ci >/dev/null 2>&1; then
+            docker context update podman-ci --docker "host=unix:///run/podman/podman.sock" >/dev/null
+          else
+            docker context create podman-ci --docker "host=unix:///run/podman/podman.sock" >/dev/null
+          fi
+          docker context use podman-ci >/dev/null
+          docker info >/dev/null
+      - name: sandbox conformance lane
+        env:
+          DOCKER_SOCKET: /run/podman/podman.sock
+          E2E_ENGINE: podman
+          E2E_IMAGE: noite:sandbox
+          E2E_SPECS: specs/sandbox.spec.ts
+          E2E_SUITE: release
+        run: set -o pipefail; sh docker/e2e-local.sh 2>&1 | tee /tmp/sandbox-podman.log
+      - name: upload playwright report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-report-sandbox-podman
+          path: e2e/playwright-report/
+          retention-days: 7
+      - name: lane teardown
+        if: always()
+        run: |
+          E2E_SLOT=0 sh docker/e2e-local.sh down || true
+          sudo podman ps -aq --filter "label=noite.relay" | xargs -r sudo podman rm -f || true

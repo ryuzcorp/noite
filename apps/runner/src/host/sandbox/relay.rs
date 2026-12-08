@@ -225,7 +225,10 @@ pub fn relay_name(short_id: &str) -> String {
     format!("noite-sandbox-relay-{short_id}")
 }
 
-/// One `noite.relay`-labelled container, as the lifecycle needs it.
+/// One `noite.relay`-labelled container, as the lifecycle needs it. The
+/// mount tag names the `/relay` mount layout the container was created with
+/// (see `DataMount::relay_tag`); a relay from before the dedicated-volume
+/// migration has none, and `ensure` replaces it instead of adopting it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayInfo {
     pub id: String,
@@ -233,10 +236,12 @@ pub struct RelayInfo {
     pub image: String,
     pub running: bool,
     pub owner: String,
+    pub mount_tag: String,
 }
 
 /// Parse `docker inspect` output over relay containers: id, name (leading
-/// `/` stripped), image id, running state, and the owner label.
+/// `/` stripped), image id, running state, the owner label, and the mount
+/// tag label (empty when the relay predates it).
 pub fn parse_relay_inspect(json: &str) -> Vec<RelayInfo> {
     let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
         return Vec::new();
@@ -258,12 +263,18 @@ pub fn parse_relay_inspect(json: &str) -> Vec<RelayInfo> {
             .pointer("/Config/Labels/noite.relay")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
+        let mount_tag = value
+            .pointer("/Config/Labels")
+            .and_then(|labels| labels.get(super::RELAY_MOUNT_LABEL))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         out.push(RelayInfo {
             id: id.to_string(),
             name: name.trim_start_matches('/').to_string(),
             image: image.to_string(),
             running,
             owner: owner.to_string(),
+            mount_tag: mount_tag.to_string(),
         });
     }
     out
@@ -274,7 +285,10 @@ async fn docker(args: &[&str], timeout: Duration) -> Option<std::process::Output
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        // Piped, not nulled: a failed engine call's stderr names the cause
+        // (bad mount, missing image, name conflict), and `ensure` logs it.
+        // Callers that only need success ignore the extra bytes.
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let child = cmd.spawn().ok()?;
     tokio::time::timeout(timeout, child.wait_with_output())
@@ -286,16 +300,22 @@ async fn docker(args: &[&str], timeout: Duration) -> Option<std::process::Output
 /// The `docker run` argv for our relay: host netns, no capabilities, no new
 /// privileges, read-only rootfs, uid 65534, tight pids/memory caps, the
 /// relay directory mounted at `/relay`, entrypoint overridden to the runner
-/// binary. No restart policy (the runner owns the lifecycle).
+/// binary. No restart policy (the runner owns the lifecycle). The dedicated
+/// relay volume mounts whole (both engines); only the pre-upgrade legacy
+/// layouts keep the old subpath/bind-suffix mounts, and only on Docker.
 fn run_args(name: &str, own: &super::plane::OwnContainer) -> Vec<String> {
+    use super::plane::DataMount;
     let mount = match &own.data {
-        super::plane::DataMount::Volume(vol) => {
+        DataMount::Volume(vol) => format!("type=volume,src={vol},dst=/relay"),
+        DataMount::Bind(dir) => format!("type=bind,src={dir},dst=/relay"),
+        DataMount::LegacyVolume(vol) => {
             format!("type=volume,src={vol},dst=/relay,volume-subpath=sandbox-relay")
         }
-        super::plane::DataMount::Bind(src) => {
+        DataMount::LegacyBind(src) => {
             format!("type=bind,src={src}/sandbox-relay,dst=/relay")
         }
     };
+    let mount_tag = own.data.relay_tag();
     [
         "run",
         "-d",
@@ -316,6 +336,8 @@ fn run_args(name: &str, own: &super::plane::OwnContainer) -> Vec<String> {
         "64m",
         "--label",
         &format!("{}={}", super::RELAY_LABEL, own.id),
+        "--label",
+        &format!("{}={mount_tag}", super::RELAY_MOUNT_LABEL),
         "--mount",
         &mount,
         "--entrypoint",
@@ -336,10 +358,12 @@ async fn container_exists(name: &str) -> bool {
         .is_some_and(|out| out.status.success())
 }
 
-/// Ensure our relay container runs from our own image, replacing one whose
-/// image differs or that is not running, and removing relays whose owner is
-/// gone (a previous install's relay on a shared engine). True when our relay
-/// is running afterwards.
+/// Ensure our relay container runs from our own image with the current
+/// `/relay` mount, replacing one whose image differs, whose mount layout
+/// predates the current one (the dedicated-volume migration), or that is
+/// not running, and removing relays whose owner is gone (a previous
+/// install's relay on a shared engine). True when our relay is running
+/// afterwards.
 pub async fn ensure() -> bool {
     if !super::plane::ensure_relay_dir() {
         tracing::warn!("cannot prepare the relay directory; sandbox relay not running");
@@ -371,7 +395,7 @@ pub async fn ensure() -> bool {
     })
     .unwrap_or_default();
     // Inspect the labelled containers (usually none or one) to learn their
-    // image, state, and owner.
+    // image, state, mount tag, and owner.
     let mut relays = Vec::new();
     for id in &ids {
         let infos = docker(&["inspect", id], Duration::from_secs(10))
@@ -382,14 +406,16 @@ pub async fn ensure() -> bool {
         relays.extend(infos);
     }
     let mut ours_running = false;
+    let want_tag = own.data.relay_tag();
     for relay in &relays {
         if relay.name == name {
-            if relay.image == own.image && relay.running {
+            if relay.image == own.image && relay.mount_tag == want_tag && relay.running {
                 ours_running = true;
                 continue;
             }
             tracing::info!(
                 image_matches = relay.image == own.image,
+                mount_matches = relay.mount_tag == want_tag,
                 running = relay.running,
                 "replacing sandbox relay"
             );
@@ -410,16 +436,40 @@ pub async fn ensure() -> bool {
         }
     }
     if !ours_running {
-        let args = run_args(&name, &own);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let started = docker(&refs, Duration::from_secs(60))
+        // The digest `own.image` names must still resolve on the engine: a
+        // shared tag retagged (or pruned) after this container booted leaves
+        // a stale digest behind, and every `run` below would fail with "No
+        // such image". Fail loud with the digest instead of a bare warn.
+        let image_present = docker(&["inspect", &own.image], Duration::from_secs(10))
             .await
             .is_some_and(|out| out.status.success());
-        if !started {
-            tracing::warn!("could not start the sandbox relay");
+        if !image_present {
+            tracing::warn!(
+                image = %own.image,
+                "sandbox relay image is gone from the engine (shared tag retagged or image pruned after boot?); refusing to start the relay"
+            );
             return false;
         }
-        tracing::info!(relay = %name, "started sandbox relay");
+        let args = run_args(&name, &own);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match docker(&refs, Duration::from_secs(60)).await {
+            Some(out) if out.status.success() => {
+                tracing::info!(relay = %name, "started sandbox relay");
+            }
+            Some(out) => {
+                tracing::warn!(
+                    relay = %name,
+                    image = %own.image,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "could not start the sandbox relay"
+                );
+                return false;
+            }
+            None => {
+                tracing::warn!(relay = %name, "could not start the sandbox relay (engine call failed)");
+                return false;
+            }
+        }
         // The name now exists; confirm it runs (a create that exits at once
         // must read back as not running, not as success).
         ours_running = docker(&["inspect", &name], Duration::from_secs(10))
@@ -434,7 +484,6 @@ pub async fn ensure() -> bool {
     }
     ours_running
 }
-
 /// Whether the relay answers: our container runs and the socket speaks the
 /// protocol (a probe header for an undialable address must draw `ERR`).
 pub async fn healthy() -> bool {
@@ -565,12 +614,12 @@ mod tests {
     }
 
     #[test]
-    fn relay_inspect_parses_state_and_owner() {
+    fn relay_inspect_parses_state_owner_and_mount_tag() {
         let json = r#"[{
           "Id": "abc123", "Name": "/noite-sandbox-relay-9f2c4b1a8e03",
           "Image": "sha256:img",
           "State": {"Running": true},
-          "Config": {"Labels": {"noite.relay": "9f2c4b1a8e03"}}
+          "Config": {"Labels": {"noite.relay": "9f2c4b1a8e03", "noite.relay-mount": "volume:noite_relay"}}
         }, {
           "Id": "def456", "Name": "/noite-sandbox-relay-deadbeef0001",
           "Image": "sha256:old",
@@ -584,12 +633,16 @@ mod tests {
         assert_eq!(infos[0].name, "noite-sandbox-relay-9f2c4b1a8e03");
         assert!(infos[0].running);
         assert_eq!(infos[0].owner, "9f2c4b1a8e03");
+        assert_eq!(infos[0].mount_tag, "volume:noite_relay");
         assert!(!infos[1].running);
+        // A relay from before the dedicated-volume migration has no tag.
+        assert_eq!(infos[1].mount_tag, "");
         assert!(parse_relay_inspect("bogus").is_empty());
     }
 
     #[test]
     fn relay_name_and_run_argv() {
+        use super::super::plane::DataMount;
         assert_eq!(
             relay_name("9f2c4b1a8e03"),
             "noite-sandbox-relay-9f2c4b1a8e03"
@@ -598,7 +651,9 @@ mod tests {
             id: "9f2c4b1a8e03".to_string(),
             short_id: "9f2c4b1a8e03".to_string(),
             image: "sha256:img".to_string(),
-            data: super::super::plane::DataMount::Volume("noite_data".to_string()),
+            // New layout: the dedicated relay volume mounts whole (both
+            // engines) with a mount tag, so `ensure` adopts it.
+            data: DataMount::Volume("noite_relay".to_string()),
         };
         let args = run_args("noite-sandbox-relay-9f2c4b1a8e03", &own);
         let rendered = args.join(" ");
@@ -615,25 +670,65 @@ mod tests {
             "--pids-limit 64",
             "--memory 64m",
             "--label noite.relay=9f2c4b1a8e03",
-            "--mount type=volume,src=noite_data,dst=/relay,volume-subpath=sandbox-relay",
+            "--label noite.relay-mount=volume:noite_relay",
+            "--mount type=volume,src=noite_relay,dst=/relay",
             "--entrypoint /usr/local/bin/noite-runner",
             "sha256:img sandbox-relay /relay/relay.sock",
         ] {
             assert!(rendered.contains(flag), "missing {flag} in {rendered}");
         }
         assert!(
+            rendered.contains("--mount type=volume,src=noite_relay,dst=/relay "),
+            "no subpath on the dedicated volume: {rendered}"
+        );
+        assert!(
             !rendered.contains("--restart"),
             "no restart policy: {rendered}"
         );
         assert!(!rendered.contains("-i "), "detached, no stdin: {rendered}");
+        // A host directory mounted at the relay dir binds straight through.
         let bind = super::super::plane::OwnContainer {
-            data: super::super::plane::DataMount::Bind("/srv/noite".to_string()),
-            ..own
+            data: DataMount::Bind("/srv/noite/relay".to_string()),
+            ..own.clone()
         };
         let rendered = run_args("n", &bind).join(" ");
         assert!(
+            rendered.contains("--mount type=bind,src=/srv/noite/relay,dst=/relay"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("--label noite.relay-mount=bind:/srv/noite/relay"),
+            "{rendered}"
+        );
+        // Pre-upgrade layouts keep the old mounts (Docker) with legacy tags,
+        // so a running old relay reads back as a migration, not a match.
+        let legacy_volume = super::super::plane::OwnContainer {
+            data: DataMount::LegacyVolume("noite_data".to_string()),
+            ..own.clone()
+        };
+        let rendered = run_args("n", &legacy_volume).join(" ");
+        assert!(
+            rendered.contains(
+                "--mount type=volume,src=noite_data,dst=/relay,volume-subpath=sandbox-relay"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("--label noite.relay-mount=legacy-volume:noite_data"),
+            "{rendered}"
+        );
+        let legacy_bind = super::super::plane::OwnContainer {
+            data: DataMount::LegacyBind("/srv/noite".to_string()),
+            ..own
+        };
+        let rendered = run_args("n", &legacy_bind).join(" ");
+        assert!(
             rendered.contains("--mount type=bind,src=/srv/noite/sandbox-relay,dst=/relay"),
             "{rendered}"
+        );
+        assert!(
+            rendered.contains("--label noite.relay-mount=legacy-bind:/srv/noite"),
+            "every layout carries the mount label (it tells stale relays apart): {rendered}"
         );
     }
 }

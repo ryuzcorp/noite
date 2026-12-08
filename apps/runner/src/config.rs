@@ -396,6 +396,41 @@ pub fn parse_sandbox_disabled(raw: Option<&str>) -> bool {
     parse_update_check_disabled(raw)
 }
 
+/// The container engine behind the sandbox plane (SPEC-V2 §14): Docker or
+/// rootful Podman. Selected by `NOITE_ENGINE` (`docker`/`podman`,
+/// case-insensitive); unset or blank stays Docker. Anything else records a
+/// boot problem naming the var instead of guessing — the socket path and
+/// `/ready` both follow this value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContainerEngine {
+    #[default]
+    Docker,
+    Podman,
+}
+
+impl ContainerEngine {
+    /// Render for `/ready` (`sandbox.engineName`) and logs: lowercase.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContainerEngine::Docker => "docker",
+            ContainerEngine::Podman => "podman",
+        }
+    }
+
+    /// Parse `NOITE_ENGINE`: `Ok` for unset/blank/`docker`/`podman`,
+    /// `Err` naming the var otherwise.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).map(|v| v.to_ascii_lowercase()) {
+            None => Ok(ContainerEngine::Docker),
+            Some(v) if v.is_empty() || v == "docker" => Ok(ContainerEngine::Docker),
+            Some(v) if v == "podman" => Ok(ContainerEngine::Podman),
+            Some(v) => Err(format!(
+                "NOITE_ENGINE={v:?}: want `docker` or `podman` (unset stays docker)"
+            )),
+        }
+    }
+}
+
 /// `DO_NOT_TRACK` (https://donottrack.sh): any non-empty value other than `0`
 /// is a global opt-out and locks telemetry off.
 pub fn parse_do_not_track(raw: Option<&str>) -> bool {
@@ -1472,6 +1507,10 @@ pub struct Config {
     /// Sandbox containers off for the install (`NOITE_SANDBOX=off`): see
     /// `parse_sandbox_disabled` and `host::sandbox`.
     pub sandbox_disabled: bool,
+    /// Container engine for the sandbox plane (`NOITE_ENGINE`, `docker` by
+    /// default): which socket the installer mounted and what `/ready`
+    /// reports. See `ContainerEngine::parse`.
+    pub sandbox_engine: ContainerEngine,
     /// Farol project sandboxes (SPEC-V2 §8.2): instance policy for the
     /// opt-in container workspaces in `host::sandbox_mgr`. Disabled by
     /// default; opening one additionally needs the project's opt-in row and
@@ -1914,6 +1953,13 @@ impl Config {
                 env::var("NOITE_UPDATE_CHECK").ok().as_deref(),
             ),
             sandbox_disabled: parse_sandbox_disabled(env::var("NOITE_SANDBOX").ok().as_deref()),
+            sandbox_engine: match ContainerEngine::parse(env::var("NOITE_ENGINE").ok().as_deref()) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    env_problems.push(e);
+                    ContainerEngine::Docker
+                }
+            },
             farol_sandbox: FarolSandboxPolicy::from_env(&mut env_problems),
             // Unset means the default probe path; an explicit empty disables
             // the canary (`env_or` would swallow that empty as unset).
@@ -2405,6 +2451,7 @@ pub(crate) fn config_for_tests() -> Config {
         do_not_track: false,
         update_check_disabled: false,
         sandbox_disabled: false,
+        sandbox_engine: ContainerEngine::Docker,
         farol_sandbox: FarolSandboxPolicy::default(),
         deploy_probe_path: "/".into(),
         deploy_probe_timeout_s: 30,

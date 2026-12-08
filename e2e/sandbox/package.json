@@ -1,0 +1,11 @@
+{
+  "name": "e2e-sandbox-conformance",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.mjs"
+  },
+  "dependencies": {
+    "void": "1.8.0"
+  }
+}

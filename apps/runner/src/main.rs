@@ -452,6 +452,9 @@ async fn main() -> anyhow::Result<()> {
         &config.s3_bucket,
         &config.aws_region,
     ));
+    // What `/ready` reports as `sandbox.engineName`: the operator's engine
+    // choice (`NOITE_ENGINE`), so lanes can skip engine-specific cases.
+    host::sandbox::plane::set_engine_name(config.sandbox_engine.as_str());
     // Before any fleet starts (so it cannot remove a container a fresh fleet
     // just created): the previous run's fleet containers are orphans now —
     // their fleets died with the runner. Also with sandboxing switched off,

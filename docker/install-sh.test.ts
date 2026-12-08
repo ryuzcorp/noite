@@ -216,7 +216,7 @@ describe("install.sh pre-reset refusal", () => {
   // a refused install must touch nothing on the host, not just the .env.
   const MAIN = `${PRELUDE}
 check_system() { :; }
-for step in install_docker ensure_swap check_ports write_config open_firewall start_stack summary; do
+for step in resolve_engine setup_engine ensure_swap check_ports write_config open_firewall start_stack summary; do
   eval "$step() { echo $step >>\\"\\$NOITE_DIR/steps\\"; }"
 done
 main`;
@@ -332,5 +332,124 @@ describe("install.sh entrypoint", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("SOURCED");
     expect(result.stderr).not.toContain("run as root");
+  });
+});
+
+describe("install.sh engine selection", () => {
+  test("resolve_engine defaults to docker and normalizes case", () => {
+    const result = runBash(
+      `${PRELUDE}\nresolve_engine\necho "engine=$NOITE_ENGINE"`
+    );
+
+    expect(result.status).toBe(0);
+
+    const upper = runBash(
+      `${PRELUDE}\nresolve_engine\necho "engine=$NOITE_ENGINE"`,
+      {
+        NOITE_ENGINE: " Podman ",
+      }
+    );
+
+    expect(upper.status).toBe(0);
+    expect(upper.stdout).toContain("engine=podman");
+  });
+
+  test("resolve_engine refuses anything but docker or podman", () => {
+    const result = runBash(`${PRELUDE}\nresolve_engine`, {
+      NOITE_ENGINE: "containerd",
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('NOITE_ENGINE="containerd"');
+  });
+
+  test("a fresh podman install writes the engine and the podman socket", () => {
+    const result = runBash(`${PRELUDE}\nresolve_engine\nwrite_config`, {
+      NOITE_DOMAIN: "example.com",
+      NOITE_ENGINE: "podman",
+    });
+
+    expect(result.status).toBe(0);
+    const env = readEnv();
+    expect(hasActive(env, "NOITE_ENGINE")).toBe(true);
+    expect(env).toContain("NOITE_ENGINE=podman");
+    expect(env).toContain("DOCKER_SOCKET=/run/podman/podman.sock");
+  });
+
+  test("a fresh docker install leaves the socket on the compose default", () => {
+    const result = runBash(`${PRELUDE}\nresolve_engine\nwrite_config`, {
+      NOITE_DOMAIN: "example.com",
+    });
+
+    expect(result.status).toBe(0);
+    const env = readEnv();
+    expect(env).toContain("NOITE_ENGINE=docker");
+    expect(hasActive(env, "DOCKER_SOCKET")).toBe(false);
+  });
+
+  test("switching engines follows the default socket, custom paths survive", () => {
+    // docker -> podman with no explicit socket: the podman socket is set.
+    writeFileSync(
+      path.join(dir, ".env"),
+      "BASE_DOMAIN=example.com\nNOITE_ENGINE=docker\n"
+    );
+
+    let result = runBash(`${PRELUDE}\nresolve_engine\nwrite_config`, {
+      NOITE_DOMAIN: "example.com",
+      NOITE_ENGINE: "podman",
+    });
+
+    expect(result.status).toBe(0);
+    expect(readEnv()).toContain("DOCKER_SOCKET=/run/podman/podman.sock");
+
+    // podman -> docker: a default podman socket resets to the daemon socket.
+    result = runBash(`${PRELUDE}\nresolve_engine\nwrite_config`, {
+      NOITE_DOMAIN: "example.com",
+      NOITE_ENGINE: "docker",
+    });
+    expect(result.status).toBe(0);
+    expect(readEnv()).toContain("DOCKER_SOCKET=/var/run/docker.sock");
+
+    // A deliberate custom socket is never rewritten by an engine switch.
+    writeFileSync(
+      path.join(dir, ".env"),
+      "BASE_DOMAIN=example.com\nNOITE_ENGINE=podman\nDOCKER_SOCKET=/srv/custom/engine.sock\n"
+    );
+    result = runBash(`${PRELUDE}\nresolve_engine\nwrite_config`, {
+      NOITE_DOMAIN: "example.com",
+      NOITE_ENGINE: "docker",
+    });
+    expect(result.status).toBe(0);
+    expect(readEnv()).toContain("DOCKER_SOCKET=/srv/custom/engine.sock");
+  });
+
+  test("podman mode installs the CLI and plugin only, never the daemon", () => {
+    // No root: the apt paths land in the temp dir, and apt/curl/dpkg/docker
+    // are stubbed to log. `have` keeps working for everything else.
+    const result = runBash(
+      `${PRELUDE}
+       apt_log="$NOITE_DIR/apt.log"
+       have() { case "$1" in docker) return 1;; apt-get) return 0;; *) command -v "$1" >/dev/null 2>&1;; esac; }
+       apt-get() { printf 'apt-get %s\\n' "$*" >>"$apt_log"; return 0; }
+       curl() { local out="" prev=""; for a in "$@"; do if [[ "$prev" == "-o" ]]; then out="$a"; fi; prev="$a"; done; if [[ -n "$out" ]]; then : > "$out"; fi; printf 'curl %s\n' "$*" >>"$apt_log"; return 0; }
+       dpkg() { printf 'amd64'; }
+       docker() { if [[ "$1" == "compose" && "$2" == "version" ]]; then return 0; fi; printf 'docker %s\\n' "$*" >>"$apt_log"; return 0; }
+       ensure_docker_cli
+       echo "cli-ok"`,
+      {
+        DOCKER_APT_KEYRING: path.join(dir, "keyrings", "docker.asc"),
+        DOCKER_APT_SOURCE: path.join(dir, "docker.list"),
+        DOCKER_DISTRO: "ubuntu",
+      }
+    );
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("cli-ok");
+    const log = readFileSync(path.join(dir, "apt.log"), "utf-8");
+    expect(log).toContain("docker-ce-cli");
+    expect(log).toContain("docker-compose-plugin");
+    expect(log).not.toMatch(/docker-ce(?!-cli)/u);
+    expect(log).not.toContain("containerd");
+    expect(log).not.toContain("get.docker.com");
   });
 });

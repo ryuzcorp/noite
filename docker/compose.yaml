@@ -102,9 +102,15 @@ services:
       # Cello. Only the runner holds this socket: it serves each fleet a
       # filtered per-fleet engine socket and runs a relay container in the
       # host netns for the container path; fleets never see the real
-      # socket. The install script puts Docker here; point DOCKER_SOCKET
-      # at another daemon socket when yours differs. Sandbox containers
-      # need a rootful engine (see NOITE_SANDBOX in .env.example).
+      # socket. `NOITE_ENGINE=podman` (see install.sh) runs the plane on
+      # rootful Podman instead: the installer mounts the Podman socket here
+      # and composes against it. Sandbox containers need a rootful engine
+      # (see NOITE_SANDBOX in .env.example).
+      # Which engine the socket below belongs to (`docker` by default,
+      # `podman` when install.sh set NOITE_ENGINE=podman): the runner
+      # reports it as `sandbox.engineName` in /ready, and lanes skip
+      # engine-specific cases on it.
+      NOITE_ENGINE: ${NOITE_ENGINE:-docker}
       DOCKER_HOST: ${DOCKER_HOST:-unix:///var/run/docker.sock}
       # Sandbox containers (the agent template's cello `containers`
       # classes). Unset = on when the engine socket answers; `0` (also
@@ -202,8 +208,19 @@ services:
       # Runner SQLite (also snapshotted to the bucket), git mirrors, builds,
       # fleet working dirs, Caddy config + certificates.
       - noite-data:/data
-      # Host engine socket for Sandbox containers (see DOCKER_HOST above):
+      # Sandbox relay socket dir: a dedicated volume the runner chowns to
+      # the relay uid and the relay container mounts whole at `/relay`.
+      # Whole-volume on both engines — Podman ignores Docker's
+      # `volume-subpath`, which used to hand the relay the data volume root
+      # (EACCES on the socket). An upgrade mounts a fresh empty volume over
+      # any pre-upgrade `sandbox-relay/` dir inside the data volume; the
+      # runner recreates the relay on the new layout itself (no manual step).
+      - noite-relay:/data/sandbox-relay
+      # Host engine socket for Sandbox containers (see NOITE_ENGINE above):
       # runner-only — fleets get filtered per-fleet sockets, never this.
+      # `NOITE_ENGINE=podman` mounts `/run/podman/podman.sock` here (the
+      # installer writes DOCKER_SOCKET for it); compose then runs with
+      # `DOCKER_HOST=unix:///run/podman/podman.sock`.
       - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
     networks: [noite]
     labels:
@@ -276,4 +293,7 @@ networks:
 
 volumes:
   noite-data:
+  # Dedicated sandbox-relay volume (see the mount above): owned by the relay
+  # uid (65534), mode 0700, carrying only the relay socket.
+  noite-relay:
   rustfs-data:
