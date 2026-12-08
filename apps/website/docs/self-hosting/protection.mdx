@@ -63,5 +63,15 @@ A single server cannot absorb a large flood: the network link fills before any s
 :::warning
 Cloudflare's free plan caps request bodies at 100 MB, which a push of a large repository can exceed. If that happens, set the `git` record to DNS only (grey cloud). Git then bypasses Cloudflare and still has its own per-visitor limit, but the server's address becomes public.
 :::
-
 Custom domains on apps work the same way: proxy them through Cloudflare in the account that owns them, or point them straight at the server.
+
+## Cloudflare Tunnel
+
+`NOITE_INGRESS=tunnel` serves the install through a Cloudflare Tunnel instead of ports 80/443: the runner supervises `cloudflared` (shipped in the image), which dials Cloudflare outbound and forwards visitor traffic to the loopback edge at `127.0.0.1:8091`. No inbound ports are required at the origin — unpublish 80/443 and Cloudflare terminates TLS in front.
+
+Set exactly one credential shape (minted in your own Cloudflare account; the runner never provisions tunnels):
+
+- Token mode: `NOITE_TUNNEL_TOKEN_FILE` pointing at a file holding the token. Hostnames attach in the Cloudflare dashboard and land on the loopback edge.
+- Credentials-file mode: `NOITE_TUNNEL_ID` plus `NOITE_TUNNEL_CREDENTIALS_FILE`. The runner writes the ingress file pinning every hostname to the loopback edge.
+
+Point DNS at the tunnel: `CNAME` records for `app`, `api`, `git` and `*` to `<tunnel-id>.cfargotunnel.com`. Full variable list: [Tunnel](/reference/environment-variables#tunnel).

@@ -101,6 +101,21 @@ const downloadSpecs: DownloadSpec[] = [
     versionVar: "RUSTUP_VERSION",
   },
   {
+    // No online probe below: cloudflared publishes no checksum manifest,
+    // so the pin is the release binary's own sha256, taken once at bump
+    // time. Re-verify by re-downloading both arches and comparing.
+    algo: "sha256",
+    archVars: {
+      amd64: "CLOUDFLARED_SHA256_AMD64",
+      arm64: "CLOUDFLARED_SHA256_ARM64",
+    },
+    file: "dockerfile",
+    name: "cloudflared",
+    sumRef: `\${CLOUDFLARED_SHA256}`,
+    url: `https://github.com/cloudflare/cloudflared/releases/download/\${CLOUDFLARED_VERSION}/cloudflared-linux-\${TARGETARCH}`,
+    versionVar: "CLOUDFLARED_VERSION",
+  },
+  {
     algo: "sha512",
     archVars: { arm64: "ESBUILD_SHA512_ARM64", x64: "ESBUILD_SHA512_X64" },
     file: "sidecars",

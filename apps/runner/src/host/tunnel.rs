@@ -355,11 +355,13 @@ impl TunnelConfig {
     }
 }
 
-/// Render the credentials-file-mode ingress: every public hostname goes to
-/// the loopback edge, and the required final catch-all 404s anything
-/// unmatched instead of reaching an internal service. Hostname registration
-/// itself stays the operator's dashboard action — this file only pins where
-/// admitted traffic may go.
+/// Render the credentials-file-mode ingress: the single catch-all rule
+/// forwards every public hostname to the loopback edge. `cloudflared`
+/// rejects anything but exactly one catch-all, and it must be last
+/// (ingress.go `ruleShouldNotBeCatchAllError`), so there is no trailing
+/// `http_status:404` rule after it. Hostname registration itself stays the
+/// operator's dashboard action — this file only pins where admitted traffic
+/// may go.
 ///
 /// Token mode needs no file (hostnames attach in the operator's dashboard
 /// and land on the same loopback edge); Caddy's Host allowlist plus runner
@@ -369,19 +371,19 @@ pub fn ingress_yaml(edge_url: &str) -> String {
         "# Managed by the noite runner (NOITE_INGRESS=tunnel). Do not edit:\n\
          # every hostname below forwards to the loopback edge only.\n\
          ingress:\n\
-         - service: {edge_url}\n\
-         - service: http_status:404\n"
+         - service: {edge_url}\n"
     )
 }
 
 /// Write the generated ingress file for credentials-file mode. Returns the
-/// file path for `--config`.
+/// file path for `--config`. The upstream is canonicalized through
+/// [`parse_edge_bind`], so the file always carries the same loopback URL the
+/// Caddy edge listener binds — a value Caddy would not bind fails here
+/// instead of writing an ingress that forwards into the void.
 pub async fn write_ingress_file(dir: &Path, edge_upstream: &str) -> anyhow::Result<PathBuf> {
-    let edge_url = if edge_upstream.contains("://") {
-        edge_upstream.to_string()
-    } else {
-        format!("http://{edge_upstream}")
-    };
+    let edge_url = parse_edge_bind(Some(edge_upstream))
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .url();
     tokio::fs::create_dir_all(dir).await?;
     let path = dir.join("noite-tunnel.yaml");
     let body = ingress_yaml(&edge_url);
@@ -413,9 +415,6 @@ fn read_token_file(path: &Path) -> anyhow::Result<String> {
 /// after a crash never re-read secrets and never fail halfway.
 struct SpawnPlan {
     bin: String,
-    /// URL form of the canonical edge bind: the address `cloudflared`
-    /// forwards to, identical to the Caddy listener by construction.
-    edge_url: String,
     metrics_bind: Option<String>,
     credentials: TunnelCredentials,
     ingress_path: Option<PathBuf>,
@@ -436,9 +435,6 @@ fn plan(cfg: &TunnelConfig, ingress_path: Option<&Path>) -> anyhow::Result<Spawn
     }
     Ok(SpawnPlan {
         bin: cfg.cloudflared_bin.clone(),
-        edge_url: parse_edge_bind(Some(&cfg.edge_upstream))
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .url(),
         metrics_bind: cfg.metrics_bind.clone(),
         credentials: cfg.credentials.clone(),
         ingress_path: ingress_path.map(Path::to_path_buf),
@@ -487,10 +483,11 @@ fn command_of(plan: &SpawnPlan) -> tokio::process::Command {
     }
     // The child inherits no management sockets: it only dials Cloudflare
     // outbound and forwards to the loopback edge. stdio stays inherited so
-    // its log lines reach the container log like Caddy's. The edge address
-    // is the canonical bind Caddy renders, not the default constant, so a
-    // custom `NOITE_TUNNEL_EDGE_UPSTREAM` reaches the child too.
-    cmd.env("TUNNEL_EDGE", &plan.edge_url);
+    // its log lines reach the container log like Caddy's. The forward target
+    // comes only from the ingress file (credentials-file mode) or the remote
+    // config (token mode): `TUNNEL_EDGE` is cloudflared's hidden `--edge`
+    // flag (the address of Cloudflare's own tunnel server), never the
+    // forward target, so it must not be set here.
     cmd
 }
 
@@ -858,7 +855,24 @@ mod tests {
             body.contains(&parse_edge_bind(None).unwrap().url()),
             "{body}"
         );
-        assert!(body.contains("http_status:404"), "{body}");
+        // Exactly one catch-all rule: `cloudflared` rejects a second
+        // catch-all after the first (ingress.go
+        // `ruleShouldNotBeCatchAllError`), so there is no trailing
+        // `http_status:404` rule.
+        let rules: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("- service:"))
+            .collect();
+        assert_eq!(
+            rules,
+            [format!(
+                "- service: {}",
+                parse_edge_bind(None).unwrap().url()
+            )],
+            "{body}"
+        );
+        assert!(!body.contains("http_status"), "{body}");
         for forbidden in [
             "2019",
             "8080",
@@ -876,6 +890,93 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&path).unwrap().modified().unwrap(),
             before
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn child_env_never_sets_tunnel_edge() {
+        let _g = LOCK.lock().unwrap();
+        // `TUNNEL_EDGE` is cloudflared's hidden `--edge` flag (the address
+        // of Cloudflare's own tunnel server), not the forward target: a
+        // child that inherits it dials the loopback edge instead of
+        // Cloudflare. Both credential shapes must leave it unset; the
+        // forward target comes only from the ingress file / remote config.
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-noedge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = token_file(&dir, "tok");
+        let token_cfg = TunnelConfig::from_map(&env(&[
+            ("NOITE_INGRESS", "tunnel"),
+            ("NOITE_TUNNEL_TOKEN_FILE", token.to_str().unwrap()),
+        ]))
+        .unwrap()
+        .unwrap();
+        let file_cfg = TunnelConfig {
+            edge_upstream: TUNNEL_EDGE_BIND.to_string(),
+            credentials: TunnelCredentials::CredentialsFile {
+                tunnel_id: "11111111-2222-3333-4444-555555555555".to_string(),
+                credentials_file: PathBuf::from("/data/run/11111111.json"),
+            },
+            cloudflared_bin: TUNNEL_BIN_DEFAULT.to_string(),
+            config_dir: dir.clone(),
+            metrics_bind: None,
+            public_api: PublicApiMode::TailscaleOnly,
+        };
+        for cfg in [&token_cfg, &file_cfg] {
+            let ingress = dir.join("noite-tunnel.yaml");
+            let ingress = match cfg.credentials {
+                TunnelCredentials::TokenFile(_) => None,
+                TunnelCredentials::CredentialsFile { .. } => Some(ingress),
+            };
+            let cmd = build_command(cfg, ingress.as_deref()).unwrap();
+            let std_cmd = cmd.as_std();
+            assert!(
+                std_cmd.get_envs().all(|(k, _)| k != "TUNNEL_EDGE"),
+                "TUNNEL_EDGE in child env: {:?}",
+                std_cmd.get_envs().collect::<Vec<_>>()
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cloudflared_accepts_the_generated_ingress() {
+        // Live check against the real `cloudflared`, skipped when no binary
+        // is available (unit CI): the generated file must pass
+        // `ingress validate`, and an arbitrary public hostname must route to
+        // the loopback edge.
+        let bin = std::env::var("NOITE_TUNNEL_BIN").unwrap_or_else(|_| "cloudflared".to_string());
+        if std::process::Command::new(&bin)
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("noite-tunnel-live-{}", std::process::id()));
+        let path = write_ingress_file(&dir, TUNNEL_EDGE_BIND).await.unwrap();
+        let validate = std::process::Command::new(&bin)
+            .args(["tunnel", "--config"])
+            .arg(&path)
+            .args(["ingress", "validate"])
+            .output()
+            .expect("cloudflared ingress validate runs");
+        assert!(
+            validate.status.success(),
+            "ingress validate failed: {}",
+            String::from_utf8_lossy(&validate.stderr)
+        );
+        let rule = std::process::Command::new(&bin)
+            .args(["tunnel", "--config"])
+            .arg(&path)
+            .args(["ingress", "rule", "https://app.noite.now"])
+            .output()
+            .expect("cloudflared ingress rule runs");
+        assert!(rule.status.success(), "ingress rule failed");
+        let stdout = String::from_utf8_lossy(&rule.stdout);
+        assert!(
+            stdout.contains(&parse_edge_bind(None).unwrap().url()),
+            "{stdout}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -68,6 +68,14 @@ ARG NPM_VERSION=12.2.2
 ARG NPM_SHA512=2a09606d9c9a71fee31fe147b8d46a56e0b3422f15848d9aec9f3b231e3716c3d3b99a065a62175c6759b4150e03bf6fc0bf8825112a511573ba903b3ec41370
 ARG PNPM_VERSION=12.18.0
 ARG PNPM_SHA512=9d7882d5dc82147ecfc4e062aa34834e0ad0296710a1837a1115ae012127d36b7109e321ac1598a1dd0a65597681b1e99917e12ed0d749eae91187943363beb3
+# cloudflared: the Cloudflare Tunnel client the runner supervises when
+# `NOITE_INGRESS=tunnel`. Pinned release from
+# github.com/cloudflare/cloudflared releases, per-arch sha256 of the
+# `cloudflared-linux-<arch>` binaries, verified before install below
+# (docker/check-pins.ts owns the rule). The tag carries no `v` prefix.
+ARG CLOUDFLARED_VERSION=2026.12.0
+ARG CLOUDFLARED_SHA256_AMD64=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
+ARG CLOUDFLARED_SHA256_ARM64=113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373
 # docker CLI: Cello drives tenant Sandbox containers through the host's
 # engine (`cello deploy` pulls images, the fence installs its nftables
 # rules), so the image needs the CLI and the compose file mounts the host
@@ -158,6 +166,9 @@ ARG PNPM_SHA512
 ARG CELLO_VERSION
 ARG NOITE_BUILD_VERSION
 ARG DOCKER_VERSION
+ARG CLOUDFLARED_VERSION
+ARG CLOUDFLARED_SHA256_AMD64
+ARG CLOUDFLARED_SHA256_ARM64
 # bun: tenant `bun install` / builds. node: real Node (not bun's shim) for
 # tenant steps that need it, e.g. loading `cloudflare.config.ts` (the `cf`
 # CLI config needs Node's module hooks); only the binary, no npm. jup:
@@ -205,6 +216,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && echo "${PNPM_SHA512}  /tmp/pnpm.tgz" | sha512sum -c - \
   && rm /tmp/npm.tgz /tmp/pnpm.tgz \
   && JUP_HOME=/opt/jup-bundled jup cache install -g --cache-only "npm@${NPM_VERSION}" "pnpm@${PNPM_VERSION}" \
+  && case "${TARGETARCH}" in \
+       amd64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_AMD64}" ;; \
+       arm64) CLOUDFLARED_SHA256="${CLOUDFLARED_SHA256_ARM64}" ;; \
+       *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+     esac \
+  && curl -fsSL -o /tmp/cloudflared "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
+  && echo "${CLOUDFLARED_SHA256}  /tmp/cloudflared" | sha256sum -c - \
+  && install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared \
+  && rm /tmp/cloudflared \
+  && cloudflared --version \
   && chmod -R a+rX /opt/jup-bundled
 # The bundled-manager guarantee, checked at build time: a fresh JUP_HOME
 # seeded the way the runner seeds each app, with every network path dead,

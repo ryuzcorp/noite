@@ -44,6 +44,19 @@ services:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
       BASE_DOMAIN: ${BASE_DOMAIN:-noite.localhost}
       NOITE_DASHBOARD_ORIGINS: ${NOITE_DASHBOARD_ORIGINS:-}
+      # Cloudflare Tunnel ingress (NOITE_INGRESS=tunnel): the runner spawns
+      # `cloudflared` itself, so every tunnel knob passes through the same
+      # way. Credentials are files (a token file, or a tunnel id plus its
+      # credentials file), never inline secrets.
+      NOITE_INGRESS: ${NOITE_INGRESS:-}
+      NOITE_TUNNEL_TOKEN_FILE: ${NOITE_TUNNEL_TOKEN_FILE:-}
+      NOITE_TUNNEL_ID: ${NOITE_TUNNEL_ID:-}
+      NOITE_TUNNEL_CREDENTIALS_FILE: ${NOITE_TUNNEL_CREDENTIALS_FILE:-}
+      NOITE_TUNNEL_BIN: ${NOITE_TUNNEL_BIN:-}
+      NOITE_TUNNEL_CONFIG_DIR: ${NOITE_TUNNEL_CONFIG_DIR:-}
+      NOITE_TUNNEL_METRICS: ${NOITE_TUNNEL_METRICS:-}
+      NOITE_TUNNEL_EDGE_UPSTREAM: ${NOITE_TUNNEL_EDGE_UPSTREAM:-}
+      NOITE_TUNNEL_PUBLIC_API: ${NOITE_TUNNEL_PUBLIC_API:-}
       # Unset = on except a `localhost` base; `off` behind a terminating proxy.
       CADDY_AUTO_HTTPS: ${CADDY_AUTO_HTTPS:-}
       HTTP_PORT: ${HTTP_PORT:-9080}

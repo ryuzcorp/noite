@@ -38,6 +38,22 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `RUST_LOG` | `noite_runner=info,tower_http=info` | Runner log filter | runner-owned |
 | `CELLO_ADVERTISE` | `RAILWAY_PRIVATE_DOMAIN`, else the container hostname | Address other control nodes dial during an overlapping redeploy (`:8091`); must be reachable from a peer | runner-owned |
 
+## Tunnel
+
+| Var | Default | Effect | Owner |
+| --- | --- | --- | --- |
+| `NOITE_INGRESS` | unset = direct | `tunnel` serves the install through a Cloudflare Tunnel instead of ports 80/443; anything else unrecognised refuses the boot | runner-owned |
+| `NOITE_TUNNEL_TOKEN_FILE` | _(empty)_ | Path to a file holding a tunnel token (token mode). Exclusive with `NOITE_TUNNEL_ID` + `NOITE_TUNNEL_CREDENTIALS_FILE` | runner-owned |
+| `NOITE_TUNNEL_ID` | _(empty)_ | Tunnel id (credentials-file mode; needs `NOITE_TUNNEL_CREDENTIALS_FILE`) | runner-owned |
+| `NOITE_TUNNEL_CREDENTIALS_FILE` | _(empty)_ | Path to the tunnel credentials file minted with `cloudflared tunnel create` | runner-owned |
+| `NOITE_TUNNEL_BIN` | `cloudflared` | Tunnel client binary (the image ships it at `/usr/local/bin/cloudflared`) | runner-owned |
+| `NOITE_TUNNEL_CONFIG_DIR` | `/data/run/cloudflared` | Where the runner writes the generated ingress file | runner-owned |
+| `NOITE_TUNNEL_METRICS` | _(empty)_ | Loopback `ip:port` for `cloudflared --metrics`; unset = off | runner-owned |
+| `NOITE_TUNNEL_EDGE_UPSTREAM` | `127.0.0.1:8091` | Loopback edge the tunnel forwards to (and Caddy binds); must stay loopback | runner-owned (Caddy) |
+| `NOITE_TUNNEL_PUBLIC_API` | `tailscale-only` | How much runner API the public tunnel may carry; unknown values refuse the boot | runner-owned |
+
+Enabled-but-uncredentialed refuses the boot. The forward target comes only from the generated ingress file (credentials-file mode) or the tunnel's remote config (token mode). See [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel).
+
 ## Auth
 
 | Var | Default | Effect | Owner |
