@@ -96,8 +96,7 @@ pub fn runner_inherited() -> Vec<(String, String)> {
 
 /// Base every fleet needs: `PATH`, a writable `HOME`, `TMPDIR`, and the
 /// [`INHERITED`] values. Tenant fleets pass their state dir as `HOME`
-/// (owned by the fleet uid); the control fleet passes `/root`, its
-/// effective value today.
+/// (owned by the fleet uid).
 pub fn base_env(home: &str, inherited: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = vec![
         ("PATH".to_string(), FLEET_PATH.to_string()),
@@ -217,9 +216,9 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     );
     // In the fleet's own state dir: Cello's default, /tmp/cello/asset-cache,
     // is one directory for every node in the container, created 0700 by
-    // whichever starts first (the control node, as root), so a fleet serving
-    // assets as the fleet uid crash-looped on EACCES, and tenants would share
-    // one cache even when it opened.
+    // whichever starts first, so a fleet serving assets as the fleet uid
+    // crash-looped on EACCES, and tenants would share one cache even when
+    // it opened.
     put(
         "CELLO_ASSET_CACHE_DIR",
         format!("{}/asset-cache", input.state_dir),
@@ -524,10 +523,7 @@ mod tests {
     /// previously kept a tenant-supplied value.
     #[test]
     fn tenant_fleet_env_holds_no_runner_secrets() {
-        let mut cfg = test_cfg(Tenancy::Single);
-        // The knob belonged to the removed control fleet: even when
-        // configured, a tenant fleet must never inherit it.
-        cfg.control_fetch_timeout_s = Some(5);
+        let cfg = test_cfg(Tenancy::Single);
         let tenant_env = vec![
             ("DATABASE_URL".to_string(), "postgres://app/db".to_string()),
             ("PATH".to_string(), "/tenant/bin".to_string()),

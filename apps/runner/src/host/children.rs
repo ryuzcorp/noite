@@ -1,10 +1,9 @@
-//! Long-lived platform children (SPEC, Process tree):
-//! Caddy and the control fleet. The runner owns their whole lifecycle: a
-//! child that exits is restarted with backoff, and shutdown stops it with
-//! SIGTERM (Caddy drains, cello seals its node log) before SIGKILL.
+//! Long-lived platform child (SPEC, Process tree): Caddy. The runner owns
+//! its whole lifecycle: a child that exits is restarted with backoff, and
+//! shutdown stops it with SIGTERM (Caddy drains) before SIGKILL.
 //!
 //! Tenant fleets keep their own supervision (`host::supervisor`, driven by
-//! the reconcile loop); these two are not apps and have no desired state.
+//! the reconcile loop); this child is not an app and has no desired state.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -23,7 +22,7 @@ const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
-/// Where one supervised platform child (Caddy, the control fleet) is. The
+/// Where the supervised platform child (Caddy) is. The
 /// supervision task is the only writer; `pid = 0` used to mean both "between
 /// spawns" and "stopped for good", so a restart's backoff and a shutdown were
 /// indistinguishable.
@@ -146,11 +145,9 @@ impl Supervised {
 
     /// Start with the running pid mirrored into `pid` and, when `capture` is
     /// set, the child's stdout+stderr appended to the shared log buffer under
-    /// that slug (the caller must pipe both). Both exist for the control
-    /// fleet: the metrics ingest samples its CPU like a tenant fleet's, and
-    /// its node log is what an operator reads next to the worker's OTel logs.
-    /// The pid slot is shared (not created here) so the caller can hand it to
-    /// the reconcile loop before this child exists.
+    /// that slug (the caller must pipe both). The pid slot is shared (not
+    /// created here) so the caller can hand it to the reconcile loop before
+    /// this child exists.
     pub fn start_observed<F>(
         name: &'static str,
         pid: Option<Arc<AtomicU32>>,
@@ -164,8 +161,7 @@ impl Supervised {
     }
 
     /// [`start_observed`] plus `on_spawn`, run with the child's pid right
-    /// after a successful spawn (before its pipes are read). The control
-    /// fleet uses it to move itself into its cgroup leaf; a hook must not
+    /// after a successful spawn (before its pipes are read); a hook must not
     /// block, or the child runs without its pipe readers meanwhile.
     pub fn start_observed_with<F, G>(
         name: &'static str,

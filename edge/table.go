@@ -16,7 +16,6 @@ import (
 // the starting page) are stock Caddy directives in the static config,
 // branched on the kind the module publishes as {http.vars.edge_route}.
 const (
-	KindControl  = "control"
 	KindAPI      = "api"
 	KindGit      = "git"
 	KindTenant   = "tenant"
@@ -37,7 +36,7 @@ type Shape uint8
 const (
 	// ShapeDeny answers 404 to every request before any hop or limit.
 	ShapeDeny Shape = iota
-	// ShapeProxy is the control plane, the API and git smart-HTTP: a plain
+	// ShapeProxy is the API and git smart-HTTP: a plain
 	// local reverse proxy with no readiness hold.
 	ShapeProxy
 	// ShapeFleet is a tenant app or custom domain: a fleet upstream that
@@ -57,7 +56,7 @@ const (
 // does not know (a newer runner, or a hand-written table).
 func shapeOf(kind string) (Shape, bool) {
 	switch kind {
-	case KindControl, KindAPI, KindGit:
+	case KindAPI, KindGit:
 		return ShapeProxy, true
 	case KindTenant, KindCustom:
 		return ShapeFleet, true
@@ -79,7 +78,7 @@ func shapeOf(kind string) (Shape, bool) {
 //
 //	stateDiagram-v2
 //	    [*] --> Deny: kind=deny
-//	    [*] --> Proxy: kind=control|api|git
+//	    [*] --> Proxy: kind=api|git
 //	    [*] --> Fleet: kind=tenant|custom
 //	    [*] --> Env: kind=env
 //	    [*] --> Parked: kind=env-parked
@@ -161,7 +160,7 @@ type Table struct {
 }
 
 // validUpstream admits only loopback upstreams: the runner's upstreams
-// are compile-time constants (control/api/fleets on 127.0.0.1).
+// are compile-time constants (api/git/fleets on 127.0.0.1).
 func validUpstream(upstream string) bool {
 	host, port, err := splitHostPort(upstream)
 	if err != nil || host != "127.0.0.1" || port == "" {

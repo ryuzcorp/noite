@@ -41,7 +41,7 @@ use sha2::Sha256;
 use crate::config::{is_localhost_domain, Config};
 use crate::AppState;
 
-use super::edge::{control_url, page};
+use super::edge::{home_url, page};
 
 /// The gate's cookie: host-only on the environment host, so it never travels
 /// to the control UI, to production, or to another environment.
@@ -315,24 +315,19 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
     }
     let admitted = cookie_value(&headers).and_then(|value| verify_cookie(cfg, value));
     if admitted.as_deref() != Some(route.id.as_str()) {
-        let control = control_url(
-            host,
-            &cfg.base_domain,
-            &cfg.control_subdomain,
-            &cfg.tenant_bases(),
-        );
+        let home = home_url(host, &cfg.base_domain, &cfg.tenant_bases());
         // Scheme-relative: the browser keeps the scheme it reached this
         // environment on. Behind a TLS-terminating proxy Caddy only sees http,
         // and an `http://` hop inside the Code mode frame (an https page) is
         // mixed content the browser refuses to navigate to.
-        let control_authority = control
+        let home_authority = home
             .split_once("://")
-            .map_or(control.as_str(), |(_, rest)| rest);
-        // The control UI cannot see the environment row (it is the runner's),
-        // so the app id travels beside the environment id: that is what it
-        // resolves its `view` role with before calling `environments.grant`.
+            .map_or(home.as_str(), |(_, rest)| rest);
+        // The environment row is the runner's, so the app id travels beside
+        // the environment id for the grant check to resolve its `view` role
+        // with before calling `environments.grant`.
         let target = format!(
-            "//{control_authority}/api/env-auth?env={}&app={}&return={}",
+            "//{home_authority}/api/env-auth?env={}&app={}&return={}",
             percent_encode(&route.id),
             percent_encode(&route.app_id),
             percent_encode(&absolute_url(cfg, &headers, host))
@@ -356,12 +351,7 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 &format!("{}.{}", route.app_slug, route.label),
             )
             .await;
-            let control = control_url(
-                host,
-                &cfg.base_domain,
-                &cfg.control_subdomain,
-                &cfg.tenant_bases(),
-            );
+            let home = home_url(host, &cfg.base_domain, &cfg.tenant_bases());
             return page(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Unavailable",
@@ -369,7 +359,7 @@ pub async fn env_gate(State(state): State<AppState>, headers: HeaderMap) -> Resp
                     "The preview <code>{}</code> could not start. Try again in a moment.",
                     crate::host::edge::escape(&route.label)
                 ),
-                &control,
+                &home,
             )
             .into_response();
         }
@@ -434,7 +424,6 @@ mod tests {
     fn cfg() -> Config {
         let mut cfg = config_for_tests();
         cfg.base_domain = "noite.now".into();
-        cfg.control_subdomain = "app".into();
         cfg
     }
 

@@ -64,7 +64,7 @@ pub async fn app_metrics_version(
 }
 
 /// `?environmentId=` — one preview environment's live log; absent is the
-/// app's own fleet (production, or the control fleet).
+/// app's own production fleet.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogsQuery {

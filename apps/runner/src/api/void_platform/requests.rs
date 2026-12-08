@@ -100,7 +100,6 @@ fn parse_request_line(
     line: &str,
     app_slug: &str,
     tenant_bases: &[String],
-    control_subdomain: &str,
     cutoff_ms: i64,
     filter: &StatusFilter,
 ) -> Option<serde_json::Value> {
@@ -113,9 +112,9 @@ fn parse_request_line(
         return None;
     }
     // This app's tenant host, or one of its environment hosts
-    // (`<label>.<slug>.<base>`); anything else belongs to another app (or
-    // the control plane) and is skipped.
-    let ours = match parse_edge_slug(host, tenant_bases, control_subdomain) {
+    // (`<label>.<slug>.<base>`); anything else belongs to another app
+    // and is skipped.
+    let ours = match parse_edge_slug(host, tenant_bases) {
         Some(slug) => slug == app_slug,
         None => match parse_env_host(host, tenant_bases) {
             Some((slug, _)) => slug == app_slug,
@@ -245,7 +244,6 @@ pub async fn requests_handler(
     }
     let text = String::from_utf8_lossy(&bytes);
     let tenant_bases = state.config.tenant_bases();
-    let control_subdomain = state.config.control_subdomain.clone();
     let mut entries = Vec::new();
     // Chronological file, oldest first: skip a leading partial line (the
     // tail cut lands mid-line), then filter in one pass.
@@ -254,14 +252,8 @@ pub async fn requests_handler(
         lines.next();
     }
     for line in lines.take(MAX_SCANNED_LINES) {
-        if let Some(entry) = parse_request_line(
-            line,
-            &app.slug,
-            &tenant_bases,
-            &control_subdomain,
-            cutoff_ms,
-            &filter,
-        ) {
+        if let Some(entry) = parse_request_line(line, &app.slug, &tenant_bases, cutoff_ms, &filter)
+        {
             entries.push(entry);
         }
     }
@@ -315,7 +307,6 @@ mod tests {
             &line("my-app.localhost", 502, 1_800_000_000.0),
             "my-app",
             &bases,
-            "",
             0,
             &StatusFilter {
                 class: Some('5'),
@@ -331,7 +322,6 @@ mod tests {
             &line("other.localhost", 502, 1_800_000_000.0),
             "my-app",
             &bases,
-            "",
             0,
             &no_filter(),
         )
@@ -341,7 +331,6 @@ mod tests {
             &line("my-app.localhost", 200, 1_800_000_000.0),
             "my-app",
             &bases,
-            "",
             0,
             &StatusFilter {
                 class: Some('5'),
@@ -358,7 +347,6 @@ mod tests {
             &line("preview.my-app.localhost", 200, 1_800_000_000.0),
             "my-app",
             &bases,
-            "",
             0,
             &no_filter(),
         )

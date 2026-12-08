@@ -11,26 +11,17 @@ use crate::host::{logs, metrics, supervisor};
 use crate::AppState;
 
 /// One observability target: the app id the metric tables key on and the slug
-/// the in-memory log tail keys on. For a tenant app both come from its `app`
-/// row; for the control fleet there is no row by design, so the reserved key
-/// stands for both (see `host::control::SLUG`). Returning `None` is a 404 —
-/// the routes stay identical for both kinds of source.
+/// the in-memory log tail keys on. Both come from the app's `app` row;
+/// `None` (unknown app id) is a 404.
 pub async fn telemetry_target(
     pool: &sqlx::SqlitePool,
     id: &str,
 ) -> sqlx::Result<Option<(String, String)>> {
-    if id == crate::host::control::SLUG {
-        return Ok(Some((
-            crate::host::control::SLUG.to_string(),
-            crate::host::control::SLUG.to_string(),
-        )));
-    }
     Ok(db::get_app(pool, id).await?.map(|app| (app.id, app.slug)))
 }
 
 /// Resolve one telemetry target or the error to answer with (404 unknown app,
-/// 500 database). Every observability route shares it, so a tenant app and the
-/// control fleet take the same path.
+/// 500 database). Every observability route shares it.
 pub async fn telemetry_target_or_404(
     pool: &sqlx::SqlitePool,
     id: &str,
@@ -47,8 +38,8 @@ pub async fn telemetry_target_or_404(
 /// scoped to one, and the fleet key the in-memory log tail keys on.
 pub struct TelemetryScope {
     pub app_id: String,
-    /// The app's slug (or the reserved control key): names the maps prefix
-    /// and the fleet key together with the environment label.
+    /// The app's slug: names the maps prefix and the fleet key together with
+    /// the environment label.
     pub slug: String,
     pub environment_id: String,
     pub env_label: Option<String>,
@@ -57,8 +48,7 @@ pub struct TelemetryScope {
 
 /// Resolve one scope: absent or empty `environment_id` is production only;
 /// a given one must be this app's, else 404 (environment rings are keyed
-/// `slug.label` and must never answer for another app — or for the control
-/// fleet, which has no environments).
+/// `slug.label` and must never answer for another app).
 pub async fn telemetry_scope(
     pool: &sqlx::SqlitePool,
     id: &str,
@@ -179,9 +169,9 @@ impl LogSource {
     }
 }
 
-/// Resolve the live-log source for one app (or the control fleet) and, when
-/// given, one of its environments. An environment that is not this app's is a
-/// 404: environment rings are keyed `slug.label` and must never answer for
+/// Resolve the live-log source for one app and, when given, one of its
+/// environments. An environment that is not this app's is a 404:
+/// environment rings are keyed `slug.label` and must never answer for
 /// another app.
 pub async fn log_source(
     state: &AppState,

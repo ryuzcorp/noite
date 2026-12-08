@@ -160,7 +160,6 @@ mod tests {
     fn api_origin_ignores_non_loopback_host() {
         let mut cfg = crate::config::config_for_tests();
         cfg.base_domain = "noite.now".into();
-        cfg.control_subdomain = "app".into();
         cfg.auto_https = false;
         cfg.http_port = 9080;
         cfg.https_port = 443;

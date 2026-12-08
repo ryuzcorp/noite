@@ -10,17 +10,14 @@ use super::MetricsState;
 /// Bucket prefix one telemetry source writes under. The key is a fleet key:
 /// a production slug maps to its cello `--bucket` (`fleets/<slug>`), an
 /// environment's `{slug}.{label}` fleet key to its own `--bucket`
-/// (`envs/<slug>/<label>`), and the control fleet's `--bucket` is `control`,
-/// so its traces and logs land at `control/telemetry/...` — the control
-/// prefix, never `fleets/_control`.
+/// (`envs/<slug>/<label>`), so traces and logs land at
+/// `<bucket>/telemetry/...`.
 ///
 /// Slugs are runner-generated (`[a-z0-9-]`, never a dot), so the first dot
 /// splits a fleet key into its environment. Environment telemetry lands at
 /// `envs/<slug>/<label>/telemetry/...` and ingests exactly like production.
 pub(super) fn telemetry_prefix(fleet_key: &str) -> String {
-    if fleet_key == crate::host::control::SLUG {
-        "control".to_string()
-    } else if let Some((slug, label)) = fleet_key.split_once('.') {
+    if let Some((slug, label)) = fleet_key.split_once('.') {
         format!("envs/{slug}/{label}")
     } else {
         format!("fleets/{fleet_key}")
@@ -231,9 +228,7 @@ mod tests {
     #[test]
     fn telemetry_prefix_follows_the_source_bucket() {
         // cello writes `telemetry/` relative to its `--bucket`: tenant fleets
-        // are `fleets/<slug>`, the control node is `control` — never
-        // `fleets/_control`, which no fleet writes and purge/rename own.
-        assert_eq!(telemetry_prefix(crate::host::control::SLUG), "control");
+        // are `fleets/<slug>`.
         assert_eq!(telemetry_prefix("blog"), "fleets/blog");
         // An environment's `{slug}.{label}` fleet key is its own `--bucket`
         // (`envs/<slug>/<label>`), never production's.
@@ -287,7 +282,6 @@ mod tests {
     /// so an environment's rows land on the environment, never on the app.
     #[test]
     fn telemetry_prefix_follows_the_source_bucket_for_every_kind() {
-        assert_eq!(telemetry_prefix(crate::host::control::SLUG), "control");
         assert_eq!(telemetry_prefix("blog"), "fleets/blog");
         assert_eq!(telemetry_prefix("blog.preview"), "envs/blog/preview");
         // The hour walk itself is prefix-agnostic; the reader joins the two

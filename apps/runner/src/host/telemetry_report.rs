@@ -9,17 +9,17 @@
 //!
 //! The decision inputs are pure and testable with no network (`TelemetryPhase`,
 //! `Config::telemetry_lock_reason`, `build_event`, `users_bucket`,
-//! `storage_kind`); the two network legs — the control worker's user count and
-//! PostHog itself — have hard timeouts and never fail anything.
+//! `storage_kind`); the one network leg — PostHog itself — has a hard
+//! timeout and never fails anything.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::SqlitePool;
 
-use crate::config::{Config, CONTROL_UPSTREAM_URL};
+use crate::config::Config;
 use crate::db;
 
 /// PostHog EU capture endpoint (`POST` JSON).
@@ -29,9 +29,8 @@ const POSTHOG_API_KEY: &str = "phc_tK7beVmX5qMx6tsBxVQdWATWMQcPpEV4iSYGu8nrNHyG"
 const EVENT_NAME: &str = "instance_heartbeat";
 /// The image's own RustFS: anything else is an operator-supplied store.
 const BUNDLED_S3_ENDPOINT: &str = "http://rustfs:9000";
-/// Hard bounds on the two network legs.
+/// Hard bound on the PostHog send.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// First attempt ten minutes after boot, then hourly checks.
 const FIRST_ATTEMPT_DELAY: Duration = Duration::from_secs(10 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -63,8 +62,7 @@ pub struct TelemetryProperties {
     pub apps_sleeping: i64,
     pub deploys_24h: i64,
     pub deploys_failed_24h: i64,
-    /// Bucket string (`"1"`, `"2-5"`, `"6-20"`, `"21+"`), never the count;
-    /// `"unknown"` when the control worker could not be reached.
+    /// Bucket string (`"1"`, `"2-5"`, `"6-20"`, `"21+"`), never the count.
     pub users: String,
     pub install_age_days: i64,
     pub uptime_hours: i64,
@@ -108,8 +106,8 @@ pub struct Facts {
     pub apps_sleeping: i64,
     pub deploys_24h: i64,
     pub deploys_failed_24h: i64,
-    /// The control worker's user count; `None` = unreachable (→ `"unknown"`).
-    pub users: Option<i64>,
+    /// Count of enabled principals (operator, CI and agent identities).
+    pub users: i64,
     pub install_age_days: i64,
     pub uptime_hours: i64,
 }
@@ -248,8 +246,7 @@ pub async fn status(
         cfg.telemetry_lock_reason(),
         last.as_deref(),
     );
-    let users = control_users(cfg).await;
-    let facts = gather(pool, cfg, started_at, now, users).await?;
+    let facts = gather(pool, cfg, started_at, now).await?;
     Ok(TelemetryStatus {
         enabled: phase.enabled(),
         setting: phase.setting(),
@@ -298,9 +295,7 @@ pub fn build_event(facts: &Facts) -> TelemetryEvent {
             apps_sleeping: facts.apps_sleeping,
             deploys_24h: facts.deploys_24h,
             deploys_failed_24h: facts.deploys_failed_24h,
-            users: facts
-                .users
-                .map_or_else(|| "unknown".to_string(), |n| users_bucket(n).to_string()),
+            users: users_bucket(facts.users).to_string(),
             install_age_days: facts.install_age_days,
             uptime_hours: facts.uptime_hours,
             geoip_disable: true,
@@ -323,14 +318,13 @@ pub async fn due(pool: &SqlitePool, cfg: &Config, now: DateTime<Utc>) -> sqlx::R
 }
 
 /// Gather the heartbeat facts: SQLite counts, the clocks, and the env/domain
-/// descriptors. `users` is the control worker's count (already fetched, or
-/// `None`); this function itself never touches the network.
+/// descriptors. `users` counts enabled principals; this function never
+/// touches the network.
 pub async fn gather(
     pool: &SqlitePool,
     cfg: &Config,
     started_at: DateTime<Utc>,
     now: DateTime<Utc>,
-    users: Option<i64>,
 ) -> anyhow::Result<Facts> {
     let (install_id, installed_at) = db::ensure_identity(pool).await?;
     let counts = counts(pool, now).await?;
@@ -350,43 +344,10 @@ pub async fn gather(
         apps_sleeping: counts.apps_sleeping,
         deploys_24h: counts.deploys_24h,
         deploys_failed_24h: counts.deploys_failed_24h,
-        users,
+        users: counts.users,
         install_age_days,
         uptime_hours: now.signed_duration_since(started_at).num_hours().max(0),
     })
-}
-
-/// The control worker's `GET /internal/telemetry-facts`: runner-token gated like
-/// `/internal/recovery`, 5 s. Anything but a valid `{"users": n}` — unreachable,
-/// error status, malformed body — is `None`, which the payload reports as
-/// `"unknown"`.
-pub async fn control_users(cfg: &Config) -> Option<i64> {
-    let client = reqwest::Client::builder()
-        .timeout(CONTROL_TIMEOUT)
-        .build()
-        .ok()?;
-    let response = client
-        .get(format!("{CONTROL_UPSTREAM_URL}/internal/telemetry-facts"))
-        .bearer_auth(&cfg.runner_token)
-        .send()
-        .await
-        .map_err(|e| tracing::debug!(error = %e, "telemetry: control user count unreachable"))
-        .ok()?;
-    if !response.status().is_success() {
-        tracing::debug!(status = %response.status(), "telemetry: control user count refused");
-        return None;
-    }
-    #[derive(Deserialize)]
-    struct Users {
-        users: i64,
-    }
-    match response.json::<Users>().await {
-        Ok(users) => Some(users.users),
-        Err(e) => {
-            tracing::debug!(error = %e, "telemetry: control user count unreadable");
-            None
-        }
-    }
 }
 
 /// POST the event to PostHog. Failure is the caller's to log and retry; the
@@ -422,21 +383,18 @@ pub async fn run_scheduler(pool: SqlitePool, cfg: Arc<Config>, started_at: DateT
     loop {
         let now = Utc::now();
         match due(&pool, &cfg, now).await {
-            Ok(true) => {
-                let users = control_users(&cfg).await;
-                match gather(&pool, &cfg, started_at, now, users).await {
-                    Ok(facts) => {
-                        let event = build_event(&facts);
-                        match send(&client, &event).await {
-                            Ok(()) => record_sent(&pool, now).await,
-                            Err(e) => {
-                                tracing::debug!(error = %e, "instance heartbeat send failed; retrying next tick")
-                            }
+            Ok(true) => match gather(&pool, &cfg, started_at, now).await {
+                Ok(facts) => {
+                    let event = build_event(&facts);
+                    match send(&client, &event).await {
+                        Ok(()) => record_sent(&pool, now).await,
+                        Err(e) => {
+                            tracing::debug!(error = %e, "instance heartbeat send failed; retrying next tick")
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, "instance heartbeat: facts"),
                 }
-            }
+                Err(e) => tracing::warn!(error = %e, "instance heartbeat: facts"),
+            },
             Ok(false) => {}
             Err(e) => tracing::warn!(error = %e, "instance heartbeat: state"),
         }
@@ -459,10 +417,12 @@ struct Counts {
     apps_sleeping: i64,
     deploys_24h: i64,
     deploys_failed_24h: i64,
+    users: i64,
 }
 
 /// Counts in one round trip. "Awake" is `asleep_since IS NULL`; "asleep" is the
-/// parked flag on an app its owner has not stopped.
+/// parked flag on an app its owner has not stopped. `users` counts enabled
+/// principals (a disabled identity signs in no more).
 async fn counts(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Counts> {
     let cutoff = (now - chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query_as::<_, Counts>(
@@ -472,7 +432,8 @@ async fn counts(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Counts> {
              (SELECT COUNT(*) FROM app WHERE asleep_since IS NOT NULL AND desired_state <> 'stopped') AS apps_sleeping,
              (SELECT COUNT(*) FROM deploy WHERE created_at >= ?) AS deploys_24h,
              (SELECT COUNT(*) FROM deploy WHERE created_at >= ?
-                AND status IN ('failed', 'cancelled', 'stalled')) AS deploys_failed_24h"#,
+                AND status IN ('failed', 'cancelled', 'stalled')) AS deploys_failed_24h,
+             (SELECT COUNT(*) FROM principal WHERE disabled_at IS NULL) AS users"#,
     )
     .bind(&cutoff)
     .bind(&cutoff)
@@ -498,7 +459,7 @@ mod tests {
             apps_sleeping: 1,
             deploys_24h: 5,
             deploys_failed_24h: 1,
-            users: Some(7),
+            users: 7,
             install_age_days: 4,
             uptime_hours: 10,
         }
@@ -605,15 +566,6 @@ mod tests {
         });
         assert_eq!(value, expected);
         println!("{}", serde_json::to_string_pretty(&value).expect("pretty"));
-    }
-
-    /// An unreachable control worker must not turn into a count.
-    #[test]
-    fn unreachable_control_reports_unknown_users() {
-        let mut f = facts();
-        f.users = None;
-        let event = build_event(&f);
-        assert_eq!(event.properties.users, "unknown");
     }
 
     #[test]
@@ -735,9 +687,7 @@ mod tests {
                 .expect("now")
                 .with_timezone(&Utc);
             let started = now - chrono::Duration::hours(30);
-            let gathered = gather(&pool, &cfg, started, now, None)
-                .await
-                .expect("gather");
+            let gathered = gather(&pool, &cfg, started, now).await.expect("gather");
 
             assert_eq!(gathered.apps, 2);
             assert_eq!(gathered.apps_running, 1);
@@ -747,7 +697,7 @@ mod tests {
             assert_eq!(gathered.storage, "external");
             assert_eq!(gathered.tenancy, "single");
             assert_eq!(gathered.uptime_hours, 30);
-            assert_eq!(gathered.users, None);
+            assert_eq!(gathered.users, 0);
             assert!(!gathered.install_id.is_empty(), "identity bootstrapped");
 
             let text = serde_json::to_string(&build_event(&gathered)).expect("serialize");
@@ -762,7 +712,10 @@ mod tests {
             ] {
                 assert!(!text.contains(leak), "payload leaked {leak:?}: {text}");
             }
-            assert!(text.contains("\"unknown\""), "users unknown: {text}");
+            assert!(
+                text.contains("\"users\":\"1\""),
+                "zero principals bucket to 1: {text}"
+            );
 
             pool.close().await;
         });

@@ -13,7 +13,6 @@ services:
       NOITE_S3_BUCKET: ${E2E_BUCKET:-noite-e2e}
       # The e2e lane never reports (SPEC, telemetry).
       NOITE_TELEMETRY: "0"
-      BETTER_AUTH_URL: ${E2E_BASE_URL:-http://noite.localhost:8090}
       GIT_PUBLIC_BASE: ${E2E_GIT_BASE:-http://localhost:8080/v1/git}
       S3_PUBLIC_ENDPOINT: http://localhost:${RUSTFS_API_PORT:-19000}
       # No proxy in front of the lane: every request shares one client key.
@@ -28,8 +27,3 @@ services:
       # source-tree each hold up to 6), far above the default quota of 10.
       # Lane-only: the bucket, volumes and apps are wiped on every reset.
       RUNNER_MAX_APPS_PER_USER: "32"
-      # Lane-only: the control fleet's outbound fetch budget is the head
-      # bound, never a live body (Cello's 120 s default would hide a
-      # total-deadline regression in the control-plane SSE test). 5 s is
-      # still orders of magnitude above every real control-to-runner fetch.
-      RUNNER_CONTROL_FETCH_TIMEOUT_S: "5"

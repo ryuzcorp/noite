@@ -273,27 +273,14 @@ struct Line {
     trace: Option<(String, RequestCtx)>,
 }
 
-/// True when a request's Host belongs to the control UI itself: the
-/// `CONTROL_SUBDOMAIN` on any base domain, or a `CONTROL_EXTRA_HOSTS` entry.
-/// `parse_edge_slug` already refuses these to keep them out of the tenant
-/// space; the access-log tail uses this to attribute the control plane's own
-/// traffic (its polling and SSE) to the reserved control key instead.
+/// A host without port, case or padding: the shape every attribution map is
+/// keyed on.
 fn bare_host(host: &str) -> String {
     host.split_once(':')
         .map(|(h, _)| h)
         .unwrap_or(host)
         .trim()
         .to_lowercase()
-}
-
-fn is_control_host(host: &str, control_hosts: &[String]) -> bool {
-    let bare = bare_host(host);
-    if bare.is_empty() {
-        return false;
-    }
-    control_hosts
-        .iter()
-        .any(|candidate| candidate.trim().to_lowercase() == bare)
 }
 
 /// Whether the line's response came from the fleet's own `reverse_proxy`.
@@ -418,10 +405,9 @@ fn first_header<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
 }
 
 /// A host's fleet: the production fleet for a tenant host, the
-/// environment's fleet for an environment host, the reserved control key
-/// for the control plane's own hosts, the owning app for a verified custom
-/// domain — the same rules the consuming tail uses, so the burst scan
-/// touches exactly the fleets the tail would have counted.
+/// environment's fleet for an environment host, the owning app for a
+/// verified custom domain — the same rules the consuming tail uses, so the
+/// burst scan touches exactly the fleets the tail would have counted.
 fn attribute_host(
     host: &str,
     cfg: &Config,
@@ -429,19 +415,12 @@ fn attribute_host(
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
 ) -> Option<(String, String)> {
-    match parse_edge_slug(host, &cfg.tenant_bases(), &cfg.control_subdomain) {
+    match parse_edge_slug(host, &cfg.tenant_bases()) {
         Some(slug) => Some((slug_id.get(&slug)?.clone(), String::new())),
         None => match parse_env_host(host, &cfg.tenant_bases()) {
             Some((slug, label)) => {
                 let key = format!("{slug}.{label}");
                 Some((slug_id.get(&key)?.clone(), slug_env.get(&key)?.clone()))
-            }
-            // The control UI's own requests — its polling and SSE — are real load
-            // on the control node, so they land on the reserved control key the
-            // metrics ingest also uses. `api.`/`git.` hosts stay out (the runner's
-            // own edge is not a dashboard).
-            None if is_control_host(host, &cfg.control_hosts()) => {
-                Some((crate::host::control::SLUG.to_string(), String::new()))
             }
             // A verified custom domain is the app's own traffic, served by the
             // same edge: without this the counters (and the idle clock that reads
@@ -1315,11 +1294,8 @@ mod tests {
             attribute("example.com"),
             Some(("app-blog".to_string(), String::new()))
         );
-        assert_eq!(
-            attribute("localhost"),
-            Some((crate::host::control::SLUG.to_string(), String::new())),
-            "the control plane's own host resolves to the reserved key"
-        );
+        // No control plane is served: the bare base is no fleet's traffic.
+        assert_eq!(attribute("localhost"), None);
         assert_eq!(attribute("unknown.localhost"), None);
         assert_eq!(attribute("ghost.blog.localhost"), None);
     }

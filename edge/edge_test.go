@@ -1197,12 +1197,12 @@ func TestValidateRefusesImpossibleModes(t *testing.T) {
 		{Kind: "preview", Upstream: up},
 		// Wake and gate are fleet/environment hops; on anything else the
 		// static config would ignore them.
-		{Kind: KindControl, Upstream: up, Asleep: true},
+		{Kind: KindAPI, Upstream: up, Asleep: true},
 		{Kind: KindTenant, Upstream: up, Gated: true},
 		{Kind: KindFallback, Upstream: up, Gated: true},
 		// Only git and the runner's fallback page have a rewrite.
 		{Kind: KindTenant, Upstream: up, Rewrite: "/v1/edge/fallback"},
-		{Kind: KindControl, Upstream: up, Rewrite: "/x"},
+		{Kind: KindAPI, Upstream: up, Rewrite: "/x"},
 		// Deny answers before every hop and limit.
 		{Kind: KindDeny, Asleep: true},
 		{Kind: KindDeny, ClientRPM: 1, ClientZone: "c"},
@@ -1237,7 +1237,7 @@ func TestModeTransitionTable(t *testing.T) {
 		deny, hold, wake, gate bool
 	}{
 		{Route{Kind: KindDeny}, true, false, false, false},
-		{Route{Kind: KindControl, Upstream: up}, false, false, false, false},
+		{Route{Kind: KindAPI, Upstream: up}, false, false, false, false},
 		{Route{Kind: KindGit, Upstream: up}, false, false, false, false},
 		{Route{Kind: KindTenant, Upstream: up}, false, true, false, false},
 		{Route{Kind: KindCustom, Upstream: up}, false, true, false, false},

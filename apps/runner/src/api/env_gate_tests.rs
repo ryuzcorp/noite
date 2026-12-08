@@ -1,7 +1,7 @@
 //! Environment edge tests (`host/edge.rs` + `host/env_gate.rs` against a real
 //! database): the TLS ask gate's allow/deny for environment hosts, the gate's
-//! redirect into the control UI, the token → cookie round trip the control UI
-//! drives, and the `environments.grant` transports.
+//! redirect for unauthenticated visitors, the token → cookie round trip, and
+//! the `environments.grant` transports.
 
 use std::collections::HashMap;
 
@@ -155,13 +155,13 @@ async fn tls_ask_admits_existing_environment_hosts_only() {
 }
 
 #[tokio::test]
-async fn the_gate_hands_off_to_the_control_ui() {
+async fn the_gate_redirects_unauthenticated_visitors() {
     let harness = Harness::new().await;
     let app = harness.seed_app("test").await;
     let env = seed_environment(&harness, &app, "feat-x").await;
     let state = &harness.state;
 
-    // No cookie: the visitor is sent to the control UI with the environment,
+    // No cookie: the visitor is sent to the grant page with the environment,
     // its app and the exact URL they asked for.
     let resp = gate(state, caddy_headers(ENV_HOST, "/dash?tab=1")).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
@@ -218,7 +218,7 @@ async fn the_hand_back_sets_a_host_only_cookie() {
     let state = &harness.state;
     let token = env_gate::mint_grant(&state.config, &env.id, "user-1");
 
-    // The control UI's redirect: token + the path it asked for.
+    // The grant redirect: token + the path it asked for.
     let resp = auth(
         state,
         caddy_headers(ENV_HOST, "/__noite/auth"),
@@ -247,8 +247,8 @@ async fn the_hand_back_sets_a_host_only_cookie() {
     headers.insert("cookie", cookie_header(&value));
     assert_eq!(gate(state, headers).await.status(), StatusCode::OK);
 
-    // Only a rooted same-host path is honoured: anything a control UI could
-    // not have meant lands on `/` instead of off the environment.
+    // Only a rooted same-host path is honoured: anything else lands on `/`
+    // instead of off the environment.
     for hostile in ["//evil.com", "https://evil.com/x", "/\\evil.com"] {
         let resp = auth(
             state,
@@ -432,7 +432,7 @@ async fn flat_preview_hostname_serves_through_gate_and_auth() {
     assert_eq!(tls_ask(state, &flat).await, StatusCode::OK);
     assert_eq!(tls_ask(state, &unknown).await, StatusCode::NOT_FOUND);
 
-    // The gate challenges on the flat host (302 into the control UI), never
+    // The gate challenges on the flat host (302 to the grant page), never
     // 404s — with the flat host as the return URL — and a valid cookie
     // admits the request.
     let resp = gate(state, caddy_headers(&flat, "/dash?tab=1")).await;

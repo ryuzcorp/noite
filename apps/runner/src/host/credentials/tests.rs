@@ -2382,8 +2382,8 @@ async fn a_mint_after_the_app_row_is_gone_leaves_no_live_key() {
 }
 
 /// F2: the boot reconcile marks orphaned `scoped_credential` rows and drops
-/// orphaned `fleet_operator_token` rows (keeping the control fleet's, which
-/// has no app row by design), so the periodic sweep can revoke the store side.
+/// orphaned `fleet_operator_token` rows (keeping the reserved `_control` one,
+/// which has no app row by design), so the periodic sweep can revoke the store side.
 #[tokio::test]
 async fn boot_reconcile_marks_key_and_token_rows_whose_app_is_gone() {
     let pool = memory_db().await;

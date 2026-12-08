@@ -179,7 +179,7 @@ pub async fn clear_env_prefix(cfg: &Config, slug: &str, label: &str) -> anyhow::
 /// the mirror update are already durable when this returns, while a teardown
 /// stops a fleet (a SIGTERM drain), waits out the settle and sweeps an S3
 /// prefix. Awaiting that held `prs.merge`'s `deleteBranch` publish open for
-/// seconds — past the control plane's 5 s runner bound, whose abort then
+/// seconds — past the old control plane's 5 s runner bound, whose abort then
 /// dropped the half-done task (the fleet entry was already gone from the map,
 /// so nothing finished the stop or removed the row).
 pub async fn on_refs_deleted(state: &crate::AppState, app: &App, deleted: &[String]) {
@@ -1011,8 +1011,8 @@ mod tests {
 
     /// The wipe must not hold the ref move: `prs.merge`'s `deleteBranch`
     /// publish awaited it, so a preview environment's graceful fleet stop
-    /// (up to 15 s) pushed the merge past the control plane's 5 s runner
-    /// bound and the abort dropped the half-done wipe.
+    /// (up to 15 s) pushed the merge past the old control plane's 5 s
+    /// runner bound and the abort dropped the half-done wipe.
     #[tokio::test]
     async fn ref_teardown_runs_off_the_ref_move() {
         let dir = std::env::temp_dir().join(format!("noite-env-queue-{}", new_id()));

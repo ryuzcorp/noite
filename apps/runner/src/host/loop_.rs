@@ -39,9 +39,6 @@ pub async fn run_forever(
     pool: SqlitePool,
     cfg: Config,
     procs: ProcMap,
-    // Pid of the running control node (0 when none): the metrics ingest
-    // samples its CPU and treats it as a live telemetry source.
-    control_pid: Arc<std::sync::atomic::AtomicU32>,
     logs: LogState,
     deploying: Deploying,
     // The process's per-slug publish guard: the purge resume pass takes a
@@ -307,7 +304,6 @@ pub async fn run_forever(
             &pool,
             &cfg,
             &procs,
-            control_pid.load(Ordering::Relaxed),
             &logs,
             &deploying,
             &mut metrics,
@@ -329,7 +325,6 @@ async fn reconcile_once(
     pool: &SqlitePool,
     cfg: &Config,
     procs: &ProcMap,
-    control_pid: u32,
     logs: &LogState,
     deploying: &Deploying,
     metrics: &mut MetricsState,
@@ -630,7 +625,7 @@ async fn reconcile_once(
     // of its way: spans stay in the bucket and the next tick after the build
     // catches up. The deploy loop itself never waits on the build.
     if deploy::snapshot_claimed(deploying).await.is_empty() {
-        metrics::tick(pool, cfg, procs, control_pid, metrics, log_tx).await?;
+        metrics::tick(pool, cfg, procs, metrics, log_tx).await?;
     } else {
         tracing::debug!("build in flight; skipping the telemetry tick");
     }
@@ -1484,7 +1479,6 @@ mod tests {
                     &pool,
                     &cfg,
                     &procs,
-                    0,
                     &crate::host::logs::new_state(),
                     &deploying,
                     &mut metrics,
@@ -1628,7 +1622,6 @@ mod tests {
                     &pool,
                     &cfg,
                     &procs,
-                    0,
                     &crate::host::logs::new_state(),
                     &deploying,
                     &mut metrics,

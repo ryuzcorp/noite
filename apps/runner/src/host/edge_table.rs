@@ -994,25 +994,22 @@ mod tests {
         }
     }
 
-    /// A tenant slug that spells a custom `CONTROL_SUBDOMAIN` now takes the
-    /// host: Farol serves no local control UI, so the platform reserves no
+    /// A tenant slug that spells a retired control label takes the host:
+    /// Farol serves no local control UI, so the platform reserves no
     /// control route (slug validation derives from the same table).
     #[test]
-    fn tenant_slug_wins_a_retired_control_subdomain() {
-        let mut cfg = config_for_tests();
-        cfg.control_subdomain = "console".into();
+    fn tenant_slug_wins_a_retired_control_label() {
+        let cfg = config_for_tests();
         let app = test_app("console");
         let t = build_table(&cfg, std::slice::from_ref(&app), &[], &[], &[]);
         let route = t.exact.get("console.localhost").expect("tenant route");
         assert_eq!(route.kind, EdgeKind::Tenant);
     }
 
-    /// A `CONTROL_SUBDOMAIN=api` no longer shadows the API route: the
-    /// platform keeps exactly one route per API/Git host.
+    /// The API route stays the API route under every tenant base.
     #[test]
     fn api_subdomain_stays_the_api_route() {
-        let mut cfg = config_for_tests();
-        cfg.control_subdomain = "api".into();
+        let cfg = config_for_tests();
         let t = build_table(&cfg, &[], &[], &[], &[]);
         assert_eq!(t.exact["api.localhost"].kind, EdgeKind::Api);
     }
@@ -1049,8 +1046,7 @@ mod tests {
     /// platform reserves API/Git hosts only.
     #[test]
     fn custom_domain_wins_a_retired_control_hostname() {
-        let mut cfg = config_for_tests();
-        cfg.control_subdomain = "console".into();
+        let cfg = config_for_tests();
         let app = test_app("shop");
         let domain = AppDomain {
             app_id: app.id.clone(),

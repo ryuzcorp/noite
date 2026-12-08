@@ -55,7 +55,7 @@ fn require(role: Option<&str>, need: &str) -> Result<(), ApiError> {
 /// subdomains (tenant sites serve under extra bases too — `tenant_bases` —
 /// so a custom claim there would collide with the tenant site for one
 /// address). An app may never claim one — `Host` dispatch would otherwise
-/// fight the control plane.
+/// fight the platform hosts.
 fn platform_host(cfg: &Config, hostname: &str) -> bool {
     let hostname = normalize_host(hostname);
     let base = normalize_host(&cfg.base_domain);
@@ -474,7 +474,6 @@ mod tests {
     fn platform_host_normalizes_the_configured_base_and_extras() {
         let mut cfg = crate::config::config_for_tests();
         cfg.base_domain = "example.com.".into();
-        cfg.control_subdomain = "Console.".into();
         cfg.control_extra_hosts = vec!["Panel.Example.COM.".into()];
         for host in [
             "example.com",
@@ -488,7 +487,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extra_control_hosts_and_their_subdomains_are_platform() {
+    async fn extra_hosts_and_their_subdomains_are_platform() {
         let (state, _fake, _guard) = test_state(Tenancy::Multi, &["noite.local"]).await;
         let app = seed_app(&state, "extra").await;
         for host in ["noite.local", "myapp.noite.local", "deep.myapp.noite.local"] {

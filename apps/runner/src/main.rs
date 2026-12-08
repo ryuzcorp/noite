@@ -625,11 +625,6 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => tracing::warn!(error = %e, "compaction restore"),
     }
     let ready = Arc::new(AtomicBool::new(false));
-    // REMAINDER (Farol): no control fleet is supervised, so the loop's
-    // control-pid slot stays zero and the metrics ingest treats the
-    // reserved `_control` key as absent. The parameter itself belongs to
-    // the reconcile/metrics slice.
-    let control_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
     // Push-driven tips (T2.2): the Git adapter notifies, the loop drains.
     let (tip_tx, tip_rx) = host::tips::channel();
     // Ingest "new logs" signal for the log stream (spec T3.3).
@@ -770,7 +765,6 @@ async fn main() -> anyhow::Result<()> {
         pool.clone(),
         cfg_loop,
         procs.clone(),
-        control_pid.clone(),
         logs.clone(),
         deploying.clone(),
         state.wal.sync().clone(),

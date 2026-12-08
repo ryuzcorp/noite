@@ -34,7 +34,6 @@ pub async fn tick(
     pool: &SqlitePool,
     cfg: &Config,
     procs: &ProcMap,
-    control_pid: u32,
     state: &mut MetricsState,
     log_tx: &tokio::sync::watch::Sender<u64>,
 ) -> anyhow::Result<()> {
@@ -69,21 +68,18 @@ pub async fn tick(
     // the supervisor (ensure_fleet marks Running, stop marks Stopped), and a
     // stopped environment's fleet drains the same tail through its own key.
     // The procs map confirms the process is actually there — a parked or
-    // crash-held fleet is still a key in it, so ask for the live ones. The
-    // control node is not in that map either, so its pid slot answers the
-    // same question.
+    // crash-held fleet is still a key in it, so ask for the live ones.
     let live_slugs: HashSet<String> = crate::host::supervisor::live_keys(procs)
         .await
         .into_iter()
         .collect();
 
-    let cpu = sample_cpu_step(procs, control_pid, state, &keys.ids, &keys.envs);
+    let cpu = sample_cpu_step(procs, state, &keys.ids, &keys.envs);
     // The tail runs before the ingest so a line already on disk joins its
     // span in the same tick; a line that lands later backfills the stored
     // occurrence when the next tail sees it (host/errors.rs `RequestIndex`).
     accesslog_step(pool, cfg, &keys.ids, &keys.envs, &domain_id, state).await;
-    let (mut touched, new_logs) =
-        ingest_step(pool, cfg, state, &keys, &live_slugs, control_pid).await;
+    let (mut touched, new_logs) = ingest_step(pool, cfg, state, &keys, &live_slugs).await;
     compact_step(pool, cfg, state, &keys.ids).await;
     persist_step(pool, &mut touched, new_logs, log_tx).await?;
     hourly_step(pool, &keys, &cpu).await;
@@ -91,22 +87,13 @@ pub async fn tick(
     Ok(())
 }
 
-/// The fleets that have telemetry: deployed apps plus the control plane, plus
-/// every deployed preview environment under its own `{slug}.{label}` fleet
-/// key. The second map carries each fleet's environment id (`''` for
-/// production and the control fleet).
+/// The fleets that have telemetry: deployed apps plus every deployed preview
+/// environment under its own `{slug}.{label}` fleet key. The second map
+/// carries each fleet's environment id (`''` for production).
 ///
 /// Only deployed fleets have telemetry and a running Cello — never-deployed
-/// apps are excluded so we don't sample CPU for every
-/// created-but-empty slug every cycle. The control fleet is a telemetry
-/// source with no `app` row, on purpose: nothing that iterates apps
-/// (reconcile, Caddy, sleep, purge, list_apps) may see the control plane, yet
-/// its traces, logs and errors belong on the same dashboards. Its rows key on
-/// the reserved slug (`host::control::SLUG`) and its Parquet lives under
-/// `control/telemetry/...` (see `plan::telemetry_prefix`). Always present:
-/// the access-log attribution and the error index read the same map, and a
-/// dev image without a control Cello simply has nothing to ingest
-/// (`ingest_after` sees it as not live).
+/// apps are excluded so we don't sample CPU for every created-but-empty slug
+/// every cycle.
 fn telemetry_fleets(
     apps: &[App],
     envs: &[Environment],
@@ -116,10 +103,6 @@ fn telemetry_fleets(
         .filter(|a| a.status == AppStatus::Running || a.last_deploy_sha.is_some())
         .map(|a: &App| (a.slug.clone(), a.id.clone()))
         .collect();
-    slug_id.insert(
-        crate::host::control::SLUG.to_string(),
-        crate::host::control::SLUG.to_string(),
-    );
     let mut slug_env: HashMap<String, String> = HashMap::new();
     for env in envs
         .iter()
@@ -162,16 +145,15 @@ async fn custom_domains(
 /// and replaced, so the two never share a writer.
 fn sample_cpu_step(
     procs: &ProcMap,
-    control_pid: u32,
     state: &mut MetricsState,
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
 ) -> HashMap<(String, String, String), i64> {
-    // (id, environment_id, bucket) -> ms. The control fleet and production
-    // carry `''`; an environment fleet its own id.
+    // (id, environment_id, bucket) -> ms. Production carries `''`; an
+    // environment fleet its own id.
     let mut cpu: HashMap<(String, String, String), i64> = HashMap::new();
     let cpu_bucket = minute_bucket_now();
-    let now_cpu = sample_cpu(procs, control_pid);
+    let now_cpu = sample_cpu(procs);
     for (slug, (ut, st)) in &now_cpu {
         let Some(id) = slug_id.get(slug) else {
             continue;
@@ -204,7 +186,6 @@ async fn ingest_step(
     state: &mut MetricsState,
     keys: &FleetKeys,
     live_slugs: &HashSet<String>,
-    control_pid: u32,
 ) -> (HashSet<(String, String)>, bool) {
     state.tick += 1;
     let lag = agg_lag_us(cfg);
@@ -259,13 +240,7 @@ async fn ingest_step(
         Some(s) => s == slug,
         None => replay.is_some(),
     };
-    let live = |slug: &str| {
-        if slug == crate::host::control::SLUG {
-            control_pid != 0
-        } else {
-            live_slugs.contains(slug)
-        }
-    };
+    let live = |slug: &str| live_slugs.contains(slug);
     // One chunk per fleet per iteration, oldest first; caught-up fleets
     // still get the partial current hour once. Stopped fleets are drained
     // through the last complete hour (`ingest_after`). A chunk's watermark
@@ -557,13 +532,9 @@ mod tests {
         )
         .await
         .expect("seed app");
-        // Never-deployed: only the control fleet has telemetry.
+        // Never-deployed: no fleet has telemetry.
         let (ids, envs) = telemetry_fleets(&db::list_apps(&pool).await.expect("apps"), &[]);
-        assert_eq!(ids.len(), 1);
-        assert_eq!(
-            ids.get(crate::host::control::SLUG),
-            Some(&crate::host::control::SLUG.to_string())
-        );
+        assert!(ids.is_empty());
         assert!(envs.is_empty());
         // Deploy the app and one environment; a second environment stays
         // never-deployed.

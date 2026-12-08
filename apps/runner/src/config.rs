@@ -25,7 +25,7 @@ fn parse_host_list(raw: &str) -> Vec<String> {
 /// A hostname in the one shape the edge matches: no surrounding whitespace,
 /// no trailing dot, lowercase. The Go table normalizes `Host` headers this
 /// way, so every configured host and every comparison must agree — a dotted
-/// or uppercase `BASE_DOMAIN`/`CONTROL_*` value would otherwise leave keys
+/// or uppercase `BASE_DOMAIN`/`CONTROL_EXTRA_HOSTS` value would otherwise leave keys
 /// the edge can never match (and a tenant could take the reachable form).
 pub(crate) fn normalize_host(raw: &str) -> String {
     raw.trim().trim_matches('.').to_lowercase()
@@ -251,16 +251,6 @@ fn fleet_local_cache_default_mb(total_bytes: Option<u64>) -> u64 {
     (total / 16 / (1024 * 1024)).clamp(64, 512)
 }
 
-/// The control fleet's derived cap: a quarter of the detected memory, clamped
-/// 256..1024 MiB (512 when unreadable). It stays the largest fixed resident,
-/// so a quarter is the most the rest of the box can give it.
-fn control_memory_default_mb(total_bytes: Option<u64>) -> u64 {
-    let Some(total) = total_bytes else {
-        return 512;
-    };
-    (total / 4 / (1024 * 1024)).clamp(256, 1024)
-}
-
 /// The container-wide Cello shed threshold for installs whose fleets share
 /// one cgroup: 75% of the detected memory, clamped 256..8192 MiB, 0 (Cello's
 /// own default) when memory is unreadable. Leaving the last quarter for the
@@ -352,40 +342,6 @@ where
         Err(_) => {
             problems.push(format!("{key} must be {expected}, got {:?}", raw.trim()));
             default
-        }
-    }
-}
-
-/// The longest outbound fetch budget the runner will forward to the control
-/// fleet. Cello refuses anything past a day (`env_vars::MAX_TIMEOUT_SECONDS`),
-/// and a larger value would not bound anything anyway, so the runner refuses
-/// it at boot instead of spawning a control fleet that cannot start.
-pub(crate) const MAX_CONTROL_FETCH_TIMEOUT_S: u64 = 86_400;
-
-/// Strict `Option<u64>` env var for an optional positive bound: unset or
-/// blank means "leave the consumer's own default", anything else must parse
-/// and be between 1 and `max` inclusive. A zero never means "unbounded", and
-/// a value over the ceiling is not a bound at all: the consumers (Cello's
-/// `CELLO_*` knobs) refuse both, so accepting them here would boot the runner
-/// and then crash-loop the child it configures.
-fn env_opt_positive(key: &str, max: u64, problems: &mut Vec<String>) -> Option<u64> {
-    let raw = match env::var(key) {
-        Err(_) => return None,
-        Ok(v) if v.trim().is_empty() => return None,
-        Ok(v) => v,
-    };
-    match raw.trim().parse::<u64>() {
-        Ok(v) if (1..=max).contains(&v) => Some(v),
-        Ok(v) => {
-            problems.push(format!("{key} must be between 1 and {max}, got {v}"));
-            None
-        }
-        Err(_) => {
-            problems.push(format!(
-                "{key} must be between 1 and {max}, got {:?}",
-                raw.trim()
-            ));
-            None
         }
     }
 }
@@ -871,9 +827,6 @@ pub const BUILD_UID_BASE: u32 = 10030;
 /// Apps covered by the build uid range (one uid per app).
 pub const BUILD_UID_RANGE: u32 = 1024;
 
-/// Control UI inside this container: fleet #0 in prod, `vite dev` in dev.
-pub const CONTROL_UPSTREAM: &str = "127.0.0.1:8090";
-pub const CONTROL_UPSTREAM_URL: &str = "http://127.0.0.1:8090";
 /// The runner's own API, as Caddy reaches it for `api.` and `git.`.
 pub const API_UPSTREAM: &str = "127.0.0.1:8080";
 /// The bundled RustFS store's dev credentials (`docker/compose.yaml`,
@@ -1259,12 +1212,10 @@ pub struct Config {
     pub aws_access_key_id: String,
     pub aws_secret_access_key: String,
     pub base_domain: String,
-    /// Control-plane subdomain: empty = bare domain (dev `localhost` — the
-    /// only hostname Bitwarden's matcher accepts without https); prod sets
-    /// `app` so control serves `app.{BASE_DOMAIN}` and the apex stays free.
-    pub control_subdomain: String,
-    /// Extra hostnames serving the control UI (comma-separated
-    /// `CONTROL_EXTRA_HOSTS`) — e.g. Coolify's generated domain.
+    /// Extra DNS bases tenant sites serve under (comma-separated
+    /// `CONTROL_EXTRA_HOSTS`) — e.g. a LAN name or Coolify's generated
+    /// domain. Every DNS entry joins `tenant_bases`; bare IPs never parent
+    /// subdomains, so they stay unroutable for tenants.
     pub control_extra_hosts: Vec<String>,
     pub work_dir: String,
     pub caddyfile_path: String,
@@ -1297,7 +1248,6 @@ pub struct Config {
     /// `off` for behind-proxy deployments (our Caddy still terminates
     /// per-host TLS itself via on-demand certs).
     pub auto_https: bool,
-    pub caddy_control_upstream: String,
     pub caddy_api_upstream: String,
     /// Caddy admin endpoint (the child's 127.0.0.1:2019). The generator
     /// stays; the writer POSTs to /load instead of the shared volume.
@@ -1384,21 +1334,6 @@ pub struct Config {
     /// the detected memory, clamped 64..512; Cello's own default is 2 GiB per
     /// node, which four nodes on a 2 GB box can never hold.
     pub fleet_local_cache_mb: u64,
-    /// Control-fleet memory cap in MiB (`RUNNER_CONTROL_MEMORY_MB`).
-    /// Derived when unset: a quarter of the detected memory, clamped
-    /// 256..1024. Backed by its own cgroup leaf where the install has one
-    /// (fleet #0 used to be the only uncapped resident), else the
-    /// container-wide shed threshold.
-    pub control_memory_mb: u64,
-    /// Control-fleet outbound `fetch()` budget in seconds
-    /// (`RUNNER_CONTROL_FETCH_TIMEOUT_S`, passed to the control fleet as
-    /// `CELLO_FETCH_TIMEOUT_S`; unset leaves Cello's own 120). It bounds the
-    /// connect and the wait for a response head, never a response body: the
-    /// control UI streams every live feed (state, deploys, logs, events,
-    /// errors, metrics) through a Worker fetch to the runner, and a stream
-    /// must outlive this budget while it keeps sending. The e2e lane lowers
-    /// it so a stream that outlives it proves the body is not truncated.
-    pub control_fetch_timeout_s: Option<u64>,
     /// Container-wide Cello shed threshold in MiB for fleets without their
     /// own cgroup leaf, applied as `CELLO_MAX_RSS_MB` when the operator has
     /// not set `RUNNER_FLEET_MAX_RSS_MB`: 75% of the detected memory, clamped
@@ -1491,10 +1426,6 @@ pub struct Config {
     /// Tenant fleet uid (10020). None = current user (dev only, single-tenant).
     pub fleet_uid: Option<u32>,
     pub fleet_gid: Option<u32>,
-    /// Baked control bundle (fleet #0 source; absent in the dev image).
-    pub control_bundle_dir: String,
-    /// Better-auth origin for boot validation (host must be served).
-    pub better_auth_url: String,
     /// Cloudflare Tunnel ingress (`NOITE_INGRESS=tunnel`): `cloudflared`
     /// reaches the loopback edge from 127/8 or ::1 carrying Cloudflare's
     /// `CF-Connecting-IP`. The Caddy render trusts that hop and reads the
@@ -1624,13 +1555,11 @@ impl Config {
             &mut env_problems,
         );
         // The same detection sizes the resident set: one budget for the
-        // per-fleet caches, the control fleet's cap and the shared-cgroup
-        // shed threshold, and the core count for how many fleets and builds
-        // may start at once.
+        // per-fleet caches and the shared-cgroup shed threshold, and the
+        // core count for how many fleets and builds may start at once.
         let total_memory = crate::host::memory::total_bytes();
         let cores = crate::host::memory::cores();
         let fleet_local_cache_default = fleet_local_cache_default_mb(total_memory);
-        let control_memory_default = control_memory_default_mb(total_memory);
         let container_shed_default = container_shed_default_mb(total_memory);
         let fleet_spawn_batch_default = fleet_spawn_batch_default(cores);
         let build_concurrency_default = build_concurrency_default(cores);
@@ -1735,7 +1664,6 @@ impl Config {
                 .or_else(|_| env::var("RUSTFS_SECRET_KEY"))
                 .unwrap_or_else(|_| DEV_S3_SECRET_KEY.into()),
             base_domain: base_domain.clone(),
-            control_subdomain: normalize_host(&env::var("CONTROL_SUBDOMAIN").unwrap_or_default()),
             control_extra_hosts: env::var("CONTROL_EXTRA_HOSTS")
                 .map(|v| {
                     parse_host_list(&v)
@@ -1777,7 +1705,6 @@ impl Config {
             http_port,
             https_port,
             auto_https,
-            caddy_control_upstream: CONTROL_UPSTREAM.into(),
             caddy_api_upstream: API_UPSTREAM.into(),
             caddy_admin_url: env::var("CADDY_ADMIN_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:2019".into()),
@@ -1859,17 +1786,6 @@ impl Config {
                 "RUNNER_FLEET_LOCAL_CACHE_MB",
                 fleet_local_cache_default,
                 "an integer",
-                &mut env_problems,
-            ),
-            control_memory_mb: env_num(
-                "RUNNER_CONTROL_MEMORY_MB",
-                control_memory_default,
-                "an integer",
-                &mut env_problems,
-            ),
-            control_fetch_timeout_s: env_opt_positive(
-                "RUNNER_CONTROL_FETCH_TIMEOUT_S",
-                MAX_CONTROL_FETCH_TIMEOUT_S,
                 &mut env_problems,
             ),
             container_shed_mb: container_shed_default,
@@ -1977,9 +1893,6 @@ impl Config {
             ),
             fleet_uid: env_opt_uid("RUNNER_FLEET_UID", 10020, &mut env_problems),
             fleet_gid: env_opt_uid("RUNNER_FLEET_GID", 10020, &mut env_problems),
-            control_bundle_dir: env::var("CONTROL_BUNDLE_DIR")
-                .unwrap_or_else(|_| "/opt/noite/control/dist".into()),
-            better_auth_url: env::var("BETTER_AUTH_URL").unwrap_or_default(),
             tunnel_ingress,
             tunnel_edge_bind,
             tunnel_public_api,
@@ -2055,9 +1968,6 @@ impl Config {
         // here naming them all, before any range complaint below.
         let mut problems: Vec<String> = self.env_problems.clone();
         let dev_token = self.runner_token == "dev-runner-token";
-        let dev_auth = std::env::var("BETTER_AUTH_SECRET")
-            .map(|v| v.trim().is_empty() || v.starts_with("dev-"))
-            .unwrap_or(true);
         let dev_s3 = self.aws_access_key_id == DEV_S3_ACCESS_KEY
             || self.aws_secret_access_key == DEV_S3_SECRET_KEY;
         if !is_localhost_domain(&self.base_domain) {
@@ -2068,27 +1978,6 @@ impl Config {
             if dev_s3 {
                 problems
                     .push("S3 keys are RustFS dev defaults on a non-localhost BASE_DOMAIN".into());
-            }
-        }
-        if !self.better_auth_url.is_empty() {
-            match url_host(&self.better_auth_url) {
-                Some(host) => {
-                    let served = self
-                        .control_hosts()
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(&host));
-                    if !served {
-                        problems.push(format!(
-                            "BETTER_AUTH_URL host {host} is not a served control host"
-                        ));
-                    }
-                }
-                None => problems.push("BETTER_AUTH_URL does not parse".into()),
-            }
-            if dev_auth && !is_localhost_domain(&self.base_domain) {
-                problems.push(
-                    "BETTER_AUTH_SECRET is a dev default on a non-localhost BASE_DOMAIN".into(),
-                );
             }
         }
         if self.fleet_port_min >= self.fleet_port_max {
@@ -2174,22 +2063,10 @@ impl Config {
                 self.base_domain
             ));
         }
-        let sub = normalize_host(&self.control_subdomain);
-        if !sub.is_empty() && !bare_host_ok(&sub) {
-            problems.push(format!(
-                "CONTROL_SUBDOMAIN must be a bare DNS name, got {:?}",
-                self.control_subdomain
-            ));
-        }
-        // A control host may not spell an api/git route: the collision would
+        // An extra host may not spell an api/git route: the collision would
         // be resolved first-wins by `build_table`, but the operator's intent
-        // (control on that host) and the api/git host are contradictory.
+        // and the api/git host are contradictory.
         let bases = self.tenant_bases();
-        if sub == "api" || sub == "git" {
-            problems.push(format!(
-                "CONTROL_SUBDOMAIN {sub:?} collides with the platform's {sub}.{{base}} route"
-            ));
-        }
         for raw in &self.control_extra_hosts {
             let host = normalize_host(raw);
             if !host.is_empty() && !bare_host_ok(&host) {
@@ -2209,9 +2086,6 @@ impl Config {
         }
         if self.fleet_local_cache_mb < 16 {
             problems.push("RUNNER_FLEET_LOCAL_CACHE_MB must be >= 16".into());
-        }
-        if self.control_memory_mb < 128 {
-            problems.push("RUNNER_CONTROL_MEMORY_MB must be >= 128".into());
         }
         if self.fleet_spawn_batch == 0 {
             problems.push("RUNNER_FLEET_SPAWN_BATCH must be >= 1".into());
@@ -2271,25 +2145,6 @@ impl Config {
         } else {
             anyhow::bail!("config invalid:\n- {}", problems.join("\n- "))
         }
-    }
-
-    /// Hostnames serving the control UI (bare/sub + extras), canonicalized
-    /// to the shape the edge matches.
-    pub fn control_hosts(&self) -> Vec<String> {
-        let base = normalize_host(&self.base_domain);
-        let sub = normalize_host(&self.control_subdomain);
-        let mut out = vec![if sub.is_empty() {
-            base
-        } else {
-            format!("{sub}.{base}")
-        }];
-        out.extend(
-            self.control_extra_hosts
-                .iter()
-                .map(|host| normalize_host(host))
-                .filter(|host| !host.is_empty()),
-        );
-        out
     }
 
     /// Why the instance heartbeat is locked off, if it is: the env kill
@@ -2375,37 +2230,12 @@ impl Config {
         }
     }
 
-    /// The install's own origin for machine clients: scheme and port follow
-    /// the edge exactly like [`public_app_url`], on the first control host.
-    /// Discovery advertises this as `apiUrl`/`proxyUrl` instead of echoing
-    /// the request's `Host` header, so a poisoned `Host` (or a `Host` the
-    /// edge rewrote) cannot redirect the CLI at another origin.
-    pub fn public_control_origin(&self) -> String {
-        let host = self
-            .control_hosts()
-            .into_iter()
-            .next()
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| self.base_domain.clone());
-        if is_localhost_domain(&self.base_domain) || !self.auto_https {
-            if self.http_port == 80 {
-                format!("http://{host}")
-            } else {
-                format!("http://{host}:{}", self.http_port)
-            }
-        } else if self.https_port == 443 {
-            format!("https://{host}")
-        } else {
-            format!("https://{host}:{}", self.https_port)
-        }
-    }
-
     /// The origin that serves the API under every tenant base
     /// (`api.<base>`, routed by [`crate::host::edge_table::platform_routes`]):
     /// what discovery advertises as `apiUrl`/`proxyUrl` and what upload-URL
-    /// minting and the login page build on. The bare base and any extra
-    /// control host fall through to the fallback page, so the control origin
-    /// above would point the CLI at a host that never serves the API.
+    /// minting and the login page build on. The API never serves on the bare
+    /// base or an extra host (those fall through to the fallback page), so
+    /// the origin names `api.<base>` explicitly instead of echoing the request.
     /// Plain `http` only for a localhost base (dev talks straight at the
     /// runner's own port); otherwise always `https` — the edge terminates
     /// TLS itself or sits behind a proxy that does.
@@ -2502,7 +2332,6 @@ pub(crate) fn config_for_tests() -> Config {
         aws_access_key_id: "key".into(),
         aws_secret_access_key: "secret".into(),
         base_domain: "localhost".into(),
-        control_subdomain: "".into(),
         control_extra_hosts: Vec::new(),
         work_dir: "/tmp/noite-test".into(),
         caddyfile_path: "/tmp/noite-test-bases".into(),
@@ -2533,8 +2362,6 @@ pub(crate) fn config_for_tests() -> Config {
         wake_timeout_s: 120,
         fleet_asset_cache_mb: 64,
         fleet_local_cache_mb: 128,
-        control_memory_mb: 512,
-        control_fetch_timeout_s: None,
         container_shed_mb: 0,
         fleet_spawn_batch: 1,
         build_concurrency: 1,
@@ -2543,7 +2370,6 @@ pub(crate) fn config_for_tests() -> Config {
         pressure_pct: 85,
         pressure_idle_s: 300,
         pressure_sweep_s: 30,
-        caddy_control_upstream: CONTROL_UPSTREAM.into(),
         caddy_api_upstream: API_UPSTREAM.into(),
         caddy_admin_url: "http://127.0.0.1:2019".into(),
         git_public_base: "https://git.localhost".into(),
@@ -2568,8 +2394,6 @@ pub(crate) fn config_for_tests() -> Config {
         build_uid_range: BUILD_UID_RANGE,
         fleet_uid: None,
         fleet_gid: None,
-        control_bundle_dir: "/opt/noite/control/dist".into(),
-        better_auth_url: "".into(),
         tunnel_ingress: false,
         tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
         tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
@@ -2749,8 +2573,6 @@ mod tests {
         "RUNNER_WAKE_TIMEOUT_S",
         "RUNNER_FLEET_ASSET_CACHE_MB",
         "RUNNER_FLEET_LOCAL_CACHE_MB",
-        "RUNNER_CONTROL_MEMORY_MB",
-        "RUNNER_CONTROL_FETCH_TIMEOUT_S",
         "RUNNER_FLEET_SPAWN_BATCH",
         "RUNNER_BUILD_CONCURRENCY",
         "RUNNER_BUILD_MEMORY_MB",
@@ -2940,39 +2762,6 @@ mod tests {
         });
     }
 
-    /// The control fleet's fetch budget is optional and bounded: a zero would
-    /// disable the bound in Cello, and a value past a day is refused by Cello
-    /// (`MAX_TIMEOUT_SECONDS`) and would not bound anything, so the runner
-    /// must refuse both at boot instead of spawning a control fleet that
-    /// crash-loops with nothing in the boot log.
-    #[test]
-    fn control_fetch_budget_is_optional_and_bounded() {
-        with_env(&[], || {
-            let cfg = Config::from_env().expect("defaults boot");
-            assert_eq!(
-                cfg.control_fetch_timeout_s, None,
-                "unset leaves Cello's own fetch budget"
-            );
-        });
-        for ok in ["5", "86400"] {
-            with_env(&[("RUNNER_CONTROL_FETCH_TIMEOUT_S", ok)], || {
-                let cfg = Config::from_env().expect("a positive budget boots");
-                assert_eq!(cfg.control_fetch_timeout_s, Some(ok.parse().unwrap()));
-            });
-        }
-        for bad in ["0", "-3", "86401", "soon"] {
-            with_env(&[("RUNNER_CONTROL_FETCH_TIMEOUT_S", bad)], || {
-                let err = Config::from_env().expect_err("a bad budget must fail boot");
-                let msg = format!("{err:#}");
-                assert!(
-                    msg.contains("RUNNER_CONTROL_FETCH_TIMEOUT_S"),
-                    "{bad}: {msg}"
-                );
-            });
-        }
-        assert_eq!(MAX_CONTROL_FETCH_TIMEOUT_S, 86_400, "Cello's day ceiling");
-    }
-
     #[test]
     fn fleet_memory_floor_matches_the_per_app_override() {
         with_env(&[("RUNNER_FLEET_MEMORY_MB", "16")], || {
@@ -3099,7 +2888,6 @@ mod tests {
             assert_eq!(cfg.missing_bundle_grace_s, 900);
             // Derived from the machine, so assert the bands.
             assert!((64..=512).contains(&cfg.fleet_local_cache_mb));
-            assert!((256..=1024).contains(&cfg.control_memory_mb));
             assert!(cfg.container_shed_mb == 0 || (256..=8192).contains(&cfg.container_shed_mb));
             assert!((1..=2).contains(&cfg.fleet_spawn_batch));
             assert!((1..=2).contains(&cfg.build_concurrency));
@@ -3327,9 +3115,8 @@ mod tests {
     #[test]
     fn containment_defaults_follow_the_machine() {
         let gb = 1024 * 1024 * 1024;
-        // 2 GB box: a sixteenth (128), a quarter (512), 75% (1536).
+        // 2 GB box: a sixteenth (128) for the fleet cache, 75% (1536) shed.
         assert_eq!(fleet_local_cache_default_mb(Some(2 * gb)), 128);
-        assert_eq!(control_memory_default_mb(Some(2 * gb)), 512);
         assert_eq!(container_shed_default_mb(Some(2 * gb)), 1536);
         // A 2 GB box leaves 1 GiB resident (RustFS, runner, Caddy, fleets)
         // and gives one build 1024 MiB.
@@ -3350,13 +3137,10 @@ mod tests {
         // Clamps keep a tiny and a huge box inside what one process may hold.
         assert_eq!(fleet_local_cache_default_mb(Some(256 * 1024 * 1024)), 64);
         assert_eq!(fleet_local_cache_default_mb(Some(256 * gb)), 512);
-        assert_eq!(control_memory_default_mb(Some(256 * 1024 * 1024)), 256);
-        assert_eq!(control_memory_default_mb(Some(256 * gb)), 1024);
         assert_eq!(container_shed_default_mb(Some(256 * 1024 * 1024)), 256);
         assert_eq!(container_shed_default_mb(Some(256 * gb)), 8192);
         // Unreadable memory: no container-wide threshold, Cello's default.
         assert_eq!(fleet_local_cache_default_mb(None), 128);
-        assert_eq!(control_memory_default_mb(None), 512);
         assert_eq!(container_shed_default_mb(None), 0);
         // Two cores start one fleet and one build at a time.
         assert_eq!(fleet_spawn_batch_default(1), 1);
@@ -3371,7 +3155,6 @@ mod tests {
         with_env(
             &[
                 ("RUNNER_FLEET_LOCAL_CACHE_MB", "96"),
-                ("RUNNER_CONTROL_MEMORY_MB", "384"),
                 ("RUNNER_FLEET_SPAWN_BATCH", "3"),
                 ("RUNNER_BUILD_CONCURRENCY", "2"),
                 ("RUNNER_BUILD_MEMORY_MB", "1536"),
@@ -3383,13 +3166,12 @@ mod tests {
                 assert_eq!(
                     (
                         cfg.fleet_local_cache_mb,
-                        cfg.control_memory_mb,
                         cfg.fleet_spawn_batch,
                         cfg.build_concurrency,
                         cfg.build_memory_mb,
                         cfg.build_swap_mb
                     ),
-                    (96, 384, 3, 2, 1536, 768)
+                    (96, 3, 2, 1536, 768)
                 );
             },
         );
@@ -3400,7 +3182,6 @@ mod tests {
         with_env(
             &[
                 ("RUNNER_FLEET_LOCAL_CACHE_MB", "8"),
-                ("RUNNER_CONTROL_MEMORY_MB", "64"),
                 ("RUNNER_FLEET_SPAWN_BATCH", "0"),
                 ("RUNNER_BUILD_CONCURRENCY", "0"),
                 ("RUNNER_BUILD_MEMORY_MB", "128"),
@@ -3410,7 +3191,6 @@ mod tests {
                 let message = format!("{error:#}");
                 for name in [
                     "RUNNER_FLEET_LOCAL_CACHE_MB",
-                    "RUNNER_CONTROL_MEMORY_MB",
                     "RUNNER_FLEET_SPAWN_BATCH",
                     "RUNNER_BUILD_CONCURRENCY",
                     "RUNNER_BUILD_MEMORY_MB",
@@ -3556,23 +3336,17 @@ mod tests {
         let mut cfg = config_for_tests();
         cfg.base_domain = "Example.COM.".into();
         cfg.control_extra_hosts = vec!["Panel.Example.COM.".into(), "".into()];
-        assert_eq!(
-            cfg.control_hosts(),
-            vec!["example.com", "panel.example.com"]
-        );
         assert_eq!(cfg.tenant_bases(), vec!["example.com", "panel.example.com"]);
-        cfg.control_subdomain = "Console.".into();
-        assert_eq!(cfg.control_hosts()[0], "console.example.com");
         // A scheme/port/path is not a Host header: refuse it at boot instead
         // of keying a route the edge never matches.
         let mut bad = config_for_tests();
-        bad.control_subdomain = "https://app".into();
-        assert!(bad.validate().is_err(), "scheme in CONTROL_SUBDOMAIN");
-        bad.control_subdomain = "app".into();
         bad.control_extra_hosts = vec!["panel.localhost:443".into()];
         assert!(bad.validate().is_err(), "port in CONTROL_EXTRA_HOSTS");
         bad.control_extra_hosts = vec!["192.168.10.62".into()];
-        assert!(bad.validate().is_ok(), "an IP literal stays control-only");
+        assert!(
+            bad.validate().is_ok(),
+            "an IP literal validates, never a tenant base"
+        );
         bad.base_domain = "https://example.com".into();
         assert!(bad.validate().is_err(), "scheme in BASE_DOMAIN");
         bad.base_domain = "example.com:443".into();
@@ -3582,13 +3356,8 @@ mod tests {
     }
 
     #[test]
-    fn control_hosts_cannot_claim_an_api_or_git_route() {
+    fn extra_hosts_cannot_claim_an_api_or_git_route() {
         let mut cfg = config_for_tests();
-        for sub in ["api", "git"] {
-            cfg.control_subdomain = sub.into();
-            assert!(cfg.validate().is_err(), "CONTROL_SUBDOMAIN={sub}");
-        }
-        cfg.control_subdomain = "console".into();
         for host in ["api.localhost", "git.localhost"] {
             cfg.control_extra_hosts = vec![host.into()];
             assert!(cfg.validate().is_err(), "CONTROL_EXTRA_HOSTS={host}");

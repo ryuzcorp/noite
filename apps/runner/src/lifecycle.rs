@@ -274,7 +274,6 @@ mod tests {
     fn retired_control_labels_are_free_for_tenants() {
         let mut cfg = config_for_tests();
         assert!(slug_ok(&cfg, "console"));
-        cfg.control_subdomain = "console".into();
         assert!(slug_ok(&cfg, "console"));
         assert!(slug_ok(&cfg, "console2"));
         // An extra host under a tenant base adds API/Git bases but reserves
@@ -288,7 +287,6 @@ mod tests {
         // A dotted base domain is canonicalized before both sides compare.
         let mut dotted = config_for_tests();
         dotted.base_domain = "example.com.".into();
-        dotted.control_subdomain = "console".into();
         assert!(slug_ok(&dotted, "console"));
     }
 }

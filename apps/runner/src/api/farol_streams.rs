@@ -88,11 +88,6 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "bearer token required").into_response()
 }
 
-fn control_excluded(project_id: &str) -> Option<Response> {
-    (project_id == crate::host::control::SLUG)
-        .then(|| ApiError::not_found("project not found").into_response())
-}
-
 /// What one live-loop tick decided: emit, withhold, or stop delivery.
 enum Gated {
     Frame(String),
@@ -335,9 +330,6 @@ async fn events_stream(
     let Some(project_id) = non_empty(q.project_id.as_deref()) else {
         return ApiError::bad("project_id is required").into_response();
     };
-    if let Some(excluded) = control_excluded(&project_id) {
-        return excluded;
-    }
     if !access.allows(Scope::ProjectRead, Some(project_id.as_str()), None) {
         return ApiError::forbidden("grant does not allow this project").into_response();
     }
@@ -425,9 +417,6 @@ async fn logs_stream(
     Query(q): Query<LogsStreamQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(excluded) = control_excluded(&project_id) {
-        return excluded;
-    }
     let target = non_empty(q.target_id.as_deref());
     if !access.allows(
         Scope::ProjectRead,
@@ -595,9 +584,6 @@ pub async fn deployment_stream(
     Path((project_id, deployment_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(excluded) = control_excluded(&project_id) {
-        return excluded;
-    }
     let app = match service::apps::app_or_404(&state, &project_id).await {
         Ok(app) => app,
         Err(e) => return e.into_response(),
@@ -1078,7 +1064,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_fleet_is_excluded() {
+    async fn reserved_control_slug_has_no_project() {
+        // Nothing serves the retired control fleet anymore: `_control` is a
+        // reserved slug with no `app` row, so every stream answers 404
+        // through the normal project lookup, not a special case.
         let harness = crate::api::tests::Harness::new().await;
         let admin = GrantFixture::issue(
             &harness.state.pool,
@@ -1088,7 +1077,6 @@ mod tests {
         .await;
         let router = combined(&harness.state);
         let slug = crate::host::control::SLUG;
-        // Even an instance grant never reaches the reserved control fleet.
         for uri in [
             format!("/v2/events/stream?project_id={slug}"),
             format!("/v2/projects/{slug}/logs/stream"),
@@ -1097,7 +1085,7 @@ mod tests {
             assert_eq!(
                 status(&router, admin.authed(&uri)).await.0,
                 StatusCode::NOT_FOUND,
-                "{uri} excludes the control fleet"
+                "{uri} has no project"
             );
         }
         harness.finish().await;

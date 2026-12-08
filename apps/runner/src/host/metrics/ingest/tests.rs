@@ -62,20 +62,19 @@ fn rows_hour2() -> IngestRows {
     }
 }
 
-/// A chunk of the control fleet's own telemetry, keyed on the reserved
-/// slug exactly as the ingest emits it (the fleet key comes from the
-/// `control/telemetry/...` path).
-fn rows_control_hour() -> IngestRows {
-    let control = crate::host::control::SLUG.to_string();
+/// A chunk of another fleet's telemetry, keyed on its slug exactly as the
+/// ingest emits it.
+fn rows_blog_hour() -> IngestRows {
+    let blog = "blog".to_string();
     IngestRows {
         logs: vec![errors::LogRow {
-            slug: control.clone(),
+            slug: blog.clone(),
             ts_us: H + 5 * 60_000_000,
-            body: "control plane log".to_string(),
+            body: "fleet log".to_string(),
             trace_id: "ct-1".to_string(),
         }],
         errors: vec![errors::SpanErrorRow {
-            slug: control,
+            slug: blog,
             error: "rejected: TypeError: boom [at handler (worker.js:3:1)]".to_string(),
             name: "cello.fetch".to_string(),
             cell: String::new(),
@@ -404,14 +403,11 @@ async fn catch_up_in_hour_chunks_equals_one_continuous_pass() {
 }
 
 #[tokio::test]
-async fn control_telemetry_is_keyed_on_the_reserved_slug_without_an_app_row() {
-    let (pool, dir) = test_pool("control").await;
+async fn fleet_telemetry_commits_without_an_app_row() {
+    let (pool, dir) = test_pool("blog").await;
     let mut state = new_state();
-    let slug_id = HashMap::from([(
-        crate::host::control::SLUG.to_string(),
-        crate::host::control::SLUG.to_string(),
-    )]);
-    let bounds = vec![(crate::host::control::SLUG.to_string(), H, H + HOUR_US)];
+    let slug_id = HashMap::from([("blog".to_string(), "blog-id".to_string())]);
+    let bounds = vec![("blog".to_string(), H, H + HOUR_US)];
     let sha = HashMap::new();
     commit_chunk(
         &pool,
@@ -422,27 +418,22 @@ async fn control_telemetry_is_keyed_on_the_reserved_slug_without_an_app_row() {
             shas: sha.clone(),
         },
         &bounds,
-        rows_control_hour(),
+        rows_blog_hour(),
         0,
     )
     .await
-    .expect("commit the control chunk");
+    .expect("commit the fleet chunk");
     let once = dump(&pool).await;
-    assert!(!once.is_empty(), "control telemetry must be written");
+    assert!(!once.is_empty(), "fleet telemetry must be written");
     let issues: Vec<(String, i64)> =
         sqlx::query_as("SELECT app_id, count FROM metrics.app_error_issue ORDER BY app_id")
             .fetch_all(&pool)
             .await
             .expect("app_error_issue");
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].0, crate::host::control::SLUG);
-    // The reserved key has NO app row: every path that iterates apps
-    // (reconcile, Caddy, sleep, purge, list_apps) stays blind to it.
+    assert_eq!(issues[0].0, "blog-id");
+    // The fleet key needs no `app` row for the ingest to commit.
     assert!(db::list_apps(&pool).await.expect("list_apps").is_empty());
-    assert!(!crate::lifecycle::slug_ok(
-        &crate::config::config_for_tests(),
-        crate::host::control::SLUG
-    ));
     // A replay (the retry/reingest path) is exact, never additive.
     commit_chunk(
         &pool,
@@ -453,16 +444,13 @@ async fn control_telemetry_is_keyed_on_the_reserved_slug_without_an_app_row() {
             shas: sha.clone(),
         },
         &bounds,
-        rows_control_hour(),
+        rows_blog_hour(),
         0,
     )
     .await
-    .expect("replay the control chunk");
+    .expect("replay the fleet chunk");
     assert_eq!(dump(&pool).await, once, "a re-read must be a no-op");
-    assert_eq!(
-        state.watermark.get(crate::host::control::SLUG),
-        Some(&(H + HOUR_US))
-    );
+    assert_eq!(state.watermark.get("blog"), Some(&(H + HOUR_US)));
     drop(dir);
 }
 

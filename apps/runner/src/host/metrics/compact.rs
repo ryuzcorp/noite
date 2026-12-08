@@ -87,8 +87,7 @@ pub(super) fn hour_dir(us: i64) -> String {
 ///
 /// Sources are deleted only after `head-object` proves the compacted file
 /// exists, so a failed copy can never lose spans. The root comes from
-/// [`telemetry_prefix`], so the control fleet's `control/telemetry/...` is
-/// compacted exactly like a tenant fleet's.
+/// [`telemetry_prefix`], so every fleet prefix compacts the same way.
 ///
 /// An hour directory whose fold would exceed the reader's object cap is left
 /// untouched and reported as kept raw: the sources stay readable (each is

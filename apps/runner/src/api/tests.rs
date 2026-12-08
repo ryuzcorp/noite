@@ -798,13 +798,12 @@ async fn validation_statuses() {
     h.finish().await;
 }
 
-/// A custom `CONTROL_SUBDOMAIN` reserves nothing in Farol: no control host
-/// is served, so a tenant may take the slug (create or rename). In-base
-/// custom claims stay refused (tenant sites serve there); API/Git slugs
-/// stay reserved.
+/// No control host is served in Farol, so a tenant may take any retired
+/// control label as a slug (create or rename). In-base custom claims stay
+/// refused (tenant sites serve there); API/Git slugs stay reserved.
 #[tokio::test]
-async fn retired_control_subdomain_is_a_free_tenant_label() {
-    let h = Harness::with_config(|cfg| cfg.control_subdomain = "console".into()).await;
+async fn retired_control_label_is_a_free_tenant_slug() {
+    let h = Harness::new().await;
 
     let (status, created) = h
         .rest(

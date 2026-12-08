@@ -35,8 +35,8 @@ pub fn retired_pod_label(label: &str) -> bool {
 
 /// Tenant slug from a Host header, if it addresses `{slug}.{base}` under any
 /// tenant base (configured domain plus LAN/extra DNS names) and is not one
-/// of the platform hosts (bare bases, control, api, git).
-pub fn parse_edge_slug(host: &str, bases: &[String], control_sub: &str) -> Option<String> {
+/// of the platform hosts (bare bases, api, git).
+pub fn parse_edge_slug(host: &str, bases: &[String]) -> Option<String> {
     let bare = host.split_once(':').map(|(h, _)| h).unwrap_or(host);
     let bare = bare.trim().to_lowercase();
     if bare.is_empty() {
@@ -56,7 +56,7 @@ pub fn parse_edge_slug(host: &str, bases: &[String], control_sub: &str) -> Optio
         if slug.is_empty() || slug.contains('.') {
             return None;
         }
-        if slug == control_sub || slug == "api" || slug == "git" {
+        if slug == "api" || slug == "git" {
             return None;
         }
         if slug.starts_with(RETIRED_POD_PREFIX) && retired_pod_label(slug) {
@@ -127,16 +127,12 @@ pub(crate) fn escape(text: &str) -> String {
     }
     out
 }
-/// Control-plane base URL for the "back to Noite" link, derived from the
-/// incoming Host (keeps dev ports working without configuration). Visitors
-/// on a LAN/extra host link back to that host, not localhost — which would
-/// resolve to their own machine.
-pub(crate) fn control_url(
-    host: &str,
-    base_domain: &str,
-    control_sub: &str,
-    tenant_bases: &[String],
-) -> String {
+/// Home URL for the "back to Noite" link, derived from the incoming Host
+/// (keeps dev ports working without configuration). Visitors on a LAN/extra
+/// host link back to that host, not localhost — which would resolve to their
+/// own machine. No local control UI is served anymore, so the link points at
+/// the bare base.
+pub(crate) fn home_url(host: &str, base_domain: &str, tenant_bases: &[String]) -> String {
     let port = host
         .split_once(':')
         .map(|(_, p)| p)
@@ -149,7 +145,7 @@ pub(crate) fn control_url(
         .unwrap_or(host)
         .trim()
         .to_lowercase();
-    // Extra-host visitor (LAN name): same host serves control there.
+    // Extra-host visitor (LAN name): the fallback page serves there too.
     if let Some(extra) = tenant_bases
         .iter()
         .find(|b| *b != base_domain && (bare == **b || bare.ends_with(format!(".{b}").as_str())))
@@ -159,11 +155,7 @@ pub(crate) fn control_url(
         }
         return format!("https://{extra}");
     }
-    let name = if control_sub.is_empty() {
-        base_domain.to_string()
-    } else {
-        format!("{control_sub}.{base_domain}")
-    };
+    let name = base_domain.to_string();
     if is_localhost_domain(base_domain) {
         format!("http://{name}{port}")
     } else {
@@ -171,12 +163,7 @@ pub(crate) fn control_url(
     }
 }
 
-pub(crate) fn page(
-    status: StatusCode,
-    title: &str,
-    body: &str,
-    control: &str,
-) -> impl IntoResponse {
+pub(crate) fn page(status: StatusCode, title: &str, body: &str, home: &str) -> impl IntoResponse {
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -195,12 +182,12 @@ pub(crate) fn page(
         a {{ color: #7c8aff; }}\
         </style></head><body><main class=\"card\">\
         <p class=\"code\">{code}</p><h1>{title}</h1><p>{body}</p>\
-        <p><a href=\"{control}\">Back to Noite</a></p>\
+        <p><a href=\"{home}\">Back to Noite</a></p>\
         </main></body></html>",
         title = escape(title),
         code = status.as_u16(),
         body = body,
-        control = escape(control),
+        home = escape(home),
     );
     (status, Html(html))
 }
@@ -220,7 +207,7 @@ async fn app_for_host(
         .trim()
         .trim_end_matches('.')
         .to_lowercase();
-    match parse_edge_slug(host, &cfg.tenant_bases(), &cfg.control_subdomain) {
+    match parse_edge_slug(host, &cfg.tenant_bases()) {
         Some(slug) => {
             let app = crate::db::get_app_by_slug(&state.pool, &slug)
                 .await
@@ -258,12 +245,7 @@ pub async fn wake(State(state): State<AppState>, headers: HeaderMap) -> axum::re
         .or_else(|| header("host"))
         .unwrap_or_default();
     let cfg = &state.config;
-    let control = control_url(
-        &host,
-        &cfg.base_domain,
-        &cfg.control_subdomain,
-        &cfg.tenant_bases(),
-    );
+    let home = home_url(&host, &cfg.base_domain, &cfg.tenant_bases());
     // An environment host wakes *its* fleet (its own bucket, its own ports),
     // not the app's: the environment id, not the app id, keys the wake.
     if let Some(route) =
@@ -295,7 +277,7 @@ pub async fn wake(State(state): State<AppState>, headers: HeaderMap) -> axum::re
                         "The preview <code>{}</code> could not start. Try again in a moment.",
                         escape(&route.label)
                     ),
-                    &control,
+                    &home,
                 )
                 .into_response()
             }
@@ -319,7 +301,7 @@ pub async fn wake(State(state): State<AppState>, headers: HeaderMap) -> axum::re
                     "<code>{}</code> could not start. Try again in a moment.",
                     escape(&app.name)
                 ),
-                &control,
+                &home,
             )
             .into_response()
         }
@@ -356,7 +338,7 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
         .unwrap_or_default();
     let cfg = &state.config;
     let bases = cfg.tenant_bases();
-    let control = control_url(host, &cfg.base_domain, &cfg.control_subdomain, &bases);
+    let home = home_url(host, &cfg.base_domain, &bases);
     // An environment host (`<label>.<slug>.<base>`) resolves by environment:
     // the exact site exists for a live one, so this page answers a parked
     // environment, a label no environment owns, and the moment between a
@@ -369,10 +351,10 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Paused",
                 &format!(
-                    "Preview <code>{}</code> is paused. Start it from the control panel to bring it back.",
+                    "Preview <code>{}</code> is paused. Start it from the dashboard to bring it back.",
                     escape(&route.label)
                 ),
-                &control,
+                &home,
             );
         }
         if !env_live(&route) {
@@ -383,7 +365,7 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
                     "Preview <code>{}</code> exists but has no deploy yet — push to its branch to launch it.",
                     escape(&route.label)
                 ),
-                &control,
+                &home,
             );
         }
         return page(
@@ -393,7 +375,7 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
                 "Preview <code>{}</code> is starting — retry in a few seconds.",
                 escape(&route.label)
             ),
-            &control,
+            &home,
         );
     } else if let Some((slug, label)) = parse_env_host(host, &bases) {
         return page(
@@ -404,7 +386,7 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
                 escape(&slug),
                 escape(&label)
             ),
-            &control,
+            &home,
         );
     }
     // A tenant hostname resolves by slug; anything else may be a custom
@@ -428,13 +410,13 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
                     "There&rsquo;s no app for this slug (<code>{}</code>).",
                     escape(&slug)
                 ),
-                &control,
+                &home,
             ),
             None => page(
                 StatusCode::NOT_FOUND,
                 "Not found",
                 &format!("There&rsquo;s nothing at <code>{}</code>.", escape(host)),
-                &control,
+                &home,
             ),
         };
     };
@@ -443,10 +425,10 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
             StatusCode::SERVICE_UNAVAILABLE,
             "Paused",
             &format!(
-                "<code>{}</code> is paused. Start it from the control panel to bring it back.",
+                "<code>{}</code> is paused. Start it from the dashboard to bring it back.",
                 escape(&app.name)
             ),
-            &control,
+            &home,
         );
     }
     if !app.is_deployed() {
@@ -457,7 +439,7 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
                 "<code>{}</code> exists but has no deploy yet — push to <code>main</code> to launch it.",
                 escape(&app.name)
             ),
-            &control,
+            &home,
         );
     }
     page(
@@ -467,20 +449,15 @@ pub async fn edge_fallback(State(state): State<AppState>, headers: HeaderMap) ->
             "<code>{}</code> is starting — retry in a few seconds.",
             escape(&app.name)
         ),
-        &control,
+        &home,
     )
 }
 
 /// Structural allowlist for the Caddy `on_demand_tls` ask gate: platform
-/// hosts (control/api/git + extra) are always ours; tenant slugs need a DB
+/// hosts (api/git + extra) are always ours; tenant slugs need a DB
 /// liveness check (done by the caller). Never the `localhost` family — dev
 /// has no public TLS and must not trigger issuance attempts.
-pub fn tls_ask_static_ok(
-    host: &str,
-    base_domain: &str,
-    control_sub: &str,
-    extra_hosts: &[String],
-) -> bool {
+pub fn tls_ask_static_ok(host: &str, base_domain: &str, extra_hosts: &[String]) -> bool {
     if is_localhost_domain(base_domain) || base_domain.trim().is_empty() {
         return false;
     }
@@ -494,13 +471,7 @@ pub fn tls_ask_static_ok(
     if bare.is_empty() {
         return false;
     }
-    let control = if control_sub.is_empty() {
-        base_domain.to_owned()
-    } else {
-        format!("{control_sub}.{base_domain}")
-    };
-    bare == control
-        || bare == format!("api.{base_domain}")
+    bare == format!("api.{base_domain}")
         || bare == format!("git.{base_domain}")
         || extra_hosts.iter().any(|h| h.trim().to_lowercase() == bare)
 }
@@ -515,12 +486,7 @@ pub async fn tls_ask(
 ) -> impl IntoResponse {
     let cfg = &state.config;
     let domain = params.get("domain").map(String::as_str).unwrap_or("");
-    if tls_ask_static_ok(
-        domain,
-        &cfg.base_domain,
-        &cfg.control_subdomain,
-        &cfg.control_extra_hosts,
-    ) {
+    if tls_ask_static_ok(domain, &cfg.base_domain, &cfg.control_extra_hosts) {
         return StatusCode::OK;
     }
     // An environment host — legacy two-level or flat single-label — is ours
@@ -537,7 +503,7 @@ pub async fn tls_ask(
     // A tenant hostname or a verified custom hostname. Both must belong to
     // an app that is deployed and running, so a certificate is never minted for
     // a name this fleet does not serve. A pending claim mints nothing.
-    match parse_edge_slug(domain, &cfg.tenant_bases(), &cfg.control_subdomain) {
+    match parse_edge_slug(domain, &cfg.tenant_bases()) {
         Some(slug) => {
             if !crate::lifecycle::slug_ok(cfg, &slug) {
                 return StatusCode::NOT_FOUND;
@@ -574,11 +540,11 @@ mod tests {
     #[test]
     fn parses_tenant_hosts() {
         assert_eq!(
-            parse_edge_slug("asdf.localhost:9080", &bases(&["localhost"]), ""),
+            parse_edge_slug("asdf.localhost:9080", &bases(&["localhost"])),
             Some("asdf".to_string())
         );
         assert_eq!(
-            parse_edge_slug("my-app.noite.now", &bases(&["noite.now"]), "app"),
+            parse_edge_slug("my-app.noite.now", &bases(&["noite.now"])),
             Some("my-app".to_string())
         );
     }
@@ -587,17 +553,17 @@ mod tests {
     fn parses_lan_extra_bases() {
         let lan = bases(&["localhost", "noite.local"]);
         assert_eq!(
-            parse_edge_slug("test.noite.local:9080", &lan, ""),
+            parse_edge_slug("test.noite.local:9080", &lan),
             Some("test".to_string())
         );
-        assert_eq!(parse_edge_slug("noite.local:9080", &lan, ""), None);
-        assert_eq!(parse_edge_slug("api.noite.local", &lan, ""), None);
-        assert_eq!(parse_edge_slug("a.b.noite.local", &lan, ""), None);
+        assert_eq!(parse_edge_slug("noite.local:9080", &lan), None);
+        assert_eq!(parse_edge_slug("api.noite.local", &lan), None);
+        assert_eq!(parse_edge_slug("a.b.noite.local", &lan), None);
         assert_eq!(
-            parse_edge_slug("test.localhost:9080", &lan, ""),
+            parse_edge_slug("test.localhost:9080", &lan),
             Some("test".to_string())
         );
-        assert_eq!(parse_edge_slug("test.evil.local", &lan, ""), None);
+        assert_eq!(parse_edge_slug("test.evil.local", &lan), None);
     }
 
     #[test]
@@ -680,7 +646,7 @@ mod tests {
             "a.b.noite.now",
         ] {
             let env = parse_env_host(host, &bases);
-            let tenant = parse_edge_slug(host, &bases, "app");
+            let tenant = parse_edge_slug(host, &bases);
             assert!(
                 env.is_some() ^ tenant.is_some(),
                 "{host}: env {env:?} tenant {tenant:?}"
@@ -689,122 +655,105 @@ mod tests {
         // A four-label host is neither: the old pod/preview shapes are gone.
         let host = "x.preview.test.noite.now";
         assert_eq!(parse_env_host(host, &bases), None);
-        assert_eq!(parse_edge_slug(host, &bases, "app"), None);
+        assert_eq!(parse_edge_slug(host, &bases), None);
     }
 
     #[test]
     fn tls_gate_allows_platform_hosts() {
         let extra = vec!["xyz-123.wild.example".to_string()];
-        assert!(tls_ask_static_ok("app.noite.now", "noite.now", "app", &[]));
-        assert!(tls_ask_static_ok(
-            "app.noite.now:443",
-            "noite.now",
-            "app",
-            &[]
-        ));
-        assert!(tls_ask_static_ok("api.noite.now", "noite.now", "app", &[]));
-        assert!(tls_ask_static_ok("git.noite.now", "noite.now", "app", &[]));
+        assert!(tls_ask_static_ok("api.noite.now", "noite.now", &[]));
+        assert!(tls_ask_static_ok("git.noite.now", "noite.now", &[]));
         assert!(tls_ask_static_ok(
             "XYZ-123.wild.example",
             "noite.now",
-            "app",
             &extra
         ));
-        assert!(!tls_ask_static_ok("evil.com", "noite.now", "app", &extra));
-        assert!(!tls_ask_static_ok(
-            "test.noite.now",
-            "noite.now",
-            "app",
-            &[]
-        ));
-        assert!(!tls_ask_static_ok("noite.now", "noite.now", "app", &[]));
-        assert!(!tls_ask_static_ok("app.noite.now", "localhost", "", &[]));
+        assert!(!tls_ask_static_ok("evil.com", "noite.now", &extra));
+        // A retired control label is a tenant slug now, not a platform host:
+        // the TLS gate answers it via the slug/DB path, not statically.
+        assert!(!tls_ask_static_ok("app.noite.now", "noite.now", &[]));
+        assert!(!tls_ask_static_ok("test.noite.now", "noite.now", &[]));
+        assert!(!tls_ask_static_ok("noite.now", "noite.now", &[]));
+        assert!(!tls_ask_static_ok("app.noite.now", "localhost", &[]));
         // The dev `*.localhost` base mints nothing either: it is plain http.
         assert!(!tls_ask_static_ok(
             "app.noite.localhost",
             "noite.localhost",
-            "",
             &[]
         ));
-        assert!(!tls_ask_static_ok("anything", "", "app", &[]));
-        // A trailing-dot FQDN is the same name (DNS root): the custom-domain
-        // branch already accepts it, the static gate must too.
-        assert!(tls_ask_static_ok("app.noite.now.", "noite.now", "app", &[]));
-        assert!(tls_ask_static_ok("API.NOITE.NOW.", "noite.now", "app", &[]));
-        assert!(!tls_ask_static_ok(".", "noite.now", "app", &[]));
+        assert!(!tls_ask_static_ok("anything", "", &[]));
+        // A trailing-dot FQDN is the same name (DNS root).
+        assert!(tls_ask_static_ok("API.NOITE.NOW.", "noite.now", &[]));
+        assert!(!tls_ask_static_ok(".", "noite.now", &[]));
     }
 
     #[test]
     fn rejects_platform_hosts() {
         let dev = bases(&["localhost"]);
-        assert_eq!(parse_edge_slug("localhost:9080", &dev, ""), None);
-        // Dev has no control subdomain: `app` is just an unknown slug there.
+        assert_eq!(parse_edge_slug("localhost:9080", &dev), None);
+        // No control host is served: `app` is a plain tenant slug.
         assert_eq!(
-            parse_edge_slug("app.localhost", &dev, ""),
+            parse_edge_slug("app.localhost", &dev),
             Some("app".to_string())
         );
         let prod = bases(&["noite.now"]);
-        assert_eq!(parse_edge_slug("api.noite.now", &prod, "app"), None);
-        assert_eq!(parse_edge_slug("git.noite.now", &prod, "app"), None);
-        assert_eq!(parse_edge_slug("app.noite.now", &prod, "app"), None);
+        assert_eq!(parse_edge_slug("api.noite.now", &prod), None);
+        assert_eq!(parse_edge_slug("git.noite.now", &prod), None);
+        // A retired control label resolves as a tenant slug: nothing
+        // reserves it, so the edge wakes and serves it like any other.
+        assert_eq!(
+            parse_edge_slug("app.noite.now", &prod),
+            Some("app".to_string())
+        );
         // The retired pod origin namespace stays unroutable.
         assert_eq!(
-            parse_edge_slug(
-                "pod-0f4b0f6e-5a8e-4a0e-9c3f-2b1d0c9e8f7a.noite.now",
-                &prod,
-                "app"
-            ),
+            parse_edge_slug("pod-0f4b0f6e-5a8e-4a0e-9c3f-2b1d0c9e8f7a.noite.now", &prod),
             None
         );
         assert_eq!(
-            parse_edge_slug("pod-staging.noite.now", &prod, "app"),
+            parse_edge_slug("pod-staging.noite.now", &prod),
             Some("pod-staging".to_string())
         );
-        assert_eq!(parse_edge_slug("a.b.localhost", &dev, ""), None);
-        assert_eq!(parse_edge_slug("", &dev, ""), None);
+        assert_eq!(parse_edge_slug("a.b.localhost", &dev), None);
+        assert_eq!(parse_edge_slug("", &dev), None);
     }
 
     #[test]
-    fn control_url_shapes() {
+    fn home_url_shapes() {
         assert_eq!(
-            control_url(
-                "asdf.localhost:9080",
-                "localhost",
-                "",
-                &bases(&["localhost"])
-            ),
+            home_url("asdf.localhost:9080", "localhost", &bases(&["localhost"])),
             "http://localhost:9080"
         );
         // The dev stack's `*.localhost` base: plain http, the visitor's port.
         assert_eq!(
-            control_url(
+            home_url(
                 "asdf.noite.localhost:9080",
                 "noite.localhost",
-                "",
                 &bases(&["noite.localhost"])
             ),
             "http://noite.localhost:9080"
         );
+        // No control host is served: the link points at the bare base.
         assert_eq!(
-            control_url("x.noite.now", "noite.now", "app", &bases(&["noite.now"])),
-            "https://app.noite.now"
+            home_url("x.noite.now", "noite.now", &bases(&["noite.now"])),
+            "https://noite.now"
         );
     }
 
     #[test]
-    fn control_url_links_lan_visitors_home() {
+    fn home_url_links_lan_visitors_home() {
         let lan = bases(&["localhost", "noite.local"]);
         assert_eq!(
-            control_url("test.noite.local:9080", "localhost", "", &lan),
+            home_url("test.noite.local:9080", "localhost", &lan),
             "http://noite.local:9080"
         );
         assert_eq!(
-            control_url("noite.local", "localhost", "", &lan),
+            home_url("noite.local", "localhost", &lan),
             "http://noite.local"
         );
         // Base visitors are unaffected by the extra host.
         assert_eq!(
-            control_url("asdf.localhost:9080", "localhost", "", &lan),
+            home_url("asdf.localhost:9080", "localhost", &lan),
             "http://localhost:9080"
         );
     }

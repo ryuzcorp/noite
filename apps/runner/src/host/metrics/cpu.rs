@@ -45,17 +45,9 @@ fn proc_cpu_recursive(pid: u32, depth: u32) -> (u64, u64) {
     total
 }
 
-/// CPU samples for the tenant fleets plus the control node. The control
-/// Cello is not in the `procs` map (it is a `children::Supervised`, not an
-/// app), so its pid is handed in by the caller.
-pub(super) fn sample_cpu(procs: &ProcMap, control_pid: u32) -> HashMap<String, (u64, u64)> {
+/// CPU samples for the tenant fleets, keyed by slug.
+pub(super) fn sample_cpu(procs: &ProcMap) -> HashMap<String, (u64, u64)> {
     let mut out = HashMap::new();
-    if control_pid != 0 {
-        out.insert(
-            crate::host::control::SLUG.to_string(),
-            proc_cpu_recursive(control_pid, 3),
-        );
-    }
     let Ok(map) = procs.try_lock() else {
         return out;
     };
@@ -98,17 +90,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_sampling_includes_the_control_node_when_it_runs() {
-        // The control node is not in the procs map; its pid slot is sampled
-        // too, so its CPU lands in the same `app_hour` CPU accumulator.
+    fn cpu_sampling_covers_only_supervised_fleets() {
+        // No fleet in the procs map means no sample: nothing outside the
+        // supervised tenant fleets is ever attributed.
         let procs = crate::host::supervisor::new_procs();
-        assert!(
-            !sample_cpu(&procs, 0).contains_key(crate::host::control::SLUG),
-            "no control process means no sample"
-        );
-        assert!(
-            sample_cpu(&procs, std::process::id()).contains_key(crate::host::control::SLUG),
-            "a running control node is sampled"
-        );
+        assert!(sample_cpu(&procs).is_empty());
     }
 }
