@@ -348,9 +348,12 @@ jobs:
           - void_version: "latest"
             advisory: true
     runs-on: ubuntu-latest
-    # ~2x the local replay (~8 min: scaffold + 4 deploys + cron poll),
-    # plus the dev-stack first boot (runner compile, UI deps).
-    timeout-minutes: 20
+    # Local replay runs ~17 min (scaffold + 4 deploys + cron poll + the
+    # sandbox matrix with its default-image build); the image stack below
+    # boots in under a minute, no runner compile. Cold CI caches (bun
+    # installs, base-image pulls) plus two sandbox deploys per job need
+    # headroom past the 30 min mark.
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read
@@ -371,16 +374,20 @@ jobs:
         run: zstd -d -c /tmp/noite-image/noite-ci.tar.zst | docker load
       # Own stack, own ports: matrix entries run on separate machines, but
       # the offsets also keep the lane off a concurrent local stack.
-      - name: boot dev stack
+      # The release image this run built (`noite:ci`, loaded above): the
+      # dev stack cannot run the sandbox relay (no baked runner binary),
+      # so the lane boots the image stack and 12c executes against a
+      # working sandbox plane.
+      - name: boot image stack
         env:
           PROJECT: void-compat
-          RUNNER_PORT: "9873"
+          NOITE_IMAGE: "noite:ci"
+          E2E_API_PORT: "9873"
           HTTP_PORT: "9880"
           RUSTFS_API_PORT: "9800"
-          CARGO_TARGET_DIR: /tmp/void-compat-target
         run: |
-          make dev
-          for i in $(seq 1 150); do
+          docker compose -p "$PROJECT" -f docker/compose.yaml -f docker/compose.e2e.yaml up -d
+          for i in $(seq 1 60); do
             if curl -s -o /dev/null http://localhost:9873/.well-known/void-platform; then
               echo "runner up after ${i}0s"; break
             fi
@@ -391,13 +398,12 @@ jobs:
         env:
           PROJECT: void-compat
         run: |
-          compose="docker compose -p $PROJECT -f docker/compose.yaml -f docker/compose.dev.yaml"
-          # The dev container runs the runner from the cargo target dir
-          # (cargo watch); only the release image carries it on PATH.
-          runner_bin=/src/target/debug/noite-runner
-          principal_json=$($compose exec -T noite $runner_bin admin principal create --kind operator --display void-compat)
+          # Same shape as the e2e lanes: exec into the running container.
+          # stderr stays in the log; only stdout is parsed as JSON.
+          compose="docker compose -p $PROJECT -f docker/compose.yaml -f docker/compose.e2e.yaml"
+          principal_json=$($compose exec -T noite noite-runner admin principal create --kind operator --display void-compat)
           principal=$(echo "$principal_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['principal_id'])")
-          grant_json=$($compose exec -T noite $runner_bin admin grant create \
+          grant_json=$($compose exec -T noite noite-runner admin grant create \
             --principal "$principal" \
             --scope project:read --scope project:preview --scope project:replay \
             --scope project:deploy --scope project:data:read --scope project:data:write \
@@ -416,9 +422,15 @@ jobs:
           ./node_modules/.bin/void --version
       # The replay. `script` runs the browser login under a pty; the lane
       # grant approves it through the fake xdg-open in the script.
+      # `shell: bash` (over the default `bash -e`) adds `-o pipefail`, so
+      # a failing replay fails the step: without it the trailing `tee`
+      # masks the script's exit and the gate can never fail. The advisory
+      # entry keeps `continue-on-error` and still routes failures to the
+      # drift issue below.
       - name: conformance replay
         id: replay
         continue-on-error: ${{ matrix.advisory }}
+        shell: bash
         env:
           PROJECT: void-compat
           RUNNER: http://localhost:9873
