@@ -750,14 +750,24 @@ pub struct OrphanSweep {
     pub target_id: String,
 }
 
+/// A `queued` attempt waits for the app claim behind a running deploy, and
+/// the bundle it needs may itself arrive late: its sweep budget is twice the
+/// stall budget, and never below the missing-bundle grace (a queued row is
+/// just an app waiting its turn behind a long deploy, not a stuck one).
+pub fn queued_orphan_budget_ms(stuck_ms: i64, missing_bundle_grace_s: u64) -> i64 {
+    let grace_ms = missing_bundle_grace_s
+        .saturating_mul(1000)
+        .min(i64::MAX as u64) as i64;
+    stuck_ms.saturating_mul(2).max(grace_ms)
+}
+
 /// Whether an in-flight row is old enough for the orphan sweep: any
 /// non-`queued` stage past `older_than_ms` with no progress, `queued` past
-/// `queued_older_than_ms` (the bounded wait for the app's claim resolves
-/// itself, so only twice the stall budget is a stall — mirroring the legacy
-/// `fail_stuck_deploys` limit). `None` spares `queued` rows entirely: the
-/// boot sweep runs before the driver ticks, so a queued row is a deploy the
-/// driver is about to claim, not an orphan. Pure, so the 409 gate and the
-/// sweep share one age rule.
+/// `queued_older_than_ms` (see [`queued_orphan_budget_ms`]: the bounded wait
+/// for the app's claim resolves itself). `None` spares `queued` rows
+/// entirely: the boot sweep runs before the driver ticks, so a queued row is
+/// a deploy the driver is about to claim, not an orphan. Pure, so the 409
+/// gate and the sweep share one age rule.
 pub fn orphan_eligible(
     row: &TargetDeployment,
     now_ms: i64,
@@ -2485,6 +2495,75 @@ mod tests {
                 .expect("strict advance")
                 .is_applied()
         );
+    }
+    /// The queued budget never closes a row before the missing-bundle grace:
+    /// a queued attempt waits for the app claim behind a running deploy, and
+    /// the bundle it needs may itself arrive late.
+    #[test]
+    fn queued_budget_covers_the_bundle_grace() {
+        assert_eq!(queued_orphan_budget_ms(360_000, 900), 900_000);
+        assert_eq!(queued_orphan_budget_ms(360_000, 60), 720_000);
+        assert_eq!(queued_orphan_budget_ms(1_000_000, 60), 2_000_000);
+    }
+
+    /// N1: a long-running deploy (git push, rollback, environment — every
+    /// Auto-entered run aliases its token under its attempt id, so the sweep
+    /// sees a live owner) survives the periodic sweep past the stall budget,
+    /// while a genuinely orphaned row with no token is still swept.
+    #[tokio::test]
+    async fn a_live_attempt_survives_the_sweep_while_an_orphan_closes() {
+        let (pool, _guard) = file_pool("noite-target-live").await;
+        seed_app(&pool, "live").await;
+        let target = ensure_production_target(&pool, "live").await.expect("prod");
+        let AdvanceOutcome::Advanced {
+            deployment_id: live_id,
+            generation: live_gen,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        for next in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+        ] {
+            assert_eq!(
+                transition(&pool, &target.id, &live_id, live_gen, next, None)
+                    .await
+                    .expect("step"),
+                TransitionOutcome::Applied
+            );
+        }
+        // The deploy sits in its staged migrate, far past the sweep budget —
+        // exactly where a git-push deploy spends its build and migrations.
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&live_id)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+        let spared =
+            sweep_orphaned_attempts(&pool, 60_000, Some(120_000), &|id: &str| id == live_id)
+                .await
+                .expect("sweep spares the live run");
+        assert!(spared.is_empty());
+        assert_eq!(
+            get_deployment(&pool, &live_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .status,
+            TargetDeployStatus::Migrating
+        );
+        // The run ends with no token behind the row: the next tick sweeps it.
+        let closed = sweep_orphaned_attempts(&pool, 60_000, Some(120_000), &|_: &str| false)
+            .await
+            .expect("sweep closes the orphan");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].deployment_id, live_id);
     }
 
     /// `force_cancel_attempt` moves a still in-flight row to cancelled (a

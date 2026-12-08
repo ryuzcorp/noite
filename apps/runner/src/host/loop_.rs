@@ -346,11 +346,15 @@ async fn reconcile_once(
     }
     // Attempts no live run owns (a crashed run that never closed its row):
     // without this the 409 gate blocks the target forever. Queued rows get
-    // twice the budget, mirroring the legacy stall sweep above.
+    // the grace-aware budget: they wait for the app claim behind a running
+    // deploy, and must never close before the missing-bundle grace expires.
     let orphaned = crate::deployment_target::sweep_orphaned_attempts(
         pool,
         DEPLOY_STUCK_MS,
-        Some(DEPLOY_STUCK_MS.saturating_mul(2)),
+        Some(crate::deployment_target::queued_orphan_budget_ms(
+            DEPLOY_STUCK_MS,
+            cfg.missing_bundle_grace_s,
+        )),
         &|id| crate::host::cancel::CANCELS.contains(id),
     )
     .await

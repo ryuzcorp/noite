@@ -1491,20 +1491,6 @@ async fn run_pipeline(
     let _release = deploy_id
         .as_deref()
         .map(|id| crate::host::cancel::CANCELS.guard(id));
-    // An adopted run drives the target attempt, but the token above is filed
-    // under the pipeline's own legacy row id: alias it under the attempt id
-    // so a Void stop naming the attempt trips the same run (and releases
-    // with it — each guard only frees its own token).
-    let _release_attempt = match &enter {
-        EnterMode::Adopted(fence) => match (&deploy_id, &cancel) {
-            (Some(id), Some(_)) => {
-                crate::host::cancel::CANCELS.alias(id, &fence.deployment_id);
-                Some(crate::host::cancel::CANCELS.guard(&fence.deployment_id))
-            }
-            _ => None,
-        },
-        EnterMode::Auto => None,
-    };
     progress.id = deploy_id.clone();
     progress.cancel = cancel.clone();
     let run = run_entered(
@@ -1823,6 +1809,25 @@ async fn run_entered(
             );
         }
     }
+    // The orphan sweep closes attempt rows no live run owns; every entered
+    // run owns its attempt row from here on, so alias the run's token under
+    // the attempt id (Auto and Adopted alike — a git-push, rollback or
+    // environment deploy sits in its fence row through the heavy-gate wait,
+    // the build and the staged migrate, far past the sweep budget). A Void
+    // stop naming the attempt trips the same run; each guard only frees its
+    // own token, and both release when this function returns. A run with no
+    // token (its legacy row write failed) registers fresh under the attempt
+    // so the sweep still sees a live owner instead of an orphan.
+    let _release_attempt = match (&progress.id, &progress.cancel) {
+        (Some(id), Some(_)) => {
+            crate::host::cancel::CANCELS.alias(id, &fence.deployment_id);
+            Some(crate::host::cancel::CANCELS.guard(&fence.deployment_id))
+        }
+        _ => {
+            let _fresh = crate::host::cancel::CANCELS.register(&fence.deployment_id);
+            Some(crate::host::cancel::CANCELS.guard(&fence.deployment_id))
+        }
+    };
     let result = deploy_inner_stages(
         pool, cfg, procs, logs, app, target, object_key, fetch_ref, progress, trigger, &fence,
     )

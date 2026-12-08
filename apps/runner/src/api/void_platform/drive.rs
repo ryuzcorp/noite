@@ -186,7 +186,10 @@ pub async fn drive_upload(
                 active,
                 chrono::Utc::now().timestamp_millis(),
                 crate::lifecycle::DEPLOY_STUCK_MS,
-                Some(crate::lifecycle::DEPLOY_STUCK_MS.saturating_mul(2)),
+                Some(crate::deployment_target::queued_orphan_budget_ms(
+                    crate::lifecycle::DEPLOY_STUCK_MS,
+                    state.config.missing_bundle_grace_s,
+                )),
             ) || crate::host::cancel::CANCELS.contains(&active.id)
         })
     {
