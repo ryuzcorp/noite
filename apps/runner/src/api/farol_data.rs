@@ -1361,9 +1361,11 @@ impl D1WriteError {
 
 /// The tenant-safe half of a raw Cello failure: the pre-scrubbed engine line
 /// when the chain carries one, so migration failures read as the constraint
-/// or syntax error they are. Anything else maps through the scrub boundary
-/// unchanged (denials and missing rows still pass through with their safe
-/// messages; backend chains still scrub to the generic store error).
+/// or syntax error they are. Anything else is a runner/fleet internal
+/// (config paths, spool file, node addresses, S3 and lease errors) and
+/// becomes the generic store error: unlike the read path, the write path
+/// never passes `not_found` text through, so a bucket or address in the
+/// chain cannot reach the tenant. The full chain stays in the runner log.
 fn write_error(error: anyhow::Error) -> D1WriteError {
     if let Some(tenant) = error
         .chain()
@@ -1371,7 +1373,7 @@ fn write_error(error: anyhow::Error) -> D1WriteError {
     {
         return D1WriteError::Sql(tenant.message().to_string());
     }
-    D1WriteError::Api(scrub_error(svc::error(error)))
+    D1WriteError::Api(scrub_error(ApiError::internal(format!("{error:#}"))))
 }
 
 /// Run several independent statements in one `cello d1 execute --batch`
@@ -2963,6 +2965,28 @@ mod tests {
             assert!(validate_sql(sql).is_err(), "{sql:?}");
         }
         assert!(validate_sql(&"SELECT 1 ".repeat(4096)).is_err());
+    }
+
+    #[test]
+    fn write_failures_scrub_runner_internals() {
+        // Non-engine chains (paths, node addresses, S3 errors) become the
+        // generic store error — never quoted text — while an engine line
+        // in the chain quotes back. `TenantSqlError::new` is private to
+        // the storage module, so the engine half is pinned by its
+        // classifier test (`only_engine_lines_become_tenant_sql_errors`)
+        // and the live apply proofs.
+        for message in [
+            "cello d1 failed: d1 database \"db\" `migrations_dir` escapes the project directory: /data/runner/projects/slug/…",
+            "cello d1 failed: read /tmp/noite-void-exec-123-0.sql: no such file",
+            "cello d1 failed: reach the database at http://10.0.0.4:8032/runtime/scope: refused",
+            "cello d1 failed: s3: NoSuchBucket: my-bucket (bucket not found)",
+        ] {
+            let outcome = write_error(anyhow::anyhow!("{message}"));
+            let D1WriteError::Api(error) = outcome else {
+                panic!("runner-internal failure must scrub, got SQL passthrough: {message}");
+            };
+            assert_eq!(error.to_string(), "data store unavailable", "{message}");
+        }
     }
 
     #[test]

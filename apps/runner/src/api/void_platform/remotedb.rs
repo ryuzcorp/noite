@@ -413,6 +413,14 @@ fn fold_tracking_page(
     rows: &[Vec<Option<String>>],
     cut: bool,
 ) -> Result<Option<String>, String> {
+    // An empty tracking table reads back with no columns at all (Cello
+    // builds them from the rows it returns), and nothing to page past:
+    // the scan is done before any column resolves, so a migration whose
+    // SQL just failed — leaving the table empty — still reaches status
+    // and re-apply instead of 500ing on a missing `name` column.
+    if rows.is_empty() {
+        return Ok(None);
+    }
     let Some(name_idx) = columns.iter().position(|c| c == "name") else {
         return Err("tracking page has no name column".to_string());
     };
@@ -1513,7 +1521,13 @@ mod tests {
             "name stays the filename even when it arrives second"
         );
         // A page without the tracking columns fails loudly instead of
-        // folding garbage.
+        // folding garbage — unless it carries no rows at all: an empty
+        // tracking table reads back column-less, and the scan is done.
+        let mut out = Vec::new();
+        assert_eq!(fold_tracking_page(&mut out, &[], &[], false), Ok(None));
+        assert!(out.is_empty());
+        assert_eq!(fold_tracking_page(&mut out, &[], &[], true), Ok(None));
+
         let mut out = Vec::new();
         assert!(fold_tracking_page(&mut out, &["applied_at".to_string()], &rows, false).is_err());
         assert!(out.is_empty());

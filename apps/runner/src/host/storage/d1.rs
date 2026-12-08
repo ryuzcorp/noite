@@ -8,12 +8,14 @@
 //! only ever come from the `PRAGMA` allowlist; values go through the
 //! escaped-literal helper. The editor contract lives in `local://d1-contract.md`.
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
 
 use super::TargetStore;
@@ -657,14 +659,49 @@ impl<'a> D1<'a> {
     /// cannot divide (a trigger body hides inner semicolons, so the batch
     /// path's single-statement prepare refuses it). The SQL rides a file,
     /// never the argv (one argv string caps at 128 KiB); the file is
-    /// removed afterwards, best-effort.
+    /// removed afterwards, best-effort. The spool directory is `0700` and
+    /// each file is created exclusively (`0600`), so a tenant's migration
+    /// SQL is never readable by other local users between write and run.
     async fn exec_file(&self, sql: &str) -> anyhow::Result<()> {
-        let path = std::env::temp_dir().join(format!(
-            "noite-void-exec-{}-{}.sql",
-            std::process::id(),
-            EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        if let Err(error) = tokio::fs::write(&path, sql).await {
+        let dir = std::env::temp_dir().join(format!("noite-void-exec-{}", std::process::id()));
+        if let Err(error) = tokio::fs::create_dir_all(&dir).await {
+            anyhow::bail!("spool exec dir: {error:#}");
+        }
+        if let Err(error) =
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
+        {
+            anyhow::bail!("spool exec dir: {error:#}");
+        }
+        // Stale files from a previous process under a recycled pid must not
+        // collide: retry with the next sequence number on an exclusive hit.
+        let mut path = PathBuf::new();
+        let mut spool = None;
+        for _ in 0..8 {
+            let candidate = dir.join(format!(
+                "exec-{}.sql",
+                EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+                .await
+            {
+                Ok(file) => {
+                    path = candidate;
+                    spool = Some(file);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => anyhow::bail!("spool exec SQL: {error:#}"),
+            }
+        }
+        let Some(mut spool) = spool else {
+            anyhow::bail!("spool exec SQL: spool file already exists");
+        };
+        if let Err(error) = spool.write_all(sql.as_bytes()).await {
+            let _ = tokio::fs::remove_file(&path).await;
             anyhow::bail!("spool exec SQL: {error:#}");
         }
         let outcome = async {
@@ -760,18 +797,38 @@ impl<'a> D1<'a> {
             stdout = %String::from_utf8_lossy(&output.stdout).trim(),
             "cello d1 failed"
         );
-        Err(TenantSqlError::new(scrub_bucket(cello_failure(&stderr), self.store.bucket())).into())
+        let line = scrub_bucket(cello_failure(&stderr), self.store.bucket());
+        if is_engine_error_line(&line) {
+            return Err(TenantSqlError::new(line).into());
+        }
+        // Runner/fleet internals, never the tenant's SQL: config-reader
+        // paths, the spool file, node addresses, S3 and lease errors. The
+        // full line is already in the runner log above, and stays in this
+        // chain for internal matchers (`unopened_database`) — but the data
+        // plane boundary scrubs it to the generic store error.
+        Err(anyhow::anyhow!("cello d1 failed: {line}"))
     }
 }
-/// A failed Cello run, reduced to its tenant-facing line: Cello's first
-/// stderr line with the fleet bucket redacted. The tenant's own engine
+/// Whether a Cello stderr line is the engine's own refusal about the
+/// tenant's SQL — safe to quote back — rather than runner/fleet internals.
+/// Engine failures carry the `D1_*` family prefix (`D1_ERROR`,
+/// `D1_EXEC_ERROR`, `D1_TYPE_ERROR`); everything else (absolute paths,
+/// node addresses, S3 and lease errors) is only in the runner log.
+fn is_engine_error_line(line: &str) -> bool {
+    line.starts_with("D1_ERROR:")
+        || line.starts_with("D1_EXEC_ERROR:")
+        || line.starts_with("D1_TYPE_ERROR:")
+}
+/// A failed Cello run carrying its engine refusal: the tenant's own engine
 /// error about the tenant's own SQL carries no runner internals (the argv,
 /// bucket and generated SQL stay in the runner log), so the data plane may
 /// quote it back — a migration failure then reads as the constraint or
-/// syntax error it is, instead of the scrubbed store outage. Carried as a
-/// typed anyhow error so callers can extract it from the chain without
-/// fingerprinting message text; [`Display`] stays the bare line so existing
-/// string checks ([`unopened_database`]) keep working.
+/// syntax error it is, instead of the scrubbed store outage. Only
+/// [`is_engine_error_line`] lines become this type; everything else stays a
+/// plain (scrubbed-at-the-boundary) error. Carried as a typed anyhow error
+/// so callers can extract it from the chain without fingerprinting message
+/// text; [`Display`] stays the bare line so existing string checks
+/// ([`missing_table`]) keep working.
 #[derive(Debug)]
 pub struct TenantSqlError(String);
 
@@ -1028,6 +1085,173 @@ fn parse_json_rows(out: &str) -> Vec<serde_json::Map<String, Value>> {
             _ => None,
         })
         .collect()
+}
+
+/// Parse `--json` output like [`parse_json_rows`], but keep each row's keys
+/// in emission order instead of the crate `Map`'s alphabetical sort
+/// (`preserve_order` stays off: plan hashes depend on sorted keys). Only
+/// the raw-query path uses this, so positional `raw()` rows match whatever
+/// order the columns arrive in. Duplicate names merge into the first
+/// column — Cello emits an object, so a second same-named key has no
+/// positional row to keep it in.
+///
+/// Live, columns still arrive alphabetically: Cello builds its `--json`
+/// row objects by collecting into a `Map` too (`d1_cli.rs`, no
+/// `preserve_order` there either), so the emission order this preserves is
+/// already sorted. SELECT order needs Cello to print the result's
+/// `columns` with positional rows; until then this keeps the runner from
+/// re-sorting a producer that does preserve order.
+fn parse_json_rows_ordered(out: &str) -> Vec<Vec<(String, Value)>> {
+    out.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(parse_json_line_ordered)
+        .collect()
+}
+
+/// Split one JSON object line into key/value pairs in emission order.
+/// Values may nest (objects, arrays, quoted strings with escapes); the key
+/// scan and the value-extent scan both respect string quoting. Anything
+/// else (non-objects, truncated lines) is not a row.
+fn parse_json_line_ordered(line: &str) -> Option<Vec<(String, Value)>> {
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut pairs = Vec::new();
+    let mut first = true;
+    loop {
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            None => return None,
+            Some(b'}') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                return (pos == bytes.len()).then_some(pairs);
+            }
+            _ => {}
+        }
+        if !first {
+            if bytes.get(pos) != Some(&b',') {
+                return None;
+            }
+            pos += 1;
+            skip_ws(&mut pos);
+        }
+        first = false;
+        let key_end = scan_json_string(bytes, pos)?;
+        let key: String = serde_json::from_str(&line[pos..key_end]).ok()?;
+        pos = key_end;
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+        let value_end = scan_json_value(bytes, pos)?;
+        let value: Value = serde_json::from_str(&line[pos..value_end]).ok()?;
+        pos = value_end;
+        pairs.push((key, value));
+    }
+}
+
+/// End index (past the closing quote) of the JSON string starting at `pos`.
+fn scan_json_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos += 2,
+            b'"' => return Some(pos + 1),
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+/// End index of the JSON value starting at `pos`: a quoted string, a
+/// bracketed nest (depth-tracked, quote-aware), or a scalar cut at the next
+/// top-level `,` or `}`.
+fn scan_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) == Some(&b'"') {
+        return scan_json_string(bytes, pos);
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut pos = pos;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return Some(pos);
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(pos + 1);
+                    }
+                }
+                b',' if depth == 0 => return Some(pos),
+                b',' => {}
+                _ => {}
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Shape ordered rows into the raw-query page: columns in first-seen order,
+/// every row's cells in that order (`None` = SQL NULL or a missing key).
+/// Pure so the emission-order contract stays unit-testable without a store.
+fn shape_ordered_rows(
+    parsed: Vec<Vec<(String, Value)>>,
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let mut columns: Vec<String> = Vec::new();
+    for row in &parsed {
+        for (key, _) in row {
+            if !columns.iter().any(|c| c == key) {
+                columns.push(key.clone());
+            }
+        }
+    }
+    let rows = parsed
+        .into_iter()
+        .map(|row| {
+            columns
+                .iter()
+                .map(|col| {
+                    row.iter()
+                        .find(|(key, _)| key == col)
+                        .map(|(_, value)| cell_value(value))
+                        .unwrap_or(None)
+                })
+                .collect()
+        })
+        .collect();
+    (columns, rows)
 }
 
 /// Stdin document for `cello d1 execute --batch --json`: a JSON array of
@@ -1642,26 +1866,12 @@ async fn d1_query_raw_inner(
         None => sql,
     };
     let out = d1.exec(sql, true).await?;
-    let parsed = parse_json_rows(&out);
-    let mut columns: Vec<String> = Vec::new();
-    for row in &parsed {
-        for key in row.keys() {
-            if !columns.iter().any(|c| c == key) {
-                columns.push(key.clone());
-            }
-        }
-    }
+    // Ordered rows: columns follow Cello's emission order, never re-sorted
+    // through the crate `Map`, so positional `raw()` rows always match the
+    // columns. Every other caller reads by name and keeps the sorted parse.
+    let parsed = parse_json_rows_ordered(&out);
     let truncated_rows = parsed.len() > limit;
-    let rows: Vec<Vec<Option<String>>> = parsed
-        .into_iter()
-        .take(limit)
-        .map(|row| {
-            columns
-                .iter()
-                .map(|col| row.get(col).map(cell_value).unwrap_or(None))
-                .collect()
-        })
-        .collect();
+    let (columns, rows) = shape_ordered_rows(parsed.into_iter().take(limit).collect());
     let (rows, truncated_bytes) = fit_query_rows(&columns, rows, RAW_QUERY_MAX_BYTES);
     Ok(RawQueryResult {
         columns,
@@ -2042,6 +2252,88 @@ mod tests {
             "D1_EXEC_ERROR: too many terms in compound SELECT"
         );
         assert_eq!(cello_failure("\n\n"), "cello exited without a message");
+    }
+
+    #[test]
+    fn only_engine_lines_become_tenant_sql_errors() {
+        // The engine's own refusals about the tenant's SQL quote back.
+        assert!(is_engine_error_line("D1_ERROR: no such table: t"));
+        assert!(is_engine_error_line(
+            "D1_EXEC_ERROR: too many terms in compound SELECT"
+        ));
+        assert!(is_engine_error_line(
+            "D1_TYPE_ERROR: cannot bind TEXT to INTEGER"
+        ));
+        // Runner/fleet internals never do: they go through the scrub
+        // boundary instead (paths, node addresses, S3 and lease errors).
+        assert!(!is_engine_error_line(
+            "d1 database \"db\" `migrations_dir` escapes the project directory: /data/runner/projects/slug/…"
+        ));
+        assert!(!is_engine_error_line(
+            "read /tmp/noite-void-exec-123-0.sql: no such file"
+        ));
+        assert!(!is_engine_error_line(
+            "reach the database at http://10.0.0.4:8032/runtime/scope: refused"
+        ));
+        assert!(!is_engine_error_line(
+            "the database refused the request (500): <html>…</html>"
+        ));
+        assert!(!is_engine_error_line(
+            "s3: NoSuchBucket: my-bucket/data.sqlite"
+        ));
+        assert!(!is_engine_error_line("no db for scope-abc"));
+        assert!(!is_engine_error_line("cello exited without a message"));
+    }
+
+    #[test]
+    fn ordered_rows_keep_select_order() {
+        // The parser contract: keys stay in emission order, so an emitting
+        // producer's `SELECT b, a` comes back as columns `[b, a]` with
+        // matching positional cells. (Live, Cello itself emits sorted keys —
+        // see `parse_json_rows_ordered` — so this pins the runner half.)
+        let out = "{\"b\": 1, \"a\": \"x\"}\n{\"b\": 2, \"a\": null}\n";
+        let (columns, rows) = shape_ordered_rows(parse_json_rows_ordered(out));
+        assert_eq!(columns, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("1".to_string()), Some("x".to_string())],
+                vec![Some("2".to_string()), None],
+            ]
+        );
+        // Informational lines and non-objects are skipped, like the
+        // sorted parse.
+        let out = "not json\n[1, 2]\n{\"z\": true}\n";
+        let (columns, rows) = shape_ordered_rows(parse_json_rows_ordered(out));
+        assert_eq!(columns, vec!["z".to_string()]);
+        assert_eq!(rows, vec![vec![Some("1".to_string())]]);
+    }
+
+    #[test]
+    fn ordered_rows_survive_quoting_and_nesting() {
+        let out = "{\"note\": \"a, } { b \\\"c\\\"\", \"n\": {\"k\": [1, 2]}, \"a\": 1}";
+        let parsed = parse_json_rows_ordered(out);
+        assert_eq!(parsed.len(), 1);
+        let keys: Vec<&str> = parsed[0].iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, vec!["note", "n", "a"]);
+        assert_eq!(
+            cell_value(&parsed[0][0].1),
+            Some("a, } { b \"c\"".to_string())
+        );
+        // A truncated line is not a row.
+        assert!(parse_json_line_ordered("{\"a\": 1").is_none());
+        assert!(parse_json_line_ordered("{\"a\": }").is_none());
+    }
+
+    #[test]
+    fn ordered_rows_merge_duplicate_names() {
+        // Cello emits objects, so a duplicate name has no positional row
+        // to keep it in: it merges into the first column (documented in
+        // `parse_json_rows_ordered`).
+        let out = "{\"id\": 1, \"id\": 2}";
+        let (columns, rows) = shape_ordered_rows(parse_json_rows_ordered(out));
+        assert_eq!(columns, vec!["id".to_string()]);
+        assert_eq!(rows, vec![vec![Some("1".to_string())]]);
     }
 
     #[test]
