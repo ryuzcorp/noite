@@ -2273,4 +2273,340 @@ mod tests {
             .expect("read")
             .is_none());
     }
+
+    async fn file_pool(name: &str) -> (SqlitePool, crate::testutil::TempDir) {
+        let guard = crate::testutil::TempDir::new(name);
+        let url = format!("sqlite:{}/noite.sqlite?mode=rwc", guard.path().display());
+        let pool = crate::db::connect(&url).await.expect("connect");
+        apply_schema(&pool).await.expect("targets schema");
+        (pool, guard)
+    }
+
+    /// `orphan_eligible` is the age table the 409 gate and the sweep share:
+    /// closed rows never eligible, fresh rows never eligible, queued rows
+    /// need their own (longer) budget and are spared entirely when the
+    /// caller passes `None` (the boot sweep, before the driver ticks).
+    #[tokio::test]
+    async fn orphan_eligible_encodes_the_age_table() {
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00.000Z")
+            .expect("now")
+            .timestamp_millis();
+        let at = |ago_ms: i64| {
+            chrono::DateTime::from_timestamp_millis(now_ms - ago_ms)
+                .expect("at")
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let row = |status: TargetDeployStatus, updated_at: String| TargetDeployment {
+            id: "d".to_string(),
+            target_id: "t".to_string(),
+            generation: 1,
+            sha: "aaa".to_string(),
+            intent: TargetIntent::Deploy,
+            status,
+            error: None,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            updated_at,
+        };
+        // Closed rows are history, however old.
+        for status in [
+            TargetDeployStatus::Serving,
+            TargetDeployStatus::Superseded,
+            TargetDeployStatus::Failed,
+            TargetDeployStatus::Cancelled,
+            TargetDeployStatus::Stopped,
+        ] {
+            assert!(
+                !orphan_eligible(&row(status, at(10_000_000)), now_ms, 60_000, None),
+                "{status:?} must never be eligible"
+            );
+        }
+        // Fresh in-flight rows are driving, not orphaned.
+        for status in [
+            TargetDeployStatus::Queued,
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            assert!(
+                !orphan_eligible(&row(status, at(1_000)), now_ms, 60_000, Some(120_000)),
+                "{status:?} fresh must not be eligible"
+            );
+        }
+        // Non-queued stages share the stall budget.
+        for status in [
+            TargetDeployStatus::Building,
+            TargetDeployStatus::Checking,
+            TargetDeployStatus::Staging,
+            TargetDeployStatus::Migrating,
+            TargetDeployStatus::Activating,
+        ] {
+            assert!(
+                orphan_eligible(&row(status, at(61_000)), now_ms, 60_000, None),
+                "{status:?} stale must be eligible even when queued rows are spared"
+            );
+        }
+        // Queued rows need their own longer budget, and `None` spares them.
+        assert!(
+            !orphan_eligible(
+                &row(TargetDeployStatus::Queued, at(61_000)),
+                now_ms,
+                60_000,
+                Some(120_000)
+            ),
+            "queued within its own budget must not be eligible"
+        );
+        assert!(
+            orphan_eligible(
+                &row(TargetDeployStatus::Queued, at(121_000)),
+                now_ms,
+                60_000,
+                Some(120_000)
+            ),
+            "queued past its own budget must be eligible"
+        );
+        assert!(
+            !orphan_eligible(
+                &row(TargetDeployStatus::Queued, at(10_000_000)),
+                now_ms,
+                60_000,
+                None
+            ),
+            "boot must spare queued rows the driver is about to claim"
+        );
+        // An unparsable timestamp fails closed toward keeping the row.
+        assert!(!orphan_eligible(
+            &row(TargetDeployStatus::Checking, "not a timestamp".to_string()),
+            now_ms,
+            60_000,
+            None
+        ));
+    }
+
+    /// Restart scenario: a crash leaves in-flight rows with no live token;
+    /// the boot sweep closes the stranded non-queued row but spares the
+    /// queued one the driver is about to claim, the periodic sweep closes
+    /// that too once it outlives its own budget — and the next upload
+    /// advances instead of 409ing on the dead attempt forever.
+    #[tokio::test]
+    async fn sweep_closes_restart_orphans_and_unblocks_upload() {
+        let (pool, _guard) = file_pool("noite-target-sweep").await;
+        seed_app(&pool, "orphan").await;
+        let target = ensure_production_target(&pool, "orphan")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            deployment_id: stuck_id,
+            generation: stuck_gen,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Upload)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        for next in [TargetDeployStatus::Building, TargetDeployStatus::Checking] {
+            assert_eq!(
+                transition(&pool, &target.id, &stuck_id, stuck_gen, next, None)
+                    .await
+                    .expect("step"),
+                TransitionOutcome::Applied
+            );
+        }
+        // The crash: the row stops moving with no live run behind it.
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&stuck_id)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+        // Boot: closes the stranded row, spares nothing else.
+        let closed = sweep_orphaned_attempts(&pool, 60_000, None, &|_: &str| false)
+            .await
+            .expect("boot sweep");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].deployment_id, stuck_id);
+        assert_eq!(
+            get_deployment(&pool, &stuck_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .status,
+            TargetDeployStatus::Failed
+        );
+        // The queued successor is spared by the boot sweep (the driver is
+        // about to claim it), then closed by the periodic sweep once stale.
+        let AdvanceOutcome::Advanced {
+            deployment_id: queued_id,
+            ..
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Upload)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("successor must allocate");
+        };
+        let spared = sweep_orphaned_attempts(&pool, 60_000, None, &|_: &str| false)
+            .await
+            .expect("boot sweep spares queued");
+        assert!(spared.is_empty());
+        assert_eq!(
+            get_deployment(&pool, &queued_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .status,
+            TargetDeployStatus::Queued
+        );
+        sqlx::query("UPDATE target_deployment SET updated_at = ? WHERE id = ?")
+            .bind("2020-01-01T00:00:00.000Z")
+            .bind(&queued_id)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+        // A live token still protects the row; without one it closes.
+        let held =
+            sweep_orphaned_attempts(&pool, 60_000, Some(120_000), &|id: &str| id == queued_id)
+                .await
+                .expect("sweep with live token");
+        assert!(held.is_empty());
+        let closed = sweep_orphaned_attempts(&pool, 60_000, Some(120_000), &|_: &str| false)
+            .await
+            .expect("periodic sweep");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].deployment_id, queued_id);
+        // Nothing in flight: the next upload advances instead of 409ing.
+        assert!(in_flight_deployment(&pool, &target.id)
+            .await
+            .expect("read")
+            .is_none());
+        assert!(
+            advance_desired_unless_in_flight(&pool, &target.id, "ccc", TargetIntent::Upload)
+                .await
+                .expect("strict advance")
+                .is_applied()
+        );
+    }
+
+    /// `force_cancel_attempt` moves a still in-flight row to cancelled (a
+    /// repeat re-closes idempotently; the stop already took effect), while
+    /// a pipeline-closed row or a miss refuses — so the cancel handler
+    /// answers 200 exactly when the stop owns the row.
+    #[tokio::test]
+    async fn force_cancel_closes_only_in_flight_rows() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "forcecancel").await;
+        let target = ensure_production_target(&pool, "forcecancel")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced { deployment_id, .. } =
+            advance_desired(&pool, &target.id, "aaa", TargetIntent::Upload)
+                .await
+                .expect("advance aaa")
+        else {
+            panic!("advance must allocate");
+        };
+        assert!(force_cancel_attempt(&pool, &deployment_id, "stop")
+            .await
+            .expect("force"));
+        assert_eq!(
+            get_deployment(&pool, &deployment_id)
+                .await
+                .expect("read")
+                .expect("row")
+                .status,
+            TargetDeployStatus::Cancelled
+        );
+        // Re-closing an already-cancelled row is idempotent (the stop
+        // already took effect); pipeline-closed rows and misses refuse.
+        assert!(force_cancel_attempt(&pool, &deployment_id, "stop")
+            .await
+            .expect("repeat"));
+        let AdvanceOutcome::Advanced {
+            deployment_id: failed_id,
+            generation: failed_gen,
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Upload)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("successor must allocate");
+        };
+        assert_eq!(
+            transition(
+                &pool,
+                &target.id,
+                &failed_id,
+                failed_gen,
+                TargetDeployStatus::Failed,
+                Some("boom")
+            )
+            .await
+            .expect("fail"),
+            TransitionOutcome::Applied
+        );
+        assert!(!force_cancel_attempt(&pool, &failed_id, "stop")
+            .await
+            .expect("closed"));
+        assert!(!force_cancel_attempt(&pool, "missing", "stop")
+            .await
+            .expect("missing"));
+    }
+
+    /// Concurrent strict advances fork no second attempt: one winner
+    /// advances, every loser names it, and an idempotent retry of the
+    /// winner's SHA coalesces instead of refusing.
+    #[tokio::test]
+    async fn concurrent_strict_advances_elect_one_winner() {
+        let (pool, _guard) = file_pool("noite-target-race").await;
+        seed_app(&pool, "race").await;
+        let target = ensure_production_target(&pool, "race").await.expect("prod");
+        let target_id = target.id.clone();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let pool = pool.clone();
+            let target_id = target_id.clone();
+            handles.push(tokio::spawn(async move {
+                advance_desired_unless_in_flight(
+                    &pool,
+                    &target_id,
+                    &format!("sha-{i}"),
+                    TargetIntent::Upload,
+                )
+                .await
+                .expect("strict advance")
+            }));
+        }
+        let mut advanced = Vec::new();
+        let mut refused = Vec::new();
+        for handle in handles {
+            match handle.await.expect("join") {
+                AdvanceOutcome::Advanced { deployment_id, .. } => advanced.push(deployment_id),
+                AdvanceOutcome::RefusedInFlight { deployment_id } => refused.push(deployment_id),
+                other => panic!("unexpected strict outcome: {other:?}"),
+            }
+        }
+        assert_eq!(advanced.len(), 1, "exactly one upload must win");
+        assert_eq!(refused.len(), 7);
+        for loser in &refused {
+            assert_eq!(*loser, advanced[0], "every loser must name the winner");
+        }
+        let winner = in_flight_deployment(&pool, &target_id)
+            .await
+            .expect("read")
+            .expect("driving");
+        assert_eq!(winner.id, advanced[0]);
+        // The winner's own SHA retries coalesce; a new SHA still refuses.
+        let winner_sha = winner.sha.clone();
+        assert!(matches!(
+            advance_desired_unless_in_flight(&pool, &target_id, &winner_sha, TargetIntent::Upload)
+                .await
+                .expect("retry"),
+            AdvanceOutcome::CoalescedSameSha { .. }
+        ));
+        assert!(matches!(
+            advance_desired_unless_in_flight(&pool, &target_id, "sha-new", TargetIntent::Upload)
+                .await
+                .expect("late"),
+            AdvanceOutcome::RefusedInFlight { .. }
+        ));
+    }
 }
