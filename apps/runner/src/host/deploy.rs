@@ -3791,12 +3791,13 @@ async fn migration_deployment_closed(
 
 /// One `cello d1 execute --json` against this target's own bucket: the same
 /// invocation shape the tenant migrator uses, so the SQL lands in the
-/// tenant's own D1 only. Returns the decoded value on success.
-async fn cello_d1_execute_json(
+/// tenant's own D1 only. Status-checked; stdout returned for the caller to
+/// interpret.
+async fn cello_d1_execute_output(
     ctx: &LockRecoverCtx<'_>,
     db_name: &str,
     sql: &str,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<crate::host::exec::CmdOutput> {
     let Some(project) = ctx.deploy_root.to_str() else {
         anyhow::bail!("deploy root is not valid UTF-8");
     };
@@ -3836,22 +3837,69 @@ async fn cello_d1_execute_json(
                 .collect::<String>()
         );
     }
+    Ok(output)
+}
+/// A `cello d1 execute` read: the status-checked output parsed as JSON.
+/// Callers run the same statement shape the tenant migrator uses, so the
+/// SQL lands in the tenant's own D1 only.
+async fn cello_d1_execute_json(
+    ctx: &LockRecoverCtx<'_>,
+    db_name: &str,
+    sql: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let output = cello_d1_execute_output(ctx, db_name, sql).await?;
     let stdout = String::from_utf8(output.stdout)
         .map_err(|e| anyhow::anyhow!("cello d1 execute output is not UTF-8: {e}"))?;
     serde_json::from_str(&stdout)
         .map_err(|e| anyhow::anyhow!("cello d1 execute output does not parse: {e}"))
 }
+/// A `cello d1 execute` write (the recovery's `DELETE`/`UPDATE`): the CLI
+/// prints nothing on statements, so only the exit status matters — the
+/// strict `SELECT` after verifies the actual state. Shares the invocation
+/// (and the tenant scoping) with the read above.
+async fn cello_d1_execute_write(
+    ctx: &LockRecoverCtx<'_>,
+    db_name: &str,
+    sql: &str,
+) -> anyhow::Result<()> {
+    cello_d1_execute_output(ctx, db_name, sql).await.map(|_| ())
+}
+/// The verify read after a recovery write: exit status still decides
+/// failure, but empty stdout means the `SELECT` matched no rows (the lock
+/// is gone — the release worked), not a broken channel. Anything
+/// non-empty must parse, so a garbled answer still vetoes.
+async fn cello_d1_execute_optional_json(
+    ctx: &LockRecoverCtx<'_>,
+    db_name: &str,
+    sql: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let output = cello_d1_execute_output(ctx, db_name, sql).await?;
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| anyhow::anyhow!("cello d1 execute output is not UTF-8: {e}"))?;
+    if stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&stdout)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("cello d1 execute output does not parse: {e}"))
+}
 
-/// The first data row of a `d1 execute --json` value: a bare array, or an
-/// object carrying the rows under `results`.
+/// The first data row of a `d1 execute --json` value: a bare array, an
+/// object carrying the rows under `results`, or the row itself as a bare
+/// object — what the CLI returns for a single-row `SELECT` (observed live:
+/// `{"acquired_at":"…","attempt_id":"migatt_…"}`). Anything else (a scalar,
+/// null, an empty array) is no row.
 fn d1_first_row(value: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
     match value {
         serde_json::Value::Array(rows) => rows.first()?.as_object(),
-        serde_json::Value::Object(map) => map.get("results")?.as_array()?.first()?.as_object(),
+        serde_json::Value::Object(map) => match map.get("results") {
+            Some(results) => results.as_array()?.first()?.as_object(),
+            // No `results` envelope: the object is the row itself.
+            None => Some(map),
+        },
         _ => None,
     }
 }
-
 /// Release a dead attempt's D1-side lock on every database it still holds,
 /// then retry the migrate once with a fresh attempt: returns the retry's
 /// response when at least one database released, `None` when the holder is
@@ -3869,6 +3917,10 @@ async fn recover_dead_migration_lock(
     deployment_id: &str,
 ) -> Option<void_migrate::MigrateResponse> {
     if !migration_holder_id_valid(holder) {
+        tracing::info!(
+            holder,
+            "dead-lock recovery: holder id is not a runner-driven attempt; keeping the lock"
+        );
         return None;
     }
     let mapping = match crate::deployment_target::find_void_migration_attempt(
@@ -3882,7 +3934,13 @@ async fn recover_dead_migration_lock(
             return None;
         }
     };
-    let mapping = mapping?;
+    let Some(mapping) = mapping else {
+        tracing::info!(
+            holder,
+            "dead-lock recovery: holder names no runner attempt for this app; keeping the lock"
+        );
+        return None;
+    };
     if !migration_deployment_closed(ctx.pool, ctx.app_id, &mapping.deployment_id).await {
         tracing::info!(
             holder,
@@ -3890,9 +3948,23 @@ async fn recover_dead_migration_lock(
         );
         return None;
     }
-    let db_names = migrating_d1_databases(ctx.deploy_root)
-        .await
-        .unwrap_or_default();
+    let db_names = match migrating_d1_databases(ctx.deploy_root).await {
+        Ok(names) => names,
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "dead-lock recovery: cannot list the deploy's D1 databases; keeping the lock"
+            );
+            return None;
+        }
+    };
+    if db_names.is_empty() {
+        tracing::info!(
+            holder,
+            "dead-lock recovery: the deploy declares no D1 databases; keeping the lock"
+        );
+        return None;
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     // A dead attempt can hold several databases (one lock row each): release
     // in every matching one first, then retry once — stopping at the first
@@ -3915,6 +3987,11 @@ async fn recover_dead_migration_lock(
         }
     }
     if released == 0 {
+        tracing::info!(
+            holder,
+            dbs = ?db_names,
+            "dead-lock recovery: holder present in no D1 database; keeping the lock"
+        );
         return None;
     }
     let attempt_id = void_migrate::mint_attempt_id();
@@ -3940,20 +4017,44 @@ async fn recover_dead_lock_in_db(
     now_ms: i64,
     log: bool,
 ) -> Option<()> {
-    let lock_value = cello_d1_execute_json(
+    let lock_value = match cello_d1_execute_json(
         ctx,
         db_name,
         "SELECT attempt_id, acquired_at FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
     )
     .await
-    .ok()?;
-    let row = d1_first_row(&lock_value)?;
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::warn!(
+                db = %db_name,
+                error = %format!("{e:#}").chars().take(300).collect::<String>(),
+                "dead-lock recovery: lock read failed; keeping the lock"
+            );
+            return None;
+        }
+    };
+    let Some(row) = d1_first_row(&lock_value) else {
+        tracing::warn!(
+            db = %db_name,
+            raw = %serde_json::to_string(&lock_value).unwrap_or_default().chars().take(300).collect::<String>(),
+            "dead-lock recovery: lock read answered an unrecognized shape; keeping the lock"
+        );
+        return None;
+    };
     let holder_matches = row.get("attempt_id").and_then(|v| v.as_str()) == Some(holder);
     let stale = row
         .get("acquired_at")
         .and_then(|v| v.as_str())
         .is_some_and(|at| migration_lock_stale(at, now_ms));
     if !dead_lock_reclaimable(true, true, holder_matches, stale) {
+        tracing::info!(
+            db = %db_name,
+            holder,
+            lock_attempt = ?row.get("attempt_id").and_then(|v| v.as_str()),
+            acquired_at = ?row.get("acquired_at").and_then(|v| v.as_str()),
+            "dead-lock recovery: lock is live or names another attempt; keeping the lock"
+        );
         return None;
     }
     if log {
@@ -3969,11 +4070,12 @@ async fn recover_dead_lock_in_db(
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let release_sql =
         format!("DELETE FROM _void_migration_lock WHERE name = 'app' AND attempt_id = '{holder}'");
-    if cello_d1_execute_json(ctx, db_name, &release_sql)
-        .await
-        .is_err()
-    {
-        tracing::warn!(db = %db_name, "dead-lock recovery: lock delete failed");
+    if let Err(e) = cello_d1_execute_write(ctx, db_name, &release_sql).await {
+        tracing::warn!(
+            db = %db_name,
+            error = %format!("{e:#}").chars().take(300).collect::<String>(),
+            "dead-lock recovery: lock delete failed"
+        );
         return None;
     }
     let close_sql = format!(
@@ -3981,23 +4083,37 @@ async fn recover_dead_lock_in_db(
          error = 'released by the runner: owning deploy closed with the attempt still running' \
          WHERE attempt_id = '{holder}' AND status = 'running'"
     );
-    if cello_d1_execute_json(ctx, db_name, &close_sql)
-        .await
-        .is_err()
-    {
-        tracing::warn!(db = %db_name, "dead-lock recovery: attempt close failed");
+    if let Err(e) = cello_d1_execute_write(ctx, db_name, &close_sql).await {
+        tracing::warn!(
+            db = %db_name,
+            error = %format!("{e:#}").chars().take(300).collect::<String>(),
+            "dead-lock recovery: attempt close failed"
+        );
         return None;
     }
     // Verify before retrying: the lock must be gone or name another attempt
     // (a concurrent run took it — never steal that one).
-    let verify = cello_d1_execute_json(
+    let verify = match cello_d1_execute_optional_json(
         ctx,
         db_name,
         "SELECT attempt_id FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
     )
     .await
-    .ok()?;
-    let still_ours = d1_first_row(&verify)
+    {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::warn!(
+                db = %db_name,
+                error = %format!("{e:#}").chars().take(300).collect::<String>(),
+                "dead-lock recovery: lock verify read failed; keeping the lock"
+            );
+            return None;
+        }
+    };
+    // No rows (empty stdout): the release worked, the lock is gone.
+    let still_ours = verify
+        .as_ref()
+        .and_then(d1_first_row)
         .and_then(|row| row.get("attempt_id"))
         .and_then(|v| v.as_str())
         == Some(holder);
@@ -6451,7 +6567,7 @@ mod tests {
     use super::{
         abort_step_runs, activate_after_staged_migrate, ci_cache_volume,
         ci_cache_volume_install_prefix, ci_cache_volume_prefix, ci_container_budgets,
-        contained_deploy_root, convert_failure_detail, dead_lock_reclaimable,
+        contained_deploy_root, convert_failure_detail, d1_first_row, dead_lock_reclaimable,
         decide_staged_delivery, divert_restore_plan, export_d1_database, failure_summary, go_arch,
         has_build_script, has_pending_tenant_migrations, has_pending_void_migrations,
         log_migrate_warnings, migrate_void_app, migrate_void_app_staged,
@@ -8871,6 +8987,53 @@ mod tests {
         assert!(migration_lock_stale("2020-01-01T00:00:00.000Z", now_ms));
         assert!(!migration_lock_stale("2026-06-01T00:00:00.000Z", now_ms));
         assert!(!migration_lock_stale("not a timestamp", now_ms));
+    }
+    /// `d1_first_row` reads every `cello d1 execute --json` row shape: the
+    /// bare object the CLI returns for a single-row `SELECT` (the shape a
+    /// planted stale lock answered live while the old code vetoed on it),
+    /// plus the bare-array and `{results}` envelopes. Scalars and empty
+    /// arrays are no row, so a lock read that answers one keeps the lock.
+    #[test]
+    fn d1_first_row_reads_the_cli_row_shapes() {
+        // Observed live from the lock read: a bare row object.
+        let bare: serde_json::Value = serde_json::from_str(
+            r#"{"acquired_at":"2026-12-07T03:00:00.000Z","attempt_id":"migatt_30zs90p1wcm1"}"#,
+        )
+        .expect("bare row parses");
+        let row = d1_first_row(&bare).expect("bare object is the row");
+        assert_eq!(
+            row.get("attempt_id").and_then(|v| v.as_str()),
+            Some("migatt_30zs90p1wcm1")
+        );
+        // Bare array: the first object wins, an empty one is no row.
+        let array: serde_json::Value =
+            serde_json::from_str(r#"[{"attempt_id":"migatt_aaa"},{"attempt_id":"migatt_bbb"}]"#)
+                .expect("array parses");
+        assert_eq!(
+            d1_first_row(&array)
+                .expect("array row")
+                .get("attempt_id")
+                .and_then(|v| v.as_str()),
+            Some("migatt_aaa")
+        );
+        assert!(
+            d1_first_row(&serde_json::Value::Array(vec![])).is_none(),
+            "empty array is no row"
+        );
+        // `{results}` envelope.
+        let enveloped: serde_json::Value =
+            serde_json::from_str(r#"{"results":[{"attempt_id":"migatt_ccc"}],"success":true}"#)
+                .expect("envelope parses");
+        assert_eq!(
+            d1_first_row(&enveloped)
+                .expect("envelope row")
+                .get("attempt_id")
+                .and_then(|v| v.as_str()),
+            Some("migatt_ccc")
+        );
+        // Scalars are no row.
+        assert!(d1_first_row(&serde_json::Value::Null).is_none());
+        assert!(d1_first_row(&serde_json::json!(42)).is_none());
     }
 
     /// The closed check: a live token vetoes, an in-flight legacy row
