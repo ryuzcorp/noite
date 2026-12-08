@@ -203,6 +203,14 @@ impl Cancels {
             .insert(deploy_id.to_string(), token.clone());
         token
     }
+    /// Whether a live token names `deploy_id`: a run owns this deployment
+    /// right now. The orphan sweep and the 409 gate share this: a stale
+    /// in-flight row without a token belongs to no live run. A committed
+    /// (past the point of no return) run still holds its token until it
+    /// ends, so this never mistakes a committed run for an orphan.
+    pub fn contains(&self, deploy_id: &str) -> bool {
+        self.guard_map().contains_key(deploy_id)
+    }
 
     /// Trip the live token for `deploy_id`, unless its run already committed
     /// (it started activating: nothing is left to stop).

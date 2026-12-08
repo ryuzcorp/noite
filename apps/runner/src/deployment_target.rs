@@ -74,10 +74,11 @@ pub mod store;
 pub use status::{PinReason, TargetDeployStatus, TargetIntent, TargetKind};
 #[allow(unused_imports)]
 pub use store::{
-    advance_desired, delete_target, ensure_preview_target, ensure_production_target,
-    fail_if_queued, get_deployment, get_target, in_flight_deployment, next_queued,
-    open_deployment, queued_attempts,
-    record_attempt_deploy_id, record_pin, resume_target, routable_state, supersede_claim,
-    transition, try_activate, ActivationOutcome, AdvanceOutcome, DeploymentTarget,
-    FailQueuedOutcome, PinRecord, RoutableState, TargetDeployment, TransitionOutcome,
+    advance_desired, advance_desired_unless_in_flight, delete_target, ensure_preview_target,
+    ensure_production_target, fail_if_queued, force_cancel_attempt, get_deployment, get_target,
+    in_flight_deployment, next_queued, open_deployment, orphan_eligible, queued_attempts,
+    record_attempt_deploy_id, record_pin, resume_target, routable_state, served_deployments,
+    supersede_claim, sweep_orphaned_attempts, transition, try_activate, ActivationOutcome,
+    AdvanceOutcome, DeploymentTarget, FailQueuedOutcome, OrphanSweep, PinRecord, RoutableState,
+    TargetDeployment, TransitionOutcome,
 };

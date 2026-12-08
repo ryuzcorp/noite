@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use crate::{
     db,
     deployment_target::{
-        advance_desired, ensure_production_target, get_deployment, in_flight_deployment,
-        open_deployment, AdvanceOutcome, TargetDeployStatus, TargetIntent,
+        advance_desired_unless_in_flight, ensure_production_target, get_deployment,
+        in_flight_deployment, open_deployment, AdvanceOutcome, TargetDeployStatus, TargetIntent,
     },
     host::{exec, s3},
     models::now_iso,
@@ -29,6 +29,20 @@ use super::{
     manifest::Validated,
 };
 use axum::response::IntoResponse;
+
+/// The stock CLI's concurrent-deploy refusal: 409 naming the winning
+/// attempt id, pointing the operator at `project status`. The pre-stage
+/// gate and the atomic advance share this shape so a race between them is
+/// invisible to the caller.
+fn conflict_in_progress(deployment_id: &str) -> axum::response::Response {
+    (
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(
+            serde_json::json!({ "error": "deploy in progress", "deployment": deployment_id }),
+        ),
+    )
+        .into_response()
+}
 
 /// S3 key of one upload artifact's tip bundle. Content-addressed, under the
 /// app's slug prefix (so app purge and slug rename move it with everything
@@ -153,7 +167,10 @@ pub async fn drive_upload(
     // shape the stock CLI parses (`deployment`), pointing the operator at
     // `project status` instead of forking a second attempt. The idempotent
     // retry above already replayed, so anything in flight here is a
-    // genuinely concurrent deploy.
+    // genuinely concurrent deploy. Rows the orphan sweep would close (no
+    // live run, no progress for the stall budget — a restart left them
+    // behind) do not block: the sweep closes them, and the atomic advance
+    // below re-checks inside its own transaction.
     if let Some(active) = in_flight_deployment(&state.pool, &target.id)
         .await
         .map_err(|e| {
@@ -164,14 +181,16 @@ pub async fn drive_upload(
                 "authority unavailable".into(),
             )
         })?
+        .filter(|active| {
+            !crate::deployment_target::orphan_eligible(
+                active,
+                chrono::Utc::now().timestamp_millis(),
+                crate::lifecycle::DEPLOY_STUCK_MS,
+                Some(crate::lifecycle::DEPLOY_STUCK_MS.saturating_mul(2)),
+            ) || crate::host::cancel::CANCELS.contains(&active.id)
+        })
     {
-        return Err((
-            StatusCode::CONFLICT,
-            axum::Json(
-                serde_json::json!({ "error": "deploy in progress", "deployment": active.id }),
-            ),
-        )
-            .into_response());
+        return Err(conflict_in_progress(&active.id));
     }
     let manifest = validated.manifest.clone();
     let artifact_digest = validated.artifact_digest.clone();
@@ -233,16 +252,20 @@ pub async fn drive_upload(
         }
     };
     let _ = tokio::fs::remove_dir_all(&work).await;
-    let outcome = advance_desired(&state.pool, &target.id, &sha, TargetIntent::Upload)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "void advance failed");
-            err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "authority unavailable".into(),
-            )
-        })?;
+    // The strict advance re-checks the conflict inside the bump transaction:
+    // two POSTs that both passed the pre-stage gate above cannot fork two
+    // attempts — the loser 409s naming the winner, in the same shape.
+    let outcome =
+        advance_desired_unless_in_flight(&state.pool, &target.id, &sha, TargetIntent::Upload)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "void advance failed");
+                err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "authority unavailable".into(),
+                )
+            })?;
     let deployment_id = match outcome {
         AdvanceOutcome::Advanced { deployment_id, .. } => deployment_id,
         AdvanceOutcome::CoalescedSameSha { generation } => {
@@ -264,6 +287,9 @@ pub async fn drive_upload(
                     "message": format!("target is pinned by an operator stop/rollback{}; resume it or push a newer sha",
                         pinned_sha.map(|s| format!(" (pinned: {s})")).unwrap_or_default()) })),
             ).into_response());
+        }
+        AdvanceOutcome::RefusedInFlight { deployment_id } => {
+            return Err(conflict_in_progress(&deployment_id));
         }
     };
     let now = now_iso();

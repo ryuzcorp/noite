@@ -344,6 +344,20 @@ async fn reconcile_once(
         // A stalled row spends the automatic-deploy budget like a failure.
         crate::host::auto_deploy::note_stalled(pool, &swept).await;
     }
+    // Attempts no live run owns (a crashed run that never closed its row):
+    // without this the 409 gate blocks the target forever. Queued rows get
+    // twice the budget, mirroring the legacy stall sweep above.
+    let orphaned = crate::deployment_target::sweep_orphaned_attempts(
+        pool,
+        DEPLOY_STUCK_MS,
+        Some(DEPLOY_STUCK_MS.saturating_mul(2)),
+        &|id| crate::host::cancel::CANCELS.contains(id),
+    )
+    .await
+    .unwrap_or_default();
+    if !orphaned.is_empty() {
+        tracing::info!(swept = orphaned.len(), "swept orphaned attempts");
+    }
 
     // Push-driven fast path (T2.2): every queued tip deploys this tick. The
     // sweep below only covers bundles written behind the runner's back.

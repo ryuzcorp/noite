@@ -175,6 +175,10 @@ pub async fn enter(
         AdvanceOutcome::RefusedPinned { pinned_sha } => {
             Ok(FenceEnter::RefusedPinned { pinned_sha })
         }
+        // Unreachable through the superseding entry point (only the upload
+        // path refuses in-flight): converge like a coalesced run instead of
+        // forking a second attempt for one target.
+        AdvanceOutcome::RefusedInFlight { .. } => Ok(FenceEnter::SkipSameSha),
     }
 }
 

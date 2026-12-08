@@ -29,7 +29,7 @@ use super::{err, projects::app_scoped, schema::apply_schema};
 /// The stock CLI's status words: its cancel picker only offers `pending`,
 /// `uploading`, `migrating` and `prerendering`, and its rollback picker only
 /// `live`. In-flight rows map onto the picker's words; a superseded
-/// deployment went live and its bundle stays reactivatable, so it reads
+/// deployment that went live and whose bundle stays reactivatable reads
 /// `live` too (told apart by `activeDeploymentId`).
 fn status_word(status: TargetDeployStatus) -> &'static str {
     match status {
@@ -75,6 +75,20 @@ fn project_manifest(stored: &str) -> String {
     }
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
 }
+/// The deployments list's word for one row: like [`status_word`], except a
+/// `Superseded` attempt that never served traffic reads `canceled` instead
+/// of `live` — its run was replaced before it drove anything, so the CLI's
+/// rollback picker (which only offers `live`) must not offer it. `served`
+/// is the attempt's marker (`deployment_served`), or true for the current
+/// serving row. The refusal paths keep the pure `status_word`: they answer
+/// for a closed row whose picker word no longer matters.
+fn list_word(status: TargetDeployStatus, served: bool) -> &'static str {
+    match status {
+        TargetDeployStatus::Superseded if !served => "canceled",
+        _ => status_word(status),
+    }
+}
+
 /// `GET /projects/:id/deployments`: the production target's attempts,
 /// newest first, with the serving id highlighted.
 pub async fn list_deployments_handler(
@@ -133,6 +147,20 @@ pub async fn list_deployments_handler(
             metas.insert(id, (client_sha, manifest_json));
         }
     }
+    // The served marker for the page's superseded rows: an attempt that
+    // served before a newer activation replaced it stays a rollback
+    // candidate (`live`); one superseded before it ever served reads
+    // `canceled` — its run was replaced, and the CLI only offers `live`
+    // rows for rollback. The current serving row counts as served without
+    // a marker read (it predates the marker table on upgraded installs).
+    let non_serving: Vec<String> = rows
+        .iter()
+        .filter(|(dep_id, _, _, _, _, _)| serving.as_deref() != Some(dep_id.as_str()))
+        .map(|(dep_id, _, _, _, _, _)| dep_id.clone())
+        .collect();
+    let served = crate::deployment_target::served_deployments(&state.pool, &non_serving)
+        .await
+        .unwrap_or_default();
     let mut deployments = Vec::new();
     for (dep_id, sha, _intent, error, created_at, updated_at) in rows {
         let status_row: Option<(String,)> =
@@ -152,9 +180,10 @@ pub async fn list_deployments_handler(
             .and_then(|(s,)| deployment_status_from_str(&s))
             .unwrap_or(TargetDeployStatus::Failed);
         let live = serving.as_deref() == Some(dep_id.as_str());
+        let word = list_word(status, live || served.contains(&dep_id));
         deployments.push(json!({
              "id": dep_id,
-             "status": status_word(status),
+             "status": word,
              "source": "upload",
              "commit": client_sha,
             "manifest": match manifest_json.as_deref().filter(|s| !s.is_empty()) { Some(stored) => Value::String(project_manifest(stored)), None => Value::Null },
@@ -220,6 +249,35 @@ fn cancel_refusal(status: TargetDeployStatus) -> Option<(&'static str, String)> 
     Some((status_word(status), message.to_string()))
 }
 
+/// Best-effort cancel audit: a failure to append never fails the stop
+/// itself (the guarded row write already decided), it only logs. Success
+/// and refusal both record, so the audit trail tells a stopped deploy from
+/// one the pipeline owned past the point of no return.
+async fn audit_cancel(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    app_id: &str,
+    target_id: &str,
+    sha: &str,
+    outcome: &str,
+) {
+    crate::authority::write_audit(
+        pool,
+        &crate::authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "void.project.cancel".to_string(),
+            project_id: Some(app_id.to_string()),
+            target_id: Some(target_id.to_string()),
+            sha: Some(sha.to_string()),
+            scopes: access.scopes.clone(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    .ok();
+}
+
 /// Cancel an in-flight deployment. Up to and including staging the stop trips
 /// the pipeline's token (the run aborts before it activates) and closes the
 /// row as cancelled; past that the attempt owns its outcome and the stop is
@@ -258,6 +316,15 @@ pub async fn cancel_handler(
         }
     };
     if let Some((word, message)) = cancel_refusal(row.status) {
+        audit_cancel(
+            &state.pool,
+            &access,
+            &app.id,
+            &target.id,
+            &row.sha,
+            "refused",
+        )
+        .await;
         return (
             StatusCode::CONFLICT,
             Json(
@@ -271,16 +338,24 @@ pub async fn cancel_handler(
     // above. A missing token means the run has not registered yet (a queued
     // row the driver has not claimed) or already ended: the guarded row
     // write below decides, not the registry.
-    if matches!(
-        crate::host::cancel::CANCELS.cancel(&row.id),
-        crate::host::cancel::CancelOutcome::Committed
-    ) {
+    let trip = crate::host::cancel::CANCELS.cancel(&row.id);
+    if matches!(trip, crate::host::cancel::CancelOutcome::Committed) {
+        audit_cancel(
+            &state.pool,
+            &access,
+            &app.id,
+            &target.id,
+            &row.sha,
+            "refused",
+        )
+        .await;
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "deployment already completed", "status": status_word(row.status), "message": "the deployment is already activating; wait for it to finish" })),
         )
             .into_response();
     }
+    let tripped = matches!(trip, crate::host::cancel::CancelOutcome::Signalled);
     match transition(
         &state.pool,
         &target.id,
@@ -291,14 +366,61 @@ pub async fn cancel_handler(
     )
     .await
     {
-        Ok(TransitionOutcome::Applied) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
-        )
-            .into_response(),
+        Ok(TransitionOutcome::Applied) => {
+            audit_cancel(&state.pool, &access, &app.id, &target.id, &row.sha, "ok").await;
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
+            )
+                .into_response()
+        }
+        // The stop tripped the run's token but a newer generation won the
+        // target between the trip and the write: the trip still took effect
+        // (the run cannot activate past its commit point), so the stop
+        // answers 200 and the row is force-closed as cancelled — answering
+        // 409 "already completed" would lie about a stop that landed.
+        Ok(TransitionOutcome::RefusedStale { .. }) if tripped => {
+            match crate::deployment_target::force_cancel_attempt(
+                &state.pool,
+                &row.id,
+                "Deployment was canceled",
+            )
+            .await
+            {
+                Ok(true) => {
+                    audit_cancel(&state.pool, &access, &app.id, &target.id, &row.sha, "ok").await;
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "deploymentId": row.id, "status": "canceled", "error": "Deployment was canceled" })),
+                    )
+                        .into_response()
+                }
+                _ => {
+                    audit_cancel(
+                        &state.pool,
+                        &access,
+                        &app.id,
+                        &target.id,
+                        &row.sha,
+                        "refused",
+                    )
+                    .await;
+                    stale_cancel_refusal(&state.pool, &row.id).await
+                }
+            }
+        }
         // Lost the race with the pipeline (or a second stop): answer from
         // the row, which is the newer truth.
         Ok(_) => {
+            audit_cancel(
+                &state.pool,
+                &access,
+                &app.id,
+                &target.id,
+                &row.sha,
+                "refused",
+            )
+            .await;
             let current = get_deployment(&state.pool, &row.id)
                 .await
                 .ok()
@@ -322,6 +444,24 @@ pub async fn cancel_handler(
     }
 }
 
+/// The row moved underneath a stop whose token trip had already landed (or
+/// the force-close lost to it): answer 409 from the row, the newer truth.
+async fn stale_cancel_refusal(
+    pool: &sqlx::SqlitePool,
+    deployment_id: &str,
+) -> axum::response::Response {
+    let current = get_deployment(pool, deployment_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| status_word(row.status))
+        .unwrap_or("canceled");
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": "deployment already completed", "status": current })),
+    )
+        .into_response()
+}
 #[derive(Deserialize)]
 pub(crate) struct RollbackBody {
     #[serde(rename = "deploymentId")]
@@ -473,8 +613,8 @@ mod tests {
             (TargetDeployStatus::Migrating, "migrating"),
             (TargetDeployStatus::Activating, "prerendering"),
             (TargetDeployStatus::Serving, "live"),
-            // Superseded bundles stay rollback-eligible: the CLI only offers
-            // retained `live` deployments, so they read `live` too.
+            // The refusal paths keep the pure word; the list refines
+            // unserved superseded rows to `canceled` (see below).
             (TargetDeployStatus::Superseded, "live"),
             (TargetDeployStatus::Failed, "failed"),
             (TargetDeployStatus::Cancelled, "canceled"),
@@ -482,6 +622,19 @@ mod tests {
         ] {
             assert_eq!(status_word(status), word, "{status:?}");
         }
+    }
+    /// The list separates served superseded attempts from replaced ones: a
+    /// superseded bundle that served stays a `live` rollback candidate,
+    /// while one replaced before it ever served reads `canceled` so the
+    /// CLI's rollback picker never offers it. Every other state matches
+    /// the pure table above.
+    #[test]
+    fn list_word_marks_only_served_superseded_live() {
+        assert_eq!(list_word(TargetDeployStatus::Superseded, true), "live");
+        assert_eq!(list_word(TargetDeployStatus::Superseded, false), "canceled");
+        assert_eq!(list_word(TargetDeployStatus::Serving, false), "live");
+        assert_eq!(list_word(TargetDeployStatus::Failed, true), "failed");
+        assert_eq!(list_word(TargetDeployStatus::Queued, false), "pending");
     }
 
     /// The stoppable set and the refusal set partition the states: up to and

@@ -1051,6 +1051,12 @@ async fn reconcile_project(
                     stats.pins_held += 1;
                     tracing::info!(app_id = %binding.app_id, sha = %sha, "production tip is operator-pinned; holding");
                 }
+                // Unreachable through the superseding entry point (only the
+                // upload path refuses in-flight): hold the tick like a pin.
+                AdvanceOutcome::RefusedInFlight { .. } => {
+                    stats.pins_held += 1;
+                    tracing::info!(app_id = %binding.app_id, sha = %sha, "production tip lost a busy target; holding");
+                }
             }
         }
         record_observation(pool, &binding.app_id, Some(sha), &now).await?;
@@ -1083,6 +1089,12 @@ async fn reconcile_project(
                 AdvanceOutcome::RefusedPinned { .. } => {
                     stats.pins_held += 1;
                     tracing::info!(app_id = %binding.app_id, source_ref = %target.source_ref, "preview tip is operator-pinned; holding");
+                }
+                // Unreachable through the superseding entry point (only the
+                // upload path refuses in-flight): hold the tick like a pin.
+                AdvanceOutcome::RefusedInFlight { .. } => {
+                    stats.pins_held += 1;
+                    tracing::info!(app_id = %binding.app_id, source_ref = %target.source_ref, "preview tip lost a busy target; holding");
                 }
             }
         }
@@ -1515,6 +1527,9 @@ pub async fn pr_opened_with(
                 .map_err(|e| anyhow::anyhow!("pr metadata record failed: {e:#}"))?;
         }
         AdvanceOutcome::RefusedPinned { .. } => {}
+        // Unreachable through the superseding entry point (only the upload
+        // path refuses in-flight): no PR metadata to record.
+        AdvanceOutcome::RefusedInFlight { .. } => {}
     }
     Ok(match outcome {
         AdvanceOutcome::Advanced {
@@ -1530,6 +1545,11 @@ pub async fn pr_opened_with(
         AdvanceOutcome::RefusedPinned { pinned_sha } => {
             tracing::info!(app_id = %app_id, branch = %branch, "PR trigger hit the operator pin; holding");
             PrTriggerOutcome::RefusedPinned { pinned_sha }
+        }
+        // Unreachable through the superseding entry point: fail loudly
+        // rather than fabricate a trigger outcome for a busy target.
+        AdvanceOutcome::RefusedInFlight { .. } => {
+            anyhow::bail!("PR trigger lost a busy target; retry the tick")
         }
     })
 }

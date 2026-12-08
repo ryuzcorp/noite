@@ -88,3 +88,13 @@ CREATE INDEX IF NOT EXISTS idx_target_deployment_status
   ON target_deployment(target_id, status);
 CREATE INDEX IF NOT EXISTS idx_target_deployment_deploy
   ON target_deployment(deploy_id);
+-- Every attempt that ever served traffic (`try_activate` applied for it).
+-- The attempt row itself cannot record this: its status moves on to
+-- `superseded` when the next generation activates, and the list endpoint
+-- must still tell a rollback candidate that served from one that never
+-- did. Plain TEXT, not an FK, and `INSERT OR IGNORE` keeps a retried
+-- activation idempotent. CREATE-only like the rest of this file.
+CREATE TABLE IF NOT EXISTS deployment_served (
+  deployment_id TEXT PRIMARY KEY NOT NULL,
+  served_at TEXT NOT NULL
+);

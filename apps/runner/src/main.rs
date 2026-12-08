@@ -384,6 +384,18 @@ async fn main() -> anyhow::Result<()> {
         // A stalled row spends the automatic-deploy budget like a failure.
         crate::host::auto_deploy::note_stalled(&pool, &swept).await;
     }
+    // Attempts the dead process left in-flight: no live run owns them (the
+    // cancel registry starts empty), so every non-queued one closes as
+    // failed here instead of 409ing every later upload forever. Queued
+    // rows are spared — the driver below claims them on this boot.
+    let orphaned = crate::deployment_target::sweep_orphaned_attempts(&pool, 0, None, &|id| {
+        crate::host::cancel::CANCELS.contains(id)
+    })
+    .await
+    .unwrap_or_default();
+    if !orphaned.is_empty() {
+        tracing::info!(swept = orphaned.len(), "swept orphaned attempts on boot");
+    }
 
     // Install identity for the instance heartbeat: created on first boot and
     // snapshotted with the database, so a container recreation keeps the same

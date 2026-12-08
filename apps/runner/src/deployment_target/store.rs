@@ -367,7 +367,7 @@ pub async fn record_attempt_deploy_id(
     Ok(updated == 1)
 }
 
-/// What one [`advance_desired`] did.
+/// What one [`advance_desired`] (or [`advance_desired_unless_in_flight`]) did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvanceOutcome {
     /// New generation allocated, older queued rows superseded, fresh `Queued`
@@ -381,6 +381,10 @@ pub enum AdvanceOutcome {
     /// The SHA is the pinned (stopped/rolled-back) tip: resume first, or
     /// observe a newer upstream SHA.
     RefusedPinned { pinned_sha: Option<String> },
+    /// A different SHA already drives this target: the caller names the
+    /// winner instead of forking a second attempt. Only the strict entry
+    /// point reports this; the reconciler-facing one supersedes.
+    RefusedInFlight { deployment_id: String },
 }
 
 impl AdvanceOutcome {
@@ -401,7 +405,26 @@ pub async fn advance_desired(
     intent: TargetIntent,
 ) -> sqlx::Result<AdvanceOutcome> {
     let mut tx = ImmediateTx::begin(pool).await?;
-    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent).await;
+    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, false).await;
+    finish(tx, outcome).await
+}
+
+/// The upload path's strict advance: identical to [`advance_desired`], except
+/// a different SHA already driving the target refuses instead of being
+/// superseded. The check runs inside the same `BEGIN IMMEDIATE` transaction
+/// as the bump, so two concurrent POSTs cannot both pass the pre-stage
+/// conflict read and then fork two attempts: the loser names the winner in
+/// [`AdvanceOutcome::RefusedInFlight`]. The v2 trigger/rollback and fence
+/// entries keep the superseding entry point — newer upstream SHAs must win
+/// there, and only one legacy run holds the app lock at a time.
+pub async fn advance_desired_unless_in_flight(
+    pool: &SqlitePool,
+    target_id: &str,
+    sha: &str,
+    intent: TargetIntent,
+) -> sqlx::Result<AdvanceOutcome> {
+    let mut tx = ImmediateTx::begin(pool).await?;
+    let outcome = advance_desired_inner(tx.conn(), target_id, sha, intent, true).await;
     finish(tx, outcome).await
 }
 
@@ -410,6 +433,7 @@ async fn advance_desired_inner(
     target_id: &str,
     sha: &str,
     intent: TargetIntent,
+    refuse_in_flight: bool,
 ) -> sqlx::Result<AdvanceOutcome> {
     let target: Option<DeploymentTarget> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
@@ -437,6 +461,25 @@ async fn advance_desired_inner(
         return Ok(AdvanceOutcome::CoalescedSameSha {
             generation: target.current_generation,
         });
+    }
+    // Strict entry only: a *different* SHA already driving the target
+    // refuses here, inside the bump transaction, so the pre-stage conflict
+    // read and the advance cannot race. The same-SHA coalesce above still
+    // wins first, so an idempotent retry replays the running attempt.
+    if refuse_in_flight {
+        let other: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM target_deployment \
+             WHERE target_id = ? AND sha != ? \
+             AND status IN ('queued','building','checking','staging','migrating','activating') \
+             ORDER BY generation DESC, rowid DESC LIMIT 1",
+        )
+        .bind(target_id)
+        .bind(sha)
+        .fetch_optional(&mut **conn)
+        .await?;
+        if let Some((deployment_id,)) = other {
+            return Ok(AdvanceOutcome::RefusedInFlight { deployment_id });
+        }
     }
     // A pin names the rejected tip (the SHA reconciliation must not
     // redeploy). A newly observed upstream SHA (`Deploy`) or an explicit
@@ -699,6 +742,127 @@ async fn fail_if_queued_inner(
         FailQueuedOutcome::Ignored
     })
 }
+/// One orphaned attempt the sweep closed: the deployment and the target it
+/// blocked, so the caller can log both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanSweep {
+    pub deployment_id: String,
+    pub target_id: String,
+}
+
+/// Whether an in-flight row is old enough for the orphan sweep: any
+/// non-`queued` stage past `older_than_ms` with no progress, `queued` past
+/// `queued_older_than_ms` (the bounded wait for the app's claim resolves
+/// itself, so only twice the stall budget is a stall — mirroring the legacy
+/// `fail_stuck_deploys` limit). `None` spares `queued` rows entirely: the
+/// boot sweep runs before the driver ticks, so a queued row is a deploy the
+/// driver is about to claim, not an orphan. Pure, so the 409 gate and the
+/// sweep share one age rule.
+pub fn orphan_eligible(
+    row: &TargetDeployment,
+    now_ms: i64,
+    older_than_ms: i64,
+    queued_older_than_ms: Option<i64>,
+) -> bool {
+    if !row.status.is_in_flight() {
+        return false;
+    }
+    let limit_ms = match row.status {
+        TargetDeployStatus::Queued => match queued_older_than_ms {
+            Some(limit) => limit,
+            None => return false,
+        },
+        _ => older_than_ms,
+    };
+    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&row.updated_at) else {
+        return false;
+    };
+    now_ms.saturating_sub(updated.timestamp_millis()) > limit_ms
+}
+
+/// Close in-flight attempt rows no live run owns: no cancel token is
+/// registered under the deployment id and the row has not moved for the
+/// stall budget. A runner restart or crash leaves exactly these rows — the
+/// legacy `fail_stuck_deploys` sweep only covers the old `deploy` table,
+/// and the driver only picks up `queued` rows, so without this sweep every
+/// later upload 409s on the dead attempt forever (and the operator's cancel
+/// refuses it as in-flight). The close is one guarded status write per row:
+/// a row another writer closed between the read and the update is left
+/// alone. `has_token` is the caller's cancel-registry lookup (this module
+/// owns no host handle); pass `None` for `queued_older_than_ms` at boot to
+/// spare rows the driver is about to claim.
+pub async fn sweep_orphaned_attempts(
+    pool: &SqlitePool,
+    older_than_ms: i64,
+    queued_older_than_ms: Option<i64>,
+    has_token: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> sqlx::Result<Vec<OrphanSweep>> {
+    let rows: Vec<TargetDeployment> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {DEPLOYMENT_COLS} FROM target_deployment \
+         WHERE status IN ('queued','building','checking','staging','migrating','activating') \
+         ORDER BY updated_at ASC LIMIT 200"
+    )))
+    .fetch_all(pool)
+    .await?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut closed = Vec::new();
+    for row in rows {
+        if !orphan_eligible(&row, now_ms, older_than_ms, queued_older_than_ms) {
+            continue;
+        }
+        if has_token(&row.id) {
+            continue;
+        }
+        let detail = "orphaned attempt: no live run owns this deployment \
+             (the runner restarted or the driving run died without closing it); \
+             redeploy to retry";
+        let written = sqlx::query(
+            "UPDATE target_deployment SET status = 'failed', error = ?, updated_at = ? \
+             WHERE id = ? AND status IN \
+             ('queued','building','checking','staging','migrating','activating')",
+        )
+        .bind(detail)
+        .bind(now_iso())
+        .bind(&row.id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if written == 1 {
+            closed.push(OrphanSweep {
+                deployment_id: row.id,
+                target_id: row.target_id,
+            });
+        }
+    }
+    Ok(closed)
+}
+
+/// Force-close one attempt as `Cancelled` after its stop already tripped the
+/// run's token: the guarded [`transition`] refused as stale (a newer
+/// generation won the target between the trip and the write), but the trip
+/// itself took effect — the run cannot activate past its commit point, so
+/// answering 409 "already completed" would lie. No generation fence: the
+/// token trip is the authority (a committed run trips as `Committed`, never
+/// reaching this writer). Only a still in-flight row moves; anything the
+/// pipeline already closed keeps its story.
+pub async fn force_cancel_attempt(
+    pool: &SqlitePool,
+    deployment_id: &str,
+    detail: &str,
+) -> sqlx::Result<bool> {
+    let written = sqlx::query(
+        "UPDATE target_deployment SET status = 'cancelled', error = ?, updated_at = ? \
+         WHERE id = ? AND status IN \
+         ('queued','building','checking','staging','migrating','cancelled')",
+    )
+    .bind(detail)
+    .bind(now_iso())
+    .bind(deployment_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(written == 1)
+}
 
 /// What one route-flip attempt did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -833,9 +997,46 @@ async fn try_activate_inner(
     .bind(target_id)
     .execute(&mut **conn)
     .await?;
+    // The served marker: this attempt served traffic from here, even after
+    // a later activation supersedes its row. The list endpoint tells a
+    // rollback candidate that served from one that never did. `OR IGNORE`
+    // keeps a retried activation (the pointer already named this row above)
+    // from failing on the primary key.
+    sqlx::query("INSERT OR IGNORE INTO deployment_served (deployment_id, served_at) VALUES (?, ?)")
+        .bind(deployment_id)
+        .bind(&now)
+        .execute(&mut **conn)
+        .await?;
     Ok(ActivationOutcome::Applied {
         sha: deployment.sha,
     })
+}
+
+/// Which of `deployment_ids` ever served traffic (their `try_activate`
+/// applied, even if a later activation superseded them since). The list
+/// endpoint maps a served `Superseded` row to the stock CLI's `live` word —
+/// it stays a rollback candidate — while one that never served reads
+/// `canceled`: its run was replaced before it ever drove traffic.
+pub async fn served_deployments(
+    pool: &SqlitePool,
+    deployment_ids: &[String],
+) -> sqlx::Result<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    if deployment_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut qb = sqlx::QueryBuilder::new(
+        "SELECT deployment_id FROM deployment_served WHERE deployment_id IN (",
+    );
+    let mut ids = qb.separated(", ");
+    for id in deployment_ids {
+        ids.push_bind(id);
+    }
+    ids.push_unseparated(")");
+    for (id,) in qb.build_query_as::<(String,)>().fetch_all(pool).await? {
+        out.insert(id);
+    }
+    Ok(out)
 }
 
 /// The committed serving state the single edge publisher reads. `serving_sha`

@@ -2910,6 +2910,10 @@ async fn deploy_inner_stages(
                     let migrating = migrating_d1_databases(&deploy_root).await?;
                     match staged_migrate_blocker(live_json, &migrating) {
                         None => {
+                            // A stop past here would leave D1 half-migrated:
+                            // claim `Migrating` (and the point of no return)
+                            // before the staged delivery runs.
+                            claim_migrating_stage(pool, fence, &mut *progress).await?;
                             migrate_void_app_staged(
                                 MigrateInputs {
                                     pool,
@@ -3031,6 +3035,9 @@ async fn deploy_inner_stages(
                         },
                     )
                     .await?;
+                    // Same point of no return as the Void staged delivery:
+                    // a stop mid-apply would leave D1 half-migrated.
+                    claim_migrating_stage(pool, fence, &mut *progress).await?;
                     migrate_tenant_d1(cfg, &cello, &scope_key, &deploy_root, &mut *progress)
                         .await?;
                     migrated_tenant_staged = true;
@@ -3324,6 +3331,32 @@ struct MigrateInputs<'a, 'b, 'c> {
 struct MigrateSetup {
     files: Vec<void_migrate::MigrationFile>,
     proxy_token: String,
+}
+
+/// Claim the `Migrating` stage the moment a staged delivery starts applying
+/// D1 migrations — before any migration runs, not after activation. Two
+/// guarantees ride on this one call: a stop past here is refused (a stop
+/// mid-migrate would leave D1 half-migrated — the commit is the point of no
+/// return), and the attempt row reads `Migrating` from then on, so the CLI
+/// reports `migrating` instead of `uploading` while the staged delivery
+/// runs. The `Staging` step comes first: the transition table has no direct
+/// `Checking → Migrating` edge. A superseded target bails here: a newer
+/// generation won while the snapshot ran, so nothing here may touch durable
+/// state. Harmless past activation, where both steps already applied (a
+/// self-step applies, an out-of-order step passes through).
+async fn claim_migrating_stage(
+    pool: &SqlitePool,
+    fence: &super::target_fence::TargetFence,
+    progress: &mut Progress<'_>,
+) -> anyhow::Result<()> {
+    progress.commit_cancel()?;
+    if !super::target_fence::step(pool, fence, TargetDeployStatus::Staging).await? {
+        anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
+    }
+    if !super::target_fence::step(pool, fence, TargetDeployStatus::Migrating).await? {
+        anyhow::bail!("deploy superseded: a newer generation won the target; not migrating");
+    }
+    Ok(())
 }
 
 /// Open the `migrate` step: the step line, the pushed tree's migration

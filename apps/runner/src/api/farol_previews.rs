@@ -427,6 +427,24 @@ pub async fn create_preview(
                     .unwrap_or_default(),
             )));
         }
+        // Unreachable through the superseding entry point (only the upload
+        // path refuses in-flight); a conflict is the truthful shape if it
+        // ever fires.
+        AdvanceOutcome::RefusedInFlight { .. } => {
+            audit_mutation(
+                &state.pool,
+                access,
+                "preview.create",
+                &app.id,
+                Some(&target.id),
+                Some(&sha),
+                "refused",
+            )
+            .await;
+            return Err(ApiError::conflict(
+                "another deployment is already driving this target; wait for it to settle",
+            ));
+        }
     };
     audit_mutation(
         &state.pool,
