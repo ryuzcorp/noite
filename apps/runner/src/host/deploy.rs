@@ -4020,7 +4020,9 @@ async fn recover_dead_lock_in_db(
     let lock_value = match cello_d1_execute_json(
         ctx,
         db_name,
-        "SELECT attempt_id, acquired_at FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
+        // Tenant-writable table: cap what the runner reads per column.
+        "SELECT substr(attempt_id, 1, 64) AS attempt_id, substr(acquired_at, 1, 64) AS acquired_at \
+         FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
     )
     .await
     {
@@ -4096,7 +4098,8 @@ async fn recover_dead_lock_in_db(
     let verify = match cello_d1_execute_optional_json(
         ctx,
         db_name,
-        "SELECT attempt_id FROM _void_migration_lock WHERE name = 'app' LIMIT 1",
+        "SELECT substr(attempt_id, 1, 64) AS attempt_id FROM _void_migration_lock \
+         WHERE name = 'app' LIMIT 1",
     )
     .await
     {
