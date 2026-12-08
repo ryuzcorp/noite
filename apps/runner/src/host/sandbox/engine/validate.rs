@@ -138,7 +138,9 @@ pub fn classify<'a>(method: &str, path: &'a str) -> Route<'a> {
         ("GET", ["", "images", name, "json"]) => Route::ImageInspect { name },
         ("POST", ["", "images", "load"]) => Route::ImageLoad,
         ("GET", ["", "networks", name]) if !name.is_empty() => Route::NetworkInspect { name },
-        ("GET", ["", "v4.0.0", "libpod", "networks", name, "json"]) if !name.is_empty() => Route::LibpodNetworkInspect { name },
+        ("GET", ["", "v4.0.0", "libpod", "networks", name, "json"]) if !name.is_empty() => {
+            Route::LibpodNetworkInspect { name }
+        }
         ("POST", ["", "networks", "create"]) => Route::NetworkCreate,
         _ => Route::Refused("no such engine call"),
     }
@@ -926,7 +928,9 @@ mod tests {
         );
         assert_eq!(
             classify("GET", "/v4.0.0/libpod/networks/cello-internal/json"),
-            Route::LibpodNetworkInspect { name: "cello-internal" }
+            Route::LibpodNetworkInspect {
+                name: "cello-internal"
+            }
         );
         assert_eq!(classify("POST", "/networks/create"), Route::NetworkCreate);
         // Cello never calls these: no ping/version handshake, no daemon

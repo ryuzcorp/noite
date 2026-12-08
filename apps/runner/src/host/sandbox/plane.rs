@@ -330,13 +330,9 @@ fn create_args(name: &str, internal: bool, bridge: &str, engine: &str) -> Vec<St
         args.extend(["--opt".to_string(), format!("{ICC_OPTION}=false")]);
     }
     args.extend(
-        [
-            "--opt",
-            &format!("{BRIDGE_NAME_OPTION}={bridge}"),
-            name,
-        ]
-        .into_iter()
-        .map(str::to_string),
+        ["--opt", &format!("{BRIDGE_NAME_OPTION}={bridge}"), name]
+            .into_iter()
+            .map(str::to_string),
     );
     args
 }
@@ -597,7 +593,9 @@ mod tests {
           "IPAM": {"Config": [{"Subnet": "172.19.0.0/16"}]}}]"#;
         assert!(bridge_matches(matching, "cello", false, "cello0", "docker"));
         assert!(!bridge_matches(matching, "cello", true, "cello0", "docker"));
-        assert!(!bridge_matches(matching, "cello", false, "cello1", "docker"));
+        assert!(!bridge_matches(
+            matching, "cello", false, "cello1", "docker"
+        ));
         let stale = r#"[{"Name": "cello", "Internal": false,
           "Options": {"com.docker.network.bridge.name": "cello0"},
           "IPAM": {"Config": [{"Subnet": "172.19.0.0/16"}]}}]"#;
