@@ -206,15 +206,20 @@ test("browser errors symbolicate to original sources", async ({
     })
     .not.toBeNull();
 
-  const detail = await findIssue(request, appId, `e2e-boom-${token}`);
+  // Symbolication lands after ingest: the issue can appear with raw frames
+  // first, so poll until a frame carries its mapped location (still under
+  // the same ceiling the issue-appeared poll above uses).
+  await expect
+    .poll(
+      async () => {
+        const current = await findIssue(request, appId, `e2e-boom-${token}`);
+        const frames = current?.events.flatMap((event) => event.frames) ?? [];
 
-  if (detail === null) {
-    throw new Error("browser boom issue never appeared");
-  }
-
-  const browserFrames = detail.events.flatMap((event) => event.frames);
-  const browserMapped = browserFrames.find((frame) => frame.mappedLocation);
-
-  expect(browserMapped).toBeDefined();
-  expect(browserMapped?.mappedLocation).toContain("src/client.ts");
+        return (
+          frames.find((frame) => frame.mappedLocation)?.mappedLocation ?? null
+        );
+      },
+      { intervals: [2000], timeout: 90_000 }
+    )
+    .toContain("src/client.ts");
 });
