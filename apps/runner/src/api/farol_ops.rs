@@ -520,6 +520,7 @@ fn json_error(error: ApiError) -> Response {
         ApiError::Conflict(_) => StatusCode::CONFLICT,
         ApiError::ConflictCode { .. } => StatusCode::CONFLICT,
         ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        ApiError::InternalFixed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         ApiError::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
         ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
     };
@@ -3196,12 +3197,8 @@ mod tests {
         let harness = Harness::new().await;
         let pool = &harness.state.pool;
         let app = harness.seed_app("statewide").await;
-        let (state_bearer, state_access) = grant_token(
-            pool,
-            &[Scope::InstanceState],
-            Resource::Instance,
-        )
-        .await;
+        let (state_bearer, state_access) =
+            grant_token(pool, &[Scope::InstanceState], Resource::Instance).await;
         let (project_bearer, _) = grant_token(
             pool,
             &[Scope::ProjectRead],
@@ -3210,12 +3207,8 @@ mod tests {
             },
         )
         .await;
-        let (limits_bearer, _) = grant_token(
-            pool,
-            &[Scope::InstanceLimits],
-            Resource::Instance,
-        )
-        .await;
+        let (limits_bearer, _) =
+            grant_token(pool, &[Scope::InstanceLimits], Resource::Instance).await;
         let put = |bearer: &str, state: &str| {
             Request::put(format!("/v2/projects/{}/state", app.id))
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
@@ -3270,8 +3263,7 @@ mod tests {
         let pool = &harness.state.pool;
         let app = harness.seed_app("narrowgate").await;
         let limits = grant_access(pool, &[Scope::InstanceLimits], Resource::Instance).await;
-        let domains =
-            grant_access(pool, &[Scope::InstanceDomains], Resource::Instance).await;
+        let domains = grant_access(pool, &[Scope::InstanceDomains], Resource::Instance).await;
         let admin = grant_access(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
         // `instance:limits` replaces limits but claims no hostname.
         put_limits_v2(
@@ -3371,13 +3363,7 @@ mod tests {
             expires_at: None,
         };
         assert!(matches!(
-            put_limits_v2(
-                &harness.state,
-                &smuggled,
-                &app.id,
-                PutLimitsBody::default()
-            )
-            .await,
+            put_limits_v2(&harness.state, &smuggled, &app.id, PutLimitsBody::default()).await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
@@ -3429,10 +3415,7 @@ mod tests {
                 "500 bodies are the generic word: {text}"
             );
             for canary in CANARIES {
-                assert!(
-                    !text.contains(canary),
-                    "500 body echoes a secret: {text}"
-                );
+                assert!(!text.contains(canary), "500 body echoes a secret: {text}");
             }
         }
     }

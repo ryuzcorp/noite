@@ -27,6 +27,13 @@ pub enum ApiError {
     ConflictCode { code: String, message: String },
     #[error("{0}")]
     Internal(String),
+    /// A 500 with a fixed, audited-safe body (a `&'static str` the call
+    /// site chose, never interpolated input or an upstream chain):
+    /// renders verbatim, so contracted words like the D1 reader's
+    /// `"data store unavailable"` survive. Anything dynamic goes through
+    /// [`Self::Internal`], which renders the generic word.
+    #[error("{0}")]
+    InternalFixed(&'static str),
     /// The runner is healthy but momentarily out of transfer or mutation
     /// slots: retry shortly (`Retry-After: 5`). Renders `{code, message}`
     /// JSON.
@@ -69,6 +76,13 @@ impl ApiError {
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
     }
+    /// A 500 with a fixed body: only for words with no input in them (the
+    /// D1 reader's store error, the DNS renderer's refusal). Anything
+    /// built from a chain, upstream text, or caller input uses
+    /// [`Self::internal`], which renders the generic word.
+    pub fn internal_fixed(msg: &'static str) -> Self {
+        Self::InternalFixed(msg)
+    }
     /// Shed load with 503: the transfer or mutation lane is exhausted.
     pub fn busy(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Busy {
@@ -101,6 +115,7 @@ impl IntoResponse for ApiError {
             Self::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::InternalFixed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if let Self::ConflictCode { code, message } = &self {
             return (
@@ -137,10 +152,10 @@ impl IntoResponse for ApiError {
         // Internal chains can carry bucket names, paths, build stderr, or
         // upstream API text (Cloudflare/R2/deploy): the 500 body is the
         // generic word and the chain goes to the operator log — the same
-        // contract the per-route `scrub` helpers already enforce. Only
-        // operator-authored refusals (bad/forbidden/not-found/conflict)
-        // render verbatim, because those strings are built from fixed
-        // words plus caller input the route already vetted.
+        // contract the per-route `scrub` helpers already enforce. Fixed,
+        // audited-safe words (`InternalFixed`: no input in them) render
+        // verbatim, as do operator-authored 4xx refusals, whose strings
+        // are built from fixed words plus caller input the route vetted.
         if let Self::Internal(chain) = &self {
             tracing::warn!("request failed: {chain}");
             return (status, "runner could not complete the request").into_response();

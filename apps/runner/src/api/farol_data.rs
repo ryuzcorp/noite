@@ -501,7 +501,7 @@ fn scrub_error(error: ApiError) -> ApiError {
     match error {
         ApiError::Internal(message) => {
             tracing::warn!(message, "v2 data: backend failure (scrubbed from client)");
-            ApiError::internal("data store unavailable")
+            ApiError::internal_fixed("data store unavailable")
         }
         other => other,
     }

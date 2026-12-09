@@ -21,7 +21,10 @@ use crate::AppState;
 
 /// Map a cello/S3 failure onto HTTP semantics. "Missing" is the only client
 /// distinction the messages carry: a missing object, a missing D1 table and a
-/// not-yet-deployed source all read as not-found; anything else is internal.
+/// not-yet-deployed source all read as not-found; the batch-size refusal is
+/// the caller's own empty/oversize selection, so it reads as bad-request
+/// (the v2 handler refuses it the same way before calling down); anything
+/// else is internal.
 pub fn error(e: anyhow::Error) -> ApiError {
     let msg = format!("{e:#}");
     if msg.contains("not found")
@@ -29,6 +32,8 @@ pub fn error(e: anyhow::Error) -> ApiError {
         || msg.contains("unknown table")
     {
         ApiError::not_found(msg)
+    } else if msg.contains("select 1 to") {
+        ApiError::bad(msg)
     } else {
         ApiError::internal(msg)
     }

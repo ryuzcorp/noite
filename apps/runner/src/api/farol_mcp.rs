@@ -252,6 +252,7 @@ fn call_error(error: ApiError) -> Value {
         ApiError::Busy { .. } => "Runner is busy; retry shortly",
         ApiError::RateLimited { .. } => "Too many requests; slow down and retry",
         ApiError::Internal(_) => "Runner could not read the resource",
+        ApiError::InternalFixed(_) => "Runner could not read the resource",
     };
     json!({ "isError": true, "content": [{"type": "text", "text": message}] })
 }
