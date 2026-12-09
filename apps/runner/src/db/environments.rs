@@ -583,6 +583,9 @@ pub async fn environment_worker_settings(
     Ok(merged.into_iter().collect())
 }
 
+/// Test-only pin of the raw merge: production reads go through the
+/// sealed-aware `environment_tenant_env_resolved` in `service::env`.
+#[cfg(test)]
 /// The environment's own overrides — what the fleet, the build and the
 /// release command see (SPEC-V2 §4.2: previews never inherit production
 /// credentials or data). The app's rows never enter: a preview sees only

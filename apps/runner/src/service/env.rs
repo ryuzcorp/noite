@@ -23,9 +23,31 @@ pub fn name_valid(name: &str) -> bool {
 pub async fn list(state: &AppState, id: &str) -> Result<Vec<AppEnv>, ApiError> {
     let app = app_or_404(state, id).await?;
     // Values included: single-operator premise, same posture as the rest of the runner API.
-    db::list_env(&state.pool, &app.id)
+    let mut rows = db::list_env(&state.pool, &app.id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Sealed-only names are visible but masked (stack spec §4.8's
+    // "write-only on read"): empty value with the secret flag, like v2.
+    // A name is either secret or plaintext, never both — the writers keep
+    // it that way — so only names without a plaintext row are appended.
+    let sealed = db::list_sealed_env(&state.pool, db::SecretOwner::App, &app.id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    for row in sealed {
+        if rows.iter().any(|r| r.name == row.name) {
+            continue;
+        }
+        rows.push(AppEnv {
+            app_id: app.id.clone(),
+            name: row.name.clone(),
+            value: String::new(),
+            updated_at: row.updated_at.clone(),
+            source: crate::models::EnvSource::User,
+            secret: true,
+        });
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(rows)
 }
 
 /// Set one variable; returns its canonical (trimmed) name.

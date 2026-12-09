@@ -1332,6 +1332,33 @@ fn clamp_memory_mb(stored_mb: Option<u32>, default_mb: u32, ceiling_mb: u32, mul
     }
 }
 
+/// What one app-fleet spawn inherits: plaintext tenant rows plus sealed
+/// values unsealed (stack spec §4.8). Unseal failure fails the spawn —
+/// a fleet must never boot missing a secret it is configured with.
+async fn fleet_spawn_env(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    app_id: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    crate::service::env::tenant_env_resolved_parts(pool, cfg.master_key.as_ref(), app_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("fleet env for app {app_id} unavailable: {e:#}"))
+}
+
+/// What one environment-fleet spawn inherits: the environment's own
+/// overrides plus its sealed values unsealed (SPEC-V2 §4.2: previews never
+/// inherit the app's rows). Unseal failure fails the spawn, like the app
+/// fleet above.
+async fn env_fleet_spawn_env(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    env: &crate::models::Environment,
+) -> anyhow::Result<Vec<(String, String)>> {
+    crate::service::env::environment_tenant_env_resolved(pool, cfg.master_key.as_ref(), &env.id)
+        .await
+        .map_err(|e| anyhow::anyhow!("fleet env for environment {} unavailable: {e:#}", env.id))
+}
+
 /// App fleet: Cello on the app's bucket and ports (SPEC, Fleet lifecycle).
 pub async fn ensure_fleet(
     pool: &SqlitePool,
@@ -1365,7 +1392,7 @@ pub async fn ensure_fleet(
         state_dir: std::path::Path::new(&cfg.work_dir)
             .join("fleets")
             .join(&app.slug),
-        env: db::tenant_env(pool, &app.id).await,
+        env: fleet_spawn_env(pool, cfg, &app.id).await?,
         scope: crate::host::credentials::Scope::app(app),
         memory_mb: fleet_memory_mb(pool, cfg, &app.id).await,
     };
@@ -1421,7 +1448,7 @@ pub async fn ensure_environment_fleet(
         listen,
         internal,
         state_dir,
-        env: db::environment_tenant_env(pool, &env.app_id, &env.id).await,
+        env: env_fleet_spawn_env(pool, cfg, env).await?,
         scope: crate::host::credentials::Scope::environment(env),
         memory_mb: fleet_memory_mb(pool, cfg, &env.app_id).await,
     };
@@ -4033,5 +4060,190 @@ mod tests {
         .unwrap_err();
         let text = format!("{:#}", err);
         assert!(text.len() < 5000, "{}", text.len());
+    }
+    /// Sealed secrets reach the app-fleet spawn env (stack spec §4.8):
+    /// the spawn resolves through the sealed overlay, not the
+    /// plaintext-only table.
+    #[tokio::test]
+    async fn fleet_spawn_env_unseals_secrets() {
+        let pool = db::connect("sqlite::memory:").await.expect("memory db");
+        let cfg = crate::config::config_for_tests();
+        let app = db::create_app(
+            &pool,
+            &cfg,
+            db::NewApp {
+                name: "shop",
+                slug: "shop",
+                user_id: "local",
+                subdomain: "shop.localhost",
+                listen: 30000,
+                internal: 30001,
+            },
+        )
+        .await
+        .expect("seed app");
+        db::set_env(&pool, &app.id, "PLAIN", "one")
+            .await
+            .expect("plaintext row");
+        let master = cfg.master_key.as_ref().expect("test master key");
+        // Same context and AAD the env service seals with (`env-var`,
+        // `env/app/<id>/<name>`).
+        let sealed = crate::host::master_key::seal(
+            master,
+            "env-var",
+            &format!("env/app/{}/TOKEN", app.id),
+            b"shh",
+        )
+        .expect("seal");
+        db::set_sealed_env(
+            &pool,
+            db::SecretOwner::App,
+            &app.id,
+            "TOKEN",
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .await
+        .expect("sealed row");
+        let env = fleet_spawn_env(&pool, &cfg, &app.id)
+            .await
+            .expect("spawn env resolves");
+        assert!(env.iter().any(|(k, v)| k == "PLAIN" && v == "one"));
+        assert!(
+            env.iter().any(|(k, v)| k == "TOKEN" && v == "shh"),
+            "sealed secret reaches the fleet spawn env: {env:?}"
+        );
+    }
+
+    /// A sealed row without the master key fails the spawn (fail-closed),
+    /// while a plaintext-only app still spawns.
+    #[tokio::test]
+    async fn fleet_spawn_env_fails_closed_without_master_key() {
+        let pool = db::connect("sqlite::memory:").await.expect("memory db");
+        let cfg = crate::config::config_for_tests();
+        let app = db::create_app(
+            &pool,
+            &cfg,
+            db::NewApp {
+                name: "sealed",
+                slug: "sealed",
+                user_id: "local",
+                subdomain: "sealed.localhost",
+                listen: 30002,
+                internal: 30003,
+            },
+        )
+        .await
+        .expect("seed app");
+        let master = crate::host::master_key::test_key();
+        let sealed = crate::host::master_key::seal(
+            &master,
+            "env-var",
+            &format!("env/app/{}/TOKEN", app.id),
+            b"shh",
+        )
+        .expect("seal");
+        db::set_sealed_env(
+            &pool,
+            db::SecretOwner::App,
+            &app.id,
+            "TOKEN",
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .await
+        .expect("sealed row");
+        let mut cfg = cfg;
+        cfg.master_key = None;
+        let err = fleet_spawn_env(&pool, &cfg, &app.id)
+            .await
+            .expect_err("sealed rows without a master key refuse the spawn");
+        assert!(format!("{err:#}").contains(&app.id));
+        db::delete_sealed_env(&pool, db::SecretOwner::App, &app.id, "TOKEN")
+            .await
+            .expect("clear sealed");
+        fleet_spawn_env(&pool, &cfg, &app.id)
+            .await
+            .expect("plaintext-only app still spawns");
+    }
+
+    /// Preview fleets resolve only the environment's own overrides plus
+    /// its sealed values — never the app's rows (SPEC-V2 §4.2).
+    #[tokio::test]
+    async fn env_fleet_spawn_env_unseals_only_its_own_overrides() {
+        let pool = db::connect("sqlite::memory:").await.expect("memory db");
+        let cfg = crate::config::config_for_tests();
+        let app = db::create_app(
+            &pool,
+            &cfg,
+            db::NewApp {
+                name: "blog",
+                slug: "blog",
+                user_id: "local",
+                subdomain: "blog.localhost",
+                listen: 30004,
+                internal: 30005,
+            },
+        )
+        .await
+        .expect("seed app");
+        db::set_env(&pool, &app.id, "APP_ONLY", "prod")
+            .await
+            .expect("app plaintext");
+        let env_id = "env-preview-1";
+        let master = cfg.master_key.as_ref().expect("test master key");
+        let sealed = crate::host::master_key::seal(
+            master,
+            "env-var",
+            &format!("env/environment/{env_id}/TOKEN"),
+            b"preview-shh",
+        )
+        .expect("seal");
+        db::set_sealed_env(
+            &pool,
+            db::SecretOwner::Environment,
+            env_id,
+            "TOKEN",
+            &sealed.nonce,
+            &sealed.ciphertext,
+        )
+        .await
+        .expect("env sealed row");
+        let env_row = crate::models::Environment {
+            id: env_id.to_string(),
+            app_id: app.id.clone(),
+            label: "preview-1".to_string(),
+            kind: crate::models::EnvironmentKind::Branch,
+            git_ref: "refs/heads/preview-1".to_string(),
+            created_by: "local".to_string(),
+            fleet_bucket: "bucket".to_string(),
+            listen_port: None,
+            internal_port: None,
+            status: crate::models::AppStatus::Pending,
+            desired_state: crate::models::DesiredState::Running,
+            asleep_since: None,
+            woke_at: None,
+            last_deploy_sha: None,
+            last_deployed_at: None,
+            seeded_at: None,
+            public: false,
+            last_error: None,
+            deployed_config: None,
+            auto_deploy: crate::models::AutoDeploy::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            app_slug: "blog".to_string(),
+        };
+        let env = env_fleet_spawn_env(&pool, &cfg, &env_row)
+            .await
+            .expect("env spawn env resolves");
+        assert!(
+            env.iter().any(|(k, v)| k == "TOKEN" && v == "preview-shh"),
+            "env sealed secret reaches the preview spawn env: {env:?}"
+        );
+        assert!(
+            !env.iter().any(|(k, _)| k == "APP_ONLY"),
+            "app rows never enter a preview spawn env: {env:?}"
+        );
     }
 }

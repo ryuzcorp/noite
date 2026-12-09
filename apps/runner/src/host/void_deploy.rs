@@ -1329,6 +1329,7 @@ mod tests {
             value: "spoof".to_string(),
             updated_at: "now".to_string(),
             source: EnvSource::User,
+            secret: false,
         };
         let err = check_token_row(&user, "Settings → Environment").unwrap_err();
         assert!(format!("{:#}", err).contains(PROXY_TOKEN_VAR));

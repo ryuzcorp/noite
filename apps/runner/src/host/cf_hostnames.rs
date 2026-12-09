@@ -73,8 +73,9 @@ pub async fn get_custom_hostname(cfg: &Config, cf_id: &str) -> anyhow::Result<Cu
     read_hostname(response, "poll").await
 }
 
-/// Delete one custom hostname by CF id. The caller treats failure as a
-/// warning (the claim row is already gone).
+/// Delete one custom hostname by CF id (idempotent: a 404 means the
+/// object is already gone, which is the desired end state). The caller
+/// treats other failures as a warning (the claim row is already gone).
 pub async fn delete_custom_hostname(cfg: &Config, cf_id: &str) -> anyhow::Result<()> {
     let (base, token, zone) = base(cfg)?;
     let url = format!("{base}/client/v4/zones/{zone}/custom_hostnames/{cf_id}");
@@ -86,6 +87,9 @@ pub async fn delete_custom_hostname(cfg: &Config, cf_id: &str) -> anyhow::Result
         .await
         .map_err(|e| anyhow::anyhow!("custom-hostname delete unreachable: {}", short(&e)))?;
     let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
     let value: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
     let ok = status.is_success() && value.get("success").and_then(|s| s.as_bool()) == Some(true);
     if !ok {
@@ -170,8 +174,9 @@ pub(crate) mod test_stub {
         pub(crate) addr: std::net::SocketAddr,
         seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
         status: Arc<Mutex<String>>,
+        echo_override: Arc<Mutex<Option<String>>>,
+        fail_delete: Arc<Mutex<bool>>,
     }
-
     impl Stub {
         pub(crate) async fn start() -> Stub {
             Self::start_with("pending").await
@@ -183,7 +188,11 @@ pub(crate) mod test_stub {
             let status: Arc<Mutex<String>> = Arc::new(Mutex::new(initial.to_string()));
             let current = status.clone();
             let polled = status.clone();
-            let app = Self::app(capture, current, polled);
+            let echo_override: Arc<Mutex<Option<String>>> = Arc::default();
+            let echo = echo_override.clone();
+            let fail_delete: Arc<Mutex<bool>> = Arc::default();
+            let fail = fail_delete.clone();
+            let app = Self::app(capture, current, polled, echo, fail);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind stub");
@@ -191,14 +200,26 @@ pub(crate) mod test_stub {
             tokio::spawn(async move {
                 axum::serve(listener, app).await.expect("stub serves");
             });
-            Stub { addr, seen, status }
+            Stub {
+                addr,
+                seen,
+                status,
+                echo_override,
+                fail_delete,
+            }
         }
 
         fn app(
             capture: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
             current: Arc<Mutex<String>>,
             polled: Arc<Mutex<String>>,
+            echo_override: Arc<Mutex<Option<String>>>,
+            fail_delete: Arc<Mutex<bool>>,
         ) -> axum::Router {
+            let delete_fail = fail_delete.clone();
+            let create_echo = echo_override.clone();
+            // The call log is shared: the collection route's create POST
+            // and the item route's poll GET and delete all append to it.
             let delete_capture = capture.clone();
             let delete_current = current.clone();
             // The collection route takes the create POST (no id segment);
@@ -208,6 +229,7 @@ pub(crate) mod test_stub {
                                body: axum::Json<serde_json::Value>| {
                 let capture = capture.clone();
                 let current = current.clone();
+                let create_echo = create_echo.clone();
                 async move {
                     let mut value = body.0;
                     value["zone"] = serde_json::Value::String(zone);
@@ -217,7 +239,12 @@ pub(crate) mod test_stub {
                         .unwrap_or("")
                         .into();
                     value["method"] = "POST".into();
-                    let echoed = value["hostname"].clone();
+                    let echoed = create_echo
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .map(serde_json::Value::String)
+                        .unwrap_or_else(|| value["hostname"].clone());
                     capture.lock().unwrap().push((
                         "POST".to_string(),
                         current.lock().unwrap().clone(),
@@ -268,12 +295,21 @@ pub(crate) mod test_stub {
                     )>| {
                         let capture = delete_capture.clone();
                         let current = delete_current.clone();
+                        let delete_fail = delete_fail.clone();
                         async move {
                             capture.lock().unwrap().push((
                                 "DELETE".to_string(),
                                 current.lock().unwrap().clone(),
                                 serde_json::json!({"zone": zone, "id": rest}),
                             ));
+                            if *delete_fail.lock().unwrap() {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    axum::Json(
+                                        serde_json::json!({"success": false, "errors": [{"code": 9000}]}),
+                                    ),
+                                );
+                            }
                             (
                                 axum::http::StatusCode::OK,
                                 axum::Json(
@@ -284,6 +320,17 @@ pub(crate) mod test_stub {
                     },
                 ),
             )
+        }
+
+        /// Script the create echo: answers a fixed hostname instead of
+        /// the requested one (the echo-mismatch test).
+        pub(crate) fn set_echo(&self, hostname: &str) {
+            *self.echo_override.lock().unwrap() = Some(hostname.to_string());
+        }
+
+        /// Script DELETE to fail (the orphan-retention test).
+        pub(crate) fn set_fail_delete(&self, fail: bool) {
+            *self.fail_delete.lock().unwrap() = fail;
         }
 
         /// Script the status the stub serves from now on (`pending` holds
@@ -397,5 +444,34 @@ mod tests {
             "refusal echoes the token: {text}"
         );
         assert!(text.contains("403"), "the refusal names the status: {text}");
+    }
+
+    /// Deleting an already-gone object (404) is success: the desired end
+    /// state holds, so callers do not treat it as a failure.
+    #[tokio::test]
+    async fn delete_tolerates_already_gone_object() {
+        let app = axum::Router::new().route(
+            "/client/v4/zones/{zone}/custom_hostnames/{rest}",
+            axum::routing::delete(|| async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({"success": false, "errors": [{"code": 7003}]})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serves");
+        });
+        let mut cfg = crate::config::config_for_tests();
+        cfg.cf_api_token = Some("test-token".into());
+        cfg.cf_zone_id = Some("test-zone".into());
+        cfg.cf_api_base = format!("http://127.0.0.1:{}", addr.port());
+        delete_custom_hostname(&cfg, "gone-id")
+            .await
+            .expect("a 404 delete is the desired end state");
     }
 }

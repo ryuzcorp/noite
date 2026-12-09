@@ -190,6 +190,9 @@ pub struct GateVerdict {
     /// Milliseconds the hook took (0 when disabled).
     pub latency_ms: u64,
 }
+/// The largest gate answer the runner buffers (64 KiB): the hook speaks
+/// one small JSON verdict, and anything bigger is refused unparsed.
+const MAX_GATE_BODY_BYTES: u64 = 64 * 1024;
 
 /// The signature over `<timestamp>.<body>`: `sha256=<hex>`.
 pub fn signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
@@ -268,7 +271,21 @@ async fn consult_inner(
     };
     let timestamp = crate::models::now_iso();
     let sig = signature(secret, &timestamp, &body);
-    let client = reqwest::Client::new();
+    // The client never follows redirects: the signed manifest is POSTed to
+    // the configured hook only, never re-POSTed to a redirect target (the
+    // spec names a loopback hook). A 3xx therefore fails closed below.
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            return error_verdict(
+                on_error,
+                format!("gate client unavailable: {}", short_error(&e)),
+            );
+        }
+    };
     let response = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -283,15 +300,50 @@ async fn consult_inner(
         Err(e) if e.is_timeout() => {
             return error_verdict(on_error, "gate timed out".to_string());
         }
-        Err(e) => {
-            return error_verdict(on_error, format!("gate unreachable: {}", short_error(&e)));
+        Err(_) => {
+            // Kind-only: reqwest transport errors echo the request URL,
+            // and this line lands in the tenant-visible deploy log.
+            return error_verdict(on_error, "gate unreachable: connection error".to_string());
         }
     };
     let status = response.status();
     if !status.is_success() {
         return error_verdict(on_error, format!("gate answered HTTP {status}"));
     }
-    let parsed: Result<GateResponse, _> = response.json().await;
+    // Bound the buffered answer: a rogue hook must not make the runner
+    // hold an unbounded body. The length pre-check skips the read; the
+    // post-read check covers chunked answers with no length.
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_GATE_BODY_BYTES)
+    {
+        return error_verdict(
+            on_error,
+            format!(
+                "gate answer over the {} KiB cap",
+                MAX_GATE_BODY_BYTES / 1024
+            ),
+        );
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return error_verdict(
+                on_error,
+                format!("gate answer does not parse: {}", short_error(&e)),
+            );
+        }
+    };
+    if bytes.len() > MAX_GATE_BODY_BYTES as usize {
+        return error_verdict(
+            on_error,
+            format!(
+                "gate answer over the {} KiB cap",
+                MAX_GATE_BODY_BYTES / 1024
+            ),
+        );
+    }
+    let parsed: Result<GateResponse, _> = serde_json::from_slice(&bytes);
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -336,8 +388,11 @@ async fn consult_inner(
     }
 }
 
-/// One-line error text with no payload: reqwest errors can echo the URL.
-/// Tests assert the secret and the URL host never appear.
+/// One-line error text with no payload. Transport errors never reach this
+/// helper (the call site reports them kind-only: reqwest errors echo the
+/// request URL, which must never reach the tenant-visible deploy log).
+/// Parse errors carry no URL, so truncation here is enough. Tests assert
+/// the secret and the URL host never appear in any gate log line.
 fn short_error(e: &dyn std::fmt::Display) -> String {
     let text = e.to_string();
     text.chars().take(120).collect()
@@ -558,6 +613,104 @@ mod tests {
             "error line never carries the secret: {}",
             verdict.log_line
         );
+    }
+
+    /// Tenant-visible deploy logs never carry the hook URL: transport
+    /// errors report the kind, never the address they failed to reach.
+    #[tokio::test]
+    async fn transport_failure_names_no_url_host() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.publish_gate_url = Some("http://127.0.0.1:1/gate".into());
+        cfg.publish_gate_secret = Some("test-secret".into());
+        cfg.publish_gate_timeout_secs = 2;
+        cfg.publish_gate_on_error = PublishGateOnError::Deny;
+        let verdict = consult(&cfg, &test_request()).await;
+        assert!(!verdict.proceed);
+        assert!(
+            !verdict.log_line.contains("127.0.0.1"),
+            "error line never carries the URL host: {}",
+            verdict.log_line
+        );
+        assert!(
+            !verdict.log_line.contains("test-secret"),
+            "error line never carries the secret: {}",
+            verdict.log_line
+        );
+    }
+
+    /// A redirect is never followed: the signed manifest must not be
+    /// re-POSTed to wherever the hook points, so a 3xx fails closed.
+    #[tokio::test]
+    async fn redirect_is_never_followed() {
+        let app = axum::Router::new()
+            .route(
+                "/gate",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/target")],
+                        String::new(),
+                    )
+                }),
+            )
+            .route(
+                "/target",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({"decision": "allow"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serves");
+        });
+        let mut cfg = crate::config::config_for_tests();
+        cfg.publish_gate_url = Some(format!("http://127.0.0.1:{}/gate", addr.port()));
+        cfg.publish_gate_secret = Some("test-secret".into());
+        cfg.publish_gate_timeout_secs = 5;
+        cfg.publish_gate_on_error = PublishGateOnError::Deny;
+        let verdict = consult(&cfg, &test_request()).await;
+        assert!(
+            !verdict.proceed,
+            "a redirecting gate denies instead of following: {}",
+            verdict.log_line
+        );
+        assert_eq!(verdict.decision, "error-deny");
+    }
+
+    /// An oversized answer is refused without parsing: a rogue hook
+    /// cannot make the runner buffer an unbounded body.
+    #[tokio::test]
+    async fn oversized_answer_is_refused_without_parsing() {
+        let big = "x".repeat(100 * 1024);
+        let app = axum::Router::new().route(
+            "/gate",
+            axum::routing::post(move || {
+                let big = big.clone();
+                async move { axum::Json(serde_json::json!({"decision": "allow", "reason": big})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serves");
+        });
+        let mut cfg = crate::config::config_for_tests();
+        cfg.publish_gate_url = Some(format!("http://127.0.0.1:{}/gate", addr.port()));
+        cfg.publish_gate_secret = Some("test-secret".into());
+        cfg.publish_gate_timeout_secs = 5;
+        cfg.publish_gate_on_error = PublishGateOnError::Deny;
+        let verdict = consult(&cfg, &test_request()).await;
+        assert!(
+            !verdict.proceed,
+            "an oversized gate answer denies: {}",
+            verdict.log_line
+        );
+        assert_eq!(verdict.decision, "error-deny");
     }
 
     #[tokio::test]

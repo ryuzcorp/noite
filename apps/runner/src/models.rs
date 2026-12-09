@@ -642,6 +642,12 @@ pub struct AppEnv {
     /// Who wrote the row ([`EnvSource`]). Served like the rest of the row;
     /// the deploy merges read it, the UI ignores it.
     pub source: EnvSource,
+    /// Masked row: the name is sealed, `value` is empty, the secret never
+    /// travels. `sqlx`/`serde` defaults keep the explicit-column selects
+    /// and older payloads decoding (they read `false`).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// What an environment was created from: a pushed branch. It stays a closed

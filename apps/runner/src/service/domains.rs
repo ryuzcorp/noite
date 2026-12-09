@@ -110,43 +110,89 @@ async fn register_cf(
     app_id: &str,
     hostname: &str,
 ) -> Result<crate::host::cf_hostnames::CustomHostname, ApiError> {
+    // A previous remove whose CF delete failed retains its tracking row:
+    // reap that orphan first, so the upsert below never drops a live CF id.
+    // A reap failure fails the claim — fail-closed and retried by the user —
+    // because proceeding would orphan the old object for good.
+    let stale = db::get_cf(&state.pool, hostname, app_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if let Some(old) = stale {
+        if delete_cf_best_effort(state, &old.cf_id, hostname, "reap-before-register").await {
+            db::take_cf(&state.pool, hostname, app_id)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        } else {
+            return Err(ApiError::internal(
+                "previous Cloudflare registration cleanup failed; retry the claim",
+            ));
+        }
+    }
     let created = crate::host::cf_hostnames::create_custom_hostname(&state.config, hostname)
         .await
         .map_err(|e| ApiError::internal(format!("cloudflare registration failed: {e:#}")))?;
     // The tracking stays keyed by our normalized hostname (every later
-    // lookup uses it); the echo is a consistency check on CF's answer.
-    debug_assert_eq!(
-        created.hostname.to_lowercase(),
-        hostname.to_lowercase(),
-        "Cloudflare echoed a different hostname"
-    );
+    // lookup uses it); the echo is a hard consistency check on CF's answer
+    // — release builds included. On mismatch the stray object is deleted
+    // best-effort and the claim fails, so no orphan is ever tracked.
+    if created.hostname.to_lowercase() != hostname.to_lowercase() {
+        delete_cf_best_effort(state, &created.id, &created.hostname, "echo-mismatch").await;
+        return Err(ApiError::internal(
+            "cloudflare registration echoed a different hostname",
+        ));
+    }
     db::upsert_cf(&state.pool, hostname, app_id, &created.id, &created.status)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(created)
 }
 
-/// Best-effort CF delete: the claim row is already gone, so a failure only
-/// warns (the next add/remove of the same hostname reaps the mapping).
-/// Never carries the token: the client names kinds, never credentials.
+/// Best-effort CF delete: returns whether the object is gone. A failure
+/// only warns — but the caller keeps the tracking row, so the next
+/// add/remove of the same hostname retries it. Never carries the token:
+/// the client names kinds, never credentials.
 pub(super) async fn delete_cf_best_effort(
     state: &AppState,
     cf_id: &str,
     hostname: &str,
     context: &str,
-) {
+) -> bool {
     if let Err(e) = crate::host::cf_hostnames::delete_custom_hostname(&state.config, cf_id).await {
         tracing::warn!(
             error = %format!("{e:#}"),
             hostname, context,
-            "custom-hostname CF delete failed; claim row already gone"
+            "custom-hostname CF delete failed; tracking retained for the next add/remove retry"
         );
+        return false;
+    }
+    true
+}
+
+/// Reap one tracked CF object: delete it at Cloudflare, drop the tracking
+/// row only when the delete succeeds. A retained row is retried by the next
+/// add (reap-before-register) or remove of the same hostname.
+async fn reap_cf(state: &AppState, hostname: &str, app_id: &str, context: &str) {
+    let tracked = match db::get_cf(&state.pool, hostname, app_id).await {
+        Ok(tracked) => tracked,
+        Err(e) => {
+            tracing::warn!(error = %e, hostname, context, "CF tracking lookup failed");
+            return;
+        }
+    };
+    let Some(tracked) = tracked else {
+        return;
+    };
+    if delete_cf_best_effort(state, &tracked.cf_id, hostname, context).await {
+        if let Err(e) = db::take_cf(&state.pool, hostname, app_id).await {
+            tracing::warn!(error = %e, hostname, context, "CF tracking delete failed");
+        }
     }
 }
 
 /// Drop rival claims' CF objects after our verify won: their `app_domain`
-/// rows are already gone (the flip drops them), their `domain_cf` rows and
-/// CF objects go here, best-effort each.
+/// rows are already gone (the flip drops them). The rival cannot retry —
+/// the winner now owns the hostname — so the tracking row drops either way
+/// and a failed delete logs the CF id for operator cleanup.
 async fn cleanup_rival_cf(state: &AppState, hostname: &str, winner_app_id: &str) {
     let rivals = match db::rivals_cf(&state.pool, hostname, winner_app_id).await {
         Ok(rivals) => rivals,
@@ -156,7 +202,12 @@ async fn cleanup_rival_cf(state: &AppState, hostname: &str, winner_app_id: &str)
         }
     };
     for rival in rivals {
-        delete_cf_best_effort(state, &rival.cf_id, hostname, "rival-cleanup").await;
+        if !delete_cf_best_effort(state, &rival.cf_id, hostname, "rival-cleanup").await {
+            tracing::warn!(
+                cf_id = %rival.cf_id, hostname,
+                "rival CF object may be orphaned at Cloudflare; delete it by id"
+            );
+        }
         if let Err(e) = db::take_cf(&state.pool, hostname, &rival.app_id).await {
             tracing::warn!(error = %e, hostname, "rival CF tracking delete failed");
         }
@@ -339,12 +390,11 @@ pub async fn verify(
         // the flip.
         Ok(db::VerifyOutcome::RivalWon) => {
             // We lost: the winner's flip dropped our claim row, and the
-            // winner cleans our CF object — but clean our own tracking
-            // anyway in case their cleanup raced us here.
+            // winner cleans our CF object — but reap our own tracking
+            // anyway in case their cleanup raced us here. The tracking row
+            // drops only when the delete succeeds.
             if cf_configured(state) {
-                if let Ok(Some(cf_id)) = db::take_cf(&state.pool, &hostname, app_id).await {
-                    delete_cf_best_effort(state, &cf_id, &hostname, "rival-lost").await;
-                }
+                reap_cf(state, &hostname, app_id, "rival-lost").await;
             }
             Err(ApiError::conflict(
                 "hostname was just verified by another app",
@@ -373,24 +423,16 @@ pub async fn remove(
 ) -> Result<Vec<AppDomain>, ApiError> {
     require(role, "admin")?;
     let hostname = hostname.trim().trim_end_matches('.').to_lowercase();
-    // Take the CF tracking first: the CF object is deleted best-effort
-    // (the claim row is already gone on failure — a leftover CF object is
-    // reaped on the next add/remove of the same hostname).
-    let cf_id = match db::take_cf(&state.pool, &hostname, app_id).await {
-        Ok(cf_id) => cf_id,
-        Err(e) => {
-            tracing::warn!(error = %e, hostname, "CF tracking lookup failed");
-            None
-        }
-    };
+    // The CF object is deleted first and its tracking row drops only when
+    // the delete succeeds: a retained row is retried by the next add
+    // (reap-before-register) or remove of the same hostname. A remove for
+    // an already-gone claim still reaps, so a retained row never strands.
+    if cf_configured(state) {
+        reap_cf(state, &hostname, app_id, "remove").await;
+    }
     match db::remove_domain(&state.pool, app_id, &hostname).await {
         Ok(0) => Err(ApiError::not_found("hostname is not attached to this app")),
         Ok(_) => {
-            if let Some(cf_id) = cf_id {
-                if cf_configured(state) {
-                    delete_cf_best_effort(state, &cf_id, &hostname, "remove").await;
-                }
-            }
             push_edge(state, "remove").await;
             list(state, app_id, role).await
         }
@@ -923,5 +965,158 @@ mod tests {
                 .is_some(),
             "winner tracking stays"
         );
+    }
+
+    /// A CF echo of a different hostname fails the claim in every build
+    /// (not just debug): the stray object is deleted and nothing is
+    /// tracked, so no orphan survives the mismatch.
+    #[tokio::test]
+    async fn cf_echo_mismatch_fails_and_leaves_no_orphan() {
+        let (state, _fake, _guard, stub) = cf_state().await;
+        stub.set_echo("other.example.com");
+        let app = seed_app(&state, "cf-echo").await;
+        let err = add(&state, &app.id, "shop.example.com", ADMIN)
+            .await
+            .expect_err("an echo mismatch fails the claim");
+        assert!(
+            format!("{err}").contains("different hostname"),
+            "mismatch names itself: {err}"
+        );
+        let calls = stub.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(method, _, body)| method == "DELETE" && body["id"] == "cf-host-1"),
+            "the stray CF object is deleted: {calls:?}"
+        );
+        assert!(
+            db::get_cf(&state.pool, "shop.example.com", &app.id)
+                .await
+                .expect("read tracking")
+                .is_none(),
+            "no tracking survives a mismatch"
+        );
+        assert!(
+            db::domain_claim(&state.pool, &app.id, "shop.example.com")
+                .await
+                .expect("read claim")
+                .is_none(),
+            "the claim rolls back on mismatch"
+        );
+    }
+
+    /// A failed CF delete retains the tracking row; the next remove of
+    /// the same hostname retries the delete even though the claim is
+    /// already gone.
+    #[tokio::test]
+    async fn cf_remove_retains_tracking_until_delete_succeeds() {
+        let (state, _fake, _guard, stub) = cf_state().await;
+        let app = seed_app(&state, "cf-orphan").await;
+        add(&state, &app.id, "keep.example.com", ADMIN)
+            .await
+            .expect("add");
+        stub.set_fail_delete(true);
+        remove(&state, &app.id, "keep.example.com", ADMIN)
+            .await
+            .expect("the claim row still removes");
+        assert!(
+            db::get_cf(&state.pool, "keep.example.com", &app.id)
+                .await
+                .expect("read tracking")
+                .is_some(),
+            "tracking is retained while the CF delete fails"
+        );
+        stub.set_fail_delete(false);
+        remove(&state, &app.id, "keep.example.com", ADMIN)
+            .await
+            .expect_err("the claim is already gone");
+        assert!(
+            db::get_cf(&state.pool, "keep.example.com", &app.id)
+                .await
+                .expect("read tracking")
+                .is_none(),
+            "the retry reaps the orphan"
+        );
+        let deletes = stub
+            .calls()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .count();
+        assert_eq!(deletes, 2, "both attempts reached Cloudflare");
+    }
+
+    /// A retained tracking row is reaped by the next add of the same
+    /// hostname instead of being overwritten into an orphan.
+    #[tokio::test]
+    async fn cf_add_reaps_previously_retained_tracking() {
+        let (state, _fake, _guard, stub) = cf_state().await;
+        let app = seed_app(&state, "cf-reap").await;
+        add(&state, &app.id, "again.example.com", ADMIN)
+            .await
+            .expect("add");
+        stub.set_fail_delete(true);
+        remove(&state, &app.id, "again.example.com", ADMIN)
+            .await
+            .expect("claim removes, CF delete fails");
+        stub.set_fail_delete(false);
+        add(&state, &app.id, "again.example.com", ADMIN)
+            .await
+            .expect("re-add reaps the retained object and succeeds");
+        // Two DELETEs: the failed remove attempt plus the reap before the
+        // new registration. Without the reap the count stays at one (the
+        // overwrite would orphan the retained object).
+        let deletes = stub
+            .calls()
+            .iter()
+            .filter(|(method, _, body)| method == "DELETE" && body["id"] == "cf-host-1")
+            .count();
+        assert_eq!(
+            deletes,
+            2,
+            "the retained object is deleted before re-registering: {:?}",
+            stub.calls()
+        );
+        assert!(
+            db::get_cf(&state.pool, "again.example.com", &app.id)
+                .await
+                .expect("read tracking")
+                .is_some(),
+            "the new registration is tracked"
+        );
+    }
+
+    /// v1 `service::env::list` shows sealed-only names masked (empty
+    /// value, secret flag) instead of hiding them.
+    #[tokio::test]
+    async fn v1_list_masks_sealed_only_names() {
+        let (state, _fake, _guard) = test_state(Tenancy::Single, &[]).await;
+        let app = seed_app(&state, "mask-v1").await;
+        crate::service::env::set(&state, &app.id, "PLAIN", "one")
+            .await
+            .expect("plaintext set");
+        crate::service::env::set_secret(
+            &state,
+            crate::db::SecretOwner::App,
+            &app.id,
+            "TOKEN",
+            "shh",
+        )
+        .await
+        .expect("sealed set");
+        let rows = crate::service::env::list(&state, &app.id)
+            .await
+            .expect("list");
+        let plain = rows
+            .iter()
+            .find(|r| r.name == "PLAIN")
+            .expect("plaintext row");
+        assert_eq!(plain.value, "one");
+        assert!(!plain.secret, "plaintext rows are not flagged");
+        let masked = rows
+            .iter()
+            .find(|r| r.name == "TOKEN")
+            .expect("sealed name listed");
+        assert!(masked.value.is_empty(), "sealed value never travels");
+        assert!(masked.secret, "sealed names carry the secret flag");
     }
 }
