@@ -1,0 +1,2840 @@
+{
+  "cello_version": "0.3.8",
+  "engine_detection": {
+    "request": {
+      "method": "GET",
+      "path": "/version",
+      "timeout_class": "control"
+    },
+    "rule": "Podman iff any Components[].Name contains \"podman\" (case-insensitive); anything else — including failure or non-JSON — stays Docker, so an unknown future daemon keeps Docker handling.",
+    "source": "docker.rs:engine_kind_of"
+  },
+  "manifest_version": "cello-engine/v1",
+  "timeout_classes": {
+    "control": 10,
+    "lifecycle": 60,
+    "note": "Control calls fail past their bound instead of pinning the event; waits, hijacked streams and image transfers stay unbounded.",
+    "unbounded": null
+  },
+  "transport": {
+    "api_prefix": "",
+    "framing": "one HTTP/1.1 connection per call over the daemon unix socket",
+    "note": "Unversioned paths: the daemon answers with its newest API. The socket is probed by connect, not stat, so a stale socket file never wins.",
+    "socket_discovery": [
+      "DOCKER_HOST=unix://…",
+      "/var/run/docker.sock",
+      "~/.orbstack/run/docker.sock",
+      "~/.docker/run/docker.sock",
+      "/run/podman/podman.sock"
+    ]
+  },
+  "variants": {
+    "docker": {
+      "apparmor": false,
+      "constants": {
+        "apparmor_profile": {
+          "class": "security-exact",
+          "installed": false,
+          "note": "docker-default-derived, peers renamed to cello-default plus unconfined/crun/runc stacks. Installed by the fence container only in the AppArmor shape; workload SecurityOpt names it only on Podman with the fence's host-side verdict.",
+          "sha256": "284caf6d9fd495f57e5f5c109ef5984dcce495687fc3c14f21e8599d72ffb1d4",
+          "source": "container.rs:CELLO_APPARMOR_PROFILE",
+          "value": "# Adapted from the docker-default template\nabi <abi/3.0>,\n#include <tunables/global>\n\nprofile cello-default flags=(attach_disconnected,mediate_deleted) {\n  #include <abstractions/base>\n\n  network,\n  # Disallow obsolete socket families removed from the Linux kernel.\n  # AF_DECnet has no AppArmor family name, so it cannot be denied here.\n  deny network ax25,\n  deny network ipx,\n  deny network appletalk,\n  deny network netrom,\n  deny network rose,\n  deny network econet,\n  deny network atmsvc,\n  deny network irda,\n  deny network wanpipe,\n  deny network isdn,\n  deny network caif,\n  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/\n  deny network alg,\n  # Disallow AF_VSOCK to prevent host/guest communication.\n  deny network vsock,\n  capability,\n  file,\n  umount,\n\n  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)\n  # deny write to files not in /proc/<number>/** or /proc/sys/**\n  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,\n  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)\n  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/\n  deny @{PROC}/sysrq-trigger rwklx,\n  deny @{PROC}/kcore rwklx,\n\n  deny mount,\n\n  deny /sys/[^f]*/** wklx,\n  deny /sys/f[^s]*/** wklx,\n  deny /sys/fs/[^c]*/** wklx,\n  deny /sys/fs/c[^g]*/** wklx,\n  deny /sys/fs/cg[^r]*/** wklx,\n  deny /sys/firmware/** rwklx,\n  deny /sys/devices/virtual/powercap/** rwklx,\n  deny /sys/kernel/security/** rwklx,\n\n  # Host (privileged) processes may send signals to container processes.\n  signal (receive) peer=unconfined,\n  # runc may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=runc,\n  # crun may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=crun,\n  # Container processes may send signals amongst themselves.\n  signal (send,receive) peer=\"cello-default\",\n  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged\n  # profile change is converted to stacking, producing a stacked label such\n  # as \"<name>//&unconfined\".\n  # Allow signals to peers with this stacked label as well.\n  signal (send,receive) peer=\"cello-default//&unconfined\",\n  # The runtimes confine their supervisors, so an exec stacks our profile\n  # with the runtime's label (podman lane: \"cello-default//&crun\", exact\n  # label never plain \"cello-default (enforce)\"): same treatment as the\n  # unconfined stack, or the same-profile peers never match.\n  signal (send,receive) peer=\"cello-default//&crun\",\n  signal (send,receive) peer=\"cello-default//&runc\",\n  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default\",\n  # Same stacked-label peer as the signal rule above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&unconfined\",\n  # Same runtime stacks as the signal rules above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&crun\",\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&runc\",\n}\n"
+        },
+        "bridge_fence_rules": {
+          "class": "security-exact",
+          "note": "Drops frames switched between ports of the cello bridges, which never reach the inet forward chain when the host disabled bridge-nf-call-iptables.",
+          "sha256": "2d7b4c599b5f6dd86f8784af0c6db499c89aa3fcf0b05ed278e2897862708569",
+          "source": "container.rs:BRIDGE_FENCE_RULES",
+          "value": "table bridge cello\ndelete table bridge cello\ntable bridge cello {\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    meta ibrname { \"cello0\", \"cello1\" } drop\n  }\n}\n"
+        },
+        "bridge_name_option": {
+          "bridges": {
+            "cello": "cello0",
+            "cello-internal": "cello1"
+          },
+          "value": "com.docker.network.bridge.name"
+        },
+        "container_name": {
+          "construction": "first 24 hex of sha256(\"node\\nscope\")",
+          "pattern": "cello-[0-9a-f]{24}",
+          "source": "container.rs:container_name"
+        },
+        "exec_create_fields": {
+          "class": "structural",
+          "fields": {
+            "always": [
+              "AttachStderr",
+              "AttachStdin",
+              "AttachStdout",
+              "Cmd",
+              "Env",
+              "Tty"
+            ],
+            "conditional": [
+              "User",
+              "WorkingDir"
+            ]
+          },
+          "source": "container.rs:exec_create_body"
+        },
+        "fence_podman_dns_input": {
+          "class": "security-exact",
+          "note": "Admits UDP+TCP port 53 from the cello bridges: netavark serves container DNS from the bridge gateway, which the fence would otherwise reject. Docker needs no exception (127.0.0.11 answers in-netns).",
+          "sha256": "6cdda0baaedb9999e4895401526f49bc4cd786a81bc97e4bf5a80718a9641c8f",
+          "source": "container.rs:FENCE_PODMAN_DNS_INPUT",
+          "value": "    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept"
+        },
+        "fence_rules_docker": {
+          "class": "security-exact",
+          "sha256": "36f61f6b25cc94f479582ded7461c1287292891dc4303cfa8bf650a5b1da3879",
+          "source": "container.rs:FENCE_RULES",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\n"
+        },
+        "fence_ruleset": {
+          "class": "security-exact",
+          "engine": "docker",
+          "note": "The installed inet ruleset before any operator node-netns exception (CELLO_FENCE_NODE_NETNS=auto with CELLO_FENCE_NODE_ADDRS, anchored on the forward-reject lines, off by default). Podman splices the DNS admit lines ahead of the input reject; Docker keeps FENCE_RULES byte for byte.",
+          "sha256": "36f61f6b25cc94f479582ded7461c1287292891dc4303cfa8bf650a5b1da3879",
+          "source": "container.rs:fence_base_rules",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\n"
+        },
+        "fence_shell": {
+          "class": "security-exact",
+          "note": "Applies the ruleset, then (CELLO_APPARMOR=1) probes host enforcement and loads cello-default, reporting CELLO_HOST_APPARMOR=1/0. A stored fence image without apparmor_parser fails closed with a redeploy directive.",
+          "sha256": "e38eb74c77628cf5c61419219bafc2396627a7cf81d62ca7237a52c2aba0a9b0",
+          "source": "container.rs:FENCE_SH",
+          "value": "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi"
+        },
+        "icc_option": {
+          "note": "Docker-only bridge option forbidding same-bridge traffic; never sent to Podman.",
+          "value": "com.docker.network.bridge.enable_icc"
+        },
+        "image_reference": {
+          "note": "The content key hashes the layer digests and image config. The pre-rename celld-image: prefix still resolves.",
+          "pattern": "cello-image:[0-9a-f]{64}",
+          "source": "container.rs:image_reference"
+        },
+        "installed_payload": {
+          "class": "security-exact",
+          "engine": "docker",
+          "note": "The CELLO_NFT payload: the engine inet base plus the unconditional bridge table.",
+          "sha256": "af5d5afa4d59ee3f486ce22a12efe46727820f16fd6264be1fad0bd2dd030fa6",
+          "source": "container.rs:fence_install_payload",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\ntable bridge cello\ndelete table bridge cello\ntable bridge cello {\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    meta ibrname { \"cello0\", \"cello1\" } drop\n  }\n}\n"
+        },
+        "kill_exec_fields": {
+          "class": "structural",
+          "fields": {
+            "always": [
+              "AttachStderr",
+              "AttachStdin",
+              "AttachStdout",
+              "Cmd"
+            ],
+            "conditional": [
+              "User"
+            ]
+          },
+          "source": "container.rs:kill_exec_body"
+        },
+        "kill_scan": {
+          "class": "security-exact",
+          "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents.",
+          "sha256": "f69dcf7696ac430c0f6922ea99dcccb2fcb305326e05e34e54b76324afaffbe9",
+          "slots": {
+            "id": {
+              "note": "exec marker id",
+              "type": "uint64"
+            },
+            "signal": {
+              "note": "kill -N",
+              "type": "uint32"
+            }
+          },
+          "source": "container.rs:KILL_SCAN_TEMPLATE",
+          "template": "m=0;for d in /proc/[0-9]*;do if tr '\\0' '\\n' <\"$d/environ\" 2>/dev/null|grep -qx \"CELLO_EXEC_ID={id};\" 2>/dev/null;then kill -{signal} \"${d#/proc/}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))"
+        },
+        "network_create_bodies": {
+          "class": "security-exact",
+          "instances": [
+            {
+              "body": {
+                "Driver": "bridge",
+                "Internal": false,
+                "Name": "cello",
+                "Options": {
+                  "com.docker.network.bridge.enable_icc": "false",
+                  "com.docker.network.bridge.name": "cello0"
+                }
+              },
+              "engine": "docker",
+              "network": "cello",
+              "sha256": "424482ace148d62a7aa4ff16911317eaa145c4f3188643bf4f0419e2dc2237a1"
+            },
+            {
+              "body": {
+                "Driver": "bridge",
+                "Internal": true,
+                "Name": "cello-internal",
+                "Options": {
+                  "com.docker.network.bridge.enable_icc": "false",
+                  "com.docker.network.bridge.name": "cello1"
+                }
+              },
+              "engine": "docker",
+              "network": "cello-internal",
+              "sha256": "c056f018473a21ae93f7209fe44d8f286a1bef49005c89550f0032bbf17f3a7a"
+            }
+          ],
+          "source": "container.rs:network_create_body"
+        },
+        "workload_bounds": {
+          "bounds": {
+            "instance_table": {
+              "basic": {
+                "memory_bytes": 1073741824,
+                "nano_cpus": 250000000,
+                "vcpu": 0.25
+              },
+              "dev": {
+                "memory_bytes": 268435456,
+                "nano_cpus": 62500000,
+                "vcpu": 0.0625
+              },
+              "lite": {
+                "memory_bytes": 268435456,
+                "nano_cpus": 62500000,
+                "vcpu": 0.0625
+              },
+              "standard": {
+                "memory_bytes": 4294967296,
+                "nano_cpus": 500000000,
+                "vcpu": 0.5
+              },
+              "standard-1": {
+                "memory_bytes": 4294967296,
+                "nano_cpus": 500000000,
+                "vcpu": 0.5
+              },
+              "standard-2": {
+                "memory_bytes": 6442450944,
+                "nano_cpus": 1000000000,
+                "vcpu": 1.0
+              },
+              "standard-3": {
+                "memory_bytes": 8589934592,
+                "nano_cpus": 2000000000,
+                "vcpu": 2.0
+              },
+              "standard-4": {
+                "memory_bytes": 12884901888,
+                "nano_cpus": 4000000000,
+                "vcpu": 4.0
+              }
+            },
+            "memory_bytes_max": 12884901888,
+            "memory_swap": "always equals Memory",
+            "nano_cpus_max": 4000000000,
+            "pids_limit": 1024
+          },
+          "class": "structural",
+          "source": "container.rs:instance_resources+PIDS_LIMIT"
+        }
+      },
+      "engine": "docker",
+      "requests": [
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "Docker::engine_kind",
+            "connect"
+          ],
+          "method": "GET",
+          "name": "detect-engine-version",
+          "note": "Answered once per connection; the answer selects this variant. See engine_detection.",
+          "path_template": "/version",
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "reap"
+          ],
+          "method": "GET",
+          "name": "reap-list-containers",
+          "path_template": "/containers/json",
+          "query_template": "all=true&filters={filters}",
+          "slots": {
+            "filters": {
+              "note": "percent-encoded (NON_ALPHANUMERIC) {\"label\":[\"cello.node={node}\"]}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "reap"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:reap",
+          "note": "container.rs reap() removes each listed id through call_control; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence:cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:ensure-fence-cleanup",
+          "note": "container.rs ensure_fence() removes the fence id through call_lifecycle (labelled 'remove fence container'); best-effort after the verdict.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:pre-create-orphan-removal"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:pre-create-removal",
+          "note": "container.rs create_and_start() removes a previous run's container under the cell name through call_lifecycle before creating; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:retry-loop"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:retry-loop",
+          "note": "container.rs create_and_start() re-removes the name through call_lifecycle on each 409 round (up to 20 rounds under the aggregate budget); best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:failed-start-cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:failed-start-cleanup",
+          "note": "container.rs create_and_start() force-removes the name through call_lifecycle when anything at or after the create fails; best-effort, a 404 is fine.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:destroy",
+          "note": "container.rs destroy() removes the name through call_control; best-effort, after a SIGKILL so the wait task reports 137.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_image"
+          ],
+          "method": "GET",
+          "name": "inspect-image",
+          "note": "404 loads the tarball from the bucket (see load-image); a warm process skips the call.",
+          "path_template": "/images/{image}/json",
+          "slots": {
+            "image": {
+              "note": "content key from the deploy manifest",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "octet-stream",
+            "content_type": "application/x-tar",
+            "source": "bucket deploy/images/<key>.tar"
+          },
+          "callers": [
+            "ensure_image"
+          ],
+          "method": "POST",
+          "name": "load-image",
+          "note": "Sent only when the image is absent. Under the planned Noite consumption the proxy would refuse this call: the runner pre-deploys images, so a fleet never needs it.",
+          "path_template": "/images/load",
+          "query_template": "quiet=true",
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "networks:docker-arm"
+          ],
+          "method": "GET",
+          "name": "inspect-network",
+          "note": "Fresh when the compat Options carry the bridge name and the ICC option; a stale bridge is recreated. The path is the shared docker_network_inspect_path builder (no /json); the drift test pins it.",
+          "path_template": "/networks/{name}",
+          "slots": {
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "networks:stale-bridge"
+          ],
+          "method": "DELETE",
+          "name": "remove-network",
+          "note": "A stale bridge fails while a container is attached; the node keeps the old bridge and warns rather than refusing starts.",
+          "path_template": "/networks/{name}",
+          "slots": {
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "security-exact",
+            "instances": [
+              {
+                "body": {
+                  "Driver": "bridge",
+                  "Internal": false,
+                  "Name": "cello",
+                  "Options": {
+                    "com.docker.network.bridge.enable_icc": "false",
+                    "com.docker.network.bridge.name": "cello0"
+                  }
+                },
+                "engine": "docker",
+                "network": "cello",
+                "sha256": "424482ace148d62a7aa4ff16911317eaa145c4f3188643bf4f0419e2dc2237a1"
+              },
+              {
+                "body": {
+                  "Driver": "bridge",
+                  "Internal": true,
+                  "Name": "cello-internal",
+                  "Options": {
+                    "com.docker.network.bridge.enable_icc": "false",
+                    "com.docker.network.bridge.name": "cello1"
+                  }
+                },
+                "engine": "docker",
+                "network": "cello-internal",
+                "sha256": "c056f018473a21ae93f7209fe44d8f286a1bef49005c89550f0032bbf17f3a7a"
+              }
+            ],
+            "note": "Docker carries the ICC option plus the bridge name; Podman carries the bridge name alone, never ICC."
+          },
+          "callers": [
+            "networks"
+          ],
+          "method": "POST",
+          "name": "create-network",
+          "path_template": "/networks/create",
+          "slots": {
+            "bridge": {
+              "values": [
+                "cello0",
+                "cello1"
+              ]
+            },
+            "internal": {
+              "note": "true for cello-internal"
+            },
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "security-exact",
+            "note": "Built by the runtime constructor with slot markers; substitute the slots for the bytes on the wire. Env and HostConfig shapes differ by AppArmor verdict.",
+            "static_sha256": "368e452474cef4872ed4d3ae00eafdc2feaafbc3ac95167c255997dd9d74143e",
+            "template": {
+              "Cmd": [
+                "sh",
+                "-c",
+                "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi"
+              ],
+              "Env": [
+                "CELLO_NFT={ruleset}"
+              ],
+              "HostConfig": {
+                "CapAdd": [
+                  "NET_ADMIN"
+                ],
+                "NetworkMode": "host"
+              },
+              "Image": "{image}",
+              "Labels": {
+                "cello.fence": "1",
+                "cello.node": "{node}"
+              }
+            }
+          },
+          "callers": [
+            "ensure_fence"
+          ],
+          "method": "POST",
+          "name": "create-fence-container",
+          "path_template": "/containers/create",
+          "slots": {
+            "image": {
+              "note": "the fence image reference the deploy saved beside the container images",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            },
+            "node": {
+              "kind": "opaque",
+              "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"
+            },
+            "ruleset": {
+              "constant": "installed_payload",
+              "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence",
+            "create_and_start"
+          ],
+          "method": "POST",
+          "name": "start-container",
+          "note": "The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical.",
+          "path_template": "/containers/{id}/start",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence",
+            "watch_exit"
+          ],
+          "method": "POST",
+          "name": "wait-container",
+          "note": "Long-polled: the body arrives when the container exits. The fence wait carries the install verdict; the workload wait publishes the exit.",
+          "path_template": "/containers/{id}/wait",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"
+            }
+          },
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence:verdict-and-errors"
+          ],
+          "method": "GET",
+          "name": "container-logs",
+          "note": "tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs.",
+          "path_template": "/containers/{id}/logs",
+          "query_template": "stdout=true&stderr=true&tail=50",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "bounds": {
+              "instance_table": {
+                "basic": {
+                  "memory_bytes": 1073741824,
+                  "nano_cpus": 250000000,
+                  "vcpu": 0.25
+                },
+                "dev": {
+                  "memory_bytes": 268435456,
+                  "nano_cpus": 62500000,
+                  "vcpu": 0.0625
+                },
+                "lite": {
+                  "memory_bytes": 268435456,
+                  "nano_cpus": 62500000,
+                  "vcpu": 0.0625
+                },
+                "standard": {
+                  "memory_bytes": 4294967296,
+                  "nano_cpus": 500000000,
+                  "vcpu": 0.5
+                },
+                "standard-1": {
+                  "memory_bytes": 4294967296,
+                  "nano_cpus": 500000000,
+                  "vcpu": 0.5
+                },
+                "standard-2": {
+                  "memory_bytes": 6442450944,
+                  "nano_cpus": 1000000000,
+                  "vcpu": 1.0
+                },
+                "standard-3": {
+                  "memory_bytes": 8589934592,
+                  "nano_cpus": 2000000000,
+                  "vcpu": 2.0
+                },
+                "standard-4": {
+                  "memory_bytes": 12884901888,
+                  "nano_cpus": 4000000000,
+                  "vcpu": 4.0
+                }
+              },
+              "memory_bytes_max": 12884901888,
+              "memory_swap": "always equals Memory",
+              "nano_cpus_max": 4000000000,
+              "pids_limit": 1024
+            },
+            "class": "structural",
+            "default_env": [
+              "CLOUDFLARE_COUNTRY_A2=XX",
+              "CLOUDFLARE_DEPLOYMENT_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+              "CLOUDFLARE_LOCATION=loc01",
+              "CLOUDFLARE_REGION=REGN",
+              "CLOUDFLARE_APPLICATION_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            ],
+            "resolvers": [
+              "1.1.1.1",
+              "1.0.0.1"
+            ],
+            "template": {
+              "Cmd": "{entrypoint only}",
+              "Env": [
+                "{default_env}",
+                "CLOUDFLARE_DURABLE_OBJECT_ID={scope}",
+                "{operator params; CELLO_EXEC_ID refused}"
+              ],
+              "HostConfig": {
+                "Binds": "{resolv.conf bind only with a runtime or CELLO_CONTAINER_DNS}",
+                "CapDrop": [
+                  "ALL"
+                ],
+                "Init": true,
+                "Memory": "{instance bytes}",
+                "MemorySwap": "{== Memory}",
+                "NanoCpus": "{vcpu * 1e9 as u64}",
+                "NetworkMode": "{cello|cello-internal}",
+                "PidsLimit": 1024,
+                "PublishAllPorts": false,
+                "Runtime": "{operator runtime only}",
+                "SecurityOpt": [
+                  "no-new-privileges"
+                ]
+              },
+              "Image": "{image}",
+              "Labels": {
+                "cello.cell": "{scope}",
+                "cello.class": "{class}",
+                "cello.node": "{node}",
+                "cello.user.{name}": "{value}"
+              }
+            }
+          },
+          "callers": [
+            "create_and_start"
+          ],
+          "method": "POST",
+          "name": "create-workload-container",
+          "note": "Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
+          "path_template": "/containers/create",
+          "query_template": "name={cell}",
+          "slots": {
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            },
+            "image": {
+              "note": "content key from the deploy manifest",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            },
+            "note": "409 (a name whose previous container is still being removed) retries briefly, up to 20 rounds; 404 is a no-such-image error."
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:post-start-inspect",
+            "attach"
+          ],
+          "method": "GET",
+          "name": "inspect-container",
+          "path_template": "/containers/{name}/json",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "POST",
+          "name": "kill-container",
+          "note": "Best-effort: the result is ignored, then the name is force-removed.",
+          "path_template": "/containers/{name}/kill",
+          "query_template": "signal=SIGKILL",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "signal"
+          ],
+          "method": "POST",
+          "name": "signal-container",
+          "path_template": "/containers/{name}/kill",
+          "query_template": "signal={signal}",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            },
+            "signal": {
+              "note": "kill -N",
+              "pattern": "[0-9]+",
+              "type": "uint32"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "structural",
+            "cmd": "kill_shape runs [\"sh\", \"-c\", kill_scan_template]; Cmd/Env/WorkingDir/User otherwise",
+            "fields": {
+              "always": [
+                "AttachStderr",
+                "AttachStdin",
+                "AttachStdout",
+                "Cmd",
+                "Env",
+                "Tty"
+              ],
+              "conditional": [
+                "User",
+                "WorkingDir"
+              ]
+            },
+            "kill_shape": {
+              "always": [
+                "AttachStderr",
+                "AttachStdin",
+                "AttachStdout",
+                "Cmd"
+              ],
+              "conditional": [
+                "User"
+              ]
+            },
+            "note": "The exec id doubles as the in-container kill marker (CELLO_EXEC_ID=<id>;), minted before the daemon creates anything; a caller-forged marker in params env is stripped first."
+          },
+          "callers": [
+            "exec",
+            "kill_via_exec"
+          ],
+          "method": "POST",
+          "name": "create-exec",
+          "note": "Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id.",
+          "path_template": "/containers/{cell}/exec",
+          "slots": {
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "body": {
+              "Detach": false,
+              "Tty": "{ExecParams.pty}"
+            },
+            "class": "structural",
+            "note": "Hijacked (Upgrade: tcp): the connection outlives the call by design and stays unbounded."
+          },
+          "callers": [
+            "exec"
+          ],
+          "method": "POST",
+          "name": "start-exec-stream",
+          "path_template": "/exec/{exec_id}/start",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "body": {
+              "Detach": true
+            },
+            "class": "security-exact",
+            "note": "Non-hijack JSON start of the kill scan; a zero match exits nonzero, so the kill is an error here instead of a silent no-op."
+          },
+          "callers": [
+            "kill_via_exec"
+          ],
+          "method": "POST",
+          "name": "start-kill-exec",
+          "path_template": "/exec/{exec_id}/start",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "exec:pid-poll",
+            "kill_via_exec:poll",
+            "ExecProcess"
+          ],
+          "method": "GET",
+          "name": "inspect-exec",
+          "note": "A pid of zero means not yet spawned (retried briefly); a missing marker can never be reused onto an innocent process, unlike a pid.",
+          "path_template": "/exec/{exec_id}/json",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "exec:pty"
+          ],
+          "method": "POST",
+          "name": "resize-exec",
+          "note": "PTY execs only; a failed resize kills the daemon-side process so no orphan runs without a handle.",
+          "path_template": "/exec/{exec_id}/resize",
+          "query_template": "h={rows}&w={cols}",
+          "slots": {
+            "cols": {
+              "max": 65535,
+              "min": 1
+            },
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            },
+            "rows": {
+              "max": 65535,
+              "min": 1
+            }
+          },
+          "timeout_class": "control"
+        }
+      ]
+    },
+    "podman": {
+      "apparmor": false,
+      "constants": {
+        "apparmor_profile": {
+          "class": "security-exact",
+          "installed": false,
+          "note": "docker-default-derived, peers renamed to cello-default plus unconfined/crun/runc stacks. Installed by the fence container only in the AppArmor shape; workload SecurityOpt names it only on Podman with the fence's host-side verdict.",
+          "sha256": "284caf6d9fd495f57e5f5c109ef5984dcce495687fc3c14f21e8599d72ffb1d4",
+          "source": "container.rs:CELLO_APPARMOR_PROFILE",
+          "value": "# Adapted from the docker-default template\nabi <abi/3.0>,\n#include <tunables/global>\n\nprofile cello-default flags=(attach_disconnected,mediate_deleted) {\n  #include <abstractions/base>\n\n  network,\n  # Disallow obsolete socket families removed from the Linux kernel.\n  # AF_DECnet has no AppArmor family name, so it cannot be denied here.\n  deny network ax25,\n  deny network ipx,\n  deny network appletalk,\n  deny network netrom,\n  deny network rose,\n  deny network econet,\n  deny network atmsvc,\n  deny network irda,\n  deny network wanpipe,\n  deny network isdn,\n  deny network caif,\n  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/\n  deny network alg,\n  # Disallow AF_VSOCK to prevent host/guest communication.\n  deny network vsock,\n  capability,\n  file,\n  umount,\n\n  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)\n  # deny write to files not in /proc/<number>/** or /proc/sys/**\n  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,\n  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)\n  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/\n  deny @{PROC}/sysrq-trigger rwklx,\n  deny @{PROC}/kcore rwklx,\n\n  deny mount,\n\n  deny /sys/[^f]*/** wklx,\n  deny /sys/f[^s]*/** wklx,\n  deny /sys/fs/[^c]*/** wklx,\n  deny /sys/fs/c[^g]*/** wklx,\n  deny /sys/fs/cg[^r]*/** wklx,\n  deny /sys/firmware/** rwklx,\n  deny /sys/devices/virtual/powercap/** rwklx,\n  deny /sys/kernel/security/** rwklx,\n\n  # Host (privileged) processes may send signals to container processes.\n  signal (receive) peer=unconfined,\n  # runc may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=runc,\n  # crun may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=crun,\n  # Container processes may send signals amongst themselves.\n  signal (send,receive) peer=\"cello-default\",\n  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged\n  # profile change is converted to stacking, producing a stacked label such\n  # as \"<name>//&unconfined\".\n  # Allow signals to peers with this stacked label as well.\n  signal (send,receive) peer=\"cello-default//&unconfined\",\n  # The runtimes confine their supervisors, so an exec stacks our profile\n  # with the runtime's label (podman lane: \"cello-default//&crun\", exact\n  # label never plain \"cello-default (enforce)\"): same treatment as the\n  # unconfined stack, or the same-profile peers never match.\n  signal (send,receive) peer=\"cello-default//&crun\",\n  signal (send,receive) peer=\"cello-default//&runc\",\n  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default\",\n  # Same stacked-label peer as the signal rule above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&unconfined\",\n  # Same runtime stacks as the signal rules above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&crun\",\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&runc\",\n}\n"
+        },
+        "bridge_fence_rules": {
+          "class": "security-exact",
+          "note": "Drops frames switched between ports of the cello bridges, which never reach the inet forward chain when the host disabled bridge-nf-call-iptables.",
+          "sha256": "2d7b4c599b5f6dd86f8784af0c6db499c89aa3fcf0b05ed278e2897862708569",
+          "source": "container.rs:BRIDGE_FENCE_RULES",
+          "value": "table bridge cello\ndelete table bridge cello\ntable bridge cello {\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    meta ibrname { \"cello0\", \"cello1\" } drop\n  }\n}\n"
+        },
+        "bridge_name_option": {
+          "bridges": {
+            "cello": "cello0",
+            "cello-internal": "cello1"
+          },
+          "value": "com.docker.network.bridge.name"
+        },
+        "container_name": {
+          "construction": "first 24 hex of sha256(\"node\\nscope\")",
+          "pattern": "cello-[0-9a-f]{24}",
+          "source": "container.rs:container_name"
+        },
+        "exec_create_fields": {
+          "class": "structural",
+          "fields": {
+            "always": [
+              "AttachStderr",
+              "AttachStdin",
+              "AttachStdout",
+              "Cmd",
+              "Env",
+              "Tty"
+            ],
+            "conditional": [
+              "User",
+              "WorkingDir"
+            ]
+          },
+          "source": "container.rs:exec_create_body"
+        },
+        "fence_podman_dns_input": {
+          "class": "security-exact",
+          "note": "Admits UDP+TCP port 53 from the cello bridges: netavark serves container DNS from the bridge gateway, which the fence would otherwise reject. Docker needs no exception (127.0.0.11 answers in-netns).",
+          "sha256": "6cdda0baaedb9999e4895401526f49bc4cd786a81bc97e4bf5a80718a9641c8f",
+          "source": "container.rs:FENCE_PODMAN_DNS_INPUT",
+          "value": "    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept"
+        },
+        "fence_rules_docker": {
+          "class": "security-exact",
+          "sha256": "36f61f6b25cc94f479582ded7461c1287292891dc4303cfa8bf650a5b1da3879",
+          "source": "container.rs:FENCE_RULES",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\n"
+        },
+        "fence_ruleset": {
+          "class": "security-exact",
+          "engine": "podman",
+          "note": "The installed inet ruleset before any operator node-netns exception (CELLO_FENCE_NODE_NETNS=auto with CELLO_FENCE_NODE_ADDRS, anchored on the forward-reject lines, off by default). Podman splices the DNS admit lines ahead of the input reject; Docker keeps FENCE_RULES byte for byte.",
+          "sha256": "ca97f45cb67086dbc266bedc640d9edd87627bc25d22ec4df2919f9c338d0881",
+          "source": "container.rs:fence_base_rules",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\n"
+        },
+        "fence_shell": {
+          "class": "security-exact",
+          "note": "Applies the ruleset, then (CELLO_APPARMOR=1) probes host enforcement and loads cello-default, reporting CELLO_HOST_APPARMOR=1/0. A stored fence image without apparmor_parser fails closed with a redeploy directive.",
+          "sha256": "e38eb74c77628cf5c61419219bafc2396627a7cf81d62ca7237a52c2aba0a9b0",
+          "source": "container.rs:FENCE_SH",
+          "value": "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi"
+        },
+        "icc_option": {
+          "note": "Docker-only bridge option forbidding same-bridge traffic; never sent to Podman.",
+          "value": "com.docker.network.bridge.enable_icc"
+        },
+        "image_reference": {
+          "note": "The content key hashes the layer digests and image config. The pre-rename celld-image: prefix still resolves.",
+          "pattern": "cello-image:[0-9a-f]{64}",
+          "source": "container.rs:image_reference"
+        },
+        "installed_payload": {
+          "class": "security-exact",
+          "engine": "podman",
+          "note": "The CELLO_NFT payload: the engine inet base plus the unconditional bridge table.",
+          "sha256": "e4d7d324bc46cd857e2bc6d26c1d0e7b24e7f0e1b62bfcf294f62ef32ae0bca8",
+          "source": "container.rs:fence_install_payload",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\ntable bridge cello\ndelete table bridge cello\ntable bridge cello {\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    meta ibrname { \"cello0\", \"cello1\" } drop\n  }\n}\n"
+        },
+        "kill_exec_fields": {
+          "class": "structural",
+          "fields": {
+            "always": [
+              "AttachStderr",
+              "AttachStdin",
+              "AttachStdout",
+              "Cmd"
+            ],
+            "conditional": [
+              "User"
+            ]
+          },
+          "source": "container.rs:kill_exec_body"
+        },
+        "kill_scan": {
+          "class": "security-exact",
+          "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents.",
+          "sha256": "f69dcf7696ac430c0f6922ea99dcccb2fcb305326e05e34e54b76324afaffbe9",
+          "slots": {
+            "id": {
+              "note": "exec marker id",
+              "type": "uint64"
+            },
+            "signal": {
+              "note": "kill -N",
+              "type": "uint32"
+            }
+          },
+          "source": "container.rs:KILL_SCAN_TEMPLATE",
+          "template": "m=0;for d in /proc/[0-9]*;do if tr '\\0' '\\n' <\"$d/environ\" 2>/dev/null|grep -qx \"CELLO_EXEC_ID={id};\" 2>/dev/null;then kill -{signal} \"${d#/proc/}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))"
+        },
+        "network_create_bodies": {
+          "class": "security-exact",
+          "instances": [
+            {
+              "body": {
+                "Driver": "bridge",
+                "Internal": false,
+                "Name": "cello",
+                "Options": {
+                  "com.docker.network.bridge.name": "cello0"
+                }
+              },
+              "engine": "podman",
+              "network": "cello",
+              "sha256": "dff0089b434cbac36b1b66f02d147aafff31acec75150fd6be90987d130e60eb"
+            },
+            {
+              "body": {
+                "Driver": "bridge",
+                "Internal": true,
+                "Name": "cello-internal",
+                "Options": {
+                  "com.docker.network.bridge.name": "cello1"
+                }
+              },
+              "engine": "podman",
+              "network": "cello-internal",
+              "sha256": "909f155b83f843a9668bbf726cd47b5ccb52ad164cd93918a14ee40b64ad543c"
+            }
+          ],
+          "source": "container.rs:network_create_body"
+        },
+        "workload_bounds": {
+          "bounds": {
+            "instance_table": {
+              "basic": {
+                "memory_bytes": 1073741824,
+                "nano_cpus": 250000000,
+                "vcpu": 0.25
+              },
+              "dev": {
+                "memory_bytes": 268435456,
+                "nano_cpus": 62500000,
+                "vcpu": 0.0625
+              },
+              "lite": {
+                "memory_bytes": 268435456,
+                "nano_cpus": 62500000,
+                "vcpu": 0.0625
+              },
+              "standard": {
+                "memory_bytes": 4294967296,
+                "nano_cpus": 500000000,
+                "vcpu": 0.5
+              },
+              "standard-1": {
+                "memory_bytes": 4294967296,
+                "nano_cpus": 500000000,
+                "vcpu": 0.5
+              },
+              "standard-2": {
+                "memory_bytes": 6442450944,
+                "nano_cpus": 1000000000,
+                "vcpu": 1.0
+              },
+              "standard-3": {
+                "memory_bytes": 8589934592,
+                "nano_cpus": 2000000000,
+                "vcpu": 2.0
+              },
+              "standard-4": {
+                "memory_bytes": 12884901888,
+                "nano_cpus": 4000000000,
+                "vcpu": 4.0
+              }
+            },
+            "memory_bytes_max": 12884901888,
+            "memory_swap": "always equals Memory",
+            "nano_cpus_max": 4000000000,
+            "pids_limit": 1024
+          },
+          "class": "structural",
+          "source": "container.rs:instance_resources+PIDS_LIMIT"
+        }
+      },
+      "engine": "podman",
+      "requests": [
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "Docker::engine_kind",
+            "connect"
+          ],
+          "method": "GET",
+          "name": "detect-engine-version",
+          "note": "Answered once per connection; the answer selects this variant. See engine_detection.",
+          "path_template": "/version",
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "reap"
+          ],
+          "method": "GET",
+          "name": "reap-list-containers",
+          "path_template": "/containers/json",
+          "query_template": "all=true&filters={filters}",
+          "slots": {
+            "filters": {
+              "note": "percent-encoded (NON_ALPHANUMERIC) {\"label\":[\"cello.node={node}\"]}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "reap"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:reap",
+          "note": "container.rs reap() removes each listed id through call_control; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence:cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:ensure-fence-cleanup",
+          "note": "container.rs ensure_fence() removes the fence id through call_lifecycle (labelled 'remove fence container'); best-effort after the verdict.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:pre-create-orphan-removal"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:pre-create-removal",
+          "note": "container.rs create_and_start() removes a previous run's container under the cell name through call_lifecycle before creating; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:retry-loop"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:retry-loop",
+          "note": "container.rs create_and_start() re-removes the name through call_lifecycle on each 409 round (up to 20 rounds under the aggregate budget); best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:failed-start-cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:failed-start-cleanup",
+          "note": "container.rs create_and_start() force-removes the name through call_lifecycle when anything at or after the create fails; best-effort, a 404 is fine.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:destroy",
+          "note": "container.rs destroy() removes the name through call_control; best-effort, after a SIGKILL so the wait task reports 137.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_image"
+          ],
+          "method": "GET",
+          "name": "inspect-image",
+          "note": "404 loads the tarball from the bucket (see load-image); a warm process skips the call.",
+          "path_template": "/images/{image}/json",
+          "slots": {
+            "image": {
+              "note": "content key from the deploy manifest",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "octet-stream",
+            "content_type": "application/x-tar",
+            "source": "bucket deploy/images/<key>.tar"
+          },
+          "callers": [
+            "ensure_image"
+          ],
+          "method": "POST",
+          "name": "load-image",
+          "note": "Sent only when the image is absent. Under the planned Noite consumption the proxy would refuse this call: the runner pre-deploys images, so a fleet never needs it.",
+          "path_template": "/images/load",
+          "query_template": "quiet=true",
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "networks:podman-arm",
+            "podman_bridge_fresh"
+          ],
+          "method": "GET",
+          "name": "inspect-network-libpod",
+          "note": "The libpod path version is pinned to v4.0.0: Podman's compat inspect hides the consumed options, so freshness reads network_interface natively.",
+          "path_template": "/v4.0.0/libpod/networks/{name}/json",
+          "slots": {
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "networks:stale-bridge"
+          ],
+          "method": "DELETE",
+          "name": "remove-network",
+          "note": "A stale bridge fails while a container is attached; the node keeps the old bridge and warns rather than refusing starts.",
+          "path_template": "/networks/{name}",
+          "slots": {
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "security-exact",
+            "instances": [
+              {
+                "body": {
+                  "Driver": "bridge",
+                  "Internal": false,
+                  "Name": "cello",
+                  "Options": {
+                    "com.docker.network.bridge.name": "cello0"
+                  }
+                },
+                "engine": "podman",
+                "network": "cello",
+                "sha256": "dff0089b434cbac36b1b66f02d147aafff31acec75150fd6be90987d130e60eb"
+              },
+              {
+                "body": {
+                  "Driver": "bridge",
+                  "Internal": true,
+                  "Name": "cello-internal",
+                  "Options": {
+                    "com.docker.network.bridge.name": "cello1"
+                  }
+                },
+                "engine": "podman",
+                "network": "cello-internal",
+                "sha256": "909f155b83f843a9668bbf726cd47b5ccb52ad164cd93918a14ee40b64ad543c"
+              }
+            ],
+            "note": "Docker carries the ICC option plus the bridge name; Podman carries the bridge name alone, never ICC."
+          },
+          "callers": [
+            "networks"
+          ],
+          "method": "POST",
+          "name": "create-network",
+          "path_template": "/networks/create",
+          "slots": {
+            "bridge": {
+              "values": [
+                "cello0",
+                "cello1"
+              ]
+            },
+            "internal": {
+              "note": "true for cello-internal"
+            },
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "security-exact",
+            "note": "Built by the runtime constructor with slot markers; substitute the slots for the bytes on the wire. Env and HostConfig shapes differ by AppArmor verdict.",
+            "static_sha256": "368e452474cef4872ed4d3ae00eafdc2feaafbc3ac95167c255997dd9d74143e",
+            "template": {
+              "Cmd": [
+                "sh",
+                "-c",
+                "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi"
+              ],
+              "Env": [
+                "CELLO_NFT={ruleset}"
+              ],
+              "HostConfig": {
+                "CapAdd": [
+                  "NET_ADMIN"
+                ],
+                "NetworkMode": "host"
+              },
+              "Image": "{image}",
+              "Labels": {
+                "cello.fence": "1",
+                "cello.node": "{node}"
+              }
+            }
+          },
+          "callers": [
+            "ensure_fence"
+          ],
+          "method": "POST",
+          "name": "create-fence-container",
+          "path_template": "/containers/create",
+          "slots": {
+            "image": {
+              "note": "the fence image reference the deploy saved beside the container images",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            },
+            "node": {
+              "kind": "opaque",
+              "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"
+            },
+            "ruleset": {
+              "constant": "installed_payload",
+              "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence",
+            "create_and_start"
+          ],
+          "method": "POST",
+          "name": "start-container",
+          "note": "The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical.",
+          "path_template": "/containers/{id}/start",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence",
+            "watch_exit"
+          ],
+          "method": "POST",
+          "name": "wait-container",
+          "note": "Long-polled: the body arrives when the container exits. The fence wait carries the install verdict; the workload wait publishes the exit.",
+          "path_template": "/containers/{id}/wait",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"
+            }
+          },
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence:verdict-and-errors"
+          ],
+          "method": "GET",
+          "name": "container-logs",
+          "note": "tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs.",
+          "path_template": "/containers/{id}/logs",
+          "query_template": "stdout=true&stderr=true&tail=50",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "bounds": {
+              "instance_table": {
+                "basic": {
+                  "memory_bytes": 1073741824,
+                  "nano_cpus": 250000000,
+                  "vcpu": 0.25
+                },
+                "dev": {
+                  "memory_bytes": 268435456,
+                  "nano_cpus": 62500000,
+                  "vcpu": 0.0625
+                },
+                "lite": {
+                  "memory_bytes": 268435456,
+                  "nano_cpus": 62500000,
+                  "vcpu": 0.0625
+                },
+                "standard": {
+                  "memory_bytes": 4294967296,
+                  "nano_cpus": 500000000,
+                  "vcpu": 0.5
+                },
+                "standard-1": {
+                  "memory_bytes": 4294967296,
+                  "nano_cpus": 500000000,
+                  "vcpu": 0.5
+                },
+                "standard-2": {
+                  "memory_bytes": 6442450944,
+                  "nano_cpus": 1000000000,
+                  "vcpu": 1.0
+                },
+                "standard-3": {
+                  "memory_bytes": 8589934592,
+                  "nano_cpus": 2000000000,
+                  "vcpu": 2.0
+                },
+                "standard-4": {
+                  "memory_bytes": 12884901888,
+                  "nano_cpus": 4000000000,
+                  "vcpu": 4.0
+                }
+              },
+              "memory_bytes_max": 12884901888,
+              "memory_swap": "always equals Memory",
+              "nano_cpus_max": 4000000000,
+              "pids_limit": 1024
+            },
+            "class": "structural",
+            "default_env": [
+              "CLOUDFLARE_COUNTRY_A2=XX",
+              "CLOUDFLARE_DEPLOYMENT_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+              "CLOUDFLARE_LOCATION=loc01",
+              "CLOUDFLARE_REGION=REGN",
+              "CLOUDFLARE_APPLICATION_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            ],
+            "resolvers": [
+              "1.1.1.1",
+              "1.0.0.1"
+            ],
+            "template": {
+              "Cmd": "{entrypoint only}",
+              "Env": [
+                "{default_env}",
+                "CLOUDFLARE_DURABLE_OBJECT_ID={scope}",
+                "{operator params; CELLO_EXEC_ID refused}"
+              ],
+              "HostConfig": {
+                "Binds": "{resolv.conf bind only with a runtime or CELLO_CONTAINER_DNS}",
+                "CapDrop": [
+                  "ALL"
+                ],
+                "Init": true,
+                "Memory": "{instance bytes}",
+                "MemorySwap": "{== Memory}",
+                "NanoCpus": "{vcpu * 1e9 as u64}",
+                "NetworkMode": "{cello|cello-internal}",
+                "PidsLimit": 1024,
+                "PublishAllPorts": false,
+                "Runtime": "{operator runtime only}",
+                "SecurityOpt": [
+                  "no-new-privileges"
+                ]
+              },
+              "Image": "{image}",
+              "Labels": {
+                "cello.cell": "{scope}",
+                "cello.class": "{class}",
+                "cello.node": "{node}",
+                "cello.user.{name}": "{value}"
+              }
+            }
+          },
+          "callers": [
+            "create_and_start"
+          ],
+          "method": "POST",
+          "name": "create-workload-container",
+          "note": "Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS).",
+          "path_template": "/containers/create",
+          "query_template": "name={cell}",
+          "slots": {
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            },
+            "image": {
+              "note": "content key from the deploy manifest",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            },
+            "note": "409 (a name whose previous container is still being removed) retries briefly, up to 20 rounds; 404 is a no-such-image error."
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:post-start-inspect",
+            "attach"
+          ],
+          "method": "GET",
+          "name": "inspect-container",
+          "path_template": "/containers/{name}/json",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "POST",
+          "name": "kill-container",
+          "note": "Best-effort: the result is ignored, then the name is force-removed.",
+          "path_template": "/containers/{name}/kill",
+          "query_template": "signal=SIGKILL",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "signal"
+          ],
+          "method": "POST",
+          "name": "signal-container",
+          "path_template": "/containers/{name}/kill",
+          "query_template": "signal={signal}",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            },
+            "signal": {
+              "note": "kill -N",
+              "pattern": "[0-9]+",
+              "type": "uint32"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "structural",
+            "cmd": "kill_shape runs [\"sh\", \"-c\", kill_scan_template]; Cmd/Env/WorkingDir/User otherwise",
+            "fields": {
+              "always": [
+                "AttachStderr",
+                "AttachStdin",
+                "AttachStdout",
+                "Cmd",
+                "Env",
+                "Tty"
+              ],
+              "conditional": [
+                "User",
+                "WorkingDir"
+              ]
+            },
+            "kill_shape": {
+              "always": [
+                "AttachStderr",
+                "AttachStdin",
+                "AttachStdout",
+                "Cmd"
+              ],
+              "conditional": [
+                "User"
+              ]
+            },
+            "note": "The exec id doubles as the in-container kill marker (CELLO_EXEC_ID=<id>;), minted before the daemon creates anything; a caller-forged marker in params env is stripped first."
+          },
+          "callers": [
+            "exec",
+            "kill_via_exec"
+          ],
+          "method": "POST",
+          "name": "create-exec",
+          "note": "Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id.",
+          "path_template": "/containers/{cell}/exec",
+          "slots": {
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "body": {
+              "Detach": false,
+              "Tty": "{ExecParams.pty}"
+            },
+            "class": "structural",
+            "note": "Hijacked (Upgrade: tcp): the connection outlives the call by design and stays unbounded."
+          },
+          "callers": [
+            "exec"
+          ],
+          "method": "POST",
+          "name": "start-exec-stream",
+          "path_template": "/exec/{exec_id}/start",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "body": {
+              "Detach": true
+            },
+            "class": "security-exact",
+            "note": "Non-hijack JSON start of the kill scan; a zero match exits nonzero, so the kill is an error here instead of a silent no-op."
+          },
+          "callers": [
+            "kill_via_exec"
+          ],
+          "method": "POST",
+          "name": "start-kill-exec",
+          "path_template": "/exec/{exec_id}/start",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "exec:pid-poll",
+            "kill_via_exec:poll",
+            "ExecProcess"
+          ],
+          "method": "GET",
+          "name": "inspect-exec",
+          "note": "A pid of zero means not yet spawned (retried briefly); a missing marker can never be reused onto an innocent process, unlike a pid.",
+          "path_template": "/exec/{exec_id}/json",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "exec:pty"
+          ],
+          "method": "POST",
+          "name": "resize-exec",
+          "note": "PTY execs only; a failed resize kills the daemon-side process so no orphan runs without a handle.",
+          "path_template": "/exec/{exec_id}/resize",
+          "query_template": "h={rows}&w={cols}",
+          "slots": {
+            "cols": {
+              "max": 65535,
+              "min": 1
+            },
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            },
+            "rows": {
+              "max": 65535,
+              "min": 1
+            }
+          },
+          "timeout_class": "control"
+        }
+      ]
+    },
+    "podman+apparmor": {
+      "apparmor": true,
+      "constants": {
+        "apparmor_profile": {
+          "class": "security-exact",
+          "installed": true,
+          "note": "docker-default-derived, peers renamed to cello-default plus unconfined/crun/runc stacks. Installed by the fence container only in the AppArmor shape; workload SecurityOpt names it only on Podman with the fence's host-side verdict.",
+          "sha256": "284caf6d9fd495f57e5f5c109ef5984dcce495687fc3c14f21e8599d72ffb1d4",
+          "source": "container.rs:CELLO_APPARMOR_PROFILE",
+          "value": "# Adapted from the docker-default template\nabi <abi/3.0>,\n#include <tunables/global>\n\nprofile cello-default flags=(attach_disconnected,mediate_deleted) {\n  #include <abstractions/base>\n\n  network,\n  # Disallow obsolete socket families removed from the Linux kernel.\n  # AF_DECnet has no AppArmor family name, so it cannot be denied here.\n  deny network ax25,\n  deny network ipx,\n  deny network appletalk,\n  deny network netrom,\n  deny network rose,\n  deny network econet,\n  deny network atmsvc,\n  deny network irda,\n  deny network wanpipe,\n  deny network isdn,\n  deny network caif,\n  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/\n  deny network alg,\n  # Disallow AF_VSOCK to prevent host/guest communication.\n  deny network vsock,\n  capability,\n  file,\n  umount,\n\n  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)\n  # deny write to files not in /proc/<number>/** or /proc/sys/**\n  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,\n  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)\n  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/\n  deny @{PROC}/sysrq-trigger rwklx,\n  deny @{PROC}/kcore rwklx,\n\n  deny mount,\n\n  deny /sys/[^f]*/** wklx,\n  deny /sys/f[^s]*/** wklx,\n  deny /sys/fs/[^c]*/** wklx,\n  deny /sys/fs/c[^g]*/** wklx,\n  deny /sys/fs/cg[^r]*/** wklx,\n  deny /sys/firmware/** rwklx,\n  deny /sys/devices/virtual/powercap/** rwklx,\n  deny /sys/kernel/security/** rwklx,\n\n  # Host (privileged) processes may send signals to container processes.\n  signal (receive) peer=unconfined,\n  # runc may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=runc,\n  # crun may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=crun,\n  # Container processes may send signals amongst themselves.\n  signal (send,receive) peer=\"cello-default\",\n  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged\n  # profile change is converted to stacking, producing a stacked label such\n  # as \"<name>//&unconfined\".\n  # Allow signals to peers with this stacked label as well.\n  signal (send,receive) peer=\"cello-default//&unconfined\",\n  # The runtimes confine their supervisors, so an exec stacks our profile\n  # with the runtime's label (podman lane: \"cello-default//&crun\", exact\n  # label never plain \"cello-default (enforce)\"): same treatment as the\n  # unconfined stack, or the same-profile peers never match.\n  signal (send,receive) peer=\"cello-default//&crun\",\n  signal (send,receive) peer=\"cello-default//&runc\",\n  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default\",\n  # Same stacked-label peer as the signal rule above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&unconfined\",\n  # Same runtime stacks as the signal rules above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&crun\",\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&runc\",\n}\n"
+        },
+        "bridge_fence_rules": {
+          "class": "security-exact",
+          "note": "Drops frames switched between ports of the cello bridges, which never reach the inet forward chain when the host disabled bridge-nf-call-iptables.",
+          "sha256": "2d7b4c599b5f6dd86f8784af0c6db499c89aa3fcf0b05ed278e2897862708569",
+          "source": "container.rs:BRIDGE_FENCE_RULES",
+          "value": "table bridge cello\ndelete table bridge cello\ntable bridge cello {\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    meta ibrname { \"cello0\", \"cello1\" } drop\n  }\n}\n"
+        },
+        "bridge_name_option": {
+          "bridges": {
+            "cello": "cello0",
+            "cello-internal": "cello1"
+          },
+          "value": "com.docker.network.bridge.name"
+        },
+        "container_name": {
+          "construction": "first 24 hex of sha256(\"node\\nscope\")",
+          "pattern": "cello-[0-9a-f]{24}",
+          "source": "container.rs:container_name"
+        },
+        "exec_create_fields": {
+          "class": "structural",
+          "fields": {
+            "always": [
+              "AttachStderr",
+              "AttachStdin",
+              "AttachStdout",
+              "Cmd",
+              "Env",
+              "Tty"
+            ],
+            "conditional": [
+              "User",
+              "WorkingDir"
+            ]
+          },
+          "source": "container.rs:exec_create_body"
+        },
+        "fence_podman_dns_input": {
+          "class": "security-exact",
+          "note": "Admits UDP+TCP port 53 from the cello bridges: netavark serves container DNS from the bridge gateway, which the fence would otherwise reject. Docker needs no exception (127.0.0.11 answers in-netns).",
+          "sha256": "6cdda0baaedb9999e4895401526f49bc4cd786a81bc97e4bf5a80718a9641c8f",
+          "source": "container.rs:FENCE_PODMAN_DNS_INPUT",
+          "value": "    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept"
+        },
+        "fence_rules_docker": {
+          "class": "security-exact",
+          "sha256": "36f61f6b25cc94f479582ded7461c1287292891dc4303cfa8bf650a5b1da3879",
+          "source": "container.rs:FENCE_RULES",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\n"
+        },
+        "fence_ruleset": {
+          "class": "security-exact",
+          "engine": "podman",
+          "note": "The installed inet ruleset before any operator node-netns exception (CELLO_FENCE_NODE_NETNS=auto with CELLO_FENCE_NODE_ADDRS, anchored on the forward-reject lines, off by default). Podman splices the DNS admit lines ahead of the input reject; Docker keeps FENCE_RULES byte for byte.",
+          "sha256": "ca97f45cb67086dbc266bedc640d9edd87627bc25d22ec4df2919f9c338d0881",
+          "source": "container.rs:fence_base_rules",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\n"
+        },
+        "fence_shell": {
+          "class": "security-exact",
+          "note": "Applies the ruleset, then (CELLO_APPARMOR=1) probes host enforcement and loads cello-default, reporting CELLO_HOST_APPARMOR=1/0. A stored fence image without apparmor_parser fails closed with a redeploy directive.",
+          "sha256": "e38eb74c77628cf5c61419219bafc2396627a7cf81d62ca7237a52c2aba0a9b0",
+          "source": "container.rs:FENCE_SH",
+          "value": "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi"
+        },
+        "icc_option": {
+          "note": "Docker-only bridge option forbidding same-bridge traffic; never sent to Podman.",
+          "value": "com.docker.network.bridge.enable_icc"
+        },
+        "image_reference": {
+          "note": "The content key hashes the layer digests and image config. The pre-rename celld-image: prefix still resolves.",
+          "pattern": "cello-image:[0-9a-f]{64}",
+          "source": "container.rs:image_reference"
+        },
+        "installed_payload": {
+          "class": "security-exact",
+          "engine": "podman",
+          "note": "The CELLO_NFT payload: the engine inet base plus the unconditional bridge table.",
+          "sha256": "e4d7d324bc46cd857e2bc6d26c1d0e7b24e7f0e1b62bfcf294f62ef32ae0bca8",
+          "source": "container.rs:fence_install_payload",
+          "value": "table inet cello\ndelete table inet cello\ntable inet cello {\n  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ct state established,related accept\n    iifname { \"cello0\", \"cello1\" } udp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } tcp dport 53 accept\n    iifname { \"cello0\", \"cello1\" } reject\n  }\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    iifname { \"cello0\", \"cello1\" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject\n    iifname { \"cello0\", \"cello1\" } ip6 daddr { fe80::/10, fc00::/7 } reject\n  }\n}\ntable bridge cello\ndelete table bridge cello\ntable bridge cello {\n  chain forward {\n    type filter hook forward priority -10; policy accept;\n    meta ibrname { \"cello0\", \"cello1\" } drop\n  }\n}\n"
+        },
+        "kill_exec_fields": {
+          "class": "structural",
+          "fields": {
+            "always": [
+              "AttachStderr",
+              "AttachStdin",
+              "AttachStdout",
+              "Cmd"
+            ],
+            "conditional": [
+              "User"
+            ]
+          },
+          "source": "container.rs:kill_exec_body"
+        },
+        "kill_scan": {
+          "class": "security-exact",
+          "note": "Both interpolations are numeric, so the command cannot inject. The scan matches whole converted lines (grep -x), so a MY_CELLO_EXEC_ID prefix does not select a process; this is a filter on the bytes the daemon reports, not a proof against adversarial environ contents.",
+          "sha256": "f69dcf7696ac430c0f6922ea99dcccb2fcb305326e05e34e54b76324afaffbe9",
+          "slots": {
+            "id": {
+              "note": "exec marker id",
+              "type": "uint64"
+            },
+            "signal": {
+              "note": "kill -N",
+              "type": "uint32"
+            }
+          },
+          "source": "container.rs:KILL_SCAN_TEMPLATE",
+          "template": "m=0;for d in /proc/[0-9]*;do if tr '\\0' '\\n' <\"$d/environ\" 2>/dev/null|grep -qx \"CELLO_EXEC_ID={id};\" 2>/dev/null;then kill -{signal} \"${d#/proc/}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))"
+        },
+        "network_create_bodies": {
+          "class": "security-exact",
+          "instances": [
+            {
+              "body": {
+                "Driver": "bridge",
+                "Internal": false,
+                "Name": "cello",
+                "Options": {
+                  "com.docker.network.bridge.name": "cello0"
+                }
+              },
+              "engine": "podman",
+              "network": "cello",
+              "sha256": "dff0089b434cbac36b1b66f02d147aafff31acec75150fd6be90987d130e60eb"
+            },
+            {
+              "body": {
+                "Driver": "bridge",
+                "Internal": true,
+                "Name": "cello-internal",
+                "Options": {
+                  "com.docker.network.bridge.name": "cello1"
+                }
+              },
+              "engine": "podman",
+              "network": "cello-internal",
+              "sha256": "909f155b83f843a9668bbf726cd47b5ccb52ad164cd93918a14ee40b64ad543c"
+            }
+          ],
+          "source": "container.rs:network_create_body"
+        },
+        "workload_bounds": {
+          "bounds": {
+            "instance_table": {
+              "basic": {
+                "memory_bytes": 1073741824,
+                "nano_cpus": 250000000,
+                "vcpu": 0.25
+              },
+              "dev": {
+                "memory_bytes": 268435456,
+                "nano_cpus": 62500000,
+                "vcpu": 0.0625
+              },
+              "lite": {
+                "memory_bytes": 268435456,
+                "nano_cpus": 62500000,
+                "vcpu": 0.0625
+              },
+              "standard": {
+                "memory_bytes": 4294967296,
+                "nano_cpus": 500000000,
+                "vcpu": 0.5
+              },
+              "standard-1": {
+                "memory_bytes": 4294967296,
+                "nano_cpus": 500000000,
+                "vcpu": 0.5
+              },
+              "standard-2": {
+                "memory_bytes": 6442450944,
+                "nano_cpus": 1000000000,
+                "vcpu": 1.0
+              },
+              "standard-3": {
+                "memory_bytes": 8589934592,
+                "nano_cpus": 2000000000,
+                "vcpu": 2.0
+              },
+              "standard-4": {
+                "memory_bytes": 12884901888,
+                "nano_cpus": 4000000000,
+                "vcpu": 4.0
+              }
+            },
+            "memory_bytes_max": 12884901888,
+            "memory_swap": "always equals Memory",
+            "nano_cpus_max": 4000000000,
+            "pids_limit": 1024
+          },
+          "class": "structural",
+          "source": "container.rs:instance_resources+PIDS_LIMIT"
+        }
+      },
+      "engine": "podman",
+      "requests": [
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "Docker::engine_kind",
+            "connect"
+          ],
+          "method": "GET",
+          "name": "detect-engine-version",
+          "note": "Answered once per connection; the answer selects this variant. See engine_detection.",
+          "path_template": "/version",
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "reap"
+          ],
+          "method": "GET",
+          "name": "reap-list-containers",
+          "path_template": "/containers/json",
+          "query_template": "all=true&filters={filters}",
+          "slots": {
+            "filters": {
+              "note": "percent-encoded (NON_ALPHANUMERIC) {\"label\":[\"cello.node={node}\"]}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "reap"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:reap",
+          "note": "container.rs reap() removes each listed id through call_control; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence:cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:ensure-fence-cleanup",
+          "note": "container.rs ensure_fence() removes the fence id through call_lifecycle (labelled 'remove fence container'); best-effort after the verdict.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:pre-create-orphan-removal"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:pre-create-removal",
+          "note": "container.rs create_and_start() removes a previous run's container under the cell name through call_lifecycle before creating; best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:retry-loop"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:retry-loop",
+          "note": "container.rs create_and_start() re-removes the name through call_lifecycle on each 409 round (up to 20 rounds under the aggregate budget); best-effort.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:failed-start-cleanup"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:failed-start-cleanup",
+          "note": "container.rs create_and_start() force-removes the name through call_lifecycle when anything at or after the create fails; best-effort, a 404 is fine.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "DELETE",
+          "name": "remove-container:destroy",
+          "note": "container.rs destroy() removes the name through call_control; best-effort, after a SIGKILL so the wait task reports 137.",
+          "path_template": "/containers/{id}",
+          "query_template": "force=true",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "daemon-assigned container id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_image"
+          ],
+          "method": "GET",
+          "name": "inspect-image",
+          "note": "404 loads the tarball from the bucket (see load-image); a warm process skips the call.",
+          "path_template": "/images/{image}/json",
+          "slots": {
+            "image": {
+              "note": "content key from the deploy manifest",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "octet-stream",
+            "content_type": "application/x-tar",
+            "source": "bucket deploy/images/<key>.tar"
+          },
+          "callers": [
+            "ensure_image"
+          ],
+          "method": "POST",
+          "name": "load-image",
+          "note": "Sent only when the image is absent. Under the planned Noite consumption the proxy would refuse this call: the runner pre-deploys images, so a fleet never needs it.",
+          "path_template": "/images/load",
+          "query_template": "quiet=true",
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "networks:podman-arm",
+            "podman_bridge_fresh"
+          ],
+          "method": "GET",
+          "name": "inspect-network-libpod",
+          "note": "The libpod path version is pinned to v4.0.0: Podman's compat inspect hides the consumed options, so freshness reads network_interface natively.",
+          "path_template": "/v4.0.0/libpod/networks/{name}/json",
+          "slots": {
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "networks:stale-bridge"
+          ],
+          "method": "DELETE",
+          "name": "remove-network",
+          "note": "A stale bridge fails while a container is attached; the node keeps the old bridge and warns rather than refusing starts.",
+          "path_template": "/networks/{name}",
+          "slots": {
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "security-exact",
+            "instances": [
+              {
+                "body": {
+                  "Driver": "bridge",
+                  "Internal": false,
+                  "Name": "cello",
+                  "Options": {
+                    "com.docker.network.bridge.name": "cello0"
+                  }
+                },
+                "engine": "podman",
+                "network": "cello",
+                "sha256": "dff0089b434cbac36b1b66f02d147aafff31acec75150fd6be90987d130e60eb"
+              },
+              {
+                "body": {
+                  "Driver": "bridge",
+                  "Internal": true,
+                  "Name": "cello-internal",
+                  "Options": {
+                    "com.docker.network.bridge.name": "cello1"
+                  }
+                },
+                "engine": "podman",
+                "network": "cello-internal",
+                "sha256": "909f155b83f843a9668bbf726cd47b5ccb52ad164cd93918a14ee40b64ad543c"
+              }
+            ],
+            "note": "Docker carries the ICC option plus the bridge name; Podman carries the bridge name alone, never ICC."
+          },
+          "callers": [
+            "networks"
+          ],
+          "method": "POST",
+          "name": "create-network",
+          "path_template": "/networks/create",
+          "slots": {
+            "bridge": {
+              "values": [
+                "cello0",
+                "cello1"
+              ]
+            },
+            "internal": {
+              "note": "true for cello-internal"
+            },
+            "name": {
+              "values": [
+                "cello",
+                "cello-internal"
+              ]
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "security-exact",
+            "note": "Built by the runtime constructor with slot markers; substitute the slots for the bytes on the wire. Env and HostConfig shapes differ by AppArmor verdict.",
+            "static_sha256": "d811ae10c71dc808478ce506c03ee991772261103d2ae6bf7a6f4d1935c5a77b",
+            "template": {
+              "Cmd": [
+                "sh",
+                "-c",
+                "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi"
+              ],
+              "Env": [
+                "CELLO_NFT={ruleset}",
+                "CELLO_APPARMOR=1",
+                "CELLO_PROFILE=# Adapted from the docker-default template\nabi <abi/3.0>,\n#include <tunables/global>\n\nprofile cello-default flags=(attach_disconnected,mediate_deleted) {\n  #include <abstractions/base>\n\n  network,\n  # Disallow obsolete socket families removed from the Linux kernel.\n  # AF_DECnet has no AppArmor family name, so it cannot be denied here.\n  deny network ax25,\n  deny network ipx,\n  deny network appletalk,\n  deny network netrom,\n  deny network rose,\n  deny network econet,\n  deny network atmsvc,\n  deny network irda,\n  deny network wanpipe,\n  deny network isdn,\n  deny network caif,\n  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/\n  deny network alg,\n  # Disallow AF_VSOCK to prevent host/guest communication.\n  deny network vsock,\n  capability,\n  file,\n  umount,\n\n  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)\n  # deny write to files not in /proc/<number>/** or /proc/sys/**\n  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,\n  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)\n  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/\n  deny @{PROC}/sysrq-trigger rwklx,\n  deny @{PROC}/kcore rwklx,\n\n  deny mount,\n\n  deny /sys/[^f]*/** wklx,\n  deny /sys/f[^s]*/** wklx,\n  deny /sys/fs/[^c]*/** wklx,\n  deny /sys/fs/c[^g]*/** wklx,\n  deny /sys/fs/cg[^r]*/** wklx,\n  deny /sys/firmware/** rwklx,\n  deny /sys/devices/virtual/powercap/** rwklx,\n  deny /sys/kernel/security/** rwklx,\n\n  # Host (privileged) processes may send signals to container processes.\n  signal (receive) peer=unconfined,\n  # runc may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=runc,\n  # crun may send signals to container processes (for \"podman stop\").\n  signal (receive) peer=crun,\n  # Container processes may send signals amongst themselves.\n  signal (send,receive) peer=\"cello-default\",\n  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged\n  # profile change is converted to stacking, producing a stacked label such\n  # as \"<name>//&unconfined\".\n  # Allow signals to peers with this stacked label as well.\n  signal (send,receive) peer=\"cello-default//&unconfined\",\n  # The runtimes confine their supervisors, so an exec stacks our profile\n  # with the runtime's label (podman lane: \"cello-default//&crun\", exact\n  # label never plain \"cello-default (enforce)\"): same treatment as the\n  # unconfined stack, or the same-profile peers never match.\n  signal (send,receive) peer=\"cello-default//&crun\",\n  signal (send,receive) peer=\"cello-default//&runc\",\n  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default\",\n  # Same stacked-label peer as the signal rule above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&unconfined\",\n  # Same runtime stacks as the signal rules above.\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&crun\",\n  ptrace (trace,tracedby,read,readby) peer=\"cello-default//&runc\",\n}\n"
+              ],
+              "HostConfig": {
+                "Binds": [
+                  "/sys/kernel/security:/sys/kernel/security",
+                  "/etc/apparmor.d:/etc/apparmor.d:ro"
+                ],
+                "CapAdd": [
+                  "NET_ADMIN",
+                  "MAC_ADMIN"
+                ],
+                "NetworkMode": "host",
+                "SecurityOpt": [
+                  "apparmor=unconfined"
+                ]
+              },
+              "Image": "{image}",
+              "Labels": {
+                "cello.fence": "1",
+                "cello.node": "{node}"
+              }
+            }
+          },
+          "callers": [
+            "ensure_fence"
+          ],
+          "method": "POST",
+          "name": "create-fence-container",
+          "path_template": "/containers/create",
+          "slots": {
+            "image": {
+              "note": "the fence image reference the deploy saved beside the container images",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            },
+            "node": {
+              "kind": "opaque",
+              "note": "this node's id; the scope rides in labels because scopes are not all legal in a name"
+            },
+            "ruleset": {
+              "constant": "installed_payload",
+              "note": "the CELLO_NFT bytes ensure_fence installs for this variant (engine inet base plus the unconditional bridge table); with CELLO_FENCE_NODE_NETNS=auto the node-netns exception is derived at runtime, see constants.fence_ruleset"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence",
+            "create_and_start"
+          ],
+          "method": "POST",
+          "name": "start-container",
+          "note": "The fence starts the id its create returned; the workload starts the cell name. One entry: method, path shape and timeout class are identical.",
+          "path_template": "/containers/{id}/start",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24}) the container was created under"
+            }
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence",
+            "watch_exit"
+          ],
+          "method": "POST",
+          "name": "wait-container",
+          "note": "Long-polled: the body arrives when the container exits. The fence wait carries the install verdict; the workload wait publishes the exit.",
+          "path_template": "/containers/{id}/wait",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create; workload: the cell name (cello-[0-9a-f]{24})"
+            }
+          },
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "ensure_fence:verdict-and-errors"
+          ],
+          "method": "GET",
+          "name": "container-logs",
+          "note": "tail=50 bounds the body structurally. The fence verdict CELLO_HOST_APPARMOR=1/0 rides these logs.",
+          "path_template": "/containers/{id}/logs",
+          "query_template": "stdout=true&stderr=true&tail=50",
+          "slots": {
+            "id": {
+              "kind": "opaque",
+              "note": "fence: daemon-assigned id from create"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "bounds": {
+              "instance_table": {
+                "basic": {
+                  "memory_bytes": 1073741824,
+                  "nano_cpus": 250000000,
+                  "vcpu": 0.25
+                },
+                "dev": {
+                  "memory_bytes": 268435456,
+                  "nano_cpus": 62500000,
+                  "vcpu": 0.0625
+                },
+                "lite": {
+                  "memory_bytes": 268435456,
+                  "nano_cpus": 62500000,
+                  "vcpu": 0.0625
+                },
+                "standard": {
+                  "memory_bytes": 4294967296,
+                  "nano_cpus": 500000000,
+                  "vcpu": 0.5
+                },
+                "standard-1": {
+                  "memory_bytes": 4294967296,
+                  "nano_cpus": 500000000,
+                  "vcpu": 0.5
+                },
+                "standard-2": {
+                  "memory_bytes": 6442450944,
+                  "nano_cpus": 1000000000,
+                  "vcpu": 1.0
+                },
+                "standard-3": {
+                  "memory_bytes": 8589934592,
+                  "nano_cpus": 2000000000,
+                  "vcpu": 2.0
+                },
+                "standard-4": {
+                  "memory_bytes": 12884901888,
+                  "nano_cpus": 4000000000,
+                  "vcpu": 4.0
+                }
+              },
+              "memory_bytes_max": 12884901888,
+              "memory_swap": "always equals Memory",
+              "nano_cpus_max": 4000000000,
+              "pids_limit": 1024
+            },
+            "class": "structural",
+            "default_env": [
+              "CLOUDFLARE_COUNTRY_A2=XX",
+              "CLOUDFLARE_DEPLOYMENT_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+              "CLOUDFLARE_LOCATION=loc01",
+              "CLOUDFLARE_REGION=REGN",
+              "CLOUDFLARE_APPLICATION_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            ],
+            "resolvers": [
+              "1.1.1.1",
+              "1.0.0.1"
+            ],
+            "template": {
+              "Cmd": "{entrypoint only}",
+              "Env": [
+                "{default_env}",
+                "CLOUDFLARE_DURABLE_OBJECT_ID={scope}",
+                "{operator params; CELLO_EXEC_ID refused}"
+              ],
+              "HostConfig": {
+                "Binds": "{resolv.conf bind only with a runtime or CELLO_CONTAINER_DNS}",
+                "CapDrop": [
+                  "ALL"
+                ],
+                "Init": true,
+                "Memory": "{instance bytes}",
+                "MemorySwap": "{== Memory}",
+                "NanoCpus": "{vcpu * 1e9 as u64}",
+                "NetworkMode": "{cello|cello-internal}",
+                "PidsLimit": 1024,
+                "PublishAllPorts": false,
+                "Runtime": "{operator runtime only}",
+                "SecurityOpt": [
+                  "no-new-privileges",
+                  "apparmor=cello-default"
+                ]
+              },
+              "Image": "{image}",
+              "Labels": {
+                "cello.cell": "{scope}",
+                "cello.class": "{class}",
+                "cello.node": "{node}",
+                "cello.user.{name}": "{value}"
+              }
+            }
+          },
+          "callers": [
+            "create_and_start"
+          ],
+          "method": "POST",
+          "name": "create-workload-container",
+          "note": "Canonical artifact is Linux: non-Linux builds send PublishAllPorts=true (client-side port publishing where the daemon lacks host-networking parity); the drift test pins the Linux value. A container's own env never carries the exec kill marker: params named CELLO_EXEC_ID are filtered before the body is built, so the main process does not carry the kill marker. Runtime/Binds appear only under operator configuration (per-class runtime, node runtime default, or CELLO_CONTAINER_DNS). On Podman+AppArmor the fence shape follows the node kernel hint while the workload profile follows the fence's host-side verdict: a CELLO_HOST_APPARMOR=0 report runs the workload without apparmor=cello-default.",
+          "path_template": "/containers/create",
+          "query_template": "name={cell}",
+          "slots": {
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            },
+            "image": {
+              "note": "content key from the deploy manifest",
+              "pattern": "cello-image:[0-9a-f]{64}"
+            },
+            "note": "409 (a name whose previous container is still being removed) retries briefly, up to 20 rounds; 404 is a no-such-image error."
+          },
+          "timeout_class": "lifecycle"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "create_and_start:post-start-inspect",
+            "attach"
+          ],
+          "method": "GET",
+          "name": "inspect-container",
+          "path_template": "/containers/{name}/json",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "destroy"
+          ],
+          "method": "POST",
+          "name": "kill-container",
+          "note": "Best-effort: the result is ignored, then the name is force-removed.",
+          "path_template": "/containers/{name}/kill",
+          "query_template": "signal=SIGKILL",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "signal"
+          ],
+          "method": "POST",
+          "name": "signal-container",
+          "path_template": "/containers/{name}/kill",
+          "query_template": "signal={signal}",
+          "slots": {
+            "name": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            },
+            "signal": {
+              "note": "kill -N",
+              "pattern": "[0-9]+",
+              "type": "uint32"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "structural",
+            "cmd": "kill_shape runs [\"sh\", \"-c\", kill_scan_template]; Cmd/Env/WorkingDir/User otherwise",
+            "fields": {
+              "always": [
+                "AttachStderr",
+                "AttachStdin",
+                "AttachStdout",
+                "Cmd",
+                "Env",
+                "Tty"
+              ],
+              "conditional": [
+                "User",
+                "WorkingDir"
+              ]
+            },
+            "kill_shape": {
+              "always": [
+                "AttachStderr",
+                "AttachStdin",
+                "AttachStdout",
+                "Cmd"
+              ],
+              "conditional": [
+                "User"
+              ]
+            },
+            "note": "The exec id doubles as the in-container kill marker (CELLO_EXEC_ID=<id>;), minted before the daemon creates anything; a caller-forged marker in params env is stripped first."
+          },
+          "callers": [
+            "exec",
+            "kill_via_exec"
+          ],
+          "method": "POST",
+          "name": "create-exec",
+          "note": "Addressed by the workload's cell name (cello-[0-9a-f]{24}), the name the container was created under — never by a daemon id.",
+          "path_template": "/containers/{cell}/exec",
+          "slots": {
+            "cell": {
+              "note": "first 24 hex of sha256(\"node\\nscope\"); the scope rides in labels",
+              "pattern": "cello-[0-9a-f]{24}"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "body": {
+              "Detach": false,
+              "Tty": "{ExecParams.pty}"
+            },
+            "class": "structural",
+            "note": "Hijacked (Upgrade: tcp): the connection outlives the call by design and stays unbounded."
+          },
+          "callers": [
+            "exec"
+          ],
+          "method": "POST",
+          "name": "start-exec-stream",
+          "path_template": "/exec/{exec_id}/start",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "unbounded"
+        },
+        {
+          "body": {
+            "body": {
+              "Detach": true
+            },
+            "class": "security-exact",
+            "note": "Non-hijack JSON start of the kill scan; a zero match exits nonzero, so the kill is an error here instead of a silent no-op."
+          },
+          "callers": [
+            "kill_via_exec"
+          ],
+          "method": "POST",
+          "name": "start-kill-exec",
+          "path_template": "/exec/{exec_id}/start",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "exec:pid-poll",
+            "kill_via_exec:poll",
+            "ExecProcess"
+          ],
+          "method": "GET",
+          "name": "inspect-exec",
+          "note": "A pid of zero means not yet spawned (retried briefly); a missing marker can never be reused onto an innocent process, unlike a pid.",
+          "path_template": "/exec/{exec_id}/json",
+          "slots": {
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            }
+          },
+          "timeout_class": "control"
+        },
+        {
+          "body": {
+            "class": "none"
+          },
+          "callers": [
+            "exec:pty"
+          ],
+          "method": "POST",
+          "name": "resize-exec",
+          "note": "PTY execs only; a failed resize kills the daemon-side process so no orphan runs without a handle.",
+          "path_template": "/exec/{exec_id}/resize",
+          "query_template": "h={rows}&w={cols}",
+          "slots": {
+            "cols": {
+              "max": 65535,
+              "min": 1
+            },
+            "exec_id": {
+              "kind": "opaque",
+              "note": "daemon-assigned exec id"
+            },
+            "rows": {
+              "max": 65535,
+              "min": 1
+            }
+          },
+          "timeout_class": "control"
+        }
+      ]
+    }
+  }
+}
