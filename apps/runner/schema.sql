@@ -58,6 +58,50 @@ CREATE TABLE IF NOT EXISTS commit_idempotency (
   PRIMARY KEY (project_id, idem_key)
 );
 
+-- Build-only receipts (`POST /v2/projects/{id}/builds`, stack spec §4.6):
+-- one row per accepted non-serving build. `input_key` names the immutable,
+-- runner-owned copy of the exact commit the row pinned at admission (a
+-- per-build bundle under `build-checks/<slug>/`), so a later ref move or
+-- draft delete can never change what a queued build reads. `log` keeps the
+-- bounded tail (`log_truncated` records that older bytes were dropped).
+-- Terminal rows are receipts: their build_ms reads from `created_at` to
+-- `updated_at`, and `finished_at` anchors the documented 24 h read horizon.
+-- CREATE-only like every table here.
+CREATE TABLE IF NOT EXISTS project_build (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  input_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'success', 'failed', 'stale')),
+  error TEXT,
+  log TEXT NOT NULL DEFAULT '',
+  log_truncated INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_build_queue ON project_build(status, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_project_build_project ON project_build(project_id, created_at);
+
+-- Build idempotency receipts (`POST .../builds` with `idempotencyKey`): one
+-- row per `(project_id, key)` naming the build the first request accepted,
+-- plus the request body hash so a reused key with a different body is a 409
+-- instead of a replay. Project-scoped on purpose (the key names one project
+-- operation, whatever principal retries it); `principal_id` rides for audit.
+CREATE TABLE IF NOT EXISTS build_idempotency (
+  project_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  build_id TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, idem_key)
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_build_uid ON app(build_uid);
 
 CREATE INDEX IF NOT EXISTS idx_app_user ON app(user_id);

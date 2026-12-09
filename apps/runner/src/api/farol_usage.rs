@@ -9,10 +9,11 @@
 //!
 //! - `requests`: exact per-minute counts from `edge_minute` (the edge's
 //!   exact counters, persisted by the runner). Window is the UTC minute.
-//! - `build_ms`: one record per terminal deploy, the wall time from row
+//! - `build_ms`: one record per terminal deploy **and** per terminal
+//!   non-serving build check (`POST .../builds`), the wall time from row
 //!   creation to close. Window is the completion minute. Every terminal
-//!   status counts (success, failed, cancelled, stalled): machine time is
-//!   consumed whatever the outcome.
+//!   status counts (success, failed, cancelled, stalled, stale): machine
+//!   time is consumed whatever the outcome.
 //! - `cpu_ms`: milliseconds of fleet CPU per project-hour, summed over the
 //!   project's environments from the hourly rollups.
 //! - `memory_bytes`: peak fleet memory per project-hour (the max of the
@@ -307,6 +308,17 @@ pub async fn read_usage(
             )
             .await?,
         );
+        merged.extend(
+            build_checks_after(
+                &state.pool,
+                project,
+                &since,
+                &cursor.window,
+                Some(cursor.pos.as_str()),
+                want,
+            )
+            .await?,
+        );
     }
     if kinds.contains(&"cpu_ms") || kinds.contains(&"memory_bytes") {
         merged.extend(
@@ -512,6 +524,84 @@ async fn builds_after(
     }
     .map_err(|e| {
         tracing::warn!(error = %format!("{e:#}"), "usage builds read failed");
+        ApiError::internal("internal error")
+    })?;
+    let mut records = Vec::new();
+    for (project, created_at, updated_at, id) in rows {
+        let window = minute_of(&updated_at);
+        if window.as_str() < since || window.as_str() < floor {
+            continue;
+        }
+        let ms = match (parse_time(&created_at), parse_time(&updated_at)) {
+            (Some(start), Some(end)) => (end - start).num_milliseconds().max(0),
+            _ => continue,
+        };
+        records.push(UsageRecord {
+            project,
+            kind: "build_ms".to_string(),
+            window,
+            value: ms,
+            pos: format!("{updated_at}|{id}"),
+        });
+        if records.len() >= want {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+/// Non-serving build checks meter like deploys: one `build_ms` record per
+/// terminal `project_build` row, wall ms from acceptance to close, windowed
+/// by completion minute. Same keyset shape as [`builds_after`] (`updated_at`,
+/// `id`), so the merged `build_ms` page keeps one total order across both
+/// tables (ids are UUIDs; a tie inside a minute resumes by id).
+async fn build_checks_after(
+    pool: &sqlx::SqlitePool,
+    project: Option<&str>,
+    since: &str,
+    floor: &str,
+    pos: Option<&str>,
+    want: usize,
+) -> Result<Vec<UsageRecord>, ApiError> {
+    let (pos_updated_at, pos_id) = pos.and_then(|raw| raw.rsplit_once('|')).unwrap_or(("", ""));
+    let rows: Vec<(String, String, String, String)> = if let Some(project) = project {
+        sqlx::query_as(
+            "SELECT project_id, created_at, updated_at, id FROM project_build \
+             WHERE project_id = ? AND status IN ('success','failed','stale') \
+             AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
+             OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
+             AND (updated_at > ? OR (updated_at = ? AND id > ?)))) \
+             ORDER BY updated_at ASC, id ASC LIMIT ?",
+        )
+        .bind(project)
+        .bind(floor)
+        .bind(floor)
+        .bind(pos_updated_at)
+        .bind(pos_updated_at)
+        .bind(pos_id)
+        .bind(want as i64)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT project_id, created_at, updated_at, id FROM project_build \
+             WHERE status IN ('success','failed','stale') \
+             AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
+             OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
+             AND (updated_at > ? OR (updated_at = ? AND id > ?)))) \
+             ORDER BY updated_at ASC, id ASC LIMIT ?",
+        )
+        .bind(floor)
+        .bind(floor)
+        .bind(pos_updated_at)
+        .bind(pos_updated_at)
+        .bind(pos_id)
+        .bind(want as i64)
+        .fetch_all(pool)
+        .await
+    }
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "usage build-check read failed");
         ApiError::internal("internal error")
     })?;
     let mut records = Vec::new();
@@ -1091,6 +1181,71 @@ mod tests {
                 .unwrap_or(0)
                 > 0
         );
+        h.finish().await;
+    }
+
+    /// Terminal non-serving build checks meter exactly like deploys: one
+    /// `build_ms` record each, and a mixed minute pages across both tables
+    /// without dropping or duplicating a row.
+    #[tokio::test]
+    async fn usage_build_ms_merges_deploys_and_build_checks() {
+        let h = Harness::new().await;
+        let app = h.seed_app("usage-build-check").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        sqlx::query(
+            "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(&app.id)
+        .bind("abc")
+        .bind("success")
+        .bind("2026-12-09T07:40:00.000Z")
+        .bind("2026-12-09T07:40:11.000Z")
+        .execute(&h.state.pool)
+        .await
+        .expect("seed deploy");
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at, finished_at) \
+             VALUES (?, ?, 'refs/drafts/d1', 'def', '', 'success', '', 0, ?, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(&app.id)
+        .bind("2026-12-09T07:40:01.000Z")
+        .bind("2026-12-09T07:40:31.000Z")
+        .bind("2026-12-09T07:40:31.000Z")
+        .execute(&h.state.pool)
+        .await
+        .expect("seed build check");
+        let mut cursor: Option<String> = None;
+        let mut windows = Vec::new();
+        for _ in 0..3 {
+            let uri = match &cursor {
+                Some(cursor) => format!(
+                    "/v2/usage?project={}&kind=build_ms&limit=1&cursor={cursor}",
+                    app.id
+                ),
+                None => format!("/v2/usage?project={}&kind=build_ms&limit=1", app.id),
+            };
+            let (status, page) = http(&h, &uri, Some(&service)).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            for record in page
+                .get("records")
+                .and_then(|v| v.as_array())
+                .expect("records")
+            {
+                windows.push(record.get("value").and_then(|v| v.as_i64()).expect("value"));
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        windows.sort_unstable();
+        assert_eq!(windows, vec![11_000, 30_000]);
         h.finish().await;
     }
 

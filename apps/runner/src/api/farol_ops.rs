@@ -532,12 +532,21 @@ fn json_error(error: ApiError) -> Response {
         )
             .into_response();
     }
+    // A coded gone carries its own machine word too (an expired receipt).
+    if let ApiError::GoneCode { code, message } = error {
+        return (
+            StatusCode::GONE,
+            Json(serde_json::json!({ "code": code, "message": message })),
+        )
+            .into_response();
+    }
     let status = match &error {
         ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
         ApiError::NotFound(_) => StatusCode::NOT_FOUND,
         ApiError::Conflict(_) => StatusCode::CONFLICT,
         ApiError::ConflictCode { .. } => StatusCode::CONFLICT,
+        ApiError::GoneCode { .. } => StatusCode::GONE,
         ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         ApiError::InternalFixed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         ApiError::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -548,6 +557,7 @@ fn json_error(error: ApiError) -> Response {
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::CONFLICT => "conflict",
+        StatusCode::GONE => "gone",
         StatusCode::TOO_MANY_REQUESTS => "rate_limited",
         _ => "runner_error",
     };

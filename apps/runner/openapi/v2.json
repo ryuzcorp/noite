@@ -203,6 +203,121 @@
         ],
         "type": "object"
       },
+      "Build": {
+        "description": "One build receipt/status.",
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "error": {
+            "description": "One-line failure reason for `failed`/`stale` receipts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable build id.",
+            "type": "string"
+          },
+          "logTruncated": {
+            "description": "Whether older log bytes were dropped from the bounded tail.",
+            "type": "boolean"
+          },
+          "projectId": {
+            "description": "Project the build belongs to.",
+            "type": "string"
+          },
+          "receiptExpiresAt": {
+            "description": "End of the documented receipt read horizon (terminal rows only).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref": {
+            "description": "The draft ref that was built (`refs/drafts/<id>`).",
+            "type": "string"
+          },
+          "sha": {
+            "description": "The exact commit pinned at admission.",
+            "type": "string"
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`queued`, `running`, `success`, `failed` or `stale`. `stale` is a\nterminal outcome of unknown result (runner restart, lifetime cut,\npinned input unavailable); newer code was never substituted.",
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "projectId",
+          "ref",
+          "sha",
+          "status",
+          "logTruncated",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "BuildLog": {
+        "description": "`GET .../builds/{build_id}/log` answer.",
+        "properties": {
+          "buildId": {
+            "type": "string"
+          },
+          "eof": {
+            "description": "True once the build is terminal and the caller has read to the end.",
+            "type": "boolean"
+          },
+          "log": {
+            "description": "Log bytes from the requested `offset` to the current end (bounded\ntail; at most 64 KiB total).",
+            "type": "string"
+          },
+          "nextOffset": {
+            "description": "Byte offset to pass as `offset` on the next poll.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Byte offset this page starts at.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "Whether older log bytes were dropped from the bounded tail.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "buildId",
+          "status",
+          "log",
+          "offset",
+          "nextOffset",
+          "eof",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "CancelView": {
         "description": "One cancelled run.",
         "properties": {
@@ -3409,6 +3524,26 @@
         ],
         "type": "object"
       },
+      "StartBuildBody": {
+        "description": "`POST /v2/projects/{project_id}/builds` body.",
+        "properties": {
+          "idempotencyKey": {
+            "description": "Stable retry key (required, at most 128 bytes). Repeating it with the\nsame body replays the first build; a different body is a 409.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ref": {
+            "description": "Named draft ref to build: `refs/drafts/<id>`. Only a draft ref is\naccepted — a branch or bare sha names serving intent, which is a\ndeploy, not a check.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "type": "object"
+      },
       "StartRunBody": {
         "description": "One enqueued replay. `scenario` is the raw `noite.replay.yaml` text\n(YAML is a superset of JSON, so the inline JSON twin parses too);\n`fixtures` maps D1 binding names to seed SQL text.",
         "properties": {
@@ -5476,6 +5611,146 @@
           },
           "429": {
             "description": "Per-principal mutation budget spent; retry after `Retry-After`"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/builds": {
+      "post": {
+        "operationId": "start_build_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartBuildBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Build"
+                }
+              }
+            },
+            "description": "Replay: the idempotency key already accepted this build"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Build"
+                }
+              }
+            },
+            "description": "Build accepted (source pinned) and queued"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/builds/{build_id}": {
+      "get": {
+        "operationId": "build_status_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Build id",
+            "in": "path",
+            "name": "build_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Build"
+                }
+              }
+            },
+            "description": "The build receipt"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/builds/{build_id}/log": {
+      "get": {
+        "operationId": "build_log_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Build id",
+            "in": "path",
+            "name": "build_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildLog"
+                }
+              }
+            },
+            "description": "The bounded build log"
           }
         },
         "security": [

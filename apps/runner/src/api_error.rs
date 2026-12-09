@@ -25,6 +25,10 @@ pub enum ApiError {
     /// tell apart — a reused idempotency key vs a taken slug.
     #[error("{message}")]
     ConflictCode { code: String, message: String },
+    /// A 410 with a machine-stable `code`: the resource existed but its
+    /// documented receipt horizon passed (`build_receipt_expired`).
+    #[error("{message}")]
+    GoneCode { code: String, message: String },
     #[error("{0}")]
     Internal(String),
     /// A 500 with a fixed, audited-safe body (a `&'static str` the call
@@ -73,6 +77,14 @@ impl ApiError {
             message: message.into(),
         }
     }
+    /// A 410 the client tells apart by `code`: the receipt existed but is
+    /// past its documented read horizon.
+    pub fn gone_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::GoneCode {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
     }
@@ -112,12 +124,20 @@ impl IntoResponse for ApiError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::ConflictCode { .. } => StatusCode::CONFLICT,
+            Self::GoneCode { .. } => StatusCode::GONE,
             Self::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::InternalFixed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if let Self::ConflictCode { code, message } = &self {
+            return (
+                status,
+                axum::Json(serde_json::json!({ "code": code, "message": message })),
+            )
+                .into_response();
+        }
+        if let Self::GoneCode { code, message } = &self {
             return (
                 status,
                 axum::Json(serde_json::json!({ "code": code, "message": message })),

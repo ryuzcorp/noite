@@ -878,6 +878,19 @@ async fn main() -> anyhow::Result<()> {
             shutdown,
         ));
     }
+    // Non-serving build checks (stack spec §4.6): queued `project_build` rows
+    // run the shared build stage and stop before release/activation. Own
+    // cadence; exits with the process like the target driver. Boot recovery
+    // inside marks interrupted rows stale and resumes queued ones.
+    {
+        let pool = pool.clone();
+        let cfg = config.clone();
+        let deploying = deploying.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(host::builds::run_worker_forever(
+            pool, cfg, deploying, shutdown,
+        ));
+    }
     {
         // Runner-managed opt-in workspaces (SPEC Farol v2.2): the sweep is a
         // no-op while the instance policy disables sandboxes. The handle is

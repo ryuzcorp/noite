@@ -24,6 +24,7 @@ on:
       - "e2e/specs/edge-auth-hook-server.ts"
       - "e2e/specs/hostile.spec.ts"
       - "e2e/specs/fleet-oom.spec.ts"
+      - "e2e/specs/build-checks.spec.ts"
       - ".github/workflows/hosted.yml"
   pull_request:
     branches: [main]
@@ -41,6 +42,7 @@ on:
       - "e2e/specs/edge-auth-hook-server.ts"
       - "e2e/specs/hostile.spec.ts"
       - "e2e/specs/fleet-oom.spec.ts"
+      - "e2e/specs/build-checks.spec.ts"
       - ".github/workflows/hosted.yml"
   workflow_dispatch:
   schedule:
