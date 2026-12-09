@@ -63,6 +63,9 @@ func (w *noindexWriter) Write(p []byte) (int, error) {
 }
 
 // Flush forwards the flush to the underlying writer.
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (w *noindexWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *noindexWriter) Flush() {
 	if !w.wrote {
 		w.WriteHeader(http.StatusOK)

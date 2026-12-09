@@ -82,8 +82,9 @@ forwarding. There is no TCP form and no fallback: a missing socket, a
 symlink or a parent directory with group/other permission bits fails
 closed. Unset, native routing is unchanged.
 
-The socket's parent must be a dedicated `0700` mount owned by root or by
-the socket server's uid, not reachable by any fleet or build uid; mount it
+The socket's parent must be a dedicated `0700` mount owned by root, by the
+runner, or by the uid named in `NOITE_EDGE_AUTH_OWNER`, not reachable by any
+fleet or build uid; mount it
 into the runner container and point the variable at the container path.
 The shipped image runs Caddy as root, so a parent owned by the (possibly
 non-root) authority still works for the edge; Caddy and the authority must
@@ -153,7 +154,9 @@ A held project can still be shown to one visitor: `POST
 30}`, at most 60) mints a single-use bearer that admits one request past
 the state page — preferably as the `X-Noite-Look` header, or as
 `?noite_look=<token>` in the query. The token travels once, in the mint
-response; the database holds only its SHA-256 hash. The edge strips both
+response; the database holds only its SHA-256 hash. With the external
+authorization hook configured, a look token bypasses only the state page:
+the hook still decides that request, and the token is never sent to it. The edge strips both
 the header and the query param before proxying, so the app never sees the
 token, and admitted responses carry `Referrer-Policy: no-referrer`.
 Consumption is first-presentation-wins at the edge, reported through the

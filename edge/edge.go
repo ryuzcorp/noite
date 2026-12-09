@@ -389,6 +389,7 @@ func authzEqual(a, b *Authz) bool {
 		a.Secret == b.Secret &&
 		a.TimeoutMS == b.TimeoutMS &&
 		a.ChallengePath == b.ChallengePath &&
+		a.OwnerUID == b.OwnerUID &&
 		slices.Equal(a.Cookies, b.Cookies)
 }
 

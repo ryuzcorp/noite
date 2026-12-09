@@ -96,6 +96,7 @@ services:
       NOITE_EDGE_AUTH_TIMEOUT_MS: ${NOITE_EDGE_AUTH_TIMEOUT_MS:-}
       NOITE_EDGE_AUTH_COOKIES: ${NOITE_EDGE_AUTH_COOKIES:-}
       NOITE_EDGE_AUTH_CHALLENGE_PATH: ${NOITE_EDGE_AUTH_CHALLENGE_PATH:-}
+      NOITE_EDGE_AUTH_OWNER: ${NOITE_EDGE_AUTH_OWNER:-}
       # Tenancy and bounds (see .env.example).
       NOITE_TENANCY: ${NOITE_TENANCY:-}
       # Opt-out instance heartbeat (SPEC, telemetry): pass the host's switches

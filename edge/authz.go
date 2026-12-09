@@ -70,6 +70,9 @@ type Authz struct {
 	TimeoutMS     int      `json:"timeout_ms,omitempty"`
 	Cookies       []string `json:"cookies,omitempty"`
 	ChallengePath string   `json:"challenge_path,omitempty"`
+	// OwnerUID is the configured trusted owner of the socket parent (0 =
+	// unset: root or this process only).
+	OwnerUID uint32 `json:"owner_uid,omitempty"`
 }
 
 // authzPayload is the signed request body. Field order is the pinned v1
@@ -99,6 +102,7 @@ type authzRuntime struct {
 	timeout   time.Duration
 	cookies   map[string]bool
 	challenge string
+	ownerUID  uint32
 	client    *http.Client
 }
 
@@ -156,13 +160,14 @@ func (t *Table) compileAuthz() error {
 		}
 	}
 	sock := socket
+	ownerUID := a.OwnerUID
 	transport := &http.Transport{
 		// No proxy, and the only dialable address is the configured Unix
 		// socket: neither TCP nor the environment can substitute one.
 		Proxy:             nil,
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if err := checkAuthzSocket(sock); err != nil {
+			if err := checkAuthzSocket(sock, ownerUID); err != nil {
 				return nil, err
 			}
 			var d net.Dialer
@@ -175,6 +180,7 @@ func (t *Table) compileAuthz() error {
 		timeout:   timeout,
 		cookies:   cookies,
 		challenge: a.ChallengePath,
+		ownerUID:  ownerUID,
 		client: &http.Client{
 			Timeout: timeout,
 			// Never follow: a redirect is a decision, not an instruction.
@@ -199,7 +205,7 @@ func validAuthzSocket(path string) bool {
 // checkAuthzSocketParent enforces the protected mount: a real directory
 // owned by root or this process, with no group/other permission bits, so a
 // fleet or build uid can neither traverse it nor replace the socket.
-func checkAuthzSocketParent(socket string) error {
+func checkAuthzSocketParent(socket string, configured uint32) error {
 	parent := filepath.Dir(socket)
 	info, err := os.Lstat(parent)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
@@ -208,32 +214,37 @@ func checkAuthzSocketParent(socket string) error {
 	if info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("edge: authz socket parent must not be group/other accessible")
 	}
-	if !ownedByRootOrSelf(info) {
-		return fmt.Errorf("edge: authz socket parent must be owned by root or this process")
+	if !trustedParentOwner(info, configured) {
+		return fmt.Errorf("edge: authz socket parent owner is not trusted")
 	}
 	return nil
 }
 
-// ownedByRootOrSelf accepts the socket parent owner the runner can trust:
-// root, or this process's effective uid.
-func ownedByRootOrSelf(info os.FileInfo) bool {
+// trustedParentOwner accepts only root, this process's effective uid, or
+// the operator-pinned owner uid (the co-located authority's user). A fleet
+// or build uid is never trusted unless the operator pins it explicitly,
+// which the docs forbid.
+func trustedParentOwner(info os.FileInfo, configured uint32) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return false
 	}
-	if os.Geteuid() == 0 {
-		// root can traverse any parent; the dir mode keeps non-root users
-		// (fleets/builds) out.
+	return trustedOwner(st.Uid, uint32(os.Geteuid()), configured)
+}
+
+// trustedOwner is the policy, split out for tests.
+func trustedOwner(owner, euid, configured uint32) bool {
+	if owner == 0 || owner == euid {
 		return true
 	}
-	return st.Uid == 0 || int(st.Uid) == os.Geteuid()
+	return configured != 0 && owner == configured
 }
 
 // checkAuthzSocket runs before every dial: the socket must be a real Unix
 // socket (never a symlink or a regular file) and its parent must still be
 // protected. A missing socket fails the request closed.
-func checkAuthzSocket(socket string) error {
-	if err := checkAuthzSocketParent(socket); err != nil {
+func checkAuthzSocket(socket string, configured uint32) error {
+	if err := checkAuthzSocketParent(socket, configured); err != nil {
 		return err
 	}
 	info, err := os.Lstat(socket)
@@ -358,7 +369,7 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 		return authzOutcome{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "noite-edge-auth/1")
+	req.Header.Set("User-Agent", "noite-edge-auth/2")
 	req.Header.Set("X-Noite-Edge-Auth", authzHeaderVersion)
 	req.Header.Set("X-Noite-Edge-Auth-Timestamp", timestamp)
 	req.Header.Set("X-Noite-Edge-Auth-Signature", "sha256="+sig)

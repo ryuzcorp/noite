@@ -119,6 +119,8 @@ pub struct EdgeAuthWire {
     pub cookies: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub challenge_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
 }
 
 impl std::fmt::Debug for EdgeAuthWire {
@@ -129,6 +131,7 @@ impl std::fmt::Debug for EdgeAuthWire {
             .field("timeout_ms", &self.timeout_ms)
             .field("cookies", &self.cookies)
             .field("challenge_path", &self.challenge_path)
+            .field("owner_uid", &self.owner_uid)
             .finish()
     }
 }
@@ -641,6 +644,7 @@ pub fn build_table_with(
             timeout_ms: a.timeout_ms,
             cookies: a.cookies.clone(),
             challenge_path: a.challenge_path.clone(),
+            owner_uid: a.owner_uid,
         }),
     }
 }
@@ -1428,6 +1432,7 @@ mod tests {
             timeout_ms: 2000,
             cookies: vec!["__Host-outer-access".into()],
             challenge_path: "/.noite/auth".into(),
+            owner_uid: None,
         });
         let app = test_app("myapp");
         let mut private = test_env(&app, "auth");
@@ -1609,6 +1614,7 @@ mod tests {
             timeout_ms: 2000,
             cookies: Vec::new(),
             challenge_path: "/.noite/auth".into(),
+            owner_uid: None,
         });
         let (next, changed) = apply_table(
             Some(&prev),

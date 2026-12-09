@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -793,6 +794,91 @@ func TestAuthzIsolateStripsReservedCookiesBothWays(t *testing.T) {
 	if c := h.capture(t); len(c.body.Cookies) != 1 || c.body.Cookies["__Host-outer-access"] != "attested" {
 		t.Fatalf("hook cookies = %v", c.body.Cookies)
 	}
+}
+
+// TestAuthzOwnerPolicy pins the parent-owner trust rule.
+func TestAuthzOwnerPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		owner, euid, configured uint32
+		want                    bool
+	}{
+		{0, 1000, 0, true},
+		{1000, 1000, 0, true},
+		{10020, 0, 0, false},
+		{10020, 0, 10020, true},
+		{1001, 1000, 1001, true},
+		{1002, 1000, 1001, false},
+	} {
+		if got := trustedOwner(tc.owner, tc.euid, tc.configured); got != tc.want {
+			t.Errorf("trustedOwner(%d,%d,%d)=%v want %v", tc.owner, tc.euid, tc.configured, got, tc.want)
+		}
+	}
+}
+
+// TestAuthzParentsAndSymlinksFailClosed pins 0755 parents, a symlinked
+// socket, and every response wrapper's Unwrap.
+func TestAuthzParentsAndSymlinksFailClosed(t *testing.T) {
+	t.Run("0755 parent", func(t *testing.T) {
+		h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+			reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+		})
+		if err := os.Chmod(h.dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		handler := authzTable(t, h, KindTenant, "proj-1", nil)
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || h.calls.Load() != 0 || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("0755 parent: code=%d next=%v hook=%d", rec.Code, called.Load(), h.calls.Load())
+		}
+	})
+	t.Run("symlinked socket", func(t *testing.T) {
+		h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+			reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+		})
+		dir := authzTempDir(t)
+		link := filepath.Join(dir, "link.sock")
+		if err := os.Symlink(h.socket, link); err != nil {
+			t.Fatal(err)
+		}
+		handler := testHandler(t, &Table{
+			Generation:  1,
+			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "p", Upstream: "127.0.0.1:20011"}},
+			StatePrefix: "/.noite",
+			Authz:       &Authz{Socket: link, Secret: "s"},
+		})
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || h.calls.Load() != 0 || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("symlink: code=%d next=%v hook=%d", rec.Code, called.Load(), h.calls.Load())
+		}
+	})
+	t.Run("wrappers expose Hijack", func(t *testing.T) {
+		base := &fakeHijacker{ResponseWriter: httptest.NewRecorder()}
+		for name, wrapped := range map[string]http.ResponseWriter{
+			"authz":   &authzWriter{ResponseWriter: base},
+			"cookie":  &cookieWriter{ResponseWriter: base},
+			"noindex": &noindexWriter{ResponseWriter: base},
+		} {
+			if _, _, err := http.NewResponseController(wrapped).Hijack(); err != nil {
+				t.Fatalf("%s: hijack: %v", name, err)
+			}
+		}
+	})
+}
+
+type fakeHijacker struct {
+	http.ResponseWriter
+}
+
+func (f *fakeHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, nil
 }
 
 // TestAuthzWireValidation refuses every unsafe hook config and every

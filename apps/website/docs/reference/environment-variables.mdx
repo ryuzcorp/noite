@@ -50,6 +50,7 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `NOITE_EDGE_AUTH_TIMEOUT_MS` | `2000` | Hook timeout, 100–10000 ms; any timeout fails closed | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_COOKIES` | _(empty)_ | Comma-separated `__Host-` auth cookie names the hook may receive and the app may never set or read | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_CHALLENGE_PATH` | `<NOITE_STATE_PATH_PREFIX>/auth` | Canonical ASCII hook-owned challenge path (exact on the escaped path, under the state prefix); the only path whose POST body is forwarded | runner-owned (Caddy) |
+| `NOITE_EDGE_AUTH_OWNER` | _(empty)_ | Numeric uid trusted to own the socket parent when it is neither root nor the runner (the authority's user); the parent must still be `0700` | runner-owned (Caddy) |
 
 See [Edge state](/reference/edge-state) for the semantics.
 
