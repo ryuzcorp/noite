@@ -225,7 +225,7 @@ func TestAuthzAllowMintsIdentityAndKeepsReservedCookiesOutOfTheApp(t *testing.T)
 	if got := c.header.Get("X-Noite-Edge-Auth-Signature"); got != wantSig {
 		t.Fatalf("request signature = %q, want %q", got, wantSig)
 	}
-	if c.body.Version != 1 || c.body.ProjectID != "proj-1" || c.body.Host != "myapp.example" ||
+	if c.body.Version != 2 || c.body.ProjectID != "proj-1" || c.body.Host != "myapp.example" ||
 		c.body.Surface != "live" || c.body.Method != "GET" || c.body.Path != "/admin" ||
 		c.body.EscapedPath != "/%61dmin" || c.body.Query != "x=1&y=2" || c.body.ClientIP != "203.0.113.9" {
 		t.Fatalf("identity = %+v", c.body)
@@ -984,7 +984,7 @@ func TestAuthzTableConfigChangeAppliesAtEqualGeneration(t *testing.T) {
 
 // TestAuthzSignatureGolden pins both signatures exactly.
 func TestAuthzSignatureGolden(t *testing.T) {
-	body := []byte(`{"version":1}`)
+	body := []byte(`{"version":2}`)
 	got := signAuthz("secret", "1700000000", body)
 	mac := hmac.New(sha256.New, []byte("secret"))
 	mac.Write([]byte("1700000000."))

@@ -85,7 +85,15 @@ closed. Unset, native routing is unchanged.
 The socket's parent must be a dedicated `0700` mount owned by root, by the
 runner, or by the uid named in `NOITE_EDGE_AUTH_OWNER`, not reachable by any
 fleet or build uid; mount it
-into the runner container and point the variable at the container path.
+into the runner container and point the variable at the container path. The
+optional `docker/compose.edge-auth.yaml` overlay does that bind mount from
+`NOITE_EDGE_AUTH_DIR`:
+
+```sh
+NOITE_EDGE_AUTH_DIR=/run/noite-auth \
+  docker compose -f docker/compose.yaml -f docker/compose.edge-auth.yaml up -d
+```
+
 The shipped image runs Caddy as root, so a parent owned by the (possibly
 non-root) authority still works for the edge; Caddy and the authority must
 share one uid when neither is root (group-accessible parents are refused).

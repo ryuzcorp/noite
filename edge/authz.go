@@ -339,7 +339,7 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 		return authzOutcome{}, err
 	}
 	payload := authzPayload{
-		Version:     1,
+		Version:     2,
 		RequestID:   requestID,
 		ProjectID:   route.ProjectID,
 		Host:        normalizeHost(r.Host),

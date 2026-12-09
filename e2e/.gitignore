@@ -13,3 +13,5 @@ upgrade-report/
 upgrade-report-*/
 upgrade-results/
 upgrade-results-*/
+specs/.edge-auth/
+specs/.edge-auth-*/
