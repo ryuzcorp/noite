@@ -7,5 +7,5 @@
 
 ### Fixed
 
-- Snapshot restore replays through a dedicated file lane bounded by the snapshot cap (never buffered whole, never through the 1 MiB statement cap): the existing tables drop first, so the dump's own `CREATE TABLE`s land on an empty database instead of 500ing with "already exists". Key reads stay scoped to `(project, database, snapshot)`, and over-cap dumps refuse from file size before the pre-restore safety net runs.
+- Snapshot restore replays through a dedicated file lane bounded by the snapshot cap (never buffered whole, never through the 1 MiB statement cap): the existing tables drop first, so the dump's own `CREATE TABLE`s land on an empty database instead of 500ing with "already exists". Key reads stay scoped to `(project, database, snapshot)`, and over-cap dumps refuse from file size before the pre-restore safety net runs. A replay that fails after the wipe answers `400` naming the intact `pre-restore …` safety snapshot, so the operator re-restores that id to recover.
 - `build_ms` usage pages carry a `|updated_at|id` cursor suffix with a matching `(updated_at, id)` SQL keyset, so cursor walks over same-minute deploys return each exactly once. Storage gauges measure under a per-request LIST deadline and omit the kind on timeout, like any other listing failure.

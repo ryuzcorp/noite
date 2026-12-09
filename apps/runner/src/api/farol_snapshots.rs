@@ -623,7 +623,7 @@ pub async fn restore_snapshot(
     .inspect_err(|_| {
         tracing::warn!("pre-restore snapshot failed; restore refused");
     })?;
-    farol_data::d1_exec_dump_file(
+    if let Err(error) = farol_data::d1_exec_dump_file(
         state,
         access,
         D1Access {
@@ -637,13 +637,36 @@ pub async fn restore_snapshot(
         max_dump_bytes(state),
     )
     .await
-    .map_err(D1WriteError::into_api)?;
+    {
+        return Err(restore_replay_error(&pre_restore.id, error));
+    }
     audit(state, access, "d1.snapshot.restore", &app.id, "ok").await;
     drop(_tmp);
     Ok(RestoreResult {
         restored: snapshot,
         pre_restore,
     })
+}
+
+/// A replay that fails after the wipe leaves the database half-restored, so
+/// the pre-restore safety net is the only way back: the error names its id
+/// beside the failure. The id is runner-generated (safe to echo, never
+/// tenant input), and the quoted engine line is the pre-scrubbed `D1_*`
+/// refusal about the tenant's own dump — the same line the query path
+/// returns as a 400. A 400 (never the scrubbed 500 word) carries both to
+/// the operator, who needs the id to recover.
+fn restore_replay_error(pre_restore_id: &str, error: D1WriteError) -> ApiError {
+    match error {
+        D1WriteError::Sql(line) => ApiError::bad(format!(
+            "restore failed; the pre-restore safety snapshot '{pre_restore_id}' is intact — restore it to recover: {line}"
+        )),
+        D1WriteError::Api(error) => {
+            tracing::warn!(error = %error.to_string(), safety_snapshot = %pre_restore_id, "snapshot replay failed after the wipe");
+            ApiError::bad(format!(
+                "restore failed; the pre-restore safety snapshot '{pre_restore_id}' is intact — restore it to recover"
+            ))
+        }
+    }
 }
 
 /// Delete one dump: the object goes first (best-effort, warned), then the
@@ -1177,5 +1200,97 @@ mod tests {
                 .await
                 .expect("extra gone");
         assert_eq!(extra, 0, "the wipe removes post-snapshot tables");
+    }
+
+    /// A replay that dies midway (after the wipe) leaves the database
+    /// half-restored: the pre-restore safety net is the only way back, so
+    /// the mapped error names its id in both the service error and the
+    /// client-visible body. Hermetic against in-memory SQLite: wipe via the
+    /// production `reset_statements` order, then replay a dump whose tail
+    /// statement fails.
+    #[tokio::test]
+    async fn snapshot_restore_failure_names_safety_net() {
+        use crate::api::farol_data::D1WriteError;
+        use crate::host::storage::d1::reset_statements;
+        use axum::response::IntoResponse as _;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(":memory:")
+            .await
+            .expect("memory db");
+        // The live database as the restore finds it: snapshot tables plus
+        // post-snapshot drift.
+        sqlx::query("CREATE TABLE t (x TEXT)")
+            .execute(&pool)
+            .await
+            .expect("live table");
+        sqlx::query("INSERT INTO t VALUES ('live')")
+            .execute(&pool)
+            .await
+            .expect("live row");
+        sqlx::query("CREATE TABLE drift (y INTEGER)")
+            .execute(&pool)
+            .await
+            .expect("drift table");
+        // The safety net the restore takes before replaying.
+        let pre_restore_id = format!("snap-{}", new_id());
+        // Production order: wipe first, then replay.
+        let found: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, type FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("inventory");
+        for stmt in reset_statements(&found) {
+            sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
+                .execute(&pool)
+                .await
+                .expect("wipe");
+        }
+        // The dump replays its head, then dies on a failing tail statement
+        // — the mid-replay failure after the wipe already ran.
+        sqlx::query("CREATE TABLE t (x TEXT)")
+            .execute(&pool)
+            .await
+            .expect("replay head");
+        let replay_err = sqlx::query("INSERT INTO no_such_table VALUES (1)")
+            .execute(&pool)
+            .await
+            .expect_err("tail statement must fail");
+        assert!(
+            replay_err.to_string().contains("no such table"),
+            "unexpected replay error: {replay_err}"
+        );
+        // The wipe already ran: the drift table is gone even though the
+        // replay failed.
+        let (drift_left,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE name = 'drift'")
+                .fetch_one(&pool)
+                .await
+                .expect("drift gone");
+        assert_eq!(drift_left, 0, "mid-replay failure happens after the wipe");
+        // Both failure shapes name the safety net: the corrupt-dump engine
+        // refusal and the scrubbed infra failure.
+        for error in [
+            D1WriteError::Sql("D1_ERROR: no such table: no_such_table".to_string()),
+            D1WriteError::Api(ApiError::internal("data store unavailable")),
+        ] {
+            let api = restore_replay_error(&pre_restore_id, error);
+            assert!(
+                api.to_string().contains(&pre_restore_id),
+                "service error must name the safety net"
+            );
+            let response = api.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("body");
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(
+                body.contains(&pre_restore_id),
+                "client-visible body must name the safety net: {body}"
+            );
+        }
     }
 }
