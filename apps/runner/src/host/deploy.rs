@@ -2006,28 +2006,38 @@ async fn deploy_inner_stages(
     // Tenancy gate (SPEC, Tenancy mode): multi/hosted-tenant builds require the
     // uid drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
     // than running tenant scripts as itself with platform secrets in reach.
-    let multi = cfg.tenancy.enforces_isolation();
-    if multi && cfg.build_uid_base.is_none() {
+    let enforcing = cfg.tenancy.enforces_isolation();
+    let hosted = cfg.tenancy.is_hosted();
+    if enforcing && !hosted && cfg.build_uid_base.is_none() {
         anyhow::bail!(
             "build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode"
         );
     }
-    // One uid per app (db::ensure_app_build_uid): builds of two different
-    // apps never share an identity, so neither can read the other's worktree
-    // or cache. gid mirrors the uid (a group per app).
-    let build_uid =
+    if hosted && cfg.app_uid_base.is_none() {
+        anyhow::bail!(
+            "build sandbox unavailable (RUNNER_APP_UID_BASE=none); refusing build in hosted mode"
+        );
+    }
+    // One uid per app (multi: `db::ensure_app_build_uid`; hosted: the
+    // project's own `db::ensure_app_uid`, shared with its fleets): builds of
+    // two different apps never share an identity, so neither can read the
+    // other's worktree or cache. gid mirrors the uid (a group per app).
+    let build_uid = if hosted {
+        db::alloc::ensure_app_uid(pool, cfg.app_uid_base, cfg.app_uid_range, &app.id).await?
+    } else {
         db::alloc::ensure_app_build_uid(pool, cfg.build_uid_base, cfg.build_uid_range, &app.id)
-            .await?;
+            .await?
+    };
     let sandbox_ok = match build_uid {
         Some(u) => exec::can_drop_uid(u, u),
         None => false,
     };
-    if multi && build_uid.is_none() {
+    if enforcing && build_uid.is_none() {
         anyhow::bail!(
             "build sandbox unavailable (no per-app build uid); refusing build in multi-tenant mode"
         );
     }
-    if multi && !sandbox_ok {
+    if enforcing && !sandbox_ok {
         anyhow::bail!(
             "build sandbox unavailable (no CAP_SETUID/SETGID for build uid); refusing build in multi-tenant mode"
         );

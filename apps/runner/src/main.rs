@@ -414,23 +414,33 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Isolation: nft egress policy first, then self-checks (SPEC, Egress policy + Tenancy mode).
-    // Only in multi tenancy: the single tenant is trusted, and the policy
-    // would also cut single-tenant release commands off from the bucket.
-    // The table covers the build range only (Worker egress lives in Cello);
-    // with no range there is nothing to install (builds are refused
-    // separately).
+    // Only in enforcing tenancies: the single tenant is trusted, and the
+    // policy would also cut single-tenant release commands off from the
+    // bucket. The table covers the build range (Worker egress lives in
+    // Cello) plus, in hosted tenancy, the per-project range with each
+    // fleet's own loopback ports; with no range there is nothing to install
+    // (builds are refused separately).
     let build_uids = config.build_uid_base.map(|b| (b, config.build_uid_range));
-    let nft_installed = match (config.tenancy, build_uids) {
-        (config::Tenancy::Multi, Some(_)) => {
+    let app_uids = (config.tenancy.is_hosted())
+        .then(|| config.app_uid_base.map(|b| (b, config.app_uid_range)))
+        .flatten();
+    let nft_installed = match (config.tenancy.enforces_isolation(), build_uids, app_uids) {
+        (true, build, app) if build.is_some() || app.is_some() => {
             let storage = host::netisolation::storage_target(&config.s3_endpoint).await;
-            let ok = host::netisolation::ensure(build_uids, &storage).await;
+            let policy = host::netisolation::current_policy(&pool, build, app).await;
+            let ok = host::netisolation::ensure(&policy, &storage).await;
             if ok {
-                host::netisolation::spawn_policy_refresh(build_uids, config.s3_endpoint.clone());
+                host::netisolation::spawn_policy_refresh(
+                    pool.clone(),
+                    build,
+                    app,
+                    config.s3_endpoint.clone(),
+                );
             }
             ok
         }
-        (config::Tenancy::Multi, None) => {
-            host::netisolation::skip("uid drops disabled: no build range to police");
+        (true, None, None) => {
+            host::netisolation::skip("uid drops disabled: no range to police");
             false
         }
         _ => {

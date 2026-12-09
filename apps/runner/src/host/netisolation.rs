@@ -1,14 +1,20 @@
-//! Per-uid egress policy for builds (SPEC, Egress policy).
+//! Per-uid egress policy for builds — and, in hosted tenancy, for fleets
+//! (SPEC, Egress policy; stack spec §4.4).
 //!
 //! Each app's builds/release commands run as their own uid from the reserved
 //! per-app range (`db::ensure_app_build_uid`, `config::BUILD_UID_BASE`) via
-//! `Command::uid`. The runner installs, at boot, an nftables table that
-//! applies to *new* connections from those uids only: no loopback (builds →
-//! operator APIs, the runner, Caddy's admin), no RFC1918/link-local/CG NAT
-//! (RustFS, peers, cloud metadata), IPv6 loopback/ULA/link-local closed,
-//! DNS (53) allowed, everything else (internet) accepted. The build range is
-//! one `skuid lo-hi` match per rule, so an app allocated any uid in the
-//! range is policed. Replies on connections others opened always pass.
+//! `Command::uid`. In hosted tenancy each project's fleets AND builds share
+//! that project's own uid from the per-project range (`db::ensure_app_uid`,
+//! `config::APP_UID_BASE`). The runner installs, at boot, an nftables table
+//! that applies to *new* connections from those uids only: no loopback
+//! (tenants → operator APIs, the runner, Caddy's admin), no
+//! RFC1918/link-local/CG NAT (RustFS, peers, cloud metadata), IPv6
+//! loopback/ULA/link-local closed, DNS (53) allowed, everything else
+//! (internet) accepted. Each range is one `skuid lo-hi` match per rule, so
+//! an app allocated any uid in the range is policed. Replies on connections
+//! others opened always pass. The hosted range additionally rejects mail
+//! submission (25/465/587) and allows each fleet's own loopback ports only
+//! to the uid that owns them, ahead of the loopback reject.
 //!
 //! Tenant fleets used to be policed here too (the same rejects, keyed on
 //! the fleet uid); their Worker egress is now enforced inside Cello
@@ -92,11 +98,25 @@ fn applied_storage() -> Storage {
         .unwrap_or_default()
 }
 
-/// Record what the installed table carries, after a successful apply.
-fn record_applied(storage: &Storage) {
+/// Record the storage allowance the installed table carries, after a successful apply.
+fn record_applied_storage(storage: &Storage) {
     if let Ok(mut applied) = APPLIED_STORAGE.lock() {
         applied.clone_from(storage);
     }
+}
+
+/// What one install polices: the per-app build range plus, in hosted
+/// tenancy, the per-project range (one uid per project for fleets AND
+/// builds) with per-uid loopback allowances for each fleet's own ports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    pub build: Option<(u32, u32)>,
+    pub app: Option<(u32, u32)>,
+    /// Per-uid loopback allowances `(uid, ports)`: a hosted fleet's own
+    /// cello dials its own node there (migrations at deploy, the internal
+    /// API the runner drives), so exactly those stay reachable for that uid
+    /// ahead of the loopback reject; every other fleet's ports stay closed.
+    pub own_ports: Vec<(u32, Vec<u16>)>,
 }
 
 /// Keep the storage allowance current: the bundled store's container address
@@ -105,21 +125,122 @@ fn record_applied(storage: &Storage) {
 /// change. An empty discovery keeps the applied values: a failed lookup must
 /// not cut live traffic. (The sandbox gateway table re-applies on its own
 /// refresh.)
-pub fn spawn_policy_refresh(build: Option<(u32, u32)>, endpoint: String) {
+pub fn spawn_policy_refresh(
+    pool: sqlx::SqlitePool,
+    build: Option<(u32, u32)>,
+    app: Option<(u32, u32)>,
+    endpoint: String,
+) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let storage = storage_target(&endpoint).await;
-            if storage.addrs.is_empty() || applied_storage() == storage {
+            if storage.addrs.is_empty() {
+                continue;
+            }
+            let policy = current_policy(&pool, build, app).await;
+            if applied_storage() == storage && applied_policy() == policy {
                 continue;
             }
             tracing::info!(
                 storage = ?storage.addrs,
-                "object store moved; re-applying egress policy"
+                app_range = ?app,
+                "object store moved or fleet ports changed; re-applying egress policy"
             );
-            ensure(build, &storage).await;
+            ensure(&policy, &storage).await;
         }
     });
+}
+
+/// The policy this boot enforces: the configured ranges plus today's fleet
+/// ports from the database, so a new app's ports enter the table on the
+/// next refresh without a restart.
+pub async fn current_policy(
+    pool: &sqlx::SqlitePool,
+    build: Option<(u32, u32)>,
+    app: Option<(u32, u32)>,
+) -> Policy {
+    let own_ports = if app.is_some() {
+        hosted_own_ports(pool).await
+    } else {
+        Vec::new()
+    };
+    Policy {
+        build,
+        app,
+        own_ports,
+    }
+}
+
+/// Every hosted fleet's own loopback ports, keyed by its project uid: one
+/// entry per uid holding the app fleet's pair plus every preview
+/// environment's pair under the same project. A uid with no live fleet
+/// gets no allowance. Best-effort: a database read failure closes the
+/// allowances (the rejects still hold) rather than failing the refresh.
+pub async fn hosted_own_ports(pool: &sqlx::SqlitePool) -> Vec<(u32, Vec<u16>)> {
+    let uids = crate::db::alloc::app_uid_map(pool)
+        .await
+        .unwrap_or_default();
+    if uids.is_empty() {
+        return Vec::new();
+    }
+    let mut ports: std::collections::HashMap<u32, Vec<u16>> = std::collections::HashMap::new();
+    let mut push = |uid: u32, listen: Option<i64>, internal: Option<i64>| {
+        let entry = ports.entry(uid).or_default();
+        for port in [listen, internal].into_iter().flatten() {
+            if let Ok(port) = u16::try_from(port) {
+                if port != 0 {
+                    entry.push(port);
+                }
+            }
+        }
+    };
+    if let Ok(apps) = crate::db::list_all_apps(pool).await {
+        for app in &apps {
+            if let Some(&uid) = uids.get(&app.id) {
+                push(uid, app.listen_port, app.internal_port);
+            }
+        }
+    }
+    if let Ok(envs) = crate::db::environments::list_environment_ports_scoped(pool).await {
+        for (app_id, listen, internal) in &envs {
+            if let Some(&uid) = uids.get(app_id) {
+                push(uid, *listen, *internal);
+            }
+        }
+    }
+    let mut out: Vec<(u32, Vec<u16>)> = ports
+        .into_iter()
+        .filter_map(|(uid, mut ps)| {
+            ps.sort_unstable();
+            ps.dedup();
+            (!ps.is_empty()).then_some((uid, ps))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The policy the installed table carries (to notice when fleet ports move).
+static APPLIED_POLICY: std::sync::Mutex<Policy> = std::sync::Mutex::new(Policy {
+    build: None,
+    app: None,
+    own_ports: Vec::new(),
+});
+
+fn applied_policy() -> Policy {
+    APPLIED_POLICY
+        .lock()
+        .map(|applied| applied.clone())
+        .unwrap_or_default()
+}
+
+/// Record what the installed table carries, after a successful apply.
+fn record_applied(policy: &Policy, storage: &Storage) {
+    record_applied_storage(storage);
+    if let Ok(mut applied) = APPLIED_POLICY.lock() {
+        applied.clone_from(policy);
+    }
 }
 
 /// Current nft status for `/ready` and doctor.
@@ -132,11 +253,11 @@ pub fn status() -> (bool, String) {
     (ok, detail)
 }
 
-/// The nftables `skuid` match for the per-app build range: nft takes a
-/// `lo-hi` range, so a whole range is one rule instead of one rule per app.
-/// `None` (uid drops disabled) emits nothing.
-fn build_skuid(build: Option<(u32, u32)>) -> Option<String> {
-    let (base, range) = build?;
+/// The nftables `skuid` match for a uid range: nft takes a `lo-hi` range, so
+/// a whole range is one rule instead of one rule per app. `None` (uid drops
+/// disabled) emits nothing.
+fn range_skuid(range: Option<(u32, u32)>) -> Option<String> {
+    let (base, range) = range?;
     Some(if range <= 1 {
         base.to_string()
     } else {
@@ -144,8 +265,20 @@ fn build_skuid(build: Option<(u32, u32)>) -> Option<String> {
     })
 }
 
-/// The nftables ruleset for the per-app build range.
-fn ruleset(build: Option<(u32, u32)>, storage: &Storage) -> String {
+/// The nftables ruleset for the policed ranges.
+///
+/// Order matters: the first matching rule wins. Replies go first (see
+/// below), then DNS, which must be accepted
+/// before the private/loopback rejects, because the container resolver
+/// lives exactly there (Docker's embedded DNS is 127.0.0.11, Podman's is
+/// the network gateway, e.g. 10.89.0.1). Rejecting it first would break
+/// every name lookup, and with it `bun install`.
+///
+/// The leading `table …` + `delete table …` pair makes the reload one
+/// atomic transaction: `nft -f` applies the whole file or nothing, and a
+/// table that did not exist yet is created empty first so the delete
+/// cannot fail.
+fn ruleset(policy: &Policy, storage: &Storage) -> String {
     // Order matters: the first matching rule wins. Replies go first (see
     // below), then DNS, which must be accepted
     // before the private/loopback rejects, because the container resolver
@@ -158,7 +291,7 @@ fn ruleset(build: Option<(u32, u32)>, storage: &Storage) -> String {
     // table that did not exist yet is created empty first so the delete
     // cannot fail.
     let mut rules = Vec::new();
-    // Replies first: these rules only restrict connections a build *opens*.
+    // Replies first: these rules only restrict connections a tenant *opens*.
     // A reject must never swallow a reply on a connection someone else
     // opened.
     rules.push("    ct state established,related accept".to_string());
@@ -169,21 +302,22 @@ fn ruleset(build: Option<(u32, u32)>, storage: &Storage) -> String {
     // `dport 53` never matched and the loopback reject below refused every
     // lookup (`bun install` failed with ConnectionRefused on Docker only).
     //
-    // The build range is one rule: every app's uid shares the policy. With
-    // no range configured nothing is policed (the caller skips the install;
+    // Each range is one rule: every uid in it shares the policy. With no
+    // range configured nothing is policed (the caller skips the install;
     // this shape only ever renders in tests).
-    let identities: Vec<String> = build_skuid(build).into_iter().collect();
+    let build_id = range_skuid(policy.build);
+    let app_id = range_skuid(policy.app);
+    let identities: Vec<&String> = build_id.iter().chain(app_id.iter()).collect();
     for id in &identities {
         rules.push(format!(
             "    meta skuid {id} meta l4proto {{ tcp, udp }} ct original proto-dst 53 accept"
         ));
     }
-    // Release commands run as the app's build uid and hold the scope's own
-    // key (SPEC, Scoped credentials), and the object store in Compose sits
-    // on a private address (rustfs:9000): allow exactly those addresses and
-    // port, ahead of the private-range rejects. Builds hold no keys of
-    // their own, so the store's unauthenticated surface is all they can
-    // reach.
+    // Release commands hold the scope's own key (SPEC, Scoped credentials),
+    // and the object store in Compose sits on a private address
+    // (rustfs:9000): allow exactly those addresses and port, ahead of the
+    // private-range rejects. Builds hold no keys of their own, so the
+    // store's unauthenticated surface is all they can reach.
     let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) =
         storage.addrs.iter().copied().partition(IpAddr::is_ipv4);
     let join = |ips: &[IpAddr]| {
@@ -207,6 +341,35 @@ fn ruleset(build: Option<(u32, u32)>, storage: &Storage) -> String {
                 storage.port
             ));
         }
+    }
+    // A hosted fleet's own cello dials its own node on loopback (migrations
+    // at deploy, the token-guarded internal API), so exactly its own ports
+    // stay reachable for its uid ahead of the loopback reject; every other
+    // fleet's ports stay closed. Sorted by uid for a stable table.
+    let mut own_ports = policy.own_ports.clone();
+    own_ports.sort();
+    for (uid, ports) in &own_ports {
+        if ports.is_empty() {
+            continue;
+        }
+        let list = ports
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        rules.push(format!(
+            "    meta skuid {uid} ip daddr 127.0.0.1 tcp dport {{ {list} }} accept"
+        ));
+        rules.push(format!(
+            "    meta skuid {uid} ip6 daddr ::1 tcp dport {{ {list} }} accept"
+        ));
+    }
+    // No mail submission from hosted tenants: apps send email through an
+    // HTTP API. (The multi build range keeps its current shape.)
+    if let Some(id) = &app_id {
+        rules.push(format!(
+            "    meta skuid {id} tcp dport {{ 25, 465, 587 }} reject"
+        ));
     }
     // No new connection to loopback, any protocol: that is where the
     // operator APIs, the runner and Caddy's admin listen.
@@ -235,8 +398,8 @@ table inet noite {{
 
 /// Install the table (idempotent: the ruleset replaces it atomically). Best-effort: records the
 /// reason and returns false when `nft` is missing or CAP_NET_ADMIN is absent.
-pub async fn ensure(build: Option<(u32, u32)>, storage: &Storage) -> bool {
-    let rules = ruleset(build, storage);
+pub async fn ensure(policy: &Policy, storage: &Storage) -> bool {
+    let rules = ruleset(policy, storage);
     // Probe first: missing binary or capability surfaces here.
     match nft_run(&["list", "tables"], None).await {
         Ok(()) => {}
@@ -251,8 +414,8 @@ pub async fn ensure(build: Option<(u32, u32)>, storage: &Storage) -> bool {
         Ok(()) => {
             reason("nft noite table installed".to_string());
             NFT_OK.store(true, Ordering::Relaxed);
-            record_applied(storage);
-            tracing::info!(build_range = ?build, "nft egress policy installed");
+            record_applied(policy, storage);
+            tracing::info!(build_range = ?policy.build, app_range = ?policy.app, "nft egress policy installed");
             true
         }
         Err(e) => {
@@ -298,9 +461,26 @@ pub(crate) async fn nft_run(args: &[&str], stdin_text: Option<&str>) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{applied_storage, record_applied, ruleset, Storage};
+    use super::{applied_policy, applied_storage, record_applied, ruleset, Policy, Storage};
 
     const BUILD: Option<(u32, u32)> = Some((10030, 1024));
+    const APP: Option<(u32, u32)> = Some((200_000, 1024));
+
+    fn multi_policy() -> Policy {
+        Policy {
+            build: BUILD,
+            app: None,
+            own_ports: Vec::new(),
+        }
+    }
+
+    fn hosted_policy() -> Policy {
+        Policy {
+            build: BUILD,
+            app: APP,
+            own_ports: vec![(200_000, vec![30001, 31001])],
+        }
+    }
 
     #[test]
     fn dns_is_accepted_before_any_private_or_loopback_reject() {
@@ -308,7 +488,7 @@ mod tests {
             addrs: vec!["10.89.0.7".parse().unwrap()],
             port: 9000,
         };
-        let rules = ruleset(BUILD, &storage);
+        let rules = ruleset(&multi_policy(), &storage);
         let first_reject = rules.find(" reject").expect("has rejects");
         let uid = "10030-11053";
         // Pre-NAT port: Docker DNATs its resolver off port 53.
@@ -346,7 +526,7 @@ mod tests {
     #[test]
     fn build_uid_range_is_closed_off_in_every_rule() {
         let storage = Storage::default();
-        let rules = ruleset(BUILD, &storage);
+        let rules = ruleset(&multi_policy(), &storage);
         let range = "10030-11053";
         for prefix in [
             format!("meta skuid {range} ip daddr 127.0.0.0/8 reject"),
@@ -372,7 +552,13 @@ mod tests {
     /// A one-uid range degrades to a single match (and no `lo-hi`).
     #[test]
     fn single_uid_range_emits_a_plain_match() {
-        let rules = ruleset(Some((10030, 1)), &Storage::default());
+        let rules = ruleset(
+            &Policy {
+                build: Some((10030, 1)),
+                ..Default::default()
+            },
+            &Storage::default(),
+        );
         assert!(rules.contains("meta skuid 10030 ip daddr 127.0.0.0/8 reject"));
         assert!(
             !rules.contains("10030-"),
@@ -384,7 +570,7 @@ mod tests {
     /// skips the install instead of writing a reply-only table.
     #[test]
     fn without_build_uids_nothing_is_policed() {
-        let rules = ruleset(None, &Storage::default());
+        let rules = ruleset(&Policy::default(), &Storage::default());
         assert!(
             !rules.contains("meta skuid"),
             "no identity may be keyed on without a build range"
@@ -405,7 +591,7 @@ mod tests {
             addrs: vec!["10.89.0.7".parse().unwrap()],
             port: 9000,
         };
-        let rules = ruleset(BUILD, &storage);
+        let rules = ruleset(&multi_policy(), &storage);
         assert!(
             !rules.contains("skuid 10020"),
             "no fleet-uid rule may remain:\n{rules}"
@@ -422,20 +608,107 @@ mod tests {
         );
     }
 
+    /// Port of Outer hostile test 2: the hosted per-project range closes
+    /// every egress target the fixtures probe — SMTP, loopback, RFC 1918,
+    /// link-local/metadata, CGNAT and ULA — and the allowances sort before
+    /// the first reject, so a fleet keeps its bucket, its resolver and its
+    /// own ports while nothing else is reachable.
+    #[test]
+    fn hosted_app_range_blocks_every_fixture_egress_target() {
+        let storage = Storage {
+            addrs: vec!["10.89.0.7".parse().unwrap()],
+            port: 9000,
+        };
+        let rules = ruleset(&hosted_policy(), &storage);
+        let range = "200000-201023";
+        for blocked in [
+            format!("meta skuid {range} tcp dport {{ 25, 465, 587 }} reject"),
+            format!("meta skuid {range} ip daddr 127.0.0.0/8 reject"),
+            format!("meta skuid {range} ip6 daddr ::1 reject"),
+            format!(
+                "meta skuid {range} ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }} reject"
+            ),
+            format!("meta skuid {range} ip6 daddr {{ fc00::/7, fe80::/10 }} reject"),
+        ] {
+            assert!(rules.contains(&blocked), "missing rule: {blocked}");
+        }
+        // SMTP is rejected before anything private: mail submission never
+        // gets a chance to route.
+        let smtp = rules.find("dport { 25, 465, 587 }").expect("smtp reject");
+        let loopback = rules.find("127.0.0.0/8").expect("loopback reject");
+        assert!(smtp < loopback, "smtp rejects before loopback");
+        // The allowances the fixtures depend on staying open sort first.
+        let first_reject = rules.find(" reject").expect("has rejects");
+        for open in [
+            "ct original proto-dst 53 accept",
+            "tcp dport 9000 accept",
+            "ct state established,related accept",
+        ] {
+            let at = rules
+                .find(open)
+                .unwrap_or_else(|| panic!("missing: {open}"));
+            assert!(at < first_reject, "{open} sorts before the rejects");
+        }
+    }
+
+    /// A hosted fleet reaches its own loopback ports and nothing else there:
+    /// the per-uid allowance sorts ahead of the range's loopback reject, a
+    /// sibling uid's ports stay closed, and the multi shape (no app range)
+    /// carries no such allowance.
+    #[test]
+    fn hosted_own_ports_accept_before_the_loopback_reject() {
+        let rules = ruleset(&hosted_policy(), &Storage::default());
+        let allow_v4 = "meta skuid 200000 ip daddr 127.0.0.1 tcp dport { 30001, 31001 } accept";
+        let allow_v6 = "meta skuid 200000 ip6 daddr ::1 tcp dport { 30001, 31001 } accept";
+        let allow_at = rules.find(allow_v4).expect("own-ports accept");
+        assert!(rules.contains(allow_v6), "missing: {allow_v6}");
+        let loopback = rules
+            .find("meta skuid 200000-201023 ip daddr 127.0.0.0/8 reject")
+            .expect("range loopback reject");
+        assert!(allow_at < loopback, "own ports sort before the reject");
+        assert!(
+            !rules.contains("skuid 200001 "),
+            "a sibling uid gets no allowance"
+        );
+        let multi = ruleset(&multi_policy(), &Storage::default());
+        assert!(
+            !multi.contains("dport { 30001"),
+            "the multi shape carries no own-ports allowance"
+        );
+    }
+
+    /// Fail-before companion: the multi shape polices the build range only —
+    /// no app-range rejects, no SMTP reject, no per-uid allowances. A hosted
+    /// guarantee asserted above is absent here by construction.
+    #[test]
+    fn multi_shape_carries_no_hosted_rules() {
+        let rules = ruleset(&multi_policy(), &Storage::default());
+        assert!(!rules.contains("200000"), "no app range in multi");
+        assert!(
+            !rules.contains("dport { 25, 465, 587 }"),
+            "no SMTP reject in multi"
+        );
+        assert!(
+            !rules.contains("127.0.0.1 tcp dport"),
+            "no own-ports allowance in multi"
+        );
+    }
+
     /// Recording applied state is a full assignment: the store's addresses
     /// change length when the store restarts, and a slice copy here once
     /// panicked on the first length change and crash-looped the runner.
     #[test]
     fn recording_applied_state_handles_length_changes() {
-        record_applied(&Storage::default());
+        record_applied(&Policy::default(), &Storage::default());
         assert!(applied_storage().addrs.is_empty());
         let storage = Storage {
             addrs: vec!["10.89.0.7".parse().unwrap(), "10.89.0.8".parse().unwrap()],
             port: 9000,
         };
-        record_applied(&storage);
+        record_applied(&multi_policy(), &storage);
         assert_eq!(applied_storage(), storage);
-        record_applied(&Storage::default());
+        assert_eq!(applied_policy(), multi_policy());
+        record_applied(&Policy::default(), &Storage::default());
         assert!(applied_storage().addrs.is_empty());
     }
 }

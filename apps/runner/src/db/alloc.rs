@@ -179,6 +179,98 @@ pub async fn ensure_app_build_uid(
     ))
 }
 
+/// A stable per-project uid for hosted tenancy (stack spec §4.4): allocated
+/// from `[base, base + range)` on first need and remembered in `app_uid`, so
+/// a project's fleets AND its builds share one identity and no two projects
+/// share one. Unlike the build uid, the row is never deleted: a recreated
+/// project must never inherit the departed tenant's uid while its old trees
+/// may still exist, so exhaustion (not reuse) is the range-full answer.
+/// `None` when the range is disabled (`RUNNER_APP_UID_BASE=none`, but hosted
+/// refuses to boot that way) or the app row is gone.
+pub async fn ensure_app_uid(
+    pool: &SqlitePool,
+    base: Option<u32>,
+    range: u32,
+    app_id: &str,
+) -> sqlx::Result<Option<u32>> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let existing: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT fleet_uid FROM app_uid WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(uid) = existing.flatten().and_then(|v| u32::try_from(v).ok()) {
+        return Ok(Some(uid));
+    }
+    // No minting for ghosts: without an app row there is nothing to isolate.
+    let app_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM app WHERE id = ?")
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await?;
+    if app_exists.is_none() {
+        return Ok(None);
+    }
+    // Two apps allocating at once can pick the same lowest free uid; the
+    // UNIQUE index arbitrates and the loser re-picks.
+    for _ in 0..16 {
+        // The scan and the claim are one IMMEDIATE transaction: two
+        // concurrent allocators must not see the same free set.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let used: Vec<i64> = sqlx::query_scalar("SELECT fleet_uid FROM app_uid")
+            .fetch_all(&mut *tx)
+            .await?;
+        let Some(uid) = pick_build_uid(base, range, &used) else {
+            return Err(sqlx::Error::Protocol(format!(
+                "per-project uid range {base}..{} exhausted; raise RUNNER_APP_UID_RANGE",
+                base.saturating_add(range)
+            )));
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO app_uid (app_id, fleet_uid, created_at) VALUES (?, ?, datetime('now')) \
+             ON CONFLICT(app_id) DO NOTHING",
+        )
+        .bind(app_id)
+        .bind(i64::from(uid))
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            // Dropping `tx` rolls the failed claim back.
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => continue,
+            Err(e) => return Err(e),
+        }
+        // The row's value is the truth: a concurrent allocator for this same
+        // app may have won (0 rows inserted), and its uid is ours to share.
+        let claimed: Option<i64> =
+            sqlx::query_scalar("SELECT fleet_uid FROM app_uid WHERE app_id = ?")
+                .bind(app_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+        tx.commit().await?;
+        return Ok(claimed.and_then(|v| u32::try_from(v).ok()));
+    }
+    Err(sqlx::Error::Protocol(
+        "per-project uid allocation lost too many races; retry the operation".into(),
+    ))
+}
+
+/// Every allocated per-project uid by app id: the hosted egress fence joins
+/// these to live fleet ports (`host::netisolation::hosted_own_ports`).
+pub async fn app_uid_map(
+    pool: &SqlitePool,
+) -> sqlx::Result<std::collections::HashMap<String, u32>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT app_id, fleet_uid FROM app_uid")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(app_id, uid)| u32::try_from(uid).ok().map(|uid| (app_id, uid)))
+        .collect())
+}
+
 /// Range-bounded allocator (SPEC, Ports): new fleets come from the
 /// configured range. Exhaustion errors instead of wandering past max into
 /// ephemeral ports.
@@ -393,6 +485,71 @@ mod tests {
                 .await
                 .unwrap(),
             Some(10030)
+        );
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hosted per-project uid contract (stack spec §4.4, hostile ports
+    /// 2/3/5): stable per project, unique across projects, inside the range,
+    /// and — unlike the build uid — never reused after delete, so a
+    /// recreated project cannot inherit the departed tenant's identity while
+    /// its old trees may still exist.
+    #[tokio::test]
+    async fn per_project_uids_are_stable_unique_and_never_reused() {
+        let dir = std::env::temp_dir().join(format!("noite-app-uid-{}", new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+        let pool = connect(&url).await.expect("boot");
+        insert_app(&pool, "a", "a").await;
+        insert_app(&pool, "b", "b").await;
+        // Stable across calls and across restarts: the uid lives in app_uid.
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "a").await.unwrap(),
+            Some(200_000)
+        );
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "a").await.unwrap(),
+            Some(200_000)
+        );
+        pool.close().await;
+        let pool = connect(&url).await.expect("reconnect");
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "a").await.unwrap(),
+            Some(200_000)
+        );
+        // Unique across projects: the sibling fleet/build identity differs.
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "b").await.unwrap(),
+            Some(200_001)
+        );
+        // A deleted project never frees its uid: recreating the slug must not
+        // inherit the departed tenant's identity.
+        sqlx::query("DELETE FROM app WHERE id = 'a'")
+            .execute(&pool)
+            .await
+            .expect("delete a");
+        insert_app(&pool, "c", "c").await;
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "c").await.unwrap(),
+            Some(200_002),
+            "a recreated project never inherits a departed tenant's uid"
+        );
+        // Range exhaustion is an error, never a collision or a reuse.
+        insert_app(&pool, "d", "d").await;
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "d").await.unwrap(),
+            Some(200_003)
+        );
+        insert_app(&pool, "e", "e").await;
+        assert!(ensure_app_uid(&pool, Some(200_000), 4, "e").await.is_err());
+        // Disabled range and ghost apps allocate nothing.
+        assert_eq!(ensure_app_uid(&pool, None, 4, "b").await.unwrap(), None);
+        assert_eq!(
+            ensure_app_uid(&pool, Some(200_000), 4, "ghost")
+                .await
+                .unwrap(),
+            None
         );
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
