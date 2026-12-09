@@ -30,6 +30,8 @@ package edge
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"net/http"
 	"strings"
 )
@@ -256,3 +258,69 @@ func injectCookieShim(html []byte, prefix string) []byte {
 // otherwise so the mapping the server applies and the one the page sees
 // cannot drift apart.
 const shimTemplate = `!function(){var P="__Host-o.",H="__Host-",SID="__Host-outer_sid",ACC="__Host-outer-access",AGE="__Host-outer-age";function plat(n){return n===SID||n===ACC||n===AGE}function pubOf(n){if(plat(n))return null;if(n.indexOf(P)===0)return n.slice(P.length);if(n.indexOf(H)===0)return n;return null}function storedOf(n){n=String(n);return n.indexOf(H)===0?n:P+n}function storedName(n){n=String(n);if(plat(n))return null;return storedOf(n)}function splitPair(p){var i=p.indexOf("=");return i<0?[p,""]:[p.slice(0,i),p.slice(i+1)]}try{var d=Object.getOwnPropertyDescriptor(Document.prototype,"cookie");if(d&&typeof d.get=="function"&&typeof d.set=="function"){Object.defineProperty(Document.prototype,"cookie",{configurable:true,enumerable:d.enumerable,get:function(){var raw="";try{raw=d.get.call(this)}catch(e){return ""}if(!raw)return raw;var out=[];var parts=raw.split(";");for(var i=0;i<parts.length;i++){var kv=splitPair(parts[i]);var nm=kv[0].trim();if(!nm)continue;var pub_=pubOf(nm);if(pub_===null)continue;out.push(pub_+"="+kv[1])}return out.join("; ")},set:function(v){v=String(v);var parts=v.split(";");var head=parts.shift();var kv=splitPair(head);var nm=kv[0].trim();if(!nm)return;var rest="";for(var i=0;i<parts.length;i++){if(/^\s*domain\s*=/i.test(parts[i]))continue;rest+=";"+parts[i]}try{d.set.call(this,storedOf(nm)+"="+kv[1]+"; Path=/; Secure"+rest)}catch(e){}}});}}catch(e){}try{var cs=window.cookieStore;if(cs&&typeof cs.get=="function"&&typeof cs.set=="function"&&typeof cs.delete=="function"&&typeof cs.getAll=="function"){var _get=cs.get.bind(cs),_getAll=cs.getAll.bind(cs),_set=cs.set.bind(cs),_del=cs.delete.bind(cs);function mapItem(c){if(!c||typeof c.name!="string")return null;var m=pubOf(c.name);if(m===null)return null;var o={};for(var k in c)o[k]=c[k];o.name=m;return o}function mapList(l){var out=[];for(var i=0;i<l.length;i++){var m=mapItem(l[i]);if(m!==null)out.push(m)}return out}cs.get=function(n){if(n==null)return _get().then(mapList);var s=storedName(n);if(s===null)return Promise.resolve(null);return _get(s).then(function(c){return mapItem(c)})};cs.getAll=function(n){if(n==null)return _getAll().then(mapList);if(typeof n==="string"){var s=storedName(n);if(s===null)return Promise.resolve([]);return _getAll(s).then(mapList)}return _getAll(n).then(mapList)};cs.set=function(a,b){if(typeof a==="string"){var s=storedName(a);if(s===null)return Promise.resolve();return _set({name:s,value:b,path:"/",secure:true})}var o={};for(var k in a)o[k]=a[k];var s2=storedName(o.name);if(s2===null)return Promise.resolve();o.name=s2;delete o.domain;o.path="/";o.secure=true;return _set(o,b)};cs.delete=function(a){if(typeof a==="string"){var s=storedName(a);if(s===null)return Promise.resolve();return _del({name:s,path:"/"})}var o={};for(var k in a)o[k]=a[k];var s2=storedName(o.name);if(s2===null)return Promise.resolve();o.name=s2;o.path="/";return _del(o)};}}catch(e){}}();`
+
+// shimCSPHash allowlists exactly the injected shim script: the base64
+// SHA-256 of the substituted script bytes, so the hash and the served
+// script cannot drift apart. Ported from Outer's shim_csp_hash.
+func shimCSPHash(prefix string) string {
+	sum := sha256.Sum256([]byte(cookieShimJS(prefix)))
+	return "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// appendShimCSPHash appends the shim's hash to the effective script
+// directive of every enforced content-security-policy on a shim-injected
+// response: the first of `script-src-elem`, `script-src`, `default-src`
+// wins. Policies without any of them already allow inline scripts and stay
+// untouched, and nothing else is weakened. Report-only policies never
+// block, so they are left alone. Ported from Outer's
+// append_shim_csp_hash.
+func appendShimCSPHash(h http.Header, hash string) {
+	policies := h.Values("Content-Security-Policy")
+	if len(policies) == 0 {
+		return
+	}
+	h.Del("Content-Security-Policy")
+	for _, policy := range policies {
+		h.Add("Content-Security-Policy", appendHashToPolicy(policy, hash))
+	}
+}
+
+// appendHashToPolicy appends `'sha256-…'` to the effective script
+// directive of one CSP policy string (see appendShimCSPHash); unchanged
+// when no script or default directive is present.
+func appendHashToPolicy(policy, hash string) string {
+	elem, src, def := -1, -1, -1
+	dirs := strings.Split(policy, ";")
+	for i, d := range dirs {
+		name := ""
+		if f := strings.Fields(d); len(f) > 0 {
+			name = f[0]
+		}
+		switch strings.ToLower(name) {
+		case "script-src-elem":
+			if elem < 0 {
+				elem = i
+			}
+		case "script-src":
+			if src < 0 {
+				src = i
+			}
+		case "default-src":
+			if def < 0 {
+				def = i
+			}
+		}
+	}
+	active := elem
+	if active < 0 {
+		active = src
+	}
+	if active < 0 {
+		active = def
+	}
+	if active < 0 {
+		return policy
+	}
+	dirs[active] = strings.TrimRight(dirs[active], " \t\r\n") + " '" + hash + "'"
+	return strings.Join(dirs, "; ")
+}

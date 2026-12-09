@@ -161,9 +161,10 @@ type Route struct {
 	Isolate bool `json:"isolate,omitempty"`
 	// LookTokens are one-time access tokens (stack spec §4.5) that admit a
 	// single request past a non-active state page: the bearer presents the
-	// raw token as `?noite_look=`, the edge hashes it and admits the one
-	// request whose hash matches an unexpired, unconsumed entry. The table
-	// carries hashes, never raw tokens.
+	// raw token as the `X-Noite-Look` header (preferred) or as
+	// `?noite_look=`, the edge hashes it and admits the one request whose
+	// hash matches an unexpired, unconsumed entry. The table carries
+	// hashes, never raw tokens.
 	LookTokens []LookToken `json:"look_tokens,omitempty"`
 }
 

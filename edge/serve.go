@@ -22,16 +22,53 @@ func monthlyAllowed(route Route, c *Counter) bool {
 	return c.MonthTotal(route.AppZone, route.MonthWindow) < route.MonthlyCap
 }
 
-// cookieWriter rewrites Set-Cookie into host-locked names and injects the
-// cookie shim into HTML pages. Non-HTML responses stream through: only the
-// headers are rewritten at WriteHeader time.
+// cookieWriter rewrites Set-Cookie into host-locked names, enforces the
+// route's noindex over whatever the app sent, and injects the cookie shim
+// into plain HTML pages. Compressed responses (any Content-Encoding)
+// stream through untouched — injecting bytes into gzip/br bodies corrupts
+// them — so only their headers are rewritten at WriteHeader time.
 type cookieWriter struct {
 	http.ResponseWriter
 	prefix   string
+	noindex  bool
 	status   int
 	sawWrite bool
 	buffer   bool
 	body     bytes.Buffer
+}
+
+// noindexWriter enforces the route's noindex on a non-isolated route,
+// where nothing else about the response may change: it sets X-Robots-Tag
+// after the upstream headers land and streams the body through.
+type noindexWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *noindexWriter) WriteHeader(status int) {
+	if w.wrote {
+		return
+	}
+	w.wrote = true
+	w.ResponseWriter.Header().Set("X-Robots-Tag", noindexValue)
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *noindexWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// Flush forwards the flush to the underlying writer.
+func (w *noindexWriter) Flush() {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // wrapCookies answers whether the writer must buffer: an HTML content type.
@@ -49,8 +86,18 @@ func (w *cookieWriter) WriteHeader(status int) {
 	}
 	w.sawWrite = true
 	w.status = status
-	rewriteSetCookieHeaders(w.ResponseWriter.Header(), w.prefix)
-	w.buffer = wrapCookies(w.ResponseWriter.Header())
+	h := w.ResponseWriter.Header()
+	rewriteSetCookieHeaders(h, w.prefix)
+	// Any Content-Encoding means the body is opaque bytes: buffering it
+	// for the shim would corrupt the page, so it streams through with
+	// only the header rewrites above.
+	w.buffer = wrapCookies(h) && h.Get("Content-Encoding") == ""
+	if w.buffer {
+		appendShimCSPHash(h, shimCSPHash(w.prefix))
+	}
+	if w.noindex {
+		h.Set("X-Robots-Tag", noindexValue)
+	}
 	if !w.buffer {
 		w.ResponseWriter.WriteHeader(status)
 	}

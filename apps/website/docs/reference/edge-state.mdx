@@ -41,7 +41,10 @@ Per-project `indexPolicy` (`index` or `noindex`, default `index`), set
 through [Limits](/reference/limits) (`PUT .../limits`,
 `PATCH .../settings`). `noindex` answers `X-Robots-Tag: noindex` on every
 response and serves a denying `/robots.txt` that overrides the app's own.
-
+The header is enforced after the upstream headers land, so an app
+`X-Robots-Tag: index, follow` never wins — on shared-domain and
+custom-domain routes alike, and the `/robots.txt` override holds for
+custom domains too.
 ## Monthly caps
 
 Per-project `monthlyCap` (requests per calendar month, `null` = none), set
@@ -60,8 +63,13 @@ host-locks app cookies: on the way out an app cookie `foo` travels as
 way in only the route's own prefixed cookies plus `__Host-` cookies are
 admitted — the platform `__Host-noite_session` stays reserved in both
 directions. The edge also injects the `document.cookie` shim so apps keep
-reading plain names. Custom domains are byte-identical: isolation never
-applies to them.
+reading plain names, and appends the shim's `sha256-…` hash to the
+effective script directive of any enforced `Content-Security-Policy` so
+the injection never trips the page's own policy (responses without a CSP
+gain none). Compressed pages (any `Content-Encoding`) stream through
+untouched — the shim is never injected into gzip/br bytes — with only
+their `Set-Cookie` headers rewritten. Custom domains are byte-identical:
+isolation never applies to them.
 
 ## External ingress
 
@@ -77,8 +85,13 @@ co-located product reaches tenants through the loopback listener. (With
 A held project can still be shown to one visitor: `POST
 /v2/projects/{id}/look-tokens` (`project:read`, optional `{"ttlSecs":
 30}`, at most 60) mints a single-use bearer that admits one request past
-the state page as `?noite_look=<token>`. The token travels once, in the
-mint response; the database holds only its SHA-256 hash. Consumption is
-first-presentation-wins at the edge, reported through the counts pull so
-the next push drops the hash (durable single use), and expiry bounds the
-row either way.
+the state page — preferably as the `X-Noite-Look` header, or as
+`?noite_look=<token>` in the query. The token travels once, in the mint
+response; the database holds only its SHA-256 hash. The edge strips both
+the header and the query param before proxying, so the app never sees the
+token, and admitted responses carry `Referrer-Policy: no-referrer`.
+Consumption is first-presentation-wins at the edge, reported through the
+counts pull so the next push drops the hash (durable single use), and
+expiry bounds the row either way. The consumed marks live in edge memory:
+an edge restart inside the ≤ 60 s TTL window forgets them, so one replay
+past the restart is possible, still bounded by the expiry.

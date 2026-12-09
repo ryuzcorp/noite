@@ -6,3 +6,10 @@
 - External ingress (`NOITE_INGRESS=external`, stack spec §4.1): the edge serves the loopback bind only, no `cloudflared` is supervised, and no public site is rendered — platform API hosts stay off the public internet while the co-located product reaches the edge on loopback.
 - One-time look tokens (`POST /v2/projects/{project_id}/look-tokens`, `project:read`): a single-use bearer (TTL ≤ 60 s) admitting one request past a non-active state page as `?noite_look=<token>`. The mint returns the raw token once; the database holds only its SHA-256 hash. First-presentation-wins at the edge, expiry-bounded either way.
 - Cloudflare cache purge on state change (`NOITE_CF_API_TOKEN` + `NOITE_CF_ZONE_ID`): a state flip purges the project's hosts by hostname so caches stop serving the stale variant. Best-effort — a failure warns in the runner log and never fails the write.
+
+### Fixed
+
+- Compressed HTML (any `Content-Encoding`) streams through the edge untouched: the cookie shim is never injected into gzip/br bytes (only `Set-Cookie` headers are rewritten there).
+- `noindex` wins over the app's own `X-Robots-Tag` on every proxied response — enforced after the upstream headers land, on shared-domain and custom-domain routes alike — and state pages always send `X-Robots-Tag: noindex`. The denying `/robots.txt` override holds for custom domains too.
+- The cookie shim's `sha256-…` hash is appended to the effective script directive (`script-src-elem` → `script-src` → `default-src`) of every enforced `Content-Security-Policy` on shim-injected responses (ported from Outer); responses without a CSP gain none.
+- Look tokens also travel as the `X-Noite-Look` header (preferred over `?noite_look=`); the edge strips both before proxying, and admitted responses carry `Referrer-Policy: no-referrer`. Consumed marks live in edge memory, so an edge restart inside the ≤ 60 s TTL window can admit one replay, still bounded by the expiry.

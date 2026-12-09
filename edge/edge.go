@@ -535,6 +535,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		if nonActive(route.State) {
 			status, body := statePage(route.State)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("X-Robots-Tag", noindexValue)
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(body))
 			return nil
@@ -546,15 +547,27 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// state page. "sleeping" is not a page — it wakes on request below.
 	// A one-time look token admits its single request past the page; a
 	// replay, or any other request, still gets the page.
-	if nonActive(route.State) && !shared.admitLookToken(route, r, time.Now().Unix()) {
-		status, body := statePage(route.State)
-		if route.State == StateHeld {
-			w.Header().Set("Retry-After", "30")
+	lookAdmitted := false
+	if nonActive(route.State) {
+		if !shared.admitLookToken(route, r, time.Now().Unix()) {
+			status, body := statePage(route.State)
+			if route.State == StateHeld {
+				w.Header().Set("Retry-After", "30")
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("X-Robots-Tag", noindexValue)
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return nil
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-		return nil
+		lookAdmitted = true
+	}
+	// A look credential never reaches the app: both the header and the
+	// query param are stripped before proxying. An admitted response
+	// tells the browser to send no referrer.
+	stripLookCredential(r)
+	if lookAdmitted {
+		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 	// Noindex overrides the app's own robots.txt, not just its headers.
 	if route.NoIndex && r.URL.Path == "/robots.txt" {
@@ -602,9 +615,9 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			}
 		}
 	}
-	if route.NoIndex {
-		w.Header().Set("X-Robots-Tag", noindexValue)
-	}
+	// Noindex is enforced after the upstream headers land, in the
+	// response writer, so the app can never override it — on isolated
+	// and non-isolated (custom-domain) routes alike.
 	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
 	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
 	if mode.Wake() {
@@ -617,10 +630,14 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		caddyhttp.SetVar(r.Context(), VarHold, "1")
 	}
 	if route.Isolate {
-		cw := &cookieWriter{ResponseWriter: w, prefix: cookiePrefix}
+		cw := &cookieWriter{ResponseWriter: w, prefix: cookiePrefix, noindex: route.NoIndex}
 		err := next.ServeHTTP(cw, r)
 		cw.finish()
 		return err
+	}
+	if route.NoIndex {
+		nw := &noindexWriter{ResponseWriter: w}
+		return next.ServeHTTP(nw, r)
 	}
 	return next.ServeHTTP(w, r)
 }

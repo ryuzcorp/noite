@@ -2,11 +2,14 @@
 //
 // A held project can still be shown to one visitor: the runner mints a
 // token (at most 60 s, single use, project-scoped) and the edge admits the
-// single request presenting it as `?noite_look=<raw>` past the state page.
-// The table carries only SHA-256 hashes; the raw token lives in the mint
-// response alone. Consumption is an in-memory first-presentation-wins mark,
+// single request presenting it past the state page — preferably as the
+// `X-Noite-Look` header, or as `?noite_look=<raw>` in the query. The table
+// carries only SHA-256 hashes; the raw token lives in the mint response
+// alone. Consumption is an in-memory first-presentation-wins mark,
 // reported to the runner through `/edge/counts` so the next push drops the
-// hash from the table (durable single use).
+// hash from the table (durable single use). The mark lives in edge memory:
+// an edge restart inside the ≤ 60 s TTL window forgets consumed marks, so
+// one replay past the restart is possible, still bounded by the expiry.
 package edge
 
 import (
@@ -17,6 +20,8 @@ import (
 )
 
 const (
+	// lookHeader is the preferred carrier of the raw one-time token.
+	lookHeader = "X-Noite-Look"
 	// lookQuery is the query parameter carrying the raw one-time token.
 	lookQuery = "noite_look"
 	// maxLookTokens bounds one route's table: mints are short-lived, so
@@ -50,7 +55,10 @@ func (s *sharedState) admitLookToken(route Route, r *http.Request, now int64) bo
 	if len(route.LookTokens) == 0 {
 		return false
 	}
-	raw := r.URL.Query().Get(lookQuery)
+	raw := r.Header.Get(lookHeader)
+	if raw == "" {
+		raw = r.URL.Query().Get(lookQuery)
+	}
 	if raw == "" {
 		return false
 	}
@@ -112,5 +120,16 @@ func (s *sharedState) pruneConsumedLocked(t *Table, now int64) {
 		if _, ok := live[h]; !ok || exp <= now {
 			delete(s.consumed, h)
 		}
+	}
+}
+
+// stripLookCredential removes the look credential from a request about to
+// be proxied: the header is always dropped, and the query param is cut
+// while every other param survives. The app never sees the token.
+func stripLookCredential(r *http.Request) {
+	r.Header.Del(lookHeader)
+	if q := r.URL.Query(); q.Has(lookQuery) {
+		q.Del(lookQuery)
+		r.URL.RawQuery = q.Encode()
 	}
 }
