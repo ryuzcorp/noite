@@ -852,6 +852,119 @@ pub async fn create_project(
     .await
 }
 
+/// Bounded in-process serialization for one idempotency key's create.
+///
+/// The runner owns the SQLite volume and the projects' store prefixes for
+/// this deployment, so it is the only process that creates a project: an
+/// in-process lock covers every create, and stripe collisions only serialize
+/// two unrelated keys briefly. The database's unique keys remain the backstop
+/// if a future layout ever allows a second writer. This is deliberately not
+/// the WAL slug lock: that one is held inside `service::apps::create` and by
+/// purge/delete, so reusing it here would deadlock nested create/delete.
+const CREATE_KEY_SHARDS: usize = 64;
+
+fn create_key_locks() -> &'static [tokio::sync::Mutex<()>] {
+    static LOCKS: std::sync::LazyLock<[tokio::sync::Mutex<()>; CREATE_KEY_SHARDS]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
+    &*LOCKS
+}
+
+/// Hold one key's stripe across the entire owned create: receipt and pending
+/// reads, app creation, finalization, and compensation. A same-key retry waits
+/// here instead of racing the first attempt's writes, and the receipt then
+/// decides replay versus 409.
+async fn lock_create_key(idem_key: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    idem_key.hash(&mut hasher);
+    let locks = create_key_locks();
+    let shard = (hasher.finish() as usize) % locks.len();
+    locks[shard].lock().await
+}
+
+/// Test rendezvous for the create pipeline: every hook is keyed by the
+/// idempotency key so unrelated creates in other tests never see it.
+#[cfg(test)]
+mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+    use tokio::sync::Notify;
+
+    fn slots() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
+        static SLOTS: LazyLock<Mutex<HashMap<String, Arc<Notify>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &SLOTS
+    }
+
+    /// Fired once when an owned create attempt for `key` starts, before it
+    /// takes the key lock, so a test can tell a blocked retry exists.
+    pub(crate) fn attempt_started(key: &str) -> Arc<Notify> {
+        slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(format!("start:{key}"))
+            .or_default()
+            .clone()
+    }
+
+    #[derive(Default)]
+    pub(crate) struct FinalizeGate {
+        pub(crate) reached: Notify,
+        pub(crate) release: Notify,
+    }
+
+    fn gates() -> &'static Mutex<HashMap<String, Arc<FinalizeGate>>> {
+        static GATES: LazyLock<Mutex<HashMap<String, Arc<FinalizeGate>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &GATES
+    }
+
+    /// Install the one-shot rendezvous `finalize_create` takes for `key`
+    /// before applying labels: the first finalizer signals `reached` and
+    /// waits for `release`.
+    pub(crate) fn install_finalize_gate(key: &str) -> Arc<FinalizeGate> {
+        let gate = Arc::new(FinalizeGate::default());
+        gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_string(), gate.clone());
+        gate
+    }
+
+    /// Take (and thereby consume) the gate one key installed, if any.
+    pub(crate) fn take_finalize_gate(key: &str) -> Option<Arc<FinalizeGate>> {
+        gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
+
+    fn start_gates() -> &'static Mutex<HashMap<String, Arc<FinalizeGate>>> {
+        static GATES: LazyLock<Mutex<HashMap<String, Arc<FinalizeGate>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &GATES
+    }
+
+    /// Like [`install_finalize_gate`], but taken right after the key lock is
+    /// held and before any receipt/pending read: tests can prove a competing
+    /// request waits on the serialized create instead of racing its writes.
+    pub(crate) fn install_start_gate(key: &str) -> Arc<FinalizeGate> {
+        let gate = Arc::new(FinalizeGate::default());
+        start_gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_string(), gate.clone());
+        gate
+    }
+
+    pub(crate) fn take_start_gate(key: &str) -> Option<Arc<FinalizeGate>> {
+        start_gates()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
+}
+
 /// What one in-flight create identity means for this call.
 enum PendingOutcome {
     /// No live identity under this key: proceed with a fresh create.
@@ -881,7 +994,9 @@ async fn resolve_pending(
     };
     match project_lookup(pool, &project_id).await {
         Err(ApiError::NotFound(_)) => {
-            crate::db::clear_create_pending(pool, idem_key)
+            // Only this (key, project) identity is stale; a newer create may
+            // already own the key, so never delete by key alone.
+            crate::db::delete_create_pending(pool, idem_key, &project_id)
                 .await
                 .map_err(internal)?;
             Ok(PendingOutcome::Absent)
@@ -925,6 +1040,17 @@ async fn create_project_inner(
     limits: Option<&PutLimitsBody>,
     initial_state: Option<&str>,
 ) -> Result<(Project, bool), ApiError> {
+    #[cfg(test)]
+    test_hooks::attempt_started(idem_key).notify_one();
+    // One key's whole create runs alone: a same-key retry waits here rather
+    // than racing this attempt's receipt/pending/finalization, so it always
+    // observes either the finished receipt or this attempt's pending row.
+    let _key_guard = lock_create_key(idem_key).await;
+    #[cfg(test)]
+    if let Some(gate) = test_hooks::take_start_gate(idem_key) {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
     // A retry returns the first call's project before touching anything; a
     // pending identity surviving beside a receipt is stale cleanup.
     match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
@@ -1053,10 +1179,22 @@ async fn finalize_create(
     body_hash: &str,
     created: bool,
 ) -> Result<(Project, bool), ApiError> {
+    #[cfg(test)]
+    if let Some(gate) = test_hooks::take_finalize_gate(idem_key) {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
     if let Err(e) = project_labels::replace_labels(&state.pool, app_id, labels).await {
-        return Err(
-            discard_incomplete_create(state, access, app_id, "labels", &e.to_string()).await,
-        );
+        return compensate_failed_finalize(
+            state,
+            access,
+            app_id,
+            idem_key,
+            body_hash,
+            "labels",
+            &e.to_string(),
+        )
+        .await;
     }
     // Apply the initial policy through the same services as the separate
     // mutations (its values were validated before the app row existed). A
@@ -1078,14 +1216,16 @@ async fn finalize_create(
         )
         .await;
         if let Err(e) = applied {
-            return Err(discard_incomplete_create(
+            return compensate_failed_finalize(
                 state,
                 access,
                 app_id,
+                idem_key,
+                body_hash,
                 "initial limits",
                 &e.to_string(),
             )
-            .await);
+            .await;
         }
     }
     if let Some(next) = initial_state {
@@ -1098,14 +1238,16 @@ async fn finalize_create(
         )
         .await;
         if let Err(e) = applied {
-            return Err(discard_incomplete_create(
+            return compensate_failed_finalize(
                 state,
                 access,
                 app_id,
+                idem_key,
+                body_hash,
                 "initial state",
                 &e.to_string(),
             )
-            .await);
+            .await;
         }
     }
     let mut created = created;
@@ -1141,7 +1283,11 @@ async fn finalize_create(
                 return Ok((*project, false));
             }
             ReceiptOutcome::Mismatch(first_id) => {
-                return Err(refuse_mismatch(state, access, &first_id).await)
+                // The key belongs to another request: this attempt's app is
+                // the duplicate, so drop it and its identity before 409.
+                let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+                let _ = crate::service::apps::delete(state, app_id).await;
+                return Err(refuse_mismatch(state, access, &first_id).await);
             }
             ReceiptOutcome::Absent => {
                 // The conflicting receipt vanished (its project was deleted)
@@ -1173,36 +1319,63 @@ async fn finalize_create(
     Ok((project, created))
 }
 
-/// The compensating step when a create fails after the app row landed:
-/// remove that row (its labels, limits, state, and retention ride it) so a
-/// retry creates a clean project instead of leaving a provisioned one with
-/// half its policy. Best-effort like the pre-policy labels path: a failed
-/// delete only warns, and the caller's retry reports the taken slug.
-async fn discard_incomplete_create(
+/// Compensate a finalize step that failed after the app row landed. A
+/// receipt that already names this app means another finalizer completed it:
+/// answer that project and delete nothing. A receipt naming another project
+/// makes this app the duplicate, so it goes. Only a key with no receipt gets
+/// its failed app and pending identity removed.
+#[allow(clippy::too_many_arguments)]
+async fn compensate_failed_finalize(
     state: &AppState,
     access: &Access,
     app_id: &str,
+    idem_key: &str,
+    body_hash: &str,
     what: &str,
     detail: &str,
-) -> ApiError {
+) -> Result<(Project, bool), ApiError> {
     tracing::warn!(
         app_id = %app_id,
         step = %what,
         error = %detail,
-        "create step failed; removing the just-created project"
+        "create step failed; reconciling the just-created project"
     );
-    let _ = crate::service::apps::delete(state, app_id).await;
-    audit_service_step(
-        &state.pool,
-        access,
-        "project.create",
-        Some(app_id),
-        "failed",
-    )
-    .await;
-    ApiError::internal(format!(
-        "project created but its {what} failed; retry the create"
-    ))
+    match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
+        ReceiptOutcome::Replay(project) if project.id == app_id => {
+            // A live receipt names this project: it is finished, not failed.
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            audit_service_step(&state.pool, access, "project.create", Some(app_id), "ok").await;
+            Ok((*project, false))
+        }
+        ReceiptOutcome::Replay(project) => {
+            // The key belongs to another project: this app is the duplicate.
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            let _ = crate::service::apps::delete(state, app_id).await;
+            let id = project.id.clone();
+            audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
+            Ok((*project, false))
+        }
+        ReceiptOutcome::Mismatch(first_id) => {
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            let _ = crate::service::apps::delete(state, app_id).await;
+            Err(refuse_mismatch(state, access, &first_id).await)
+        }
+        ReceiptOutcome::Absent => {
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+            let _ = crate::service::apps::delete(state, app_id).await;
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.create",
+                Some(app_id),
+                "failed",
+            )
+            .await;
+            Err(ApiError::internal(format!(
+                "project created but its {what} failed; retry the create"
+            )))
+        }
+    }
 }
 
 /// MCP/HTTP shared mutation: merge a label patch onto a project.
@@ -4718,6 +4891,396 @@ mod tests {
             .await
             .expect("app count");
         assert_eq!(apps.0, 1, "one live project");
+        harness.finish().await;
+    }
+
+    /// Fire one `/v2/projects` POST on the real router in its own task, so a
+    /// test can race two requests or drop one mid-flight.
+    fn post_project(
+        harness: &Harness,
+        bearer: String,
+        body: serde_json::Value,
+    ) -> tokio::task::JoinHandle<(StatusCode, serde_json::Value)> {
+        use tower::ServiceExt as _;
+        let router = harness.router.clone();
+        tokio::spawn(async move {
+            let res = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v2/projects")
+                        .header(
+                            axum::http::header::AUTHORIZATION,
+                            format!("Bearer {bearer}"),
+                        )
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("router call");
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        })
+    }
+
+    async fn count_where(pool: &sqlx::SqlitePool, sql: &'static str, value: &str) -> i64 {
+        let (n,): (i64,) = sqlx::query_as(sql)
+            .bind(value)
+            .fetch_one(pool)
+            .await
+            .expect("count query");
+        n
+    }
+
+    /// A same-key retry that arrives while the first finalizer is paused must
+    /// wait on the key, not run a second finalize: one receipt, one project.
+    #[tokio::test]
+    async fn same_key_retry_waits_for_the_paused_finalizer() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let key = "pause-key-1";
+        let body = serde_json::json!({
+            "slug": "policy-paused",
+            "name": "Policy Paused",
+            "labels": {"outer.owner": "user-pause"},
+            "limits": {"clientRpm": 55},
+            "state": "held",
+            "idempotencyKey": key,
+        });
+        let attempts = test_hooks::attempt_started(key);
+        let gate = test_hooks::install_finalize_gate(key);
+        let first = post_project(&harness, bearer.clone(), body.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("first attempt started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("first finalizer paused");
+        // The retry starts only now, while the first finalizer holds the key.
+        let retry = post_project(&harness, bearer.clone(), body);
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("retry attempt started");
+        // The retry is still blocked on the key: it cannot finish (or write a
+        // receipt) while the first finalizer is paused. Without serialization
+        // it would finish here and write the receipt first.
+        let mut retry = retry;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut retry)
+                .await
+                .is_err(),
+            "the retry finalized while the first finalizer was paused"
+        );
+        // The retry is blocked before any receipt exists; the first attempt's
+        // row and in-flight identity are the only writes so far.
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?",
+                key
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_pending WHERE idem_key = ?",
+                key
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM app WHERE slug = ?",
+                "policy-paused"
+            )
+            .await,
+            1
+        );
+        gate.release.notify_one();
+        let (first_status, created) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), first)
+                .await
+                .expect("first finished")
+                .expect("first task");
+        let (retry_status, replayed) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), retry)
+                .await
+                .expect("retry finished")
+                .expect("retry task");
+        assert_eq!(first_status, StatusCode::CREATED, "{created}");
+        assert_eq!(retry_status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed["slug"], "policy-paused", "{replayed}");
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?",
+                key
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_pending WHERE idem_key = ?",
+                key
+            )
+            .await,
+            0
+        );
+        harness.finish().await;
+    }
+
+    /// One key, two different bodies: the loser reaches exactly one receipt,
+    /// gets the 409 code (never a 500), and leaves no app or pending row.
+    #[tokio::test]
+    async fn same_key_different_slug_reaches_one_receipt_and_a_409() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+            ],
+        )
+        .await;
+        let key = "split-key-1";
+        let first_body = serde_json::json!({
+            "slug": "policy-key-a",
+            "name": "Key A",
+            "limits": {"clientRpm": 11},
+            "idempotencyKey": key,
+        });
+        let second_body = serde_json::json!({
+            "slug": "policy-key-b",
+            "name": "Key B",
+            "limits": {"clientRpm": 12},
+            "idempotencyKey": key,
+        });
+        let attempts = test_hooks::attempt_started(key);
+        let gate = test_hooks::install_start_gate(key);
+        let first = post_project(&harness, bearer.clone(), first_body);
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("first attempt started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("first create paused holding the key");
+        let second = post_project(&harness, bearer.clone(), second_body);
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("second attempt started");
+        // The competing body is blocked on the key, not racing this create's
+        // receipt/pending writes (which would be the 500/pending-PK race).
+        let mut second = second;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut second)
+                .await
+                .is_err(),
+            "the competing body ran while the first create held the key"
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?",
+                key
+            )
+            .await,
+            0
+        );
+        gate.release.notify_one();
+        let (first_status, first) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("first finished")
+            .expect("first task");
+        let (second_status, second) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), second)
+                .await
+                .expect("second finished")
+                .expect("second task");
+        assert_eq!(first_status, StatusCode::CREATED, "{first}");
+        assert_eq!(second_status, StatusCode::CONFLICT, "{second}");
+        assert_eq!(
+            second.get("code").and_then(|v| v.as_str()),
+            Some("idempotency_key_mismatch"),
+            "{second}"
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?",
+                key
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_pending WHERE idem_key = ?",
+                key
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM app WHERE slug = ?",
+                "policy-key-a"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM app WHERE slug = ?",
+                "policy-key-b"
+            )
+            .await,
+            0,
+            "the losing body never leaves an app behind"
+        );
+        harness.finish().await;
+    }
+
+    /// A finalize failure must never delete a project that a live receipt
+    /// already names, and a stale pending cleanup is exact per project.
+    #[tokio::test]
+    async fn failed_finalize_spares_a_project_a_live_receipt_names() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let access = authority::authenticate(pool, &bearer)
+            .await
+            .expect("authenticate")
+            .expect("live grant");
+        let key = "heal-key-1";
+        let labels: BTreeMap<String, String> =
+            [("outer.owner".to_string(), "user-heal".to_string())].into();
+        let policy = normalize_initial_policy(None, Some(&PutLimitsBody::default()));
+        let body_hash = create_body_hash("policy-heal", "Policy Heal", &labels, &policy);
+        let app = db::create_app_with_pending(
+            pool,
+            &harness.state.config,
+            db::NewApp {
+                name: "Policy Heal",
+                slug: "policy-heal",
+                user_id: "local",
+                subdomain: "policy-heal.localhost",
+                listen: 30400,
+                internal: 30401,
+            },
+            Some(&db::NewCreatePending {
+                idem_key: key,
+                principal_id: &access.principal_id,
+                body_hash: &body_hash,
+            }),
+        )
+        .await
+        .expect("seed pending app");
+        // A concurrent finalizer completed this key first.
+        sqlx::query(
+            "INSERT INTO project_create_idempotency              (idem_key, project_id, principal_id, body_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(key)
+        .bind(&app.id)
+        .bind(&access.principal_id)
+        .bind(&body_hash)
+        .bind(crate::models::now_iso())
+        .execute(pool)
+        .await
+        .expect("seed receipt");
+        let (project, created) = compensate_failed_finalize(
+            &harness.state,
+            &access,
+            &app.id,
+            key,
+            &body_hash,
+            "initial state",
+            "injected failure",
+        )
+        .await
+        .expect("a live receipt answers instead of deleting");
+        assert_eq!(project.id, app.id);
+        assert!(!created, "not this call's create");
+        assert!(
+            db::get_app(pool, &app.id)
+                .await
+                .expect("app lookup")
+                .is_some(),
+            "the receipt-named project survives the failed finalize"
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_pending WHERE idem_key = ?",
+                key
+            )
+            .await,
+            0
+        );
+        // A newer create may own the same key for another project; a stale
+        // cleanup for the old project must leave that row alone.
+        let other = db::create_app_with_pending(
+            pool,
+            &harness.state.config,
+            db::NewApp {
+                name: "Policy Heal Other",
+                slug: "policy-heal-other",
+                user_id: "local",
+                subdomain: "policy-heal-other.localhost",
+                listen: 30402,
+                internal: 30403,
+            },
+            Some(&db::NewCreatePending {
+                idem_key: key,
+                principal_id: &access.principal_id,
+                body_hash: &body_hash,
+            }),
+        )
+        .await
+        .expect("newer pending identity");
+        db::delete_create_pending(pool, key, &app.id)
+            .await
+            .expect("stale cleanup");
+        let (survivor,): (String,) =
+            sqlx::query_as("SELECT project_id FROM project_create_pending WHERE idem_key = ?")
+                .bind(key)
+                .fetch_one(pool)
+                .await
+                .expect("newer identity survives");
+        assert_eq!(survivor, other.id);
         harness.finish().await;
     }
 

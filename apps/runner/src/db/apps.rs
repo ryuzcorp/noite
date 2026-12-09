@@ -703,17 +703,6 @@ pub async fn delete_create_pending(
     Ok(())
 }
 
-/// Drop the in-flight identity one key names, whatever project it names.
-/// Only for a row whose project no longer exists (a broken reference the FK
-/// cannot explain, or a delete that landed between the two reads).
-pub async fn clear_create_pending(pool: &SqlitePool, idem_key: &str) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM project_create_pending WHERE idem_key = ?")
-        .bind(idem_key)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 /// Owner start/stop. Either way the app is no longer asleep, and a start
 /// resets the idle clock so a manually started app gets a full window before
 /// the sleep sweep may park it again (SPEC, Scale to zero).
