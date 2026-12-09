@@ -24,6 +24,7 @@ mod errors;
 mod events;
 mod ingest_keys;
 mod instance_setting;
+pub mod labels;
 mod metrics;
 mod void_cohost;
 
@@ -150,16 +151,20 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
         .execute(&pool)
         .await?;
     // One idempotent file (embedded at compile time) is the whole schema.
-    // Pre-0.3 releases are refused before any mutating statement: 0.3.0 is
-    // a clean break with no upgrade path, so there are no migration steps.
-    let mut tx = pool.begin().await?;
+    // Pre-0.3 releases are refused before any mutating statement; 0.3.0 is
+    // a clean break with no upgrade path, and every stamp from 300 on runs
+    // its ordered forward step first (see `migrate.rs`). The apply takes an
+    // acquired connection with no open transaction — never `pool.begin()` —
+    // so the steps can manage their own transactions and pragma state; the
+    // schema apply itself is idempotent (`CREATE ... IF NOT EXISTS`) and
+    // the stamp lands last, so a crash re-runs whatever did not finish.
+    let mut conn = pool.acquire().await?;
     schema_version::apply(
-        &mut tx,
+        &mut conn,
         include_str!("../../schema.sql"),
         schema_version::SCHEMA_VERSION,
     )
     .await?;
-    tx.commit().await?;
     Ok(pool)
 }
 

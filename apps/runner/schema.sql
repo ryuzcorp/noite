@@ -288,6 +288,31 @@ CREATE TABLE IF NOT EXISTS app_purge (
 
 CREATE INDEX IF NOT EXISTS idx_app_purge_slug ON app_purge(slug);
 
+-- Project labels (stack spec §4.3): the external-owner map Noite never
+-- interprets (`outer.owner`, `outer.app`). One row per entry; the app row's
+-- DELETE cascades, so a deleted project's labels go with it. Key/value
+-- shapes are enforced by the writers, not CHECKs, so a widened vocabulary
+-- never needs a table rebuild: key `[a-z0-9.-]{1,64}`, value ≤ 128 bytes,
+-- at most 16 entries per project.
+CREATE TABLE IF NOT EXISTS project_label (
+  project_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (project_id, key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_label_key ON project_label(key, value);
+
+-- Project-create idempotency receipts: one row per key naming the project
+-- the first request created. A retry with the same key returns that project
+-- instead of creating a second one; keys are instance-wide because create
+-- is an instance-level operation.
+CREATE TABLE IF NOT EXISTS project_create_idempotency (
+  idem_key TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 -- Scoped bucket keys per tenant scope (SPEC, Scoped credentials): one row per
 -- scope (`app:<app_id>`, `env:<env_id>`). Nonce + AES-GCM ciphertext over
 -- JSON {access_key, secret_key}; the KEK derives from RUNNER_TOKEN via HKDF,
@@ -355,10 +380,15 @@ CREATE TABLE IF NOT EXISTS instance_setting (
 -- and never again. All statements are idempotent CREATEs, so existing
 -- installs gain the tables at boot with no migration step.
 
--- Who a grant was issued to: a human operator, a CI key, or an agent.
+-- Who a grant was issued to: a human operator, a CI key, an agent, or a
+-- service product (stack spec §4.3: one per external product, holding a
+-- closed instance scope set and minting short-lived project grants for
+-- itself). `service` arrives on existing databases via the 300→301
+-- migration (`migrate.rs`); fresh databases are created with the full
+-- vocabulary.
 CREATE TABLE IF NOT EXISTS principal (
   id TEXT PRIMARY KEY NOT NULL,
-  kind TEXT NOT NULL DEFAULT 'operator' CHECK (kind IN ('operator', 'ci', 'agent')),
+  kind TEXT NOT NULL DEFAULT 'operator' CHECK (kind IN ('operator', 'ci', 'agent', 'service')),
   display TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   disabled_at TEXT

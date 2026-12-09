@@ -1,12 +1,16 @@
-//! The runner database's schema stamp: fresh baseline, no upgrade path.
+//! The runner database's schema stamp: fresh baseline plus ordered forward
+//! steps.
 //!
 //! `schema.sql` is the complete shape of a fresh database, applied on every
-//! boot. Farol Core (0.3.0) is a clean break: there is no upgrade from any
-//! earlier release, so this module migrates nothing. Any stamp at or below
-//! the 0.2 baseline (200) — or an unstamped database
-//! that already has tables — is refused before any mutating statement, never
-//! reshaped. A database stamped by a newer build is refused with a distinct
-//! message: its fix is the matching image, never volume removal.
+//! boot. Farol Core (0.3.0) was a clean break: there is no upgrade from any
+//! pre-0.3 release, so stamps below 300 are refused, never reshaped. From
+//! 300 on, each release appends at most one ordered step in `migrate.rs`
+//! (the current step: 300 → 301 widens `principal.kind` for the `service`
+//! principal); boot runs every step from the stored stamp up to this
+//! build's stamp, then applies `schema.sql` and stamps the new version. A
+//! database stamped by a newer build is refused with a distinct message:
+//! its fix is the matching image or a pre-upgrade backup, never volume
+//! removal.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -15,10 +19,16 @@ use std::path::Path;
 use anyhow::{bail, Context};
 use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 
-/// Version a database has after a fresh 0.3.0 boot stamps it. It must not
-/// collide with any pre-0.3 stamp: the 0.2 baseline sat at 200, so the fresh
-/// v2 baseline starts at 300.
-pub const SCHEMA_VERSION: i64 = 300;
+/// Version a database has after this build boots it. It must not collide
+/// with any pre-0.3 stamp: the 0.2 baseline sat at 200, so the fresh v2
+/// baseline starts at 300, and 301 widens `principal.kind` for the `service`
+/// principal (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 301;
+
+/// The first stamp with a forward step: anything populated at or above it
+/// (but below this build) migrates; anything populated below it is pre-0.3
+/// lineage and refuses.
+pub const MIGRATION_BASELINE: i64 = 300;
 
 /// The refusal text for pre-0.3 lineage: back the data up, wipe, reinstall.
 /// `docker/doctor.sh` matches this marker in the boot logs.
@@ -30,8 +40,12 @@ pub const PRE_03_REFUSAL: &str = "refusing to start: this database was written b
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
     /// A fresh empty database, or one already at this build's stamp: apply
-    /// `schema.sql`, then stamp. Nothing is migrated, ever.
+    /// `schema.sql`, then stamp.
     Apply,
+    /// A populated database stamped at or above [`MIGRATION_BASELINE`] but
+    /// below this build: run each `migrate.rs` step from `from` up to this
+    /// build, then apply `schema.sql` and stamp.
+    Migrate { from: i64 },
     /// Pre-0.3 lineage: refused, never reshaped.
     Legacy { found: i64 },
     /// Stamped newer than this binary: refuse to boot.
@@ -39,16 +53,20 @@ pub enum Plan {
 }
 
 /// `stored` is `user_version`; `populated` says the database already has
-/// tables. Only the current stamp boots, plus an empty unstamped database.
-/// Everything below the current stamp is pre-0.3 lineage and refuses — an
-/// unstamped database with tables predates versioning entirely — and
-/// everything above it was written by a newer build.
+/// tables. The current stamp and fresh databases apply the schema directly;
+/// populated databases at or above the migration baseline run their forward
+/// steps first. Everything populated below the baseline is pre-0.3 lineage
+/// and refuses — an unstamped database with tables predates versioning
+/// entirely — and everything above this build was written by a newer build.
 pub fn plan(stored: i64, populated: bool, latest: i64) -> Plan {
     if stored > latest {
         return Plan::TooNew { found: stored };
     }
     if stored == latest || (stored == 0 && !populated) {
         return Plan::Apply;
+    }
+    if stored >= MIGRATION_BASELINE && populated {
+        return Plan::Migrate { from: stored };
     }
     Plan::Legacy { found: stored }
 }
@@ -123,7 +141,7 @@ pub async fn check_existing(database_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn validate(conn: &mut SqliteConnection, latest: i64) -> anyhow::Result<i64> {
+async fn validate(conn: &mut SqliteConnection, latest: i64) -> anyhow::Result<(i64, bool)> {
     let stored: i64 = sqlx::query_scalar("PRAGMA main.user_version")
         .fetch_one(&mut *conn)
         .await
@@ -142,17 +160,29 @@ async fn validate(conn: &mut SqliteConnection, latest: i64) -> anyhow::Result<i6
              schema version, or restore a backup taken before the upgrade. Downgrading across a \
              schema change is not supported."
         ),
-        Plan::Apply => Ok(stored),
+        // `Apply` and `Migrate` both proceed: `apply` runs the forward steps
+        // for `Migrate` before the schema apply.
+        Plan::Apply | Plan::Migrate { .. } => Ok((stored, populated)),
     }
 }
 
-/// Apply the fresh baseline only after accepting the database lineage.
+/// Apply the schema after accepting the database lineage: fresh and current
+/// databases take the schema directly; a database on an older supported
+/// stamp runs each forward step in `migrate.rs` first (snapshot included),
+/// then the same schema apply adds whatever the steps did not and stamps
+/// the new version.
+///
+/// Requires a connection with no open transaction: the steps manage their
+/// own transactions and pragma state (see `migrate::run`).
 pub async fn apply(
     conn: &mut SqliteConnection,
     schema_sql: &'static str,
     latest: i64,
 ) -> anyhow::Result<()> {
-    let stored = validate(conn, latest).await?;
+    let (stored, populated) = validate(conn, latest).await?;
+    if let Plan::Migrate { from } = plan(stored, populated, latest) {
+        crate::migrate::run(conn, from, latest).await?;
+    }
     sqlx::raw_sql(schema_sql)
         .execute(&mut *conn)
         .await
@@ -223,15 +253,22 @@ mod tests {
         assert_eq!(plan(0, false, SCHEMA_VERSION), Plan::Apply);
         // This build: nothing to run.
         assert_eq!(plan(SCHEMA_VERSION, true, SCHEMA_VERSION), Plan::Apply);
+        // The previous release stamp migrates forward.
+        assert_eq!(
+            plan(MIGRATION_BASELINE, true, SCHEMA_VERSION),
+            Plan::Migrate {
+                from: MIGRATION_BASELINE
+            }
+        );
         // The 0.2 baseline (200) is pre-0.3 lineage: refused, never migrated.
         assert_eq!(plan(200, true, SCHEMA_VERSION), Plan::Legacy { found: 200 });
-        // Anything between the 0.2 baseline and this build refuses too:
-        // there is no upgrade path, not even a short one.
+        // Anything between the 0.2 baseline and the migration baseline
+        // refuses too: the forward path starts at 300.
         assert_eq!(plan(201, true, SCHEMA_VERSION), Plan::Legacy { found: 201 });
         assert_eq!(
-            plan(SCHEMA_VERSION - 1, true, SCHEMA_VERSION),
+            plan(MIGRATION_BASELINE - 1, true, SCHEMA_VERSION),
             Plan::Legacy {
-                found: SCHEMA_VERSION - 1
+                found: MIGRATION_BASELINE - 1
             }
         );
         // A beta stamp is refused, never migrated.
@@ -240,11 +277,18 @@ mod tests {
         assert_eq!(plan(16, true, SCHEMA_VERSION), Plan::Legacy { found: 16 });
         // An unstamped database with tables predates versioning.
         assert_eq!(plan(0, true, SCHEMA_VERSION), Plan::Legacy { found: 0 });
-        // A newer build is refused.
+        // A newer build is refused — including, for an older binary, this
+        // very stamp (downgrade across a schema change is not supported).
         assert_eq!(
             plan(SCHEMA_VERSION + 1, true, SCHEMA_VERSION),
             Plan::TooNew {
                 found: SCHEMA_VERSION + 1
+            }
+        );
+        assert_eq!(
+            plan(SCHEMA_VERSION, true, SCHEMA_VERSION - 1),
+            Plan::TooNew {
+                found: SCHEMA_VERSION
             }
         );
     }
@@ -339,11 +383,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_newer_stamp_is_refused_untouched() {
+        let newer = SCHEMA_VERSION + 1;
         let mut conn = memory().await;
-        sqlx::raw_sql("CREATE TABLE app (id TEXT PRIMARY KEY); PRAGMA main.user_version = 301;")
-            .execute(&mut conn)
-            .await
-            .expect("seed a newer database");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE app (id TEXT PRIMARY KEY); PRAGMA main.user_version = {newer};"
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("seed a newer database");
         let err = apply(&mut conn, BASELINE, SCHEMA_VERSION)
             .await
             .expect_err("refused");
@@ -357,6 +404,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Install the image matching"), "{text}");
-        assert_eq!(version(&mut conn).await, 301);
+        assert_eq!(version(&mut conn).await, newer);
     }
 }

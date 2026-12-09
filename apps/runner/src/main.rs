@@ -15,6 +15,7 @@ mod deployment_target;
 mod dns;
 mod host;
 mod lifecycle;
+mod migrate;
 mod models;
 mod replay_scenario;
 mod schema_version;
