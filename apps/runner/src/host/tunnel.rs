@@ -231,16 +231,38 @@ pub struct TunnelConfig {
 /// error (fail closed); unset or anything else leaves direct mode alone.
 /// `Config::from_env` reads this as off on error: the boot still runs
 /// [`TunnelConfig::from_env`], which refuses the unknown value before
-/// serving, so an operator typo cannot silently run direct.
+/// serving, so an operator typo cannot silently run direct. `external`
+/// (stack spec §4.1) is a valid non-tunnel mode: the edge listens on
+/// loopback only and no `cloudflared` is supervised.
 pub(crate) fn ingress_enabled(raw: Option<&str>) -> Result<bool, String> {
     match raw {
         None => Ok(false),
         Some(v) if v.trim().is_empty() => Ok(false),
         Some(v) => match v.trim().to_lowercase().as_str() {
             "tunnel" | "cloudflare" | "cloudflared" => Ok(true),
-            "direct" | "caddy" | "off" | "none" => Ok(false),
+            "direct" | "caddy" | "off" | "none" | "external" => Ok(false),
             other => Err(format!(
-                "NOITE_INGRESS={other:?}: expected `tunnel`, `direct` or `off`"
+                "NOITE_INGRESS={other:?}: expected `tunnel`, `direct`, `external` or `off`"
+            )),
+        },
+    }
+}
+
+/// Whether `NOITE_INGRESS` is `external` (stack spec §4.1): the edge serves
+/// loopback only, no `cloudflared` is supervised, and no platform API host
+/// is routed publicly. Unknown values are refused here too, so a typo
+/// cannot silently run a public edge.
+pub(crate) fn external_ingress(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        None => Ok(false),
+        Some(v) if v.trim().is_empty() => Ok(false),
+        Some(v) => match v.trim().to_lowercase().as_str() {
+            "external" => Ok(true),
+            "tunnel" | "cloudflare" | "cloudflared" | "direct" | "caddy" | "off" | "none" => {
+                Ok(false)
+            }
+            other => Err(format!(
+                "NOITE_INGRESS={other:?}: expected `tunnel`, `direct`, `external` or `off`"
             )),
         },
     }

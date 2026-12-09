@@ -1618,6 +1618,35 @@ pub struct Config {
     /// `api`/`git` routes there, `grants` serves the same table as direct
     /// mode (every route still enforces its own grant).
     pub tunnel_public_api: crate::host::tunnel::PublicApiMode,
+    /// External ingress (stack spec §4.1, `NOITE_INGRESS=external`): the edge
+    /// serves the loopback bind only, no `cloudflared` is supervised, and no
+    /// public site is rendered — platform API hosts stay off the public
+    /// internet while the co-located product reaches the edge on loopback.
+    pub external_ingress: bool,
+    /// Reserved path prefix the edge itself answers (stack spec §4.5,
+    /// `NOITE_STATE_PATH_PREFIX`, default `/.noite`): state pages live
+    /// under it and an app can never serve it. Must start with `/` and
+    /// carry more than the slash, so `/` itself can never reserve the
+    /// whole site.
+    pub state_path_prefix: String,
+    /// Cookie isolation on shared base domains (stack spec §4.5,
+    /// `NOITE_COOKIE_ISOLATION=1`): app cookies are rewritten to
+    /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
+    /// the way in, with the `document.cookie` shim. Never applies to
+    /// custom domains. Off by default; the hosted profile enables it.
+    pub cookie_isolation: bool,
+    /// Isolation cookie prefix (`NOITE_COOKIE_PREFIX`, default `__Host-n.`):
+    /// an app cookie `foo` travels as `__Host-n.foo`. Must start with
+    /// `__Host-`, so a tossed `Domain=` cookie can never forge one.
+    pub cookie_prefix: String,
+    /// Cloudflare cache-purge credentials (stack spec §4.5): when both are
+    /// set, a project state change purges the project's hosts by hostname.
+    /// Absent (the default) means no purge is attempted.
+    pub cf_api_token: Option<String>,
+    pub cf_zone_id: Option<String>,
+    /// Cloudflare API base (`NOITE_CF_API_BASE`, default
+    /// `https://api.cloudflare.com`): a test seam, never operator config.
+    pub cf_api_base: String,
     /// Edge rate limits, request bounds and trusted proxies.
     pub edge: EdgeLimits,
     /// Operator config for Noite's Void platform proxy: email relay and AI
@@ -1825,6 +1854,46 @@ impl Config {
                 }
             },
         };
+        let external_ingress =
+            crate::host::tunnel::external_ingress(std::env::var("NOITE_INGRESS").ok().as_deref())
+                .unwrap_or(false);
+        // Reserved state-page prefix (stack spec §4.5): must name a real
+        // path, never the whole site — `/` would swallow every app route.
+        let state_path_prefix =
+            env::var("NOITE_STATE_PATH_PREFIX").unwrap_or_else(|_| "/.noite".into());
+        if !state_path_prefix.starts_with('/') || state_path_prefix.len() < 2 {
+            env_problems.push(format!(
+                "NOITE_STATE_PATH_PREFIX={state_path_prefix:?} must start with `/` and name a path (e.g. `/.noite`)"
+            ));
+        }
+        let cookie_isolation = matches!(
+            env::var("NOITE_COOKIE_ISOLATION")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        // The isolation prefix must itself be `__Host-`: only a host-locked
+        // name is safe to mint, since a tossed `Domain=` cookie can never
+        // carry a `__Host-` name back.
+        let cookie_prefix = env::var("NOITE_COOKIE_PREFIX").unwrap_or_else(|_| "__Host-n.".into());
+        if !cookie_prefix.starts_with("__Host-") || cookie_prefix.len() < "__Host-x".len() {
+            env_problems.push(format!(
+                "NOITE_COOKIE_PREFIX={cookie_prefix:?} must start with `__Host-` (e.g. `__Host-n.`)"
+            ));
+        }
+        let cf_api_token = env::var("NOITE_CF_API_TOKEN").ok().filter(|v| !v.trim().is_empty());
+        let cf_zone_id = env::var("NOITE_CF_ZONE_ID").ok().filter(|v| !v.trim().is_empty());
+        if cf_api_token.is_some() != cf_zone_id.is_some() {
+            env_problems.push(
+                "NOITE_CF_API_TOKEN and NOITE_CF_ZONE_ID must be set together (cache purge needs both)".into(),
+            );
+        }
+        let cf_api_base = env::var("NOITE_CF_API_BASE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://api.cloudflare.com".into());
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
@@ -2097,6 +2166,13 @@ impl Config {
             tunnel_ingress,
             tunnel_edge_bind,
             tunnel_public_api,
+            external_ingress,
+            state_path_prefix,
+            cookie_isolation,
+            cookie_prefix,
+            cf_api_token,
+            cf_zone_id,
+            cf_api_base,
             edge: EdgeLimits::from_env(&mut env_problems)?,
             void_proxy: VoidProxyConfig::from_env(&mut env_problems),
             void_sandbox_max_concurrent: env_num(
@@ -2665,6 +2741,13 @@ pub(crate) fn config_for_tests() -> Config {
         tunnel_ingress: false,
         tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
         tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
+        external_ingress: false,
+        state_path_prefix: "/.noite".into(),
+        cookie_isolation: false,
+        cookie_prefix: "__Host-n.".into(),
+        cf_api_token: None,
+        cf_zone_id: None,
+        cf_api_base: "https://api.cloudflare.com".into(),
         edge: EdgeLimits::default(),
         void_proxy: VoidProxyConfig::default(),
         void_sandbox_max_concurrent: 4,

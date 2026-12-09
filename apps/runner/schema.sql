@@ -837,3 +837,41 @@ CREATE TABLE IF NOT EXISTS auth_token (
   consumed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_auth_token_principal ON auth_token(principal_id);
+
+-- Project edge state (stack spec §4.5): one row per project whose edge
+-- behavior differs from `active`. No row means `active`. A table of its own
+-- rather than a column on `app`, so an existing install gains it at boot.
+-- `sleeping` parks through the wake-on-request path; `held`, `suspended`
+-- and `expired` answer instance-branded pages from the edge and never
+-- reach the fleet.
+CREATE TABLE IF NOT EXISTS project_state (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  state TEXT NOT NULL CHECK (state IN ('active','sleeping','held','suspended','expired')),
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT ''
+);
+
+-- Per-project edge policy (stack spec §4.5): indexing plus the caps the
+-- limits API sets. No row means all defaults (`index`, no monthly cap).
+-- `month_used` counts this `month_window` (`YYYY-MM`) against
+-- `monthly_cap`; the edge reports exact per-minute counts and the runner
+-- persists them into `edge_minute` for the usage feed.
+CREATE TABLE IF NOT EXISTS project_edge (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  index_policy TEXT NOT NULL DEFAULT 'index' CHECK (index_policy IN ('index','noindex')),
+  monthly_cap INTEGER,
+  month_used INTEGER NOT NULL DEFAULT 0,
+  month_window TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+-- Exact per-minute request counts per project, written by the runner from
+-- the edge's counters for the later usage feed (stack spec §4.5).
+-- `minute_ts` is the UTC minute floor (`…T07:42:00Z`).
+CREATE TABLE IF NOT EXISTS edge_minute (
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  minute_ts TEXT NOT NULL,
+  requests INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, minute_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_edge_minute_ts ON edge_minute(minute_ts);

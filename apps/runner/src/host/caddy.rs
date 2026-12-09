@@ -539,6 +539,11 @@ fn static_caddyfile(cfg: &Config) -> String {
     lines.push("\t}".into());
     lines.push("}".into());
     lines.push(String::new());
+    // External ingress (stack spec §4.1) serves the loopback edge only: no
+    // public site is rendered, so platform API hosts are never routed
+    // publicly. The co-located product reaches tenants through the loopback
+    // listener below.
+    if !cfg.external_ingress {
     if local {
         // Plain HTTP only; no :443 listener at all.
         lines.extend(serving_site(":80", false, None, cfg, false));
@@ -568,6 +573,7 @@ fn static_caddyfile(cfg: &Config) -> String {
         lines.push("}".into());
         lines.push(String::new());
         lines.extend(serving_site(":443", true, None, cfg, false));
+    }
     }
     // Loopback-only edge for the Cloudflare Tunnel (and any loopback-bound
     // sidecar such as `tailscale serve`): plain HTTP — the tunnel or tailnet
