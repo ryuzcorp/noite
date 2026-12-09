@@ -70,10 +70,10 @@ test("custom domains, env vars and deletion behave", async ({ request }) => {
     }
   );
 
-  if (process.env.E2E_TENANCY !== "single") {
-    expect(conflict.status).toBe(200);
-  } else {
+  if (process.env.E2E_TENANCY === "single") {
     expect(conflict.status).toBe(409);
+  } else {
+    expect(conflict.status).toBe(200);
   }
 
   const removed = await runnerCall(
