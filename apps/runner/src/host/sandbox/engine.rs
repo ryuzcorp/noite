@@ -14,6 +14,7 @@
 //! fleet's registered Cello pid (uids alone don't separate fleets: they
 //! share one install-wide fleet user).
 
+pub mod manifest;
 pub mod validate;
 
 use std::collections::HashMap;
@@ -484,10 +485,10 @@ async fn forward(
             if !validate::valid_network_name(name) {
                 return refuse("unknown network");
             }
-            // Cello 0.3.6 reads Podman bridge freshness here; the compat
-            // inspect hides the consumed options. The member list is
-            // scrubbed exactly like the compat answer: a fleet must not
-            // learn another app's container names or addresses.
+            // Cello reads Podman bridge freshness here; the compat inspect
+            // hides the consumed options. The member list is scrubbed
+            // exactly like the compat answer: a fleet must not learn
+            // another app's container names or addresses.
             let response = match engine_call(
                 upstream,
                 "GET",
@@ -584,14 +585,6 @@ async fn forward_simple(
     match engine_call(upstream, method, path, body, false).await {
         Ok(response) => forward_response(response),
         Err(e) => refuse(&format!("engine unreachable: {e:#}")),
-    }
-}
-
-/// Rebuild an upstream path with the caller's query untouched.
-fn with_query(path: &str, query: Option<&str>) -> String {
-    match query {
-        Some(query) if !query.is_empty() => format!("{path}?{query}"),
-        _ => path.to_string(),
     }
 }
 
@@ -757,8 +750,40 @@ async fn container(
     }
     // Forward by the inspected canonical id, never the caller's ref: a name
     // could be re-bound to another container between the check and the call.
+    // Queries are validated against the manifest's templates first: Cello
+    // sends none on start/wait/inspect, the exact logs shape on logs, and
+    // one of the two kill shapes on kill. The proxy forwards only the
+    // validated query, so nothing unseen reaches the daemon.
     let target = iid.as_deref().unwrap_or(id);
-    let path = with_query(&format!("/containers/{target}/{}", op_name(op)), query);
+    let query = match op {
+        ContainerOp::Start | ContainerOp::Wait => {
+            if let Err(reason) = validate::validate_no_query(query, op_name(op)) {
+                return refuse(&reason);
+            }
+            String::new()
+        }
+        ContainerOp::Kill => match validate::validate_kill_query(query) {
+            Ok(query) => query,
+            Err(reason) => return refuse(&reason),
+        },
+        ContainerOp::Logs => match validate::validate_logs_query(query) {
+            Ok(query) => query,
+            Err(reason) => return refuse(&reason),
+        },
+        ContainerOp::Inspect => {
+            if let Err(reason) = validate::validate_no_query(query, "inspect") {
+                return refuse(&reason);
+            }
+            String::new()
+        }
+        ContainerOp::Exec => String::new(),
+    };
+    let base = format!("/containers/{target}/{}", op_name(op));
+    let path = if query.is_empty() {
+        base
+    } else {
+        format!("{base}?{query}")
+    };
     match op {
         ContainerOp::Start | ContainerOp::Wait | ContainerOp::Kill => {
             let raw = match read_body(req.into_body()).await {
@@ -856,10 +881,16 @@ async fn remove(
     // By canonical id, as in `container`.
     let canonical = validate::inspect_identity(&info).0;
     let target = canonical.as_deref().unwrap_or(id);
+    // Cello's removes all carry `?force=true`; the proxy forwards only the
+    // validated query, so nothing unseen reaches the daemon.
+    let query = match validate::validate_remove_query(query) {
+        Ok(query) => query,
+        Err(reason) => return refuse(&reason),
+    };
     let response = match engine_call(
         upstream,
         "DELETE",
-        &with_query(&format!("/containers/{target}"), query),
+        &format!("/containers/{target}?{query}"),
         Bytes::new(),
         false,
     )

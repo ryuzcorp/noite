@@ -1,172 +1,23 @@
-//! What a fleet may ask the engine: the exact Engine API surface Cello
-//! 0.2.0 uses (`crates/cello/container.rs`, `docker.rs` in ryuzcorp/cello),
-//! no more. Pure functions over method/path/query/JSON so tests pin every
+//! What a fleet may ask the engine: the Engine API surface the pinned Cello
+//! sends, derived from the vendored engine manifest
+//! (`super::manifest`, compiled in from `cello-engine-manifest.json`), no
+//! more. Pure functions over method/path/query/JSON so tests pin every
 //! accept and every refusal without a socket; [`super`] wires them to the
 //! proxy loop.
+//!
+//! Nothing here copies Cello's bytes: every security-exact value (the
+//! fence payloads, the installer shell, the AppArmor profile, the
+//! network-create bodies) is compared against — or built from — the
+//! manifest, which CI proves equals the pinned release's asset and the
+//! boot gate proves equals the running binary's own manifest. A Cello
+//! bump replaces the manifest file, and its diff is the pin review.
 
 use std::net::Ipv4Addr;
 
 use bytes::Bytes;
 use serde_json::Value;
 
-use super::super::{
-    install, FLEET_LABEL, INSTALL_LABEL, INTERNAL_BRIDGE, INTERNAL_NETWORK, OPEN_BRIDGE,
-    OPEN_NETWORK,
-};
-
-/// Cello 0.3.6's fence ruleset, byte-identical to `FENCE_RULES` in
-/// `crates/cello/container.rs`. The fence installer is the one
-/// create a fleet may make outside the locked-down app shape, and its only
-/// authority is that these rules are exactly Cello's own: a Cello bump must
-/// re-verify this constant before the proxy accepts the new version's
-/// installer.
-pub const FENCE_RULES: &str = r#"table inet cello
-delete table inet cello
-table inet cello {
-  chain input {
-    type filter hook input priority -10; policy accept;
-    iifname { "cello0", "cello1" } ct state established,related accept
-    iifname { "cello0", "cello1" } reject
-  }
-  chain forward {
-    type filter hook forward priority -10; policy accept;
-    iifname { "cello0", "cello1" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
-    iifname { "cello0", "cello1" } ip6 daddr { fe80::/10, fc00::/7 } reject
-  }
-}
-"#;
-
-/// Cello 0.3.6's bridge-family fence table, byte-identical to
-/// `BRIDGE_FENCE_RULES` in `crates/cello/container.rs`: the L2 half of the
-/// fence, installed by the same installer behind the inet table. A Cello
-/// bump must re-verify this constant together with [`FENCE_RULES`].
-const BRIDGE_FENCE_RULES: &str = r#"table bridge cello
-delete table bridge cello
-table bridge cello {
-  chain forward {
-    type filter hook forward priority -10; policy accept;
-    meta ibrname { "cello0", "cello1" } drop
-  }
-}
-"#;
-
-/// The input-chain lines Podman adds ahead of the reject, byte-identical to
-/// `FENCE_PODMAN_DNS_INPUT` in `crates/cello/container.rs`: netavark serves
-/// container DNS from the bridge gateway (aardvark-dns on port 53), which
-/// the Docker-shaped input chain would reject, failing every lookup with
-/// `EAI_AGAIN`. UDP carries the queries, TCP the truncated retries.
-const FENCE_PODMAN_DNS_INPUT: &str = r#"    iifname { "cello0", "cello1" } udp dport 53 accept
-    iifname { "cello0", "cello1" } tcp dport 53 accept"#;
-
-/// What Cello 0.3.6 hands its fence installer on this node's engine
-/// (`fence_install_payload(fence_base_rules(..))` in `container.rs`): the
-/// inet table with the bridge table appended. Docker keeps [`FENCE_RULES`]
-/// unchanged; Podman admits bridge DNS (port 53) ahead of the input
-/// reject. The composition test below pins both shapes against literal
-/// copies of Cello's bytes.
-fn fence_payload_for(podman: bool) -> String {
-    let base = if podman {
-        FENCE_RULES.replacen(
-            "    iifname { \"cello0\", \"cello1\" } reject",
-            &format!("{FENCE_PODMAN_DNS_INPUT}\n    iifname {{ \"cello0\", \"cello1\" }} reject"),
-            1,
-        )
-    } else {
-        FENCE_RULES.to_string()
-    };
-    format!("{base}{BRIDGE_FENCE_RULES}")
-}
-
-/// The Docker shape: what Cello sends when the proxy's `/version` answer
-/// does not name Podman.
-fn fence_payload() -> String {
-    fence_payload_for(false)
-}
-
-/// The fence installer's command, exactly as Cello 0.3.6 builds it
-/// (`FENCE_SH` in `container.rs`): the nft apply plus the AppArmor
-/// branch, which stays dormant without `CELLO_APPARMOR=1`.
-const FENCE_CMD: &str = "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi";
-/// The AppArmor profile Cello 0.3.6 loads into the Podman fence
-/// installer (`CELLO_APPARMOR_PROFILE` in `crates/cello/container.rs`,
-/// sent as `CELLO_PROFILE` when the node sees host enforcement):
-/// byte-identical, so the pinned installer cannot smuggle a weaker profile.
-const CELLO_APPARMOR_PROFILE: &str = r#"# Adapted from the docker-default template
-abi <abi/3.0>,
-#include <tunables/global>
-
-profile cello-default flags=(attach_disconnected,mediate_deleted) {
-  #include <abstractions/base>
-
-  network,
-  # Disallow obsolete socket families removed from the Linux kernel.
-  # AF_DECnet has no AppArmor family name, so it cannot be denied here.
-  deny network ax25,
-  deny network ipx,
-  deny network appletalk,
-  deny network netrom,
-  deny network rose,
-  deny network econet,
-  deny network atmsvc,
-  deny network irda,
-  deny network wanpipe,
-  deny network isdn,
-  deny network caif,
-  # Disallow AF_ALG (Linux kernel crypto API); see https://copy.fail/
-  deny network alg,
-  # Disallow AF_VSOCK to prevent host/guest communication.
-  deny network vsock,
-  capability,
-  file,
-  umount,
-
-  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
-  # deny write to files not in /proc/<number>/** or /proc/sys/**
-  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
-  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
-  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
-  deny @{PROC}/sysrq-trigger rwklx,
-  deny @{PROC}/kcore rwklx,
-
-  deny mount,
-
-  deny /sys/[^f]*/** wklx,
-  deny /sys/f[^s]*/** wklx,
-  deny /sys/fs/[^c]*/** wklx,
-  deny /sys/fs/c[^g]*/** wklx,
-  deny /sys/fs/cg[^r]*/** wklx,
-  deny /sys/firmware/** rwklx,
-  deny /sys/devices/virtual/powercap/** rwklx,
-  deny /sys/kernel/security/** rwklx,
-
-  # Host (privileged) processes may send signals to container processes.
-  signal (receive) peer=unconfined,
-  # runc may send signals to container processes (for "podman stop").
-  signal (receive) peer=runc,
-  # crun may send signals to container processes (for "podman stop").
-  signal (receive) peer=crun,
-  # Container processes may send signals amongst themselves.
-  signal (send,receive) peer="cello-default",
-  # With kernel.apparmor_restrict_unprivileged_unconfined=1, an unprivileged
-  # profile change is converted to stacking, producing a stacked label such
-  # as "<name>//&unconfined".
-  # Allow signals to peers with this stacked label as well.
-  signal (send,receive) peer="cello-default//&unconfined",
-  # The runtimes confine their supervisors, so an exec stacks our profile
-  # with the runtime's label (podman lane: "cello-default//&crun", exact
-  # label never plain "cello-default (enforce)"): same treatment as the
-  # unconfined stack, or the same-profile peers never match.
-  signal (send,receive) peer="cello-default//&crun",
-  signal (send,receive) peer="cello-default//&runc",
-  # allow processes within the container to trace each other, provided all other LSM and yama settings allow it.
-  ptrace (trace,tracedby,read,readby) peer="cello-default",
-  # Same stacked-label peer as the signal rule above.
-  ptrace (trace,tracedby,read,readby) peer="cello-default//&unconfined",
-  # Same runtime stacks as the signal rules above.
-  ptrace (trace,tracedby,read,readby) peer="cello-default//&crun",
-  ptrace (trace,tracedby,read,readby) peer="cello-default//&runc",
-}
-"#;
+use super::super::{INSTALL_LABEL, FLEET_LABEL, INTERNAL_NETWORK, OPEN_NETWORK, install};
 
 /// Strip an optional `/v1.NN` API prefix for matching. Cello sends
 /// unversioned paths; a versioned caller is matched (and forwarded) on the
@@ -229,59 +80,89 @@ pub enum Route<'a> {
     /// `GET /networks/{name}` for a Cello bridge.
     NetworkInspect { name: &'a str },
     /// `GET /v4.0.0/libpod/networks/{name}/json` for a Cello bridge.
-    /// Cello 0.3.6 reads Podman freshness from the native inspect because
-    /// the compat inspect hides the consumed options; the path version is
-    /// pinned to what Cello sends.
+    /// Cello reads Podman freshness from the native inspect because the
+    /// compat inspect hides the consumed options; the path version is
+    /// pinned to what the manifest documents.
     LibpodNetworkInspect { name: &'a str },
-    /// `POST /networks/create` with Cello's exact bridge body: the Docker
-    /// two-option shape or the Podman bridge-name-only shape.
+    /// `POST /networks/create` with Cello's exact bridge body, admitted by
+    /// canonical sha256 against the manifest's network-create instances.
     NetworkCreate,
     /// Anything else: refused, with the reason Cello sees after `noite: `.
     Refused(&'static str),
 }
 
-/// Route one request. `path` must already be [`strip_api_version`]ed; the
-/// query is only parsed by the routes that take one. Container and exec ids
-/// are interpolated into the upstream path, so they must be plain names
-/// (no `%`-escapes, no `.`/`..` segments): an encoded `/` would let the
-/// daemon route the request somewhere the allowlist never looked.
+/// Route one request against the manifest's route table. `path` must already
+/// be [`strip_api_version`]ed; the query is only parsed by the routes that
+/// take one. Container and exec ids are interpolated into the upstream path,
+/// so the matcher only accepts plain names (no `%`-escapes, no `.`/`..`
+/// segments): an encoded `/` would let the daemon route the request
+/// somewhere the allowlist never looked.
+///
+/// The accepted shapes come from the manifest: a Cello call the manifest
+/// documents but this table does not map refuses closed, and the mapping
+/// test fails until the pin review maps it explicitly.
 pub fn classify<'a>(method: &str, path: &'a str) -> Route<'a> {
-    let segments: Vec<&str> = path.split('/').collect();
-    let segments = segments.as_slice();
-    match (method, segments) {
-        ("GET", ["", "containers", "json"]) => Route::List,
-        ("POST", ["", "containers", "create"]) => Route::Create,
-        ("DELETE", ["", "containers", id]) if valid_ref(id) => Route::Remove { id },
-        (_, ["", "containers", id, op]) if valid_ref(id) => {
-            let op = match (*op, method) {
-                ("start", "POST") => ContainerOp::Start,
-                ("wait", "POST") => ContainerOp::Wait,
-                ("kill", "POST") => ContainerOp::Kill,
-                ("json", "GET") => ContainerOp::Inspect,
-                ("logs", "GET") => ContainerOp::Logs,
-                ("exec", "POST") => ContainerOp::Exec,
-                _ => return Route::Refused("no such container operation"),
-            };
-            Route::Container { id, op }
+    let Some((template, slots)) = super::manifest::match_route(method, path) else {
+        return Route::Refused("no such engine call");
+    };
+    route_for(method, template, &slots)
+}
+
+/// Map one manifest `(method, path-template)` onto the proxy's route. The
+/// two policy refusals ([`Route::ImageLoad`], the bridge delete) are
+/// explicit here, beside the manifest: the manifest documents both calls
+/// as sent, and Noite refuses them anyway (see the module docs).
+fn route_for<'a>(method: &str, template: &str, slots: &[&'a str]) -> Route<'a> {
+    let slot = |index: usize| slots.get(index).copied().unwrap_or("");
+    match (method, template) {
+        ("GET", "/version") => Route::Version,
+        ("GET", "/containers/json") => Route::List,
+        ("DELETE", "/containers/{id}") => Route::Remove { id: slot(0) },
+        ("POST", "/containers/create") => Route::Create,
+        ("POST", "/containers/{id}/start") => Route::Container {
+            id: slot(0),
+            op: ContainerOp::Start,
+        },
+        ("POST", "/containers/{id}/wait") => Route::Container {
+            id: slot(0),
+            op: ContainerOp::Wait,
+        },
+        ("GET", "/containers/{id}/logs") => Route::Container {
+            id: slot(0),
+            op: ContainerOp::Logs,
+        },
+        ("GET", "/containers/{name}/json") => Route::Container {
+            id: slot(0),
+            op: ContainerOp::Inspect,
+        },
+        ("POST", "/containers/{name}/kill") => Route::Container {
+            id: slot(0),
+            op: ContainerOp::Kill,
+        },
+        ("POST", "/containers/{cell}/exec") => Route::Container {
+            id: slot(0),
+            op: ContainerOp::Exec,
+        },
+        ("POST", "/exec/{exec_id}/start") => Route::ExecStart { id: slot(0) },
+        ("GET", "/exec/{exec_id}/json") => Route::ExecInspect { id: slot(0) },
+        ("POST", "/exec/{exec_id}/resize") => Route::ExecResize { id: slot(0) },
+        ("GET", "/images/{image}/json") => Route::ImageInspect { name: slot(0) },
+        ("POST", "/images/load") => Route::ImageLoad,
+        ("GET", "/networks/{name}") => Route::NetworkInspect { name: slot(0) },
+        ("GET", "/v4.0.0/libpod/networks/{name}/json") => Route::LibpodNetworkInspect {
+            name: slot(0),
+        },
+        ("POST", "/networks/create") => Route::NetworkCreate,
+        ("DELETE", "/networks/{name}") => {
+            Route::Refused("the runner owns the bridges: fleets never delete them")
         }
-        ("POST", ["", "exec", id, "start"]) if valid_ref(id) => Route::ExecStart { id },
-        ("GET", ["", "exec", id, "json"]) if valid_ref(id) => Route::ExecInspect { id },
-        ("POST", ["", "exec", id, "resize"]) if valid_ref(id) => Route::ExecResize { id },
-        ("GET", ["", "images", name, "json"]) => Route::ImageInspect { name },
-        ("POST", ["", "images", "load"]) => Route::ImageLoad,
-        ("GET", ["", "version"]) => Route::Version,
-        ("GET", ["", "networks", name]) if !name.is_empty() => Route::NetworkInspect { name },
-        ("GET", ["", "v4.0.0", "libpod", "networks", name, "json"]) if !name.is_empty() => {
-            Route::LibpodNetworkInspect { name }
-        }
-        ("POST", ["", "networks", "create"]) => Route::NetworkCreate,
         _ => Route::Refused("no such engine call"),
     }
 }
 
 /// A container name/id or exec id as the engine issues them: 1..=128 of
 /// `[A-Za-z0-9_.-]`, starting alphanumeric (so never `.` or `..`).
-fn valid_ref(id: &str) -> bool {
+pub(crate) fn valid_ref(id: &str) -> bool {
     id.len() <= 128
         && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && id
@@ -514,16 +395,16 @@ pub fn validate_app_create(body: &Value, fleet: &str, podman: bool) -> Result<Va
     Ok(body)
 }
 
-/// The locked-down app-container `HostConfig` (`container.rs` in
-/// ryuzcorp/cello, plus the instance-type limits). The security boundary —
-/// bridge, dropped capabilities, no-new-privileges, pid ceiling — is
-/// required; the harmless scheduling keys are validated when present.
-/// `Runtime` and `Binds` are refused outright: Noite sets no container
-/// runtime or DNS, so Cello never sends them, and either would hand a
-/// fleet host paths or a weaker runtime. `podman` admits Cello's
-/// `apparmor=cello-default` opt beside `no-new-privileges` (in that order,
-/// exactly as `apparmor_security_opt` appends it): on Docker it is a
-/// hand-made body, refused.
+/// The locked-down app-container `HostConfig`: the manifest's workload
+/// template plus the instance-type limits. The security boundary — bridge,
+/// dropped capabilities, no-new-privileges, pid ceiling — is required; the
+/// harmless scheduling keys are validated when present. `Runtime` and
+/// `Binds` are refused outright (Noite policy): the manifest documents them
+/// as operator-only shapes, this operator sets neither, so Cello never
+/// sends them, and either would hand a fleet host paths or a weaker
+/// runtime. `podman` admits the manifest's confined opt beside
+/// `no-new-privileges` (in that order, exactly as Cello appends it): on
+/// Docker it is a hand-made body, refused.
 fn validate_app_host_config(
     host: &serde_json::Map<String, Value>,
     podman: bool,
@@ -551,18 +432,19 @@ fn validate_app_host_config(
     if host.get("CapDrop") != Some(&Value::Array(vec![Value::String("ALL".to_string())])) {
         return Err("HostConfig CapDrop must be [\"ALL\"]".to_string());
     }
-    let plain = Value::Array(vec![Value::String("no-new-privileges".to_string())]);
-    let confined = Value::Array(vec![
-        Value::String("no-new-privileges".to_string()),
-        Value::String("apparmor=cello-default".to_string()),
-    ]);
+    let (plain, confined) = super::manifest::workload_security_opts()
+        .map_err(|e| format!("HostConfig SecurityOpt unverifiable: {e}"))?;
+    let plain = Value::Array(plain.into_iter().map(Value::String).collect());
+    let confined = Value::Array(confined.into_iter().map(Value::String).collect());
     let security_opt = host.get("SecurityOpt");
     if security_opt != Some(&plain) && !(podman && security_opt == Some(&confined)) {
         return Err("HostConfig SecurityOpt must be [\"no-new-privileges\"]".to_string());
     }
+    let (nano_cpus_max, memory_bytes_max, pids_limit) = super::manifest::workload_bounds()
+        .map_err(|e| format!("HostConfig limits unverifiable: {e}"))?;
     let pids = host.get("PidsLimit").and_then(Value::as_u64);
-    if !pids.is_some_and(|pids| (1..=1024).contains(&pids)) {
-        return Err("HostConfig PidsLimit must be 1..=1024".to_string());
+    if !pids.is_some_and(|pids| (1..=pids_limit).contains(&pids)) {
+        return Err(format!("HostConfig PidsLimit must be 1..={pids_limit}"));
     }
     if let Some(publish) = host.get("PublishAllPorts") {
         if publish != &Value::Bool(false) {
@@ -575,16 +457,16 @@ fn validate_app_host_config(
         }
     }
     // Every container has limits, never above the largest instance type
-    // Cello knows (`standard-4`: 4 vCPU, 12 GiB; `container.rs`):
-    // absent or zero would mean unlimited on the daemon, and a huge value
-    // the same in practice. Swap is never extended beyond memory.
+    // the manifest carries: absent or zero would mean unlimited on the
+    // daemon, and a huge value the same in practice. Swap is never
+    // extended beyond memory.
     let cpus = host.get("NanoCpus").and_then(Value::as_u64);
-    if !cpus.is_some_and(|cpus| (1..=MAX_NANO_CPUS).contains(&cpus)) {
-        return Err(format!("HostConfig NanoCpus must be 1..={MAX_NANO_CPUS}"));
+    if !cpus.is_some_and(|cpus| (1..=nano_cpus_max).contains(&cpus)) {
+        return Err(format!("HostConfig NanoCpus must be 1..={nano_cpus_max}"));
     }
     let memory = host.get("Memory").and_then(Value::as_u64);
-    if !memory.is_some_and(|memory| (1..=MAX_MEMORY_BYTES).contains(&memory)) {
-        return Err(format!("HostConfig Memory must be 1..={MAX_MEMORY_BYTES}"));
+    if !memory.is_some_and(|memory| (1..=memory_bytes_max).contains(&memory)) {
+        return Err(format!("HostConfig Memory must be 1..={memory_bytes_max}"));
     }
     if host.get("MemorySwap").and_then(Value::as_u64) != memory {
         return Err("HostConfig MemorySwap must equal Memory".to_string());
@@ -592,203 +474,119 @@ fn validate_app_host_config(
     Ok(())
 }
 
-/// The largest instance type Cello knows (`standard-4`), as the daemon's
-/// `NanoCpus` and `Memory` values.
-const MAX_NANO_CPUS: u64 = 4_000_000_000;
-const MAX_MEMORY_BYTES: u64 = 12 * 1024 * 1024 * 1024;
-
-/// Validate the fence installer's create body (Cello 0.3.6's `container.rs`
-/// in ryuzcorp/cello) and return the body Noite actually creates. This is the
-/// one host-network container a fleet may ask for, so only Cello's installer
-/// verbatim passes (node label aside, every byte is pinned, above all the
-/// ruleset) and its image is replaced by `trusted_image`, the runner's own:
-/// a `cello-image:` tag is whatever image a tenant deployed, and its `sh`
-/// or `nft` would otherwise run in the host netns with `NET_ADMIN`. The
-/// runner image carries `sh`, `nft` and (for the Podman AppArmor load)
-/// `apparmor_parser`; the entrypoint is set explicitly because that image's
-/// own entrypoint is the runner.
+/// Validate the fence installer's create body against the manifest's
+/// `create-fence-container` shapes and return the body Noite actually
+/// creates. This is the one host-network container a fleet may ask for, so
+/// only Cello's installer verbatim passes (node label aside, every byte is
+/// compared against the manifest, above all the ruleset) and its image is
+/// replaced by `trusted_image`, the runner's own: a `cello-image:` tag is
+/// whatever image a tenant deployed, and its `sh` or `nft` would otherwise
+/// run in the host netns with `NET_ADMIN`. The runner image carries `sh`,
+/// `nft` and (for the Podman AppArmor load) `apparmor_parser`; the
+/// entrypoint is set explicitly because that image's own entrypoint is the
+/// runner.
 ///
 /// `podman` is whether the real engine behind the proxy is Podman (the
-/// runner's `NOITE_ENGINE`). Cello sends three installer shapes: the Docker
-/// one (admitted on either engine — on Podman the fence would only lack the
-/// DNS admit lines, never widen anything), and two Podman ones, admitted
-/// only when the engine really is Podman. The Podman plain shape carries
-/// the DNS-admitting ruleset; the AppArmor shape additionally carries
-/// `CELLO_APPARMOR=1` plus the exact `cello-default` profile with the
-/// widened fence spec (the `MAC_ADMIN` capability, the unconfined run
-/// itself, and the host securityfs/AppArmor binds the load needs).
-/// Refusing Cello's own installer would wedge every sandbox start, so a
-/// Cello bump must re-verify every pinned byte here first.
+/// runner's `NOITE_ENGINE`). Cello sends three installer shapes from the
+/// manifest: the Docker one (admitted on either engine — on Podman the
+/// fence would only lack the DNS admit lines, never widen anything), and
+/// two Podman ones, admitted only when the engine really is Podman. The
+/// Podman plain shape carries the DNS-admitting ruleset; the AppArmor
+/// shape additionally carries `CELLO_APPARMOR=1` plus the exact
+/// `cello-default` profile with the widened fence spec (the `MAC_ADMIN`
+/// capability, the unconfined run itself, and the host securityfs/AppArmor
+/// binds the load needs). Refusing Cello's own installer would wedge every
+/// sandbox start, so the manifest behind these shapes is re-verified at
+/// boot and at pin time.
 pub fn validate_fence_create(
     body: &Value,
     fleet: &str,
     trusted_image: &str,
     podman: bool,
 ) -> Result<Value, String> {
+    use super::manifest::FenceShapeKind;
+    let shapes = super::manifest::fence_shapes(podman)
+        .map_err(|e| format!("fence installer unverifiable: {e}"))?;
     let Some(object) = body.as_object() else {
         return Err("fence body must be an object".to_string());
     };
-    if object.len() != 5
-        || keys_subset(object, &["Image", "Env", "Cmd", "Labels", "HostConfig"]).is_some()
-    {
-        return Err("fence body must be exactly Cello's installer".to_string());
-    }
     let image = object.get("Image").and_then(Value::as_str).unwrap_or("");
     if !image.starts_with("cello-image:") {
         return Err("fence Image must be a cello-image: tag".to_string());
     }
-    let docker_env = Value::Array(vec![Value::String(format!(
-        "CELLO_NFT={}",
-        fence_payload()
-    ))]);
-    let podman_env = Value::Array(vec![Value::String(format!(
-        "CELLO_NFT={}",
-        fence_payload_for(true)
-    ))]);
-    let apparmor_env = Value::Array(vec![
-        Value::String(format!("CELLO_NFT={}", fence_payload_for(true))),
-        Value::String("CELLO_APPARMOR=1".to_string()),
-        Value::String(format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}")),
-    ]);
-    let env = object.get("Env");
     // Which installer Cello sent: the Podman shapes only exist when the
     // engine behind the proxy is Podman — Cello sends them only after
     // `/version` names Podman, so on Docker they are a hand-made body.
-    #[derive(PartialEq, Eq)]
-    enum Shape {
-        Docker,
-        Podman,
-        PodmanApparmor,
-    }
-    let shape = if env == Some(&docker_env) {
-        Shape::Docker
-    } else if podman && env == Some(&podman_env) {
-        Shape::Podman
-    } else if podman && env == Some(&apparmor_env) {
-        Shape::PodmanApparmor
-    } else {
-        return Err("fence Env must be exactly Cello's ruleset".to_string());
-    };
-    let cmd = ["sh", "-c", FENCE_CMD]
-        .map(String::from)
-        .map(Value::String)
-        .to_vec();
-    if object.get("Cmd") != Some(&Value::Array(cmd)) {
-        return Err("fence Cmd must be exactly Cello's installer".to_string());
-    }
-    let labels = object.get("Labels").and_then(Value::as_object);
-    let Some(labels) = labels else {
-        return Err("fence Labels must be exactly Cello's installer".to_string());
-    };
-    if labels.len() != 2
-        || !labels.get("cello.node").is_some_and(Value::is_string)
-        || labels.get("cello.fence") != Some(&Value::String("1".to_string()))
-    {
-        return Err("fence Labels must be exactly Cello's installer".to_string());
-    }
-    let host = object.get("HostConfig").and_then(Value::as_object);
-    let Some(host) = host else {
-        return Err("fence HostConfig must be exactly Cello's installer".to_string());
-    };
-    // The fence spec Cello 0.3.6's `ensure_fence` builds per shape: the
-    // plain installers stay `NET_ADMIN`-only, while the AppArmor load needs
-    // the wider spec. Anything else is refused.
-    let host_ok = match shape {
-        Shape::Docker | Shape::Podman => {
-            host.len() == 2
-                && host.get("NetworkMode") == Some(&Value::String("host".to_string()))
-                && host.get("CapAdd")
-                    == Some(&Value::Array(vec![Value::String("NET_ADMIN".to_string())]))
+    let mut matched: Option<(FenceShapeKind, super::manifest::FenceShape)> = None;
+    for (kind, shape) in shapes {
+        let mut keys: Vec<String> = object.keys().cloned().collect();
+        keys.sort();
+        if keys != shape.keys {
+            continue;
         }
-        Shape::PodmanApparmor => {
-            host.len() == 4
-                && host.get("NetworkMode") == Some(&Value::String("host".to_string()))
-                && host.get("CapAdd")
-                    == Some(&Value::Array(vec![
-                        Value::String("NET_ADMIN".to_string()),
-                        Value::String("MAC_ADMIN".to_string()),
-                    ]))
-                && host.get("SecurityOpt")
-                    == Some(&Value::Array(vec![Value::String(
-                        "apparmor=unconfined".to_string(),
-                    )]))
-                && host.get("Binds")
-                    == Some(&Value::Array(vec![
-                        Value::String("/sys/kernel/security:/sys/kernel/security".to_string()),
-                        Value::String("/etc/apparmor.d:/etc/apparmor.d:ro".to_string()),
-                    ]))
+        if object.get("Env") != Some(&shape.env) {
+            continue;
         }
-    };
-    if !host_ok {
-        return Err("fence HostConfig must be exactly Cello's installer".to_string());
+        if object.get("Cmd") != Some(&shape.cmd) {
+            continue;
+        }
+        let labels = object.get("Labels").and_then(Value::as_object);
+        let Some(labels) = labels else { continue };
+        let mut label_keys: Vec<String> = labels.keys().cloned().collect();
+        label_keys.sort();
+        if label_keys != shape.label_keys
+            || !labels.get("cello.node").is_some_and(Value::is_string)
+            || labels.get("cello.fence") != Some(&Value::String("1".to_string()))
+        {
+            continue;
+        }
+        if object.get("HostConfig") != Some(&shape.host_config) {
+            continue;
+        }
+        matched = Some((kind, shape));
+        break;
     }
-    let node = labels.get("cello.node").cloned().unwrap_or(Value::Null);
-    // Echo the admitted shape: every byte below was pinned above, and the
-    // image becomes the runner's own.
-    let (env, host_config) = match shape {
-        Shape::Docker => (
-            serde_json::json!([format!("CELLO_NFT={}", fence_payload())]),
-            serde_json::json!({ "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] }),
-        ),
-        Shape::Podman => (
-            serde_json::json!([format!("CELLO_NFT={}", fence_payload_for(true))]),
-            serde_json::json!({ "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] }),
-        ),
-        Shape::PodmanApparmor => (
-            serde_json::json!([
-                format!("CELLO_NFT={}", fence_payload_for(true)),
-                "CELLO_APPARMOR=1",
-                format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"),
-            ]),
-            serde_json::json!({
-                "NetworkMode": "host",
-                "CapAdd": ["NET_ADMIN", "MAC_ADMIN"],
-                "SecurityOpt": ["apparmor=unconfined"],
-                "Binds": [
-                    "/sys/kernel/security:/sys/kernel/security",
-                    "/etc/apparmor.d:/etc/apparmor.d:ro",
-                ],
-            }),
-        ),
+    let Some((_kind, shape)) = matched else {
+        return Err("fence body must be exactly Cello's installer".to_string());
     };
+    let node = object
+        .get("Labels")
+        .and_then(|labels| labels.get("cello.node"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    // Echo the admitted shape: every byte below was compared against the
+    // manifest above, and the image becomes the runner's own.
     Ok(serde_json::json!({
         "Image": trusted_image,
-        "Entrypoint": ["sh", "-c", FENCE_CMD],
-        "Env": env,
+        "Entrypoint": shape.cmd,
+        "Env": shape.env,
         "Labels": {
             "cello.node": node,
             "cello.fence": "1",
             FLEET_LABEL: fleet,
             INSTALL_LABEL: install(),
         },
-        "HostConfig": host_config,
+        "HostConfig": shape.host_config,
     }))
 }
 
-/// Validate an exec-create body (Cello `exec_create_body`,
-/// `container.rs`, plus the attachless kill form): the stdio
-/// wiring, command, environment, directory and user — no privilege bit, no
-/// detach extras. The kill form is `sh -c` over a `/proc` scan for the
-/// exec's `CELLO_EXEC_ID` marker, run as the exec's user when it had one.
-/// `Tty` may be true (a PTY exec, whose attach flags Cello sends exactly as
-/// for a plain one) or false.
+/// Validate an exec-create body: the manifest's `exec_create_fields` union
+/// the `kill_exec_fields` (the plain form and the attachless kill form).
+/// The stdio wiring, command, environment, directory and user stay
+/// structural — no privilege bit, no detach extras. The kill form's `Cmd`
+/// is intentionally not compared against the kill-scan template: an exec
+/// Cmd is tenant code either way, so pinning its bytes would add no
+/// boundary. `Tty` may be true (a PTY exec, whose attach flags Cello sends
+/// exactly as for a plain one) or false.
 pub fn validate_exec_create(body: &Value) -> Result<(), String> {
     let Some(object) = body.as_object() else {
         return Err("exec body must be an object".to_string());
     };
-    if let Some(key) = keys_subset(
-        object,
-        &[
-            "AttachStdin",
-            "AttachStdout",
-            "AttachStderr",
-            "Tty",
-            "Cmd",
-            "Env",
-            "WorkingDir",
-            "User",
-        ],
-    ) {
+    let (always, conditional) = super::manifest::exec_field_sets()
+        .map_err(|e| format!("exec fields unverifiable: {e}"))?;
+    let mut allowed: Vec<&str> = always.iter().map(String::as_str).collect();
+    allowed.extend(conditional.iter().map(String::as_str));
+    if let Some(key) = keys_subset(object, &allowed) {
         return Err(format!("exec takes no {key:?}"));
     }
     for key in ["AttachStdin", "AttachStdout", "AttachStderr"] {
@@ -888,50 +686,90 @@ pub fn validate_exec_resize_query(query: Option<&str>) -> Result<String, String>
         _ => Err("resize needs ?h=<rows>&w=<cols>".to_string()),
     }
 }
+/// Validate a remove query: exactly the literal template the manifest
+/// documents for every remove call (`?force=true`). Returns the query to
+/// forward.
+pub fn validate_remove_query(query: Option<&str>) -> Result<String, String> {
+    let templates = distinct_query_templates("DELETE", "/containers/{id}")?;
+    let [Some(expected)] = templates.as_slice() else {
+        return Err("remove route not in the engine manifest".to_string());
+    };
+    match query {
+        Some(actual) if actual == expected.as_str() => Ok(expected.clone()),
+        _ => Err(format!("remove takes ?{expected}")),
+    }
+}
 
-/// Validate a bridge create body: exactly Cello's (`container.rs`)
-/// for one of the two bridges, with the matching isolation flag and host
-/// interface name. The runner owns the bridges; anything else is refused.
+/// Validate a logs query: exactly the literal template the manifest
+/// documents (`?stdout=true&stderr=true&tail=50`). Returns the query to
+/// forward.
+pub fn validate_logs_query(query: Option<&str>) -> Result<String, String> {
+    let templates = distinct_query_templates("GET", "/containers/{id}/logs")?;
+    let [Some(expected)] = templates.as_slice() else {
+        return Err("logs route not in the engine manifest".to_string());
+    };
+    match query {
+        Some(actual) if actual == expected.as_str() => Ok(expected.clone()),
+        _ => Err(format!("logs takes ?{expected}")),
+    }
+}
+
+/// Validate a kill query: the manifest's two kill templates,
+/// `?signal=SIGKILL` or `?signal={signal}` with a numeric `uint32` slot.
+/// Returns the canonical query to forward.
+pub fn validate_kill_query(query: Option<&str>) -> Result<String, String> {
+    let templates = distinct_query_templates("POST", "/containers/{name}/kill")?;
+    let query = query.unwrap_or("");
+    for template in templates.into_iter().flatten() {
+        if !template.contains('{') {
+            if query == template {
+                return Ok(template);
+            }
+        } else if template == "signal={signal}" {
+            if let Some(number) = query.strip_prefix("signal=") {
+                // The slot rule from the manifest: `kill -N`, digits only,
+                // parsed as a `uint32` (so `007` forwards as `signal=7`).
+                if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(signal) = number.parse::<u32>() {
+                        return Ok(format!("signal={signal}"));
+                    }
+                }
+            }
+        }
+    }
+    Err("kill takes ?signal=SIGKILL or ?signal=<N>".to_string())
+}
+
+/// Validate that a call the manifest documents without a query template
+/// carries no query (container start/wait/inspect forward the bare path).
+pub fn validate_no_query(query: Option<&str>, what: &str) -> Result<(), String> {
+    match query {
+        None | Some("") => Ok(()),
+        _ => Err(format!("{what} takes no query")),
+    }
+}
+
+/// The distinct query templates one manifest call documents (`None` per
+/// entry means the call sends no query). Fail-closed when the manifest
+/// cannot say: the caller refuses instead of guessing.
+fn distinct_query_templates(method: &str, template: &str) -> Result<Vec<Option<String>>, String> {
+    super::manifest::query_templates(method, template)
+        .ok_or_else(|| format!("{method} {template} not in the engine manifest"))
+}
+
+/// Validate a bridge create body: the runner owns the bridges, so only the
+/// manifest's own network-create bodies pass — compared by canonical
+/// sha256, which pins every key, value and option without copying a byte
+/// here. Anything else is refused.
 pub fn validate_network_create(body: &Value) -> Result<(), String> {
-    let Some(object) = body.as_object() else {
-        return Err("network body must be an object".to_string());
-    };
-    if object.len() != 4
-        || keys_subset(object, &["Name", "Driver", "Internal", "Options"]).is_some()
-    {
+    let shas =
+        super::manifest::network_body_shas().map_err(|e| format!("network body unverifiable: {e}"))?;
+    // Canonical bytes (sorted keys, array order kept): the manifest hashes
+    // the same form, so key order on the wire never matters and every
+    // value still must match exactly.
+    let canonical = body.to_string();
+    if !shas.contains(&super::manifest::sha256_of(canonical.as_bytes())) {
         return Err("network body must be exactly Cello's bridge".to_string());
-    }
-    let name = object.get("Name").and_then(Value::as_str).unwrap_or("");
-    if !valid_network_name(name) {
-        return Err("network Name must be cello or cello-internal".to_string());
-    }
-    if object.get("Driver") != Some(&Value::String("bridge".to_string())) {
-        return Err("network Driver must be bridge".to_string());
-    }
-    let internal = name == INTERNAL_NETWORK;
-    if object.get("Internal") != Some(&Value::Bool(internal)) {
-        return Err("network Internal must match its bridge".to_string());
-    }
-    let bridge = if internal {
-        INTERNAL_BRIDGE
-    } else {
-        OPEN_BRIDGE
-    };
-    let options = object.get("Options").and_then(Value::as_object);
-    let Some(options) = options else {
-        return Err("network Options must be exactly Cello's bridge".to_string());
-    };
-    // Cello's exact bridge body, per engine: Docker carries `enable_icc`
-    // plus the bridge name, Podman the bridge name alone (Cello 0.3.6
-    // never sends the ICC option to Podman). Anything else is refused.
-    let named =
-        options.get("com.docker.network.bridge.name") == Some(&Value::String(bridge.to_string()));
-    let isolated = options.get("com.docker.network.bridge.enable_icc")
-        == Some(&Value::String("false".to_string()));
-    let docker = options.len() == 2 && isolated && named;
-    let podman = options.len() == 1 && named;
-    if !(docker || podman) {
-        return Err("network Options must be exactly Cello's bridge".to_string());
     }
     Ok(())
 }
