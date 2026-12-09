@@ -639,7 +639,9 @@ async fn resolve_receipt(
             let labels = project_labels::list_labels(pool, &row.id)
                 .await
                 .map_err(internal)?;
-            Ok(ReceiptOutcome::Replay(Box::new(project_from_row(&row, labels))))
+            Ok(ReceiptOutcome::Replay(Box::new(project_from_row(
+                &row, labels,
+            ))))
         }
     }
 }
