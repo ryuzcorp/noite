@@ -263,6 +263,10 @@ pub fn router_with_github(
             &state,
             state.config.dashboard_origins.clone(),
         ))
+        // The large-body v2 commits route carries its own middleware stack
+        // (scoped grant, response policy, dashboard CORS + origin check)
+        // with a 25 MiB-decoded body budget instead of the `/v2` 64 KiB one.
+        .merge(api::farol_commits::commit_router(&state))
         .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
         // Stock-`void`-CLI compatibility (SPEC-V2 §13, spike): Void platform
         // paths live where the CLI expects them, outside the v1 bearer and

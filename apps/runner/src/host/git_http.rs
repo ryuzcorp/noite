@@ -351,6 +351,13 @@ pub(crate) async fn init_repos(state: &AppState, slug: &str) -> anyhow::Result<(
 /// it, and the Git advertisement and fetch paths hide it.
 pub const PREVIEW_REF_PREFIX: &str = "refs/previews/";
 
+/// The draft namespace (`POST /v2/projects/{id}/commits` with a draft
+/// target). Drafts move only through the v2 commits API (compare-and-swap
+/// writes, promotion to `main`); the Git advertisement and fetch paths hide
+/// them exactly like the retired preview namespace, and the push policy
+/// below refuses them to non-admin roles.
+pub const DRAFT_REF_PREFIX: &str = "refs/drafts/";
+
 /// Every ref the runner tracks in a mirror: branches and tags.
 pub(crate) async fn list_refs(bare: &Path) -> anyhow::Result<HashMap<String, String>> {
     let out = exec::run_cmd(
@@ -742,6 +749,8 @@ pub async fn info_refs(
         &[
             "-c",
             &format!("uploadpack.hideRefs={PREVIEW_REF_PREFIX}"),
+            "-c",
+            &format!("uploadpack.hideRefs={DRAFT_REF_PREFIX}"),
             prog,
             "--stateless-rpc",
             "--advertise-refs",
@@ -801,6 +810,8 @@ pub async fn upload_pack(
         &[
             "-c",
             &format!("uploadpack.hideRefs={PREVIEW_REF_PREFIX}"),
+            "-c",
+            &format!("uploadpack.hideRefs={DRAFT_REF_PREFIX}"),
             "upload-pack",
             "--stateless-rpc",
             bare_arg,

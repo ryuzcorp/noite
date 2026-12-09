@@ -19,7 +19,7 @@ pub const MAX_PATCH: usize = 1024 * 1024;
 /// tree), not a checkout size. `truncated` marks a capped listing.
 pub const MAX_TREE_FILES: usize = 5_000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeEntry {
     pub path: String,
@@ -30,7 +30,7 @@ pub struct TreeEntry {
     pub mode: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeResponse {
     pub sha: String,
@@ -38,11 +38,15 @@ pub struct TreeResponse {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobResponse {
+    /// The resolved revision this blob was read at.
     pub sha: String,
     pub path: String,
+    /// The blob id (40 hex): the v2 commits API takes it back as a per-file
+    /// compare-and-swap pin (`expectBlob`).
+    pub blob: String,
     pub size: u64,
     pub truncated: bool,
     pub binary: bool,
@@ -231,6 +235,7 @@ pub async fn read_blob(
     Ok(BlobResponse {
         sha: rev.to_string(),
         path: path.to_string(),
+        blob: sha,
         size,
         truncated,
         binary,

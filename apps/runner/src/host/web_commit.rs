@@ -132,6 +132,16 @@ pub async fn web_commit(
     .await
 }
 
+/// Which refs a commit may resolve its base and precondition against. The v1
+/// browser flow resolves caller-side (reserved namespaces refused, shas only
+/// when visible from a branch or tag); the v2 API additionally understands
+/// its own `refs/drafts/*` refs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolveScope {
+    User,
+    Api,
+}
+
 #[allow(clippy::too_many_arguments)] // the public surface shares one implementation
 async fn commit_into(
     state: &AppState,
@@ -143,14 +153,206 @@ async fn commit_into(
     from_sha: Option<&str>,
     expected_tip: Option<&str>,
 ) -> anyhow::Result<String> {
+    // A caller-supplied branch, never a full ref: `refs/…` would be stored as
+    // `refs/heads/refs/…`, shadowing the runner's reserved namespaces. A branch
+    // already stored under such a name stays readable, but no new commit grows it.
+    let branch = branch.unwrap_or(DEFAULT_BRANCH);
+    if !forge::valid_user_branch_name(branch) {
+        bail!("invalid branch {branch:?}");
+    }
+    commit_inner(
+        state,
+        app,
+        actor,
+        message,
+        changes,
+        &format!("refs/heads/{branch}"),
+        from_sha,
+        expected_tip,
+        None,
+        &[],
+        ResolveScope::User,
+    )
+    .await
+}
+
+/// Commit through the v2 API onto any publishable ref (a branch or a draft
+/// ref): `from_sha` starts a ref that does not exist yet (an existing ref
+/// grows from its own tip; without either, `main`'s tip, else a root
+/// commit), `expected_tip` is the compare-and-swap precondition (a moved ref
+/// is refused with "tip moved" before any object lands), `copy_tree_from`
+/// copies another commit's whole tree instead of applying `changes` (a
+/// rollback in one commit; never mixed with changes, moves, deletes or blob
+/// pins), and `expect_blobs` pins individual files to the blob id the caller
+/// read (a stale file is refused with "blob conflict"). Returns the new
+/// commit sha. Publishing follows the normal path (`publish_refname`):
+/// moving `main` notifies the deploy pipeline, a draft move never deploys.
+#[allow(clippy::too_many_arguments)] // the commit surface: one call per field the body carries
+pub async fn commit_api_ref(
+    state: &AppState,
+    app: &App,
+    actor: &Identity,
+    message: &str,
+    changes: WebChanges<'_>,
+    refname: &str,
+    from_sha: Option<&str>,
+    expected_tip: Option<&str>,
+    copy_tree_from: Option<&str>,
+    expect_blobs: &[(String, String)],
+) -> anyhow::Result<String> {
+    if !forge::publishable_ref(refname) {
+        bail!("invalid ref {refname:?}");
+    }
+    commit_inner(
+        state,
+        app,
+        actor,
+        message,
+        changes,
+        refname,
+        from_sha,
+        expected_tip,
+        copy_tree_from,
+        expect_blobs,
+        ResolveScope::Api,
+    )
+    .await
+}
+
+/// `resolve_for` for one ref under `scope`.
+async fn resolve_for(
+    bare: &std::path::Path,
+    scope: ResolveScope,
+    reference: &str,
+) -> anyhow::Result<String> {
+    match scope {
+        ResolveScope::User => forge::resolve_user_ref(bare, reference).await,
+        ResolveScope::Api => forge::resolve_api_ref(bare, reference).await,
+    }
+}
+
+/// The shared commit path: validate, resolve the parent, check the
+/// precondition and the blob pins, build the commit, publish with the same
+/// CAS the check used so a racing writer cannot slip through.
+#[allow(clippy::too_many_arguments)] // one implementation for both surfaces
+async fn commit_inner(
+    state: &AppState,
+    app: &App,
+    actor: &Identity,
+    message: &str,
+    changes: WebChanges<'_>,
+    refname: &str,
+    from_sha: Option<&str>,
+    expected_tip: Option<&str>,
+    copy_tree_from: Option<&str>,
+    expect_blobs: &[(String, String)],
+    scope: ResolveScope,
+) -> anyhow::Result<String> {
     let WebChanges {
         files,
         moves,
         deletes,
     } = changes;
-    if files.is_empty() && moves.is_empty() && deletes.is_empty() {
+    let copying = copy_tree_from.is_some();
+    if copying && (!files.is_empty() || !moves.is_empty() || !deletes.is_empty()) {
+        bail!("a commit copying a tree carries no writes, moves or deletes");
+    }
+    if copying && !expect_blobs.is_empty() {
+        bail!("a commit copying a tree carries no blob pins");
+    }
+    if !copying && files.is_empty() && moves.is_empty() && deletes.is_empty() {
         bail!("commit needs at least one write, move or delete");
     }
+    let message = validate_inputs(actor, message, files, moves, deletes)?;
+    let bare = forge::read_mirror(state, &app.slug).await?;
+    let refs = list_refs(&bare).await?;
+    // The ref this commit moves, and the parent it grows from: an existing
+    // ref grows from its own tip (fromSha/main/root on creation).
+    let existing = refs.get(refname).cloned();
+    let parent = match &existing {
+        Some(sha) => Some(sha.clone()),
+        None => match from_sha {
+            Some(from) => Some(resolve_for(&bare, scope, from).await?),
+            None => refs.get(&format!("refs/heads/{DEFAULT_BRANCH}")).cloned(),
+        },
+    };
+    // The caller's precondition, checked before any object is written: a tip
+    // that moved since it read the ref is refused, and its commit never
+    // lands. The publish below carries the same value, so the window between
+    // this check and the ref write cannot let a racing push through either.
+    // A draft target resolves its tip internally: the tip is usually a
+    // draft-only sha no caller-side resolver would accept, and the equality
+    // check below reveals nothing beyond the comparison itself.
+    let expected_old = match expected_tip {
+        Some(tip) => {
+            let tip_sha = if scope == ResolveScope::Api && forge::is_draft_ref(refname) {
+                forge::resolve_ref(&bare, tip).await?
+            } else {
+                resolve_for(&bare, scope, tip).await?
+            };
+            let current = refs.get(refname).cloned();
+            if current.as_deref() != Some(tip_sha.as_str()) {
+                bail!("tip moved under this update: {refname} is {current:?}, expected {tip_sha}");
+            }
+            Some(tip_sha)
+        }
+        None => refs.get(refname).cloned(),
+    };
+    // Per-file pins, against the parent the commit will grow from: an absent
+    // file and a changed blob both read as a conflict naming both sides, so
+    // the caller re-reads and retries with the fresh blob.
+    if !expect_blobs.is_empty() {
+        let Some(parent) = parent.as_deref() else {
+            bail!("blob pins need a base commit, but {refname} has none");
+        };
+        let git_dir = format!("--git-dir={}", bare.display());
+        for (path, expected) in expect_blobs {
+            validate_web_path(path)?;
+            match tree_entry(&git_dir, parent, path).await? {
+                Some(entry) if entry.kind == "blob" && entry.sha == *expected => {}
+                Some(entry) => {
+                    bail!(
+                        "blob conflict in {path}: expected {expected}, current {}",
+                        entry.sha
+                    )
+                }
+                None => bail!("blob conflict in {path}: expected {expected}, current <deleted>"),
+            }
+        }
+    }
+    let sha = match copy_tree_from {
+        Some(src) => {
+            let src_sha = resolve_for(&bare, scope, src).await?;
+            let tree =
+                forge::git_out(&bare, &["rev-parse", &format!("{src_sha}^{{tree}}")]).await?;
+            commit_tree(&bare, parent.as_deref(), actor, message, tree.trim()).await?
+        }
+        None => {
+            build_commit(
+                &bare,
+                parent.as_deref(),
+                actor,
+                message,
+                files,
+                moves,
+                deletes,
+            )
+            .await?
+        }
+    };
+    forge::publish_refname(state, app, refname, expected_old.as_deref(), Some(&sha)).await?;
+    Ok(sha)
+}
+
+/// Input validation both commit surfaces share: sizes, the message, the
+/// actor, every path, and the move shape. Returns the trimmed message.
+fn validate_inputs<'m>(
+    actor: &Identity,
+    message: &'m str,
+    files: &[WebFile],
+    moves: &[WebMove],
+    deletes: &[String],
+) -> anyhow::Result<&'m str> {
     if files.len() > MAX_COMMIT_WRITES {
         bail!("commit exceeds {MAX_COMMIT_WRITES} writes");
     }
@@ -198,53 +400,41 @@ async fn commit_into(
         }
     }
     validate_moves(moves, files, deletes)?;
-    let bare = forge::read_mirror(state, &app.slug).await?;
-    let refs = list_refs(&bare).await?;
-    // The ref this commit moves, and the parent it grows from: a branch grows
-    // from its own tip (fromSha/main/root on creation).
-    let branch = branch.unwrap_or(DEFAULT_BRANCH);
-    // A caller-supplied branch, never a full ref: `refs/…` would be stored as
-    // `refs/heads/refs/…`, shadowing the runner's reserved namespaces. A branch
-    // already stored under such a name stays readable, but no new commit grows it.
-    if !forge::valid_user_branch_name(branch) {
-        bail!("invalid branch {branch:?}");
+    Ok(message)
+}
+
+/// A commit with an already-built tree (the v2 copy-tree shape): the tree of
+/// another commit, parented on the ref's current tip (or a root commit when
+/// the ref starts empty).
+async fn commit_tree(
+    bare: &std::path::Path,
+    parent: Option<&str>,
+    actor: &Identity,
+    message: &str,
+    tree: &str,
+) -> anyhow::Result<String> {
+    let git_dir = format!("--git-dir={}", bare.display());
+    let mut args = vec![git_dir.as_str(), "commit-tree", tree];
+    if let Some(parent) = parent {
+        args.push("-p");
+        args.push(parent);
     }
-    let refname = format!("refs/heads/{branch}");
-    let existing = refs.get(&refname).cloned();
-    let parent = match &existing {
-        Some(sha) => Some(sha.clone()),
-        None => match from_sha {
-            Some(from) => Some(forge::resolve_user_ref(&bare, from).await?),
-            None => refs.get(&format!("refs/heads/{DEFAULT_BRANCH}")).cloned(),
-        },
-    };
-    // The caller's precondition, checked before any object is written: a tip
-    // that moved since it read the branch is refused, and its commit never
-    // lands. The publish below carries the same value, so the window between
-    // this check and the ref write cannot let a racing push through either.
-    let expected_old = match expected_tip {
-        Some(tip) => {
-            let tip_sha = forge::resolve_user_ref(&bare, tip).await?;
-            let current = refs.get(&refname).cloned();
-            if current.as_deref() != Some(tip_sha.as_str()) {
-                bail!("tip moved under this update: {refname} is {current:?}, expected {tip_sha}");
-            }
-            Some(tip_sha)
-        }
-        None => refs.get(&refname).cloned(),
-    };
-    let sha = build_commit(
-        &bare,
-        parent.as_deref(),
-        actor,
-        message,
-        files,
-        moves,
-        deletes,
+    args.push("-m");
+    args.push(message);
+    let commit = exec::run_cmd(
+        "git",
+        &args,
+        None,
+        &[
+            ("GIT_AUTHOR_NAME", &actor.name),
+            ("GIT_AUTHOR_EMAIL", &actor.email),
+            ("GIT_COMMITTER_NAME", &actor.name),
+            ("GIT_COMMITTER_EMAIL", &actor.email),
+        ],
+        Duration::from_secs(30),
     )
     .await?;
-    forge::publish_refname(state, app, &refname, expected_old.as_deref(), Some(&sha)).await?;
-    Ok(sha)
+    Ok(commit.trim().to_string())
 }
 
 /// Reject bad file moves before anything touches git: same path, duplicate

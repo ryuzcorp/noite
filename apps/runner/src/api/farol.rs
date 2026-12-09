@@ -21,8 +21,8 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_audit, farol_data, farol_grants, farol_mcp, farol_ops, farol_pairing, farol_previews,
-    farol_projects, farol_replay, farol_sandbox, farol_streams, farol_workflows,
+    farol_audit, farol_commits, farol_data, farol_grants, farol_mcp, farol_ops, farol_pairing,
+    farol_previews, farol_projects, farol_replay, farol_sandbox, farol_streams, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -79,7 +79,7 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+pub(crate) async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     // MCP clients learn the authorization server from the challenge.
     let mcp = req.uri().path() == "/v2/mcp";
     let Some(token) = bearer(req.headers()) else {
@@ -114,7 +114,7 @@ async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> R
 
 // Translate legacy service/extractor errors at the transport edge. Do not
 // return arbitrary SQL, object-store, build, or filesystem error chains.
-async fn response_policy(req: Request, next: Next) -> Response {
+pub(crate) async fn response_policy(req: Request, next: Next) -> Response {
     // Client-wait budgets longer than the 15 s default for the data routes
     // whose backends legitimately run longer (streaming R2 bodies, D1/R2
     // mutations). The budget bounds the client's wait; spawned mutation
@@ -240,6 +240,7 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(farol_audit::AuditApi::openapi());
     api.merge(farol_grants::GrantsApi::openapi());
     api.merge(farol_ops::OpsApi::openapi());
+    api.merge(farol_commits::CommitsApi::openapi());
     api.merge(farol_pairing::PairingApi::openapi());
     api.merge(farol_replay::ReplayApi::openapi());
     api.merge(farol_previews::PreviewApi::openapi());
@@ -297,6 +298,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
     Router::new()
         .merge(farol_projects::router())
         .merge(farol_audit::router())
+        .merge(farol_commits::router())
         .merge(farol_grants::router())
         .merge(farol_previews::router())
         .merge(farol_ops::router())

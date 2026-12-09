@@ -38,8 +38,7 @@ const MAX_COMPARE_COMMITS: usize = 250;
 const US: char = '\u{1f}';
 
 /// One commit's metadata, as the UI lists it.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitCommitSummary {
     pub sha: String,
     pub parents: Vec<String>,
@@ -52,8 +51,7 @@ pub struct GitCommitSummary {
 }
 
 /// One branch tip, with its distance from `main`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitBranch {
     pub name: String,
     pub sha: String,
@@ -66,8 +64,7 @@ pub struct GitBranch {
 
 /// Every branch plus what the Source page needs to pick a default: the
 /// deployed sha when there is one.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitRefs {
     pub default_branch: String,
     pub deployed_sha: Option<String>,
@@ -75,16 +72,14 @@ pub struct GitRefs {
 }
 
 /// One page of history. `nextSkip` is null on the last page.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitLog {
     pub commits: Vec<GitCommitSummary>,
     pub next_skip: Option<i64>,
 }
 
 /// How one file changed between two trees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub enum GitFileStatus {
     Added,
     Modified,
@@ -93,8 +88,7 @@ pub enum GitFileStatus {
 }
 
 /// One file in a diff. `additions`/`deletions` are null for a binary file.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitFileStat {
     pub path: String,
     pub old_path: Option<String>,
@@ -105,8 +99,7 @@ pub struct GitFileStat {
 
 /// One commit: metadata, body, files and the patch against its first parent
 /// (or the empty tree for a root commit).
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitCommitDetail {
     pub commit: GitCommitSummary,
     pub body: String,
@@ -117,8 +110,7 @@ pub struct GitCommitDetail {
 
 /// `base..head`: the commits only on `head`, the three-dot file list and
 /// patch, and whether a squash merge would land cleanly.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct GitCompare {
     pub base: String,
     pub head: String,
@@ -495,11 +487,64 @@ pub async fn publish_refname(
     Ok(())
 }
 
-/// A ref a server-side move may write: a branch.
+/// A draft id the v2 commits API will write: 1..=64 chars over
+/// `[A-Za-z0-9._-]`, never starting with `.` or `-` (git's own rules plus
+/// CLI-flag safety), never ending with `.`, no `..`, no `.lock` tail — the
+/// branch-name shape minus `/`, so one id can never name two refs.
+pub fn valid_draft_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 || id.starts_with(['.', '-']) {
+        return false;
+    }
+    if id.ends_with('/') || id.ends_with('.') || id == "@" {
+        return false;
+    }
+    if id.contains("..") || id.contains("@{") || id.contains("//") {
+        return false;
+    }
+    if id.chars().any(|c| {
+        c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '/')
+    }) {
+        return false;
+    }
+    !id.split('.').any(|c| c.is_empty()) && !id.ends_with(".lock")
+}
+
+/// The full ref a draft id lives at.
+pub fn draft_refname(id: &str) -> String {
+    format!("{}{id}", crate::host::git_http::DRAFT_REF_PREFIX)
+}
+
+/// Whether `reference` names a draft ref with a valid id.
+pub fn is_draft_ref(reference: &str) -> bool {
+    reference
+        .strip_prefix(crate::host::git_http::DRAFT_REF_PREFIX)
+        .is_some_and(valid_draft_id)
+}
+
+/// Resolve a v2 API ref: a draft ref resolves internally (validated first,
+/// so an invalid id is a 400, never a resolve probe), anything else goes
+/// through the caller-side resolver (reserved namespaces refused, shas only
+/// when visible from a branch or tag). Only the v2 commits/reads and preview
+/// paths use this; the v1 surfaces keep `resolve_user_ref` and never see
+/// drafts.
+pub async fn resolve_api_ref(bare: &Path, reference: &str) -> anyhow::Result<String> {
+    if let Some(id) = reference.strip_prefix(crate::host::git_http::DRAFT_REF_PREFIX) {
+        if !valid_draft_id(id) {
+            bail!("invalid draft ref {reference:?}");
+        }
+        return resolve_ref(bare, reference).await;
+    }
+    resolve_user_ref(bare, reference).await
+}
+
+/// A ref a server-side move may write: a branch, or a draft ref. Drafts
+/// publish exactly like a push (bundles + manifest + tip notify) but no
+/// deploy target tracks them, so they never deploy production — see
+/// `drain_tip`.
 pub fn publishable_ref(refname: &str) -> bool {
     match refname.strip_prefix("refs/heads/") {
         Some(branch) => valid_branch_name(branch),
-        None => false,
+        None => is_draft_ref(refname),
     }
 }
 
@@ -828,8 +873,6 @@ pub async fn log(
     skip: i64,
     limit: Option<i64>,
 ) -> anyhow::Result<GitLog> {
-    let skip = skip.max(0);
-    let limit = limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT);
     let empty = GitLog {
         commits: Vec::new(),
         next_skip: None,
@@ -848,6 +891,22 @@ pub async fn log(
             }
         }
     };
+    log_at(bare, &start, path, skip, limit).await
+}
+
+/// One page of history from an already-resolved commit sha. The v2 reads use
+/// this after draft-aware resolution (`resolve_api_ref`); `log` keeps the
+/// caller-side resolver for the v1 surfaces.
+pub async fn log_at(
+    bare: &Path,
+    start: &str,
+    path: Option<&str>,
+    skip: i64,
+    limit: Option<i64>,
+) -> anyhow::Result<GitLog> {
+    let skip = skip.max(0);
+    let limit = limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT);
+    let start = start.to_string();
     // One extra commit tells us whether another page exists.
     let probe = limit + 1;
     let mut args: Vec<String> = vec![
@@ -879,6 +938,12 @@ pub async fn log(
 /// empty tree for a root commit).
 pub async fn commit_detail(bare: &Path, reference: &str) -> anyhow::Result<GitCommitDetail> {
     let sha = resolve_user_ref(bare, reference).await?;
+    commit_detail_at(bare, &sha).await
+}
+
+/// One commit with its files and patch from an already-resolved sha. The v2
+/// reads use this after draft-aware resolution (`resolve_api_ref`).
+pub async fn commit_detail_at(bare: &Path, sha: &str) -> anyhow::Result<GitCommitDetail> {
     let summary = git_out(
         bare,
         &["show", "-s", &format!("--format={}", log_format()), &sha],
@@ -889,8 +954,8 @@ pub async fn commit_detail(bare: &Path, reference: &str) -> anyhow::Result<GitCo
     let body = git_out(bare, &["show", "-s", "--format=%B", &sha]).await?;
     let body = commit_body(&body);
     let target = match commit.parents.first() {
-        Some(parent) => DiffTarget::Pair(parent.clone(), sha.clone()),
-        None => DiffTarget::Root(sha.clone()),
+        Some(parent) => DiffTarget::Pair(parent.clone(), sha.to_string()),
+        None => DiffTarget::Root(sha.to_string()),
     };
     let files = diff_files(bare, &target).await?;
     let (patch, truncated) = cap_patch(diff_patch(bare, &target).await?);
@@ -914,8 +979,23 @@ pub async fn compare(
 ) -> anyhow::Result<GitCompare> {
     let base_sha = resolve_user_ref(bare, base).await?;
     let head_sha = resolve_user_ref(bare, head).await?;
-    let merge_base = merge_base(bare, &base_sha, &head_sha).await?;
-    let (behind, ahead) = ahead_behind(bare, &base_sha, &head_sha).await?;
+    compare_shas(cfg, slug, bare, base, &base_sha, head, &head_sha).await
+}
+
+/// `base..head` from already-resolved shas, echoing the caller's labels. The
+/// v2 diff uses this after draft-aware resolution (`resolve_api_ref`); the
+/// merge check still runs `merge-tree` on the resolved pair.
+pub async fn compare_shas(
+    cfg: &Config,
+    slug: &str,
+    bare: &Path,
+    base: &str,
+    base_sha: &str,
+    head: &str,
+    head_sha: &str,
+) -> anyhow::Result<GitCompare> {
+    let merge_base = merge_base(bare, base_sha, head_sha).await?;
+    let (behind, ahead) = ahead_behind(bare, base_sha, head_sha).await?;
     let range = match &merge_base {
         // `base..head` and `mergeBase..head` select the same commits;
         // naming the merge base keeps the intent explicit.
@@ -926,12 +1006,12 @@ pub async fn compare(
     let target = DiffTarget::Range(format!("{base_sha}...{head_sha}"));
     let files = diff_files(bare, &target).await?;
     let (patch, truncated) = cap_patch(diff_patch(bare, &target).await?);
-    let merged = merge_tree(cfg, slug, &base_sha, &head_sha).await?;
+    let merged = merge_tree(cfg, slug, base_sha, head_sha).await?;
     Ok(GitCompare {
         base: base.to_string(),
         head: head.to_string(),
-        base_sha,
-        head_sha,
+        base_sha: base_sha.to_string(),
+        head_sha: head_sha.to_string(),
         merge_base,
         ahead,
         behind,

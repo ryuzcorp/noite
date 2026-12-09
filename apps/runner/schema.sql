@@ -40,6 +40,22 @@ CREATE TABLE IF NOT EXISTS app (
   -- an import, the fetched origin tip after a GitHub sync. NULL for a blank
   -- app or an import that predates the sync lane.
   last_sync_sha TEXT
+
+);
+
+-- Commit idempotency receipts (`POST /v2/projects/{id}/commits`,
+-- `.../promote` with `idempotencyKey`): one row per `(project_id, key)`
+-- naming the sha the first request committed, plus a hash of the request
+-- body so a reused key with a different body is a 409 instead of a replay.
+-- Like every table here: complete shape, idempotent CREATEs only.
+CREATE TABLE IF NOT EXISTS commit_idempotency (
+  project_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, idem_key)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_build_uid ON app(build_uid);

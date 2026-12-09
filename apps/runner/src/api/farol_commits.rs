@@ -1,0 +1,1965 @@
+//! Typed v2 commits API (stack spec §4.6): server-side commits without a
+//! client, draft refs, and the reads Outer needs so it can stop running its
+//! own git server.
+//!
+//! Writes need `project:deploy` on the project, reads `project:read`:
+//!
+//! - `POST /v2/projects/{id}/commits` — file changes (put, delete, rename),
+//!   a message, an author, the expected parent (compare-and-swap) and a target
+//!   ref. `mode: "draft"` writes `refs/drafts/<id>` instead of a branch; a
+//!   draft move publishes exactly like a push but never deploys production
+//!   (no deploy target tracks it — see `drain_tip`). Per-file `expectBlob`
+//!   pins pin files to the blob the caller read (409 `blob_conflict` on a
+//!   stale file); `copyTreeFrom` copies another commit's whole tree (rollback
+//!   in one call, never mixed with changes). Idempotent on `idempotencyKey`.
+//! - `POST /v2/projects/{id}/promote` — fast-forward `main` to a draft's tip
+//!   (the CAS'd publish moves the production ref through the normal deploy
+//!   path) and delete the draft. A moved `main` is refused with 409.
+//! - `DELETE /v2/projects/{id}/drafts/{draft_id}` — discard a draft. A live
+//!   preview on it is torn down with the ref (the env teardown path).
+//! - Reads: `tree`, `files/{*path}`, `search`, `history`, `commits/{sha}`,
+//!   `diff`, and `archives` (zip bytes uploaded to the store, answered as a
+//!   presigned URL valid one hour).
+//!
+//! Size limits mirror the browser commit surface (100 files, 256 KB text,
+//! 10 MB per upload, 25 MB decoded per commit); search caps matches at 200
+//! per call and archives refuse trees over 64 MiB. Paths are validated
+//! before they touch git (no `..`, no absolute paths, no `.git` segments);
+//! the API never creates symlinks (moves re-point existing blobs with their
+//! mode, so a committed symlink keeps working through a rename).
+//!
+//! The MCP/HTTP shared functions below are the seam a future Noite MCP
+//! reuses, so HTTP and MCP cannot disagree.
+
+use std::time::Duration;
+
+use axum::{
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::api_error::ApiError;
+use crate::authority::{Access, Scope};
+use crate::host::{exec, forge, git_http, git_identity, source, web_commit};
+use crate::models::{now_iso, App};
+use crate::AppState;
+
+/// Max `idempotencyKey` length, in bytes (project-create parity).
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+/// Hard ceiling on one archive's total blob bytes.
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Presigned archive URL lifetime, in seconds (stack spec §4.6: 1 h).
+const ARCHIVE_URL_SECS: u64 = 3600;
+/// Max files one search fans out to (per-file `git grep` calls).
+const MAX_SEARCH_FILES: usize = 100;
+/// Max matches one search returns.
+const MAX_SEARCH_MATCHES: usize = 200;
+/// Default/max search matches.
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+/// Max query length, in bytes.
+const MAX_QUERY_BYTES: usize = 512;
+/// Max context lines each side of a search match.
+const MAX_SEARCH_CONTEXT: u8 = 5;
+/// Max search path patterns per call (Outer parity).
+const MAX_SEARCH_PATHS: usize = 20;
+
+fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectRead, Some(project_id), None) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
+    }
+}
+
+fn require_project_deploy(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectDeploy, Some(project_id), None) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("grant cannot change this project"))
+    }
+}
+
+async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<App, ApiError> {
+    crate::db::get_app(pool, id.trim())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("project not found"))
+}
+
+/// Best-effort mutation audit: a failure to append never fails the mutation
+/// itself, it only logs.
+async fn audit_mutation(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project_id: &str,
+    sha: Option<&str>,
+    outcome: &str,
+) {
+    use crate::authority::audit::{write_audit, AuditEntry};
+    let entry = AuditEntry {
+        actor_id: access.principal_id.clone(),
+        grant_id: access.grant_id.clone(),
+        action: action.to_string(),
+        project_id: Some(project_id.to_string()),
+        target_id: None,
+        sha: sha.map(str::to_string),
+        scopes: access.scopes.clone(),
+        outcome: outcome.to_string(),
+    };
+    if let Err(e) = write_audit(pool, &entry).await {
+        tracing::warn!(error = %format!("{e:#}"), action, "commits audit write failed");
+    }
+}
+
+/// The forge's error vocabulary for the v2 reads and ref moves: an unknown
+/// ref is a 404, a malformed one a 400, a lost compare-and-swap a coded 409
+/// (`tip_moved`, so Outer retries against the fresh tip instead of
+/// re-reading), a stale blob pin a coded 409 (`blob_conflict`).
+fn forge_error(e: anyhow::Error) -> ApiError {
+    let msg = format!("{e:#}");
+    if msg.contains("tip moved") {
+        return ApiError::conflict_code("tip_moved", msg);
+    }
+    if msg.contains("blob conflict") {
+        return ApiError::conflict_code("blob_conflict", msg);
+    }
+    if msg.contains("not found") {
+        return ApiError::not_found(msg);
+    }
+    ApiError::bad(msg)
+}
+
+/// One file write: exactly one of `content` (UTF-8) or `contentBase64` (raw
+/// bytes).
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitPut {
+    /// Repo-relative path.
+    pub path: String,
+    /// UTF-8 content (exactly one of `content`, `contentBase64`).
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Raw bytes, base64-encoded (exactly one of `content`, `contentBase64`).
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    /// Per-file compare-and-swap: the blob id the file read reported. A
+    /// stale blob fails the whole commit with 409 `blob_conflict`, naming
+    /// the current blob; unrelated files never conflict.
+    #[serde(default)]
+    pub expect_blob: Option<String>,
+}
+
+/// One file rename: the blob at `from` is re-pointed at `to` without reading
+/// it (untouched, binary and oversized files all move; a symlink keeps its
+/// mode).
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRename {
+    /// Existing path.
+    pub from: String,
+    /// New path.
+    pub to: String,
+}
+
+/// The commit's author: Outer passes the agent identity through.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitAuthor {
+    /// Display name (1–100 chars; `<`, `>`, newlines stripped).
+    pub name: String,
+    /// Email (must contain `@`, at most 254 bytes).
+    pub email: String,
+}
+
+/// `POST /v2/projects/{project_id}/commits` body.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCommitBody {
+    /// Commit message, 1–500 bytes.
+    pub message: String,
+    /// Who the commit is attributed to.
+    pub author: CommitAuthor,
+    /// Expected parent (compare-and-swap): the sha the target ref must still
+    /// be at. A moved ref is refused with 409 `tip_moved`. Absent keeps
+    /// read-then-write (the ref's current tip, or `main`'s tip for a new
+    /// ref, or a root commit).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Target ref for `mode: "direct"` (default `refs/heads/main`; must be
+    /// `refs/heads/<branch>`). Absent with `mode: "draft"`.
+    #[serde(default)]
+    pub r#ref: Option<String>,
+    /// `"direct"` (default) or `"draft"`. Draft mode writes
+    /// `refs/drafts/<draft>`; the `draft` id is required and `ref` refused.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Draft id for `mode: "draft"` (`[A-Za-z0-9._-]{1,64}`).
+    #[serde(default)]
+    pub draft: Option<String>,
+    /// Copy another commit's whole tree instead of applying changes (rollback
+    /// in one commit): the commit's tree, parented on the target's tip.
+    /// Never mixed with puts, deletes, renames or blob pins.
+    #[serde(default)]
+    pub copy_tree_from: Option<String>,
+    /// Full-file writes (new files or replacements).
+    #[serde(default)]
+    pub puts: Vec<CommitPut>,
+    /// Paths to delete.
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    /// File renames.
+    #[serde(default)]
+    pub renames: Vec<CommitRename>,
+    /// Idempotency key (at most 128 bytes): the same key + principal + body
+    /// replays the first call's sha (`200`); the same key with a different
+    /// body is a 409.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// The created (or replayed) commit.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitCreated {
+    /// The new commit sha.
+    pub sha: String,
+    /// The ref it landed on (`refs/heads/main`, `refs/drafts/<id>`, …).
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+}
+
+/// `POST /v2/projects/{project_id}/promote` body: move `main` to a draft's
+/// tip through the normal deploy path.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteBody {
+    /// Draft id to promote (`refs/drafts/<draft>` must exist).
+    pub draft: String,
+    /// Expected `main` tip (compare-and-swap): a moved `main` is refused
+    /// with 409 `tip_moved`. Absent keeps read-then-write.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Idempotency key (at most 128 bytes): replays the first call's sha.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// The promotion outcome.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Promoted {
+    /// The `main` tip after promotion (the draft's former tip).
+    pub sha: String,
+    /// Always `refs/heads/main`.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// Whether the draft ref was deleted after the move.
+    pub draft_deleted: bool,
+}
+
+/// Lowercase hex encoding for idempotency body hashes (house style: the
+/// bearer digest in `authority.rs` formats the same way).
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// `GET /v2/projects/{project_id}/tree` query.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeQuery {
+    /// Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).
+    #[serde(default)]
+    #[param(required = false)]
+    pub r#ref: Option<String>,
+    /// Only files under this directory.
+    #[serde(default)]
+    #[param(required = false)]
+    pub prefix: Option<String>,
+}
+
+/// `GET /v2/projects/{project_id}/history` query.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryQuery {
+    /// Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).
+    #[serde(default)]
+    #[param(required = false)]
+    pub r#ref: Option<String>,
+    /// Only commits touching this path.
+    #[serde(default)]
+    #[param(required = false)]
+    pub path: Option<String>,
+    /// Commits to skip (the `nextSkip` cursor).
+    #[serde(default)]
+    #[param(required = false)]
+    pub skip: Option<i64>,
+    /// Max commits (default 50, at most 100).
+    #[serde(default)]
+    #[param(required = false)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /v2/projects/{project_id}/diff` query.
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffQuery {
+    /// Base: branch, tag, `refs/drafts/<id>` or sha.
+    pub base: String,
+    /// Head: branch, tag, `refs/drafts/<id>` or sha.
+    pub head: String,
+}
+
+/// `GET /v2/projects/{project_id}/search` query.
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchQuery {
+    /// Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).
+    #[serde(default)]
+    #[param(required = false)]
+    pub r#ref: Option<String>,
+    /// Text to find (fixed string unless `regex`).
+    pub query: String,
+    /// Treat the query as an extended regular expression.
+    #[serde(default)]
+    #[param(required = false)]
+    pub regex: Option<bool>,
+    /// Only files matching these globs (`*`, `?`, `**`; a pattern without
+    /// `/` matches the basename at any depth). At most 20.
+    #[serde(default)]
+    #[param(required = false)]
+    pub paths: Option<Vec<String>>,
+    /// Surrounding lines per match, 0–5 (default 0).
+    #[serde(default)]
+    #[param(required = false)]
+    pub context: Option<u8>,
+    /// Match case-insensitively.
+    #[serde(default)]
+    #[param(required = false)]
+    pub case_insensitive: Option<bool>,
+    /// Match whole words only.
+    #[serde(default)]
+    #[param(required = false)]
+    pub word: Option<bool>,
+    /// Search generated files too (`node_modules/`, `dist/`, lockfiles, …).
+    /// Skipped by default.
+    #[serde(default)]
+    #[param(required = false)]
+    pub include_generated: Option<bool>,
+    /// Max matches (default 50, at most 200).
+    #[serde(default)]
+    #[param(required = false)]
+    pub limit: Option<usize>,
+}
+
+/// One search hit.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchMatch {
+    /// Repo-relative path.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u64,
+    /// The line's text.
+    pub text: String,
+    /// Surrounding context (`context: true`), not the match itself.
+    pub context: bool,
+}
+
+/// A bounded code search.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    /// The resolved ref that was searched.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// The searched commit sha.
+    pub sha: String,
+    /// Matches, in `git grep` order.
+    pub matches: Vec<SearchMatch>,
+    /// `true` when more matches or files exist past the cap.
+    pub truncated: bool,
+}
+
+/// `POST /v2/projects/{project_id}/archives` body.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveBody {
+    /// Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).
+    #[serde(default)]
+    pub r#ref: Option<String>,
+}
+
+/// A one-hour presigned download of the revision's zip.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Archive {
+    /// The archived commit sha.
+    pub sha: String,
+    /// Zip size, in bytes.
+    pub size_bytes: u64,
+    /// Presigned GET URL, valid one hour.
+    pub url: String,
+    /// When the URL stops working (ISO-8601 UTC).
+    pub expires_at: String,
+}
+
+/// v2 route table for this module. The parent merges it into the combined
+/// `/v2` router under the scoped-grant middleware and its 64 KiB body limit,
+/// so the large commit body rides the dedicated `commit_router` below.
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/v2/projects/{project_id}/promote", post(promote_handler))
+        .route(
+            "/v2/projects/{project_id}/drafts/{draft_id}",
+            delete(delete_draft_handler),
+        )
+        .route("/v2/projects/{project_id}/tree", get(tree_handler))
+        .route("/v2/projects/{project_id}/files/{*path}", get(file_handler))
+        .route("/v2/projects/{project_id}/search", get(search_handler))
+        .route("/v2/projects/{project_id}/history", get(history_handler))
+        .route(
+            "/v2/projects/{project_id}/commits/{sha}",
+            get(commit_handler),
+        )
+        .route("/v2/projects/{project_id}/diff", get(diff_handler))
+        .route("/v2/projects/{project_id}/archives", post(archive_handler))
+}
+
+/// The large-body commit route with the same middleware stack as `/v2`
+/// (scoped grant, response policy, dashboard CORS + origin check) but a
+/// 25 MiB-decoded body budget instead of the 64 KiB one. Mounted beside the
+/// `/v2` router, never inside it.
+pub fn commit_router(state: &AppState) -> Router<AppState> {
+    use crate::api::farol::{check_origin, grant, response_policy, DashboardOrigins};
+    let origins: DashboardOrigins = state.config.dashboard_origins.clone();
+    Router::new()
+        .route(
+            "/v2/projects/{project_id}/commits",
+            post(create_commit_handler),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), grant))
+        .layer(DefaultBodyLimit::max(web_commit::MAX_COMMIT_BODY_BYTES))
+        .layer(middleware::from_fn(response_policy))
+        .layer(crate::api::farol::dashboard_cors(&origins))
+        .layer(middleware::from_fn_with_state(origins, check_origin))
+}
+
+/// OpenAPI surface of this module: REST paths plus the schemas they serve.
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(
+        create_commit_handler,
+        promote_handler,
+        delete_draft_handler,
+        tree_handler,
+        file_handler,
+        search_handler,
+        history_handler,
+        commit_handler,
+        diff_handler,
+        archive_handler
+    ),
+    components(schemas(
+        CommitPut,
+        CommitRename,
+        CommitAuthor,
+        CreateCommitBody,
+        CommitCreated,
+        PromoteBody,
+        Promoted,
+        source::TreeResponse,
+        source::TreeEntry,
+        forge::GitLog,
+        forge::GitCommitSummary,
+        forge::GitCommitDetail,
+        forge::GitFileStat,
+        forge::GitFileStatus,
+        forge::GitCompare,
+        SearchMatch,
+        SearchResponse,
+        source::BlobResponse,
+        ArchiveBody,
+        Archive
+    ))
+)]
+pub(super) struct CommitsApi;
+
+/// Resolve a read/commit ref: absent means `main`'s tip (a repo whose `main`
+/// has no commit yet reads 404 with the push hint, like the v1 source
+/// reads); an explicit ref goes through the draft-aware resolver.
+async fn resolve_read_ref(
+    bare: &std::path::Path,
+    reference: Option<&str>,
+) -> Result<String, ApiError> {
+    match reference.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(reference) => forge::resolve_api_ref(bare, reference)
+            .await
+            .map_err(forge_error),
+        None => {
+            let refs = git_http::list_refs(bare)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            refs.get(&format!("refs/heads/{}", forge::DEFAULT_BRANCH))
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found("repository has no commits yet (push to create it)")
+                })
+        }
+    }
+}
+
+/// The app plus its manifest-synced push mirror.
+async fn app_repo(state: &AppState, id: &str) -> Result<(App, std::path::PathBuf), ApiError> {
+    let app = project_lookup(&state.pool, id).await?;
+    let bare = forge::read_mirror(state, &app.slug)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok((app, bare))
+}
+
+/// Validate one idempotency key shape (project-create parity: required
+/// non-empty, at most 128 bytes when present).
+fn idem_key(key: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return Ok(None);
+    };
+    if key.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(ApiError::bad("idempotencyKey is at most 128 bytes"));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// The stable refusal when one idempotency key carries two different
+/// requests: `code` is what clients match on.
+fn idempotency_mismatch() -> ApiError {
+    ApiError::conflict_code(
+        "idempotency_key_mismatch",
+        "idempotency key was already used for a different request",
+    )
+}
+
+enum ReceiptOutcome {
+    Absent,
+    Replay(String),
+    Mismatch,
+}
+
+/// Load the receipt one idempotency key names: absent (or stored for another
+/// principal) replays only for the same principal asking for the same body.
+async fn resolve_receipt(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project_id: &str,
+    idem_key: &str,
+    body_hash: &str,
+) -> Result<ReceiptOutcome, ApiError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT sha, body_hash FROM commit_idempotency \
+         WHERE project_id = ? AND idem_key = ? AND principal_id = ?",
+    )
+    .bind(project_id)
+    .bind(idem_key)
+    .bind(&access.principal_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    match row {
+        None => Ok(ReceiptOutcome::Absent),
+        Some((sha, stored)) if stored == body_hash => Ok(ReceiptOutcome::Replay(sha)),
+        Some(_) => Ok(ReceiptOutcome::Mismatch),
+    }
+}
+
+async fn record_receipt(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project_id: &str,
+    idem_key: &str,
+    body_hash: &str,
+    sha: &str,
+) -> Result<bool, ApiError> {
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO commit_idempotency \
+         (project_id, idem_key, principal_id, sha, body_hash, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(project_id)
+    .bind(idem_key)
+    .bind(&access.principal_id)
+    .bind(sha)
+    .bind(body_hash)
+    .bind(now_iso())
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(inserted.rows_affected() == 1)
+}
+
+/// Hash the commit request body, so a reused key with a different body is a
+/// 409 instead of a replay. Content bytes hash by value (reordered or
+/// retargeted writes are a different request).
+fn commit_body_hash(body: &CreateCommitBody, target: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update([body.puts.len() as u8]);
+    hasher.update(body.message.as_bytes());
+    hasher.update([0]);
+    hasher.update(target.as_bytes());
+    hasher.update([0]);
+    if let Some(parent) = body.parent.as_deref() {
+        hasher.update(parent.as_bytes());
+    }
+    hasher.update([0]);
+    if let Some(src) = body.copy_tree_from.as_deref() {
+        hasher.update(src.as_bytes());
+    }
+    hasher.update([0]);
+    for put in &body.puts {
+        hasher.update(put.path.as_bytes());
+        hasher.update([0]);
+        match (&put.content, &put.content_base64) {
+            (Some(text), _) => hasher.update(text.as_bytes()),
+            (_, Some(b64)) => hasher.update(b64.as_bytes()),
+            _ => {}
+        }
+        hasher.update([1]);
+        if let Some(blob) = put.expect_blob.as_deref() {
+            hasher.update(blob.as_bytes());
+        }
+        hasher.update([2]);
+    }
+    for delete in &body.deletes {
+        hasher.update(delete.as_bytes());
+        hasher.update([3]);
+    }
+    for rename in &body.renames {
+        hasher.update(rename.from.as_bytes());
+        hasher.update([0]);
+        hasher.update(rename.to.as_bytes());
+        hasher.update([4]);
+    }
+    hex_digest(&hasher.finalize())
+}
+
+fn validate_author(author: &CommitAuthor) -> Result<git_identity::Identity, ApiError> {
+    let name: String = author
+        .name
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | '\n' | '\r'))
+        .collect();
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::bad("author.name must be 1-100 chars"));
+    }
+    let email = author.email.trim();
+    if email.is_empty()
+        || email.len() > 254
+        || !email.contains('@')
+        || email.chars().any(char::is_whitespace)
+    {
+        return Err(ApiError::bad("author.email must be a single address"));
+    }
+    Ok(git_identity::Identity {
+        name: name.to_string(),
+        email: email.to_string(),
+    })
+}
+
+fn decode_put(put: &CommitPut) -> Result<web_commit::WebContent, ApiError> {
+    match (&put.content, &put.content_base64) {
+        (Some(_), Some(_)) => Err(ApiError::bad(format!(
+            "{} carries both content and contentBase64 (exactly one)",
+            put.path
+        ))),
+        (None, None) => Err(ApiError::bad(format!(
+            "{} needs content or contentBase64",
+            put.path
+        ))),
+        (Some(text), None) => Ok(web_commit::WebContent::Text(text.clone())),
+        (None, Some(b64)) => {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map(web_commit::WebContent::Bytes)
+                .map_err(|_| ApiError::bad(format!("bad base64 in {}", put.path)))
+        }
+    }
+}
+
+fn validate_blob_pin(pin: Option<&str>, path: &str) -> Result<Option<String>, ApiError> {
+    let Some(pin) = pin.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    if pin.len() != 40 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::bad(format!(
+            "expectBlob in {path} must be a 40-char hex blob id"
+        )));
+    }
+    Ok(Some(pin.to_lowercase()))
+}
+
+/// MCP/HTTP shared mutation: commit file changes to a branch or a draft
+/// ref. Needs `project:deploy` on the project. A lost compare-and-swap is a
+/// coded 409; a repeated idempotency key returns the first call's sha.
+pub async fn create_commit(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: CreateCommitBody,
+) -> Result<(CommitCreated, bool), ApiError> {
+    let project = project.trim();
+    require_project_deploy(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+
+    // Target: `mode: "draft"` writes `refs/drafts/<draft>`; otherwise `ref`
+    // (default `main`).
+    let mode = body.mode.as_deref().map(str::trim).unwrap_or("direct");
+    let target = match mode {
+        "draft" => {
+            if body.r#ref.is_some() {
+                return Err(ApiError::bad("draft mode takes draft, not ref"));
+            }
+            let Some(draft) = body
+                .draft
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            else {
+                return Err(ApiError::bad("draft mode needs a draft id"));
+            };
+            if !forge::valid_draft_id(draft) {
+                return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
+            }
+            forge::draft_refname(draft)
+        }
+        "direct" | "" => {
+            if body.draft.is_some() {
+                return Err(ApiError::bad("direct mode takes ref, not draft"));
+            }
+            match body
+                .r#ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                None => format!("refs/heads/{}", forge::DEFAULT_BRANCH),
+                Some(r#ref) => {
+                    if !forge::publishable_ref(r#ref) || forge::is_draft_ref(r#ref) {
+                        return Err(ApiError::bad(format!("invalid ref {ref:?}")));
+                    }
+                    r#ref.to_string()
+                }
+            }
+        }
+        other => return Err(ApiError::bad(format!("invalid mode {other:?}"))),
+    };
+
+    let actor = validate_author(&body.author)?;
+    let mut files = Vec::with_capacity(body.puts.len());
+    let mut expect_blobs = Vec::new();
+    for put in &body.puts {
+        let content = decode_put(put)?;
+        if let Some(pin) = validate_blob_pin(put.expect_blob.as_deref(), &put.path)? {
+            expect_blobs.push((put.path.clone(), pin));
+        }
+        files.push(web_commit::WebFile {
+            path: put.path.clone(),
+            content,
+        });
+    }
+    let moves: Vec<web_commit::WebMove> = body
+        .renames
+        .iter()
+        .map(|rename| web_commit::WebMove {
+            from: rename.from.clone(),
+            to: rename.to.clone(),
+        })
+        .collect();
+    let copy_tree_from = body
+        .copy_tree_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let key = idem_key(body.idempotency_key.as_deref())?;
+    let body_hash = commit_body_hash(&body, &target);
+    if let Some(key) = key.as_deref() {
+        match resolve_receipt(&state.pool, access, &app.id, key, &body_hash).await? {
+            ReceiptOutcome::Replay(sha) => {
+                audit_mutation(
+                    &state.pool,
+                    access,
+                    "commit.create",
+                    &app.id,
+                    Some(&sha),
+                    "ok",
+                )
+                .await;
+                return Ok((
+                    CommitCreated {
+                        sha,
+                        git_ref: target,
+                    },
+                    false,
+                ));
+            }
+            ReceiptOutcome::Mismatch => {
+                audit_mutation(
+                    &state.pool,
+                    access,
+                    "commit.create",
+                    &app.id,
+                    None,
+                    "denied",
+                )
+                .await;
+                return Err(idempotency_mismatch());
+            }
+            ReceiptOutcome::Absent => {}
+        }
+    }
+
+    let sha = match web_commit::commit_api_ref(
+        state,
+        &app,
+        &actor,
+        &body.message,
+        web_commit::WebChanges {
+            files: &files,
+            moves: &moves,
+            deletes: &body.deletes,
+        },
+        &target,
+        body.parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        // `parent` doubles as the compare-and-swap precondition: callers
+        // that read the tip then write pass it twice, like Outer's `base`.
+        body.parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        copy_tree_from,
+        &expect_blobs,
+    )
+    .await
+    {
+        Ok(sha) => sha,
+        Err(e) => {
+            let api = forge_error(e);
+            // A concurrent retry with the same key may have won while this
+            // call lost the CAS: converge to the winner instead of a bare
+            // conflict — unless the key belongs to another request.
+            if let (Some(key), ApiError::ConflictCode { .. }) = (key.as_deref(), &api) {
+                match resolve_receipt(&state.pool, access, &app.id, key, &body_hash).await? {
+                    ReceiptOutcome::Replay(sha) => {
+                        audit_mutation(
+                            &state.pool,
+                            access,
+                            "commit.create",
+                            &app.id,
+                            Some(&sha),
+                            "ok",
+                        )
+                        .await;
+                        return Ok((
+                            CommitCreated {
+                                sha,
+                                git_ref: target,
+                            },
+                            false,
+                        ));
+                    }
+                    ReceiptOutcome::Mismatch => {
+                        audit_mutation(
+                            &state.pool,
+                            access,
+                            "commit.create",
+                            &app.id,
+                            None,
+                            "denied",
+                        )
+                        .await;
+                        return Err(idempotency_mismatch());
+                    }
+                    ReceiptOutcome::Absent => {}
+                }
+            }
+            audit_mutation(
+                &state.pool,
+                access,
+                "commit.create",
+                &app.id,
+                None,
+                "failed",
+            )
+            .await;
+            return Err(api);
+        }
+    };
+    if let Some(key) = key.as_deref() {
+        // A concurrent winner may have recorded first: converge to it (this
+        // call's commit then dangles, moving no ref twice) or refuse when
+        // the key belongs to another request.
+        if !record_receipt(&state.pool, access, &app.id, key, &body_hash, &sha).await? {
+            match resolve_receipt(&state.pool, access, &app.id, key, &body_hash).await? {
+                ReceiptOutcome::Replay(winner) => {
+                    audit_mutation(
+                        &state.pool,
+                        access,
+                        "commit.create",
+                        &app.id,
+                        Some(&winner),
+                        "ok",
+                    )
+                    .await;
+                    return Ok((
+                        CommitCreated {
+                            sha: winner,
+                            git_ref: target,
+                        },
+                        false,
+                    ));
+                }
+                ReceiptOutcome::Mismatch => {
+                    audit_mutation(
+                        &state.pool,
+                        access,
+                        "commit.create",
+                        &app.id,
+                        None,
+                        "denied",
+                    )
+                    .await;
+                    return Err(idempotency_mismatch());
+                }
+                ReceiptOutcome::Absent => {}
+            }
+        }
+    }
+    audit_mutation(
+        &state.pool,
+        access,
+        "commit.create",
+        &app.id,
+        Some(&sha),
+        "ok",
+    )
+    .await;
+    Ok((
+        CommitCreated {
+            sha,
+            git_ref: target,
+        },
+        true,
+    ))
+}
+
+/// MCP/HTTP shared mutation: fast-forward `main` to a draft's tip and delete
+/// the draft. Needs `project:deploy` on the project. A draft that is not an
+/// ancestor of `main`'s tip is refused with 409 (rebase the draft and retry);
+/// a moved `main` is refused with 409 `tip_moved` unless `parent` names it.
+pub async fn promote_draft(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: PromoteBody,
+) -> Result<(Promoted, bool), ApiError> {
+    let project = project.trim();
+    require_project_deploy(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let draft = body.draft.trim();
+    if !forge::valid_draft_id(draft) {
+        return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
+    }
+    let draft_ref = forge::draft_refname(draft);
+    let main_ref = format!("refs/heads/{}", forge::DEFAULT_BRANCH);
+
+    let key = idem_key(body.idempotency_key.as_deref())?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"promote");
+    hasher.update([0]);
+    hasher.update(draft.as_bytes());
+    hasher.update([0]);
+    if let Some(parent) = body
+        .parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(parent.as_bytes());
+    }
+    let body_hash = hex_digest(&hasher.finalize());
+    if let Some(key) = key.as_deref() {
+        match resolve_receipt(&state.pool, access, &app.id, key, &body_hash).await? {
+            ReceiptOutcome::Replay(sha) => {
+                let deleted = !ref_exists(state, &app, &draft_ref).await?;
+                audit_mutation(
+                    &state.pool,
+                    access,
+                    "draft.promote",
+                    &app.id,
+                    Some(&sha),
+                    "ok",
+                )
+                .await;
+                return Ok((
+                    Promoted {
+                        sha,
+                        git_ref: main_ref,
+                        draft_deleted: deleted,
+                    },
+                    false,
+                ));
+            }
+            ReceiptOutcome::Mismatch => {
+                audit_mutation(
+                    &state.pool,
+                    access,
+                    "draft.promote",
+                    &app.id,
+                    None,
+                    "denied",
+                )
+                .await;
+                return Err(idempotency_mismatch());
+            }
+            ReceiptOutcome::Absent => {}
+        }
+    }
+
+    let bare = forge::read_mirror(state, &app.slug)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let draft_sha = forge::resolve_ref(&bare, &draft_ref)
+        .await
+        .map_err(|_| ApiError::not_found(format!("unknown draft {draft:?}")))?;
+    let refs = git_http::list_refs(&bare)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let main_tip = refs.get(&main_ref).cloned();
+    if main_tip.as_deref() == Some(draft_sha.as_str()) {
+        // Already promoted (or the draft is the tip): just clean up.
+        let draft_deleted = delete_ref(state, &app, &draft_ref, &draft_sha).await?;
+        if let Some(key) = key.as_deref() {
+            let _ = record_receipt(&state.pool, access, &app.id, key, &body_hash, &draft_sha).await;
+        }
+        audit_mutation(
+            &state.pool,
+            access,
+            "draft.promote",
+            &app.id,
+            Some(&draft_sha),
+            "ok",
+        )
+        .await;
+        return Ok((
+            Promoted {
+                sha: draft_sha,
+                git_ref: main_ref,
+                draft_deleted,
+            },
+            true,
+        ));
+    }
+    if let Some(parent) = body
+        .parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if main_tip.as_deref() != Some(parent) {
+            audit_mutation(
+                &state.pool,
+                access,
+                "draft.promote",
+                &app.id,
+                None,
+                "denied",
+            )
+            .await;
+            return Err(ApiError::conflict_code(
+                "tip_moved",
+                format!("main moved under this promotion: is {main_tip:?}, expected {parent}"),
+            ));
+        }
+    }
+    // Fast-forward only: the draft must descend from the current tip (or the
+    // repo starts empty), so promotion never rewrites history.
+    if let Some(tip) = main_tip.as_deref() {
+        let base = forge::git_out(&bare, &["merge-base", tip, &draft_sha])
+            .await
+            .map(|out| out.trim().to_string())
+            .unwrap_or_default();
+        if base != tip {
+            audit_mutation(
+                &state.pool,
+                access,
+                "draft.promote",
+                &app.id,
+                None,
+                "denied",
+            )
+            .await;
+            return Err(ApiError::conflict(format!(
+                "draft {draft:?} is not a fast-forward of main ({tip}..{draft_sha}): rebase the draft and retry"
+            )));
+        }
+    }
+    forge::publish_refname(
+        state,
+        &app,
+        &main_ref,
+        main_tip.as_deref(),
+        Some(&draft_sha),
+    )
+    .await
+    .map_err(forge_error)?;
+    let draft_deleted = delete_ref(state, &app, &draft_ref, &draft_sha).await?;
+    if let Some(key) = key.as_deref() {
+        let _ = record_receipt(&state.pool, access, &app.id, key, &body_hash, &draft_sha).await;
+    }
+    audit_mutation(
+        &state.pool,
+        access,
+        "draft.promote",
+        &app.id,
+        Some(&draft_sha),
+        "ok",
+    )
+    .await;
+    Ok((
+        Promoted {
+            sha: draft_sha,
+            git_ref: main_ref,
+            draft_deleted,
+        },
+        true,
+    ))
+}
+
+async fn ref_exists(state: &AppState, app: &App, refname: &str) -> Result<bool, ApiError> {
+    let bare = forge::read_mirror(state, &app.slug)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let refs = git_http::list_refs(&bare)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(refs.contains_key(refname))
+}
+
+/// Delete one ref with a CAS on its current sha. A missing ref is a 404; a
+/// delete that loses its race is a 409 `tip_moved`.
+async fn delete_ref(
+    state: &AppState,
+    app: &App,
+    refname: &str,
+    expected: &str,
+) -> Result<bool, ApiError> {
+    match forge::publish_refname(state, app, refname, Some(expected), None).await {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("tip moved") {
+                return Err(ApiError::conflict_code("tip_moved", msg));
+            }
+            Err(ApiError::internal(msg))
+        }
+    }
+}
+
+/// MCP/HTTP shared mutation: discard a draft ref. Needs `project:deploy` on
+/// the project. Deleting a draft with a live preview tears the preview down
+/// with the ref (the environment teardown path); production is untouched.
+pub async fn delete_draft(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    draft: &str,
+) -> Result<(), ApiError> {
+    let project = project.trim();
+    require_project_deploy(access, project)?;
+    let app = project_lookup(&state.pool, project).await?;
+    let draft = draft.trim();
+    if !forge::valid_draft_id(draft) {
+        return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
+    }
+    let draft_ref = forge::draft_refname(draft);
+    let bare = forge::read_mirror(state, &app.slug)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let current = forge::resolve_ref(&bare, &draft_ref)
+        .await
+        .map_err(|_| ApiError::not_found(format!("unknown draft {draft:?}")))?;
+    delete_ref(state, &app, &draft_ref, &current).await?;
+    audit_mutation(
+        &state.pool,
+        access,
+        "draft.delete",
+        &app.id,
+        Some(&current),
+        "ok",
+    )
+    .await;
+    Ok(())
+}
+
+/// MCP/HTTP shared read: one page of the tree at `ref` (default `main`'s
+/// tip), optionally narrowed to a path prefix. Needs `project:read`.
+pub async fn read_tree(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    query: &TreeQuery,
+) -> Result<source::TreeResponse, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    let (app, bare) = app_repo(state, project).await?;
+    let _ = app;
+    let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
+    let mut tree = source::list_tree(&bare, &sha)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if let Some(prefix) = query
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let prefix = prefix.trim_matches('/');
+        if !source::valid_path(prefix) {
+            return Err(ApiError::bad(format!("invalid prefix {prefix:?}")));
+        }
+        let needle = format!("{prefix}/");
+        tree.files
+            .retain(|entry| entry.path == prefix || entry.path.starts_with(&needle));
+    }
+    Ok(tree)
+}
+
+/// MCP/HTTP shared read: one file at `ref` (default `main`'s tip), with the
+/// blob id for `expectBlob` pins. Needs `project:read`.
+pub async fn read_file(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    path: &str,
+    reference: Option<&str>,
+) -> Result<source::BlobResponse, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    let (app, bare) = app_repo(state, project).await?;
+    let _ = app;
+    let sha = resolve_read_ref(&bare, reference).await?;
+    if !source::valid_path(path) {
+        return Err(ApiError::bad(format!("invalid path {path:?}")));
+    }
+    source::read_blob(&bare, &sha, path).await.map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("not found") {
+            ApiError::not_found(msg)
+        } else if msg.contains("invalid path") {
+            ApiError::bad(msg)
+        } else {
+            ApiError::internal(msg)
+        }
+    })
+}
+
+/// A `*`/`?`/`**` glob over repo paths. A pattern without `/` matches the
+/// basename at any depth (Outer `search_code` parity); otherwise every
+/// segment must match, with `**` spanning segments.
+fn glob_match(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('/') {
+        let base = path.rsplit('/').next().unwrap_or(path);
+        return segment_match(pattern, base);
+    }
+    segment_list_match(&split(pattern), &split(path))
+}
+
+fn split(s: &str) -> Vec<&str> {
+    s.split('/').collect()
+}
+
+fn segment_match(pattern: &str, text: &str) -> bool {
+    let (mut px, mut tx) = (pattern.as_bytes(), text.as_bytes());
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while !tx.is_empty() {
+        if !px.is_empty() && (px[0] == b'?' || px[0] == tx[0]) {
+            px = &px[1..];
+            tx = &tx[1..];
+        } else if !px.is_empty() && px[0] == b'*' {
+            star = Some(px.len());
+            mark = tx.len();
+            px = &px[1..];
+        } else if star.is_some() {
+            px = &pattern[pattern.len() - star.unwrap()..].as_bytes();
+            mark -= 1;
+            tx = &text[text.len() - mark..].as_bytes();
+        } else {
+            return false;
+        }
+    }
+    while !px.is_empty() && px[0] == b'*' {
+        px = &px[1..];
+    }
+    px.is_empty()
+}
+
+fn segment_list_match(pattern: &[&str], path: &[&str]) -> bool {
+    if pattern.is_empty() {
+        return path.is_empty();
+    }
+    if pattern[0] == "**" {
+        return (0..=path.len()).any(|skip| segment_list_match(&pattern[1..], &path[skip..]));
+    }
+    if path.is_empty() {
+        return false;
+    }
+    segment_match(pattern[0], path[0]) && segment_list_match(&pattern[1..], &path[1..])
+}
+
+/// Generated paths a default search skips (Outer `search_code` parity):
+/// build outputs, vendored trees, and lockfiles.
+fn is_generated(path: &str) -> bool {
+    const DIRS: &[&str] = &[
+        "node_modules",
+        "dist",
+        "build",
+        ".next",
+        "out",
+        "coverage",
+        "target",
+        "vendor",
+        "__pycache__",
+        ".venv",
+        "venv",
+    ];
+    const LOCKFILES: &[&str] = &[
+        "package-lock.json",
+        "bun.lock",
+        "bun.lockb",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "composer.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+    ];
+    if path.split('/').any(|seg| DIRS.contains(&seg)) {
+        return true;
+    }
+    path.rsplit('/')
+        .next()
+        .is_some_and(|base| LOCKFILES.contains(&base))
+}
+
+/// MCP/HTTP shared read: fixed-string (or extended-regex) search over one
+/// revision's tracked files. Needs `project:read`. Binary files are skipped;
+/// generated trees are skipped unless asked for.
+pub async fn search_code(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    query: &SearchQuery,
+) -> Result<SearchResponse, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    if query.query.is_empty() || query.query.len() > MAX_QUERY_BYTES {
+        return Err(ApiError::bad("query must be 1-512 bytes"));
+    }
+    if query.query.contains('\n') || query.query.contains('\0') {
+        return Err(ApiError::bad("query must be one line"));
+    }
+    let patterns = query.paths.clone().unwrap_or_default();
+    if patterns.len() > MAX_SEARCH_PATHS {
+        return Err(ApiError::bad(format!(
+            "at most {MAX_SEARCH_PATHS} path patterns"
+        )));
+    }
+    for pattern in &patterns {
+        if pattern.is_empty() || pattern.len() > MAX_QUERY_BYTES || pattern.contains('\0') {
+            return Err(ApiError::bad(format!("invalid path pattern {pattern:?}")));
+        }
+        if pattern.split('/').any(|seg| seg == "..") || pattern.starts_with('/') {
+            return Err(ApiError::bad(format!("invalid path pattern {pattern:?}")));
+        }
+    }
+    let context = query.context.unwrap_or(0).min(MAX_SEARCH_CONTEXT);
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_MATCHES);
+    let include_generated = query.include_generated.unwrap_or(false);
+
+    let (app, bare) = app_repo(state, project).await?;
+    let _ = app;
+    let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
+    let git_dir = format!("--git-dir={}", bare.display());
+
+    // Phase 1: the matching files (NUL-separated, unambiguous even for
+    // newline/colon names).
+    let mut list_args: Vec<&str> = vec![
+        &git_dir,
+        "grep",
+        "-l",
+        "-z",
+        "-I",
+        "--no-color",
+        if query.regex.unwrap_or(false) {
+            "-E"
+        } else {
+            "-F"
+        },
+    ];
+    if query.case_insensitive.unwrap_or(false) {
+        list_args.push("-i");
+    }
+    if query.word.unwrap_or(false) {
+        list_args.push("-w");
+    }
+    list_args.extend(["-e", &query.query, &sha, "--"]);
+    let list = exec::run_cmd("git", &list_args, None, &[], Duration::from_secs(30))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut files: Vec<&str> = list.split('\0').filter(|f| !f.is_empty()).collect();
+    files.sort();
+    files.dedup();
+    let mut truncated = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for file in files {
+        if !include_generated && is_generated(file) {
+            continue;
+        }
+        if !patterns.is_empty() && !patterns.iter().any(|p| glob_match(p, file)) {
+            continue;
+        }
+        if kept.len() >= MAX_SEARCH_FILES {
+            truncated = true;
+            break;
+        }
+        kept.push(file);
+    }
+
+    // Phase 2: per-file matches (`-h` drops the filename, so `N:`/`N-`
+    // parse unambiguously; `:(literal)` keeps glob chars literal).
+    let mut matches = Vec::new();
+    for file in kept {
+        if matches.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let mut args: Vec<String> = vec![
+            git_dir.clone(),
+            "grep".to_string(),
+            "-n".to_string(),
+            "-h".to_string(),
+            "-I".to_string(),
+            "--no-color".to_string(),
+            (if query.regex.unwrap_or(false) {
+                "-E"
+            } else {
+                "-F"
+            })
+            .to_string(),
+        ];
+        if query.case_insensitive.unwrap_or(false) {
+            args.push("-i".to_string());
+        }
+        if query.word.unwrap_or(false) {
+            args.push("-w".to_string());
+        }
+        if context > 0 {
+            args.push("-C".to_string());
+            args.push(context.to_string());
+        }
+        args.extend([
+            "-e".to_string(),
+            query.query.clone(),
+            sha.clone(),
+            "--".to_string(),
+            format!(":(literal){file}"),
+        ]);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = exec::run_cmd("git", &arg_refs, None, &[], Duration::from_secs(30))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        for record in out.lines() {
+            if matches.len() >= limit {
+                truncated = true;
+                break;
+            }
+            if record == "--" || record.is_empty() {
+                continue;
+            }
+            let digits = record.len()
+                - record
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .len();
+            let (num, rest) = record.split_at(digits);
+            let (is_context, text) = match rest.strip_prefix(':') {
+                Some(text) => (false, text),
+                None => match rest.strip_prefix('-') {
+                    Some(text) => (true, text),
+                    None => continue,
+                },
+            };
+            let Ok(line) = num.parse::<u64>() else {
+                continue;
+            };
+            matches.push(SearchMatch {
+                path: file.to_string(),
+                line,
+                text: text.to_string(),
+                context: is_context,
+            });
+        }
+    }
+    Ok(SearchResponse {
+        git_ref: query
+            .r#ref
+            .clone()
+            .unwrap_or_else(|| format!("refs/heads/{}", forge::DEFAULT_BRANCH)),
+        sha,
+        matches,
+        truncated,
+    })
+}
+
+/// MCP/HTTP shared read: one page of history at `ref` (default `main`'s
+/// tip), optionally for a single path. Needs `project:read`.
+pub async fn read_history(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    query: &HistoryQuery,
+) -> Result<forge::GitLog, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    if let Some(path) = query
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if !source::valid_path(path) {
+            return Err(ApiError::bad(format!("invalid path {path:?}")));
+        }
+    }
+    let (app, bare) = app_repo(state, project).await?;
+    let _ = app;
+    let sha = match query
+        .r#ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(reference) => forge::resolve_api_ref(&bare, reference)
+            .await
+            .map_err(forge_error)?,
+        None => {
+            let refs = git_http::list_refs(&bare)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            match refs.get(&format!("refs/heads/{}", forge::DEFAULT_BRANCH)) {
+                Some(sha) => sha.clone(),
+                // forge::log's empty-repo rule: an unborn `main` is an empty
+                // page, never an error.
+                None => {
+                    return Ok(forge::GitLog {
+                        commits: Vec::new(),
+                        next_skip: None,
+                    });
+                }
+            }
+        }
+    };
+    forge::log_at(
+        &bare,
+        &sha,
+        query
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty()),
+        query.skip.unwrap_or(0),
+        query.limit,
+    )
+    .await
+    .map_err(forge_error)
+}
+
+/// MCP/HTTP shared read: one commit's metadata, files and patch. Needs
+/// `project:read`.
+pub async fn read_commit(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    sha: &str,
+) -> Result<forge::GitCommitDetail, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    let (app, bare) = app_repo(state, project).await?;
+    let _ = app;
+    let resolved = forge::resolve_api_ref(&bare, sha.trim())
+        .await
+        .map_err(forge_error)?;
+    forge::commit_detail_at(&bare, &resolved)
+        .await
+        .map_err(forge_error)
+}
+
+/// MCP/HTTP shared read: `base..head` plus whether a squash merge lands
+/// clean. Needs `project:read`.
+pub async fn read_diff(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    query: &DiffQuery,
+) -> Result<forge::GitCompare, ApiError> {
+    let project = project.trim();
+    require_project_read(access, project)?;
+    if query.base.trim().is_empty() || query.head.trim().is_empty() {
+        return Err(ApiError::bad("base and head are required"));
+    }
+    let (app, bare) = app_repo(state, project).await?;
+    let base_sha = forge::resolve_api_ref(&bare, query.base.trim())
+        .await
+        .map_err(forge_error)?;
+    let head_sha = forge::resolve_api_ref(&bare, query.head.trim())
+        .await
+        .map_err(forge_error)?;
+    forge::compare_shas(
+        &state.config,
+        &app.slug,
+        &bare,
+        query.base.trim(),
+        &base_sha,
+        query.head.trim(),
+        &head_sha,
+    )
+    .await
+    .map_err(forge_error)
+}
+
+/// Total blob bytes under `rev` (symlinks count their target path length,
+/// like the tree does).
+async fn tree_bytes(bare: &std::path::Path, rev: &str) -> anyhow::Result<u64> {
+    let out = forge::git_out(bare, &["ls-tree", "-r", "-z", "-l", rev]).await?;
+    let mut total = 0u64;
+    for record in out.trim_end_matches('\0').split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let Some((head, _)) = record.rsplit_once('\t') else {
+            continue;
+        };
+        let tokens: Vec<&str> = head.split_whitespace().collect();
+        if tokens.len() < 4 || tokens[1] != "blob" {
+            continue;
+        }
+        total += tokens[3].parse::<u64>().unwrap_or(0);
+        if total > MAX_ARCHIVE_BYTES {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// MCP/HTTP shared mutation: zip one revision into the store and answer a
+/// one-hour presigned download. Needs `project:deploy` (it writes a
+/// content-addressed store object, even though no project state moves).
+/// Trees over 64 MiB are refused with 400.
+pub async fn create_archive(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: &ArchiveBody,
+) -> Result<Archive, ApiError> {
+    let project = project.trim();
+    require_project_deploy(access, project)?;
+    let (app, bare) = app_repo(state, project).await?;
+    let sha = resolve_read_ref(&bare, body.r#ref.as_deref()).await?;
+    if tree_bytes(&bare, &sha)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        > MAX_ARCHIVE_BYTES
+    {
+        return Err(ApiError::bad(
+            "revision is larger than 64 MiB; fetch it through tree/file reads instead",
+        ));
+    }
+    let bytes = exec::run_cmd(
+        "git",
+        &[
+            &format!("--git-dir={}", bare.display()),
+            "archive",
+            "--format=zip",
+            &sha,
+        ],
+        None,
+        &[],
+        Duration::from_secs(60),
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let size_bytes = bytes.len() as u64;
+    // Deterministic key: re-archiving one sha rewrites the same bytes, so
+    // the object never accumulates.
+    let key = format!("archives/{}/{sha}.zip", app.id);
+    let tmp = std::env::temp_dir().join(format!(
+        "noite-archive-{}-{sha}.zip",
+        crate::models::new_id()
+    ));
+    tokio::fs::write(&tmp, bytes)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let put = crate::host::s3::s3_cp_upload(&state.config, &tmp, &key).await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    put.map_err(|e| ApiError::internal(e.to_string()))?;
+    use rusty_s3::S3Action as _;
+    let (handle, creds) = crate::host::s3::s3_bucket(&state.config, &state.config.s3_bucket)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let url = handle
+        .get_object(Some(&creds), &key)
+        .sign(Duration::from_secs(ARCHIVE_URL_SECS));
+    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ARCHIVE_URL_SECS as i64);
+    audit_mutation(
+        &state.pool,
+        access,
+        "archive.create",
+        &app.id,
+        Some(&sha),
+        "ok",
+    )
+    .await;
+    Ok(Archive {
+        sha,
+        size_bytes,
+        url: url.as_str().to_string(),
+        expires_at: expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/commits",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = CreateCommitBody,
+    responses(
+        (status = 201, description = "The created commit", body = CommitCreated),
+        (status = 200, description = "The commit the idempotency key already created", body = CommitCreated)
+    ),
+    security(("grant" = []))
+)]
+async fn create_commit_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<CreateCommitBody>,
+) -> Result<Response, ApiError> {
+    let (created, is_new) = create_commit(&state, &access, &project_id, body).await?;
+    if is_new {
+        Ok((StatusCode::CREATED, Json(created)).into_response())
+    } else {
+        Ok(Json(created).into_response())
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/promote",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = PromoteBody,
+    responses((status = 200, description = "The promotion outcome", body = Promoted)),
+    security(("grant" = []))
+)]
+async fn promote_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<PromoteBody>,
+) -> Result<Json<Promoted>, ApiError> {
+    promote_draft(&state, &access, &project_id, body)
+        .await
+        .map(|(promoted, _)| Json(promoted))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/v2/projects/{project_id}/drafts/{draft_id}",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("draft_id" = String, Path, description = "Draft id")
+    ),
+    responses((status = 204, description = "The draft is discarded")),
+    security(("grant" = []))
+)]
+async fn delete_draft_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((project_id, draft_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    delete_draft(&state, &access, &project_id, &draft_id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/tree",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        TreeQuery
+    ),
+    responses((status = 200, description = "The tree listing", body = source::TreeResponse)),
+    security(("grant" = []))
+)]
+async fn tree_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<TreeQuery>,
+) -> Result<Json<source::TreeResponse>, ApiError> {
+    read_tree(&state, &access, &project_id, &query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/files/{path}",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("path" = String, Path, description = "Repo-relative file path")
+    ),
+    responses((status = 200, description = "The file at the revision", body = source::BlobResponse)),
+    security(("grant" = []))
+)]
+async fn file_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((project_id, path)): Path<(String, String)>,
+    Query(query): Query<TreeQuery>,
+) -> Result<Json<source::BlobResponse>, ApiError> {
+    read_file(&state, &access, &project_id, &path, query.r#ref.as_deref())
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/search",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        SearchQuery
+    ),
+    responses((status = 200, description = "Bounded code search", body = SearchResponse)),
+    security(("grant" = []))
+)]
+async fn search_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<SearchResponse>, ApiError> {
+    search_code(&state, &access, &project_id, &query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/history",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        HistoryQuery
+    ),
+    responses((status = 200, description = "One page of history", body = forge::GitLog)),
+    security(("grant" = []))
+)]
+async fn history_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<forge::GitLog>, ApiError> {
+    read_history(&state, &access, &project_id, &query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/commits/{sha}",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("sha" = String, Path, description = "Commit sha, branch, tag or draft ref")
+    ),
+    responses((status = 200, description = "The commit with files and patch", body = forge::GitCommitDetail)),
+    security(("grant" = []))
+)]
+async fn commit_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((project_id, sha)): Path<(String, String)>,
+) -> Result<Json<forge::GitCommitDetail>, ApiError> {
+    read_commit(&state, &access, &project_id, &sha)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/diff",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        DiffQuery
+    ),
+    responses((status = 200, description = "base..head with merge check", body = forge::GitCompare)),
+    security(("grant" = []))
+)]
+async fn diff_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<DiffQuery>,
+) -> Result<Json<forge::GitCompare>, ApiError> {
+    read_diff(&state, &access, &project_id, &query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/archives",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = ArchiveBody,
+    responses((status = 200, description = "One-hour presigned zip download", body = Archive)),
+    security(("grant" = []))
+)]
+async fn archive_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<ArchiveBody>,
+) -> Result<Json<Archive>, ApiError> {
+    create_archive(&state, &access, &project_id, &body)
+        .await
+        .map(Json)
+}

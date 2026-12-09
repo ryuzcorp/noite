@@ -166,6 +166,7 @@ jobs:
           audit_log
           auth_session
           auth_token
+          commit_idempotency
           deploy
           deployment_idempotency
           domain_cf
