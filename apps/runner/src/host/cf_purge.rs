@@ -171,9 +171,6 @@ mod tests {
             !text.contains("test-token"),
             "purge refusal echoes the token: {text}"
         );
-        assert!(
-            text.contains("500"),
-            "the refusal names the status: {text}"
-        );
+        assert!(text.contains("500"), "the refusal names the status: {text}");
     }
 }

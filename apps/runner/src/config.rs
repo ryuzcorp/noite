@@ -2971,10 +2971,7 @@ mod tests {
         // Explicit opt-out boots (the boot log warns, `/ready` reports);
         // explicit opt-in works in any mode; garbage refuses the boot.
         with_env(
-            &[
-                ("NOITE_TENANCY", "hosted"),
-                ("NOITE_COOKIE_ISOLATION", "0"),
-            ],
+            &[("NOITE_TENANCY", "hosted"), ("NOITE_COOKIE_ISOLATION", "0")],
             || {
                 let cfg = Config::from_env().expect("explicit opt-out boots");
                 assert!(!cfg.cookie_isolation);

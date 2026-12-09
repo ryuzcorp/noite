@@ -640,10 +640,7 @@ mod tests {
             "/accounts/{account}/r2/temp-access-credentials",
             axum::routing::post(move || async move {
                 match raw.clone() {
-                    Some(text) => (
-                        axum::http::StatusCode::from_u16(status).unwrap(),
-                        text,
-                    ),
+                    Some(text) => (axum::http::StatusCode::from_u16(status).unwrap(), text),
                     None => (
                         axum::http::StatusCode::from_u16(status).unwrap(),
                         body.to_string(),
@@ -701,14 +698,22 @@ mod tests {
         }
         // A non-JSON upstream body still names its status without ever
         // carrying our key material (the stub never sees it back).
-        let stub = mint_stub(500, serde_json::Value::Null, Some("upstream exploded".into())).await;
+        let stub = mint_stub(
+            500,
+            serde_json::Value::Null,
+            Some("upstream exploded".into()),
+        )
+        .await;
         let minter = stubbed_minter(&stub);
         let error = match minter.mint_fresh(&["fleets/shop/".to_string()]).await {
             Ok(_) => panic!("a 500 mint fails"),
             Err(error) => error,
         };
         let text = format!("{error:#}");
-        assert!(text.contains("HTTP 500"), "the refusal names the status: {text}");
+        assert!(
+            text.contains("HTTP 500"),
+            "the refusal names the status: {text}"
+        );
         for secret in ["hostile-canary-token-12", "hostile-canary-parent-12"] {
             assert!(
                 !text.contains(secret),
