@@ -159,6 +159,7 @@ jobs:
           app_insight
           app_limit
           app_purge
+          app_uid
           app_user_prop
           approval
           approval_grant_ttl
