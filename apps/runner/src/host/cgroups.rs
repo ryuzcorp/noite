@@ -1374,6 +1374,7 @@ mod tests {
         leaf: PathBuf,
     }
 
+    #[cfg(unix)]
     impl LeafChild {
         fn spawn_inner(
             leaf: &Path,
