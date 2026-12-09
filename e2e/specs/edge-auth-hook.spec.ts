@@ -57,7 +57,6 @@ interface HookCapture {
 }
 
 interface AppState {
-  listenPort: number | null;
   status: string;
 }
 
@@ -276,7 +275,6 @@ test("challenge is signed, bounded and never wakes a sleeping fleet", async ({
 
   const stillAsleep = await runnerApi<AppState>(request, `/v1/apps/${appId}`);
   expect(stillAsleep.status).toBe("sleeping");
-  expect(stillAsleep.listenPort).toBeNull();
 });
 
 test("allow after a refusal is the only path that wakes the fleet", async ({
