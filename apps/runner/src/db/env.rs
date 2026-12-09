@@ -110,6 +110,111 @@ pub async fn delete_env(pool: &SqlitePool, app_id: &str, name: &str) -> sqlx::Re
     Ok(())
 }
 
+/// What owns a sealed value: a project's `app_env` row or a preview
+/// environment's `environment_env` row. Stored as `owner_kind` in
+/// `env_secret` (`app` / `environment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretOwner {
+    App,
+    Environment,
+}
+
+impl SecretOwner {
+    fn as_str(self) -> &'static str {
+        match self {
+            SecretOwner::App => "app",
+            SecretOwner::Environment => "environment",
+        }
+    }
+}
+
+/// One sealed value: the nonce plus ciphertext the deploy inject path
+/// unseals with the instance master key. The plaintext is never stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SealedEnv {
+    pub name: String,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub updated_at: String,
+}
+
+/// Store a sealed value, replacing any plaintext row under the same name:
+/// a name is either secret or it is not, never both at once.
+pub async fn set_sealed_env(
+    pool: &SqlitePool,
+    owner: SecretOwner,
+    owner_id: &str,
+    name: &str,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO env_secret (owner_kind, owner_id, name, nonce, ciphertext, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (owner_kind, owner_id, name) DO UPDATE SET nonce = excluded.nonce, \
+         ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+    )
+    .bind(owner.as_str())
+    .bind(owner_id)
+    .bind(name)
+    .bind(nonce)
+    .bind(ciphertext)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    match owner {
+        SecretOwner::App => delete_env(pool, owner_id, name).await,
+        SecretOwner::Environment => crate::db::delete_env_override(pool, owner_id, name).await,
+    }
+}
+
+/// All sealed values of one owner, for masked listing and deploy inject.
+pub async fn list_sealed_env(
+    pool: &SqlitePool,
+    owner: SecretOwner,
+    owner_id: &str,
+) -> sqlx::Result<Vec<SealedEnv>> {
+    sqlx::query_as::<_, SealedEnv>(
+        "SELECT name, nonce, ciphertext, updated_at FROM env_secret \
+         WHERE owner_kind = ? AND owner_id = ? ORDER BY name",
+    )
+    .bind(owner.as_str())
+    .bind(owner_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Drop one sealed value (the plaintext delete runs alongside: setting a
+/// name non-secret clears its sealed row too).
+pub async fn delete_sealed_env(
+    pool: &SqlitePool,
+    owner: SecretOwner,
+    owner_id: &str,
+    name: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM env_secret WHERE owner_kind = ? AND owner_id = ? AND name = ?")
+        .bind(owner.as_str())
+        .bind(owner_id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+/// Drop every sealed value of one owner (the app/environment delete path).
+pub async fn delete_sealed_for_owner(
+    pool: &SqlitePool,
+    owner: SecretOwner,
+    owner_id: &str,
+) -> sqlx::Result<u64> {
+    sqlx::query("DELETE FROM env_secret WHERE owner_kind = ? AND owner_id = ?")
+        .bind(owner.as_str())
+        .bind(owner_id)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+}
+
 /// Reserved prefixes/names the platform owns — tenant values for these are
 /// dropped (logged) rather than injected into fleet/build/release env.
 pub(crate) fn env_reserved(name: &str) -> bool {

@@ -2467,9 +2467,10 @@ async fn deploy_inner_stages(
     // refuses any config key it does not know, so drop them once they ran.
     // Cloudflare-only keys Cello refuses are translated away too, and named
     // in the log: a Worker binding by the same name reads as missing.
-    let (mut dropped, mut rules_added) = strip_runner_keys(&deploy_root).await?;
+    let (mut dropped, mut rules_added) =
+        strip_runner_keys_checked(&deploy_root, &cfg.accepted_config_keys).await?;
     if deploy_root != src_dir {
-        let (more, added) = strip_runner_keys(&src_dir).await?;
+        let (more, added) = strip_runner_keys_checked(&src_dir, &cfg.accepted_config_keys).await?;
         dropped.extend(more);
         rules_added |= added;
     }
@@ -2518,6 +2519,47 @@ async fn deploy_inner_stages(
         }
         Err(e) => {
             let detail = format!("required-checks gate unavailable: {e}");
+            super::target_fence::fail(pool, fence, false, &detail).await;
+            anyhow::bail!("{detail}");
+        }
+    }
+    // Publish gate (stack spec §4.6): the instance-configured hook (Outer
+    // moderation/quota) is consulted synchronously after the build and
+    // before anything stages. A refusal fails the deploy here — like the
+    // required-checks gate above, the live version is untouched. Unset
+    // means no hook: the consultation is a no-op.
+    if super::publish_gate::is_configured(cfg) {
+        let manifest = super::publish_gate::build_text_manifest(&deploy_root)
+            .map_err(|e| anyhow::anyhow!("publish-gate manifest failed: {e:#}"))?;
+        let target_label = match target.environment() {
+            Some(env) => env.id.clone(),
+            None => "production".to_string(),
+        };
+        let request = super::publish_gate::GateRequest {
+            deploy_id: fence.deployment_id.clone(),
+            project_id: app.id.clone(),
+            slug: app.slug.clone(),
+            sha: commit_sha.clone(),
+            target: target_label,
+            files: manifest.files,
+            text: manifest.text,
+        };
+        let verdict = super::publish_gate::consult(cfg, &request).await;
+        super::publish_gate::audit_gate(
+            pool,
+            &app.id,
+            target.environment_id(),
+            Some(&commit_sha),
+            &verdict,
+        )
+        .await;
+        if !verdict.log_line.is_empty() {
+            progress
+                .log(DeployStatus::Building, &format!("{}\n", verdict.log_line))
+                .await?;
+        }
+        if !verdict.proceed {
+            let detail = format!("publish gate refused the deploy ({})", verdict.decision);
             super::target_fence::fail(pool, fence, false, &detail).await;
             anyhow::bail!("{detail}");
         }
@@ -6442,6 +6484,58 @@ async fn strip_runner_keys(dir: &Path) -> anyhow::Result<(Vec<String>, bool)> {
     Ok((dropped, rules_added))
 }
 
+/// `strip_runner_keys` against the instance accepted-config-keys allowlist
+/// (stack spec §4.6): keys outside the allowlist fail the deploy with the
+/// key named, before anything stages.
+/// Refuse a wrangler config that uses a key outside the instance
+/// allowlist, naming the first offender Outer-style
+/// (`unknown wrangler key "ai_gateway"`). Runner-consumed keys always
+/// pass: Noite strips them itself during translation.
+fn check_accepted_keys(value: &serde_json::Value, allowed: &[String]) -> anyhow::Result<()> {
+    let Some(obj) = value.as_object() else {
+        anyhow::bail!("wrangler config must be a JSON object");
+    };
+    for key in obj.keys() {
+        if RUNNER_WRANGLER_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if !allowed.iter().any(|k| k == key) {
+            anyhow::bail!("unknown wrangler key {key:?}");
+        }
+    }
+    Ok(())
+}
+
+/// `strip_runner_keys` against the instance accepted-config-keys allowlist
+/// (stack spec §4.6): keys outside the allowlist fail the deploy with the
+/// key named, before anything stages. Runner-consumed keys (`release`,
+/// `build`) always pass — Noite strips them itself just below.
+async fn strip_runner_keys_checked(
+    dir: &Path,
+    allowed: &[String],
+) -> anyhow::Result<(Vec<String>, bool)> {
+    // Validate before translating: the runner's own keys are permitted
+    // here and stripped during translation, so a tenant key they shadow
+    // can never smuggle a binding past the gate.
+    for name in ["wrangler.jsonc", "wrangler.json"] {
+        let path = dir.join(name);
+        if tokio::fs::symlink_metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            anyhow::bail!("{name} is a symlink; refusing to deploy it");
+        }
+        let Ok(text) = tokio::fs::read_to_string(&path).await else {
+            continue;
+        };
+        let Ok(value) = crate::host::storage::parse_wrangler(&text) else {
+            continue;
+        };
+        check_accepted_keys(&value, allowed)?;
+    }
+    strip_runner_keys(dir).await
+}
+
 /// The runner's arch as a container platform suffix for
 /// `CELLO_CONTAINER_PLATFORM`. Unknown arches pass through (Go names most
 /// like Rust does).
@@ -6620,6 +6714,30 @@ mod tests {
     };
     use crate::models::DeployStatus;
     use serde_json::json;
+    /// Instance accepted-config-keys allowlist (stack spec §4.6): a config
+    /// using a key outside the allowlist fails the deploy with the key
+    /// named, before staging. Runner-consumed keys (`release`, `build`)
+    /// always pass — Noite strips them itself.
+    #[tokio::test]
+    async fn unknown_wrangler_key_fails_the_deploy_before_staging() {
+        let tree = crate::testutil::TempDir::new("noite-allowlist-unknown");
+        std::fs::write(
+            tree.path().join("wrangler.json"),
+            "{\"name\": \"a\", \"ai_gateway\": true}",
+        )
+        .unwrap();
+        let allowed: Vec<String> = crate::config::DEFAULT_ACCEPTED_CONFIG_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let err = super::strip_runner_keys_checked(tree.path(), &allowed)
+            .await
+            .expect_err("an unknown wrangler key must fail the deploy");
+        assert!(
+            err.to_string().contains("ai_gateway"),
+            "the refusal names the key: {err:#}"
+        );
+    }
     /// A redirected or paged probe with pending migrations fails the deploy
     /// instead of logging "no migrations to run": the exact shape that used
     /// to activate new code over the old schema. A legacy 404 with tree

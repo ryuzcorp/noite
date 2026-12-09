@@ -158,6 +158,24 @@ CREATE TABLE IF NOT EXISTS environment_env (
   PRIMARY KEY (environment_id, name)
 );
 
+-- Sealed per-project/per-preview env values (stack spec §4.8): `POST …/env`
+-- with `secret: true` seals the value under the instance master key
+-- instead of storing it in `app_env`/`environment_env`. `owner_kind` is
+-- `app` (owner_id = app id) or `environment` (owner_id = environment id).
+-- Reads always mask; only the deploy inject path unseals. No FK: the owning
+-- row's delete path drops these explicitly (see `service::apps::delete`
+-- and `db::delete_environment_row`), so a bygone app can never strand a
+-- sealed value no code path reads.
+CREATE TABLE IF NOT EXISTS env_secret (
+  owner_kind TEXT NOT NULL CHECK (owner_kind IN ('app', 'environment')),
+  owner_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  nonce BLOB NOT NULL,
+  ciphertext BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_kind, owner_id, name)
+);
+
 -- Skip-when-unchanged state for runner-owned cohosted scripts (Void fleets):
 -- one content hash per fleet per script (`noite-void-proxy`, later
 -- `noite-void-sandbox`). Production keys on `environment_id = ''` (as
@@ -233,6 +251,23 @@ CREATE TABLE IF NOT EXISTS app_domain (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_domain_verified ON app_domain(hostname) WHERE status = 'verified';
 
 CREATE INDEX IF NOT EXISTS idx_app_domain_app ON app_domain(app_id);
+
+-- Cloudflare-for-SaaS linkage for custom hostnames (stack spec §4.5): one
+-- row per claim registered on the instance's zone, holding the CF custom
+-- hostname id (needed for delete) and the last CF status seen
+-- (`pending`/`active`). The `app_domain` row stays the source of truth for
+-- routing; this table only tracks the CF object. No FK: claim removal drops
+-- the row explicitly (see `service::domains::remove` and the rival-winner
+-- cleanup), so a dropped claim can never strand a CF hostname no path
+-- deletes.
+CREATE TABLE IF NOT EXISTS domain_cf (
+  hostname TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  cf_id TEXT NOT NULL,
+  cf_status TEXT NOT NULL DEFAULT 'pending',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (hostname, app_id)
+);
 
 -- Sentry-compatible error ingest (ROADMAP, Error tracking phase 2): one row
 -- per app holding its public ingest key and its stable numeric project id.

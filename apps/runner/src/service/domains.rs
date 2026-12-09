@@ -95,6 +95,62 @@ fn initial_claim(tenancy: Tenancy, now: &str) -> (DomainStatus, Option<String>) 
     }
 }
 
+/// Whether the instance registered a Cloudflare zone for custom hostnames:
+/// both the token and the zone must be present (the purge pair). Absent
+/// means the TXT-proof flow below, unchanged.
+fn cf_configured(state: &AppState) -> bool {
+    state.config.cf_api_token.is_some() && state.config.cf_zone_id.is_some()
+}
+
+/// Register `hostname` on the instance's zone and track the CF object.
+/// Fail-closed: a CF refusal fails the claim (with the claim row rolled
+/// back by the caller), so a hostname we report never lacks its CF object.
+async fn register_cf(
+    state: &AppState,
+    app_id: &str,
+    hostname: &str,
+) -> Result<crate::host::cf_hostnames::CustomHostname, ApiError> {
+    let created = crate::host::cf_hostnames::create_custom_hostname(&state.config, hostname)
+        .await
+        .map_err(|e| ApiError::internal(format!("cloudflare registration failed: {e:#}")))?;
+    db::upsert_cf(&state.pool, hostname, app_id, &created.id, &created.status)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(created)
+}
+
+/// Best-effort CF delete: the claim row is already gone, so a failure only
+/// warns (the next add/remove of the same hostname reaps the mapping).
+/// Never carries the token: the client names kinds, never credentials.
+async fn delete_cf_best_effort(state: &AppState, cf_id: &str, hostname: &str, context: &str) {
+    if let Err(e) = crate::host::cf_hostnames::delete_custom_hostname(&state.config, cf_id).await {
+        tracing::warn!(
+            error = %format!("{e:#}"),
+            hostname, context,
+            "custom-hostname CF delete failed; claim row already gone"
+        );
+    }
+}
+
+/// Drop rival claims' CF objects after our verify won: their `app_domain`
+/// rows are already gone (the flip drops them), their `domain_cf` rows and
+/// CF objects go here, best-effort each.
+async fn cleanup_rival_cf(state: &AppState, hostname: &str, winner_app_id: &str) {
+    let rivals = match db::rivals_cf(&state.pool, hostname, winner_app_id).await {
+        Ok(rivals) => rivals,
+        Err(e) => {
+            tracing::warn!(error = %e, hostname, "rival CF lookup failed");
+            return;
+        }
+    };
+    for rival in rivals {
+        delete_cf_best_effort(state, &rival.cf_id, hostname, "rival-cleanup").await;
+        if let Err(e) = db::take_cf(&state.pool, hostname, &rival.app_id).await {
+            tracing::warn!(error = %e, hostname, "rival CF tracking delete failed");
+        }
+    }
+}
+
 pub async fn add(
     state: &AppState,
     app_id: &str,
@@ -159,6 +215,16 @@ pub async fn add(
             Err(read_err) => Err(ApiError::internal(read_err.to_string())),
         };
     }
+    // With a CF zone configured the claim also lives at Cloudflare (Noite
+    // owns every CF call): register now, while the claim is fresh. A CF
+    // refusal fails the claim and rolls its row back, so a reported claim
+    // never lacks its CF object.
+    if cf_configured(state) {
+        if let Err(e) = register_cf(state, app_id, &hostname).await {
+            let _ = db::remove_domain(&state.pool, app_id, &hostname).await;
+            return Err(e);
+        }
+    }
     push_edge(state, "add").await;
     list(state, app_id, role).await
 }
@@ -213,8 +279,36 @@ pub async fn verify(
             "TXT record at {owner} does not contain this claim's token — check the value, then verify again"
         )));
     }
+    // With a CF zone configured the flip additionally waits on Cloudflare:
+    // our TXT proof shows ownership to us, but the edge serves through the
+    // CF custom hostname, which reports `pending` until its own
+    // verification completes. A poll that still reads pending returns the
+    // (still pending) list, so the caller retries; only `active` flips.
+    if cf_configured(state) {
+        let tracked = match db::get_cf(&state.pool, &hostname, app_id).await {
+            Ok(Some(tracked)) => tracked,
+            Ok(None) => {
+                register_cf(state, app_id, &hostname).await?;
+                db::get_cf(&state.pool, &hostname, app_id)
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+                    .ok_or_else(|| ApiError::internal("custom-hostname tracking missing"))?
+            }
+            Err(e) => return Err(ApiError::internal(e.to_string())),
+        };
+        let polled = crate::host::cf_hostnames::get_custom_hostname(&state.config, &tracked.cf_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("cloudflare poll failed: {e:#}")))?;
+        db::set_cf_status(&state.pool, &hostname, app_id, &polled.status)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if !polled.is_active() {
+            return list(state, app_id, role).await;
+        }
+    }
     match db::verify_domain(&state.pool, app_id, &hostname).await {
         Ok(db::VerifyOutcome::Verified) => {
+            cleanup_rival_cf(state, &hostname, app_id).await;
             push_edge(state, "verify").await;
             list(state, app_id, role).await
         }
@@ -222,9 +316,19 @@ pub async fn verify(
         Ok(db::VerifyOutcome::AlreadyVerified) => list(state, app_id, role).await,
         // The partial index refused: a rival verified between our read and
         // the flip.
-        Ok(db::VerifyOutcome::RivalWon) => Err(ApiError::conflict(
-            "hostname was just verified by another app",
-        )),
+        Ok(db::VerifyOutcome::RivalWon) => {
+            // We lost: the winner's flip dropped our claim row, and the
+            // winner cleans our CF object — but clean our own tracking
+            // anyway in case their cleanup raced us here.
+            if cf_configured(state) {
+                if let Ok(Some(cf_id)) = db::take_cf(&state.pool, &hostname, app_id).await {
+                    delete_cf_best_effort(state, &cf_id, &hostname, "rival-lost").await;
+                }
+            }
+            Err(ApiError::conflict(
+                "hostname was just verified by another app",
+            ))
+        }
         // Our row vanished: removed concurrently, or dropped by a rival's
         // verify. Re-read first so the answer stays precise.
         Ok(db::VerifyOutcome::Gone) => {
@@ -248,9 +352,24 @@ pub async fn remove(
 ) -> Result<Vec<AppDomain>, ApiError> {
     require(role, "admin")?;
     let hostname = hostname.trim().trim_end_matches('.').to_lowercase();
+    // Take the CF tracking first: the CF object is deleted best-effort
+    // (the claim row is already gone on failure — a leftover CF object is
+    // reaped on the next add/remove of the same hostname).
+    let cf_id = match db::take_cf(&state.pool, &hostname, app_id).await {
+        Ok(cf_id) => cf_id,
+        Err(e) => {
+            tracing::warn!(error = %e, hostname, "CF tracking lookup failed");
+            None
+        }
+    };
     match db::remove_domain(&state.pool, app_id, &hostname).await {
         Ok(0) => Err(ApiError::not_found("hostname is not attached to this app")),
         Ok(_) => {
+            if let Some(cf_id) = cf_id {
+                if cf_configured(state) {
+                    delete_cf_best_effort(state, &cf_id, &hostname, "remove").await;
+                }
+            }
             push_edge(state, "remove").await;
             list(state, app_id, role).await
         }

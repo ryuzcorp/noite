@@ -18,6 +18,7 @@ mod credentials;
 
 pub(crate) use credentials::mutate_fence;
 mod deploys;
+mod domain_cf;
 mod env;
 pub mod environments;
 mod errors;
@@ -61,10 +62,15 @@ pub use deploys::{
     list_deploys_lean, mark_deploy_cancelled, mark_deploy_live, queue_deploy, upsert_deploy,
     StalledDeploy,
 };
+pub use domain_cf::{
+    delete_cf_for_app, get_cf, list_cf_for_app, rivals_cf, set_cf_status, take_cf, upsert_cf,
+    DomainCf,
+};
 pub(crate) use env::env_reserved;
 pub use env::{
-    delete_env, get_env, insert_provisioned, list_env, set_env, set_provisioned, tenant_env,
-    worker_settings,
+    delete_env, delete_sealed_env, delete_sealed_for_owner, get_env, insert_provisioned, list_env,
+    list_sealed_env, set_env, set_provisioned, set_sealed_env, tenant_env, worker_settings,
+    SealedEnv, SecretOwner,
 };
 pub use environments::{
     count_environments, count_environments_for_app, create_environment, delete_env_override,

@@ -154,6 +154,42 @@ impl Tenancy {
     }
 }
 
+/// Default instance accepted wrangler config keys (stack spec §4.6): the
+/// ported Outer `ACCEPTED_CONFIG_KEYS` vocabulary
+/// (`crates/outer/src/deploy/pipeline.rs`). `release`/`build` are not
+/// listed: the runner consumes and strips them before the check runs.
+pub const DEFAULT_ACCEPTED_CONFIG_KEYS: &[&str] = &[
+    "$schema",
+    "name",
+    "main",
+    "no_bundle",
+    "compatibility_date",
+    "compatibility_flags",
+    "durable_objects",
+    "migrations",
+    "assets",
+    "services",
+    "triggers",
+    "vars",
+    "d1_databases",
+    "kv_namespaces",
+    "queues",
+    "workflows",
+    "r2_buckets",
+    "worker_loaders",
+    "containers",
+    "define",
+    "rules",
+];
+/// What a publish-gate transport/parse failure does (stack spec §4.6):
+/// fail the deploy (`Deny`, the default) or let it through (`Allow`, an
+/// explicit operator choice for a gate that must never block shipping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishGateOnError {
+    Deny,
+    Allow,
+}
+
 fn parse_tenancy(raw: Option<&str>, base_domain: &str) -> Tenancy {
     let raw = raw
         .map(str::trim)
@@ -1648,6 +1684,25 @@ pub struct Config {
     /// Cloudflare API base (`NOITE_CF_API_BASE`, default
     /// `https://api.cloudflare.com`): a test seam, never operator config.
     pub cf_api_base: String,
+    /// Instance accepted wrangler config keys (stack spec §4.6,
+    /// `NOITE_ACCEPTED_CONFIG_KEYS`, comma-separated): a deploy whose
+    /// wrangler config uses a key outside this list fails before staging.
+    /// Defaults to the ported Outer `ACCEPTED_CONFIG_KEYS` vocabulary.
+    /// Empty after parsing refuses the boot (fail closed: an allowlist that
+    /// admits nothing admits nothing loudly, not silently).
+    pub accepted_config_keys: Vec<String>,
+    /// Publish-gate hook (stack spec §4.6, `NOITE_PUBLISH_GATE_URL`): the
+    /// instance-configured HTTP callback consulted synchronously after a
+    /// build and before activation. Absent (the default) disables the gate.
+    pub publish_gate_url: Option<String>,
+    /// HMAC-SHA256 secret signing gate requests (`NOITE_PUBLISH_GATE_SECRET`,
+    /// required with the URL; a URL without it refuses the boot).
+    pub publish_gate_secret: Option<String>,
+    /// Gate HTTP timeout in seconds (`NOITE_PUBLISH_GATE_TIMEOUT_SECS`, 10).
+    pub publish_gate_timeout_secs: u64,
+    /// What a gate transport/parse failure does
+    /// (`NOITE_PUBLISH_GATE_ON_ERROR`, `deny` or `allow`, default `deny`).
+    pub publish_gate_on_error: PublishGateOnError,
     /// Edge rate limits, request bounds and trusted proxies.
     pub edge: EdgeLimits,
     /// Operator config for Noite's Void platform proxy: email relay and AI
@@ -1911,6 +1966,61 @@ impl Config {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "https://api.cloudflare.com".into());
+        let accepted_config_keys: Vec<String> = match env::var("NOITE_ACCEPTED_CONFIG_KEYS") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => DEFAULT_ACCEPTED_CONFIG_KEYS
+                .iter()
+                .map(|k| k.to_string())
+                .collect(),
+        };
+        if accepted_config_keys.is_empty() {
+            env_problems.push(
+                "NOITE_ACCEPTED_CONFIG_KEYS parsed to no keys; unset it for the default allowlist"
+                    .into(),
+            );
+        }
+        let publish_gate_url = env::var("NOITE_PUBLISH_GATE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let publish_gate_secret = env::var("NOITE_PUBLISH_GATE_SECRET")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        if publish_gate_url.is_some() && publish_gate_secret.is_none() {
+            env_problems.push(
+                "NOITE_PUBLISH_GATE_URL needs NOITE_PUBLISH_GATE_SECRET (unsigned gate requests are refused)".into(),
+            );
+        }
+        let publish_gate_timeout_secs = match env::var("NOITE_PUBLISH_GATE_TIMEOUT_SECS") {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+                Ok(secs) if secs >= 1 && secs <= 300 => secs,
+                _ => {
+                    env_problems.push(format!(
+                        "NOITE_PUBLISH_GATE_TIMEOUT_SECS={raw:?} must be 1-300 (seconds)"
+                    ));
+                    10
+                }
+            },
+            _ => 10,
+        };
+        let on_error_raw = env::var("NOITE_PUBLISH_GATE_ON_ERROR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_ascii_lowercase());
+        let publish_gate_on_error = match on_error_raw.as_deref() {
+            None | Some("deny") => PublishGateOnError::Deny,
+            Some("allow") => PublishGateOnError::Allow,
+            Some(raw) => {
+                env_problems.push(format!(
+                    "NOITE_PUBLISH_GATE_ON_ERROR={raw:?} must be `deny` or `allow` (default `deny`)"
+                ));
+                PublishGateOnError::Deny
+            }
+        };
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
@@ -2190,6 +2300,11 @@ impl Config {
             cf_api_token,
             cf_zone_id,
             cf_api_base,
+            accepted_config_keys,
+            publish_gate_url,
+            publish_gate_secret,
+            publish_gate_timeout_secs,
+            publish_gate_on_error,
             edge: EdgeLimits::from_env(&mut env_problems)?,
             void_proxy: VoidProxyConfig::from_env(&mut env_problems),
             void_sandbox_max_concurrent: env_num(
@@ -2765,6 +2880,14 @@ pub(crate) fn config_for_tests() -> Config {
         cf_api_token: None,
         cf_zone_id: None,
         cf_api_base: "https://api.cloudflare.com".into(),
+        accepted_config_keys: DEFAULT_ACCEPTED_CONFIG_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect(),
+        publish_gate_url: None,
+        publish_gate_secret: None,
+        publish_gate_timeout_secs: 10,
+        publish_gate_on_error: PublishGateOnError::Deny,
         edge: EdgeLimits::default(),
         void_proxy: VoidProxyConfig::default(),
         void_sandbox_max_concurrent: 4,

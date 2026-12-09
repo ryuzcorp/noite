@@ -168,8 +168,10 @@ jobs:
           auth_token
           deploy
           deployment_idempotency
+          domain_cf
           edge_minute
           entitlement
+          env_secret
           environment
           environment_env
           fleet_operator_token
