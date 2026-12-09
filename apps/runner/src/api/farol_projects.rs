@@ -429,15 +429,10 @@ pub async fn list_projects(
                         });
                     }
                     let mut project = project_from_row(&row, labels);
-                    project.last_request_at =
-                        crate::db::last_edge_minute(&state.pool, &project.id)
-                            .await
-                            .map_err(internal)?;
-                    Ok(paginate(
-                        vec![project],
-                        page.effective_cursor(),
-                        limit,
-                    ))
+                    project.last_request_at = crate::db::last_edge_minute(&state.pool, &project.id)
+                        .await
+                        .map_err(internal)?;
+                    Ok(paginate(vec![project], page.effective_cursor(), limit))
                 }
                 Err(ApiError::NotFound(_)) => Ok(ProjectPage {
                     projects: Vec::new(),
@@ -599,8 +594,8 @@ enum ReceiptOutcome {
     /// create.
     Absent,
     /// Same key, same principal, same body: return the first call's
-    /// project, uncreated.
-    Replay(Project),
+    /// project, uncreated. Boxed: the DTO dwarfs the sibling variants.
+    Replay(Box<Project>),
     /// Same key, different principal or different body: the caller must
     /// pick a fresh key. Carries the first call's project id for the
     /// audit trail.
@@ -644,7 +639,7 @@ async fn resolve_receipt(
             let labels = project_labels::list_labels(pool, &row.id)
                 .await
                 .map_err(internal)?;
-            Ok(ReceiptOutcome::Replay(project_from_row(&row, labels)))
+            Ok(ReceiptOutcome::Replay(Box::new(project_from_row(&row, labels))))
         }
     }
 }
@@ -700,7 +695,7 @@ pub async fn create_project(
         ReceiptOutcome::Replay(project) => {
             let id = project.id.clone();
             audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
-            return Ok((project, false));
+            return Ok((*project, false));
         }
         ReceiptOutcome::Mismatch(first_id) => {
             audit_service_step(
@@ -726,7 +721,7 @@ pub async fn create_project(
                     let id = project.id.clone();
                     audit_service_step(&state.pool, access, "project.create", Some(&id), "ok")
                         .await;
-                    return Ok((project, false));
+                    return Ok((*project, false));
                 }
                 ReceiptOutcome::Mismatch(first_id) => {
                     audit_service_step(
@@ -787,7 +782,7 @@ pub async fn create_project(
                 let _ = crate::service::apps::delete(state, &app.id).await;
                 let id = project.id.clone();
                 audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
-                return Ok((project, false));
+                return Ok((*project, false));
             }
             ReceiptOutcome::Mismatch(first_id) => {
                 let _ = crate::service::apps::delete(state, &app.id).await;
@@ -2018,6 +2013,7 @@ mod tests {
                 serving_sha: None,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_request_at: None,
                 labels: BTreeMap::new(),
             })
             .collect::<Vec<_>>();
@@ -3393,6 +3389,98 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(gone, "deleted project purges");
+        harness.finish().await;
+    }
+
+    /// G-activity contract (adapter map §5): `lastRequestAt` rides the
+    /// project read and the list, with minute resolution from the edge's
+    /// exact per-minute buckets, and stays absent for projects the edge
+    /// never counted. A regressed read path that drops the attach (or a
+    /// bucket format the max query no longer orders) fails here.
+    #[tokio::test]
+    async fn project_reads_carry_last_request_at_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let service = service_bearer(pool).await;
+        let create = |slug: &str, key: &str| {
+            serde_json::json!({
+                "slug": slug, "name": slug,
+                "labels": {}, "idempotencyKey": key,
+            })
+        };
+        let (status, body) = http(
+            &harness,
+            "POST",
+            "/v2/projects",
+            Some(&service),
+            Some(create("req-active", "req-1")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("created project has an id")
+            .to_string();
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/projects",
+            Some(&service),
+            Some(create("req-quiet", "req-2")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Two buckets; the read must report the later minute.
+        crate::db::record_edge_minutes(
+            pool,
+            &id,
+            &[
+                ("2026-12-01T10:00Z".to_string(), 5),
+                ("2026-12-01T10:03Z".to_string(), 7),
+            ],
+        )
+        .await
+        .expect("seed edge minutes");
+        let (status, one) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}"),
+            Some(&service),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            one.get("lastRequestAt"),
+            Some(&serde_json::json!("2026-12-01T10:03Z")),
+            "read reports the latest counted minute: {one}"
+        );
+        // The list carries the same minute for the counted project and no
+        // key at all for the quiet one.
+        let (status, filtered) = http(&harness, "GET", "/v2/projects", Some(&service), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let projects = filtered
+            .get("projects")
+            .and_then(|v| v.as_array())
+            .expect("project list");
+        let active = projects
+            .iter()
+            .find(|p| p.get("slug").and_then(|s| s.as_str()) == Some("req-active"))
+            .expect("active project listed");
+        assert_eq!(
+            active.get("lastRequestAt"),
+            Some(&serde_json::json!("2026-12-01T10:03Z")),
+            "list reports the latest counted minute: {active}"
+        );
+        let quiet = projects
+            .iter()
+            .find(|p| p.get("slug").and_then(|s| s.as_str()) == Some("req-quiet"))
+            .expect("quiet project listed");
+        assert!(
+            quiet.get("lastRequestAt").is_none(),
+            "uncounted project omits the key: {quiet}"
+        );
         harness.finish().await;
     }
 

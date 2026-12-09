@@ -76,7 +76,11 @@ isolation never applies to them.
 `NOITE_INGRESS=external` serves the loopback edge only: no public site is
 rendered, nothing is published beyond loopback, and no `cloudflared` is
 supervised. Platform API hosts stay off the public internet while the
-co-located product reaches tenants through the loopback listener. (With
+co-located product reaches tenants through the loopback listener. On that
+listener the edge trusts `X-Forwarded-For` / `CF-Connecting-IP` from the
+loopback peer for client keying (per-client rate zones stay armed), and
+trusts nothing else anywhere — no non-loopback peer can reach the bind,
+so a spoofed forwarded header from outside is impossible. (With
 `NOITE_INGRESS=tunnel` the runner instead supervises `cloudflared`; see
 [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel).)
 

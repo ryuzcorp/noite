@@ -1419,7 +1419,7 @@ mod tests {
 
         cfg.auto_https = false;
         cfg.base_domain = "example.com".into();
-        let t = build_table(&cfg, &[app], &[], &limits, &[]);
+        let t = build_table(&cfg, std::slice::from_ref(&app), &[], &limits, &[]);
         let tenant = &t.exact["myapp.example.com"];
         assert_eq!(tenant.client_rpm, 0);
         assert_eq!(tenant.client_zone, "");
@@ -1430,7 +1430,7 @@ mod tests {
         // trusts the co-located product's forwarded headers on its only
         // listener, so the per-client zone stays armed.
         cfg.external_ingress = true;
-        let t = build_table(&cfg, &[app], &[], &limits, &[]);
+        let t = build_table(&cfg, std::slice::from_ref(&app), &[], &limits, &[]);
         let tenant = &t.exact["myapp.example.com"];
         assert_eq!(tenant.client_rpm, 60);
         assert_eq!(tenant.client_zone, "app:myapp:client");

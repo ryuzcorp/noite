@@ -358,10 +358,7 @@ pub async fn record_edge_minutes(
 /// G-activity): the lexicographic max of `edge_minute.minute_ts`, which is
 /// the latest minute because stamps are zero-padded UTC
 /// (`%Y-%m-%dT%H:%MZ`). `None` when the edge never counted a request.
-pub async fn last_edge_minute(
-    pool: &SqlitePool,
-    app_id: &str,
-) -> sqlx::Result<Option<String>> {
+pub async fn last_edge_minute(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Option<String>> {
     let row: Option<(Option<String>,)> =
         sqlx::query_as("SELECT MAX(minute_ts) FROM edge_minute WHERE app_id = ?")
             .bind(app_id)

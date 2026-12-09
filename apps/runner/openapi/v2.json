@@ -2046,6 +2046,13 @@
             },
             "type": "object"
           },
+          "lastRequestAt": {
+            "description": "Last minute the edge counted a request for this project (adapter\ngap G-activity; minute resolution, ISO-8601 UTC). Sourced from the\nedge's exact per-minute buckets (`edge_minute`), so the value lags\nthe counts pull by at most one tick. `None` (absent on the wire)\nwhen the edge never counted a request for this project.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "description": "Display name.",
             "type": "string"

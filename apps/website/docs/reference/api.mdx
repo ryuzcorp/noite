@@ -47,6 +47,57 @@ That closed scope set is the whole service privilege: project lifecycle, limits,
 | `POST` | `/v2/grants` | Mint a project-scoped bearer for one action: `projectId`, `scopes` (a subset of what the caller holds there, never `project:sandbox`), a required `label` (e.g. `mcp:commit`), and `ttlSecs` (default and ceiling 900 s, never outliving the caller's own grant). The bearer is shown once; the mint and every refusal are audited |
 | `GET` | `/v2/audit` | The audit trail, cursor-paged (`cursor`, `limit`, `project`). Rows are served exactly as written — who, what, where, outcome — never a bearer or secret; the read itself is audited |
 
+## Scopes
+
+Every `/v2` route below names `security: [{grant: []}]` in the OpenAPI
+snapshot; the scope it actually enforces lives in the handler's
+`require_*` / `allows` check, which this table transcribes. Scope is
+verified before existence: a grant that may not act gets `403` whether or
+not the row exists. `instance:admin` implies every scope; every other
+scope matches exactly and never implies another. `instance:*` scopes ride
+instance grants only — a project grant carrying one authorizes nothing.
+`lastRequestAt` rides the two project reads (minute resolution, absent
+when the edge never counted a request).
+
+| Method | Route | Scope |
+| --- | --- | --- |
+| `POST` | `/v2/grants` | `instance:grants` |
+| `GET` | `/v2/usage` | `instance:usage` |
+| `GET` | `/v2/audit` | `instance:audit` |
+| `POST` | `/v2/projects` | `instance:projects` |
+| `GET` | `/v2/projects` (and `?label=k=v`) | `instance:projects` (list) or `project:read` (own project) |
+| `GET` | `/v2/projects/{id}` | `project:read` (or `instance:projects`) |
+| `DELETE` | `/v2/projects/{id}` | `instance:projects` |
+| `PATCH` | `/v2/projects/{id}/labels` | `instance:projects` |
+| `GET` | `/v2/projects/{id}/settings` | `project:read` |
+| `PATCH` | `/v2/projects/{id}/settings` | `project:deploy`, plus `instance:limits` when limit fields are present |
+| `GET` | `/v2/projects/{id}/limits` | `project:read` |
+| `PUT` | `/v2/projects/{id}/limits` | `instance:limits` |
+| `GET` | `/v2/projects/{id}/state` | `project:read` |
+| `PUT` | `/v2/projects/{id}/state` | `instance:state` |
+| `GET` | `/v2/projects/{id}/domains` | `project:read` (`verificationToken` only for domain managers) |
+| `POST` / `POST …/verify` / `DELETE …/{host}` | `/v2/projects/{id}/domains…` | `instance:domains` |
+| `GET` | `/v2/projects/{id}/deployments`, `…/deployments/{deployment_id}`, `…/log`, `…/sync-status` | `project:read` |
+| `POST` | `/v2/projects/{id}/deployments`, `…/rollback` | `project:deploy` |
+| `POST` | `/v2/projects/{id}/commits` | `project:deploy` |
+| `GET` | `/v2/projects/{id}/tree`, `…/files/{path}`, `…/search`, `…/history`, `…/commits/{sha}`, `…/diff` | `project:read` |
+| `POST` | `/v2/projects/{id}/archives` | `project:deploy` |
+| `POST` | `/v2/projects/{id}/promote` | `project:deploy` |
+| `DELETE` | `/v2/projects/{id}/drafts/{draft_id}` | `project:deploy` |
+| `POST` / `GET` / `DELETE` | `/v2/projects/{id}/previews…` | `project:preview` (read also `project:read`) |
+| `GET` / `POST` / `DELETE` | `/v2/projects/{id}/env…` | read `project:read`, write `project:deploy` (secrets sealed, masked on read) |
+| `POST` | `/v2/projects/{id}/look-tokens` | `project:read` |
+| `GET` / `POST` | `/v2/projects/{id}/data/d1…` (databases, tables, schema, rows, query) | `project:data:read` |
+| `POST` | `/v2/projects/{id}/data/d1/{db}/write`, `…/delete-rows` | `project:data:write` |
+| `GET` / `POST` | `/v2/projects/{id}/data/d1/{db}/snapshots` | list `project:data:read`, create `project:data:write` |
+| `GET` / `DELETE` | `/v2/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}` | download `project:data:read`, delete `project:data:write` |
+| `POST` | `/v2/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}/restore` | `project:data:write` |
+| `GET` | `/v2/projects/{id}/data/do…`, `/v2/projects/{id}/data/r2…` (buckets, objects, download) | `project:data:read` |
+| `PUT` / `DELETE` / `POST` | `/v2/projects/{id}/data/r2/{bucket}/object`, `…/object/raw`, `…/delete` | `project:data:write` |
+| `GET` | `/v2/projects/{id}/logs`, `…/errors…`, `…/metrics…` and streams | `project:read` |
+| `PATCH` | `/v2/projects/{id}/errors/{fingerprint}` (triage) | `project:deploy` |
+| `GET` | `/v2/projects/{id}/events`, `/v2/events/stream` | `project:read` |
+
 ## Apps
 
 | Method | Route | Notes |
