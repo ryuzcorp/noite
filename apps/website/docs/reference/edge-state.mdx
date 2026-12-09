@@ -79,9 +79,13 @@ supervised. Platform API hosts stay off the public internet while the
 co-located product reaches tenants through the loopback listener. On that
 listener the edge trusts `X-Forwarded-For` / `CF-Connecting-IP` from the
 loopback peer for client keying (per-client rate zones stay armed), and
-trusts nothing else anywhere — no non-loopback peer can reach the bind,
-so a spoofed forwarded header from outside is impossible. (With
-`NOITE_INGRESS=tunnel` the runner instead supervises `cloudflared`; see
+trusts nothing else anywhere: no non-loopback peer can reach the bind.
+Noite cannot tell the forwarding proxy apart from any other loopback
+peer, so the proxy must overwrite both headers with the client address
+it attested (for example the Cloudflare-verified IP) on every request and
+never pass inbound values through; otherwise a visitor can choose their
+own rate-limit key.
+(With `NOITE_INGRESS=tunnel` the runner instead supervises `cloudflared`; see
 [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel).)
 
 ## Look tokens
