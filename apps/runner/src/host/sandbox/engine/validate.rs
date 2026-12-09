@@ -14,7 +14,7 @@ use super::super::{
     OPEN_NETWORK,
 };
 
-/// Cello 0.2.0's fence ruleset, byte-identical to `FENCE_RULES` in
+/// Cello 0.3.6's fence ruleset, byte-identical to `FENCE_RULES` in
 /// `crates/cello/container.rs`. The fence installer is the one
 /// create a fleet may make outside the locked-down app shape, and its only
 /// authority is that these rules are exactly Cello's own: a Cello bump must
@@ -36,9 +36,36 @@ table inet cello {
 }
 "#;
 
-/// The fence installer's command, exactly as Cello 0.2.0 builds it
-/// (`container.rs`).
-const FENCE_CMD: &str = "printf '%s' \"$CELLO_NFT\" | nft -f -";
+/// Cello 0.3.6's bridge-family fence table, byte-identical to
+/// `BRIDGE_FENCE_RULES` in `crates/cello/container.rs`: the L2 half of the
+/// fence, installed by the same installer behind the inet table. A Cello
+/// bump must re-verify this constant together with [`FENCE_RULES`].
+const BRIDGE_FENCE_RULES: &str = r#"table bridge cello
+delete table bridge cello
+table bridge cello {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    meta ibrname { "cello0", "cello1" } drop
+  }
+}
+"#;
+
+/// What Cello 0.3.6 hands its fence installer on this node's engine
+/// (`fence_install_payload(fence_base_rules(..))` in `container.rs`): the
+/// inet table with the bridge table appended. The proxy refuses `GET
+/// /version`, so Cello never detects Podman through it and always sends
+/// this Docker shape here; the Podman shape (DNS lines plus this bridge
+/// table) only matters if `/version` is ever admitted — add its pin then,
+/// never the unpinned bytes. The composition test below pins this
+/// composition against a literal copy of Cello's bytes.
+fn fence_payload() -> String {
+    format!("{FENCE_RULES}{BRIDGE_FENCE_RULES}")
+}
+
+/// The fence installer's command, exactly as Cello 0.3.6 builds it
+/// (`FENCE_SH` in `container.rs`): the nft apply plus the AppArmor
+/// branch, which stays dormant without `CELLO_APPARMOR=1`.
+const FENCE_CMD: &str = "printf '%s' \"$CELLO_NFT\" | nft -f - && if [ \"$CELLO_APPARMOR\" = 1 ]; then if [ \"$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)\" = \"Y\" ] && [ -d /sys/kernel/security/apparmor ] && [ -d /etc/apparmor.d ]; then echo 'CELLO_HOST_APPARMOR=1'; if ! command -v apparmor_parser >/dev/null 2>&1; then echo 'cello-fence image predates AppArmor support (no apparmor_parser); redeploy to rebuild the fence image' >&2; exit 3; fi; printf '%s' \"$CELLO_PROFILE\" > /tmp/cello-default && apparmor_parser -r /tmp/cello-default; else echo 'CELLO_HOST_APPARMOR=0'; fi; fi";
 
 /// Strip an optional `/v1.NN` API prefix for matching. Cello sends
 /// unversioned paths; a versioned caller is matched (and forwarded) on the
@@ -454,16 +481,15 @@ fn validate_app_host_config(host: &serde_json::Map<String, Value>) -> Result<(),
 const MAX_NANO_CPUS: u64 = 4_000_000_000;
 const MAX_MEMORY_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
-/// Validate the fence installer's create body (`container.rs` in
-/// ryuzcorp/cello) and return the body Noite actually creates. This is the
+/// Validate the fence installer's create body (Cello 0.3.6's `container.rs`
+/// in ryuzcorp/cello) and return the body Noite actually creates. This is the
 /// one host-network, `NET_ADMIN` container a fleet may ask for, so only
 /// Cello's installer verbatim passes (node label aside, every byte is pinned,
 /// above all the ruleset) and its image is replaced by `trusted_image`, the
 /// runner's own: a `cello-image:` tag is whatever image a tenant deployed,
-/// and its `sh` or `nft` would
-/// otherwise run in the host netns with `NET_ADMIN`. The runner image
-/// carries `sh` and `nft`; the entrypoint is set explicitly because that
-/// image's own entrypoint is the runner.
+/// and its `sh` or `nft` would otherwise run in the host netns with
+/// `NET_ADMIN`. The runner image carries `sh` and `nft`; the entrypoint is
+/// set explicitly because that image's own entrypoint is the runner.
 pub fn validate_fence_create(
     body: &Value,
     fleet: &str,
@@ -481,7 +507,7 @@ pub fn validate_fence_create(
     if !image.starts_with("cello-image:") {
         return Err("fence Image must be a cello-image: tag".to_string());
     }
-    let env = [format!("CELLO_NFT={FENCE_RULES}")];
+    let env = [format!("CELLO_NFT={}", fence_payload())];
     if object.get("Env") != Some(&Value::Array(env.map(Value::String).to_vec())) {
         return Err("fence Env must be exactly Cello's ruleset".to_string());
     }
@@ -516,7 +542,7 @@ pub fn validate_fence_create(
     Ok(serde_json::json!({
         "Image": trusted_image,
         "Entrypoint": ["sh", "-c", FENCE_CMD],
-        "Env": [format!("CELLO_NFT={FENCE_RULES}")],
+        "Env": [format!("CELLO_NFT={}", fence_payload())],
         "Labels": {
             "cello.node": node,
             "cello.fence": "1",
@@ -819,22 +845,24 @@ mod tests {
         })
     }
 
-    /// Cello 0.2.0's fence installer body (`container.rs`).
+    /// Cello 0.3.6's fence installer body (`container.rs`): the inet plus
+    /// bridge tables in `CELLO_NFT`, the nft/AppArmor shell as `Cmd`.
     fn fence_create_body() -> Value {
         json!({
             "Image": IMAGE,
-            "Env": [format!("CELLO_NFT={FENCE_RULES}")],
+            "Env": [format!("CELLO_NFT={}", fence_payload())],
             "Cmd": ["sh", "-c", FENCE_CMD],
             "Labels": { "cello.node": NODE, "cello.fence": "1" },
             "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] },
         })
     }
 
-    /// Cello's kill scan (`kill_scan_script`, `container.rs`) for one
-    /// exec id and signal, byte-identical to what the daemon receives.
+    /// Cello 0.3.6's kill scan (`kill_scan_script`, `container.rs`) for one
+    /// exec id and signal, byte-identical to what the daemon receives: the
+    /// NUL-split entry match, with a nonzero exit when nothing matched.
     fn kill_scan(id: u64, signal: u32) -> String {
         format!(
-            "for d in /proc/[0-9]*;do grep -qa \"CELLO_EXEC_ID={id};\" \"$d/environ\" 2>/dev/null&&kill -{signal} \"${{d#/proc/}}\";done"
+            "m=0;for d in /proc/[0-9]*;do if tr '\\0' '\\n' <\"$d/environ\" 2>/dev/null|grep -qx \"CELLO_EXEC_ID={id};\" 2>/dev/null;then kill -{signal} \"${{d#/proc/}}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))"
         )
     }
 
@@ -1207,6 +1235,38 @@ mod tests {
     }
 
     #[test]
+    fn fence_payload_is_cellos_composition() {
+        // The admitted payload must read exactly as Cello 0.3.6 composes it
+        // (`fence_install_payload(fence_base_rules(..))`): the inet base
+        // with the bridge table appended, no separator. A bump that changes
+        // either half fails here until the halves are re-verified too.
+        let cello = r#"table inet cello
+delete table inet cello
+table inet cello {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname { "cello0", "cello1" } ct state established,related accept
+    iifname { "cello0", "cello1" } reject
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname { "cello0", "cello1" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
+    iifname { "cello0", "cello1" } ip6 daddr { fe80::/10, fc00::/7 } reject
+  }
+}
+table bridge cello
+delete table bridge cello
+table bridge cello {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    meta ibrname { "cello0", "cello1" } drop
+  }
+}
+"#;
+        assert_eq!(fence_payload(), cello);
+    }
+
+    #[test]
     fn fence_create_runs_cellos_rules_from_the_runner_image() {
         const TRUSTED: &str = "sha256:runner-image";
         let checked =
@@ -1221,7 +1281,7 @@ mod tests {
         assert_eq!(checked.get("Cmd"), None);
         assert_eq!(
             checked.pointer("/Env"),
-            Some(&json!([format!("CELLO_NFT={FENCE_RULES}")]))
+            Some(&json!([format!("CELLO_NFT={}", fence_payload())]))
         );
         assert_eq!(checked.pointer("/Labels/noite.fleet"), Some(&json!("shop")));
         assert_eq!(checked.pointer("/Labels/cello.node"), Some(&json!(NODE)));
@@ -1237,10 +1297,18 @@ mod tests {
         let mut altered_rules = base.clone();
         altered_rules["Env"] = json!([format!(
             "CELLO_NFT={}",
-            FENCE_RULES.replace("reject", "accept")
+            fence_payload().replace("reject", "accept")
         )]);
+        // The 0.3.5 installer (inet table only, nft-only command) is no
+        // longer Cello's installer: accepting it would run the old fence.
+        let mut stale_installer = base.clone();
+        stale_installer["Env"] = json!([format!("CELLO_NFT={FENCE_RULES}")]);
+        stale_installer["Cmd"] = json!(["sh", "-c", "printf '%s' \"$CELLO_NFT\" | nft -f -"]);
+        // The bridge half alone is not the installer either.
+        let mut bridge_only = base.clone();
+        bridge_only["Env"] = json!([format!("CELLO_NFT={BRIDGE_FENCE_RULES}")]);
         let mut extra_env = base.clone();
-        extra_env["Env"] = json!([format!("CELLO_NFT={FENCE_RULES}"), "EXTRA=1"]);
+        extra_env["Env"] = json!([format!("CELLO_NFT={}", fence_payload()), "EXTRA=1"]);
         let mut altered_cmd = base.clone();
         altered_cmd["Cmd"] = json!(["sh", "-c", "nft -f /etc/evil.nft"]);
         let mut extra_key = base.clone();
@@ -1255,6 +1323,8 @@ mod tests {
         fence_zero["Labels"]["cello.fence"] = json!("0");
         for (name, body) in [
             ("altered rules", altered_rules),
+            ("stale 0.3.5 installer", stale_installer),
+            ("bridge table alone", bridge_only),
             ("extra env", extra_env),
             ("altered cmd", altered_cmd),
             ("extra top-level key", extra_key),
