@@ -66,7 +66,6 @@ _S3_ARG="${S3_ENDPOINT:-}"
 _RECIPIENT_ARG="${NOITE_BACKUP_RECIPIENT:-}"
 load_env
 detect_engine
-require_no_docker_host
 
 usage() {
   echo "usage: sh docker/backup.sh [DEST] [--recipient age1...]"
@@ -155,14 +154,6 @@ if [ -z "${COMPOSE_FILES:-}" ]; then
   COMPOSE_FILES="-f docker/compose.yaml"
   if is_multi_tenancy; then
     COMPOSE_FILES="$COMPOSE_FILES -f docker/compose.multi.yaml"
-  fi
-  # Tunnel installs (compose.tunnel.yaml) publish no host ports: restarting
-  # without the overlay would recreate the edge with the base file's public
-  # publishes. Absent in the repo; an install keeps it beside compose.yaml.
-  if [ -f docker/compose.tunnel.yaml ]; then
-    COMPOSE_FILES="$COMPOSE_FILES -f docker/compose.tunnel.yaml"
-  elif [ -f compose.tunnel.yaml ]; then
-    COMPOSE_FILES="$COMPOSE_FILES -f compose.tunnel.yaml"
   fi
 fi
 
