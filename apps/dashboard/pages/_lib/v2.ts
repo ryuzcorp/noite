@@ -436,8 +436,9 @@ export interface SetEnvBody {
 }
 
 /** One custom domain claim. `verificationToken` rides only on `pending`
- * claims to grants that can manage domains (`instance:admin`); verified
- * rows and readers never carry it. */
+ * claims to grants that can manage domains (`instance:domains`;
+ * `instance:admin` on an instance grant allows everything, so it qualifies
+ * too); verified rows and readers never carry it. */
 export interface SettingsDomain {
   hostname: string;
   status: string;

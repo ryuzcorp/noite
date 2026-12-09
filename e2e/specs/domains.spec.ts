@@ -8,11 +8,12 @@ import { createApp, deleteApp, runnerCall } from "./helpers";
 // status, watch Verify fail readably (no record), and remove it. The token
 // match, first-to-verify-wins and rival-drop rules are covered by the
 // runner's fake-resolver tests. The lane's tenancy decides the shape:
-// `single` claims verify at once, `multi` stays pending until TXT proof.
+// `single` claims verify at once, `multi` and `hosted` stay pending until TXT
+// proof (hosted strangers share base domains, so claims need proof too).
 // All through the runner API with the operator role, no control UI.
 const SLUG = `domains-${Date.now()}`;
 const HOST = `${SLUG}.example.com`;
-const MULTI = process.env.E2E_TENANCY === "multi";
+const MULTI = process.env.E2E_TENANCY !== "single";
 
 interface DomainClaim {
   appId: string;

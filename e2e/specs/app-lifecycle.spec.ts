@@ -70,7 +70,7 @@ test("custom domains, env vars and deletion behave", async ({ request }) => {
     }
   );
 
-  if (process.env.E2E_TENANCY === "multi") {
+  if (process.env.E2E_TENANCY !== "single") {
     expect(conflict.status).toBe(200);
   } else {
     expect(conflict.status).toBe(409);

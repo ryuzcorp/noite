@@ -118,8 +118,20 @@ jobs:
       - name: privileged hostile tests (sudo)
         timeout-minutes: 15
         run: |
-          for BIN in target/debug/deps/noite_runner-*; do
-            case "$BIN" in *.*) continue;; esac
+          # Stable cargo emits unit-test executables under
+          # target/debug/build/<pkg>/<unit>/out/ now, not target/debug/deps/:
+          # a deps/ glob matches nothing and the loop below would run zero
+          # binaries while reporting success. Discover them instead; an empty
+          # result fails loudly with the tree layout for triage.
+          BINS="$(find target/debug/build target/debug/deps -type f -executable -name 'noite_runner-*' ! -name '*.*' 2>/dev/null | sort -u)"
+          if [ -z "$BINS" ]; then
+            echo "no noite_runner test executables under target/debug" >&2
+            find target/debug -maxdepth 3 | head -50 >&2
+            exit 1
+          fi
+          printf '%s\n' "$BINS"
+          # shellcheck disable=SC2086
+          for BIN in $BINS; do
             sudo env "PATH=$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
               "$BIN" hostile_ --ignored --test-threads=1 --nocapture
           done
