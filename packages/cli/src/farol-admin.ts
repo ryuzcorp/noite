@@ -36,7 +36,15 @@ export const GRANT_SCOPES: readonly string[] = [
   "project:deploy",
   "project:data:read",
   "project:data:write",
+  "project:sandbox",
   "instance:admin",
+  "instance:projects",
+  "instance:limits",
+  "instance:state",
+  "instance:domains",
+  "instance:usage",
+  "instance:grants",
+  "instance:audit",
 ];
 
 /** `--admin-dir`, then `NOITE_ADMIN_DIR`, then the runner's default. */
@@ -90,14 +98,17 @@ export const initOpArgs = (flags: { readonly display: string }): string[] => {
 };
 
 /** `admin principal create` argv after the binary. `kind` is one of the
- * runner's three principal kinds when given; the runner defaults it when
+ * runner's four principal kinds when given; the runner defaults it when
  * omitted. */
 export const principalCreateOpArgs = (flags: {
   readonly display: string;
   readonly kind: string;
 }): string[] => {
-  if (flags.kind !== "" && !["operator", "ci", "agent"].includes(flags.kind)) {
-    throw new Error("--kind is one of operator|ci|agent");
+  if (
+    flags.kind !== "" &&
+    !["operator", "ci", "agent", "service"].includes(flags.kind)
+  ) {
+    throw new Error("--kind is one of operator|ci|agent|service");
   }
 
   const args = ["principal", "create"];
@@ -349,7 +360,7 @@ const principalCreate = Command.make(
       Flag.withDefault("")
     ),
     kind: Flag.String("kind").pipe(
-      Flag.withDescription("Principal kind: operator, ci or agent"),
+      Flag.withDescription("Principal kind: operator, ci, agent or service"),
       Flag.withDefault("")
     ),
   },

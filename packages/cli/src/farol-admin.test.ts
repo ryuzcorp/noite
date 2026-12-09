@@ -93,8 +93,21 @@ describe("principalCreateOpArgs", () => {
 
   test("rejects an unknown kind", () => {
     expect(() => principalCreateOpArgs({ display: "", kind: "root" })).toThrow(
-      "--kind is one of operator|ci|agent"
+      "--kind is one of operator|ci|agent|service"
     );
+  });
+
+  test("creates the service principal Outer runs as", () => {
+    expect(
+      principalCreateOpArgs({ display: "outer", kind: "service" })
+    ).toEqual([
+      "principal",
+      "create",
+      "--kind",
+      "service",
+      "--display",
+      "outer",
+    ]);
   });
 });
 
@@ -131,6 +144,43 @@ describe("grantCreateOpArgs", () => {
       "--scope",
       "instance:admin",
       "--instance",
+    ]);
+  });
+
+  test("builds the service principal's instance grant", () => {
+    expect(
+      grantCreateOpArgs({
+        instance: true,
+        label: "outer",
+        principal: "svc",
+        project: "",
+        scope:
+          "instance:projects,instance:limits,instance:state,instance:domains,instance:usage,instance:grants,instance:audit",
+        target: "",
+        ttlSecs: "",
+      })
+    ).toEqual([
+      "grant",
+      "create",
+      "--principal",
+      "svc",
+      "--scope",
+      "instance:projects",
+      "--scope",
+      "instance:limits",
+      "--scope",
+      "instance:state",
+      "--scope",
+      "instance:domains",
+      "--scope",
+      "instance:usage",
+      "--scope",
+      "instance:grants",
+      "--scope",
+      "instance:audit",
+      "--instance",
+      "--label",
+      "outer",
     ]);
   });
 
