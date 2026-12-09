@@ -21,9 +21,9 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_audit, farol_commits, farol_data, farol_grants, farol_mcp, farol_ops, farol_pairing,
-    farol_previews, farol_projects, farol_replay, farol_sandbox, farol_snapshots, farol_streams,
-    farol_usage, farol_workflows,
+    farol_audit, farol_commits, farol_data, farol_grants, farol_hosted, farol_mcp, farol_ops,
+    farol_pairing, farol_previews, farol_projects, farol_replay, farol_sandbox, farol_snapshots,
+    farol_streams, farol_usage, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -298,6 +298,12 @@ pub(crate) fn dashboard_cors(origins: &DashboardOrigins) -> CorsLayer {
 }
 
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
+    // Stack spec §4.10: every refused surface keeps its routes mounted but
+    // answers 404 in hosted tenancy (the guard is a no-op otherwise), so
+    // the refusal is mechanical at the router and covered by
+    // `farol_hosted` tests. The guard layers sit inside the scoped-grant
+    // layer, so unauthenticated callers still read 401 first.
+    let refuse = || middleware::from_fn_with_state(state.clone(), farol_hosted::refuse_hosted);
     Router::new()
         .merge(farol_projects::router())
         .merge(farol_audit::router())
@@ -305,20 +311,28 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(farol_grants::router())
         .merge(farol_previews::router())
         .merge(farol_ops::router())
-        .merge(farol_replay::router())
-        .merge(farol_sandbox::router())
+        .merge(farol_replay::router().route_layer(refuse()))
+        .merge(farol_sandbox::router().route_layer(refuse()))
         .merge(farol_snapshots::router())
         .merge(farol_streams::router())
         .merge(farol_usage::router())
         .merge(farol_workflows::router())
         .merge(farol_data::router())
-        .merge(farol_pairing::authenticated_router())
-        .merge(super::farol_auth::authenticated_router())
-        .merge(super::farol_oauth::authenticated_router())
-        .route("/v2/mcp", post(farol_mcp::handle))
+        .merge(farol_pairing::authenticated_router().route_layer(refuse()))
+        // Invites mint human access: operator-only over loopback on hosted
+        // installs, untouched elsewhere.
+        .merge(super::farol_auth::authenticated_router().route_layer(
+            middleware::from_fn_with_state(state.clone(), farol_hosted::loopback_only),
+        ))
+        .merge(super::farol_oauth::authenticated_router().route_layer(refuse()))
+        .merge(
+            Router::new()
+                .route("/v2/mcp", post(farol_mcp::handle))
+                .route_layer(refuse()),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
-        .merge(farol_pairing::router())
-        .merge(farol_replay::public_router())
+        .merge(farol_pairing::router().route_layer(refuse()))
+        .merge(farol_replay::public_router().route_layer(refuse()))
         // The OpenAPI document is static — the same bytes as the committed
         // snapshot — so third-party clients fetch it before pairing. Still
         // behind the origin allowlist and CORS below, just not the grant.

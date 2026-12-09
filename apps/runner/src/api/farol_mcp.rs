@@ -119,7 +119,22 @@ struct PreviewArgs {
     target_id: String,
 }
 
-fn tools() -> Value {
+/// Tool names refused on hosted installs (stack spec §4.10): the route
+/// itself 404s there, so this only shapes `tools/list` and hardens the
+/// dispatch for any future mount.
+const HOSTED_REFUSED_TOOLS: &[&str] = &[
+    "replay_run",
+    "replay_status",
+    "replay_diff",
+    "sandbox_open",
+    "sandbox_exec",
+    "sandbox_ports",
+];
+
+/// The advertised tool list. Hosted installs omit the refused tools so a
+/// client never discovers a surface the router 404s; elsewhere the full
+/// list is served.
+fn tools_for(hosted: bool) -> Value {
     let project = json!({
         "type": "object", "required": ["projectId"],
         "properties": {"projectId": {"type": "string"}}, "additionalProperties": false,
@@ -133,7 +148,7 @@ fn tools() -> Value {
         "type": "object", "required": ["replayId"],
         "properties": {"replayId": {"type": "string"}}, "additionalProperties": false,
     });
-    json!([
+    let tools = json!([
         { "name": "list_projects", "description": "List projects visible to this grant.",
           "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "cursor": {"type": "string"}}, "additionalProperties": false},
           "annotations": {"readOnlyHint": true} },
@@ -223,7 +238,25 @@ fn tools() -> Value {
             "properties": {"projectId": {"type": "string"}, "database": {"type": "string"}, "sql": {"type": "string"},
               "target": {"type": "string"}, "maxRows": {"type": "integer"}},
             "additionalProperties": false} },
-    ])
+    ]);
+    // The literal above is the contract; the hosted filter is structural
+    // (name prefix), so a renamed tool cannot slip through the list while
+    // its dispatch stays refused below (and vice versa).
+    {
+        let mut tools = tools;
+        if hosted {
+            if let Some(list) = tools.as_array_mut() {
+                list.retain(|t| {
+                    !t.get("name").and_then(Value::as_str).is_some_and(|name| {
+                        HOSTED_REFUSED_TOOLS.contains(&name)
+                            || name.starts_with("sandbox_")
+                            || name.starts_with("replay_")
+                    })
+                });
+            }
+        }
+        tools
+    }
 }
 
 fn rpc_error(id: Value, code: i32, message: &'static str) -> Response {
@@ -274,6 +307,20 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
     let Ok(ToolCall { name, arguments }) = serde_json::from_value(params) else {
         return rpc_error(id, -32602, "Invalid tool call");
     };
+    // Stack spec §4.10: the refused tools never dispatch on hosted
+    // installs, whatever mount reaches this function.
+    if state.config.tenancy.is_hosted()
+        && (HOSTED_REFUSED_TOOLS.contains(&name.as_str())
+            || name.starts_with("sandbox_")
+            || name.starts_with("replay_"))
+    {
+        return rpc_result(
+            id,
+            call_error(crate::api_error::ApiError::forbidden(
+                "not available with NOITE_TENANCY=hosted",
+            )),
+        );
+    }
     let result = match name.as_str() {
         "list_projects" => {
             let Ok(page) = serde_json::from_value::<PageRequest>(arguments) else {
@@ -585,7 +632,10 @@ pub(super) async fn handle(
             )
         }
         Some("ping") => rpc_result(id, json!({})),
-        Some("tools/list") => rpc_result(id, json!({"tools": tools()})),
+        Some("tools/list") => rpc_result(
+            id,
+            json!({"tools": tools_for(state.config.tenancy.is_hosted())}),
+        ),
         Some("tools/call") => call(&state, &access, id, params).await,
         _ => rpc_error(id, -32601, "Method not found"),
     }

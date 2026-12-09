@@ -1,0 +1,3 @@
+### Removed
+
+- Hosted tenancy (`NOITE_TENANCY=hosted`) now mechanically refuses the human and developer surfaces per stack spec §4.10: sandbox routes/MCP tools/`project:sandbox` minting (the engine plane never starts; `NOITE_SANDBOX`/`NOITE_FAROL_SANDBOX_ENABLE` are ignored with a boot warning and there is no allow-sandbox escape hatch), the Noite MCP (`/v2/mcp`), Replay (routes, public links, MCP tools), browser-direct pairing, the GitHub App (webhook + reconcile loop), and OIDC trust management plus the GitHub token exchange. Human sign-in (passkey pages, OAuth server, invites) is operator-only over loopback (403 otherwise). `/ready` reports the refused list under `hosted`.

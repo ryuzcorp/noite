@@ -847,9 +847,11 @@ async fn main() -> anyhow::Result<()> {
     // waker (built here so both the router and the loop share it). Boot
     // requeues claims orphaned by a crash before the first drain; a missing
     // GitHub App config parks the loop with a blocking-sync error instead
-    // of fabricating tokens.
+    // of fabricating tokens. Stack spec §4.10: the GitHub App surface is
+    // refused on hosted installs, so the loop never starts there (the
+    // waker still exists because the refused router takes it).
     let (reconcile_waker, reconcile_rx) = crate::api::github_webhook::ReconcileWaker::new();
-    {
+    if !config.tenancy.is_hosted() {
         let pool = pool.clone();
         let cfg = (*config).clone();
         let shutdown = shutdown.clone();

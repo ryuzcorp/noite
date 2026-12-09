@@ -1166,7 +1166,17 @@ async fn token_endpoint(
     match form.grant_type.as_deref() {
         Some("authorization_code") => code_exchange(state, form).await,
         Some("refresh_token") => refresh_exchange(state, form).await,
-        Some(oidc::EXCHANGE_GRANT_TYPE) => oidc_exchange(state, form).await,
+        Some(oidc::EXCHANGE_GRANT_TYPE) => {
+            // Stack spec §4.10: no GitHub OIDC exchange on hosted installs.
+            if state.config.tenancy.is_hosted() {
+                return token_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "GitHub OIDC exchange is off with NOITE_TENANCY=hosted",
+                );
+            }
+            oidc_exchange(state, form).await
+        }
         _ => token_err(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",

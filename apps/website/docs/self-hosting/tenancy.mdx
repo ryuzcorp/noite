@@ -29,6 +29,15 @@ Config vars: `RUNNER_APP_UID_BASE` (default `200000`) and `RUNNER_APP_UID_RANGE`
 
 Prove it: `E2E_TENANCY=hosted make e2e` boots the hosted lane and runs the hostile-tenant spec, and the `hosted` GitHub workflow runs that lane plus the privileged probes on every push to the tenancy branch.
 
+### Not on the hosted instance (stack spec §4.10)
+
+The hosted instance serves strangers through one service principal, so the human and developer surfaces stay off — mechanically, at the router, with no `NOITE_HOSTED_ALLOW_*` escape hatch:
+
+- **Sandboxes off:** the sandbox routes, the sandbox MCP tools, and the `project:sandbox` scope refuse; the engine plane (relay/proxy) never starts. `NOITE_SANDBOX` / `NOITE_FAROL_SANDBOX_ENABLE` are ignored in hosted mode (warned at boot).
+- **No Noite MCP** (`/v2/mcp` 404s; the refused tools also drop out of `tools/list`), **no Replay** (routes and MCP tools), **no browser-direct pairing**, **no GitHub App** (webhook deliveries refuse and the reconcile loop never starts), and **no OIDC trust** (creation/listing/deletion plus the GitHub token exchange refuse).
+- **Human sign-in is operator-only over loopback:** the passkey ceremony pages, the OAuth authorization server, and invites answer 403 off-loopback (reach them over an SSH tunnel). The admin CLI over the Unix socket is the other operator path.
+- **No dashboard to pair:** pairing refusal is what closes the browser-direct dashboard flow; `/ready` reports the refused list under `hosted` (`sandbox`, `mcp`, `replay`, `pairing`, `github`, `oidc-trust`) plus `human_auth: loopback-only`.
+
 ## What `multi` does and does not promise (alpha)
 
 `multi` is for **semi-trusted tenants**: people you would invite to your server, running code you do not review, who are not trying to break out. It stops accidents and casual snooping. It is not a boundary you can hand to strangers.

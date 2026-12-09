@@ -2365,6 +2365,21 @@ impl Config {
             ),
             env_problems,
         };
+        let mut cfg = cfg;
+        if cfg.tenancy.is_hosted() {
+            // Stack spec §4.10: sandboxes are off on hosted installs — the
+            // engine plane never starts (the boot gates key off
+            // `sandbox_disabled`) and no workspace opens. Deliberately no
+            // `NOITE_HOSTED_ALLOW_SANDBOXES` escape hatch: re-enabling is an
+            // owner decision that re-opens this site first.
+            if !cfg.sandbox_disabled || cfg.farol_sandbox.enabled {
+                tracing::warn!(
+                    "NOITE_TENANCY=hosted forces sandboxes off (ignoring NOITE_SANDBOX / NOITE_FAROL_SANDBOX_ENABLE)"
+                );
+            }
+            cfg.sandbox_disabled = true;
+            cfg.farol_sandbox.enabled = false;
+        }
         cfg.validate()?;
         Ok(cfg)
     }

@@ -21,6 +21,7 @@ pub(crate) mod farol_auth;
 pub(crate) mod farol_commits;
 mod farol_data;
 pub(crate) mod farol_grants;
+pub(crate) mod farol_hosted;
 pub(crate) mod farol_ingest;
 mod farol_mcp;
 pub(crate) mod farol_oauth;
