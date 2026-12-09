@@ -84,6 +84,7 @@ impl CredentialProvider for FakeProvider {
                     handle: format!("user-{n}"),
                     access_key: format!("AK-{n}-{prefix}"),
                     secret_key: format!("SK-{n}"),
+                    session_token: None,
                 };
                 (state.mint_entered.clone(), state.mint_release.clone(), key)
             };
@@ -472,6 +473,7 @@ async fn root_key_from_provider_is_refused() {
                     handle: "root".into(),
                     access_key: "key".into(),
                     secret_key: "secret".into(),
+                    session_token: None,
                 })
             })
         }

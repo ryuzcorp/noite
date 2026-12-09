@@ -410,8 +410,8 @@ impl CredentialProvider for R2Temp {
         prefix: &'a str,
     ) -> BoxFuture<'a, anyhow::Result<MintedKey>> {
         Box::pin(async move {
-            validate_prefix(prefix)?;
             let prefixes = vec![prefix.to_string()];
+            validate_prefixes(&prefixes)?;
             let (grant, _reused) = self.minter.mint_cached(&prefixes).await?;
             Ok(MintedKey {
                 handle: format!("r2temp:{prefix}"),
