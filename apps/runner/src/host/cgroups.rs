@@ -1374,30 +1374,60 @@ mod tests {
         leaf: PathBuf,
     }
 
-    #[cfg(unix)]
     impl LeafChild {
-        fn spawn(leaf: &Path, mut cmd: std::process::Command) -> std::io::Result<Self> {
+        fn spawn_inner(
+            leaf: &Path,
+            mut cmd: std::process::Command,
+            pipe_stdin: bool,
+        ) -> std::io::Result<(Self, Option<std::process::ChildStdin>)> {
             use std::os::unix::process::CommandExt;
             // Its own process group: the kill below takes the whole tree —
             // the fork probe's grandchildren included — never the suite.
             cmd.process_group(0);
+            if pipe_stdin {
+                cmd.stdin(std::process::Stdio::piped());
+            }
             let mut child = cmd.spawn()?;
             let pid = child.id();
+            let stdin = if pipe_stdin { child.stdin.take() } else { None };
             if let Err(error) = enter_cgroup(leaf, pid) {
                 let _ = child.kill();
                 return Err(std::io::Error::other(format!("cgroup.procs: {error:#}")));
             }
-            Ok(Self {
-                child,
-                leaf: leaf.to_path_buf(),
-            })
+            Ok((
+                Self {
+                    child,
+                    leaf: leaf.to_path_buf(),
+                },
+                stdin,
+            ))
+        }
+
+        fn spawn(leaf: &Path, cmd: std::process::Command) -> std::io::Result<Self> {
+            Self::spawn_inner(leaf, cmd, false).map(|(child, _stdin)| child)
+        }
+
+        /// Spawn with stdin piped and held: the child gates its workload on
+        /// a `read` from stdin, and dropping the returned handle releases
+        /// it. The gate closes a race `spawn` cannot: a workload that forks
+        /// its whole tree in the first milliseconds (the fork burst, the
+        /// 200 MB hog) can outrun the parent's `cgroup.procs` write and
+        /// start outside the leaf. Gated, the tree starts only after the
+        /// move, so the caps genuinely bind it.
+        fn spawn_gated(
+            leaf: &Path,
+            cmd: std::process::Command,
+        ) -> std::io::Result<(Self, std::process::ChildStdin)> {
+            let (child, stdin) = Self::spawn_inner(leaf, cmd, true)?;
+            stdin
+                .map(|stdin| (child, stdin))
+                .ok_or_else(|| std::io::Error::other("piped stdin missing"))
         }
 
         fn pid(&self) -> u32 {
             self.child.id()
         }
     }
-
     #[cfg(unix)]
     impl Drop for LeafChild {
         fn drop(&mut self) {
@@ -1447,15 +1477,19 @@ mod tests {
             ensure_fleet_cgroup(&anchor, &key, 64, "50000 100000").expect("hog leaf applies");
         // A 200 MB shell variable under a 64 MB leaf: the kernel OOM-kills
         // inside the leaf instead of letting the hog grow.
-        let mut hog = LeafChild::spawn(&leaf, {
+        // The gate (`read` below) holds the hog until the move completes:
+        // a 200 MB allocation that outran `cgroup.procs` would grow outside
+        // the leaf. Dropping `gate` releases it; EOF ends the read.
+        let (mut hog, gate) = LeafChild::spawn_gated(&leaf, {
             let mut cmd = std::process::Command::new("sh");
             cmd.arg("-c")
-                .arg("x=$(head -c 200000000 /dev/zero | tr '\\0' x); sleep 30");
+                .arg("read gate; x=$(head -c 200000000 /dev/zero | tr '\\0' x); sleep 30");
             cmd.stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             cmd
         })
         .expect("hog enters its leaf");
+        drop(gate);
         let status = hog
             .wait_bounded(std::time::Duration::from_secs(60))
             .expect("hog dies under its leaf within 60 s");
@@ -1471,15 +1505,16 @@ mod tests {
         let leaf =
             ensure_fleet_cgroup(&anchor, &key, 256, "50000 100000").expect("fork leaf applies");
         std::fs::write(leaf.join("pids.max"), "16").expect("pids.max 16");
-        let burst = LeafChild::spawn(&leaf, {
+        let (burst, gate) = LeafChild::spawn_gated(&leaf, {
             let mut cmd = std::process::Command::new("sh");
             cmd.arg("-c")
-                .arg("for i in $(seq 1 200); do sleep 10 & done; sleep 8");
+                .arg("read gate; for i in $(seq 1 200); do sleep 10 & done; sleep 8");
             cmd.stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             cmd
         })
         .expect("burst enters its leaf");
+        drop(gate);
         // Poll the real ceiling: wait until the burst is visibly forking,
         // then assert the kernel held it — no fixed window to mistime.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
