@@ -1888,7 +1888,8 @@ async fn spawn_fleet_inner(
     // environment's own for a preview — minted lazily on first spawn so
     // upgrades need no manual step (SPEC, Scoped credentials).
     let creds = credentials::fleet_credentials(pool, cfg, &spec.scope).await?;
-    let (access, secret_key) = (creds.access_key, creds.secret_key);
+    let (access, secret_key, session_token) =
+        (creds.access_key, creds.secret_key, creds.session_token);
     // The fleet's operator token, minted once per scope and stable across
     // restarts (SPEC, Tenant isolation): the node requires it as a Bearer
     // token on every internal route, and the runner sends it back on its
@@ -1961,6 +1962,7 @@ async fn spawn_fleet_inner(
                 &anchor,
                 &key,
                 u64::from(spec.memory_mb),
+                &cfg.fleet_cpu_max,
             ) {
                 Ok(dir) => Some(dir),
                 Err(e) => {
@@ -2055,6 +2057,7 @@ async fn spawn_fleet_inner(
             state_dir: &state_dir,
             access_key: &access,
             secret_key: &secret_key,
+            session_token: session_token.as_deref(),
             operator_token: &operator_token,
             tenant_env: &spec.env,
             has_cgroup_leaf: fleet_cgroup.is_some(),

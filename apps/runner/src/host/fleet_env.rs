@@ -114,16 +114,23 @@ pub fn base_env(home: &str, inherited: &[(String, String)]) -> Vec<(String, Stri
 pub fn store_env(
     access_key: &str,
     secret_key: &str,
+    session_token: Option<&str>,
     region: &str,
     endpoint: &str,
 ) -> Vec<(String, String)> {
-    vec![
+    let mut env = vec![
         ("AWS_ACCESS_KEY_ID".to_string(), access_key.to_string()),
         ("AWS_SECRET_ACCESS_KEY".to_string(), secret_key.to_string()),
         ("AWS_REGION".to_string(), region.to_string()),
         ("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string()),
         ("S3_ENDPOINT".to_string(), endpoint.to_string()),
-    ]
+    ];
+    // R2 temporary credentials are unusable without their session token;
+    // long-lived IAM keys carry none and the var stays absent.
+    if let Some(token) = session_token {
+        env.push(("AWS_SESSION_TOKEN".to_string(), token.to_string()));
+    }
+    env
 }
 
 /// The `CELLO_EGRESS_ALLOW` entry a fleet needs: its object store as
@@ -159,6 +166,8 @@ pub struct TenantFleetEnv<'a> {
     pub state_dir: &'a str,
     pub access_key: &'a str,
     pub secret_key: &'a str,
+    /// R2 temporary credentials only (`None` for IAM keys and root).
+    pub session_token: Option<&'a str>,
     pub operator_token: &'a str,
     pub tenant_env: &'a [(String, String)],
     pub has_cgroup_leaf: bool,
@@ -183,6 +192,7 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     env.extend(store_env(
         input.access_key,
         input.secret_key,
+        input.session_token,
         &cfg.aws_region,
         &cfg.s3_endpoint,
     ));
@@ -434,6 +444,7 @@ mod tests {
             state_dir: "/data/fleets/app",
             access_key: "scoped-access",
             secret_key: "scoped-secret",
+            session_token: None,
             operator_token: "op-token",
             tenant_env,
             has_cgroup_leaf: false,

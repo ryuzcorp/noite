@@ -11,7 +11,8 @@
 //!
 //! - **scoped**: a [`CredentialProvider`] mints one key per scope through
 //!   the store's own IAM ([`MinioAdmin`] for MinIO and RustFS, [`AwsIam`]
-//!   for AWS).
+//!   for AWS) or Cloudflare's temporary-credentials API ([`R2Temp`] for R2,
+//!   whose grants also carry the session token fleets need).
 //! - **root**: no provider. Fleets keep the root keys exactly as before and
 //!   release commands run only in `single` tenancy. Explicit, surfaced in
 //!   the boot log, `/ready`, the isolation status and `make doctor`.
@@ -45,6 +46,8 @@
 mod aws;
 #[path = "credentials_minio.rs"]
 mod minio;
+#[path = "credentials_r2.rs"]
+mod r2;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -58,12 +61,18 @@ use sha2::Sha256;
 
 pub use aws::AwsIam;
 pub use minio::MinioAdmin;
+pub use r2::{
+    r2_jurisdiction, R2Temp, R2TempConfig, R2TempMinter, DEFAULT_API_BASE as R2_DEFAULT_API_BASE,
+};
 
-/// One key pair handed to a fleet or a release command.
+/// One key triple handed to a fleet or a release command. The session token
+/// is `None` for long-lived IAM keys and `Some` for R2 temporary
+/// credentials, which are unusable without it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AppCredentials {
     pub access_key: String,
     pub secret_key: String,
+    pub session_token: Option<String>,
 }
 
 /// Secrets never reach logs: a `Debug` that printed the secret would leak it
@@ -73,6 +82,10 @@ impl std::fmt::Debug for AppCredentials {
         f.debug_struct("AppCredentials")
             .field("access_key", &self.access_key)
             .field("secret_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
@@ -85,6 +98,7 @@ pub struct MintedKey {
     pub handle: String,
     pub access_key: String,
     pub secret_key: String,
+    pub session_token: Option<String>,
 }
 
 impl std::fmt::Debug for MintedKey {
@@ -93,6 +107,10 @@ impl std::fmt::Debug for MintedKey {
             .field("handle", &self.handle)
             .field("access_key", &self.access_key)
             .field("secret_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
@@ -174,12 +192,15 @@ pub fn prefix_policy(bucket: &str, prefix: &str) -> String {
     .to_string()
 }
 
-/// `NOITE_CREDENTIAL_PROVIDER`.
+/// `NOITE_CREDENTIAL_PROVIDER`: `r2` mints Cloudflare R2 temporary
+/// credentials per scope ([`R2Temp`]); `auto` picks it when the endpoint is
+/// an R2 one and the Cloudflare inputs are configured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderSetting {
     /// The bundled RustFS is scoped; any other store is identified at boot —
     /// RustFS by its health endpoint, anything else by the MinIO admin probe
-    /// ([`detect`]) — and AWS and R2 stay on root keys.
+    /// ([`detect`]) — and AWS stays on root keys unless asked. An R2
+    /// endpoint with the Cloudflare inputs set resolves to [`R2Temp`].
     Auto,
     Root,
     Minio,
@@ -190,6 +211,7 @@ pub enum ProviderSetting {
     /// first spawn or deploy.
     Rustfs,
     Aws,
+    R2,
 }
 
 impl ProviderSetting {
@@ -201,9 +223,10 @@ impl ProviderSetting {
             Some("minio") => Self::Minio,
             Some("rustfs") => Self::Rustfs,
             Some("aws") => Self::Aws,
+            Some("r2") => Self::R2,
             Some(other) => {
                 problems.push(format!(
-                    "NOITE_CREDENTIAL_PROVIDER must be auto, minio, rustfs, aws or root, got {other:?}"
+                    "NOITE_CREDENTIAL_PROVIDER must be auto, minio, rustfs, aws, r2 or root, got {other:?}"
                 ));
                 Self::Auto
             }
@@ -271,7 +294,27 @@ impl Credentials {
     /// the tag must survive DB loss, so it derives from the configured
     /// store, never from a row.
     pub fn configure(setting: ProviderSetting, store: &StoreAccess, bucket: &str) -> Self {
+        Self::configure_with_r2(setting, store, bucket, None)
+    }
+
+    /// [`configure`](Self::configure) with the Cloudflare inputs attached:
+    /// explicit `r2` — and `auto` on an R2 endpoint — resolve to [`R2Temp`]
+    /// when `r2` is `Some`. `config.rs` validates the inputs and reports
+    /// problems at boot; a `None` here (or a minter that refuses to build)
+    /// fails safe to root with the reason, exactly like an unconfigured AWS.
+    pub fn configure_with_r2(
+        setting: ProviderSetting,
+        store: &StoreAccess,
+        bucket: &str,
+        r2: Option<R2TempConfig>,
+    ) -> Self {
         let host = endpoint_host(&store.endpoint);
+        let r2_scoped = |config: R2TempConfig| match R2Temp::new(store.clone(), bucket, config) {
+            Ok(provider) => Self::Scoped(Arc::new(provider)),
+            Err(error) => Self::Root {
+                reason: format!("R2 temporary-credentials provider refused: {error:#}"),
+            },
+        };
         match setting {
             ProviderSetting::Root => Self::Root {
                 reason: "NOITE_CREDENTIAL_PROVIDER=root".into(),
@@ -283,13 +326,25 @@ impl Credentials {
                 Self::Scoped(Arc::new(MinioAdmin::rustfs(store.clone(), bucket)))
             }
             ProviderSetting::Aws => Self::Scoped(Arc::new(AwsIam::new(store.clone(), bucket))),
+            ProviderSetting::R2 => match r2 {
+                Some(config) => r2_scoped(config),
+                None => Self::Root {
+                    reason: "NOITE_CREDENTIAL_PROVIDER=r2 needs NOITE_R2_ACCOUNT_ID, \
+                        NOITE_R2_API_TOKEN and NOITE_R2_PARENT_ACCESS_KEY_ID"
+                        .into(),
+                },
+            },
             ProviderSetting::Auto if store.endpoint.trim_end_matches('/') == BUNDLED_ENDPOINT => {
                 Self::Scoped(Arc::new(MinioAdmin::rustfs(store.clone(), bucket)))
             }
-            ProviderSetting::Auto if host.ends_with(".r2.cloudflarestorage.com") => Self::Root {
-                reason: "Cloudflare R2 has no long-lived prefix-scoped keys; \
-                    see the operator docs for the bucket-per-app alternative"
-                    .into(),
+            ProviderSetting::Auto if host.ends_with(".r2.cloudflarestorage.com") => match r2 {
+                Some(config) => r2_scoped(config),
+                None => Self::Root {
+                    reason: "Cloudflare R2 has no long-lived prefix-scoped keys; \
+                        set NOITE_R2_ACCOUNT_ID and NOITE_R2_API_TOKEN for temporary credentials, \
+                        or see the operator docs for the bucket-per-app alternative"
+                        .into(),
+                },
             },
             ProviderSetting::Auto
                 if host.ends_with(".amazonaws.com") || host == "amazonaws.com" =>
@@ -592,6 +647,7 @@ fn root_keys(cfg: &Config) -> AppCredentials {
     AppCredentials {
         access_key: cfg.aws_access_key_id.clone(),
         secret_key: cfg.aws_secret_access_key.clone(),
+        session_token: None,
     }
 }
 
@@ -694,6 +750,7 @@ async fn ensure(
                     return Ok(AppCredentials {
                         access_key: key.access_key,
                         secret_key: key.secret_key,
+                        session_token: key.session_token,
                     });
                 }
                 // Never silently re-seal: a row that does not open under the
@@ -763,6 +820,7 @@ async fn ensure(
     let json = serde_json::to_string(&StoredKey {
         access_key: minted.access_key.clone(),
         secret_key: minted.secret_key.clone(),
+        session_token: minted.session_token.clone(),
     })?;
     let (nonce, ciphertext) = encrypt(cfg.require_master_key()?, SCOPED_CTX, &scope_key, &json)?;
     let row = db::NewScopedCredential {
@@ -790,6 +848,7 @@ async fn ensure(
     Ok(AppCredentials {
         access_key: minted.access_key,
         secret_key: minted.secret_key,
+        session_token: minted.session_token,
     })
 }
 
@@ -819,6 +878,9 @@ async fn live_row_owns_prefix(
 struct StoredKey {
     access_key: String,
     secret_key: String,
+    /// R2 temporary credentials only; old rows (all IAM) have none.
+    #[serde(default)]
+    session_token: Option<String>,
 }
 
 async fn revoke_row(

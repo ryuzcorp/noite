@@ -881,14 +881,17 @@ fn debug_redacts_secrets() {
     let creds = AppCredentials {
         access_key: "AK".into(),
         secret_key: "TOPSECRET".into(),
+        session_token: Some("SESSIONSECRET".into()),
     };
     let minted = MintedKey {
         handle: "user-1".into(),
         access_key: "AK".into(),
         secret_key: "TOPSECRET".into(),
+        session_token: Some("SESSIONSECRET".into()),
     };
     for rendered in [format!("{creds:?}"), format!("{minted:?}")] {
         assert!(!rendered.contains("TOPSECRET"), "{rendered}");
+        assert!(!rendered.contains("SESSIONSECRET"), "{rendered}");
         assert!(rendered.contains("[redacted]"), "{rendered}");
     }
     assert!(
@@ -942,8 +945,8 @@ fn provider_setting_parses_with_problems() {
         ProviderSetting::Aws
     );
     assert_eq!(
-        ProviderSetting::parse(Some("root"), &mut problems),
-        ProviderSetting::Root
+        ProviderSetting::parse(Some("r2"), &mut problems),
+        ProviderSetting::R2
     );
     assert_eq!(
         ProviderSetting::parse(Some("bogus"), &mut problems),
@@ -953,9 +956,9 @@ fn provider_setting_parses_with_problems() {
     assert!(problems[0].contains("NOITE_CREDENTIAL_PROVIDER"));
 }
 
-/// Auto-resolution: the bundled endpoint is scoped, R2 and AWS stay root
-/// with the operator action in the reason, anything else waits for the
-/// boot probe.
+/// Auto-resolution without Cloudflare inputs: the bundled endpoint is
+/// scoped, R2 and AWS stay root with the operator action in the reason,
+/// anything else waits for the boot probe.
 #[test]
 fn auto_resolution_matrix() {
     let store = StoreAccess {
@@ -1002,6 +1005,60 @@ fn auto_resolution_matrix() {
         Credentials::configure(ProviderSetting::Rustfs, &other, "noite").summary(),
         "scoped (rustfs)",
         "explicit rustfs resolves on any endpoint, no probe needed"
+    );
+}
+
+/// R2 resolution: explicit `r2` — and `auto` on an R2 endpoint — pick the
+/// temporary-credentials provider when the Cloudflare inputs are present,
+/// and fail safe to root (with the operator action in the reason) when they
+/// are not. Port of the Outer hostile-16 wiring half: parent keys never
+/// reach a fleet once the provider resolves.
+#[test]
+fn r2_resolution_prefers_scoped_temp_credentials() {
+    use super::{R2TempConfig, R2TempMinter};
+    let store = StoreAccess {
+        endpoint: "https://abc.r2.cloudflarestorage.com".into(),
+        identity_endpoint: "https://abc.r2.cloudflarestorage.com".into(),
+        region: "auto".into(),
+        access_key: "parent".into(),
+        secret_key: "shh".into(),
+    };
+    let ttl = std::time::Duration::from_secs(604_800);
+    let config = || R2TempConfig {
+        api_base: super::R2_DEFAULT_API_BASE.to_string(),
+        account_id: "acct".to_string(),
+        api_token: "tok".to_string(),
+        bucket: "noite".to_string(),
+        jurisdiction: None,
+        parent_access_key_id: "parent".to_string(),
+        ttl,
+        refresh_after: R2TempMinter::refresh_after(ttl),
+    };
+    assert_eq!(
+        Credentials::configure_with_r2(ProviderSetting::R2, &store, "noite", Some(config()))
+            .summary(),
+        "scoped (r2)"
+    );
+    assert_eq!(
+        Credentials::configure_with_r2(ProviderSetting::Auto, &store, "noite", Some(config()))
+            .summary(),
+        "scoped (r2)",
+        "auto on an R2 endpoint with Cloudflare inputs mints temp credentials"
+    );
+    for summary in [
+        Credentials::configure_with_r2(ProviderSetting::R2, &store, "noite", None).summary(),
+        Credentials::configure_with_r2(ProviderSetting::Auto, &store, "noite", None).summary(),
+    ] {
+        assert!(
+            summary.starts_with("root ("),
+            "unconfigured R2 stays root, never silently scoped: {summary}"
+        );
+    }
+    // The legacy no-config path is unchanged.
+    let summary = Credentials::configure(ProviderSetting::Auto, &store, "noite").summary();
+    assert!(
+        summary.starts_with("root ("),
+        "R2 without Cloudflare inputs has no scoped keys: {summary}"
     );
 }
 
