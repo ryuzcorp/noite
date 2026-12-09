@@ -284,6 +284,11 @@ async fn commit_inner(
     // draft-only sha no caller-side resolver would accept, and the equality
     // check below reveals nothing beyond the comparison itself.
     let expected_old = match expected_tip {
+        // A ref that does not exist yet has no tip to compare: the caller
+        // pinned the base with `parent`/`from_sha` instead, and the publish
+        // below still carries `expected_old: None`, so a racing creator wins
+        // the create-only CAS instead of us.
+        Some(_) if existing.is_none() => None,
         Some(tip) => {
             let tip_sha = if scope == ResolveScope::Api && forge::is_draft_ref(refname) {
                 forge::resolve_ref(&bare, tip).await?

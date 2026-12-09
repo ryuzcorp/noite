@@ -38,7 +38,10 @@ impl Harness {
     pub(crate) async fn with_config(tweak: impl FnOnce(&mut crate::config::Config)) -> Self {
         let dir = std::env::temp_dir().join(format!("noite-api-tests-{}", new_id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let s3 = crate::testutil::spawn_s3_stub().await;
+        // Stateful: PUT/HEAD round-trip (the WAL manifest publish needs a
+        // HEAD-readable object after PUT), while an empty store answers
+        // exactly like the old LIST-only stub (empty listing, 404 objects).
+        let (s3, _objects) = crate::testutil::spawn_stateful_s3_stub().await;
         let mut cfg = crate::config::config_for_tests();
         cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         cfg.s3_endpoint = s3.clone();

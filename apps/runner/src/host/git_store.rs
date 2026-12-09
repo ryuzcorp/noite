@@ -61,9 +61,18 @@ pub fn build_wal(cfg: &Config) -> GitWal {
     // The storage layer still recognizes the retired namespace so the boot
     // sweep can delete the refs an upgrade left (and so a manifest refresh
     // does not lose track of them before that); no writer creates them, pushes
-    // to the namespace are denied, and Git never advertises it.
+    // to the namespace are denied, and Git never advertises it. The v2
+    // commits API's draft namespace is tracked the same way: without it the
+    // manifest drops a published draft, and the next compare-and-swap on it
+    // (promote, delete, a second commit) sees a foreign tip. Advertisement
+    // hiding stays in the smart-HTTP adapter (`uploadpack.hideRefs`), and
+    // only `main`/env-tracked refs deploy, so tracked drafts still deploy
+    // nothing.
     .with_hidden_refs([crate::host::git_http::PREVIEW_REF_PREFIX.to_string()])
-    .with_extra_ref_prefixes([crate::host::git_http::PREVIEW_REF_PREFIX.to_string()])
+    .with_extra_ref_prefixes([
+        crate::host::git_http::PREVIEW_REF_PREFIX.to_string(),
+        crate::host::git_http::DRAFT_REF_PREFIX.to_string(),
+    ])
     .with_storage(ryuz_git::StorageMode::Bundle);
     GitWal::new(store, Arc::new(config), Arc::new(ryuz_git::RefsCodec))
 }

@@ -34,7 +34,7 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, RawQuery, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -339,8 +339,12 @@ pub struct SearchQuery {
     #[param(required = false)]
     pub regex: Option<bool>,
     /// Only files matching these globs (`*`, `?`, `**`; a pattern without
-    /// `/` matches the basename at any depth). At most 20.
-    #[serde(default)]
+    /// `/` matches the basename at any depth). At most 20. Repeated `paths`
+    /// keys, one pattern per key. Parsed from the raw query (see
+    /// [`search_paths`]): `serde_urlencoded` cannot fill a `Vec` — a single
+    /// key is a scalar, not a sequence, and a repeated key is a duplicate
+    /// field — so serde skips this and the handler fills it in.
+    #[serde(skip)]
     #[param(required = false)]
     pub paths: Option<Vec<String>>,
     /// Surrounding lines per match, 0–5 (default 0).
@@ -1435,10 +1439,28 @@ pub async fn search_code(
         list_args.push("-w");
     }
     list_args.extend(["-e", &query.query, &sha, "--"]);
-    let list = exec::run_cmd("git", &list_args, None, &[], Duration::from_secs(30))
+    // `git grep` exits 1 when nothing matches: an empty result, not an
+    // error. Any other failure (bad revision, missing objects) stays a 500.
+    let list_out = exec::run_cmd_output("git", &list_args, None, &[], Duration::from_secs(30))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let mut files: Vec<&str> = list.split('\0').filter(|f| !f.is_empty()).collect();
+    if !list_out.status.success() && list_out.status.code() != Some(1) {
+        let err = String::from_utf8_lossy(&list_out.stderr);
+        return Err(ApiError::internal(format!(
+            "git grep exit {:?}: {err}",
+            list_out.status.code()
+        )));
+    }
+    let list = String::from_utf8_lossy(&list_out.stdout).into_owned();
+    // Tree grep prefixes every file with the searched revision (`<sha>:<path>`,
+    // even with `-l -z`); strip it so the glob filter and the per-file pass
+    // below see repo-relative paths.
+    let rev_prefix = format!("{sha}:");
+    let mut files: Vec<&str> = list
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(|f| f.strip_prefix(rev_prefix.as_str()).unwrap_or(f))
+        .collect();
     files.sort();
     files.dedup();
     let mut truncated = false;
@@ -1497,9 +1519,20 @@ pub async fn search_code(
             format!(":(literal){file}"),
         ]);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = exec::run_cmd("git", &arg_refs, None, &[], Duration::from_secs(30))
+        // Exit 1 is "no matches in this file" (a file the phase-1 `-l` pass
+        // listed can still show none, e.g. a binary `-I` skip or a race
+        // with a concurrent commit); it contributes nothing, it never fails.
+        let out = exec::run_cmd_output("git", &arg_refs, None, &[], Duration::from_secs(30))
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
+        if !out.status.success() && out.status.code() != Some(1) {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(ApiError::internal(format!(
+                "git grep exit {:?}: {err}",
+                out.status.code()
+            )));
+        }
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
         for record in out.lines() {
             if matches.len() >= limit {
                 truncated = true;
@@ -1862,6 +1895,52 @@ async fn file_handler(
         .map(Json)
 }
 
+/// Collect the repeated `paths` keys from the raw query, one glob per key.
+/// `serde_urlencoded` cannot fill a `Vec` (single key: scalar, not sequence;
+/// repeated key: duplicate field), so the struct skips `paths` and the
+/// handler fills it here. `+` decodes to space (form encoding); a bad `%`
+/// escape or non-UTF-8 is a 400, like any other malformed query value.
+fn search_paths(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "paths" {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(value.len());
+        let mut rest = value.as_bytes();
+        while let Some((head, tail)) = rest.split_at_checked(1) {
+            rest = tail;
+            match head[0] {
+                b'+' => bytes.push(b' '),
+                b'%' => {
+                    let (hex, after) = tail
+                        .split_at_checked(2)
+                        .ok_or_else(|| ApiError::bad("invalid path pattern: bad % escape"))?;
+                    let byte = u8::from_str_radix(
+                        std::str::from_utf8(hex)
+                            .map_err(|_| ApiError::bad("invalid path pattern: bad % escape"))?,
+                        16,
+                    )
+                    .map_err(|_| ApiError::bad("invalid path pattern: bad % escape"))?;
+                    bytes.push(byte);
+                    rest = after;
+                }
+                b => bytes.push(b),
+            }
+        }
+        out.push(
+            String::from_utf8(bytes)
+                .map_err(|_| ApiError::bad("invalid path pattern: not UTF-8"))?,
+        );
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
 #[utoipa::path(
     get,
     path = "/v2/projects/{project_id}/search",
@@ -1872,12 +1951,15 @@ async fn file_handler(
     responses((status = 200, description = "Bounded code search", body = SearchResponse)),
     security(("grant" = []))
 )]
+
 async fn search_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
-    Query(query): Query<SearchQuery>,
+    Query(mut query): Query<SearchQuery>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<SearchResponse>, ApiError> {
+    query.paths = search_paths(raw.as_deref())?;
     search_code(&state, &access, &project_id, &query)
         .await
         .map(Json)
@@ -1962,4 +2044,978 @@ async fn archive_handler(
     create_archive(&state, &access, &project_id, &body)
         .await
         .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    async fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        crate::host::exec::run_cmd(
+            "git",
+            args,
+            Some(dir),
+            &[
+                ("GIT_AUTHOR_NAME", "Test"),
+                ("GIT_AUTHOR_EMAIL", "test@example.com"),
+                ("GIT_COMMITTER_NAME", "Test"),
+                ("GIT_COMMITTER_EMAIL", "test@example.com"),
+            ],
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("git {args:?}: {e:#}"))
+    }
+
+    /// Seed `main` the way a push leaves it: objects fetched into the WAL
+    /// mirror, then published through the same CAS path the push adapter
+    /// uses, so the manifest (and the WAL ref state the commits API
+    /// compares against) carries the tip. Returns the tip sha. A bare `git
+    /// push` at the mirror path would bypass the WAL and every later
+    /// compare-and-swap would see a foreign tip.
+    async fn seed_main(h: &Harness, slug: &str) -> String {
+        let app = crate::db::get_app_by_slug(&h.state.pool, slug)
+            .await
+            .expect("app row")
+            .expect("app seeded");
+        let work = h.dir.join(format!("work-{slug}"));
+        std::fs::create_dir_all(work.join("src")).expect("worktree");
+        std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");
+        git(&work, &["init", "-q", "--initial-branch=main", "."]).await;
+        git(&work, &["add", "-A"]).await;
+        git(&work, &["commit", "-qm", "init"]).await;
+        let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+            .await
+            .expect("mirror");
+        git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                work.to_str().expect("work path"),
+                "+refs/heads/*:refs/heads/*",
+            ],
+        )
+        .await;
+        crate::host::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
+            .await
+            .expect("publish main");
+        sha
+    }
+
+    /// A project-scoped v2 grant bearer (`scopes` is the JSON array literal).
+    async fn grant_token(h: &Harness, scopes: &str, project: &str) -> String {
+        let token = crate::authority::mint_bearer();
+        let now = crate::models::now_iso();
+        sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES (?, 'agent', ?)")
+            .bind(crate::models::new_id())
+            .bind(&now)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        let pid: String =
+            sqlx::query_scalar("SELECT id FROM principal ORDER BY rowid DESC LIMIT 1")
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO grant (id, principal_id, token_digest, scopes, resource_type, project_id, created_at) \
+             VALUES (?, ?, ?, ?, 'project', ?, ?)",
+        )
+        .bind(crate::models::new_id())
+        .bind(&pid)
+        .bind(crate::authority::bearer_digest(&token))
+        .bind(scopes)
+        .bind(project)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        token
+    }
+
+    async fn req(
+        h: &Harness,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let bytes = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(bytes).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let raw = axum::body::to_bytes(res.into_body(), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        let value = if raw.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&raw)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()))
+        };
+        (status, value)
+    }
+
+    async fn req_git_text(h: &Harness, uri: &str, token: &str) -> (StatusCode, String) {
+        use base64::Engine as _;
+        let creds = base64::engine::general_purpose::STANDARD.encode(format!("git:{token}"));
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("authorization", format!("Basic {creds}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let raw = axum::body::to_bytes(res.into_body(), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&raw).into_owned())
+    }
+    fn commit_put(path: &str, content: &str) -> Value {
+        json!({
+            "message": format!("add {path}"),
+            "author": {"name": "Agent", "email": "agent@example.com"},
+            "puts": [{"path": path, "content": content}],
+        })
+    }
+
+    fn commits_url(id: &str) -> String {
+        format!("/v2/projects/{id}/commits")
+    }
+
+    /// Every route's scope gate: writes need `project:deploy` on the project,
+    /// reads `project:read`, and a grant for one project cannot touch another
+    /// (scopes never imply each other, so `deploy` cannot read either).
+    #[tokio::test]
+    async fn scope_gates_and_cross_project_refusal() {
+        let h = Harness::new().await;
+        let app = h.seed_app("scope-app").await;
+        let other = h.seed_app("scope-other").await;
+        let tip = seed_main(&h, &app.slug).await;
+        let read = grant_token(&h, r#"["project:read"]"#, &app.id).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let both = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let body = commit_put("src/gated.ts", "export const g = 1;\n");
+        // No bearer: the grant middleware answers before any route runs.
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), None, Some(body.clone()))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree", app.id),
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // A read grant cannot write …
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &commits_url(&app.id),
+                Some(&read),
+                Some(body.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // … and a deploy grant cannot read (no scope implication) …
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree", app.id),
+                Some(&deploy),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // … and neither grant reaches the other project (no oracle: 403).
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &commits_url(&other.id),
+                Some(&deploy),
+                Some(body.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree", other.id),
+                Some(&read),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // The right grant on the right project writes and reads.
+        let (status, created) =
+            req(&h, "POST", &commits_url(&app.id), Some(&both), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["ref"], "refs/heads/main");
+        let (status, tree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree", app.id),
+            Some(&both),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tree["sha"], created["sha"]);
+        assert!(tree.to_string().contains("src/index.ts"));
+        assert_ne!(tree["sha"], tip);
+        h.finish().await;
+    }
+
+    /// Commit → tree → file → history → commit → diff round-trips on shas.
+    #[tokio::test]
+    async fn commit_read_round_trip() {
+        let h = Harness::new().await;
+        let app = h.seed_app("round-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (status, c1) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_put("src/a.ts", "export const a = 1;\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = c1["sha"].as_str().expect("sha").to_string();
+        let mut second = commit_put("src/b.ts", "export const b = 2;\n");
+        second["parent"] = json!(s1.clone());
+        let (status, c2) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(second)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s2 = c2["sha"].as_str().expect("sha").to_string();
+        // Tree at the new tip carries both files.
+        let (status, tree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref={s2}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(tree.to_string().contains("src/a.ts"));
+        assert!(tree.to_string().contains("src/b.ts"));
+        // File read reports the content and the blob pin the next write uses.
+        let (status, file) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/files/src/a.ts?ref={s2}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(file["text"], "export const a = 1;\n");
+        assert_eq!(file["blob"].as_str().map(str::len), Some(40));
+        // History and the commit detail name both commits.
+        let (status, log) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/history?ref=main", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(log.to_string().contains(&s2));
+        assert!(log.to_string().contains(&t0));
+        let (status, detail) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/commits/{s1}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail.to_string().contains("src/a.ts"));
+        // Diff spans the two commits.
+        let (status, diff) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/diff?base={s1}&head={s2}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(diff.to_string().contains("src/b.ts"));
+        h.finish().await;
+    }
+
+    /// A moved target ref fails the compare-and-swap with coded 409.
+    #[tokio::test]
+    async fn stale_parent_is_tip_moved() {
+        let h = Harness::new().await;
+        let app = h.seed_app("cas-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut first = commit_put("src/one.ts", "1\n");
+        first["parent"] = json!(t0.clone());
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(first)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mut stale = commit_put("src/two.ts", "2\n");
+        stale["parent"] = json!(t0.clone());
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "tip_moved");
+        h.finish().await;
+    }
+
+    /// A stale per-file blob pin fails with coded 409 naming the conflict.
+    #[tokio::test]
+    async fn stale_blob_is_blob_conflict() {
+        let h = Harness::new().await;
+        let app = h.seed_app("blob-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (_, file) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/files/src/index.ts", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        let stale = file["blob"].as_str().expect("blob").to_string();
+        let (status, _) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_put("src/index.ts", "export const a = 2;\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mut pinned = commit_put("src/index.ts", "export const a = 3;\n");
+        pinned["puts"][0]["expectBlob"] = json!(stale.clone());
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(pinned)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "blob_conflict");
+        assert_ne!(body["message"].as_str().unwrap_or(""), "");
+        // The fresh pin still writes.
+        let (_, file) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/files/src/index.ts", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        let fresh = file["blob"].as_str().expect("blob").to_string();
+        assert_ne!(fresh, stale);
+        let mut pinned = commit_put("src/index.ts", "export const a = 3;\n");
+        pinned["puts"][0]["expectBlob"] = json!(fresh.clone());
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(pinned)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        h.finish().await;
+    }
+
+    /// One idempotency key + principal + body replays the first sha (`200`);
+    /// the same key with a different body is a coded 409.
+    #[tokio::test]
+    async fn idempotency_replay_and_mismatch() {
+        let h = Harness::new().await;
+        let app = h.seed_app("idem-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut body = commit_put("src/i.ts", "export const i = 1;\n");
+        body["idempotencyKey"] = json!("k-1");
+        let (status, first) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let sha = first["sha"].clone();
+        let (status, replay) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["sha"], sha);
+        let mut other = body.clone();
+        other["message"] = json!("different message");
+        let (status, refused) =
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(other)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["code"], "idempotency_key_mismatch");
+        h.finish().await;
+    }
+
+    /// Drafts write `refs/drafts/<id>`, never move `main` (no production
+    /// deploy), build as previews, and promote fast-forwards `main` to the
+    /// draft tip before deleting the draft.
+    #[tokio::test]
+    async fn draft_preview_promote_flow() {
+        let h = Harness::new().await;
+        let app = h.seed_app("draft-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let preview_tok = grant_token(&h, r#"["project:preview","project:read"]"#, &app.id).await;
+        let mut draft = commit_put("src/draft.ts", "export const d = 1;\n");
+        draft["mode"] = json!("draft");
+        draft["draft"] = json!("d1");
+        let (status, created) =
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(draft)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["ref"], "refs/drafts/d1");
+        let dsha = created["sha"].as_str().expect("sha").to_string();
+        // Production is untouched: `main` is still the seeded tip, with no
+        // preview target tracking the draft yet.
+        let (_, tree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(tree["sha"], t0);
+        assert!(!tree.to_string().contains("src/draft.ts"));
+        let (_, targets) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/targets", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert!(!targets.to_string().contains("drafts/d1"));
+        // The draft reads back through the draft-aware refs.
+        let (status, dtree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=refs/drafts/d1", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dtree["sha"], dsha);
+        assert!(dtree.to_string().contains("src/draft.ts"));
+        // … and builds as a preview (draft → preview build, not production).
+        let (status, preview) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/previews", app.id),
+            Some(&preview_tok),
+            Some(json!({"sourceRef": "refs/drafts/d1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(preview["target"]["sourceRef"], "refs/drafts/d1");
+        assert_eq!(preview["deployment"]["sha"], dsha);
+        // Promote fast-forwards `main` to the draft tip and deletes it.
+        let (status, promoted) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/promote", app.id),
+            Some(&rw),
+            Some(json!({"draft": "d1", "parent": t0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(promoted["sha"], dsha);
+        assert_eq!(promoted["ref"], "refs/heads/main");
+        assert_eq!(promoted["draftDeleted"], true);
+        let (_, tree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(tree["sha"], dsha);
+        assert!(tree.to_string().contains("src/draft.ts"));
+        // The draft is gone from reads and from promotion.
+        let (status, _) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=refs/drafts/d1", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/promote", app.id),
+            Some(&rw),
+            Some(json!({"draft": "d1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        h.finish().await;
+    }
+
+    /// Promotion is fast-forward-only: a moved `main` refuses with
+    /// `tip_moved`, a diverged draft with a plain 409 (never a rewrite).
+    #[tokio::test]
+    async fn promote_is_fast_forward_only() {
+        let h = Harness::new().await;
+        let app = h.seed_app("ff-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut draft = commit_put("src/d.ts", "d\n");
+        draft["mode"] = json!("draft");
+        draft["draft"] = json!("dd");
+        draft["parent"] = json!(t0.clone());
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(draft))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        // `main` moves on without the draft.
+        let mut direct = commit_put("src/m.ts", "m\n");
+        direct["parent"] = json!(t0.clone());
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(direct))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        // Stale CAS …
+        let (status, body) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/promote", app.id),
+            Some(&rw),
+            Some(json!({"draft": "dd", "parent": t0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "tip_moved");
+        // … and a non-descendant draft without a CAS never rewrites history.
+        let (status, _) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/promote", app.id),
+            Some(&rw),
+            Some(json!({"draft": "dd"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        h.finish().await;
+    }
+
+    /// Discarding a draft answers 204; its reads and promotions 404 after.
+    #[tokio::test]
+    async fn delete_draft_discards() {
+        let h = Harness::new().await;
+        let app = h.seed_app("del-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut draft = commit_put("src/gone.ts", "gone\n");
+        draft["mode"] = json!("draft");
+        draft["draft"] = json!("g1");
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(draft))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        let (status, _) = req(
+            &h,
+            "DELETE",
+            &format!("/v2/projects/{}/drafts/g1", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree?ref=refs/drafts/g1", app.id),
+                Some(&rw),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &format!("/v2/projects/{}/promote", app.id),
+                Some(&rw),
+                Some(json!({"draft": "g1"})),
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        h.finish().await;
+    }
+
+    /// Drafts never cross the git protocol: the smart-HTTP advertisement
+    /// hides them, and the push policy refuses them for every role.
+    #[tokio::test]
+    async fn drafts_hidden_from_git_and_push() {
+        let h = Harness::new().await;
+        let app = h.seed_app("hide-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut draft = commit_put("src/h.ts", "h\n");
+        draft["mode"] = json!("draft");
+        draft["draft"] = json!("h1");
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(draft))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        // The smart-HTTP advertisement authenticates per slug (Basic `git` +
+        // the read grant), and hides the draft namespace from the refs it
+        // lists.
+        let (status, adv) = req_git_text(
+            &h,
+            &format!("/v1/git/{}/info/refs?service=git-upload-pack", app.slug),
+            &rw,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(adv.contains("refs/heads/main"));
+        assert!(!adv.contains("refs/drafts/"));
+        // Even an admin push of the draft ref is refused: drafts move only
+        // through the v2 commits API (CAS + idempotency + audit).
+        for role in ["push", "admin"] {
+            let cmds = vec![crate::host::git_policy::PushCommand {
+                old: "0000000000000000000000000000000000000000".to_string(),
+                new: "1111111111111111111111111111111111111111".to_string(),
+                refname: "refs/drafts/h1".to_string(),
+            }];
+            assert!(
+                matches!(
+                    crate::host::git_policy::check_push_policy(role, &cmds),
+                    crate::host::git_policy::PolicyDecision::Deny(_)
+                ),
+                "role {role}"
+            );
+        }
+        h.finish().await;
+    }
+
+    /// Worktree escapes and git internals never reach git: `..`, absolute
+    /// paths, `.git` segments, backslashes, NUL and empty paths are all 400.
+    #[tokio::test]
+    async fn paths_are_validated() {
+        let h = Harness::new().await;
+        let app = h.seed_app("path-app").await;
+        seed_main(&h, &app.slug).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        for bad in [
+            "../escape.ts",
+            "a/../../escape.ts",
+            "/abs.ts",
+            "a/.git/config",
+            ".git/hooks/x",
+            "a\\.ts",
+            "a\0b.ts",
+            "",
+        ] {
+            let mut body = commit_put(bad, "x\n");
+            body["parent"] = json!("");
+            let (status, _) =
+                req(&h, "POST", &commits_url(&app.id), Some(&deploy), Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path {bad:?}");
+        }
+        h.finish().await;
+    }
+
+    /// The browser-commit budgets hold on the API too: at most 100 files and
+    /// 256 KiB of UTF-8 text per commit.
+    #[tokio::test]
+    async fn write_limits_hold() {
+        let h = Harness::new().await;
+        let app = h.seed_app("lim-app").await;
+        seed_main(&h, &app.slug).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let mut many = commit_put("src/ok.ts", "ok\n");
+        many["puts"] = Value::Array(
+            (0..101)
+                .map(|i| json!({"path": format!("src/f{i}.ts"), "content": "x\n"}))
+                .collect(),
+        );
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), Some(&deploy), Some(many))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let big = "x".repeat(300 * 1024);
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &commits_url(&app.id),
+                Some(&deploy),
+                Some(commit_put("src/big.ts", &big))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        h.finish().await;
+    }
+
+    /// The commit route rides its own router: the grant middleware still
+    /// guards it (401 without a bearer), but a body past the `/v2` 64 KiB
+    /// limit commits fine inside the 40 MiB budget.
+    #[tokio::test]
+    async fn commit_router_has_grant_and_big_budget() {
+        let h = Harness::new().await;
+        let app = h.seed_app("big-app").await;
+        seed_main(&h, &app.slug).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let big = "y".repeat(200 * 1024);
+        let body = commit_put("src/big.ts", &big);
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), None, Some(body.clone()))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, created) =
+            req(&h, "POST", &commits_url(&app.id), Some(&deploy), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(created["sha"].as_str().is_some_and(|s| s.len() == 40));
+        h.finish().await;
+    }
+
+    /// Search is bounded: overlong queries and too many patterns are 400, a
+    /// `limit` past 200 clamps instead of failing, generated files stay out
+    /// unless asked for, and context lines ride along.
+    #[tokio::test]
+    async fn search_is_bounded() {
+        let h = Harness::new().await;
+        let app = h.seed_app("search-app").await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut seed = commit_put("src/needles.ts", "needle one\nneedle two\nneedle three\n");
+        seed["puts"] = json!([
+            {"path": "src/needles.ts", "content": "needle one\nneedle two\nneedle three\n"},
+            {"path": "node_modules/dep/index.js", "content": "needle vendored\n"},
+        ]);
+        assert_eq!(
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(seed))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        let search = |q: &str| format!("/v2/projects/{}/search{q}", app.id);
+        let (status, hits) = req(&h, "GET", &search("?query=needle"), Some(&rw), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits["matches"].as_array().map(Vec::len), Some(3));
+        assert_eq!(hits["truncated"], false);
+        // Generated files are skipped by default, included on request.
+        let (status, hits) = req(
+            &h,
+            "GET",
+            &search("?query=needle&paths=%2A.ts"),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits["matches"].as_array().map(Vec::len), Some(3));
+        let (status, hits) = req(
+            &h,
+            "GET",
+            &search("?query=needle&includeGenerated=true"),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits["matches"].as_array().map(Vec::len), Some(4));
+        // A limit past the 200 cap clamps instead of failing.
+        let (status, hits) = req(
+            &h,
+            "GET",
+            &search("?query=needle&limit=1000"),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits["matches"].as_array().map(Vec::len), Some(3));
+        // Bounds: overlong query, multiline query, too many patterns.
+        for bad in [
+            format!("?query={}", "q".repeat(600)),
+            "?query=a%0Ab".to_string(),
+            format!(
+                "?query=needle&{}",
+                (0..21)
+                    .map(|i| format!("paths=p{i}"))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            ),
+        ] {
+            assert_eq!(
+                req(&h, "GET", &search(&bad), Some(&rw), None).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        h.finish().await;
+    }
+
+    /// Archives need `project:deploy`, answer a one-hour presigned URL, and
+    /// the object key carries the project id and the archived sha.
+    #[tokio::test]
+    async fn archive_presigned_scoped_expiring() {
+        let h = Harness::new().await;
+        let app = h.seed_app("arc-app").await;
+        seed_main(&h, &app.slug).await;
+        let read = grant_token(&h, r#"["project:read"]"#, &app.id).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        assert_eq!(
+            req(
+                &h,
+                "POST",
+                &format!("/v2/projects/{}/archives", app.id),
+                Some(&read),
+                Some(json!({})),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, archive) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/archives", app.id),
+            Some(&deploy),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sha = archive["sha"].as_str().expect("sha").to_string();
+        assert_eq!(sha.len(), 40);
+        assert!(
+            archive["url"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("archives/{}/{sha}.zip", app.id)),
+            "{}",
+            archive["url"]
+        );
+        let expires =
+            chrono::DateTime::parse_from_rfc3339(archive["expiresAt"].as_str().expect("expiresAt"))
+                .expect("rfc3339")
+                .with_timezone(&chrono::Utc);
+        let ttl = (expires - chrono::Utc::now()).num_seconds();
+        assert!((3500..3700).contains(&ttl), "ttl {ttl}");
+        h.finish().await;
+    }
+
+    /// Drafts the git layer cannot see stay out of every read: an invalid
+    /// draft id is a 400 (never a resolve probe) and an unknown branch a 404.
+    #[tokio::test]
+    async fn read_refs_refuse_unknown() {
+        let h = Harness::new().await;
+        let app = h.seed_app("ref-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree?ref=refs/drafts/..", app.id),
+                Some(&rw),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree?ref=never-pushed", app.id),
+                Some(&rw),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/commits/deadbeef", app.id),
+                Some(&rw),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
 }

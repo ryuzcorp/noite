@@ -171,6 +171,9 @@ fn is_hex_sha(reference: &str) -> bool {
 /// readable through `source.tree`/`source.blob`.
 fn valid_ref(reference: &str) -> bool {
     if let Some(rest) = reference.strip_prefix("refs/") {
+        if let Some(id) = rest.strip_prefix("drafts/") {
+            return valid_draft_id(id);
+        }
         let readable = rest.starts_with("heads/") || rest.starts_with("tags/");
         return readable && valid_branch_name(reference);
     }

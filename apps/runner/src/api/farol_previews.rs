@@ -27,8 +27,9 @@ use crate::AppState;
 use super::farol_ops::TargetSummary;
 use super::farol_projects::TargetAttempt;
 
-/// POST body: the branch to preview, as `refs/heads/<branch>` or a bare
-/// branch name (`main` for `refs/heads/main`).
+/// POST body: what to preview — a branch as `refs/heads/<branch>` or a bare
+/// branch name (`main` for `refs/heads/main`), or a draft as
+/// `refs/drafts/<id>` (the stack-spec commit → draft → preview build path).
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePreviewBody {
@@ -209,12 +210,20 @@ async fn audit_mutation(
     }
 }
 
-/// Normalize the create body to a `(branch, source_ref)` pair: a bare branch
-/// name gains the `refs/heads/` prefix. `production` and `main` (bare or
-/// full) are refused — production deploys keep their own endpoint and own
-/// `refs/heads/main`.
+/// Normalize the create body to a `(label_seed, source_ref)` pair: a bare
+/// branch name gains the `refs/heads/` prefix. `production` and `main` (bare
+/// or full) are refused — production deploys keep their own endpoint and own
+/// `refs/heads/main`. A draft arrives as its full `refs/drafts/<id>` ref and
+/// keeps it; the label seeds from `draft-<id>` so the flat hostname names
+/// the draft, not a branch.
 fn normalize_branch(raw: &str) -> Result<(String, String), ApiError> {
     let trimmed = raw.trim();
+    if let Some(id) = trimmed.strip_prefix(crate::host::git_http::DRAFT_REF_PREFIX) {
+        if !crate::host::forge::valid_draft_id(id) {
+            return Err(ApiError::bad(format!("invalid draft ref {trimmed:?}")));
+        }
+        return Ok((format!("draft-{id}"), trimmed.to_string()));
+    }
     let branch = trimmed
         .strip_prefix("refs/heads/")
         .unwrap_or(trimmed)
@@ -227,7 +236,7 @@ fn normalize_branch(raw: &str) -> Result<(String, String), ApiError> {
     match crate::host::reconcile::branch_source_ref(&branch) {
         Some(source_ref) => Ok((branch, source_ref)),
         None => Err(ApiError::bad(
-            "sourceRef must be a branch name (refs/heads/<branch>); production is not a preview",
+            "sourceRef must be a branch name (refs/heads/<branch>) or a draft ref (refs/drafts/<id>); production is not a preview",
         )),
     }
 }
@@ -364,11 +373,14 @@ pub async fn create_preview(
         }
     }
     // Native-git tip, manifest-exact: the ref must exist before any row does.
-    // A ref nobody pushed is a 404, never an invented SHA.
+    // A ref nobody pushed is a 404, never an invented SHA. Drafts resolve
+    // through the v2 draft-aware resolver (invalid ids are a 400, never a
+    // probe); branches keep the caller-side resolver, which refuses the
+    // runner's hidden namespaces.
     let bare = crate::host::forge::read_mirror(state, &app.slug)
         .await
         .map_err(|e| ApiError::internal(format!("preview mirror unavailable: {e:#}")))?;
-    let sha = crate::host::forge::resolve_user_ref(&bare, &branch)
+    let sha = crate::host::forge::resolve_api_ref(&bare, &source_ref)
         .await
         .map_err(|e| {
             let msg = format!("{e:#}");
