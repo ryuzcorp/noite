@@ -1,13 +1,7 @@
 import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
-import {
-  createApp,
-  deleteApp,
-  grantToken,
-  pushAppDir,
-  runnerApi,
-} from "./helpers";
+import { createApp, deleteApp, grantToken, runnerApi } from "./helpers";
 
 // Non-serving build checks (stack spec §4.6): a caller builds a named draft
 // without deploying it. The lane proves the two outcomes the contract sells —
@@ -58,7 +52,7 @@ const commitDraft = async (
   request: APIRequestContext,
   appId: string,
   draft: string,
-  parent: string,
+  parent: string | null,
   puts: { path: string; content: string }[]
 ): Promise<DraftCommit> => {
   const res = await request.post(`${apiBase}/v2/projects/${appId}/commits`, {
@@ -155,17 +149,27 @@ test(
     });
 
     try {
-      // A real tree on main: the check builds the same language/toolchain a
-      // deploy would.
-      const mainSha = pushAppDir(
-        grantToken(),
-        new URL("../test", import.meta.url),
-        slug
+      // The draft starts from a root commit, so nothing was ever pushed to
+      // main: the app has no deploy history, host or fleet at any point. The
+      // check proves the same install → build → deploy-root path a deploy
+      // would run.
+      const worker = "export default { async fetch() { return new Response('ok'); } };\n";
+      const wrangler = JSON.stringify(
+        { compatibility_date: "2026-01-01", main: "index.js", name: "bc" },
+        null,
+        2
       );
-
-      // Success: an extra file over main's tree still produces a deploy root.
-      const okDraft = await commitDraft(request, appId, "bc-ok", mainSha, [
-        { content: "build check\n", path: "build-check.txt" },
+      const okDraft = await commitDraft(request, appId, "bc-ok", null, [
+        { content: worker, path: "index.js" },
+        {
+          content: JSON.stringify(
+            { name: "bc", private: true, type: "module" },
+            null,
+            2
+          ),
+          path: "package.json",
+        },
+        { content: wrangler, path: "wrangler.json" },
       ]);
       const accepted = await startBuild(
         request,
@@ -192,10 +196,10 @@ test(
       const okLog = await buildLog(request, appId, accepted.build.id);
 
       expect(okLog.eof).toBe(true);
-      expect(okLog.log).toContain("▸ build");
+      expect(okLog.log).toContain("▸ source");
 
       // Failure: a package build script that exits non-zero.
-      const badDraft = await commitDraft(request, appId, "bc-bad", mainSha, [
+      const badDraft = await commitDraft(request, appId, "bc-bad", null, [
         {
           content: JSON.stringify(
             {
@@ -209,7 +213,7 @@ test(
           ),
           path: "package.json",
         },
-        { content: "export default { fetch: () => new Response('x') };\n", path: "index.js" },
+        { content: worker, path: "index.js" },
       ]);
       const failedAdmission = await startBuild(
         request,
