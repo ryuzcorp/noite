@@ -354,6 +354,48 @@ pub async fn record_edge_minutes(
     Ok(())
 }
 
+/// Latest minute the edge counted a request for one project (adapter gap
+/// G-activity): the lexicographic max of `edge_minute.minute_ts`, which is
+/// the latest minute because stamps are zero-padded UTC
+/// (`%Y-%m-%dT%H:%MZ`). `None` when the edge never counted a request.
+pub async fn last_edge_minute(
+    pool: &SqlitePool,
+    app_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT MAX(minute_ts) FROM edge_minute WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(ts,)| ts))
+}
+
+/// Batch form of [`last_edge_minute`] for project lists: one query for the
+/// page, keyed by app id. Projects without an `edge_minute` row are absent
+/// from the map, never `NULL`-valued.
+pub async fn last_edge_minutes(
+    pool: &SqlitePool,
+    app_ids: &[String],
+) -> sqlx::Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in app_ids.chunks(200) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT app_id, MAX(minute_ts) FROM edge_minute WHERE app_id IN ({placeholders}) GROUP BY app_id"
+        );
+        let mut query = sqlx::query_as::<_, (String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for (app_id, ts) in query.fetch_all(pool).await? {
+            if let Some(ts) = ts {
+                out.insert(app_id, ts);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The running month window (`YYYY-MM`) the table writer bills caps to.
 pub fn current_month_window() -> String {
     chrono::Utc::now().format("%Y-%m").to_string()

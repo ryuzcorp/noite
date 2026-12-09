@@ -104,6 +104,13 @@ pub struct Project {
     pub created_at: String,
     /// Last row update (ISO-8601 UTC).
     pub updated_at: String,
+    /// Last minute the edge counted a request for this project (adapter
+    /// gap G-activity; minute resolution, ISO-8601 UTC). Sourced from the
+    /// edge's exact per-minute buckets (`edge_minute`), so the value lags
+    /// the counts pull by at most one tick. `None` (absent on the wire)
+    /// when the edge never counted a request for this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_at: Option<String>,
     /// External-owner labels (`outer.owner`, …). Noite stores and filters
     /// them but never interprets them. Absent on the wire for projects
     /// that carry none.
@@ -421,8 +428,13 @@ pub async fn list_projects(
                             next_cursor: None,
                         });
                     }
+                    let mut project = project_from_row(&row, labels);
+                    project.last_request_at =
+                        crate::db::last_edge_minute(&state.pool, &project.id)
+                            .await
+                            .map_err(internal)?;
                     Ok(paginate(
-                        vec![project_from_row(&row, labels)],
+                        vec![project],
                         page.effective_cursor(),
                         limit,
                     ))
@@ -450,7 +462,11 @@ pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<
     let labels = project_labels::list_labels(&state.pool, &row.id)
         .await
         .map_err(internal)?;
-    Ok(project_from_row(&row, labels))
+    let mut project = project_from_row(&row, labels);
+    project.last_request_at = crate::db::last_edge_minute(&state.pool, &project.id)
+        .await
+        .map_err(internal)?;
+    Ok(project)
 }
 
 /// Service-plane project lifecycle (stack spec §§4.3, 4.9): create, label,
@@ -1544,11 +1560,12 @@ async fn keyset_page(
     let labels = project_labels::list_labels_for(pool, &ids)
         .await
         .map_err(internal)?;
-    let page: Vec<Project> = rows
+    let mut page: Vec<Project> = rows
         .iter()
         .take(limit)
         .map(|row| project_from_row(row, labels.get(&row.id).cloned().unwrap_or_default()))
         .collect();
+    attach_last_requested(pool, &mut page).await?;
     let next_cursor = has_more
         .then(|| page.last().map(|project| project.slug.clone()))
         .flatten();
@@ -1590,6 +1607,10 @@ async fn filtered_page(
             projects.push(project_from_row(&row, labels));
         }
     }
+    // Label match sets are small (≤16 labels per project), so one batched
+    // activity lookup covers the whole set before keyset pagination slices
+    // it — the cursor still positions over the full match order.
+    attach_last_requested(pool, &mut projects).await?;
     Ok(paginate(projects, cursor, limit))
 }
 
@@ -1677,8 +1698,28 @@ fn project_from_row(row: &ProjectRow, labels: BTreeMap<String, String>) -> Proje
         },
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
+        // Read paths overwrite this from `edge_minute`; constructors only
+        // (create, idempotency replay) serve projects the edge never saw.
+        last_request_at: None,
         labels,
     }
+}
+
+/// Fill `last_request_at` on a page of projects with one batched lookup
+/// (adapter gap G-activity). Projects the edge never counted keep `None`,
+/// which stays absent on the wire.
+async fn attach_last_requested(
+    pool: &sqlx::SqlitePool,
+    projects: &mut [Project],
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+    let latest = crate::db::last_edge_minutes(pool, &ids)
+        .await
+        .map_err(internal)?;
+    for project in projects {
+        project.last_request_at = latest.get(&project.id).cloned();
+    }
+    Ok(())
 }
 
 /// Datastore failure mapped for the client: the chain stays in the runner

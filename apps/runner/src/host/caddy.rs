@@ -512,18 +512,23 @@ fn static_caddyfile(cfg: &Config) -> String {
     lines.push("\t}".into());
     // A tunnel install carries one proxy the operator never lists:
     // `cloudflared` reaches the loopback edge from 127/8 or ::1, forwarding
-    // Cloudflare's `CF-Connecting-IP`. Trust that hop — and read the header —
-    // only on the tunnel listener, whose address matches the adapted
-    // `listen` exactly (`bind` pins the interface; the global block never
-    // applies here). The block repeats the server timeouts: a scoped
-    // `servers` block replaces the global one for its server instead of
-    // merging with it. Without the loopback trust, every visitor would
-    // share the tunnel's address in `{client_ip}` (and in
-    // `X-Noite-Client-Ip`); scoped to the loopback bind, a local process
-    // still cannot spoof a visitor address on the public sites.
+    // Cloudflare's `CF-Connecting-IP`. An external-ingress install (stack
+    // spec §4.1) carries one too: the co-located product forwards visitors
+    // from 127/8 or ::1 with `X-Forwarded-For` (and passes through
+    // `CF-Connecting-IP`). Trust that hop — and read the header — only on
+    // the loopback listener, whose address matches the adapted `listen`
+    // exactly (`bind` pins the interface; the global block never applies
+    // here). The block repeats the server timeouts: a scoped `servers`
+    // block replaces the global one for its server instead of merging with
+    // it. Without the loopback trust, every visitor would share the
+    // forwarder's address in `{client_ip}` (and in `X-Noite-Client-Ip`),
+    // collapsing every per-client limit onto one key; scoped to the
+    // loopback bind, a local process still cannot spoof a visitor address
+    // on the public sites — and external mode renders no public listener
+    // at all, so no non-loopback peer can present a header anywhere.
     // `private_ranges` stays the operator's explicit choice there and is
     // never injected.
-    if cfg.tunnel_ingress {
+    if cfg.tunnel_ingress || cfg.external_ingress {
         lines.push(format!("\tservers {} {{", cfg.tunnel_edge_bind));
         lines.extend(server_timeouts());
         lines.push("\t\ttrusted_proxies static 127.0.0.0/8 ::1/128".into());
@@ -1068,6 +1073,50 @@ mod tests {
         let (ip, port) = TUNNEL_EDGE_BIND.rsplit_once(':').expect("ip:port");
         assert!(out.contains(&format!("http://:{port} {{")), "{out}");
         assert!(out.contains(&format!("\tbind {ip}")), "{out}");
+    }
+    #[test]
+    fn external_ingress_trusts_only_the_loopback_forwarder() {
+        // G-ip: in external mode the loopback edge trusts `X-Forwarded-For`
+        // / `CF-Connecting-IP` from the co-located product (the only peer
+        // that can reach the loopback bind) for client keying, and trusts
+        // nothing else anywhere. A spoofed header from a non-loopback peer
+        // is impossible: no public listener renders, and the unnamed
+        // (global) servers block carries no proxy trust.
+        let mut cfg = prod_config();
+        cfg.external_ingress = true;
+        let out = static_caddyfile(&cfg);
+        let scoped = format!("\tservers {} {{", TUNNEL_EDGE_BIND);
+        let at = out.find(&scoped).expect("loopback servers block:\n{out}");
+        let (global, scoped_block) = out.split_at(at);
+        assert!(
+            !global.contains("trusted_proxies"),
+            "no proxy trust outside the loopback bind:\n{out}"
+        );
+        assert!(
+            !global.contains("client_ip_headers"),
+            "no forwarded-header reading outside the loopback bind:\n{out}"
+        );
+        let mut block = String::new();
+        for line in scoped_block.lines().skip(1) {
+            if line == "\t}" {
+                break;
+            }
+            block.push_str(line);
+            block.push('\n');
+        }
+        assert!(
+            block.contains("trusted_proxies static 127.0.0.0/8 ::1/128"),
+            "loopback hop trusted:\n{out}"
+        );
+        assert!(
+            block.contains("client_ip_headers CF-Connecting-IP X-Forwarded-For"),
+            "forwarded visitor headers read:\n{out}"
+        );
+        assert!(block.contains("trusted_proxies_strict"), "{out}");
+        // Exactly one trust list: the loopback bind. A regressed render
+        // that trusts the forwarder globally (or on a public listener)
+        // would let any local process spoof a visitor address.
+        assert_eq!(out.matches("trusted_proxies static").count(), 1, "{out}");
     }
     /// The `caddy` binary that can adapt the rendered Caddyfile:
     /// `NOITE_CADDY_BIN` first, then `caddy` on PATH. The binary must be

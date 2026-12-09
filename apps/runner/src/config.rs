@@ -2664,11 +2664,16 @@ impl Config {
     /// `NOITE_TRUSTED_PROXIES` a per-client limit would throttle the whole
     /// install as one client. A tunnel install sees clients: the render
     /// trusts the loopback `cloudflared` hop and reads `CF-Connecting-IP`,
-    /// so no `NOITE_TRUSTED_PROXIES` is needed for the tunnel path.
+    /// so no `NOITE_TRUSTED_PROXIES` is needed for the tunnel path. An
+    /// external-ingress install (stack spec §4.1) sees clients the same
+    /// way: the edge binds loopback only and trusts the co-located
+    /// product's forwarded headers on that bind — no other peer can reach
+    /// it, so a spoofed header from off-loopback is impossible.
     pub fn edge_sees_clients(&self) -> bool {
         is_localhost_domain(&self.base_domain)
             || self.auto_https
             || self.tunnel_ingress
+            || self.external_ingress
             || !self.edge.trusted_proxies.is_empty()
     }
 
@@ -3152,6 +3157,12 @@ mod tests {
         assert!(
             cfg.edge_sees_clients(),
             "tunnel install: the render trusts the loopback hop and reads CF-Connecting-IP"
+        );
+        cfg.tunnel_ingress = false;
+        cfg.external_ingress = true;
+        assert!(
+            cfg.edge_sees_clients(),
+            "external ingress: the loopback edge trusts the co-located product's X-Forwarded-For"
         );
     }
 

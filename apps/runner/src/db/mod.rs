@@ -35,6 +35,7 @@ pub use apps::{
     add_domain, app_ids, clear_app_purges_for_app, count_apps_for_user, create_app,
     current_month_window, delete_app, domain_claim, finish_app_import, get_app, get_app_by_domain,
     get_app_by_slug, get_app_limit, get_project_edge, get_project_state, insert_look_token,
+    last_edge_minute, last_edge_minutes,
     list_active_look_tokens, list_all_apps, list_app_domains, list_app_limits, list_apps,
     list_domains_for, list_project_edges, list_project_states, mark_look_tokens_used,
     patch_app_desired, pending_purges, purge_app_ids, rebind_local_subdomains, record_edge_minutes,

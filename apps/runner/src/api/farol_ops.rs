@@ -1504,6 +1504,9 @@ async fn get_settings_inner(
         .await
         .map_err(scrub)?;
     let limits = service::limits::get(state, project).await.map_err(scrub)?;
+    let last_request_at = crate::db::last_edge_minute(&state.pool, &app.id)
+        .await
+        .map_err(|e| scrub(ApiError::internal(format!("activity read failed: {e}"))))?;
     Ok(ProjectSettings {
         project: Project {
             id: app.id,
@@ -1514,6 +1517,7 @@ async fn get_settings_inner(
             serving_sha: app.last_deploy_sha,
             created_at: app.created_at,
             updated_at: app.updated_at,
+            last_request_at,
             labels,
         },
         domains: domains
