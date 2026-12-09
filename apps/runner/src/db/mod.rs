@@ -57,6 +57,7 @@ pub use deploys::{
     list_deploys_lean, mark_deploy_cancelled, mark_deploy_live, queue_deploy, upsert_deploy,
     StalledDeploy,
 };
+pub(crate) use env::env_reserved;
 pub use env::{
     delete_env, get_env, insert_provisioned, list_env, set_env, set_provisioned, tenant_env,
     worker_settings,

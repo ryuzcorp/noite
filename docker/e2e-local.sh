@@ -19,6 +19,8 @@
 #                                  and hands it to compose this way)
 #   E2E_TENANCY=multi make e2e     isolation lane: multi-tenant mode and the
 #                                  hostile-tenant spec (E2E_HOSTILE=1)
+#   E2E_TENANCY=hosted make e2e    hosted lane: NOITE_TENANCY=hosted (per-
+#                                  project uids) with the same hostile spec
 #   E2E_KEEP=1 make e2e            leave the stack running afterwards (debug)
 #   E2E_SUITE=fast make e2e       only the pull-request gate: the tagged
 #                                  critical paths (@fast single, @isolation
@@ -193,10 +195,11 @@ if [ -z "$E2E_TENANCY" ]; then
   fi
 fi
 export E2E_TENANCY
-if [ "$E2E_TENANCY" = multi ]; then
+if [ "$E2E_TENANCY" = multi ] || [ "$E2E_TENANCY" = hosted ]; then
   export E2E_HOSTILE=1
-  # The isolation lane is a multi install: it gets the multi cgroup grant,
-  # the same file production multi installs apply.
+  # The isolation lanes are multi installs: they get the multi cgroup grant,
+  # the same file production multi installs apply. `hosted` enforces the
+  # same isolation plus per-project uids (NOITE_TENANCY=hosted).
   FILES="$FILES -f docker/compose.multi.yaml"
 fi
 if [ "$SLOT" != 0 ]; then
@@ -378,7 +381,7 @@ while [ "$attempt" -lt 100 ]; do
       # probe: there are no email accounts since 0.3.
       echo "ok   lane grant minted and used by the suite"
 
-    if [ "$rc" -eq 0 ] && [ "$E2E_TENANCY" = multi ]; then
+    if [ "$rc" -eq 0 ] && { [ "$E2E_TENANCY" = multi ] || [ "$E2E_TENANCY" = hosted ]; }; then
       # The multi lane proves containment end to end, so doctor must name
       # the live cgroups — a parser that never matches the /ready body
       # would pass the boot gate while printing the inactive warning.

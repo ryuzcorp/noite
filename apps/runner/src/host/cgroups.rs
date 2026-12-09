@@ -1326,6 +1326,341 @@ mod tests {
         }
     }
 
+    /// The real cgroupfs anchor for the privileged hostile tests below:
+    /// root with a writable `/sys/fs/cgroup` and enabled controllers.
+    /// Anything else skips loudly — a dev machine never passes vacuously.
+    /// The caller removes the returned anchor's leaves (each test cleans
+    /// its own), never the anchor itself.
+    #[cfg(unix)]
+    fn privileged_anchor() -> Option<PathBuf> {
+        // SAFETY: geteuid only reads.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!(
+                "SKIP: privileged cgroup test needs root (the privileged lane runs it with sudo)"
+            );
+            return None;
+        }
+        let anchor = PathBuf::from("/sys/fs/cgroup/noite-hostile");
+        if let Err(error) = std::fs::create_dir_all(&anchor) {
+            eprintln!("SKIP: cgroupfs not writable: {error}");
+            return None;
+        }
+        for ctl in ["+cpu", "+memory", "+pids"] {
+            if std::fs::write(anchor.join("cgroup.subtree_control"), ctl).is_err() {
+                eprintln!("SKIP: cgroup controller delegation refused (+cpu/+memory/+pids)");
+                return None;
+            }
+        }
+        // Prove the anchor enforces before any probe runs under it: a fake
+        // apply (a read-only mount after setup, a clamped value) would run
+        // the probes uncapped and pass vacuously.
+        match ensure_fleet_cgroup(&anchor, "probe", 64, "50000 100000") {
+            Ok(dir) => {
+                remove_fleet_cgroup(&dir);
+                Some(anchor)
+            }
+            Err(error) => {
+                eprintln!("SKIP: cgroup limits do not apply here: {error:#}");
+                None
+            }
+        }
+    }
+
+    /// A leaf's child, killed and reaped on drop so a failing assert never
+    /// leaks a spinner into the suite's later tests.
+    #[cfg(unix)]
+    struct LeafChild {
+        child: std::process::Child,
+        leaf: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl LeafChild {
+        fn spawn(leaf: &Path, mut cmd: std::process::Command) -> std::io::Result<Self> {
+            use std::os::unix::process::CommandExt;
+            // Its own process group: the kill below takes the whole tree —
+            // the fork probe's grandchildren included — never the suite.
+            cmd.process_group(0);
+            let mut child = cmd.spawn()?;
+            let pid = child.id();
+            if let Err(error) = enter_cgroup(leaf, pid) {
+                let _ = child.kill();
+                return Err(std::io::Error::other(format!("cgroup.procs: {error:#}")));
+            }
+            Ok(Self {
+                child,
+                leaf: leaf.to_path_buf(),
+            })
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LeafChild {
+        fn drop(&mut self) {
+            // SAFETY: killpg signals at most the child's own group (spawned
+            // with process_group(0) above); ESRCH is a gone child, fine.
+            unsafe {
+                libc::killpg(self.pid() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+            remove_fleet_cgroup(&self.leaf);
+        }
+    }
+    #[cfg(unix)]
+    impl LeafChild {
+        /// Wait up to `dur` for the child; `None` on expiry (the drop
+        /// still kills the whole group and removes the leaf, so an expiry
+        /// fails the test without leaking a spinner).
+        fn wait_bounded(&mut self, dur: std::time::Duration) -> Option<std::process::ExitStatus> {
+            let deadline = std::time::Instant::now() + dur;
+            loop {
+                if let Some(status) = self.child.try_wait().expect("try_wait") {
+                    return Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Port of Outer hostile test 14 (build probes contained): a memory hog
+    /// past its leaf's `memory.max` dies instead of growing, and a fork
+    /// burst past its leaf's `pids.max` cannot exceed it — the two probes
+    /// the non-privileged bounds test above can only pin on paper.
+    /// Needs root and a writable cgroupfs with delegation; run with
+    /// `cargo test --locked -- --ignored hostile` in the privileged lane.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs root and a writable cgroupfs with delegation"]
+    fn hostile_build_probes_are_contained() {
+        let Some(anchor) = privileged_anchor() else {
+            return;
+        };
+        let key = format!("hog-{}", std::process::id());
+        let leaf =
+            ensure_fleet_cgroup(&anchor, &key, 64, "50000 100000").expect("hog leaf applies");
+        // A 200 MB shell variable under a 64 MB leaf: the kernel OOM-kills
+        // inside the leaf instead of letting the hog grow.
+        let mut hog = LeafChild::spawn(&leaf, {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg("x=$(head -c 200000000 /dev/zero | tr '\\0' x); sleep 30");
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd
+        })
+        .expect("hog enters its leaf");
+        let status = hog
+            .wait_bounded(std::time::Duration::from_secs(60))
+            .expect("hog dies under its leaf within 60 s");
+        assert!(
+            !status.success(),
+            "a 200 MB hog under a 64 MB leaf must die, not exit {status:?}"
+        );
+        drop(hog);
+        // A fork burst under a 16-pid leaf: the burst starts, hits the
+        // ceiling, and never exceeds it — the suite reads the ceiling live
+        // while the burst is still running.
+        let key = format!("fork-{}", std::process::id());
+        let leaf =
+            ensure_fleet_cgroup(&anchor, &key, 256, "50000 100000").expect("fork leaf applies");
+        std::fs::write(leaf.join("pids.max"), "16").expect("pids.max 16");
+        let burst = LeafChild::spawn(&leaf, {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg("for i in $(seq 1 200); do sleep 10 & done; sleep 8");
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd
+        })
+        .expect("burst enters its leaf");
+        // Poll the real ceiling: wait until the burst is visibly forking,
+        // then assert the kernel held it — no fixed window to mistime.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let current: u64 = loop {
+            let current: u64 = std::fs::read_to_string(leaf.join("pids.current"))
+                .expect("pids.current")
+                .trim()
+                .parse()
+                .expect("pids.current parses");
+            if current >= 8 || std::time::Instant::now() >= deadline {
+                break current;
+            }
+            std::thread::yield_now();
+        };
+        assert!(
+            current >= 8,
+            "fork burst never started under its leaf (still {current} pids)"
+        );
+        assert!(
+            current <= 16,
+            "fork burst held at {current} pids, past the 16 ceiling"
+        );
+        drop(burst);
+    }
+
+    /// The cpu.stat burn of a leaf's spinner, in seconds between two reads.
+    #[cfg(unix)]
+    fn leaf_cpu_seconds(leaf: &Path) -> f64 {
+        let stat = std::fs::read_to_string(leaf.join("cpu.stat")).expect("cpu.stat");
+        let micros: u64 = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("usage_usec"))
+            .expect("usage_usec in cpu.stat")
+            .trim()
+            .parse()
+            .expect("usage_usec parses");
+        micros as f64 / 1_000_000.0
+    }
+
+    /// A JS runtime for the neighbour server below, like the real fleet
+    /// node: bun first, then node. Absent, the spin cap still asserts but
+    /// the neighbour half skips loudly instead of passing vacuously.
+    fn js_runtime() -> Option<String> {
+        for name in ["bun", "node"] {
+            if std::process::Command::new(name)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                return Some(name.to_string());
+            }
+        }
+        None
+    }
+
+    /// Port of Outer hostile test 15 (CPU spin capped, neighbour keeps
+    /// p95): a spinner busy-looping in a leaf capped at the fleet cpu.max
+    /// quota burns no more than the quota allows (measured from the leaf's
+    /// cpu.stat), while a well-behaved neighbour serving /health in its own
+    /// fleet-capped leaf keeps its loopback p95. The measuring client runs
+    /// unconfined, like real external traffic. Needs root, a writable
+    /// cgroupfs with delegation and a JS runtime; run with
+    /// `cargo test --locked -- --ignored hostile` in the privileged lane.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs root, a writable cgroupfs with delegation and bun/node"]
+    fn hostile_cpu_spin_is_capped_and_neighbour_keeps_p95() {
+        use std::io::{Read, Write};
+        let Some(anchor) = privileged_anchor() else {
+            return;
+        };
+        let pid = std::process::id();
+        // The spinner burns a whole core inside a half-core leaf.
+        let spin_leaf = ensure_fleet_cgroup(&anchor, &format!("spin-{pid}"), 256, "50000 100000")
+            .expect("spin leaf applies");
+        let spin = LeafChild::spawn(&spin_leaf, {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg("while :; do :; done");
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd
+        })
+        .expect("spinner enters its leaf");
+        // Burn one CPU-second, however long the quota stretches it: on a
+        // half-core leaf that takes ~2 s wall, on an uncapped leaf ~1 s —
+        // so the wall time itself proves the cap, with no fixed window.
+        let start = std::time::Instant::now();
+        let before = leaf_cpu_seconds(&spin_leaf);
+        let burned = loop {
+            let burned = leaf_cpu_seconds(&spin_leaf) - before;
+            if burned >= 1.0 || start.elapsed() > std::time::Duration::from_secs(15) {
+                break burned;
+            }
+            std::thread::yield_now();
+        };
+        let elapsed = start.elapsed().as_secs_f64();
+        assert!(
+            burned >= 1.0,
+            "the spinner must actually burn CPU (read {burned:.2}s in {elapsed:.1}s wall)"
+        );
+        assert!(
+            elapsed >= 1.5,
+            "half-core leaf must stretch 1 CPU-s past 1.5 s wall, took {elapsed:.2}s"
+        );
+        assert!(
+            burned / elapsed <= 0.65,
+            "half-core leaf must cap the spinner near its quota, burned {burned:.2}s in {elapsed:.2}s"
+        );
+        // The neighbour serves /health under its own fleet cap while the
+        // spinner is still burning: its p95 must stay interactive.
+        let neighbour_leaf =
+            ensure_fleet_cgroup(&anchor, &format!("neighbour-{pid}"), 256, "50000 100000")
+                .expect("neighbour leaf applies");
+        let port: u16 = 47831 + (pid % 1000) as u16;
+        let Some(runtime) = js_runtime() else {
+            eprintln!(
+                "SKIP: no bun/node for the neighbour server; the spin cap above still asserted"
+            );
+            drop(spin);
+            remove_fleet_cgroup(&neighbour_leaf);
+            return;
+        };
+        let script = if runtime == "bun" {
+            format!("Bun.serve({{port:{port},hostname:'127.0.0.1',fetch:()=>new Response('ok')}})")
+        } else {
+            format!(
+                "require('http').createServer((_,res)=>res.end('ok')).listen({port},'127.0.0.1')"
+            )
+        };
+        let server = LeafChild::spawn(&neighbour_leaf, {
+            let mut cmd = std::process::Command::new(&runtime);
+            cmd.arg("-e").arg(script);
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd
+        })
+        .expect("neighbour enters its leaf");
+        // Wait for the listener (bounded: a server that never binds fails
+        // the test instead of timing every sample). Refused connects return
+        // fast, so this polls the real condition without any fixed wait.
+        let bind_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut ready = false;
+        while !ready && std::time::Instant::now() < bind_deadline {
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                ready = true;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        assert!(ready, "neighbour server never bound 127.0.0.1:{port}");
+        let mut samples = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let start = std::time::Instant::now();
+            let mut stream =
+                std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("timeout");
+            stream
+                .write_all(b"GET /health HTTP/1.0\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .expect("request");
+            let mut body = Vec::new();
+            stream.read_to_end(&mut body).expect("response");
+            assert!(
+                body.ends_with(b"ok"),
+                "neighbour answers ok, got {}",
+                String::from_utf8_lossy(&body)
+            );
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+        let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+        assert!(
+            p95 < 200.0,
+            "neighbour p95 must stay interactive beside the spinner, got {p95:.1} ms"
+        );
+        drop(server);
+        drop(spin);
+    }
+
     /// A deploy's build leaf carries the budget as a hard max, kills its whole
     /// group on an OOM, and yields CPU; `memory_mb == 0` writes no memory
     /// limit. The key is namespaced away from tenant slugs.

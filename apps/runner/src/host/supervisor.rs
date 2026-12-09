@@ -1856,6 +1856,19 @@ async fn spawn_fleet(
     result
 }
 
+/// The three addresses a fleet spawn advertises: the public listener, the
+/// internal listener, and the node-discovery address (the internal one).
+/// The internal listener carries Cello's operator API and binds loopback
+/// only — token-guarded on top, and closed to tenant code by the Worker
+/// egress policy — so a worker that learns another fleet's port from its
+/// own environment still has nothing dialable to aim at.
+fn fleet_listen_addrs(listen: i64, internal: i64) -> (String, String, String) {
+    let listen_addr = format!("0.0.0.0:{listen}");
+    let internal_addr = format!("127.0.0.1:{internal}");
+    let advertise_addr = internal_addr.clone();
+    (listen_addr, internal_addr, advertise_addr)
+}
+
 /// The body of [`spawn_fleet`]: everything between "a claim exists" and "the
 /// child is adopted". Errors here release the claim through the wrapper.
 async fn spawn_fleet_inner(
@@ -1897,6 +1910,7 @@ async fn spawn_fleet_inner(
     // never reaches `spec.env` (`db::env_reserved`) — and Worker code
     // cannot read the process env (Cello builds the Worker env from
     // declared vars only).
+
     let operator_token = credentials::operator_token(
         pool,
         cfg.require_master_key()?,
@@ -1912,9 +1926,8 @@ async fn spawn_fleet_inner(
     // internal listener binds loopback too: it carries Cello's operator API,
     // token-guarded (SPEC, Tenant isolation) and closed to tenant code by
     // the Worker egress policy on top.
-    let listen_addr = format!("0.0.0.0:{}", spec.listen);
-    let internal_addr = format!("127.0.0.1:{}", spec.internal);
-    let advertise_addr = internal_addr.clone();
+    let (listen_addr, internal_addr, advertise_addr) =
+        fleet_listen_addrs(spec.listen, spec.internal);
     // Boot-reap identity (`host::fleet_orphans`): the previous run's fleets
     // are reaped by this install's marker before the first spawn. The marker
     // rides argv[0], not the environment: fleet nodes are non-dumpable, so
@@ -2376,6 +2389,21 @@ async fn reload_at(fleet: &str, port: i64, scope_key: &str) -> ReloadOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Port of Outer hostile test 9 (fleet control loopback-only): the
+    /// internal listener — the token-guarded operator API — binds loopback,
+    /// and node discovery advertises that same loopback address, so no
+    /// fleet port is ever a dialable cross-tenant target.
+    #[test]
+    fn hostile_fleet_internal_listen_is_loopback_only() {
+        let (listen, internal, advertise) = fleet_listen_addrs(21001, 22001);
+        assert_eq!(listen, "0.0.0.0:21001");
+        assert!(
+            internal.starts_with("127.0.0.1:"),
+            "internal binds loopback, got {internal}"
+        );
+        assert_eq!(advertise, internal);
+    }
 
     /// The F2 contract: a teardown's exclusive acquisition waits for
     /// in-flight mutations (shared holders), and a second teardown for the
