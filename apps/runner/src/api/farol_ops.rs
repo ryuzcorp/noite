@@ -24,8 +24,8 @@
 //!   preview grant without read scope still sees nothing.
 //! - settings (safe project fields + domains + limits) read/update, plus
 //!   granular domain and limit routes: reads `project:read`. Quotas and
-//!   ingress are `instance:admin` per §4.2 (limit writes, domain
-//!   add/verify/remove); the desired-state flip and error triage stay
+//!   ingress are narrow instance scopes per §4.2 (limit writes need
+//!   `instance:limits`, domain add/verify/remove need `instance:domains`);
 //!   `project:deploy`. Instance-only surfaces (telemetry toggles, update
 //!   status, ingest keys, backups) stay out.
 //!
@@ -1275,12 +1275,12 @@ pub async fn get_settings(
 /// Whether the caller may see pending-claim verification tokens: only
 /// grants that can manage domains (add/verify/remove).
 fn can_manage_domains(access: &Access, project: &str) -> bool {
-    access.allows(Scope::InstanceAdmin, Some(project), None)
+    access.allows(Scope::InstanceDomains, Some(project), None)
 }
 
 /// MCP/HTTP shared mutation: apply the present settings fields. The
 /// desired-state flip needs `project:deploy`; limit overrides are quotas
-/// (§4.2) and need `instance:admin`. Each applied step audits under its own
+/// (§4.2) and need `instance:limits`. Each applied step audits under its own
 /// action word, so a limits failure after a desired-state flip still leaves
 /// both rows. An explicit JSON `null` resets a limit to the platform
 /// default; an absent field leaves it alone.
@@ -1309,7 +1309,7 @@ pub async fn patch_settings(
             &state.pool,
             access,
             "settings.update",
-            Scope::InstanceAdmin,
+            Scope::InstanceLimits,
             &project,
         )
         .await?;
@@ -1416,7 +1416,7 @@ pub async fn list_domains_v2(
 }
 
 /// MCP/HTTP shared mutation: claim a hostname. Ingress (§4.2) needs
-/// `instance:admin`. The caller just proved it, so the projection carries
+/// `instance:domains`. The caller just proved it, so the projection carries
 /// the pending claim's verification token.
 pub async fn add_domain_v2(
     state: &AppState,
@@ -1428,7 +1428,7 @@ pub async fn add_domain_v2(
         &state.pool,
         access,
         "domain.add",
-        Scope::InstanceAdmin,
+        Scope::InstanceDomains,
         project,
     )
     .await?;
@@ -1444,7 +1444,7 @@ pub async fn add_domain_v2(
 }
 
 /// MCP/HTTP shared mutation: prove a pending claim. Ingress (§4.2) needs
-/// `instance:admin`. Failures keep the service's hint (which TXT record to
+/// `instance:domains`. Failures keep the service's hint (which TXT record to
 /// create); the handler wraps them as typed JSON so the hint survives the
 /// edge instead of collapsing to a generic code.
 pub async fn verify_domain_v2(
@@ -1457,7 +1457,7 @@ pub async fn verify_domain_v2(
         &state.pool,
         access,
         "domain.verify",
-        Scope::InstanceAdmin,
+        Scope::InstanceDomains,
         project,
     )
     .await?;
@@ -1473,7 +1473,7 @@ pub async fn verify_domain_v2(
 }
 
 /// MCP/HTTP shared mutation: drop a hostname claim. Ingress (§4.2) needs
-/// `instance:admin`.
+/// `instance:domains`.
 pub async fn remove_domain_v2(
     state: &AppState,
     access: &Access,
@@ -1484,7 +1484,7 @@ pub async fn remove_domain_v2(
         &state.pool,
         access,
         "domain.remove",
-        Scope::InstanceAdmin,
+        Scope::InstanceDomains,
         project,
     )
     .await?;
@@ -1515,7 +1515,7 @@ pub async fn get_limits_v2(
 
 /// MCP/HTTP shared mutation: replace the app's limit overrides (`None`
 /// clears back to the platform default). Quotas (§4.2) need
-/// `instance:admin`.
+/// `instance:limits`.
 pub async fn put_limits_v2(
     state: &AppState,
     access: &Access,
@@ -1526,7 +1526,7 @@ pub async fn put_limits_v2(
         &state.pool,
         access,
         "limits.update",
-        Scope::InstanceAdmin,
+        Scope::InstanceLimits,
         project,
     )
     .await?;
@@ -1976,9 +1976,9 @@ pub async fn get_state_v2(
 
 /// MCP/HTTP shared mutation: set the project's edge state. The table push
 /// rebuilds immediately, so enforcement lags one push, never one tick.
-/// Interim gate: `instance:admin`. The NoiteIdentity slice owns the
-/// `instance:state` scope and re-gates this route to it when it lands;
-/// until then only instance admins set state (fail closed).
+/// Gate: `instance:state` on the instance (`instance:admin` still implies
+/// it through the allows wildcard); a project grant — even one smuggling
+/// an instance scope — sets nothing.
 pub async fn put_state_v2(
     state: &AppState,
     access: &Access,
@@ -1989,7 +1989,7 @@ pub async fn put_state_v2(
         &state.pool,
         access,
         "state.update",
-        Scope::InstanceAdmin,
+        Scope::InstanceState,
         project,
     )
     .await?;
@@ -3185,6 +3185,256 @@ mod tests {
             "held"
         );
         harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn instance_state_scope_gates_the_state_route() {
+        use crate::authority::Resource;
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("statewide").await;
+        let (state_bearer, state_access) = grant_token(
+            pool,
+            &[Scope::InstanceState],
+            Resource::Instance,
+        )
+        .await;
+        let (project_bearer, _) = grant_token(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let (limits_bearer, _) = grant_token(
+            pool,
+            &[Scope::InstanceLimits],
+            Resource::Instance,
+        )
+        .await;
+        let put = |bearer: &str, state: &str| {
+            Request::put(format!("/v2/projects/{}/state", app.id))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({"state": state}).to_string()))
+                .unwrap()
+        };
+        // A service grant holding `instance:state` sets state (200).
+        let response = harness
+            .router
+            .clone()
+            .oneshot(put(&state_bearer, "held"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            crate::db::get_project_state(pool, &app.id).await.unwrap(),
+            "held"
+        );
+        // A project grant is refused even on its own project (403, and the
+        // row keeps the previous state).
+        let response = harness
+            .router
+            .clone()
+            .oneshot(put(&project_bearer, "active"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // An instance grant without the scope is refused too: narrow
+        // scopes never imply each other.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(put(&limits_bearer, "active"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            crate::db::get_project_state(pool, &app.id).await.unwrap(),
+            "held"
+        );
+        // The direct gate agrees with the router: the state access holds
+        // on its own project id, the foreign narrow grant does not.
+        assert!(state_access.allows(Scope::InstanceState, Some(&app.id), None));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn narrow_instance_scopes_gate_limits_and_domains() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("narrowgate").await;
+        let limits = grant_access(pool, &[Scope::InstanceLimits], Resource::Instance).await;
+        let domains =
+            grant_access(pool, &[Scope::InstanceDomains], Resource::Instance).await;
+        let admin = grant_access(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+        // `instance:limits` replaces limits but claims no hostname.
+        put_limits_v2(
+            &harness.state,
+            &limits,
+            &app.id,
+            PutLimitsBody {
+                client_rpm: Some(42),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("instance:limits sets limits");
+        assert!(matches!(
+            add_domain_v2(&harness.state, &limits, &app.id, "narrow.example.com").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // `instance:domains` claims hostnames (pending on a bare install)
+        // but sets no limit.
+        let claimed = add_domain_v2(&harness.state, &domains, &app.id, "narrow.example.com")
+            .await
+            .expect("instance:domains claims hostnames");
+        assert!(
+            claimed
+                .iter()
+                .any(|domain| domain.hostname == "narrow.example.com"),
+            "claim lists"
+        );
+        assert!(matches!(
+            put_limits_v2(
+                &harness.state,
+                &domains,
+                &app.id,
+                PutLimitsBody {
+                    client_rpm: Some(7),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // `instance:admin` still implies both (the allows wildcard).
+        put_limits_v2(
+            &harness.state,
+            &admin,
+            &app.id,
+            PutLimitsBody {
+                client_rpm: Some(7),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("instance:admin still sets limits");
+        seed_pending_claim(pool, &app.id, "pending-narrow.example.com", "tok-narrow-1").await;
+        let listed = list_domains_v2(&harness.state, &admin, &app.id)
+            .await
+            .expect("instance:admin still lists");
+        let pending = listed
+            .iter()
+            .find(|domain| domain.hostname == "pending-narrow.example.com")
+            .expect("pending claim lists");
+        assert_eq!(
+            pending.verification_token.as_deref(),
+            Some("tok-narrow-1"),
+            "admin still sees the pending token"
+        );
+        // A grant without domain scope lists the claim but never its
+        // token: a project reader sees rows, not the secret to publish.
+        let reader = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let listed = list_domains_v2(&harness.state, &reader, &app.id)
+            .await
+            .expect("reader lists claims");
+        let pending = listed
+            .iter()
+            .find(|domain| domain.hostname == "pending-narrow.example.com")
+            .expect("pending claim lists");
+        assert_eq!(
+            pending.verification_token, None,
+            "no domain scope means no token"
+        );
+        // A project grant smuggling an instance scope manages nothing:
+        // such rows are unmintable, so the `Access` is hand-built.
+        let smuggled = Access {
+            grant_id: "smuggled".to_string(),
+            principal_id: "smuggled".to_string(),
+            scopes: vec![Scope::InstanceLimits, Scope::InstanceDomains],
+            resource: Resource::Project {
+                project_id: app.id.clone(),
+            },
+            expires_at: None,
+        };
+        assert!(matches!(
+            put_limits_v2(
+                &harness.state,
+                &smuggled,
+                &app.id,
+                PutLimitsBody::default()
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            add_domain_v2(&harness.state, &smuggled, &app.id, "smuggled.example.com").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        harness.finish().await;
+    }
+
+    /// Port of Outer hostile test 12 (error bodies never echo secrets):
+    /// the three Internal producers — Cloudflare API refusal text
+    /// (purge/mint), an R2 temp-credential mint failure, and a deploy
+    /// failure carrying build output — all render as the generic 500
+    /// word, never the chain. The canaries stand in for a CF token, an
+    /// R2 parent key id, a minted secret, and a deploy-time value.
+    #[tokio::test]
+    async fn hostile_error_bodies_never_echo_secrets() {
+        use axum::response::IntoResponse;
+        const CF_TOKEN: &str = "hostile-cf-token-12-abcd";
+        const R2_PARENT: &str = "hostile-r2-parent-12";
+        const R2_SECRET: &str = "hostile-r2-secret-12";
+        const DEPLOY_VALUE: &str = "hostile-deploy-value-12";
+        const CANARIES: [&str; 4] = [CF_TOKEN, R2_PARENT, R2_SECRET, DEPLOY_VALUE];
+        let cases = [
+            ApiError::internal(format!(
+                "Cloudflare temp-access-credentials failed (HTTP 400): [1003] \
+                 invalid prefix; token {CF_TOKEN} parent {R2_PARENT}"
+            )),
+            ApiError::from_anyhow(anyhow::anyhow!(
+                "mint scoped bucket key for fleets/shop/: reading Cloudflare \
+                 temp-access-credentials response: {R2_SECRET} parent {R2_PARENT}"
+            )),
+            ApiError::internal(format!(
+                "deploy step bundle failed: build stderr leaked {DEPLOY_VALUE}"
+            )),
+        ];
+        for error in cases {
+            let response = error.into_response();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body reads");
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(
+                text, "runner could not complete the request",
+                "500 bodies are the generic word: {text}"
+            );
+            for canary in CANARIES {
+                assert!(
+                    !text.contains(canary),
+                    "500 body echoes a secret: {text}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

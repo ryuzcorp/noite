@@ -27,7 +27,7 @@ Manage it over `/v2`:
 | Method | Route | Scope |
 | --- | --- | --- |
 | `GET` | `/v2/projects/{id}/state` | `project:read` |
-| `PUT` | `/v2/projects/{id}/state` (`{"state": "held"}`) | `instance:admin` (interim; moves to `instance:state`) |
+| `PUT` | `/v2/projects/{id}/state` (`{"state": "held"}`) | `instance:state` (`instance:admin` implies it) |
 
 A state flip also purges the project's hosts from the Cloudflare cache by
 hostname when `NOITE_CF_API_TOKEN` + `NOITE_CF_ZONE_ID` are set, so edge
