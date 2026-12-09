@@ -13,6 +13,49 @@
         ],
         "type": "object"
       },
+      "Archive": {
+        "description": "A one-hour presigned download of the revision's zip.",
+        "properties": {
+          "expiresAt": {
+            "description": "When the URL stops working (ISO-8601 UTC).",
+            "type": "string"
+          },
+          "sha": {
+            "description": "The archived commit sha.",
+            "type": "string"
+          },
+          "sizeBytes": {
+            "description": "Zip size, in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "Presigned GET URL, valid one hour.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "sizeBytes",
+          "url",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "ArchiveBody": {
+        "description": "`POST /v2/projects/{project_id}/archives` body.",
+        "properties": {
+          "ref": {
+            "description": "Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "AuditEntryView": {
         "description": "One stored audit row, exactly as the writers left it.",
         "properties": {
@@ -121,6 +164,45 @@
         ],
         "type": "object"
       },
+      "BlobResponse": {
+        "properties": {
+          "binary": {
+            "type": "boolean"
+          },
+          "blob": {
+            "description": "The blob id (40 hex): the v2 commits API takes it back as a per-file\ncompare-and-swap pin (`expectBlob`).",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha": {
+            "description": "The resolved revision this blob was read at.",
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sha",
+          "path",
+          "blob",
+          "size",
+          "truncated",
+          "binary",
+          "text"
+        ],
+        "type": "object"
+      },
       "CancelView": {
         "description": "One cancelled run.",
         "properties": {
@@ -147,6 +229,94 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "CommitAuthor": {
+        "description": "The commit's author: Outer passes the agent identity through.",
+        "properties": {
+          "email": {
+            "description": "Email (must contain `@`, at most 254 bytes).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name (1–100 chars; `<`, `>`, newlines stripped).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "email"
+        ],
+        "type": "object"
+      },
+      "CommitCreated": {
+        "description": "The created (or replayed) commit.",
+        "properties": {
+          "ref": {
+            "description": "The ref it landed on (`refs/heads/main`, `refs/drafts/<id>`, …).",
+            "type": "string"
+          },
+          "sha": {
+            "description": "The new commit sha.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "ref"
+        ],
+        "type": "object"
+      },
+      "CommitPut": {
+        "description": "One file write: exactly one of `content` (UTF-8) or `contentBase64` (raw\nbytes).",
+        "properties": {
+          "content": {
+            "description": "UTF-8 content (exactly one of `content`, `contentBase64`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contentBase64": {
+            "description": "Raw bytes, base64-encoded (exactly one of `content`, `contentBase64`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expectBlob": {
+            "description": "Per-file compare-and-swap: the blob id the file read reported. A\nstale blob fails the whole commit with 409 `blob_conflict`, naming\nthe current blob; unrelated files never conflict.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Repo-relative path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "CommitRename": {
+        "description": "One file rename: the blob at `from` is re-pointed at `to` without reading\nit (untouched, binary and oversized files all move; a symlink keeps its\nmode).",
+        "properties": {
+          "from": {
+            "description": "Existing path.",
+            "type": "string"
+          },
+          "to": {
+            "description": "New path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
         "type": "object"
       },
       "CommitStatusView": {
@@ -180,8 +350,89 @@
         ],
         "type": "object"
       },
+      "CreateCommitBody": {
+        "description": "`POST /v2/projects/{project_id}/commits` body.",
+        "properties": {
+          "author": {
+            "$ref": "#/components/schemas/CommitAuthor",
+            "description": "Who the commit is attributed to."
+          },
+          "copyTreeFrom": {
+            "description": "Copy another commit's whole tree instead of applying changes (rollback\nin one commit): the commit's tree, parented on the target's tip.\nNever mixed with puts, deletes, renames or blob pins.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deletes": {
+            "description": "Paths to delete.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "draft": {
+            "description": "Draft id for `mode: \"draft\"` (`[A-Za-z0-9._-]{1,64}`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotencyKey": {
+            "description": "Idempotency key (at most 128 bytes): the same key + principal + body\nreplays the first call's sha (`200`); the same key with a different\nbody is a 409.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "Commit message, 1–500 bytes.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "`\"direct\"` (default) or `\"draft\"`. Draft mode writes\n`refs/drafts/<draft>`; the `draft` id is required and `ref` refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "Expected parent (compare-and-swap): the sha the target ref must still\nbe at. A moved ref is refused with 409 `tip_moved`. Absent keeps\nread-then-write (the ref's current tip, or `main`'s tip for a new\nref, or a root commit).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "puts": {
+            "description": "Full-file writes (new files or replacements).",
+            "items": {
+              "$ref": "#/components/schemas/CommitPut"
+            },
+            "type": "array"
+          },
+          "ref": {
+            "description": "Target ref for `mode: \"direct\"` (default `refs/heads/main`; must be\n`refs/heads/<branch>`). Absent with `mode: \"draft\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "renames": {
+            "description": "File renames.",
+            "items": {
+              "$ref": "#/components/schemas/CommitRename"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "message",
+          "author"
+        ],
+        "type": "object"
+      },
       "CreatePreviewBody": {
-        "description": "POST body: the branch to preview, as `refs/heads/<branch>` or a bare\nbranch name (`main` for `refs/heads/main`).",
+        "description": "POST body: what to preview — a branch as `refs/heads/<branch>` or a bare\nbranch name (`main` for `refs/heads/main`), or a draft as\n`refs/drafts/<id>` (the stack-spec commit → draft → preview build path).",
         "properties": {
           "sourceRef": {
             "type": "string"
@@ -904,6 +1155,223 @@
           "cancelled",
           "output",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "GitCommitDetail": {
+        "description": "One commit: metadata, body, files and the patch against its first parent\n(or the empty tree for a root commit).",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "commit": {
+            "$ref": "#/components/schemas/GitCommitSummary"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/GitFileStat"
+            },
+            "type": "array"
+          },
+          "patch": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "commit",
+          "body",
+          "files",
+          "patch",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "GitCommitSummary": {
+        "description": "One commit's metadata, as the UI lists it.",
+        "properties": {
+          "authorEmail": {
+            "type": "string"
+          },
+          "authorName": {
+            "type": "string"
+          },
+          "authoredAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "committedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "committerName": {
+            "type": "string"
+          },
+          "parents": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "parents",
+          "authorName",
+          "authorEmail",
+          "authoredAt",
+          "committerName",
+          "committedAt",
+          "subject"
+        ],
+        "type": "object"
+      },
+      "GitCompare": {
+        "description": "`base..head`: the commits only on `head`, the three-dot file list and\npatch, and whether a squash merge would land cleanly.",
+        "properties": {
+          "ahead": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "base": {
+            "type": "string"
+          },
+          "baseSha": {
+            "type": "string"
+          },
+          "behind": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "commits": {
+            "items": {
+              "$ref": "#/components/schemas/GitCommitSummary"
+            },
+            "type": "array"
+          },
+          "conflicts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/GitFileStat"
+            },
+            "type": "array"
+          },
+          "head": {
+            "type": "string"
+          },
+          "headSha": {
+            "type": "string"
+          },
+          "mergeBase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mergeable": {
+            "type": "boolean"
+          },
+          "patch": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "base",
+          "head",
+          "baseSha",
+          "headSha",
+          "ahead",
+          "behind",
+          "commits",
+          "files",
+          "patch",
+          "truncated",
+          "mergeable",
+          "conflicts"
+        ],
+        "type": "object"
+      },
+      "GitFileStat": {
+        "description": "One file in a diff. `additions`/`deletions` are null for a binary file.",
+        "properties": {
+          "additions": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deletions": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "oldPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/GitFileStatus"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "type": "object"
+      },
+      "GitFileStatus": {
+        "description": "How one file changed between two trees.",
+        "enum": [
+          "added",
+          "modified",
+          "deleted",
+          "renamed"
+        ],
+        "type": "string"
+      },
+      "GitLog": {
+        "description": "One page of history. `nextSkip` is null on the last page.",
+        "properties": {
+          "commits": {
+            "items": {
+              "$ref": "#/components/schemas/GitCommitSummary"
+            },
+            "type": "array"
+          },
+          "nextSkip": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commits"
         ],
         "type": "object"
       },
@@ -1705,6 +2173,56 @@
         ],
         "type": "object"
       },
+      "PromoteBody": {
+        "description": "`POST /v2/projects/{project_id}/promote` body: move `main` to a draft's\ntip through the normal deploy path.",
+        "properties": {
+          "draft": {
+            "description": "Draft id to promote (`refs/drafts/<draft>` must exist).",
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "description": "Idempotency key (at most 128 bytes): replays the first call's sha.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "Expected `main` tip (compare-and-swap): a moved `main` is refused\nwith 409 `tip_moved`. Absent keeps read-then-write.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "draft"
+        ],
+        "type": "object"
+      },
+      "Promoted": {
+        "description": "The promotion outcome.",
+        "properties": {
+          "draftDeleted": {
+            "description": "Whether the draft ref was deleted after the move.",
+            "type": "boolean"
+          },
+          "ref": {
+            "description": "Always `refs/heads/main`.",
+            "type": "string"
+          },
+          "sha": {
+            "description": "The `main` tip after promotion (the draft's former tip).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "ref",
+          "draftDeleted"
+        ],
+        "type": "object"
+      },
       "PutLimitsBody": {
         "description": "`PUT .../limits` body: per-app overrides, `None` = platform default.",
         "properties": {
@@ -2395,6 +2913,67 @@
           "tables",
           "migrationsApplied",
           "schema"
+        ],
+        "type": "object"
+      },
+      "SearchMatch": {
+        "description": "One search hit.",
+        "properties": {
+          "context": {
+            "description": "Surrounding context (`context: true`), not the match itself.",
+            "type": "boolean"
+          },
+          "line": {
+            "description": "1-based line number.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repo-relative path.",
+            "type": "string"
+          },
+          "text": {
+            "description": "The line's text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "line",
+          "text",
+          "context"
+        ],
+        "type": "object"
+      },
+      "SearchResponse": {
+        "description": "A bounded code search.",
+        "properties": {
+          "matches": {
+            "description": "Matches, in `git grep` order.",
+            "items": {
+              "$ref": "#/components/schemas/SearchMatch"
+            },
+            "type": "array"
+          },
+          "ref": {
+            "description": "The resolved ref that was searched.",
+            "type": "string"
+          },
+          "sha": {
+            "description": "The searched commit sha.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "`true` when more matches or files exist past the cap.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ref",
+          "sha",
+          "matches",
+          "truncated"
         ],
         "type": "object"
       },
@@ -3202,6 +3781,55 @@
           "scope",
           "grant_id",
           "principal_id"
+        ],
+        "type": "object"
+      },
+      "TreeEntry": {
+        "properties": {
+          "mode": {
+            "description": "Blob mode: `100644`, `100755` or `120000` (symlink).",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha": {
+            "description": "Git blob id (40 hex): the Workspace hashes its checkout against it.",
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size",
+          "sha",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "TreeResponse": {
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/TreeEntry"
+            },
+            "type": "array"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sha",
+          "files",
+          "truncated"
         ],
         "type": "object"
       },
@@ -4505,6 +5133,50 @@
         "tags": []
       }
     },
+    "/v2/projects/{project_id}/archives": {
+      "post": {
+        "operationId": "archive_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Archive"
+                }
+              }
+            },
+            "description": "One-hour presigned zip download"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/v2/projects/{project_id}/ci/migrate": {
       "post": {
         "operationId": "migrate_handler",
@@ -4681,6 +5353,103 @@
             "description": "Derived commit-status payloads for the pinned SHA"
           }
         },
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/commits": {
+      "post": {
+        "operationId": "create_commit_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCommitBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitCreated"
+                }
+              }
+            },
+            "description": "The commit the idempotency key already created"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitCreated"
+                }
+              }
+            },
+            "description": "The created commit"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/commits/{sha}": {
+      "get": {
+        "operationId": "commit_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Commit sha, branch, tag or draft ref",
+            "in": "path",
+            "name": "sha",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitCommitDetail"
+                }
+              }
+            },
+            "description": "The commit with files and patch"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
         "tags": []
       }
     },
@@ -6034,6 +6803,58 @@
         "tags": []
       }
     },
+    "/v2/projects/{project_id}/diff": {
+      "get": {
+        "operationId": "diff_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base: branch, tag, `refs/drafts/<id>` or sha.",
+            "in": "query",
+            "name": "base",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Head: branch, tag, `refs/drafts/<id>` or sha.",
+            "in": "query",
+            "name": "head",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitCompare"
+                }
+              }
+            },
+            "description": "base..head with merge check"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/v2/projects/{project_id}/domains": {
       "get": {
         "operationId": "list_domains_handler",
@@ -6199,6 +7020,42 @@
               }
             },
             "description": "Updated domain claims"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/drafts/{draft_id}": {
+      "delete": {
+        "operationId": "delete_draft_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Draft id",
+            "in": "path",
+            "name": "draft_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The draft is discarded"
           }
         },
         "security": [
@@ -6491,6 +7348,121 @@
               }
             },
             "description": "Triage applied"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/files/{path}": {
+      "get": {
+        "operationId": "file_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repo-relative file path",
+            "in": "path",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlobResponse"
+                }
+              }
+            },
+            "description": "The file at the revision"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/history": {
+      "get": {
+        "operationId": "history_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).",
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only commits touching this path.",
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Commits to skip (the `nextSkip` cursor).",
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Max commits (default 50, at most 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitLog"
+                }
+              }
+            },
+            "description": "One page of history"
           }
         },
         "security": [
@@ -7075,6 +8047,50 @@
           },
           "404": {
             "description": "Unknown project or target"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/promote": {
+      "post": {
+        "operationId": "promote_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Promoted"
+                }
+              }
+            },
+            "description": "The promotion outcome"
           }
         },
         "security": [
@@ -7784,6 +8800,115 @@
         "tags": []
       }
     },
+    "/v2/projects/{project_id}/search": {
+      "get": {
+        "operationId": "search_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).",
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Text to find (fixed string unless `regex`).",
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Treat the query as an extended regular expression.",
+            "in": "query",
+            "name": "regex",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Surrounding lines per match, 0–5 (default 0).",
+            "in": "query",
+            "name": "context",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Match case-insensitively.",
+            "in": "query",
+            "name": "caseInsensitive",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Match whole words only.",
+            "in": "query",
+            "name": "word",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Search generated files too (`node_modules/`, `dist/`, lockfiles, …).\nSkipped by default.",
+            "in": "query",
+            "name": "includeGenerated",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Max matches (default 50, at most 200).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResponse"
+                }
+              }
+            },
+            "description": "Bounded code search"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/v2/projects/{project_id}/settings": {
       "get": {
         "operationId": "get_settings_handler",
@@ -7997,6 +9122,58 @@
               }
             },
             "description": "Production plus preview targets"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/tree": {
+      "get": {
+        "operationId": "tree_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).",
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only files under this directory.",
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TreeResponse"
+                }
+              }
+            },
+            "description": "The tree listing"
           }
         },
         "security": [

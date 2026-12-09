@@ -287,8 +287,18 @@ async fn commit_inner(
         // A ref that does not exist yet has no tip to compare: the caller
         // pinned the base with `parent`/`from_sha` instead, and the publish
         // below still carries `expected_old: None`, so a racing creator wins
-        // the create-only CAS instead of us.
-        Some(_) if existing.is_none() => None,
+        // the create-only CAS instead of us. The tip still resolves through
+        // the caller scope first, so a hidden ref (a preview snapshot, a
+        // seed ref) is refused as `invalid ref` instead of silently
+        // accepted.
+        Some(tip) if existing.is_none() => {
+            if scope == ResolveScope::Api && forge::is_draft_ref(refname) {
+                forge::resolve_ref(&bare, tip).await?;
+            } else {
+                resolve_for(&bare, scope, tip).await?;
+            }
+            None
+        }
         Some(tip) => {
             let tip_sha = if scope == ResolveScope::Api && forge::is_draft_ref(refname) {
                 forge::resolve_ref(&bare, tip).await?

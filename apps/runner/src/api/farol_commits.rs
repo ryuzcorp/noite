@@ -1311,10 +1311,10 @@ fn segment_match(pattern: &str, text: &str) -> bool {
             star = Some(px.len());
             mark = tx.len();
             px = &px[1..];
-        } else if star.is_some() {
-            px = &pattern[pattern.len() - star.unwrap()..].as_bytes();
+        } else if let Some(s) = star {
+            px = &pattern.as_bytes()[pattern.len() - s..];
             mark -= 1;
-            tx = &text[text.len() - mark..].as_bytes();
+            tx = &text.as_bytes()[text.len() - mark..];
         } else {
             return false;
         }

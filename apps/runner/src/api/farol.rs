@@ -594,6 +594,16 @@ mod tests {
             "/v2/projects/{project_id}/data/r2/{bucket}/object",
             "/v2/projects/{project_id}/data/r2/{bucket}/object/raw",
             "/v2/projects/{project_id}/data/r2/{bucket}/delete",
+            "/v2/projects/{project_id}/commits",
+            "/v2/projects/{project_id}/commits/{sha}",
+            "/v2/projects/{project_id}/promote",
+            "/v2/projects/{project_id}/drafts/{draft_id}",
+            "/v2/projects/{project_id}/tree",
+            "/v2/projects/{project_id}/files/{path}",
+            "/v2/projects/{project_id}/search",
+            "/v2/projects/{project_id}/history",
+            "/v2/projects/{project_id}/diff",
+            "/v2/projects/{project_id}/archives",
         ] {
             assert!(
                 served
