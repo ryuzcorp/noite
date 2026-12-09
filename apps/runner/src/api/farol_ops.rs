@@ -1075,7 +1075,9 @@ pub async fn list_env_masked(
             let sealed =
                 crate::db::list_sealed_env(&state.pool, crate::db::SecretOwner::App, &project_id)
                     .await
-                    .map_err(|e| scrub(ApiError::internal(format!("sealed env list failed: {e}"))))?;
+                    .map_err(|e| {
+                        scrub(ApiError::internal(format!("sealed env list failed: {e}")))
+                    })?;
             (rows.iter().map(mask_row).collect(), sealed)
         }
         EnvAddress::Preview { env_id, .. } => {
@@ -2621,9 +2623,17 @@ mod tests {
             },
         )
         .await;
-        let written = set_env_var(&harness.state, &deployer, &app.id, None, "ROTATED", &secret, false)
-            .await
-            .expect("set env");
+        let written = set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "ROTATED",
+            &secret,
+            false,
+        )
+        .await
+        .expect("set env");
         assert!(written.secret);
         assert!(written.value.is_empty());
         let audits: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
@@ -2669,15 +2679,30 @@ mod tests {
         )
         .await;
         // A validation failure names the rule, never the value.
-        let err = set_env_var(&harness.state, &deployer, &app.id, None, "BAD NAME", &value, true)
-            .await
-            .expect_err("bad name fails");
+        let err = set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "BAD NAME",
+            &value,
+            true,
+        )
+        .await
+        .expect_err("bad name fails");
         assert!(!err.to_string().contains(&value), "error leaks a value");
         // Write the secret: the response carries the masked row only.
-        let written =
-            set_env_var(&harness.state, &deployer, &app.id, None, "API_TOKEN", &value, true)
-                .await
-                .expect("set secret");
+        let written = set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "API_TOKEN",
+            &value,
+            true,
+        )
+        .await
+        .expect("set secret");
         assert_eq!(written.name, "API_TOKEN");
         assert!(written.secret);
         assert!(written.value.is_empty());
@@ -2696,9 +2721,17 @@ mod tests {
         assert_eq!(sealed.len(), 1);
         // Even a FLAG_* name reads masked once sealed: the sealed value
         // never travels, whatever the toggle rule would do.
-        set_env_var(&harness.state, &deployer, &app.id, None, "FLAG_DARK", "1", true)
-            .await
-            .expect("set sealed flag");
+        set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "FLAG_DARK",
+            "1",
+            true,
+        )
+        .await
+        .expect("set sealed flag");
         let vars = list_env_masked(&harness.state, &reader, &app.id, None)
             .await
             .expect("list");
@@ -2724,7 +2757,8 @@ mod tests {
         assert!(master.is_some(), "tests run with a master key");
         for resolved in [
             service::env::tenant_env_resolved_parts(&harness.state.pool, master, &app.id).await,
-            service::env::worker_settings_resolved_parts(&harness.state.pool, master, &app.id).await,
+            service::env::worker_settings_resolved_parts(&harness.state.pool, master, &app.id)
+                .await,
         ] {
             let pairs = resolved.expect("resolved inject");
             assert!(
@@ -2735,12 +2769,23 @@ mod tests {
         let err = service::env::tenant_env_resolved_parts(&harness.state.pool, None, &app.id)
             .await
             .expect_err("unseal without the master key fails");
-        assert!(!err.to_string().contains(&value), "unseal error leaks a value");
+        assert!(
+            !err.to_string().contains(&value),
+            "unseal error leaks a value"
+        );
         // Toggling back to plaintext clears the sealed row: a name is
         // either secret or plaintext, never both.
-        set_env_var(&harness.state, &deployer, &app.id, None, "API_TOKEN", "plain", false)
-            .await
-            .expect("set plaintext");
+        set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "API_TOKEN",
+            "plain",
+            false,
+        )
+        .await
+        .expect("set plaintext");
         assert!(
             crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::App, &app.id)
                 .await
@@ -2952,7 +2997,16 @@ mod tests {
         .await
         .expect("scoped preview write");
         assert!(matches!(
-            set_env_var(&harness.state, &scoped_deploy, &app.id, None, "ESCAPE", "x", false).await,
+            set_env_var(
+                &harness.state,
+                &scoped_deploy,
+                &app.id,
+                None,
+                "ESCAPE",
+                "x",
+                false
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
@@ -3046,9 +3100,17 @@ mod tests {
         .await;
         let value = format!("preview-secret-{}", new_id());
         // A production secret the preview must never inherit.
-        set_env_var(&harness.state, &deployer, &app.id, None, "API_TOKEN", "prod-value", true)
-            .await
-            .expect("production secret");
+        set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            None,
+            "API_TOKEN",
+            "prod-value",
+            true,
+        )
+        .await
+        .expect("production secret");
         // The preview's own sealed override.
         let written = set_env_var(
             &harness.state,
@@ -3077,12 +3139,14 @@ mod tests {
             .expect("project list");
         assert!(project_vars.iter().any(|v| v.name == "API_TOKEN"));
         assert!(!project_vars.iter().any(|v| v.name == "PREVIEW_KEY"));
-        let preview_vars =
-            list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
-                .await
-                .expect("preview list");
+        let preview_vars = list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
+            .await
+            .expect("preview list");
         assert_eq!(
-            preview_vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            preview_vars
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["PREVIEW_KEY"]
         );
         assert!(preview_vars[0].secret);
@@ -3101,26 +3165,38 @@ mod tests {
                 .await
                 .expect("project resolved");
         assert!(!app_pairs.iter().any(|(k, _)| k == "PREVIEW_KEY"));
-        let env_vars =
-            service::env::environment_worker_settings_resolved(&harness.state.pool, master, &env.id)
-                .await
-                .expect("preview vars resolved");
+        let env_vars = service::env::environment_worker_settings_resolved(
+            &harness.state.pool,
+            master,
+            &env.id,
+        )
+        .await
+        .expect("preview vars resolved");
         assert!(env_vars.contains(&("PREVIEW_KEY".to_string(), value.clone())));
         // Delete clears both rows: override and sealed twin.
-        delete_env_var(&harness.state, &deployer, &app.id, Some(&preview_target), "PREVIEW_KEY")
-            .await
-            .expect("delete override");
+        delete_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            Some(&preview_target),
+            "PREVIEW_KEY",
+        )
+        .await
+        .expect("delete override");
         assert!(
-            crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::Environment, &env.id)
-                .await
-                .expect("sealed")
-                .is_empty(),
+            crate::db::list_sealed_env(
+                &harness.state.pool,
+                crate::db::SecretOwner::Environment,
+                &env.id
+            )
+            .await
+            .expect("sealed")
+            .is_empty(),
             "delete clears the sealed twin"
         );
-        let preview_vars =
-            list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
-                .await
-                .expect("preview list");
+        let preview_vars = list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
+            .await
+            .expect("preview list");
         assert!(preview_vars.is_empty());
         // The environment delete reaps the sealed rows of its overrides.
         set_env_var(
@@ -3138,10 +3214,14 @@ mod tests {
             .await
             .expect("environment delete");
         assert!(
-            crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::Environment, &env.id)
-                .await
-                .expect("sealed")
-                .is_empty(),
+            crate::db::list_sealed_env(
+                &harness.state.pool,
+                crate::db::SecretOwner::Environment,
+                &env.id
+            )
+            .await
+            .expect("sealed")
+            .is_empty(),
             "environment delete reaps sealed overrides"
         );
         harness.finish().await;
@@ -3393,7 +3473,16 @@ mod tests {
         .await;
         // An invalid variable name fails validation and audits failed.
         assert!(matches!(
-            set_env_var(&harness.state, &deployer, &app.id, None, "BAD NAME", "v", false).await,
+            set_env_var(
+                &harness.state,
+                &deployer,
+                &app.id,
+                None,
+                "BAD NAME",
+                "v",
+                false
+            )
+            .await,
             Err(ApiError::BadRequest(_))
         ));
         assert!(

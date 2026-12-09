@@ -1998,14 +1998,18 @@ async fn deploy_inner_stages(
     // the deploy on any unseal or list failure, never ships a missing or
     // empty secret.
     let tenant = match target.environment() {
-        Some(env) => crate::service::env::environment_tenant_env_resolved(
-            pool,
-            cfg.master_key.as_ref(),
-            &env.id,
-        )
-        .await?,
-        None => crate::service::env::tenant_env_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
-            .await?,
+        Some(env) => {
+            crate::service::env::environment_tenant_env_resolved(
+                pool,
+                cfg.master_key.as_ref(),
+                &env.id,
+            )
+            .await?
+        }
+        None => {
+            crate::service::env::tenant_env_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
+                .await?
+        }
     };
     let tenant_refs: Vec<(&str, &str)> = tenant
         .iter()
@@ -2648,9 +2652,13 @@ async fn deploy_inner_stages(
         )
         .await
         .context("read the environment's settings for the Worker")?,
-        None => crate::service::env::worker_settings_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
-            .await
-            .context("read the app's settings for the Worker")?,
+        None => crate::service::env::worker_settings_resolved_parts(
+            pool,
+            cfg.master_key.as_ref(),
+            &app.id,
+        )
+        .await
+        .context("read the app's settings for the Worker")?,
     };
     worker_vars::check_required(
         &required_secrets,

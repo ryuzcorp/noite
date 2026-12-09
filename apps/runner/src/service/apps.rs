@@ -917,7 +917,13 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
         Ok(tracked) => {
             let tracked: Vec<db::DomainCf> = tracked;
             for row in &tracked {
-                super::domains::delete_cf_best_effort(&state, &row.cf_id, &row.hostname, "app-delete").await;
+                super::domains::delete_cf_best_effort(
+                    state,
+                    &row.cf_id,
+                    &row.hostname,
+                    "app-delete",
+                )
+                .await;
             }
             if let Err(e) = db::delete_cf_for_app(&state.pool, &app.id).await {
                 tracing::warn!(app_id = %app.id, error = %e, "app deleted but its Cloudflare hostname tracking rows remain");

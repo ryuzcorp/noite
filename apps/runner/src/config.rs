@@ -1997,7 +1997,7 @@ impl Config {
         }
         let publish_gate_timeout_secs = match env::var("NOITE_PUBLISH_GATE_TIMEOUT_SECS") {
             Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
-                Ok(secs) if secs >= 1 && secs <= 300 => secs,
+                Ok(secs) if (1..=300).contains(&secs) => secs,
                 _ => {
                     env_problems.push(format!(
                         "NOITE_PUBLISH_GATE_TIMEOUT_SECS={raw:?} must be 1-300 (seconds)"

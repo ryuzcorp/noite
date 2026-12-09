@@ -554,6 +554,9 @@ pub async fn delete_env_override(
     Ok(())
 }
 
+/// Test-only: production reads go through the sealed-aware
+/// `service::env::environment_worker_settings_resolved`.
+///
 /// The environment's own overrides — the Worker-vars merge input (SPEC-V2
 /// §4.2: previews never inherit production credentials). Unfiltered, like
 /// `db::env::worker_settings`: reserved names are refused loudly by the
@@ -564,6 +567,7 @@ pub async fn delete_env_override(
 /// rows (as in `worker_settings`). The auto-provisioned
 /// `BETTER_AUTH_SECRET` is minted per environment (`ensure_auth_secret`),
 /// so each preview's own override rides the merge like any override.
+#[cfg(test)]
 pub async fn environment_worker_settings(
     pool: &SqlitePool,
     _app_id: &str,

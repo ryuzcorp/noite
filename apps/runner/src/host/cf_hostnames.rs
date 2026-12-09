@@ -370,7 +370,9 @@ mod tests {
                 |axum::extract::Path(_zone): axum::extract::Path<String>| async move {
                     (
                         axum::http::StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({"success": false, "errors": [{"code": 10000}]})),
+                        axum::Json(
+                            serde_json::json!({"success": false, "errors": [{"code": 10000}]}),
+                        ),
                     )
                 },
             ),

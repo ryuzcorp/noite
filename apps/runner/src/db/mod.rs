@@ -72,10 +72,14 @@ pub use env::{
     list_sealed_env, set_env, set_provisioned, set_sealed_env, tenant_env, worker_settings,
     SealedEnv, SecretOwner,
 };
+/// Test-only: production reads go through the sealed-aware `*_resolved`
+/// variants in `service::env`; only tests still call the raw merge.
+#[cfg(test)]
+pub use environments::environment_worker_settings;
 pub use environments::{
     count_environments, count_environments_for_app, create_environment, delete_env_override,
-    delete_environment_row, environment_route, environment_tenant_env, environment_worker_settings,
-    get_env_override, get_environment, get_environment_by_label, get_environment_by_ref,
+    delete_environment_row, environment_route, environment_tenant_env, get_env_override,
+    get_environment, get_environment_by_label, get_environment_by_ref,
     insert_env_override_provisioned, list_all_environments, list_env_override,
     list_environment_labels, list_environment_routes, list_environments, set_env_override,
     set_env_override_provisioned, set_environment_asleep, set_environment_awake,

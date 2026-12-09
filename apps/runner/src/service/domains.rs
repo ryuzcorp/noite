@@ -129,7 +129,12 @@ async fn register_cf(
 /// Best-effort CF delete: the claim row is already gone, so a failure only
 /// warns (the next add/remove of the same hostname reaps the mapping).
 /// Never carries the token: the client names kinds, never credentials.
-pub(super) async fn delete_cf_best_effort(state: &AppState, cf_id: &str, hostname: &str, context: &str) {
+pub(super) async fn delete_cf_best_effort(
+    state: &AppState,
+    cf_id: &str,
+    hostname: &str,
+    context: &str,
+) {
     if let Err(e) = crate::host::cf_hostnames::delete_custom_hostname(&state.config, cf_id).await {
         tracing::warn!(
             error = %format!("{e:#}"),
@@ -866,8 +871,9 @@ mod tests {
             .expect("remove");
         let calls = stub.calls();
         assert!(
-            calls.iter().any(|(method, _, body)| method == "DELETE"
-                && body["id"] == "cf-host-1"),
+            calls
+                .iter()
+                .any(|(method, _, body)| method == "DELETE" && body["id"] == "cf-host-1"),
             "the CF object is deleted: {calls:?}"
         );
         assert!(

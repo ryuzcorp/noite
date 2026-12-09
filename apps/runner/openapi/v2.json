@@ -2421,10 +2421,13 @@
         "type": "object"
       },
       "SetEnvBody": {
-        "description": "`POST .../env` body: which variable to write.",
+        "description": "`POST .../env` body: which variable to write. `secret: true` seals the\nvalue under the instance master key (stack spec §4.8): it is write-only\non read (masked, never in audit or logs) and only the deploy inject\npath unseals it. Absent means plaintext, like before.",
         "properties": {
           "name": {
             "type": "string"
+          },
+          "secret": {
+            "type": "boolean"
           },
           "value": {
             "type": "string"

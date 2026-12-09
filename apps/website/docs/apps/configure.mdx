@@ -8,6 +8,7 @@ All of this lives in the app's **Settings** page (`/apps/<id>/settings`), the it
 ## Environment variables
 
 Settings → Environment. Variables reach the install, the build and the release command, so a bundler can inline them (for example Vite's `import.meta.env`), and every variable also becomes a Worker `vars` entry the deployed code reads as `env.NAME` — a setting wins over the `wrangler.jsonc`'s own value for that name. A change applies from the next deploy; redeploy to apply it now. Values are hidden after saving; reads are view-gated, writes admin-gated. Download mirrors the `.dev.vars` file local dev expects. Names starting with `FLAG_` render as on/off toggles (`1`/`0`).
+Secrets stay sealed: `POST …/env` with `secret: true` (the API body field; the dashboard sends plain values) encrypts the value under the instance master key. A sealed variable reads back masked — an empty value with its secret badge — and never appears in logs, errors, audit rows or the gate manifest; only the deploy inject path unseals it, after the publish gate has run. Editing a sealed variable replaces it; deleting clears both the plaintext and the sealed row. Preview targets keep their own overrides and never inherit production values, sealed or not.
 
 :::info
 Worker code reads these variables at runtime (`env.NAME`); `process.env` stays empty. Values travel as plaintext `vars` in the deployed config — Cello has no separate secret store — so anything the Worker serves must treat them as the Worker's own data, not as platform secrets.
@@ -40,6 +41,7 @@ verified answers 409, and verifying drops rival pending claims. In `single`
 tenancy (one trusted operator) a claim verifies immediately, with no TXT
 step. Removing a hostname asks first, then releases it: the edge drops the
 route and the hostname's certificate.
+When the operator configures `NOITE_CF_API_TOKEN` with `NOITE_CF_ZONE_ID`, adding a hostname also registers it as a Cloudflare for SaaS custom hostname on the instance's zone: the claim reads `pending` until Cloudflare reports it `active`, and removing the hostname deletes the registration (best-effort — the route is released first, so a Cloudflare outage never strands a hostname). Without that config, verification is the DNS proof alone.
 
 ## Rate limits
 

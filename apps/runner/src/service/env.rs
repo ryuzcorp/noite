@@ -258,7 +258,6 @@ pub async fn environment_worker_settings_resolved(
     )
 }
 
-
 pub async fn delete(state: &AppState, id: &str, name: &str) -> Result<(), ApiError> {
     if !name_valid(name) {
         return Err(ApiError::bad("invalid name"));

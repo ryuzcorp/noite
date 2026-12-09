@@ -181,6 +181,20 @@ See [Edge protection](/self-hosting/protection) for how these fit together.
 
 Unset means email sends and AI calls answer `501`; `/revalidate` needs no operator config. Per-app credentials (the SMTP login, the AI endpoint key) are tenant Settings, never operator config — see [Void email and AI](/self-hosting/operations#void-email-and-ai). Misconfigured values refuse the boot naming the var. In multi tenancy the relay host and AI endpoints must be publicly reachable — loopback, private, link-local, CGNAT and ULA addresses, and obviously local names (`localhost`, `*.local`, `*.internal`, single-label names), refuse the boot naming the var.
 
+## Publish gate and platform contract
+
+| Var | Default | Effect | Owner |
+| --- | --- | --- | --- |
+| `NOITE_PUBLISH_GATE_URL` | _(empty)_ | Hook URL the runner POSTs each built deploy to before activation ([Publish gate](/apps/deploy#publish-gate)); unset = the gate is inert | runner-owned |
+| `NOITE_PUBLISH_GATE_SECRET` | _(empty)_ | HMAC-SHA256 key signing gate requests (`X-Noite-Gate-Signature: sha256=<hex>` over `<timestamp>.<body>`); setting the URL without it refuses the boot | runner-owned |
+| `NOITE_PUBLISH_GATE_TIMEOUT_SECS` | `10` | Seconds the hook has to answer (1–300; malformed refuses the boot) | runner-owned |
+| `NOITE_PUBLISH_GATE_ON_ERROR` | `deny` | What a gate transport/parse/refusal failure does: `deny` fails the deploy (fail-closed), `allow` lets it through (explicit opt-out); anything else refuses the boot | runner-owned |
+| `NOITE_ACCEPTED_CONFIG_KEYS` | Outer vocabulary (see [Accepted config keys](/apps/deploy#accepted-config-keys)) | Comma-separated allowlist replacing the default; an explicit empty value refuses the boot — unset it for the default | runner-owned |
+| `NOITE_CF_API_BASE` | `https://api.cloudflare.com` | Cloudflare API base for custom-hostname (for SaaS) calls; tests point it at a stub | runner-owned |
+
+`NOITE_CF_API_TOKEN` + `NOITE_CF_ZONE_ID` (see [Edge state](#edge-state)) double as the for-SaaS credentials: when set, adding a custom domain registers it on the zone and verification polls it to `active` ([Custom domains](/apps/configure#custom-domains)).
+
+
 ## Platform-only
 
 Set by the platform, not by operators. Railway: `PORT` (listen port), `RAILWAY_DEPLOYMENT_ID`, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (must exceed the stop budget + 5 s). `TINI_SUBREAPER` is set by the image's init. None of these go in `.env`.

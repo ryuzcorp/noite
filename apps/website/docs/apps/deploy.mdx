@@ -76,6 +76,28 @@ Like `release` (where a failure keeps the old deployment serving), a failed stag
 
 Postgres/MySQL apps are refused at this step: their migrations need a Hyperdrive binding Noite does not provide, and deploying them would serve an empty database. Move the app to D1 (`database.dialect: "sqlite"` in `void.json`).
 
+## Accepted config keys
+
+The Wrangler config that deploys is checked against an instance allowlist before anything builds. The default allowlist is the Outer vocabulary the platform contract ports: `$schema`, `name`, `main`, `no_bundle`, `compatibility_date`, `compatibility_flags`, `durable_objects`, `migrations`, `assets`, `services`, `triggers`, `vars`, `d1_databases`, `kv_namespaces`, `queues`, `workflows`, `r2_buckets`, `worker_loaders`, `containers`, `define` and `rules`. Operators can replace it with a comma-separated `NOITE_ACCEPTED_CONFIG_KEYS` (an explicit empty value refuses the boot — unset it for the default). `release` and `build` never appear in the list: the runner consumes and strips them before the check runs. A config naming any other key fails the deploy before the install, naming the offending key.
+
+## Publish gate
+
+Operators can hold every deploy behind an HTTP hook the instance calls synchronously after the build and before activation — the seam the platform contract reserves for moderation and quota checks. Unconfigured, the gate is inert: deploys proceed exactly as before.
+
+When `NOITE_PUBLISH_GATE_URL` is set, the runner POSTs one JSON body per deploy: the deploy id, project id, slug, sha and target (`production` or a preview id), plus the extracted text manifest of the built tree — every file's path, size and sha256, with bounded excerpts of text files (skipping `node_modules`, `.git` and `target`). Sealed secret values are injected after activation, so they can never appear in the manifest. The hook answers `{"decision": "allow" | "deny" | "hold", "reason": "…"}`; `hold` parks like `deny` (there is no resume lane — fix or approve, then retrigger). The decision and its reason land in the deploy log; one `deploy.publish_gate` audit row records the decision and latency only.
+
+Requests are signed with HMAC-SHA256 over `<timestamp>.<body>` using `NOITE_PUBLISH_GATE_SECRET`, sent as `X-Noite-Gate-Signature: sha256=<hex>` with `X-Noite-Gate-Timestamp`. A receiver verifies like this:
+
+```python
+import hashlib, hmac
+
+def allowed(secret: bytes, timestamp: str, body: bytes, signature: str) -> bool:
+    expected = "sha256=" + hmac.new(secret, timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+```
+
+Reject timestamp skew and compare with a constant-time equality. The hook must answer within `NOITE_PUBLISH_GATE_TIMEOUT_SECS` (default 10, 1–300). Anything else — timeout, unreachable host, non-2xx, unparsable answer, unknown decision — fails the deploy (`deny`), unless the operator explicitly sets `NOITE_PUBLISH_GATE_ON_ERROR=allow`, in which case a gate error lets the deploy through and says so in the log. Setting the URL without the secret refuses the boot: unsigned gate requests are never sent.
+
 ## Deploy from CI
 
 `@noitenow/cli` pushes a prebuilt `dist/` plus `wrangler.jsonc` as a synthetic fast-forward commit — no server build, a grant carrying `project:deploy` suffices, never force-pushes.
