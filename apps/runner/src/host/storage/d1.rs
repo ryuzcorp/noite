@@ -1298,10 +1298,16 @@ async fn reset_database(d1: &D1<'_>) -> anyhow::Result<()> {
     let found: Vec<(String, String)> = parse_json_rows(&out)
         .iter()
         .filter_map(|row| {
-            Some((
-                json_str(row, "name")?.to_string(),
-                json_str(row, "type")?.to_string(),
-            ))
+            let name = json_str(row, "name")?.to_string();
+            // Cello's D1 authorizer denies every touch of its reserved
+            // names from tenant SQL (SQLITE_AUTH, the CI e2e restore 500):
+            // they stay with the live database, and the engine's own
+            // export leaves them out of the dump, so there is nothing to
+            // recreate on replay.
+            if reserved_sql_name(&name) {
+                return None;
+            }
+            Some((name, json_str(row, "type")?.to_string()))
         })
         .collect();
     let stmts = reset_statements(&found);
@@ -1309,6 +1315,17 @@ async fn reset_database(d1: &D1<'_>) -> anyhow::Result<()> {
         return Ok(());
     }
     d1.exec_batch(&stmts).await.map(|_| ())
+}
+
+/// Names Cello's D1 authorizer refuses from tenant SQL: its `_cf_` engine
+/// tables and the ltx replicator's control tables (mirrors
+/// `cello::storage::is_reserved_sql_name`). Pure, so the skip is
+/// unit-testable without a fleet.
+fn reserved_sql_name(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
+        || name.eq_ignore_ascii_case("_litestream_seq")
+        || name.eq_ignore_ascii_case("_litestream_lock")
 }
 
 /// `DROP` statements for one wipe: views before tables, empty names skipped,
@@ -2929,5 +2946,19 @@ mod tests {
             ]
         );
         assert!(reset_statements(&[]).is_empty());
+    }
+
+    /// Cello's authorizer denies every tenant touch of its reserved names
+    /// (SQLITE_AUTH): the wipe must skip them, or the DROP batch 500s the
+    /// restore (the second CI e2e failure after the wipe landed).
+    #[test]
+    fn restore_wipe_leaves_cello_reserved_tables() {
+        assert!(reserved_sql_name("_cf_KV"));
+        assert!(reserved_sql_name("_CF_anything"));
+        assert!(reserved_sql_name("_litestream_seq"));
+        assert!(reserved_sql_name("_litestream_lock"));
+        assert!(!reserved_sql_name("d1_migrations"));
+        assert!(!reserved_sql_name("migration_probe"));
+        assert!(!reserved_sql_name("sqlite_sequence"));
     }
 }
