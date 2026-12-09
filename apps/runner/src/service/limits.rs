@@ -83,16 +83,22 @@ pub struct LimitsView {
     /// This app's own idle-sleep threshold in seconds (`None` = platform
     /// default, `Some(0)` = never).
     pub sleep_after_s: Option<i64>,
+    /// Indexing policy (`index` default, `noindex` unindexable).
+    pub index_policy: String,
+    /// Monthly request cap (`None` = off).
+    pub monthly_cap: Option<i64>,
     pub per_client: bool,
     pub defaults: LimitDefaults,
 }
 
-fn limits_view(cfg: &Config, limit: &AppLimit) -> LimitsView {
+fn limits_view(cfg: &Config, limit: &AppLimit, edge: &crate::models::ProjectEdge) -> LimitsView {
     LimitsView {
         client_rpm: limit.client_rpm,
         app_rpm: limit.app_rpm,
         memory_mb: limit.memory_mb,
         sleep_after_s: limit.sleep_after_s,
+        index_policy: edge.index_policy.clone(),
+        monthly_cap: edge.monthly_cap,
         per_client: cfg.edge_sees_clients(),
         defaults: LimitDefaults {
             client_rpm: cfg.edge.client_rpm,
@@ -134,10 +140,13 @@ fn check_memory_override(
 
 pub async fn get(state: &AppState, id: &str) -> Result<LimitsView, ApiError> {
     let app = app_or_404(state, id).await?;
-    match db::get_app_limit(&state.pool, &app.id).await {
-        Ok(limit) => Ok(limits_view(&state.config, &limit)),
-        Err(e) => Err(ApiError::internal(e.to_string())),
-    }
+    let limit = db::get_app_limit(&state.pool, &app.id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let edge = db::get_project_edge(&state.pool, &app.id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(limits_view(&state.config, &limit, &edge))
 }
 
 pub async fn set(
@@ -147,6 +156,8 @@ pub async fn set(
     app_rpm: Option<i64>,
     memory_mb: Option<i64>,
     sleep_after_s: Option<i64>,
+    monthly_cap: Option<i64>,
+    index_policy: Option<String>,
     role: Option<&str>,
 ) -> Result<LimitsView, ApiError> {
     require(role, "admin")?;
@@ -163,7 +174,35 @@ pub async fn set(
         memory_mb,
         state.config.fleet_memory_max_mb,
     )?;
+    let monthly_cap = match monthly_cap {
+        Some(v) if v < 0 => {
+            return Err(ApiError::bad("monthly_cap must be non-negative"));
+        }
+        v => v,
+    };
+    // Absent edge fields keep the stored policy: an unrelated limits write
+    // must never silently clear a `noindex` or reset the month count.
     let app = app_or_404(state, id).await?;
+    let window = db::current_month_window();
+    let stored = db::get_project_edge(&state.pool, &app.id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let index_policy = match index_policy.as_deref() {
+        Some("index") => "index".to_string(),
+        Some("noindex") => "noindex".to_string(),
+        Some(other) => {
+            return Err(ApiError::bad(format!(
+                "index_policy must be `index` or `noindex`, not {other:?}"
+            )));
+        }
+        None => stored.index_policy.clone(),
+    };
+    let monthly_cap = monthly_cap.or(stored.monthly_cap);
+    let month_used = if stored.month_window == window {
+        stored.month_used.max(0)
+    } else {
+        0
+    };
     let limit = AppLimit {
         app_id: app.id.clone(),
         client_rpm,
@@ -174,10 +213,21 @@ pub async fn set(
     db::set_app_limit(&state.pool, &limit)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    let edge = crate::models::ProjectEdge {
+        app_id: app.id.clone(),
+        index_policy,
+        monthly_cap,
+        month_used,
+        month_window: window,
+        updated_at: crate::models::now_iso(),
+    };
+    db::set_project_edge(&state.pool, &edge)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "edge push after limits change");
     }
-    Ok(limits_view(&state.config, &limit))
+    Ok(limits_view(&state.config, &limit, &edge))
 }
 
 #[cfg(test)]
@@ -253,20 +303,30 @@ mod tests {
         let app = seed_app(&state, "gated").await;
         // No role is a refusal, never a default.
         assert!(matches!(
-            set(&state, &app.id, None, None, None, None, None).await,
+            set(&state, &app.id, None, None, None, None, None, None, None).await,
             Err(ApiError::Forbidden(_))
         ));
         // A viewer or pusher writes nothing here.
         for role in [Some("view"), Some("push")] {
             assert!(matches!(
-                set(&state, &app.id, None, None, None, None, role).await,
+                set(&state, &app.id, None, None, None, None, None, None, role).await,
                 Err(ApiError::Forbidden(_))
             ));
         }
         // An admin passes, and the stored values round-trip through get.
-        let view = set(&state, &app.id, Some(100), Some(200), None, None, ADMIN)
-            .await
-            .expect("admin sets");
+        let view = set(
+            &state,
+            &app.id,
+            Some(100),
+            Some(200),
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("admin sets");
         assert_eq!(view.client_rpm, Some(100));
         assert_eq!(view.app_rpm, Some(200));
         assert_eq!(view.sleep_after_s, None);
@@ -330,21 +390,41 @@ mod tests {
     async fn sleep_override_round_trips_through_set() {
         let (state, _guard) = test_state(Tenancy::Single).await;
         let app = seed_app(&state, "sleepy").await;
-        let view = set(&state, &app.id, None, None, None, Some(3600), ADMIN)
-            .await
-            .expect("admin sets sleep");
+        let view = set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            Some(3600),
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("admin sets sleep");
         assert_eq!(view.sleep_after_s, Some(3600));
         let reread = get(&state, &app.id).await.expect("get");
         assert_eq!(reread.sleep_after_s, Some(3600));
         // Clearing returns the row to all-defaults (deleted).
-        let cleared = set(&state, &app.id, None, None, None, None, ADMIN)
+        let cleared = set(&state, &app.id, None, None, None, None, None, None, ADMIN)
             .await
             .expect("admin clears");
         assert_eq!(cleared.sleep_after_s, None);
         assert!(
-            set(&state, &app.id, None, None, None, Some(30), ADMIN)
-                .await
-                .is_err(),
+            set(
+                &state,
+                &app.id,
+                None,
+                None,
+                None,
+                Some(30),
+                None,
+                None,
+                ADMIN
+            )
+            .await
+            .is_err(),
             "set refuses below-floor sleep"
         );
     }

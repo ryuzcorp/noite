@@ -176,6 +176,8 @@ pub struct SettingsLimits {
     pub app_rpm: Option<i64>,
     pub memory_mb: Option<i64>,
     pub sleep_after_s: Option<i64>,
+    pub monthly_cap: Option<i64>,
+    pub index_policy: String,
 }
 
 /// Project settings as v2 serves them: safe identity fields plus the
@@ -206,6 +208,19 @@ pub struct PatchSettingsBody {
     pub memory_mb: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt")]
     pub sleep_after_s: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub monthly_cap: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt_string")]
+    pub index_policy: Option<Option<String>>,
+}
+
+/// `Option<Option<String>>` for PATCH string fields: JSON `null` resets,
+/// absent leaves.
+fn opt_opt_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Option<String>>::deserialize(deserializer).map(|opt| Some(opt.flatten()))
 }
 
 /// `Option<Option<i64>>` that tells JSON `null` (reset) apart from absent
@@ -251,6 +266,10 @@ pub struct PutLimitsBody {
     pub memory_mb: Option<i64>,
     #[serde(default)]
     pub sleep_after_s: Option<i64>,
+    #[serde(default)]
+    pub monthly_cap: Option<i64>,
+    #[serde(default)]
+    pub index_policy: Option<String>,
 }
 
 /// Query shape of the metrics/log/error reads: the optional preview
@@ -333,6 +352,10 @@ pub fn router() -> Router<AppState> {
             "/v2/projects/{project_id}/limits",
             get(get_limits_handler).put(put_limits_handler),
         )
+        .route(
+            "/v2/projects/{project_id}/state",
+            get(get_state_handler).put(put_state_handler),
+        )
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
@@ -361,7 +384,9 @@ pub fn router() -> Router<AppState> {
         verify_domain_handler,
         remove_domain_handler,
         get_limits_handler,
-        put_limits_handler
+        put_limits_handler,
+        get_state_handler,
+        put_state_handler
     ),
     components(schemas(
         DeploymentPage,
@@ -375,8 +400,10 @@ pub fn router() -> Router<AppState> {
         PatchSettingsBody,
         TriageErrorBody,
         AddDomainBody,
+        PutLimitsBody,
         VerifyDomainBody,
-        PutLimitsBody
+        ProjectStateView,
+        PutStateBody
     ))
 )]
 pub(super) struct OpsApi;
@@ -1218,6 +1245,8 @@ fn settings_limits(view: &service::limits::LimitsView) -> SettingsLimits {
         app_rpm: view.app_rpm,
         memory_mb: view.memory_mb,
         sleep_after_s: view.sleep_after_s,
+        monthly_cap: view.monthly_cap,
+        index_policy: view.index_policy.clone(),
     }
 }
 
@@ -1315,6 +1344,10 @@ async fn apply_limits_patch(
         body.app_rpm.unwrap_or(current.app_rpm),
         body.memory_mb.unwrap_or(current.memory_mb),
         body.sleep_after_s.unwrap_or(current.sleep_after_s),
+        body.monthly_cap.unwrap_or(current.monthly_cap),
+        body.index_policy
+            .clone()
+            .unwrap_or(Some(current.index_policy.clone())),
         Some("admin"),
     )
     .await?;
@@ -1497,6 +1530,8 @@ pub async fn put_limits_v2(
         body.app_rpm,
         body.memory_mb,
         body.sleep_after_s,
+        body.monthly_cap,
+        body.index_policy,
         Some("admin"),
     )
     .await;
@@ -1887,10 +1922,120 @@ async fn put_limits_handler(
             app_rpm: body.app_rpm,
             memory_mb: body.memory_mb,
             sleep_after_s: body.sleep_after_s,
+            monthly_cap: body.monthly_cap,
+            index_policy: body.index_policy,
         },
     )
     .await
     .map(Json)
+}
+
+/// A project's edge state as `/v2` serves it.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectStateView {
+    /// Project id.
+    pub project_id: String,
+    /// `active | sleeping | held | suspended | expired`.
+    pub state: String,
+    /// Last state write (ISO-8601 UTC).
+    pub updated_at: String,
+    /// Grant label that wrote the state; empty on read.
+    pub updated_by: String,
+}
+
+/// `PUT .../state` body: the state to enforce from the next edge push.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PutStateBody {
+    pub state: String,
+}
+
+/// MCP/HTTP shared read: the project's edge state (`active` by default).
+pub async fn get_state_v2(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<ProjectStateView, ApiError> {
+    require_project_read(access, project)?;
+    let view = service::edge_state::get(state, project.trim()).await?;
+    Ok(ProjectStateView {
+        project_id: view.project_id,
+        state: view.state,
+        updated_at: view.updated_at,
+        updated_by: view.updated_by,
+    })
+}
+
+/// MCP/HTTP shared mutation: set the project's edge state. The table push
+/// rebuilds immediately, so enforcement lags one push, never one tick.
+/// Interim gate: `instance:admin`. The NoiteIdentity slice owns the
+/// `instance:state` scope and re-gates this route to it when it lands;
+/// until then only instance admins set state (fail closed).
+pub async fn put_state_v2(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: PutStateBody,
+) -> Result<ProjectStateView, ApiError> {
+    let project = require_mutation(
+        &state.pool,
+        access,
+        "state.update",
+        Scope::InstanceAdmin,
+        project,
+    )
+    .await?;
+    let outcome = service::edge_state::set(
+        state,
+        &project,
+        body.state.trim(),
+        Some("admin"),
+        &access.principal_id,
+    )
+    .await;
+    audit_result(&state.pool, access, "state.update", &project, outcome)
+        .await
+        .map(|view| ProjectStateView {
+            project_id: view.project_id,
+            state: view.state,
+            updated_at: view.updated_at,
+            updated_by: view.updated_by,
+        })
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/state",
+    params(("project_id" = String, Path, description = "Project id")),
+    responses((status = 200, description = "Project edge state", body = ProjectStateView)),
+    security(("grant" = []))
+)]
+async fn get_state_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+) -> Result<Json<ProjectStateView>, ApiError> {
+    get_state_v2(&state, &access, &project_id).await.map(Json)
+}
+
+#[utoipa::path(
+    put,
+    path = "/v2/projects/{project_id}/state",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = PutStateBody,
+    responses((status = 200, description = "Updated edge state", body = ProjectStateView)),
+    security(("grant" = []))
+)]
+async fn put_state_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<PutStateBody>,
+) -> Result<Json<ProjectStateView>, ApiError> {
+    put_state_v2(&state, &access, &project_id, body)
+        .await
+        .map(Json)
 }
 
 #[cfg(test)]
@@ -2890,5 +3035,75 @@ mod tests {
             passthrough.to_string(),
             "name must match [A-Za-z_][A-Za-z0-9]*"
         );
+        #[tokio::test]
+        async fn project_state_round_trips_through_the_router() {
+            use crate::authority::Resource;
+            use axum::body::Body;
+            use axum::http::{header, Request, StatusCode};
+            use tower::ServiceExt;
+            let harness = Harness::new().await;
+            let pool = &harness.state.pool;
+            let app = harness.seed_app("edgestate").await;
+            let (reader_bearer, _) = grant_token(
+                pool,
+                &[Scope::ProjectRead],
+                Resource::Project {
+                    project_id: app.id.clone(),
+                },
+            )
+            .await;
+            let (admin_bearer, _) =
+                grant_token(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+            let put = |bearer: &str, state: &str| {
+                Request::put(format!("/v2/projects/{}/state", app.id))
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({"state": state}).to_string()))
+                    .unwrap()
+            };
+            // A project reader cannot set state: fail-before proof that the
+            // route is gated (403, and the row stays absent).
+            let response = harness
+                .router
+                .clone()
+                .oneshot(put(&reader_bearer, "held"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                crate::db::get_project_state(pool, &app.id).await.unwrap(),
+                "active"
+            );
+            // An unknown state is refused before any write (400, no row).
+            let response = harness
+                .router
+                .clone()
+                .oneshot(put(&admin_bearer, "quarantined"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                crate::db::get_project_state(pool, &app.id).await.unwrap(),
+                "active"
+            );
+            // An instance admin holds the project; the readback names it.
+            let response = harness
+                .router
+                .clone()
+                .oneshot(put(&admin_bearer, "held"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["state"], "held");
+            assert_eq!(
+                crate::db::get_project_state(pool, &app.id).await.unwrap(),
+                "held"
+            );
+            harness.finish().await;
+        }
     }
 }

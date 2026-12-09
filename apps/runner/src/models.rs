@@ -802,6 +802,31 @@ pub struct AppLimit {
     pub sleep_after_s: Option<i64>,
 }
 
+/// A project's edge state (stack spec §4.5): one row per project whose
+/// behavior differs from `active`. Absent means `active`. Only the `state`
+/// writer (`service::edge_state`) writes this table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectStateRow {
+    pub app_id: String,
+    pub state: String,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+/// A project's edge policy (stack spec §4.5): indexing plus the caps the
+/// limits API sets. Absent means all defaults (`index`, no monthly cap).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEdge {
+    pub app_id: String,
+    pub index_policy: String,
+    pub monthly_cap: Option<i64>,
+    pub month_used: i64,
+    pub month_window: String,
+    pub updated_at: String,
+}
+
 /// One hourly counter row served to the dashboard (`metrics.app_hour`). The
 /// percentiles are the edges' own (p50/p95 over that hour's served requests,
 /// from the log-scale histogram) and the memory is the fleet cgroup's peak and

@@ -1883,8 +1883,12 @@ impl Config {
                 "NOITE_COOKIE_PREFIX={cookie_prefix:?} must start with `__Host-` (e.g. `__Host-n.`)"
             ));
         }
-        let cf_api_token = env::var("NOITE_CF_API_TOKEN").ok().filter(|v| !v.trim().is_empty());
-        let cf_zone_id = env::var("NOITE_CF_ZONE_ID").ok().filter(|v| !v.trim().is_empty());
+        let cf_api_token = env::var("NOITE_CF_API_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let cf_zone_id = env::var("NOITE_CF_ZONE_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         if cf_api_token.is_some() != cf_zone_id.is_some() {
             env_problems.push(
                 "NOITE_CF_API_TOKEN and NOITE_CF_ZONE_ID must be set together (cache purge needs both)".into(),

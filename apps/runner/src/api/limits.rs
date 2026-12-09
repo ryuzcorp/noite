@@ -23,6 +23,10 @@ pub struct SetLimitsBody {
     #[serde(default)]
     sleep_after_s: Option<i64>,
     #[serde(default)]
+    monthly_cap: Option<i64>,
+    #[serde(default)]
+    index_policy: Option<String>,
+    #[serde(default)]
     role: Option<String>,
 }
 
@@ -45,6 +49,8 @@ pub async fn set_limits(
         body.app_rpm,
         body.memory_mb,
         body.sleep_after_s,
+        body.monthly_cap,
+        body.index_policy,
         body.role.as_deref(),
     )
     .await

@@ -1273,7 +1273,20 @@
               "null"
             ]
           },
+          "indexPolicy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "memoryMb": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monthlyCap": {
             "format": "int64",
             "type": [
               "integer",
@@ -1561,6 +1574,34 @@
         ],
         "type": "object"
       },
+      "ProjectStateView": {
+        "description": "A project's edge state as `/v2` serves it.",
+        "properties": {
+          "projectId": {
+            "description": "Project id.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`active | sleeping | held | suspended | expired`.",
+            "type": "string"
+          },
+          "updatedAt": {
+            "description": "Last state write (ISO-8601 UTC).",
+            "type": "string"
+          },
+          "updatedBy": {
+            "description": "Grant label that wrote the state; empty on read.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "state",
+          "updatedAt",
+          "updatedBy"
+        ],
+        "type": "object"
+      },
       "ProjectSyncStatus": {
         "description": "`GET /v2/projects/{id}/sync-status`: the GitHub observe loop's own\nread surface — when the tip was last observed through the API, how far\nbehind the mirror is while deliveries wait, the blocking error when\nthe loop is parked, and the production target's committed pointers.",
         "properties": {
@@ -1644,7 +1685,20 @@
               "null"
             ]
           },
+          "indexPolicy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "memoryMb": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monthlyCap": {
             "format": "int64",
             "type": [
               "integer",
@@ -1659,6 +1713,18 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "PutStateBody": {
+        "description": "`PUT .../state` body: the state to enforce from the next edge push.",
+        "properties": {
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
         "type": "object"
       },
       "QueueRunBody": {
@@ -2378,7 +2444,17 @@
               "null"
             ]
           },
+          "indexPolicy": {
+            "type": "string"
+          },
           "memoryMb": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monthlyCap": {
             "format": "int64",
             "type": [
               "integer",
@@ -2393,6 +2469,9 @@
             ]
           }
         },
+        "required": [
+          "indexPolicy"
+        ],
         "type": "object"
       },
       "SideEffectCall": {
@@ -7687,6 +7766,82 @@
               }
             },
             "description": "Updated project settings"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/state": {
+      "get": {
+        "operationId": "get_state_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectStateView"
+                }
+              }
+            },
+            "description": "Project edge state"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "put": {
+        "operationId": "put_state_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutStateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectStateView"
+                }
+              }
+            },
+            "description": "Updated edge state"
           }
         },
         "security": [

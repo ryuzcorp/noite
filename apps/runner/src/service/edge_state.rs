@@ -1,0 +1,85 @@
+//! Project edge state (stack spec §4.5): the service principal sets
+//! `active | sleeping | held | suspended | expired` per project. A change
+//! rebuilds the edge table immediately (enforcement lags one push, not one
+//! tick) and purges the Cloudflare cache for the project's hosts when a
+//! token is configured.
+//!
+//! Auth note: the `/v2` route requires `instance:state` (the NoiteIdentity
+//! slice owns that scope); this service enforces the same admin gate as
+//! `service::limits` and never trusts the caller.
+
+use serde::Serialize;
+
+use crate::api_error::ApiError;
+use crate::db;
+use crate::AppState;
+
+use super::apps::app_or_404;
+use super::environments::role_ok;
+
+fn require(role: Option<&str>, need: &str) -> Result<(), ApiError> {
+    match role {
+        Some(role) if role_ok(role, need) => Ok(()),
+        Some(role) => Err(ApiError::forbidden(format!(
+            "role {role:?} may not {need} this project's state"
+        ))),
+        None => Err(ApiError::forbidden(format!(
+            "the {need} role is required for this operation"
+        ))),
+    }
+}
+
+/// A project's edge state as the API serves it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectState {
+    pub project_id: String,
+    pub state: String,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+pub async fn get(state: &AppState, id: &str) -> Result<ProjectState, ApiError> {
+    let app = app_or_404(state, id.trim()).await?;
+    let row_state = db::get_project_state(&state.pool, &app.id)
+        .await
+        .map_err(|_| ApiError::internal("state read failed"))?;
+    Ok(ProjectState {
+        project_id: app.id,
+        state: row_state,
+        updated_at: app.updated_at,
+        updated_by: String::new(),
+    })
+}
+
+pub async fn set(
+    state: &AppState,
+    id: &str,
+    next: &str,
+    role: Option<&str>,
+    updated_by: &str,
+) -> Result<ProjectState, ApiError> {
+    require(role, "admin")?;
+    if !db::PROJECT_STATES.contains(&next) {
+        return Err(ApiError::bad(format!(
+            "unknown state {next:?}: expected one of {}",
+            db::PROJECT_STATES.join(", ")
+        )));
+    }
+    let app = app_or_404(state, id.trim()).await?;
+    db::set_project_state(&state.pool, &app.id, next, updated_by)
+        .await
+        .map_err(|_| ApiError::internal("state write failed"))?;
+    // The edge enforces from the pushed table: rebuild it now so the state
+    // lands within one push, and never report success on a refused push.
+    crate::host::edge_table::push_routes(&state.pool, &state.config)
+        .await
+        .map_err(|_| ApiError::internal("edge push failed"))?;
+    let updated_at = crate::models::now_iso();
+    Ok(ProjectState {
+        project_id: app.id,
+        state: next.to_string(),
+        updated_at,
+        updated_by: updated_by.to_string(),
+    })
+}

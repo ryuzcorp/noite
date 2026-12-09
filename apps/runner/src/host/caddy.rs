@@ -544,36 +544,36 @@ fn static_caddyfile(cfg: &Config) -> String {
     // publicly. The co-located product reaches tenants through the loopback
     // listener below.
     if !cfg.external_ingress {
-    if local {
-        // Plain HTTP only; no :443 listener at all.
-        lines.extend(serving_site(":80", false, None, cfg, false));
-    } else if edge_tls {
-        // Behind a terminating proxy: plaintext :80 plus TLS on :443.
-        lines.extend(serving_site(":80", false, None, cfg, false));
-        lines.push(String::new());
-        lines.extend(serving_site(":443", true, None, cfg, false));
-    } else {
-        // Direct TLS: :80 redirects (ACME challenges are answered by
-        // Caddy itself before the handler chain), :443 serves.
-        // Caddy's own automatic redirect is a 308; match it. The
-        // redirect drops an explicit port only when it is the default.
-        let target = if cfg.https_port == 443 {
-            "https://{host}{uri}".to_string()
+        if local {
+            // Plain HTTP only; no :443 listener at all.
+            lines.extend(serving_site(":80", false, None, cfg, false));
+        } else if edge_tls {
+            // Behind a terminating proxy: plaintext :80 plus TLS on :443.
+            lines.extend(serving_site(":80", false, None, cfg, false));
+            lines.push(String::new());
+            lines.extend(serving_site(":443", true, None, cfg, false));
         } else {
-            format!("https://{{host}}:{}{{uri}}", cfg.https_port)
-        };
-        lines.push(":80 {".into());
-        lines.extend(access_log_block(cfg));
-        lines.push(format!("\t{TRACE_LOG_APPEND}"));
-        for line in TRACE_MAP {
-            lines.push(format!("\t{line}"));
+            // Direct TLS: :80 redirects (ACME challenges are answered by
+            // Caddy itself before the handler chain), :443 serves.
+            // Caddy's own automatic redirect is a 308; match it. The
+            // redirect drops an explicit port only when it is the default.
+            let target = if cfg.https_port == 443 {
+                "https://{host}{uri}".to_string()
+            } else {
+                format!("https://{{host}}:{}{{uri}}", cfg.https_port)
+            };
+            lines.push(":80 {".into());
+            lines.extend(access_log_block(cfg));
+            lines.push(format!("\t{TRACE_LOG_APPEND}"));
+            for line in TRACE_MAP {
+                lines.push(format!("\t{line}"));
+            }
+            lines.push(format!("\t{SERVER_HEADER}"));
+            lines.push(format!("\tredir {target} 308"));
+            lines.push("}".into());
+            lines.push(String::new());
+            lines.extend(serving_site(":443", true, None, cfg, false));
         }
-        lines.push(format!("\t{SERVER_HEADER}"));
-        lines.push(format!("\tredir {target} 308"));
-        lines.push("}".into());
-        lines.push(String::new());
-        lines.extend(serving_site(":443", true, None, cfg, false));
-    }
     }
     // Loopback-only edge for the Cloudflare Tunnel (and any loopback-bound
     // sidecar such as `tailscale serve`): plain HTTP — the tunnel or tailnet

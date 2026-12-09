@@ -23,6 +23,9 @@ use crate::models::{App, AppDomain, AppLimit};
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 /// One host's edge behavior (mirrors `edge.Route` in edge/table.go).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,24 @@ pub struct EdgeRoute {
     pub asleep: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gated: bool,
+    /// Project edge state (stack spec §4.5): `active` serves, `sleeping`
+    /// wakes, the rest answer branded pages from the edge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    /// `true` marks the route unindexable (mirrors `edge.Route.NoIndex`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noindex: bool,
+    /// Monthly request cap with the runner-reported baseline and window
+    /// (`edge.Route.MonthlyCap/MonthUsed/MonthWindow`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub monthly_cap: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub month_used: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub month_window: String,
+    /// Cookie isolation on this shared-domain route (never on custom).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolate: bool,
 }
 
 /// A suffix rule (mirrors `edge.Wildcard`).
@@ -74,6 +95,12 @@ pub struct EdgeTable {
     pub generation: u64,
     pub exact: HashMap<String, EdgeRoute>,
     pub wildcards: Vec<EdgeWildcard>,
+    /// Reserved path prefix the edge answers itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state_prefix: String,
+    /// Cookie isolation prefix (`__Host-`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cookie_prefix: String,
 }
 
 /// Per-client zone rate, collapsed when the edge cannot tell clients apart
@@ -108,6 +135,10 @@ struct AppRoutes<'a> {
     cfg: &'a Config,
     app: &'a App,
     limits: &'a [AppLimit],
+    /// `app_id -> edge state` (`project_state`; absent = `active`).
+    states: &'a std::collections::HashMap<String, String>,
+    /// `app_id -> edge policy` (`project_edge`; absent = defaults).
+    policies: &'a std::collections::HashMap<String, crate::models::ProjectEdge>,
 }
 
 /// The per-visitor zone name of a platform host. Platform zones live under
@@ -133,6 +164,33 @@ fn fleet_route(
     gated: bool,
 ) -> EdgeRoute {
     let (client_rpm, app_rpm) = app_zones(ctx.cfg, ctx.app, ctx.limits);
+    let state = ctx
+        .states
+        .get(&ctx.app.id)
+        .cloned()
+        .unwrap_or_else(|| "active".to_string());
+    let policy = ctx.policies.get(&ctx.app.id);
+    let window = crate::db::current_month_window();
+    let (monthly_cap, month_used, month_window) = match policy {
+        Some(p) => {
+            let cap = p.monthly_cap.map(|v| v.max(0) as u64).unwrap_or(0);
+            if cap > 0 {
+                let used = if p.month_window == window {
+                    p.month_used.max(0) as u64
+                } else {
+                    0
+                };
+                (cap, used, window)
+            } else {
+                (0, 0, String::new())
+            }
+        }
+        None => (0, 0, String::new()),
+    };
+    // Isolation is a shared-domain property: custom domains are their own
+    // sites and never rewrite cookies.
+    let isolate = ctx.cfg.cookie_isolation
+        && matches!(kind, EdgeKind::Tenant | EdgeKind::Env | EdgeKind::EnvParked);
     EdgeRoute {
         kind,
         upstream,
@@ -144,13 +202,19 @@ fn fleet_route(
             String::new()
         },
         app_rpm,
-        app_zone: if app_rpm > 0 {
+        app_zone: if app_rpm > 0 || monthly_cap > 0 {
             app_zone(&ctx.app.slug, "all")
         } else {
             String::new()
         },
-        asleep,
+        asleep: asleep || state == "sleeping",
         gated,
+        state,
+        noindex: policy.is_some_and(|p| p.index_policy == "noindex"),
+        monthly_cap,
+        month_used,
+        month_window,
+        isolate,
     }
 }
 
@@ -166,6 +230,12 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         app_zone: String::new(),
         asleep: false,
         gated: false,
+        state: String::new(),
+        noindex: false,
+        monthly_cap: 0,
+        month_used: 0,
+        month_window: String::new(),
+        isolate: false,
     }
 }
 
@@ -305,12 +375,16 @@ fn insert_env_route(
 }
 
 /// Build the route table from the same DB rows `rewrite_caddy` rendered.
-pub fn build_table(
+/// `states` maps `app_id` to its edge state (`project_state`; absent is
+/// `active`); `policies` maps `app_id` to its edge policy (`project_edge`).
+pub fn build_table_with(
     cfg: &Config,
     apps: &[App],
     domains: &[AppDomain],
     limits: &[AppLimit],
     envs: &[EnvironmentRoute],
+    states: &std::collections::HashMap<String, String>,
+    policies: &std::collections::HashMap<String, crate::models::ProjectEdge>,
 ) -> EdgeTable {
     // First-wins: `platform_routes` are inserted before any app route, so a
     // tenant slug or custom claim that spells one is dropped below instead
@@ -333,7 +407,13 @@ pub fn build_table(
             if !serves(app) {
                 continue;
             }
-            let ctx = AppRoutes { cfg, app, limits };
+            let ctx = AppRoutes {
+                cfg,
+                app,
+                limits,
+                states,
+                policies,
+            };
             insert_app_route(
                 &mut exact,
                 &platform,
@@ -363,7 +443,13 @@ pub fn build_table(
         if !serves(app) {
             continue;
         }
-        let ctx = AppRoutes { cfg, app, limits };
+        let ctx = AppRoutes {
+            cfg,
+            app,
+            limits,
+            states,
+            policies,
+        };
         insert_app_route(
             &mut exact,
             &platform,
@@ -414,7 +500,13 @@ pub fn build_table(
                         Some("/v1/edge/fallback".into()),
                     ),
                 };
-                let ctx = AppRoutes { cfg, app, limits };
+                let ctx = AppRoutes {
+                    cfg,
+                    app,
+                    limits,
+                    states,
+                    policies,
+                };
                 let route = fleet_route(&ctx, kind, up, rewrite, asleep, gated);
                 insert_env_route(
                     &mut exact,
@@ -433,7 +525,13 @@ pub fn build_table(
                     "environment-flat",
                 );
             } else {
-                let ctx = AppRoutes { cfg, app, limits };
+                let ctx = AppRoutes {
+                    cfg,
+                    app,
+                    limits,
+                    states,
+                    policies,
+                };
                 insert_env_route(
                     &mut exact,
                     &platform,
@@ -471,7 +569,30 @@ pub fn build_table(
         generation: 0,
         exact,
         wildcards,
+        state_prefix: cfg.state_path_prefix.clone(),
+        cookie_prefix: cfg.cookie_prefix.clone(),
     }
+}
+
+/// [`build_table_with`] with no edge states or policies: every project
+/// serves with defaults. Tests use this; production passes the DB rows.
+#[cfg(test)]
+pub fn build_table(
+    cfg: &Config,
+    apps: &[App],
+    domains: &[AppDomain],
+    limits: &[AppLimit],
+    envs: &[EnvironmentRoute],
+) -> EdgeTable {
+    build_table_with(
+        cfg,
+        apps,
+        domains,
+        limits,
+        envs,
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+    )
 }
 
 fn push_note(ok: bool, detail: String) {
@@ -799,6 +920,17 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
     let domains = db::list_app_domains(pool).await?;
     let limits = db::list_app_limits(pool).await?;
     let mut envs = db::list_environment_routes(pool).await?;
+    let states: std::collections::HashMap<String, String> = db::list_project_states(pool)
+        .await?
+        .into_iter()
+        .map(|row| (row.app_id, row.state))
+        .collect();
+    let policies: std::collections::HashMap<String, crate::models::ProjectEdge> =
+        db::list_project_edges(pool)
+            .await?
+            .into_iter()
+            .map(|row| (row.app_id.clone(), row))
+            .collect();
     // A deploy holding its target for a static→worker migration keeps the
     // target out of every push — including these reconcile ticks — until it
     // releases the hold. The held target's hosts answer the edge fallback
@@ -810,7 +942,7 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
         .clone();
     apply_hold(&mut apps, &mut envs, &held);
     warn_if_blind(cfg, &limits);
-    let fresh = build_table(cfg, &apps, &domains, &limits, &envs);
+    let fresh = build_table_with(cfg, &apps, &domains, &limits, &envs, &states, &policies);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<EdgeTable>(&raw).ok());
@@ -837,7 +969,12 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
         return Ok(Pushed::Accepted);
     }
     record_full_push(cfg);
-    Ok(push_live(cfg, &table).await)
+    let pushed = push_live(cfg, &table).await;
+    // The edge counted while the push flew: persist this tick's buckets for
+    // the usage feed and refresh the monthly baseline. Best-effort — the
+    // edge keeps counting and the next tick retries.
+    super::edge_counts::pull_edge_counts(pool, cfg).await;
+    Ok(pushed)
 }
 
 /// Warns once when per-client zones collapse (mirrors the old boot warning

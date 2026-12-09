@@ -4,8 +4,8 @@ use sqlx::SqlitePool;
 
 use crate::config::is_local_domain;
 use crate::models::{
-    new_id, now_iso, App, AppDomain, AppLimit, AppStatus, DesiredState, DomainStatus, StatusWrite,
-    WriteGuard,
+    new_id, now_iso, App, AppDomain, AppLimit, AppStatus, DesiredState, DomainStatus, ProjectEdge,
+    ProjectStateRow, StatusWrite, WriteGuard,
 };
 
 use super::APP_COLS;
@@ -225,6 +225,138 @@ pub async fn set_app_limit(pool: &SqlitePool, limit: &AppLimit) -> sqlx::Result<
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Every project's edge state (stack spec §4.5): only rows that differ
+/// from `active` are stored.
+pub async fn list_project_states(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectStateRow>> {
+    sqlx::query_as::<_, ProjectStateRow>(
+        "SELECT app_id, state, updated_at, updated_by FROM project_state",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// One project's edge state; `active` when it never set one.
+pub async fn get_project_state(pool: &SqlitePool, app_id: &str) -> sqlx::Result<String> {
+    let row: Option<(String,)> = sqlx::query_as("SELECT state FROM project_state WHERE app_id = ?")
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|(s,)| s).unwrap_or_else(|| "active".to_string()))
+}
+
+/// The valid edge states (stack spec §4.5): `active` serves, `sleeping`
+/// parks through the wake hop, the rest answer branded pages from the
+/// edge and never reach the fleet.
+pub const PROJECT_STATES: &[&str] = &["active", "sleeping", "held", "suspended", "expired"];
+
+/// Set a project's edge state. `active` drops the row: back to serving.
+pub async fn set_project_state(
+    pool: &SqlitePool,
+    app_id: &str,
+    state: &str,
+    updated_by: &str,
+) -> sqlx::Result<()> {
+    if state == "active" {
+        sqlx::query("DELETE FROM project_state WHERE app_id = ?")
+            .bind(app_id)
+            .execute(pool)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO project_state (app_id, state, updated_at, updated_by) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(app_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+    )
+    .bind(app_id)
+    .bind(state)
+    .bind(now_iso())
+    .bind(updated_by)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Every project's edge policy (the table writer reads these once per
+/// reconcile, next to the rate limits).
+pub async fn list_project_edges(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectEdge>> {
+    sqlx::query_as::<_, ProjectEdge>(
+        "SELECT app_id, index_policy, monthly_cap, month_used, month_window, updated_at FROM project_edge",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// One project's edge policy; defaults when it never set any.
+pub async fn get_project_edge(pool: &SqlitePool, app_id: &str) -> sqlx::Result<ProjectEdge> {
+    let row = sqlx::query_as::<_, ProjectEdge>(
+        "SELECT app_id, index_policy, monthly_cap, month_used, month_window, updated_at FROM project_edge WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or_else(|| ProjectEdge {
+        app_id: app_id.to_string(),
+        index_policy: "index".to_string(),
+        monthly_cap: None,
+        month_used: 0,
+        month_window: String::new(),
+        updated_at: now_iso(),
+    }))
+}
+
+/// Replace a project's edge policy. All-default drops the row. A stale
+/// `month_window` resets its count: the new window starts at zero.
+pub async fn set_project_edge(pool: &SqlitePool, edge: &ProjectEdge) -> sqlx::Result<()> {
+    if edge.index_policy == "index" && edge.monthly_cap.is_none() {
+        sqlx::query("DELETE FROM project_edge WHERE app_id = ?")
+            .bind(&edge.app_id)
+            .execute(pool)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO project_edge (app_id, index_policy, monthly_cap, month_used, month_window, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(app_id) DO UPDATE SET index_policy = excluded.index_policy, \
+         monthly_cap = excluded.monthly_cap, month_used = excluded.month_used, month_window = excluded.month_window, updated_at = excluded.updated_at",
+    )
+    .bind(&edge.app_id)
+    .bind(&edge.index_policy)
+    .bind(edge.monthly_cap)
+    .bind(edge.month_used)
+    .bind(&edge.month_window)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Persist the edge's exact per-minute counts for the usage feed (stack
+/// spec §4.7): at-most-once rows keyed by `(app_id, minute_ts)`, so a
+/// retried pull never double-counts.
+pub async fn record_edge_minutes(
+    pool: &SqlitePool,
+    app_id: &str,
+    minutes: &[(String, i64)],
+) -> sqlx::Result<()> {
+    for (minute_ts, requests) in minutes {
+        sqlx::query(
+            "INSERT INTO edge_minute (app_id, minute_ts, requests) VALUES (?, ?, ?) \
+             ON CONFLICT(app_id, minute_ts) DO UPDATE SET requests = excluded.requests",
+        )
+        .bind(app_id)
+        .bind(minute_ts)
+        .bind(requests)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The running month window (`YYYY-MM`) the table writer bills caps to.
+pub fn current_month_window() -> String {
+    chrono::Utc::now().format("%Y-%m").to_string()
 }
 
 pub async fn add_domain(
