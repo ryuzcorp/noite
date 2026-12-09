@@ -164,6 +164,24 @@ impl Scope {
         "instance:audit",
     ];
 
+    /// Whether this is an `instance:*` scope. The whole family (including
+    /// `instance:admin`) lives on instance-scoped grants only: a
+    /// project/target grant carrying one authorizes nothing (see
+    /// [`Access::allows`]), and `create_grant` refuses to mint such rows.
+    pub fn is_instance(&self) -> bool {
+        matches!(
+            self,
+            Self::InstanceAdmin
+                | Self::InstanceProjects
+                | Self::InstanceLimits
+                | Self::InstanceState
+                | Self::InstanceDomains
+                | Self::InstanceUsage
+                | Self::InstanceGrants
+                | Self::InstanceAudit
+        )
+    }
+
     /// The closed set a `service` principal's instance grant may carry
     /// (stack spec §4.3): project lifecycle, quotas, state, ingress,
     /// metering, grant minting, and audit reads. Never `instance:admin`,
@@ -255,11 +273,14 @@ pub struct Access {
 impl Access {
     /// The one authorization policy. Exact-scope match plus resource
     /// containment, with a single wildcard: `instance:admin` on an
-    /// instance-scoped grant allows everything. A project grant requires
-    /// its own `project_id`, for any target inside it. A target grant
-    /// never widens: it requires both its own `project_id` and its own
-    /// `target_id` — a missing `project_id` does not skip the project
-    /// boundary.
+    /// instance-scoped grant allows everything. An `instance:*` scope on a
+    /// project/target grant authorizes nothing — the service plane is a
+    /// separate privilege from project membership, so a project grant that
+    /// somehow carries `instance:projects` still cannot manage projects.
+    /// A project grant requires its own `project_id`, for any target
+    /// inside it. A target grant never widens: it requires both its own
+    /// `project_id` and its own `target_id` — a missing `project_id` does
+    /// not skip the project boundary.
     pub fn allows(&self, scope: Scope, project_id: Option<&str>, target_id: Option<&str>) -> bool {
         if self.scopes.contains(&Scope::InstanceAdmin)
             && matches!(self.resource, Resource::Instance)
@@ -267,6 +288,9 @@ impl Access {
             return true;
         }
         if !self.scopes.contains(&scope) {
+            return false;
+        }
+        if scope.is_instance() && !matches!(self.resource, Resource::Instance) {
             return false;
         }
         match &self.resource {
@@ -630,20 +654,19 @@ mod tests {
         assert!(access.allows(Scope::ProjectDataWrite, Some("any"), Some("any")));
         assert!(access.allows(Scope::InstanceAdmin, None, None));
 
-        // `instance:admin` held on a project-scoped grant stays inside it.
-        let narrow = seed_grant(
-            &pool,
-            "p1",
-            &[Scope::InstanceAdmin],
-            &project("proj-a"),
-            None,
-            false,
-        )
-        .await;
-        let access = authenticate(&pool, &narrow)
-            .await
-            .expect("db")
-            .expect("grant");
+        // `instance:admin` on a project-scoped grant authorizes nothing — not
+        // even its own project. Such rows are unmintable (see
+        // `check_scopes_fit_resource`), so the `Access` is hand-built: the
+        // policy refuses the pairing however it arose.
+        let access = Access {
+            grant_id: "narrow".to_string(),
+            principal_id: "p1".to_string(),
+            scopes: vec![Scope::InstanceAdmin],
+            resource: project("proj-a"),
+            expires_at: None,
+        };
+        assert!(!access.allows(Scope::InstanceAdmin, Some("proj-a"), None));
+        assert!(!access.allows(Scope::ProjectRead, Some("proj-a"), None));
         assert!(!access.allows(Scope::ProjectRead, Some("proj-b"), None));
     }
 

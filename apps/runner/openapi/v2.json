@@ -3713,6 +3713,9 @@
               }
             },
             "description": "The minted grant (bearer shown once)"
+          },
+          "429": {
+            "description": "Per-principal mint budget spent; retry after `Retry-After`"
           }
         },
         "security": [

@@ -470,19 +470,31 @@ fn json_error(error: ApiError) -> Response {
         )
             .into_response();
     }
+    // A coded conflict carries its own machine word: render it like the
+    // transport edge does, never the generic word.
+    if let ApiError::ConflictCode { code, message } = error {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "code": code, "message": message })),
+        )
+            .into_response();
+    }
     let status = match &error {
         ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
         ApiError::NotFound(_) => StatusCode::NOT_FOUND,
         ApiError::Conflict(_) => StatusCode::CONFLICT,
+        ApiError::ConflictCode { .. } => StatusCode::CONFLICT,
         ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         ApiError::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
     };
     let code = match status {
         StatusCode::BAD_REQUEST => "invalid_request",
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::CONFLICT => "conflict",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
         _ => "runner_error",
     };
     let message = match error {
@@ -2621,28 +2633,31 @@ mod tests {
             .await,
             Err(ApiError::Forbidden(_))
         ));
-        // A project grant carrying instance:admin manages its own project
-        // only: the sibling project still reads 403 (plus a denied row).
-        let scoped_admin = grant_access(
-            pool,
-            &[Scope::InstanceAdmin],
-            Resource::Project {
+        // A project grant carrying instance:admin manages nothing — not even
+        // its own project. Such rows are unmintable, so the `Access` is
+        // hand-built: the policy refuses the pairing however it arose.
+        let scoped_admin = Access {
+            grant_id: "scoped-admin".to_string(),
+            principal_id: "scoped-admin".to_string(),
+            scopes: vec![Scope::InstanceAdmin],
+            resource: Resource::Project {
                 project_id: app.id.clone(),
             },
-        )
-        .await;
-        let limits = put_limits_v2(
-            &harness.state,
-            &scoped_admin,
-            &app.id,
-            PutLimitsBody {
-                client_rpm: Some(100),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("scoped admin sets limits");
-        assert_eq!(limits.client_rpm, Some(100));
+            expires_at: None,
+        };
+        assert!(matches!(
+            put_limits_v2(
+                &harness.state,
+                &scoped_admin,
+                &app.id,
+                PutLimitsBody {
+                    client_rpm: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
         assert!(matches!(
             put_limits_v2(
                 &harness.state,

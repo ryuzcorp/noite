@@ -13,7 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
-use crate::authority::{self, Access, Scope};
+use crate::authority::{self, Access, Resource, Scope};
 use crate::AppState;
 
 /// Default page size for `GET /v2/audit`.
@@ -103,7 +103,9 @@ pub async fn read_audit(
     access: &Access,
     query: AuditQuery,
 ) -> Result<AuditPage, ApiError> {
-    if !access.allows(Scope::InstanceAudit, None, None) {
+    if !matches!(access.resource, Resource::Instance)
+        || !access.allows(Scope::InstanceAudit, None, None)
+    {
         audit_read(&state.pool, access, query.project.as_deref(), "denied").await;
         return Err(ApiError::forbidden(
             "reading the audit trail requires the instance:audit scope",

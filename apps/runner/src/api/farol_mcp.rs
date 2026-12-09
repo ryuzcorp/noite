@@ -248,7 +248,9 @@ fn call_error(error: ApiError) -> Value {
         ApiError::Forbidden(_) => "Grant does not allow this operation",
         ApiError::NotFound(_) => "Resource not found",
         ApiError::Conflict(_) => "Operation conflicts with current state",
+        ApiError::ConflictCode { .. } => "Operation conflicts with current state",
         ApiError::Busy { .. } => "Runner is busy; retry shortly",
+        ApiError::RateLimited { .. } => "Too many requests; slow down and retry",
         ApiError::Internal(_) => "Runner could not read the resource",
     };
     json!({ "isError": true, "content": [{"type": "text", "text": message}] })

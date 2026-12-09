@@ -1200,6 +1200,15 @@ async fn mutate_in(
                     }
                 }
             }
+            // `instance:*` scopes live on instance grants only (for every
+            // principal kind, not just `service`): a project/target grant
+            // carrying one would authorize nothing through `allows`, so
+            // refuse it here instead of storing a dead privilege.
+            if g.resource != Resource::Instance && g.scopes.iter().any(Scope::is_instance) {
+                bail!(
+                    "instance:* scopes require --instance; project/target grants never carry them"
+                );
+            }
             let (meta, bearer) = create_grant(
                 &mut **conn,
                 &NewGrant {
@@ -1967,6 +1976,63 @@ mod tests {
         ]))
         .expect("parse");
         assert!(exec_op(&pool, &wide, "t", None, None).await.is_err());
+    }
+
+    /// `instance:*` scopes need `--instance`, for every principal kind: a
+    /// project/target grant carrying one would authorize nothing, so the
+    /// admin channel refuses to store the dead privilege.
+    #[tokio::test]
+    async fn instance_scopes_need_an_instance_grant() {
+        let (pool, _guard) = pool().await;
+        let (created, _) = exec_op(
+            &pool,
+            &parse_op(&args(&["principal", "create", "--kind", "operator"])).expect("parse"),
+            "t",
+            None,
+            None,
+        )
+        .await
+        .expect("principal create");
+        let principal_id = created
+            .get("principal_id")
+            .and_then(|v| v.as_str())
+            .expect("principal id");
+        for extra in [
+            vec!["--project", "proj-a"],
+            vec!["--project", "proj-a", "--target", "t-1"],
+        ] {
+            let mut words = vec![
+                "grant",
+                "create",
+                "--principal",
+                principal_id,
+                "--scope",
+                "instance:projects",
+            ];
+            words.extend(extra);
+            let op = parse_op(&args(&words)).expect("parse");
+            let err = exec_op(&pool, &op, "t", None, None)
+                .await
+                .expect_err("instance scope on a scoped grant");
+            assert!(
+                err.to_string().contains("instance:*"),
+                "refusal names the invariant, got: {err:#}"
+            );
+        }
+        // The same scope on an instance grant mints fine.
+        let op = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "instance:projects",
+            "--instance",
+        ]))
+        .expect("parse");
+        exec_op(&pool, &op, "t", None, None)
+            .await
+            .expect("instance grant");
     }
 
     #[tokio::test]

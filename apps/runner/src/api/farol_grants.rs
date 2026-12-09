@@ -9,8 +9,12 @@
 //! `mcp:commit`). The bearer is shown once, at mint; the mint is audited,
 //! and every later use is audited by the mutation paths themselves.
 //!
-//! Scope is verified before the project lookup, so a caller that cannot
-//! mint learns nothing about whether the project exists.
+//! The caller's minting privilege is checked before the project lookup, so
+//! a caller that cannot mint learns nothing about whether the project
+//! exists; per-scope grantability is checked after, against the existing
+//! row (a typo'd project id reads as not-found, not forbidden).
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use axum::{extract::State, routing::post, Extension, Json, Router};
 use serde::{Deserialize, Serialize};
@@ -19,12 +23,20 @@ use crate::api_error::ApiError;
 use crate::authority::{self, Access, NewGrant, Resource, Scope};
 use crate::AppState;
 
+use super::farol_ingest::KeyRateLimiter;
+
 /// Hard ceiling: 15 minutes (stack spec §4.3).
 pub const MAX_GRANT_TTL_SECS: i64 = 900;
 /// TTL when the caller names none.
 pub const DEFAULT_GRANT_TTL_SECS: i64 = 900;
 /// Max mint label length, in bytes.
 pub const MAX_GRANT_LABEL_LEN: usize = 64;
+/// Per-principal mint budget: minting creates credentials, so one principal
+/// may not mint without bound. Same backstop shape as the OAuth token
+/// endpoint (`TOKEN_LIMITER`): 60 mints a minute per principal, 429 with
+/// `Retry-After` past it.
+static GRANT_MINT_LIMITER: LazyLock<KeyRateLimiter> =
+    LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
 
 /// `POST /v2/grants` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -106,8 +118,9 @@ fn grantable(access: &Access, scope: Scope, project: &str) -> bool {
     if access.allows(scope, Some(project), None) {
         return true;
     }
-    let minter = access.allows(Scope::InstanceGrants, None, None)
-        || access.allows(Scope::InstanceAdmin, None, None);
+    let minter = matches!(access.resource, Resource::Instance)
+        && (access.allows(Scope::InstanceGrants, None, None)
+            || access.allows(Scope::InstanceAdmin, None, None));
     minter && Scope::MINTABLE_PROJECT_SCOPES.contains(&scope)
 }
 
@@ -118,7 +131,18 @@ pub async fn mint_grant(
     access: &Access,
     body: MintGrantBody,
 ) -> Result<MintedGrant, ApiError> {
-    if !access.allows(Scope::InstanceGrants, None, None) {
+    // Per-principal budget first: a spent principal learns nothing new past
+    // this point, valid request or not.
+    if let Err(retry_after) = GRANT_MINT_LIMITER.decision(
+        &format!("grant-mint:{}", access.principal_id),
+        Instant::now(),
+    ) {
+        audit_mint(&state.pool, access, None, &[], "denied").await;
+        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
+    }
+    if !matches!(access.resource, Resource::Instance)
+        || !access.allows(Scope::InstanceGrants, None, None)
+    {
         audit_mint(&state.pool, access, None, &[], "denied").await;
         return Err(ApiError::forbidden(
             "minting grants requires the instance:grants scope",
@@ -253,6 +277,7 @@ pub async fn mint_grant(
     request_body = MintGrantBody,
     responses(
         (status = 201, description = "The minted grant (bearer shown once)", body = MintedGrant),
+        (status = 429, description = "Per-principal mint budget spent; retry after `Retry-After`"),
     ),
     security(("grant" = []))
 )]
@@ -708,6 +733,90 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        harness.finish().await;
+    }
+
+    /// The mint budget over HTTP: one principal mints 60 grants in a
+    /// minute, and the 61st is a 429 with `Retry-After` — same backstop
+    /// shape as the OAuth token endpoint.
+    #[tokio::test]
+    async fn grant_mint_is_rate_limited_per_principal_over_http() {
+        use tower::ServiceExt as _;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("mint-limit").await;
+        let service = service_bearer(pool, Scope::SERVICE_INSTANCE_SCOPES).await;
+        let mut limited = 0;
+        for i in 0..65 {
+            let res = harness
+                .router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v2/grants")
+                        .header("authorization", format!("Bearer {service}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "projectId": app.id,
+                                "scopes": ["project:read"],
+                                "label": format!("mcp:loop-{i}"),
+                            })
+                            .to_string(),
+                        ))
+                        .expect("request"),
+                )
+                .await
+                .expect("router call");
+            if res.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+                assert!(
+                    res.headers().contains_key(axum::http::header::RETRY_AFTER),
+                    "429 carries Retry-After"
+                );
+                limited += 1;
+            } else {
+                assert_eq!(res.status(), axum::http::StatusCode::CREATED);
+            }
+        }
+        assert!(limited >= 1, "the 61st mint in a minute is refused");
+        harness.finish().await;
+    }
+
+    /// Writers refuse the dead pairing: `create_grant` (and every other
+    /// grant creation path through it) rejects `instance:*` scopes on a
+    /// project resource instead of storing a privilege that authorizes
+    /// nothing.
+    #[tokio::test]
+    async fn create_grant_refuses_instance_scopes_on_project_resources() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "operator", "test")
+            .await
+            .expect("seed principal");
+        for resource in [
+            Resource::Project {
+                project_id: "proj-a".to_string(),
+            },
+            Resource::Target {
+                project_id: "proj-a".to_string(),
+                target_id: "t-1".to_string(),
+            },
+        ] {
+            let denied = grants::create_grant(
+                pool,
+                &NewGrant {
+                    principal_id: principal.clone(),
+                    label: "test".into(),
+                    scopes: vec![Scope::InstanceProjects],
+                    resource,
+                    expires_at: None,
+                },
+            )
+            .await;
+            assert!(denied.is_err(), "instance scope on a scoped resource");
+        }
         harness.finish().await;
     }
 }

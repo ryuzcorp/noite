@@ -19,6 +19,12 @@ pub enum ApiError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A 409 with a machine-stable `code` the client matches on, rendered
+    /// as `{code, message}` JSON (which the transport edge passes through
+    /// untouched, unlike plain-text bodies). For conflicts the client must
+    /// tell apart — a reused idempotency key vs a taken slug.
+    #[error("{message}")]
+    ConflictCode { code: String, message: String },
     #[error("{0}")]
     Internal(String),
     /// The runner is healthy but momentarily out of transfer or mutation
@@ -26,6 +32,15 @@ pub enum ApiError {
     /// JSON.
     #[error("{message}")]
     Busy { code: String, message: String },
+    /// Over a per-principal budget for this endpoint: slow down and retry
+    /// after `Retry-After`. Renders `{code, message}` JSON like [`Self::Busy`]
+    /// with the caller's wait attached.
+    #[error("{message}")]
+    RateLimited {
+        code: String,
+        message: String,
+        retry_after_secs: u64,
+    },
 }
 
 impl ApiError {
@@ -43,6 +58,14 @@ impl ApiError {
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::Conflict(msg.into())
     }
+    /// A 409 the client tells apart by `code` (e.g.
+    /// `idempotency_key_mismatch` vs a taken slug).
+    pub fn conflict_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::ConflictCode {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
     }
@@ -51,6 +74,15 @@ impl ApiError {
         Self::Busy {
             code: code.into(),
             message: message.into(),
+        }
+    }
+    /// Refuse with 429: the caller spent its per-principal budget for this
+    /// endpoint. The code word is stable for clients to match on.
+    pub fn rate_limited(retry_after_secs: u64) -> Self {
+        Self::RateLimited {
+            code: "rate_limited".to_string(),
+            message: "too many requests; slow down and retry".to_string(),
+            retry_after_secs,
         }
     }
     pub fn from_anyhow(e: anyhow::Error) -> Self {
@@ -65,13 +97,39 @@ impl IntoResponse for ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::ConflictCode { .. } => StatusCode::CONFLICT,
             Self::Busy { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        if let Self::ConflictCode { code, message } = &self {
+            return (
+                status,
+                axum::Json(serde_json::json!({ "code": code, "message": message })),
+            )
+                .into_response();
+        }
         if let Self::Busy { code, message } = &self {
             return (
                 status,
                 [(axum::http::header::RETRY_AFTER, "5")],
+                axum::Json(serde_json::json!({ "code": code, "message": message })),
+            )
+                .into_response();
+        }
+        if let Self::RateLimited {
+            code,
+            message,
+            retry_after_secs,
+        } = &self
+        {
+            return (
+                status,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_str(&(*retry_after_secs).max(1).to_string())
+                        .unwrap_or(axum::http::HeaderValue::from_static("60")),
+                )],
                 axum::Json(serde_json::json!({ "code": code, "message": message })),
             )
                 .into_response();

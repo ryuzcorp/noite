@@ -304,12 +304,16 @@ CREATE TABLE IF NOT EXISTS project_label (
 CREATE INDEX IF NOT EXISTS idx_project_label_key ON project_label(key, value);
 
 -- Project-create idempotency receipts: one row per key naming the project
--- the first request created. A retry with the same key returns that project
--- instead of creating a second one; keys are instance-wide because create
--- is an instance-level operation.
+-- the first request created, plus who asked and what they asked for. A
+-- retry with the same key, principal, and body returns that project
+-- instead of creating a second one; the same key with another principal or
+-- body is a 409. Keys are instance-wide because create is an
+-- instance-level operation.
 CREATE TABLE IF NOT EXISTS project_create_idempotency (
   idem_key TEXT PRIMARY KEY NOT NULL,
   project_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 

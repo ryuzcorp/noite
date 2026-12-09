@@ -122,6 +122,22 @@ fn meta_from_row(row: GrantRow, kind: GrantKind) -> Option<GrantMeta> {
     })
 }
 
+/// Refuse an `instance:*` scope on a non-instance resource. The typed
+/// [`Resource`] cannot express this pairing as unrepresentable (a row may
+/// predate the invariant), so every writer checks it: a project/target
+/// grant carrying `instance:projects` would otherwise authorize nothing
+/// through [`Access::allows`], but storing it at all invites confusion and
+/// a future regression. Shared by [`create_grant`] and
+/// [`create_entitlement`].
+fn check_scopes_fit_resource(scopes: &[Scope], resource: &Resource) -> Result<(), sqlx::Error> {
+    if !matches!(resource, Resource::Instance) && scopes.iter().any(Scope::is_instance) {
+        return Err(sqlx::Error::Protocol(
+            "instance:* scopes require an instance resource".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Mint a grant: one atomic INSERT. Returns the row meta plus the bearer —
 /// the only moment the bearer exists outside the caller's hands. Takes any
 /// executor so callers can mint inside their own `BEGIN IMMEDIATE`
@@ -133,6 +149,7 @@ pub async fn create_grant<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    check_scopes_fit_resource(&grant.scopes, &grant.resource)?;
     let bearer = mint_bearer();
     let digest = bearer_digest(&bearer);
     let id = new_id();
@@ -342,6 +359,7 @@ pub async fn create_entitlement<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    check_scopes_fit_resource(&entitlement.scopes, &entitlement.resource)?;
     let id = new_id();
     let now = now_iso();
     let (resource_type, project_id, target_id) = entitlement.resource.parts();

@@ -529,12 +529,19 @@ async fn audit_service_step(
     }
 }
 
-/// Scope gate for the service-plane mutations: `instance:projects` only.
-/// A project-scoped grant never manages projects, not even its own — the
-/// service plane is a separate privilege from project membership. Returns
-/// the trimmed project id the mutation acts on.
+/// Scope gate for the service-plane mutations: `instance:projects` on an
+/// instance-scoped grant. Both halves are required: the resource check pins
+/// the service plane to instance grants (a project-scoped grant never
+/// manages projects, not even its own — the service plane is a separate
+/// privilege from project membership), and the scope check names the exact
+/// operation. Returns the trimmed project id the mutation acts on.
 fn require_service_manage(access: &Access, project: &str) -> Result<String, ApiError> {
     let project = project.trim();
+    if !matches!(access.resource, Resource::Instance) {
+        return Err(ApiError::forbidden(
+            "managing projects requires the instance:projects scope",
+        ));
+    }
     if access.allows(Scope::InstanceProjects, Some(project), None) {
         Ok(project.to_string())
     } else {
@@ -544,39 +551,96 @@ fn require_service_manage(access: &Access, project: &str) -> Result<String, ApiE
     }
 }
 
-/// Load the project a create receipt names, or `None` when the receipt is
-/// missing or names a deleted project (a stale receipt is removed, so the
-/// key becomes usable again).
-async fn receipt_project(
+/// Canonical hash of a create body: normalized slug and name plus the
+/// labels in key order (`BTreeMap` iterates sorted), field-separated so
+/// `("ab", "c")` and `("a", "bc")` never collide. Two requests hash equal
+/// exactly when they would create the same project.
+fn create_body_hash(slug: &str, name: &str, labels: &BTreeMap<String, String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(slug.as_bytes());
+    hasher.update([0]);
+    hasher.update(name.as_bytes());
+    hasher.update([0]);
+    for (key, value) in labels {
+        hasher.update(key.as_bytes());
+        hasher.update([0]);
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// What one stored receipt means for this call.
+enum ReceiptOutcome {
+    /// No receipt, or a stale one naming a deleted project (removed, so
+    /// the key becomes usable again): the caller proceeds as a fresh
+    /// create.
+    Absent,
+    /// Same key, same principal, same body: return the first call's
+    /// project, uncreated.
+    Replay(Project),
+    /// Same key, different principal or different body: the caller must
+    /// pick a fresh key. Carries the first call's project id for the
+    /// audit trail.
+    Mismatch(String),
+}
+
+/// Load the receipt one idempotency key names and classify it for this
+/// call: stale receipts are removed (`None` → `Absent`), live ones replay
+/// only for the same principal asking for the same body.
+async fn resolve_receipt(
     pool: &sqlx::SqlitePool,
+    access: &Access,
     idem_key: &str,
-) -> Result<Option<Project>, ApiError> {
-    let project_id: Option<String> =
-        sqlx::query_scalar("SELECT project_id FROM project_create_idempotency WHERE idem_key = ?")
-            .bind(idem_key)
-            .fetch_optional(pool)
-            .await
-            .map_err(internal)?;
-    let Some(project_id) = project_id else {
-        return Ok(None);
+    body_hash: &str,
+) -> Result<ReceiptOutcome, ApiError> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, principal_id, body_hash FROM project_create_idempotency \
+         WHERE idem_key = ?",
+    )
+    .bind(idem_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    let Some((project_id, principal_id, stored_hash)) = row else {
+        return Ok(ReceiptOutcome::Absent);
     };
     match project_lookup(pool, &project_id).await {
-        Ok(row) => {
-            let labels = project_labels::list_labels(pool, &row.id)
-                .await
-                .map_err(internal)?;
-            Ok(Some(project_from_row(&row, labels)))
-        }
         Err(ApiError::NotFound(_)) => {
             sqlx::query("DELETE FROM project_create_idempotency WHERE idem_key = ?")
                 .bind(idem_key)
                 .execute(pool)
                 .await
                 .map_err(internal)?;
-            Ok(None)
+            Ok(ReceiptOutcome::Absent)
         }
         Err(e) => Err(e),
+        Ok(row) => {
+            if principal_id != access.principal_id || stored_hash != body_hash {
+                return Ok(ReceiptOutcome::Mismatch(row.id.clone()));
+            }
+            let labels = project_labels::list_labels(pool, &row.id)
+                .await
+                .map_err(internal)?;
+            Ok(ReceiptOutcome::Replay(project_from_row(&row, labels)))
+        }
     }
+}
+
+/// The stable refusal when one idempotency key carries two different
+/// requests: `code` is what clients match on (it survives the transport
+/// edge's error mapping as JSON; the message is human context).
+fn idempotency_mismatch() -> ApiError {
+    ApiError::conflict_code(
+        "idempotency_key_mismatch",
+        "idempotency key was already used for a different request",
+    )
 }
 
 /// MCP/HTTP shared mutation: create a project with slug, name, and labels.
@@ -587,7 +651,9 @@ pub async fn create_project(
     access: &Access,
     body: CreateProjectBody,
 ) -> Result<(Project, bool), ApiError> {
-    if !access.allows(Scope::InstanceProjects, None, None) {
+    if !matches!(access.resource, Resource::Instance)
+        || !access.allows(Scope::InstanceProjects, None, None)
+    {
         audit_service_step(&state.pool, access, "project.create", None, "denied").await;
         return Err(ApiError::forbidden(
             "managing projects requires the instance:projects scope",
@@ -610,34 +676,54 @@ pub async fn create_project(
         audit_service_step(&state.pool, access, "project.create", None, "denied").await;
         return Err(ApiError::bad(format!("invalid labels: {detail}")));
     }
+    // The body hash binds the key to one request: the same key + principal +
+    // body replays, any variation is a 409.
+    let body_hash = create_body_hash(&slug, &name, &body.labels);
     // A retry returns the first call's project before touching anything.
-    if let Some(project) = receipt_project(&state.pool, &idem_key).await? {
-        audit_service_step(
-            &state.pool,
-            access,
-            "project.create",
-            Some(&project.id),
-            "ok",
-        )
-        .await;
-        return Ok((project, false));
+    match resolve_receipt(&state.pool, access, &idem_key, &body_hash).await? {
+        ReceiptOutcome::Replay(project) => {
+            let id = project.id.clone();
+            audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
+            return Ok((project, false));
+        }
+        ReceiptOutcome::Mismatch(first_id) => {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.create",
+                Some(&first_id),
+                "denied",
+            )
+            .await;
+            return Err(idempotency_mismatch());
+        }
+        ReceiptOutcome::Absent => {}
     }
     let app = match crate::service::apps::create(state, &name, &slug, None, None).await {
         Ok(app) => app,
         Err(ApiError::Conflict(_)) => {
             // A concurrent create with the same key may have won while this
             // call created nothing: converge to the winner instead of a
-            // bare conflict.
-            if let Some(project) = receipt_project(&state.pool, &idem_key).await? {
-                audit_service_step(
-                    &state.pool,
-                    access,
-                    "project.create",
-                    Some(&project.id),
-                    "ok",
-                )
-                .await;
-                return Ok((project, false));
+            // bare conflict — unless the key belongs to another request.
+            match resolve_receipt(&state.pool, access, &idem_key, &body_hash).await? {
+                ReceiptOutcome::Replay(project) => {
+                    let id = project.id.clone();
+                    audit_service_step(&state.pool, access, "project.create", Some(&id), "ok")
+                        .await;
+                    return Ok((project, false));
+                }
+                ReceiptOutcome::Mismatch(first_id) => {
+                    audit_service_step(
+                        &state.pool,
+                        access,
+                        "project.create",
+                        Some(&first_id),
+                        "denied",
+                    )
+                    .await;
+                    return Err(idempotency_mismatch());
+                }
+                ReceiptOutcome::Absent => {}
             }
             audit_service_step(&state.pool, access, "project.create", None, "failed").await;
             return Err(ApiError::conflict("slug already taken"));
@@ -666,26 +752,40 @@ pub async fn create_project(
     // no receipt (the retry then reports the taken slug). A concurrent
     // winner converges below.
     let recorded = sqlx::query(
-        "INSERT INTO project_create_idempotency (idem_key, project_id, created_at) \
-         VALUES (?, ?, ?)",
+        "INSERT INTO project_create_idempotency (idem_key, project_id, principal_id, body_hash, \
+         created_at) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(&idem_key)
     .bind(&app.id)
+    .bind(&access.principal_id)
+    .bind(&body_hash)
     .bind(crate::models::now_iso())
     .execute(&state.pool)
     .await;
     if recorded.is_err() {
-        if let Some(project) = receipt_project(&state.pool, &idem_key).await? {
-            let _ = crate::service::apps::delete(state, &app.id).await;
-            audit_service_step(
-                &state.pool,
-                access,
-                "project.create",
-                Some(&project.id),
-                "ok",
-            )
-            .await;
-            return Ok((project, false));
+        // Someone else recorded this key first: converge to the winner
+        // (deleting the duplicate this call created), or refuse when the
+        // key belongs to another request.
+        match resolve_receipt(&state.pool, access, &idem_key, &body_hash).await? {
+            ReceiptOutcome::Replay(project) => {
+                let _ = crate::service::apps::delete(state, &app.id).await;
+                let id = project.id.clone();
+                audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
+                return Ok((project, false));
+            }
+            ReceiptOutcome::Mismatch(first_id) => {
+                let _ = crate::service::apps::delete(state, &app.id).await;
+                audit_service_step(
+                    &state.pool,
+                    access,
+                    "project.create",
+                    Some(&first_id),
+                    "denied",
+                )
+                .await;
+                return Err(idempotency_mismatch());
+            }
+            ReceiptOutcome::Absent => {}
         }
     }
     let row = project_lookup(&state.pool, &app.id).await?;
@@ -3373,6 +3473,169 @@ mod tests {
             "GET",
             &format!("/v2/projects/{}", seed.id),
             Some(&service),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        harness.finish().await;
+    }
+
+    /// The probe: a project-scoped grant carrying `instance:projects` on
+    /// its own project still manages nothing. The row is written with raw
+    /// SQL (every checked writer refuses the pairing); the router must
+    /// answer 403 for labels, create, and delete alike.
+    #[tokio::test]
+    async fn project_grant_carrying_instance_projects_manages_nothing_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let seed = seed_app(pool, "rogue-scope", 30201).await;
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "operator", "rogue")
+            .await
+            .expect("seed rogue principal");
+        let bearer = authority::mint_bearer();
+        sqlx::query(
+            "INSERT INTO grant (id, principal_id, label, token_digest, scopes, resource_type, \
+             project_id, target_id, expires_at, revoked_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+        )
+        .bind(new_id())
+        .bind(&principal)
+        .bind("rogue")
+        .bind(authority::bearer_digest(&bearer))
+        .bind(r#"["instance:projects"]"#)
+        .bind("project")
+        .bind(&seed.id)
+        .bind(crate::models::now_iso())
+        .execute(pool)
+        .await
+        .expect("rogue grant row");
+        // Its own project labels: refused.
+        let (status, _) = http(
+            &harness,
+            "PATCH",
+            &format!("/v2/projects/{}/labels", seed.id),
+            Some(&bearer),
+            Some(serde_json::json!({"set": {"a": "b"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Creating: refused.
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/projects",
+            Some(&bearer),
+            Some(serde_json::json!({
+                "slug": "rogue-new", "name": "Rogue",
+                "labels": {}, "idempotencyKey": "rogue-1",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Deleting its own project: refused.
+        let (status, _) = http(
+            &harness,
+            "DELETE",
+            &format!("/v2/projects/{}", seed.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        harness.finish().await;
+    }
+
+    /// Idempotency binds the key to one principal and one body: the same
+    /// triple replays (200, same project), another principal or another
+    /// body on the same key is a 409 carrying `idempotency_key_mismatch`.
+    #[tokio::test]
+    async fn project_create_idempotency_binds_principal_and_body_over_http() {
+        use tower::ServiceExt as _;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let first = service_bearer(pool).await;
+        let second = service_bearer(pool).await;
+        let create = |slug: &str, name: &str| {
+            serde_json::json!({
+                "slug": slug, "name": name,
+                "labels": {"outer.owner": "user-1"},
+                "idempotencyKey": "bound-key-1",
+            })
+        };
+        // Raw-body POST: the 409 contract carries its code word in the
+        // body, and the shared helper only keeps parsed JSON.
+        async fn post_raw(
+            h: &Harness,
+            bearer: &str,
+            body: serde_json::Value,
+        ) -> (StatusCode, String) {
+            let res = h
+                .router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v2/projects")
+                        .header("authorization", format!("Bearer {bearer}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("router call");
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+        let (status, created) = post_raw(&harness, &first, create("idem-a", "Idem A")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = serde_json::from_str::<serde_json::Value>(&created)
+            .expect("project json")
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("project id")
+            .to_string();
+        // Same key, same principal, same body: replay, same project.
+        let (status, body) = post_raw(&harness, &first, create("idem-a", "Idem A")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body)
+                .expect("project json")
+                .get("id")
+                .and_then(|v| v.as_str()),
+            Some(id.as_str())
+        );
+        // Same key, same principal, different body: 409 with the code word.
+        let (status, body) = post_raw(&harness, &first, create("idem-a", "Idem Renamed")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body)
+                .expect("conflict json")
+                .get("code")
+                .and_then(|v| v.as_str()),
+            Some("idempotency_key_mismatch"),
+            "mismatch body carries the code word, got: {body}"
+        );
+        // Same key and body, different principal: 409 with the code word.
+        let (status, body) = post_raw(&harness, &second, create("idem-a", "Idem A")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body)
+                .expect("conflict json")
+                .get("code")
+                .and_then(|v| v.as_str()),
+            Some("idempotency_key_mismatch"),
+            "principal mismatch carries the code word, got: {body}"
+        );
+        // The first call's project is untouched by the refused reuses.
+        let (status, _) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}"),
+            Some(&first),
             None,
         )
         .await;
