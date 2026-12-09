@@ -28,6 +28,9 @@ pub struct TreeEntry {
     pub sha: String,
     /// Blob mode: `100644`, `100755` or `120000` (symlink).
     pub mode: String,
+    /// Line count, only when the caller asked (`?lines=true`): `null`
+    /// otherwise, for binary blobs, and above the [`MAX_BLOB`] text cap.
+    pub lines: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -150,8 +153,15 @@ pub async fn checkout_worktree(
 }
 
 /// Full recursive listing (git's own tree order — server-sorted, so the UI
-/// can use preparePresortedFileTreeInput).
-pub async fn list_tree(bare: &std::path::Path, rev: &str) -> anyhow::Result<TreeResponse> {
+/// can use preparePresortedFileTreeInput). With `with_lines`, small text
+/// blobs also report their line count: at most one `cat-file` per file
+/// inside the [`MAX_BLOB`] text cap (binary and oversized blobs read
+/// `null`), so the default listing stays a single `ls-tree`.
+pub async fn list_tree(
+    bare: &std::path::Path,
+    rev: &str,
+    with_lines: bool,
+) -> anyhow::Result<TreeResponse> {
     let out = forge::git_out(bare, &["ls-tree", "-r", "-z", "-l", rev]).await?;
     let mut files = Vec::new();
     let mut truncated = false;
@@ -169,11 +179,17 @@ pub async fn list_tree(bare: &std::path::Path, rev: &str) -> anyhow::Result<Tree
         if ty != "blob" {
             continue;
         }
+        let lines = if with_lines {
+            blob_lines(bare, &sha, size).await
+        } else {
+            None
+        };
         files.push(TreeEntry {
             path,
             size,
             sha,
             mode,
+            lines,
         });
     }
     Ok(TreeResponse {
@@ -181,6 +197,25 @@ pub async fn list_tree(bare: &std::path::Path, rev: &str) -> anyhow::Result<Tree
         files,
         truncated,
     })
+}
+
+/// Line count for one blob: `None` for anything over the text cap (counting
+/// would read what `read_blob` refuses to serve), for binary content (NUL,
+/// the same probe `read_blob` uses), and when the object will not decode.
+/// `run_cmd` decodes lossy, so undecodable bytes surface as replacement
+/// characters rather than an error; an empty blob counts 0.
+async fn blob_lines(bare: &std::path::Path, sha: &str, size: u64) -> Option<u64> {
+    if size > MAX_BLOB as u64 {
+        return None;
+    }
+    // By the resolved object id — never from a caller-supplied path.
+    let text = forge::git_out(bare, &["cat-file", "blob", sha])
+        .await
+        .ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    Some(text.lines().count() as u64)
 }
 
 fn parse_tree_record(rec: &str) -> Option<(String, String, u64, String, String)> {

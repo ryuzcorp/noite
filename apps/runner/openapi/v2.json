@@ -1255,6 +1255,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "body": {
+            "description": "The commit message after the subject line (`\"\"` for subject-only\nmessages). The v2 reads need it without a second round-trip; the v1\nsurfaces gain the same additive key.",
+            "type": "string"
+          },
           "committedAt": {
             "format": "int64",
             "type": "integer"
@@ -1283,7 +1287,8 @@
           "authoredAt",
           "committerName",
           "committedAt",
-          "subject"
+          "subject",
+          "body"
         ],
         "type": "object"
       },
@@ -3990,6 +3995,15 @@
       },
       "TreeEntry": {
         "properties": {
+          "lines": {
+            "description": "Line count, only when the caller asked (`?lines=true`): `null`\notherwise, for binary blobs, and above the [`MAX_BLOB`] text cap.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "mode": {
             "description": "Blob mode: `100644`, `100755` or `120000` (symlink).",
             "type": "string"
@@ -9761,6 +9775,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Also report each blob's line count (`null` for binary files and\nanything over the 256 KiB text cap). Off by default, so the listing\nstays a single `ls-tree`.",
+            "in": "query",
+            "name": "lines",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

@@ -316,6 +316,12 @@ pub struct TreeQuery {
     #[serde(default)]
     #[param(required = false)]
     pub prefix: Option<String>,
+    /// Also report each blob's line count (`null` for binary files and
+    /// anything over the 256 KiB text cap). Off by default, so the listing
+    /// stays a single `ls-tree`.
+    #[serde(default)]
+    #[param(required = false)]
+    pub lines: bool,
 }
 
 /// `GET /v2/projects/{project_id}/history` query.
@@ -1280,7 +1286,7 @@ pub async fn read_tree(
     let (app, bare) = app_repo(state, project).await?;
     let _ = app;
     let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
-    let mut tree = source::list_tree(&bare, &sha)
+    let mut tree = source::list_tree(&bare, &sha, query.lines)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(prefix) = query
@@ -3396,6 +3402,121 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+        h.finish().await;
+    }
+    /// History summaries and the detail view carry the commit body (the
+    /// message after the subject line); subject-only messages read "".
+    #[tokio::test]
+    async fn history_and_detail_carry_body() {
+        let h = Harness::new().await;
+        let app = h.seed_app("body-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut put = commit_put("src/a.ts", "export const a = 1;\n");
+        put["message"] = json!("add src/a.ts\n\nwhy this exists");
+        let (status, c1) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(put)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = c1["sha"].as_str().expect("sha").to_string();
+        let (status, log) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/history?ref=main", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entry = log["commits"]
+            .as_array()
+            .expect("commits")
+            .iter()
+            .find(|c| c["sha"] == s1)
+            .expect("commit in history");
+        assert_eq!(entry["subject"], "add src/a.ts");
+        assert_eq!(entry["body"], "why this exists");
+        let seeded = log["commits"]
+            .as_array()
+            .expect("commits")
+            .iter()
+            .find(|c| c["subject"] == "init")
+            .expect("seed commit in history");
+        assert_eq!(seeded["body"], "");
+        let (status, detail) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/commits/{s1}", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["body"], "why this exists");
+        assert_eq!(detail["commit"]["body"], "why this exists");
+        h.finish().await;
+    }
+
+    /// Tree line counts are opt-in (`?lines=true`): absent without the flag,
+    /// counted for small text blobs, null for binary.
+    #[tokio::test]
+    async fn tree_lines_are_opt_in() {
+        use base64::Engine as _;
+        let h = Harness::new().await;
+        let app = h.seed_app("lines-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (status, _) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(json!({
+                "message": "add text and binary",
+                "author": {"name": "Agent", "email": "agent@example.com"},
+                "puts": [
+                    {"path": "src/two.ts", "content": "one\ntwo\n"},
+                    {"path": "bin.dat", "contentBase64": base64::engine::general_purpose::STANDARD.encode("a\0b")},
+                ],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let plain = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=main", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(plain.0, StatusCode::OK);
+        let text_entry = plain.1["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .find(|f| f["path"] == "src/two.ts")
+            .expect("text file listed");
+        assert!(text_entry.get("lines").is_some(), "lines key present");
+        assert!(text_entry["lines"].is_null(), "lines null without the flag");
+        let counted = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=main&lines=true", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(counted.0, StatusCode::OK);
+        let files = counted.1["files"].as_array().expect("files").clone();
+        let text_entry = files
+            .iter()
+            .find(|f| f["path"] == "src/two.ts")
+            .expect("text file listed");
+        assert_eq!(text_entry["lines"], 2);
+        let bin_entry = files
+            .iter()
+            .find(|f| f["path"] == "bin.dat")
+            .expect("binary listed");
+        assert!(bin_entry["lines"].is_null(), "binary lines are null");
         h.finish().await;
     }
 }

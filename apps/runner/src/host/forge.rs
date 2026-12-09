@@ -49,6 +49,10 @@ pub struct GitCommitSummary {
     pub committer_name: String,
     pub committed_at: i64,
     pub subject: String,
+    /// The commit message after the subject line (`""` for subject-only
+    /// messages). The v2 reads need it without a second round-trip; the v1
+    /// surfaces gain the same additive key.
+    pub body: String,
 }
 
 /// One branch tip, with its distance from `main`.
@@ -960,10 +964,13 @@ pub async fn commit_detail_at(bare: &Path, sha: &str) -> anyhow::Result<GitCommi
         &["show", "-s", &format!("--format={}", log_format()), sha],
     )
     .await?;
-    let commit = parse_commit(summary.trim_end_matches('\n'))
+    let mut commit = parse_commit(summary.trim_end_matches('\n'))
         .with_context(|| format!("unreadable commit {sha}"))?;
     let body = git_out(bare, &["show", "-s", "--format=%B", sha]).await?;
     let body = commit_body(&body);
+    // The summary carries the same body `parse_commit` read from `%b`, so
+    // history and detail agree without a second format to keep in sync.
+    commit.body = body.clone();
     let target = match commit.parents.first() {
         Some(parent) => DiffTarget::Pair(parent.clone(), sha.to_string()),
         None => DiffTarget::Root(sha.to_string()),
@@ -1071,12 +1078,12 @@ async fn merge_base(bare: &Path, base: &str, head: &str) -> anyhow::Result<Optio
 }
 
 fn log_format() -> String {
-    format!("%H{US}%P{US}%an{US}%ae{US}%at{US}%cn{US}%ct{US}%s")
+    format!("%H{US}%P{US}%an{US}%ae{US}%at{US}%cn{US}%ct{US}%s{US}%b")
 }
 
 fn parse_commit(record: &str) -> Option<GitCommitSummary> {
-    let fields: Vec<&str> = record.splitn(8, US).collect();
-    if fields.len() < 8 {
+    let fields: Vec<&str> = record.splitn(9, US).collect();
+    if fields.len() < 9 {
         return None;
     }
     Some(GitCommitSummary {
@@ -1088,6 +1095,7 @@ fn parse_commit(record: &str) -> Option<GitCommitSummary> {
         committer_name: fields[5].to_string(),
         committed_at: fields[6].parse().unwrap_or(0),
         subject: fields[7].to_string(),
+        body: fields[8].trim_start_matches('\n').trim_end().to_string(),
     })
 }
 
