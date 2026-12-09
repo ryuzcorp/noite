@@ -182,7 +182,9 @@ fn split_cursor(cursor: &str) -> Result<UsageCursor, ApiError> {
         return Err(bad());
     };
     // A `build_ms` resume carries `|updated_at|id`; nothing else may add
-    // segments, so a 4-segment cursor is a 400 rather than a guess.
+    // segments, so a 4-segment cursor is a 400 rather than a guess — and a
+    // position on any other kind is a 400 too, never a silently ignored
+    // extra (only `build_ms` pages mint positions via `page_cursor`).
     let pos = match (parts.next(), parts.next(), parts.next()) {
         (None, None, None) => String::new(),
         (Some(updated_at), Some(id), None) if !updated_at.is_empty() && !id.is_empty() => {
@@ -191,6 +193,9 @@ fn split_cursor(cursor: &str) -> Result<UsageCursor, ApiError> {
         _ => return Err(bad()),
     };
     if window.is_empty() || project.is_empty() || !KINDS.contains(&kind) {
+        return Err(bad());
+    }
+    if !pos.is_empty() && kind != "build_ms" {
         return Err(bad());
     }
     Ok(UsageCursor {
@@ -891,6 +896,11 @@ mod tests {
         assert!(split_cursor("w|p|bogus").is_err());
         assert!(split_cursor("w|p|requests|only-four").is_err());
         assert!(split_cursor("w|p|requests|||").is_err());
+        // A position on any other kind is a 400, never a silently accepted
+        // extra: only `build_ms` pages mint positions.
+        assert!(split_cursor("w|p|requests|2026-12-09T07:42:11Z|def").is_err());
+        assert!(split_cursor("w|p|cpu_ms|2026-12-09T07:42:11Z|def").is_err());
+        assert!(split_cursor("w|p|build_ms|2026-12-09T07:42:11Z|def").is_ok());
         assert_eq!(
             minute_of("2026-12-09T07:42:11.123Z"),
             "2026-12-09T07:42:00Z"
