@@ -86,12 +86,12 @@ async fn push_edge(state: &AppState, what: &str) {
 }
 
 /// Where a new claim starts. `single` tenancy trusts the one operator who
-/// owns the DNS, so the row is born verified; `multi` demands a TXT proof.
+/// owns the DNS, so the row is born verified; `multi` and `hosted` demand a TXT proof.
 /// This is the only place the two add paths diverge.
 fn initial_claim(tenancy: Tenancy, now: &str) -> (DomainStatus, Option<String>) {
     match tenancy {
         Tenancy::Single => (DomainStatus::Verified, Some(now.to_string())),
-        Tenancy::Multi => (DomainStatus::Pending, None),
+        Tenancy::Multi | Tenancy::Hosted => (DomainStatus::Pending, None),
     }
 }
 

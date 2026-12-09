@@ -228,11 +228,11 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
         crate::host::credentials::OPERATOR_TOKEN_ENV,
         input.operator_token.to_string(),
     );
-    // Worker egress (SPEC, Egress policy): in `multi` the fleet's Workers
-    // dial public addresses only, with the object store as the one named
+    // Worker egress (SPEC, Egress policy): in `multi` and `hosted` the fleet's
+    // Workers dial public addresses only, with the object store as the one named
     // exception. `single` keeps no egress policy, as before (its one tenant
     // is trusted).
-    if matches!(cfg.tenancy, crate::config::Tenancy::Multi) {
+    if cfg.tenancy.enforces_isolation() {
         put("CELLO_EGRESS", "public".to_string());
         if let Some(allow) = egress_allow(&cfg.s3_endpoint) {
             put("CELLO_EGRESS_ALLOW", allow);

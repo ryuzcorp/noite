@@ -124,6 +124,11 @@ fn url_host(raw: &str) -> Option<String> {
 pub enum Tenancy {
     Single,
     Multi,
+    /// Mutually hostile strangers (stack spec §4.4): every multi check
+    /// plus one uid per project for fleets and builds, per-project cgroup
+    /// caps, a per-project egress fence, scoped R2 credentials and
+    /// fail-closed `/ready`. Explicit opt-in only, never the default.
+    Hosted,
 }
 
 impl Tenancy {
@@ -131,7 +136,18 @@ impl Tenancy {
         match self {
             Tenancy::Single => "single",
             Tenancy::Multi => "multi",
+            Tenancy::Hosted => "hosted",
         }
+    }
+
+    /// Whether this mode enforces tenant isolation at all: multi and
+    /// hosted fail closed on missing containment, single only warns.
+    pub fn enforces_isolation(&self) -> bool {
+        !matches!(self, Tenancy::Single)
+    }
+
+    pub fn is_hosted(&self) -> bool {
+        matches!(self, Tenancy::Hosted)
     }
 }
 
@@ -143,6 +159,7 @@ fn parse_tenancy(raw: Option<&str>, base_domain: &str) -> Tenancy {
     match raw.as_deref() {
         Some("single") => Tenancy::Single,
         Some("multi") => Tenancy::Multi,
+        Some("hosted") => Tenancy::Hosted,
         _ => {
             if is_localhost_domain(base_domain) {
                 Tenancy::Single
@@ -663,14 +680,14 @@ impl VoidProxyConfig {
                     .into(),
             );
         }
-        let smtp_refusal = if tenancy == Tenancy::Multi && !self.smtp_host.is_empty() {
+        let smtp_refusal = if tenancy.enforces_isolation() && !self.smtp_host.is_empty() {
             proxy_egress_refusal(&self.smtp_host)
         } else {
             None
         };
         if let Some(reason) = smtp_refusal {
             problems.push(format!(
-                "NOITE_VOID_SMTP_HOST {:?} is unreachable from tenant fleets in multi tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable relay)",
+                "NOITE_VOID_SMTP_HOST {:?} is unreachable from tenant fleets in multi/hosted tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable relay)",
                 self.smtp_host, reason
             ));
         }
@@ -709,7 +726,7 @@ impl VoidProxyConfig {
                                 ));
                             }
                         }
-                        let endpoint_refusal = if tenancy == Tenancy::Multi {
+                        let endpoint_refusal = if tenancy.enforces_isolation() {
                             endpoint.and_then(url_host).and_then(|host| {
                                 proxy_egress_refusal(&host).map(|reason| (host, reason))
                             })
@@ -718,7 +735,7 @@ impl VoidProxyConfig {
                         };
                         if let Some((host, reason)) = endpoint_refusal {
                             problems.push(format!(
-                                "NOITE_VOID_AI_MODELS[{:?}] endpoint host {:?} is unreachable from tenant fleets in multi tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable endpoint)",
+                                "NOITE_VOID_AI_MODELS[{:?}] endpoint host {:?} is unreachable from tenant fleets in multi/hosted tenancy ({}; fleet egress rejects loopback and private destinations, so use a publicly reachable endpoint)",
                                 model, host, reason
                             ));
                         }
@@ -859,6 +876,15 @@ pub fn is_local_domain(domain: &str) -> bool {
 /// `/etc/passwd` (docker/Dockerfile) because Node's `os.userInfo()` throws
 /// for a uid with no passwd entry.
 pub const BUILD_UID_BASE: u32 = 10030;
+/// First uid of the reserved per-project range for hosted tenancy (stack
+/// spec §4.4). One uid per project covers its fleets AND its builds — the
+/// shared fleet uid plus cgroup attribution is not enough against hostile
+/// tenants. Must not overlap the build range or a system user, and is baked
+/// into the image's `/etc/passwd` like the build range (Node's
+/// `os.userInfo()` throws for a uid with no passwd entry).
+pub const APP_UID_BASE: u32 = 200_000;
+/// Projects covered by the hosted uid range (one uid per project).
+pub const APP_UID_RANGE: u32 = 1024;
 /// Apps covered by the build uid range (one uid per app).
 pub const BUILD_UID_RANGE: u32 = 1024;
 
@@ -1458,6 +1484,13 @@ pub struct Config {
     /// `base: None` = no uid drop (dev only, single-tenant).
     pub build_uid_base: Option<u32>,
     pub build_uid_range: u32,
+    /// The per-project uid range for hosted tenancy: `[base, base + range)`,
+    /// allocated one-to-one to projects (`db::alloc::ensure_app_uid`). A
+    /// hosted project's fleets AND builds share its uid, and no two projects
+    /// share one (stack spec §4.4). `base: None` disables the range; hosted
+    /// refuses to boot without it.
+    pub app_uid_base: Option<u32>,
+    pub app_uid_range: u32,
     /// Tenant fleet uid (10020). None = current user (dev only, single-tenant).
     pub fleet_uid: Option<u32>,
     pub fleet_gid: Option<u32>,
@@ -1934,6 +1967,13 @@ impl Config {
                 "a non-negative integer",
                 &mut env_problems,
             ),
+            app_uid_base: env_opt_uid("RUNNER_APP_UID_BASE", APP_UID_BASE, &mut env_problems),
+            app_uid_range: env_num(
+                "RUNNER_APP_UID_RANGE",
+                APP_UID_RANGE,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
             fleet_uid: env_opt_uid("RUNNER_FLEET_UID", 10020, &mut env_problems),
             fleet_gid: env_opt_uid("RUNNER_FLEET_GID", 10020, &mut env_problems),
             tunnel_ingress,
@@ -2055,9 +2095,9 @@ impl Config {
         // OOM-looping every fleet. In multi the default is the enforced cap,
         // so 0 there means "no containment at all" and refuses; single keeps
         // 0 as no cap.
-        if self.tenancy == Tenancy::Multi && self.fleet_memory_mb == 0 {
+        if self.tenancy.enforces_isolation() && self.fleet_memory_mb == 0 {
             problems.push(
-                "RUNNER_FLEET_MEMORY_MB must be >= 64 in multi (0 would leave every fleet uncapped)".into(),
+                "RUNNER_FLEET_MEMORY_MB must be >= 64 in multi/hosted (0 would leave every fleet uncapped)".into(),
             );
         }
         if self.fleet_memory_mb != 0 && self.fleet_memory_mb < 64 {
@@ -2068,7 +2108,7 @@ impl Config {
         // cover the default: a ceiling below the default would silently
         // lower every fleet, including untouched ones. Inert only for an
         // uncapped single install, where the ceiling binds nothing.
-        let ceiling_inert = self.tenancy != Tenancy::Multi && self.fleet_memory_mb == 0;
+        let ceiling_inert = !self.tenancy.enforces_isolation() && self.fleet_memory_mb == 0;
         if !ceiling_inert {
             if self.fleet_memory_max_mb < 64 {
                 problems.push(
@@ -2186,6 +2226,51 @@ impl Config {
                 if fleet >= base && fleet < end {
                     problems.push(format!(
                         "RUNNER_BUILD_UID_BASE range {base}..{end} covers the fleet uid {fleet}"
+                    ));
+                }
+            }
+        }
+        // Hosted tenancy is one uid per project: without the range there is
+        // nothing to allocate from, so hosted refuses at boot rather than
+        // sharing an identity. Multi and single keep the shared fleet uid.
+        if self.tenancy.is_hosted() && self.app_uid_base.is_none() {
+            problems.push(
+                "RUNNER_APP_UID_BASE=none with NOITE_TENANCY=hosted: hosted needs one uid per project; set a range"
+                    .into(),
+            );
+        }
+        if self.app_uid_range == 0 {
+            problems.push("RUNNER_APP_UID_RANGE must be >= 1".into());
+        }
+        if let Some(base) = self.app_uid_base {
+            let end = base.saturating_add(self.app_uid_range);
+            // Hostile tenants read numeric ids: stay clear of system users
+            // and of the subuid ranges container runtimes hand out below.
+            if base < 100_000 {
+                problems.push("RUNNER_APP_UID_BASE must be >= 100000 (system and container users below)".into());
+            }
+            if end > 600_000 {
+                problems.push(format!(
+                    "RUNNER_APP_UID_BASE({base}) + RUNNER_APP_UID_RANGE({}) must stay below 600000",
+                    self.app_uid_range
+                ));
+            }
+            let overlaps = |other_base: u32, other_range: u32| {
+                let other_end = other_base.saturating_add(other_range);
+                base < other_end && other_base < end
+            };
+            if let Some(build) = self.build_uid_base {
+                if overlaps(build, self.build_uid_range) {
+                    problems.push(format!(
+                        "RUNNER_APP_UID_BASE range {base}..{end} overlaps the build range {build}..{}",
+                        build.saturating_add(self.build_uid_range)
+                    ));
+                }
+            }
+            if let Some(fleet) = self.fleet_uid {
+                if fleet >= base && fleet < end {
+                    problems.push(format!(
+                        "RUNNER_APP_UID_BASE range {base}..{end} covers the fleet uid {fleet}"
                     ));
                 }
             }
@@ -2451,6 +2536,8 @@ pub(crate) fn config_for_tests() -> Config {
         otel_flush_ms: 30000,
         build_uid_base: None,
         build_uid_range: BUILD_UID_RANGE,
+        app_uid_base: None,
+        app_uid_range: APP_UID_RANGE,
         fleet_uid: None,
         fleet_gid: None,
         tunnel_ingress: false,
@@ -2593,6 +2680,26 @@ mod tests {
             Tenancy::Multi
         );
         assert_eq!(parse_tenancy(Some("single"), "noite.now"), Tenancy::Single);
+    }
+
+    #[test]
+    fn tenancy_hosted_is_explicit_opt_in() {
+        // Hosted is never the default: strangers need an explicit decision.
+        assert_eq!(parse_tenancy(None, "noite.now"), Tenancy::Multi);
+        assert_eq!(parse_tenancy(Some("hosted"), "noite.now"), Tenancy::Hosted);
+        assert_eq!(
+            parse_tenancy(Some("hosted"), "noite.localhost"),
+            Tenancy::Hosted
+        );
+        assert_eq!(
+            parse_tenancy(Some(" HOSTED "), "noite.now"),
+            Tenancy::Hosted
+        );
+        assert!(Tenancy::Hosted.enforces_isolation());
+        assert!(Tenancy::Hosted.is_hosted());
+        assert!(Tenancy::Multi.enforces_isolation());
+        assert!(!Tenancy::Multi.is_hosted());
+        assert!(!Tenancy::Single.enforces_isolation());
     }
 
     #[test]
