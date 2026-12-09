@@ -36,11 +36,12 @@
 //!   A poisoned lock fails open — the bound is an abuse backstop, not an
 //!   auth decision.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -202,20 +203,55 @@ pub(crate) fn db_unavailable() -> Response {
         None,
     )
 }
+/// The direct TCP peer as an axum extractor. `ConnectInfo` is only present
+/// when the server provides it (`into_make_service_with_connect_info` in
+/// production); router unit tests driving handlers via `oneshot` carry
+/// none, which reads as `None` — a header-only signal, never loopback.
+/// (axum 0.8 has no `Option<T>` extractor, so this one-word wrapper
+/// carries the optionality with an infallible rejection.)
+pub(crate) struct PeerIp(pub Option<SocketAddr>);
 
-pub(crate) fn client_ip(headers: &HeaderMap) -> String {
-    // Caddy overwrites `X-Noite-Client-Ip` from its own `{client_ip}` (see
-    // `host::caddy`), so a client cannot spoof this bucket key — unlike
-    // `X-Forwarded-For`, whose leftmost entry is attacker-controlled and is
-    // never read here. Direct hits (dev, tailscale) carry no header and
-    // share the `direct` bucket.
-    headers
-        .get("x-noite-client-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| crate::api::void_platform::auth::is_visitor_ip(s))
-        .map(str::to_string)
-        .unwrap_or_else(|| "direct".to_string())
+impl<S> axum::extract::FromRequestParts<S> for PeerIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(PeerIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+        ))
+    }
+}
+
+pub(crate) fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    // Caddy overwrites `X-Noite-Client-Ip` from its own `{client_ip}` — but
+    // only a loopback peer is Caddy itself (or a direct loopback hit, which
+    // carries no header). Any other peer is a client talking to the runner
+    // directly, so its own address is the only key it cannot lie about.
+    // `X-Forwarded-For` is never read here: its leftmost entry is
+    // attacker-controlled. With no peer (router unit tests driving
+    // handlers via `oneshot`), the header is the only client signal.
+    fn header_key(headers: &HeaderMap) -> String {
+        headers
+            .get("x-noite-client-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| crate::api::void_platform::auth::is_visitor_ip(s))
+            .map(str::to_string)
+            .unwrap_or_else(|| "direct".to_string())
+    }
+    match peer {
+        Some(addr) if addr.ip().to_canonical().is_loopback() => header_key(headers),
+        Some(addr) => addr.ip().to_canonical().to_string(),
+        None => header_key(headers),
+    }
 }
 
 pub(crate) async fn limited(limits: &AuthLimits, key: &str) -> Option<Response> {
@@ -612,11 +648,12 @@ async fn register_options(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
     Json(body): Json<TokenRequest>,
 ) -> Response {
     if let Some(denied) = limited(
         &limits,
-        &format!("ip:{}:register-options", client_ip(&headers)),
+        &format!("ip:{}:register-options", client_ip(&headers, peer.0)),
     )
     .await
     {
@@ -748,11 +785,12 @@ async fn register_complete(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
     Json(body): Json<RegisterCompleteRequest>,
 ) -> Response {
     if let Some(denied) = limited(
         &limits,
-        &format!("ip:{}:register-complete", client_ip(&headers)),
+        &format!("ip:{}:register-complete", client_ip(&headers, peer.0)),
     )
     .await
     {
@@ -1012,10 +1050,11 @@ async fn login_options(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
 ) -> Response {
     if let Some(denied) = limited(
         &limits,
-        &format!("ip:{}:login-options", client_ip(&headers)),
+        &format!("ip:{}:login-options", client_ip(&headers, peer.0)),
     )
     .await
     {
@@ -1061,11 +1100,12 @@ async fn login_complete(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
     Json(body): Json<LoginCompleteRequest>,
 ) -> Response {
     if let Some(denied) = limited(
         &limits,
-        &format!("ip:{}:login-complete", client_ip(&headers)),
+        &format!("ip:{}:login-complete", client_ip(&headers, peer.0)),
     )
     .await
     {
@@ -1342,9 +1382,14 @@ async fn token_info(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
     Json(body): Json<TokenRequest>,
 ) -> Response {
-    if let Some(denied) = limited(&limits, &format!("ip:{}:token-info", client_ip(&headers))).await
+    if let Some(denied) = limited(
+        &limits,
+        &format!("ip:{}:token-info", client_ip(&headers, peer.0)),
+    )
+    .await
     {
         return denied;
     }
@@ -1406,11 +1451,12 @@ async fn invite_options(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
     Json(body): Json<TokenRequest>,
 ) -> Response {
     if let Some(denied) = limited(
         &limits,
-        &format!("ip:{}:invite-options", client_ip(&headers)),
+        &format!("ip:{}:invite-options", client_ip(&headers, peer.0)),
     )
     .await
     {
@@ -1498,11 +1544,12 @@ async fn invite_complete(
     State(state): State<AppState>,
     Extension(limits): Extension<AuthLimits>,
     headers: HeaderMap,
+    peer: PeerIp,
     Json(body): Json<InviteCompleteRequest>,
 ) -> Response {
     if let Some(denied) = limited(
         &limits,
-        &format!("ip:{}:invite-complete", client_ip(&headers)),
+        &format!("ip:{}:invite-complete", client_ip(&headers, peer.0)),
     )
     .await
     {
@@ -3722,26 +3769,34 @@ mod tests {
         h.finish().await;
     }
 
-    /// The rate-limit key comes from Caddy's `X-Noite-Client-Ip` (set by
-    /// the ingress, overwriting client input). Raw `X-Forwarded-For` is
-    /// never read: its leftmost entry is attacker-controlled.
+    /// The rate-limit key comes from Caddy's `X-Noite-Client-Ip`, and only
+    /// a loopback peer may assert it. Raw `X-Forwarded-For` is never read:
+    /// its leftmost entry is attacker-controlled.
     #[tokio::test]
     async fn client_ip_ignores_forwarded_for() {
         use axum::http::HeaderMap;
+        let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let direct = Some(SocketAddr::from(([203, 0, 113, 7], 2)));
         let mut headers = HeaderMap::new();
         // XFF alone: untrusted, shared bucket.
         headers.insert("x-forwarded-for", "9.9.9.9, 10.0.0.1".parse().expect("h"));
-        assert_eq!(client_ip(&headers), "direct");
+        assert_eq!(client_ip(&headers, loopback), "direct");
         // Caddy's header wins even with a spoofed XFF beside it.
         headers.insert("x-noite-client-ip", "9.9.9.9".parse().expect("h"));
-        assert_eq!(client_ip(&headers), "9.9.9.9");
+        assert_eq!(client_ip(&headers, loopback), "9.9.9.9");
         // Loopback/private header values are Caddy resolving nothing:
         // they must not share a bucket with real visitors.
         headers.insert("x-noite-client-ip", "127.0.0.1".parse().expect("h"));
-        assert_eq!(client_ip(&headers), "direct");
+        assert_eq!(client_ip(&headers, loopback), "direct");
         headers.insert("x-noite-client-ip", "10.1.2.3".parse().expect("h"));
-        assert_eq!(client_ip(&headers), "direct");
-        assert_eq!(client_ip(&HeaderMap::new()), "direct");
+        assert_eq!(client_ip(&headers, loopback), "direct");
+        assert_eq!(client_ip(&HeaderMap::new(), loopback), "direct");
+        // A non-loopback peer is a direct client: its own address keys,
+        // and the header is ignored even when it names a visitor.
+        assert_eq!(client_ip(&headers, direct), "203.0.113.7");
+        let mut bare = HeaderMap::new();
+        bare.insert("x-forwarded-for", "9.9.9.9".parse().expect("h"));
+        assert_eq!(client_ip(&bare, direct), "203.0.113.7");
     }
 
     /// Invite redeem mints standing, not a bearer: no `grant` row, one

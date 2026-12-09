@@ -35,7 +35,7 @@ The hosted instance serves strangers through one service principal, so the human
 
 - **Sandboxes off:** the sandbox routes, the sandbox MCP tools, and the `project:sandbox` scope refuse; the engine plane (relay/proxy) never starts. `NOITE_SANDBOX` / `NOITE_FAROL_SANDBOX_ENABLE` are ignored in hosted mode (warned at boot).
 - **No Noite MCP** (`/v2/mcp` 404s; the refused tools also drop out of `tools/list`), **no Replay** (routes and MCP tools), **no browser-direct pairing**, **no GitHub App** (webhook deliveries refuse and the reconcile loop never starts), and **no OIDC trust** (creation/listing/deletion plus the GitHub token exchange refuse).
-- **Human sign-in is operator-only over loopback:** the passkey ceremony pages, the OAuth authorization server, and invites answer 403 off-loopback (reach them over an SSH tunnel). The admin CLI over the Unix socket is the other operator path.
+- **Human sign-in is operator-only over loopback:** the passkey ceremony pages, the OAuth authorization server, and invites answer 403 off-loopback — and a loopback peer carrying a remote `X-Noite-Client-Ip` is treated as forged (Caddy overwrites that header on every proxied request, so only Caddy itself may assert it). Reach the pages over an SSH tunnel; the admin CLI over the Unix socket is the other operator path.
 - **No dashboard to pair:** pairing refusal is what closes the browser-direct dashboard flow; `/ready` reports the refused list under `hosted` (`sandbox`, `mcp`, `replay`, `pairing`, `github`, `oidc-trust`) plus `human_auth: loopback-only`.
 
 ## What `multi` does and does not promise (alpha)

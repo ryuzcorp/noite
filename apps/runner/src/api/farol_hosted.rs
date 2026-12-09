@@ -43,22 +43,45 @@ pub async fn refuse_hosted(State(state): State<AppState>, req: Request, next: Ne
     next.run(req).await
 }
 
-/// Human sign-in stays operator-only on hosted installs: loopback (an SSH
-/// tunnel) passes, anything else answers 403. Test requests carry no
-/// `ConnectInfo` and read as remote, which is exactly the refusal the
-/// router-level tests pin.
+/// Human sign-in stays operator-only on hosted installs: the peer must be
+/// loopback (an SSH tunnel or direct loopback hit) *and* the visitor the
+/// peer saw must be loopback too. In hosted prod every visitor arrives via
+/// Caddy on 127.0.0.1, and Caddy always overwrites `X-Noite-Client-Ip`
+/// from its own `{client_ip}` — so a loopback peer carrying a remote
+/// visitor address is a forgery, answered 403. `X-Forwarded-For` and
+/// `CF-Connecting-IP` are never read here. A missing peer (router unit
+/// tests driving handlers via `oneshot`) reads as remote and refuses.
 pub async fn loopback_only(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if state.config.tenancy.is_hosted() {
-        let loopback = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|addr| addr.ip().is_loopback());
-        if !loopback {
-            return ApiError::forbidden("human sign-in is loopback-only with NOITE_TENANCY=hosted")
-                .into_response();
-        }
+    if state.config.tenancy.is_hosted() && !hosted_loopback_admitted(&req) {
+        return ApiError::forbidden("human sign-in is loopback-only with NOITE_TENANCY=hosted")
+            .into_response();
     }
     next.run(req).await
+}
+
+/// The operator check behind [`loopback_only`]: loopback peer, and the
+/// `X-Noite-Client-Ip` header — when present — parses to a loopback
+/// address. A present-but-remote (or unparseable) header with a loopback
+/// peer means something between Caddy and the runner forged it.
+fn hosted_loopback_admitted(req: &Request) -> bool {
+    let peer_loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|addr| addr.ip().to_canonical().is_loopback());
+    if !peer_loopback {
+        return false;
+    }
+    match req
+        .headers()
+        .get("x-noite-client-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        None => true,
+        Some(raw) => raw
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback()),
+    }
 }
 
 /// The `/ready` hosted block: which surfaces refuse, and that human
@@ -125,11 +148,15 @@ mod tests {
         path: &str,
         bearer: Option<&str>,
         body: Option<Value>,
-        loopback: bool,
+        peer: Option<SocketAddr>,
+        client_ip: Option<&str>,
     ) -> (StatusCode, Value) {
         let mut builder = Request::builder().method(method).uri(path);
         if let Some(token) = bearer {
             builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(ip) = client_ip {
+            builder = builder.header("x-noite-client-ip", ip);
         }
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
@@ -137,9 +164,8 @@ mod tests {
         let mut req = builder
             .body(body.map_or(Body::empty(), |v| Body::from(v.to_string())))
             .expect("build request");
-        if loopback {
-            req.extensions_mut()
-                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41001))));
+        if let Some(addr) = peer {
+            req.extensions_mut().insert(ConnectInfo(addr));
         }
         let res = h.router.clone().oneshot(req).await.expect("router call");
         let status = res.status();
@@ -154,6 +180,14 @@ mod tests {
         (status, value)
     }
 
+    fn loopback() -> Option<SocketAddr> {
+        Some(SocketAddr::from(([127, 0, 0, 1], 41001)))
+    }
+
+    fn remote() -> Option<SocketAddr> {
+        Some(SocketAddr::from(([203, 0, 113, 7], 41002)))
+    }
+
     #[tokio::test]
     async fn hosted_refuses_sandbox_routes() {
         let h = hosted_harness().await;
@@ -166,7 +200,8 @@ mod tests {
             &format!("/v2/projects/{}/sandbox-policy", app.id),
             Some(&admin),
             Some(serde_json::json!({"enabled": true})),
-            false,
+            None,
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -176,7 +211,8 @@ mod tests {
             &format!("/v2/projects/{}/sandboxes", app.id),
             Some(&admin),
             Some(serde_json::json!({"sha": "abc", "image": "img"})),
-            false,
+            None,
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -186,7 +222,8 @@ mod tests {
             &format!("/v2/projects/{}/sandboxes", app.id),
             Some(&admin),
             None,
-            false,
+            None,
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -203,7 +240,7 @@ mod tests {
             "/v2/mcp",
             Some(&admin),
             Some(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
-            false,
+            None, None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -222,12 +259,12 @@ mod tests {
             "/v2/replays",
             Some(&admin),
             Some(serde_json::json!({"projectId": app.id, "baseSha": "a", "headSha": "b", "scenario": "s"})),
-            false,
+            None, None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // The public replay-link reader refuses too.
-        let (status, _) = call(&h, "GET", "/v2/replay-links/rt_123", None, None, false).await;
+        let (status, _) = call(&h, "GET", "/v2/replay-links/rt_123", None, None, None, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         h.finish().await;
     }
@@ -241,12 +278,21 @@ mod tests {
             "/v2/pairing/token",
             None,
             Some(serde_json::json!({"grant_type": "authorization_code", "code": "ap_x", "code_verifier": "v"})),
-            false,
+            None, None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let admin = instance_grant(&h, r#"["instance:admin"]"#).await;
-        let (status, _) = call(&h, "POST", "/v2/pairing/revoke", Some(&admin), None, false).await;
+        let (status, _) = call(
+            &h,
+            "POST",
+            "/v2/pairing/revoke",
+            Some(&admin),
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         h.finish().await;
     }
@@ -260,7 +306,8 @@ mod tests {
             "/webhooks/github",
             None,
             Some(serde_json::json!({})),
-            false,
+            None,
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -277,7 +324,8 @@ mod tests {
                 (method == "POST").then(
                     || serde_json::json!({"repository": "o/r", "audience": "a", "scopes": []}),
                 ),
-                false,
+                None,
+                None,
             )
             .await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
@@ -286,17 +334,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hosted_human_auth_is_loopback_only() {
+    async fn hosted_human_auth_needs_loopback_peer_and_visitor() {
+        // Fail-before probe: in hosted prod Caddy reaches the runner on
+        // 127.0.0.1 for every visitor, so the peer alone must not admit —
+        // the visitor Caddy saw has to be loopback too.
         let h = hosted_harness().await;
-        // Remote: refused, even with no session involved.
-        let (status, _) = call(&h, "GET", "/auth/signin", None, None, false).await;
+        // No peer (unit-test oneshot): refused.
+        let (status, _) = call(&h, "GET", "/auth/signin", None, None, None, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = call(&h, "GET", "/oauth/authorize?client_id=x", None, None, false).await;
+        let (status, _) = call(&h, "POST", "/oauth/token", None, None, None, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = call(&h, "POST", "/oauth/token", None, None, false).await;
+        // Loopback peer carrying a remote visitor (forged between Caddy
+        // and the runner): refused. This is the hosted-prod shape for an
+        // internet visitor, and the review's probe.
+        let (status, _) = call(
+            &h,
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            None,
+            None,
+            loopback(),
+            Some("203.0.113.5"),
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        // Loopback: the operator path stays open (not a hosted refusal).
-        let (status, _) = call(&h, "GET", "/auth/signin", None, None, true).await;
+        // Non-loopback peer: refused regardless of header.
+        for client_ip in [None, Some("127.0.0.1")] {
+            let (status, _) =
+                call(&h, "GET", "/auth/signin", None, None, remote(), client_ip).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        // Loopback peer, no header (direct loopback hit): admitted.
+        let (status, _) = call(&h, "GET", "/auth/signin", None, None, loopback(), None).await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+        assert_ne!(status, StatusCode::NOT_FOUND);
+        // Loopback peer + loopback visitor (Caddy loopback or SSH tunnel):
+        // admitted.
+        let (status, _) = call(
+            &h,
+            "GET",
+            "/auth/signin",
+            None,
+            None,
+            loopback(),
+            Some("127.0.0.1"),
+        )
+        .await;
         assert_ne!(status, StatusCode::FORBIDDEN);
         assert_ne!(status, StatusCode::NOT_FOUND);
         h.finish().await;
@@ -319,7 +402,8 @@ mod tests {
                 "scopes": ["project:sandbox"],
                 "label": "hosted-sandbox-attempt",
             })),
-            false,
+            None,
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -331,7 +415,7 @@ mod tests {
         // The gate may fail closed here (no cgroup containment in the
         // unit-test process); the hosted block is reported either way.
         let h = hosted_harness().await;
-        let (_status, body) = call(&h, "GET", "/ready", None, None, false).await;
+        let (_status, body) = call(&h, "GET", "/ready", None, None, None, None).await;
         assert_eq!(body["tenancy"], "hosted");
         assert_eq!(body["hosted"]["active"], true);
         assert_eq!(
@@ -362,11 +446,11 @@ mod tests {
             "/v2/mcp",
             Some(&admin),
             Some(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
-            false,
+            None, None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, body) = call(&h, "GET", "/ready", None, None, false).await;
+        let (status, body) = call(&h, "GET", "/ready", None, None, None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["hosted"]["active"], false);
         h.finish().await;

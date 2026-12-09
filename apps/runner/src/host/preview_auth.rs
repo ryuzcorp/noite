@@ -833,7 +833,11 @@ async fn backstop(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let key = farol_auth::client_ip(req.headers());
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let key = farol_auth::client_ip(req.headers(), peer);
     if let Some(denied) = farol_auth::limited(&limits, &key).await {
         return denied;
     }

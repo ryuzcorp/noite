@@ -95,10 +95,11 @@ pub(crate) const PROXY_TRANSPORT: &[&str] = &[
 /// The visitor address as the runner sees it. Caddy sets this on every
 /// proxied request from its own `{client_ip}` — which already applied
 /// `trusted_proxies`, `client_ip_headers` and `_strict` — and `header_up`
-/// overwrites anything the client sent, so the value cannot be forged.
-/// The runner trusts it only from a loopback peer (Caddy itself) and keys
-/// by the peer address otherwise; it never parses `X-Forwarded-For` or
-/// `CF-Connecting-IP` itself.
+/// overwrites anything the client sent, so a Caddy-proxied value cannot
+/// be forged. A direct-to-runner hit carries whatever the client sent,
+/// so the runner trusts the header only from a loopback peer (Caddy
+/// itself) and keys by the peer address otherwise; it never parses
+/// `X-Forwarded-For` or `CF-Connecting-IP` itself.
 pub(crate) const CLIENT_IP_HEADER_UP: &str = "header_up X-Noite-Client-Ip {client_ip}";
 
 /// `Server: noite` on every response the edge sends, like Cloudflare's
@@ -1001,12 +1002,28 @@ mod tests {
     fn runner_upstream_carries_unforgeable_client_ip() {
         // Every reverse_proxy overwrites the client-IP header from Caddy's
         // own {client_ip}: a client-sent value never survives to the
-        // runner, which keys its login limiter off this header.
-        for cfg in [config_for_tests(), prod_config()] {
+        // runner, which keys its login limiter off this header and — in
+        // hosted tenancy — its operator-only gate. Data-driven over proxy
+        // blocks, not one hardcoded string: a future listener or branch
+        // proxying without the overwrite fails here. All four platform
+        // shapes: local plain HTTP, direct TLS, behind a terminating
+        // proxy, and tunnel ingress (the loopback edge visitors arrive on
+        // in hosted prod). The `{http.reverse_proxy...}` log appends carry
+        // no trailing space, so only real proxy blocks count.
+        let mut behind_proxy = prod_config();
+        behind_proxy.auto_https = false;
+        let mut tunnel = prod_config();
+        tunnel.tunnel_ingress = true;
+        for cfg in [config_for_tests(), prod_config(), behind_proxy, tunnel] {
             let out = static_caddyfile(&cfg);
-            assert!(
-                out.contains("header_up X-Noite-Client-Ip {client_ip}"),
-                "{out}"
+            let proxies = out.matches("reverse_proxy ").count();
+            let overwrites = out
+                .matches("header_up X-Noite-Client-Ip {client_ip}")
+                .count();
+            assert!(proxies > 0, "no reverse_proxy rendered\n{out}");
+            assert_eq!(
+                proxies, overwrites,
+                "a reverse_proxy block without the client-IP overwrite\n{out}"
             );
             assert!(!out.contains("header_up X-Forwarded-For"), "{out}");
         }

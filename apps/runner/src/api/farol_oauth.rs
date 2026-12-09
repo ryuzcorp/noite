@@ -19,10 +19,11 @@
 //! the shared `/auth/*` middleware; the authorize/consent/token trio has its
 //! own per-IP backstop limiters on top.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Form, OriginalUri, Path, Query, State};
+use axum::extract::{ConnectInfo, Form, OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
@@ -34,7 +35,7 @@ use sqlx::SqlitePool;
 use crate::api::farol_auth::{
     client_ip, db_unavailable, deny, limited, limits_for, no_store, page, page_with_form_action,
     parse_scope_list, resource_from_wire, same_origin, session_token_from, AuthError, AuthLimits,
-    SessionAccess, AUTH_BODY_MAX,
+    PeerIp, SessionAccess, AUTH_BODY_MAX,
 };
 use crate::authority::oauth::{self, NewClient, NewRefresh, ResolvedClient};
 use crate::authority::{
@@ -120,7 +121,11 @@ async fn backstop(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let key = client_ip(req.headers());
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let key = client_ip(req.headers(), peer);
     if let Some(denied) = limited(&limits, &key).await {
         return denied;
     }
@@ -327,6 +332,7 @@ pub struct RegisterResponse {
 async fn register_client(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerIp,
     body: bytes::Bytes,
 ) -> Response {
     if body.len() > AUTH_BODY_MAX {
@@ -353,7 +359,7 @@ async fn register_client(
     // DCR keeps its own hourly budget (not the shared /auth one) so a
     // registration burst never eats the login budget.
     if DCR_LIMITER
-        .decision(&client_ip(&headers), Instant::now())
+        .decision(&client_ip(&headers, peer.0), Instant::now())
         .is_err()
     {
         return bad(StatusCode::TOO_MANY_REQUESTS, "slow down");
@@ -1151,10 +1157,11 @@ fn refused(client_id: &str, outcome: &str) -> AuditEntry {
 async fn token_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerIp,
     Form(form): Form<TokenForm>,
 ) -> Response {
     if TOKEN_LIMITER
-        .decision(&client_ip(&headers), Instant::now())
+        .decision(&client_ip(&headers, peer.0), Instant::now())
         .is_err()
     {
         return token_err(
@@ -1616,10 +1623,11 @@ async fn refresh_exchange(state: AppState, form: TokenForm) -> Response {
 async fn revoke_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: PeerIp,
     Form(form): Form<RevokeForm>,
 ) -> Response {
     if TOKEN_LIMITER
-        .decision(&client_ip(&headers), Instant::now())
+        .decision(&client_ip(&headers, peer.0), Instant::now())
         .is_err()
     {
         return token_err(
