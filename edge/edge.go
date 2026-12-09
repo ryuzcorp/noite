@@ -12,6 +12,7 @@ package edge
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"slices"
@@ -335,6 +336,7 @@ func routesEqual(a, b Route) bool {
 		return false
 	}
 	return a.Kind == b.Kind &&
+		a.ProjectID == b.ProjectID &&
 		a.Upstream == b.Upstream &&
 		a.Rewrite == b.Rewrite &&
 		a.ClientRPM == b.ClientRPM &&
@@ -355,6 +357,9 @@ func routesEqual(a, b Route) bool {
 // key order the runner's HashMap serializes with are irrelevant, so equal
 // content compares equal however it was decoded.
 func sameRoutes(a, b *Table) bool {
+	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || !authzEqual(a.Authz, b.Authz) {
+		return false
+	}
 	if len(a.Exact) != len(b.Exact) || len(a.Wildcards) != len(b.Wildcards) {
 		return false
 	}
@@ -371,6 +376,19 @@ func sameRoutes(a, b *Table) bool {
 		}
 	}
 	return true
+}
+
+// authzEqual compares the wire hook config; the compiled runtime is
+// derived from it and never part of the table's content identity.
+func authzEqual(a, b *Authz) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.URL == b.URL &&
+		a.Secret == b.Secret &&
+		a.TimeoutMS == b.TimeoutMS &&
+		a.ChallengePath == b.ChallengePath &&
+		slices.Equal(a.Cookies, b.Cookies)
 }
 
 // reconcileLocked tracks exactly the upstreams a hold can wait on and drops
@@ -529,20 +547,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if prefix == "" {
 		prefix = "/.noite"
 	}
-	// The reserved prefix is the edge's own: it answers there on every
-	// route and an app never serves it.
-	if reserved(prefix, r.URL.Path) {
-		if nonActive(route.State) {
-			status, body := statePage(route.State)
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("X-Robots-Tag", noindexValue)
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte(body))
-			return nil
-		}
-		http.Error(w, "not found", http.StatusNotFound)
-		return nil
-	}
+	authz := snap.tab.auth
 	// A non-active project never reaches the fleet: the edge answers its
 	// state page. "sleeping" is not a page — it wakes on request below.
 	// A one-time look token admits its single request past the page; a
@@ -562,9 +567,64 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		}
 		lookAdmitted = true
 	}
+	// The hook-owned challenge is one canonical path under the reserved
+	// prefix: exact match only, GET/HEAD/POST only, budgeted before any
+	// dispatch. It never reaches the fleet and never wakes anything.
+	if authz != nil && mode.appShape() && authz.isChallenge(r.URL.Path) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodPost:
+		default:
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return nil
+		}
+		if !shared.admitLimits(w, r, route, snap) {
+			return nil
+		}
+		stripLookCredential(r)
+		var form []byte
+		if r.Method == http.MethodPost {
+			body, err := io.ReadAll(io.LimitReader(r.Body, maxAuthzForm+1))
+			if err != nil {
+				failAuthzClosed(w)
+				return nil
+			}
+			if len(body) > maxAuthzForm {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+				return nil
+			}
+			form = body
+		}
+		if route.ProjectID == "" {
+			failAuthzClosed(w)
+			return nil
+		}
+		out, err := authz.authorize(r.Context(), r, route, form)
+		if err != nil {
+			failAuthzClosed(w)
+			return nil
+		}
+		if out.allow {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Vary", "Cookie")
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+		writeAuthzOutcome(w, out)
+		return nil
+	}
+	// The reserved prefix is the edge's own: it answers there on every
+	// route and an app never serves it.
+	if reserved(prefix, r.URL.Path) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil
+	}
 	// A look credential never reaches the app: both the header and the
-	// query param are stripped before proxying. An admitted response
-	// tells the browser to send no referrer.
+	// query param are stripped before proxying (and before the hook, which
+	// must never receive it). An admitted response tells the browser to
+	// send no referrer.
 	stripLookCredential(r)
 	if lookAdmitted {
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -578,28 +638,42 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	// Both zones are decided in one step: a refusal in the app zone must not
 	// spend the client's budget, and Retry-After reports whichever zone is
-	// still over budget the longest.
-	var client, app RateLimit
-	if route.ClientRPM > 0 {
-		clientIP, _ := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
-		client = RateLimit{Zone: route.ClientZone, RPM: route.ClientRPM, Key: ClientKey(clientIP)}
-	}
-	if route.AppRPM > 0 {
-		app = RateLimit{Zone: route.AppZone, RPM: route.AppRPM, Key: "all"}
-	}
-	if d := snap.lim.AllowRequest(client, app); !d.Allowed {
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(d.RetryAfter/time.Second)))
-		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	// still over budget the longest. The monthly cap refuses past the
+	// budget; a 429 spends nothing.
+	if !shared.admitLimits(w, r, route, snap) {
 		return nil
 	}
-	// The monthly cap refuses past the budget; a 429 spends nothing.
-	if !monthlyAllowed(route, shared.ctr) {
-		w.Header().Set("Retry-After", "60")
-		http.Error(w, "rate limited", http.StatusTooManyRequests)
-		return nil
+	// The external hook authorizes every app request (tenant, custom,
+	// preview) before any wake or fleet forwarding. A look token is an
+	// operator-granted bypass. A hook answer other than allow is served
+	// with bounded, allowlisted headers; failures fail closed.
+	hookActive := authz != nil && mode.appShape()
+	if hookActive {
+		if route.ProjectID == "" {
+			failAuthzClosed(w)
+			return nil
+		}
+		if !lookAdmitted {
+			out, err := authz.authorize(r.Context(), r, route, nil)
+			if err != nil {
+				failAuthzClosed(w)
+				return nil
+			}
+			if !out.allow {
+				writeAuthzOutcome(w, out)
+				return nil
+			}
+		}
+		// The app never sees a reserved auth cookie, and the hook saw only
+		// those names (never the app's own jar).
+		if merged := r.Header.Get("Cookie"); merged != "" {
+			if stripped := stripCookieNames(merged, authz.reservedSet()); stripped != "" {
+				r.Header.Set("Cookie", stripped)
+			} else {
+				r.Header.Del("Cookie")
+			}
+		}
 	}
-	// Admitted: exact per-minute accounting for the usage feed.
-	shared.ctr.Record(route.AppZone)
 	// Cookie isolation maps the request to the app's own host-locked
 	// cookies before the fleet ever sees it.
 	cookiePrefix := snap.tab.CookiePrefix
@@ -608,7 +682,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	if route.Isolate {
 		if merged := r.Header.Get("Cookie"); merged != "" {
-			if iso := isolateRequestCookies(merged, cookiePrefix); iso != "" {
+			if iso := isolateRequestCookiesWithReserved(merged, cookiePrefix, authz.reservedSet()); iso != "" {
 				r.Header.Set("Cookie", iso)
 			} else {
 				r.Header.Del("Cookie")
@@ -617,7 +691,9 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	// Noindex is enforced after the upstream headers land, in the
 	// response writer, so the app can never override it — on isolated
-	// and non-isolated (custom-domain) routes alike.
+	// and non-isolated (custom-domain) routes alike. Hook-authorized app
+	// responses are forced private/no-store so no shared cache can serve
+	// one visitor's gated content to another.
 	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
 	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
 	if mode.Wake() {
@@ -629,17 +705,48 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if mode.Hold() {
 		caddyhttp.SetVar(r.Context(), VarHold, "1")
 	}
+	var out http.ResponseWriter = w
+	if hookActive {
+		out = &authzWriter{ResponseWriter: w, reserved: authz.reservedSet()}
+	}
 	if route.Isolate {
-		cw := &cookieWriter{ResponseWriter: w, prefix: cookiePrefix, noindex: route.NoIndex}
+		cw := &cookieWriter{ResponseWriter: out, prefix: cookiePrefix, noindex: route.NoIndex, reserved: authz.reservedSet()}
 		err := next.ServeHTTP(cw, r)
 		cw.finish()
 		return err
 	}
 	if route.NoIndex {
-		nw := &noindexWriter{ResponseWriter: w}
+		nw := &noindexWriter{ResponseWriter: out}
 		return next.ServeHTTP(nw, r)
 	}
-	return next.ServeHTTP(w, r)
+	return next.ServeHTTP(out, r)
+}
+
+// admitLimits applies the per-client and per-app minute budgets and the
+// monthly cap, spending nothing on refusal. It is shared by the ordinary
+// app path and the hook-owned challenge dispatch, so a challenge cannot
+// skip the edge's budgets.
+func (s *sharedState) admitLimits(w http.ResponseWriter, r *http.Request, route Route, snap *edgeSnapshot) bool {
+	var client, app RateLimit
+	if route.ClientRPM > 0 {
+		clientIP, _ := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
+		client = RateLimit{Zone: route.ClientZone, RPM: route.ClientRPM, Key: ClientKey(clientIP)}
+	}
+	if route.AppRPM > 0 {
+		app = RateLimit{Zone: route.AppZone, RPM: route.AppRPM, Key: "all"}
+	}
+	if d := snap.lim.AllowRequest(client, app); !d.Allowed {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(d.RetryAfter/time.Second)))
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return false
+	}
+	if !monthlyAllowed(route, s.ctr) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return false
+	}
+	s.ctr.Record(route.AppZone)
+	return true
 }
 
 // EdgeHold is the fleet readiness hold. It runs after the wake/gate hops

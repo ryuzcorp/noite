@@ -31,6 +31,7 @@ type cookieWriter struct {
 	http.ResponseWriter
 	prefix   string
 	noindex  bool
+	reserved map[string]bool
 	status   int
 	sawWrite bool
 	buffer   bool
@@ -87,7 +88,7 @@ func (w *cookieWriter) WriteHeader(status int) {
 	w.sawWrite = true
 	w.status = status
 	h := w.ResponseWriter.Header()
-	rewriteSetCookieHeaders(h, w.prefix)
+	rewriteSetCookieHeaders(h, w.prefix, w.reserved)
 	// Any Content-Encoding means the body is opaque bytes: buffering it
 	// for the shim would corrupt the page, so it streams through with
 	// only the header rewrites above.

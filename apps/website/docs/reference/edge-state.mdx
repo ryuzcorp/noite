@@ -71,6 +71,41 @@ untouched — the shim is never injected into gzip/br bytes — with only
 their `Set-Cookie` headers rewritten. Custom domains are byte-identical:
 isolation never applies to them.
 
+## External authorization hook
+
+A hosted install can ask a co-located product service whether one request
+may proceed. Set `NOITE_EDGE_AUTH_URL` (a literal loopback endpoint,
+`http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`) and
+`NOITE_EDGE_AUTH_SECRET`; the edge then consults it for every tenant, custom
+and preview request before any wake or fleet forwarding. Unset, native
+routing is unchanged.
+
+The hook receives a signed identity only: the validated route's Noite
+project id, host, `live`/`preview` surface, original method/path/query,
+Caddy-attested client IP, and the operator-reserved auth cookies
+(`NOITE_EDGE_AUTH_COOKIES`). No client header — `Authorization`, the app's
+cookie jar, forwarding headers — is copied. A `204` allows. A
+`302/303/307/308/401/403/404/429/451` is passed back with a bounded
+`text/plain`/`text/html` body and only a rooted relative `Location`, a
+reserved `Set-Cookie`, and a text content type. Anything else, a timeout or
+a transport failure fails closed with `503`. Responses the hook owns and app
+responses it authorized are `private, no-store`. Reserved `__Host-` auth
+cookies never reach the app in either direction, custom domains included,
+and the hook never sees a look token.
+
+The hook replaces Noite's passkey gate for previews when configured (those
+passkeys are unavailable over tenant ingress). A hook-owned challenge path
+(`NOITE_EDGE_AUTH_CHALLENGE_PATH`, default `<state prefix>/auth`) is the one
+place a small form body is forwarded; it is exact-match, `GET`/`HEAD`/`POST`
+only, rate-budgeted before dispatch, and never reaches a fleet or wakes one.
+
+:::warning
+Before moving protected hosts onto a hooked edge, disable or bypass CDN
+caching for those hostnames and purge pre-existing cache entries. The edge
+marks hook and authorized responses `no-store`, but a cache can still serve
+copies written before the hook was enabled.
+:::
+
 ## External ingress
 
 `NOITE_INGRESS=external` serves the loopback edge only: no public site is

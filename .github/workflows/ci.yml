@@ -153,6 +153,28 @@ jobs:
           NOITE_S3_BUCKET: qualify-ci
         run: bun docker/qualify-store.ts
 
+  # The Caddy edge module (edge/, a separate Go module): vet, format and
+  # race-test it on every runtime change. The image job builds it through
+  # xcaddy, but this lane is what catches a request-path or hook regression
+  # before the gate goes green.
+  edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: edge/go.mod
+          cache-dependency-path: edge/go.sum
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)"
+      - run: go test -race ./...
+
   # The browser-direct Farol dashboard: a standalone VICE app outside the
   # root workspace (its own lockfile), checked and built on its own.
   dashboard:

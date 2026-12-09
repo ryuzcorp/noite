@@ -190,6 +190,182 @@ pub enum PublishGateOnError {
     Allow,
 }
 
+/// External edge-authorization hook (stack spec §4.5/§4.4, hosted tenancy):
+/// the operator-configured loopback endpoint the edge consults before any
+/// wake or fleet forwarding. It carries its own secret, so the hook can
+/// prove the request came from this edge; the edge table carries it to the
+/// Caddy module (never tenant env, never a log line).
+#[derive(Clone, PartialEq, Eq)]
+pub struct EdgeAuthConfig {
+    /// Literal loopback endpoint (`http://127.0.0.1:<port>/<path>`).
+    pub url: String,
+    /// HMAC-SHA256 secret, separate from the publish gate and every
+    /// platform token.
+    pub secret: String,
+    /// Hook HTTP timeout; bounded so a hung hook cannot hold a request.
+    pub timeout_ms: u64,
+    /// Reserved auth cookie names: only these leave the edge for the hook,
+    /// and the app never sees them in either direction.
+    pub cookies: Vec<String>,
+    /// Canonical hook-owned challenge path under the state prefix.
+    pub challenge_path: String,
+}
+
+impl std::fmt::Debug for EdgeAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeAuthConfig")
+            .field("url", &"<redacted>")
+            .field("secret", &"<redacted>")
+            .field("timeout_ms", &self.timeout_ms)
+            .field("cookies", &self.cookies)
+            .field("challenge_path", &self.challenge_path)
+            .finish()
+    }
+}
+
+/// Whether one reserved auth cookie name is acceptable: host-locked
+/// (`__Host-`) and a single valid cookie token, so it can never be
+/// Domain-scoped by the hook or shadowed by app cookie syntax.
+fn valid_edge_auth_cookie_name(name: &str) -> bool {
+    name.strip_prefix("__Host-")
+        .is_some_and(|rest| !rest.is_empty())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'=' | b' ' | b'"' | b'\\'))
+}
+
+/// Parse `NOITE_EDGE_AUTH_*`. The URL and the secret are a pair; the URL
+/// must be a literal loopback endpoint (no DNS, no https, no userinfo,
+/// query or fragment), so a config typo can never send signed identities —
+/// or a challenge form body — to a remote host.
+fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Option<EdgeAuthConfig> {
+    let url = env::var("NOITE_EDGE_AUTH_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let secret = env::var("NOITE_EDGE_AUTH_SECRET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let cookies: Vec<String> = env::var("NOITE_EDGE_AUTH_COOKIES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let challenge_raw = env::var("NOITE_EDGE_AUTH_CHALLENGE_PATH")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    match (url, secret) {
+        (None, None) => {
+            if !cookies.is_empty() || challenge_raw.is_some() {
+                problems.push(
+                    "NOITE_EDGE_AUTH_COOKIES / NOITE_EDGE_AUTH_CHALLENGE_PATH need NOITE_EDGE_AUTH_URL and NOITE_EDGE_AUTH_SECRET (the hook is inert without its endpoint)".into(),
+                );
+            }
+            None
+        }
+        (Some(_), None) => {
+            problems.push(
+                "NOITE_EDGE_AUTH_URL needs NOITE_EDGE_AUTH_SECRET (unsigned hook requests are refused)"
+                    .into(),
+            );
+            None
+        }
+        (None, Some(_)) => {
+            problems.push(
+                "NOITE_EDGE_AUTH_SECRET needs NOITE_EDGE_AUTH_URL (the hook has no endpoint)"
+                    .into(),
+            );
+            None
+        }
+        (Some(url), Some(secret)) => {
+            let parsed = match reqwest::Url::parse(&url) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    problems.push(
+                        "NOITE_EDGE_AUTH_URL must be a literal loopback URL like `http://127.0.0.1:9080/edge-auth`"
+                            .into(),
+                    );
+                    return None;
+                }
+            };
+            let literal_loopback = parsed
+                .host_str()
+                .is_some_and(|h| matches!(h, "127.0.0.1" | "::1" | "[::1]"));
+            if parsed.scheme() != "http"
+                || !literal_loopback
+                || parsed.port().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                problems.push(
+                    "NOITE_EDGE_AUTH_URL must be `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>` (literal loopback, no DNS/https/userinfo/query/fragment)".into(),
+                );
+                return None;
+            }
+            for name in &cookies {
+                if !valid_edge_auth_cookie_name(name) {
+                    problems.push(format!(
+                        "NOITE_EDGE_AUTH_COOKIES entry {name:?} must be a `__Host-` cookie token"
+                    ));
+                }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for name in &cookies {
+                if !seen.insert(name.clone()) {
+                    problems.push(format!("NOITE_EDGE_AUTH_COOKIES lists {name:?} twice"));
+                }
+            }
+            let timeout_ms = match env::var("NOITE_EDGE_AUTH_TIMEOUT_MS") {
+                Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+                    Ok(ms) if (100..=10_000).contains(&ms) => ms,
+                    _ => {
+                        problems.push(
+                            "NOITE_EDGE_AUTH_TIMEOUT_MS must be 100-10000 (milliseconds)".into(),
+                        );
+                        2_000
+                    }
+                },
+                _ => 2_000,
+            };
+            let challenge_path = challenge_raw
+                .unwrap_or_else(|| format!("{}/auth", state_path_prefix.trim_end_matches('/')));
+            let inside_prefix = challenge_path == state_path_prefix
+                || challenge_path
+                    .strip_prefix(state_path_prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            let clean = challenge_path.starts_with('/')
+                && challenge_path != "/"
+                && !challenge_path.contains(['?', '#', '%', '\\'])
+                && !challenge_path
+                    .split('/')
+                    .any(|seg| seg == "." || seg == "..")
+                && !challenge_path.contains("//");
+            if !clean || !inside_prefix {
+                problems.push(
+                    "NOITE_EDGE_AUTH_CHALLENGE_PATH must be a canonical path under NOITE_STATE_PATH_PREFIX (no `%`, `//`, dot segments, query or fragment)".into(),
+                );
+            }
+            Some(EdgeAuthConfig {
+                url,
+                secret,
+                timeout_ms,
+                cookies,
+                challenge_path,
+            })
+        }
+    }
+}
+
 fn parse_tenancy(raw: Option<&str>, base_domain: &str) -> Tenancy {
     let raw = raw
         .map(str::trim)
@@ -1670,6 +1846,11 @@ pub struct Config {
     /// carry more than the slash, so `/` itself can never reserve the
     /// whole site.
     pub state_path_prefix: String,
+    /// External edge-authorization hook (stack spec §4.5): when configured,
+    /// the edge consults this loopback endpoint before any wake or fleet
+    /// forwarding and fails closed on any non-allow decision. Absent (the
+    /// default) leaves native Noite routing untouched.
+    pub edge_auth: Option<EdgeAuthConfig>,
     /// Cookie isolation on shared base domains (stack spec §4.5,
     /// `NOITE_COOKIE_ISOLATION=1`): app cookies are rewritten to
     /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
@@ -1927,6 +2108,7 @@ impl Config {
                 "NOITE_STATE_PATH_PREFIX={state_path_prefix:?} must start with `/` and name a path (e.g. `/.noite`)"
             ));
         }
+        let edge_auth = parse_edge_auth(&state_path_prefix, &mut env_problems);
         // Hostile strangers share base domains, so isolation defaults on
         // in hosted tenancy: reaching boot with it off means an explicit
         // opt-out, which the boot log warns about and `/ready` reports.
@@ -2306,6 +2488,7 @@ impl Config {
             tunnel_public_api,
             external_ingress,
             state_path_prefix,
+            edge_auth,
             cookie_isolation,
             cookie_prefix,
             cf_api_token,
@@ -2907,6 +3090,7 @@ pub(crate) fn config_for_tests() -> Config {
         tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
         external_ingress: false,
         state_path_prefix: "/.noite".into(),
+        edge_auth: None,
         cookie_isolation: false,
         cookie_prefix: "__Host-n.".into(),
         cf_api_token: None,
@@ -2998,6 +3182,136 @@ mod tests {
         assert!(!parse_auto_https(Some(""), "localhost"));
         assert!(parse_auto_https(Some(""), "noite.now"));
         assert!(!parse_auto_https(Some("  "), "localhost"));
+    }
+
+    #[test]
+    fn edge_auth_requires_a_loopback_url_and_secret() {
+        with_env(&[], || {
+            let mut problems = Vec::new();
+            assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+            assert!(problems.is_empty(), "unset hook is not a problem");
+        });
+        with_env(
+            &[("NOITE_EDGE_AUTH_URL", "http://127.0.0.1:9080/edge-auth")],
+            || {
+                let mut problems = Vec::new();
+                assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+                assert!(
+                    problems
+                        .iter()
+                        .any(|p| p.contains("NOITE_EDGE_AUTH_SECRET")),
+                    "{problems:?}"
+                );
+            },
+        );
+        with_env(&[("NOITE_EDGE_AUTH_SECRET", "s")], || {
+            let mut problems = Vec::new();
+            assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+            assert!(
+                problems.iter().any(|p| p.contains("NOITE_EDGE_AUTH_URL")),
+                "{problems:?}"
+            );
+        });
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_URL", "http://127.0.0.1:9080/edge-auth"),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
+                assert!(problems.is_empty(), "{problems:?}");
+                assert_eq!(cfg.url, "http://127.0.0.1:9080/edge-auth");
+                assert_eq!(cfg.timeout_ms, 2_000);
+                assert_eq!(cfg.challenge_path, "/.noite/auth");
+                assert!(cfg.cookies.is_empty());
+                // Debug never renders the secret or the endpoint.
+                let debug = format!("{cfg:?}");
+                assert!(!debug.contains("hook-secret"), "{debug}");
+                assert!(!debug.contains("9080"), "{debug}");
+            },
+        );
+        for (name, url) in [
+            ("remote", "http://example.com:9080/edge-auth"),
+            ("https", "https://127.0.0.1:9080/edge-auth"),
+            ("no port", "http://127.0.0.1/edge-auth"),
+            ("userinfo", "http://u:p@127.0.0.1:9080/edge-auth"),
+            ("query", "http://127.0.0.1:9080/edge-auth?x=1"),
+            ("fragment", "http://127.0.0.1:9080/edge-auth#x"),
+            ("relative", "/edge-auth"),
+        ] {
+            with_env(
+                &[
+                    ("NOITE_EDGE_AUTH_URL", url),
+                    ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                ],
+                || {
+                    let mut problems = Vec::new();
+                    assert!(
+                        parse_edge_auth("/.noite", &mut problems).is_none(),
+                        "{name} accepted"
+                    );
+                    assert!(
+                        problems.iter().any(|p| p.contains("NOITE_EDGE_AUTH_URL")),
+                        "{name}: {problems:?}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn edge_auth_reserves_host_locked_cookies_and_a_bounded_challenge() {
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_URL", "http://[::1]:9080/edge-auth"),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                (
+                    "NOITE_EDGE_AUTH_COOKIES",
+                    "__Host-outer-access, __Host-outer-age",
+                ),
+                ("NOITE_EDGE_AUTH_CHALLENGE_PATH", "/.noite/auth"),
+                ("NOITE_EDGE_AUTH_TIMEOUT_MS", "1500"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
+                assert!(problems.is_empty(), "{problems:?}");
+                assert_eq!(cfg.cookies.len(), 2);
+                assert_eq!(cfg.timeout_ms, 1500);
+                assert_eq!(cfg.challenge_path, "/.noite/auth");
+            },
+        );
+        for (name, cookies, challenge, timeout) in [
+            ("unhosted cookie", "session", "/.noite/auth", "2000"),
+            (
+                "duplicate cookie",
+                "__Host-a,__Host-a",
+                "/.noite/auth",
+                "2000",
+            ),
+            ("outside prefix", "__Host-a", "/auth", "2000"),
+            ("traversal", "__Host-a", "/.noite/../auth", "2000"),
+            ("encoded", "__Host-a", "/.noite/%2f/auth", "2000"),
+            ("empty challenge", "__Host-a", "/", "2000"),
+            ("short timeout", "__Host-a", "/.noite/auth", "10"),
+            ("long timeout", "__Host-a", "/.noite/auth", "20000"),
+        ] {
+            with_env(
+                &[
+                    ("NOITE_EDGE_AUTH_URL", "http://127.0.0.1:9080/edge-auth"),
+                    ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                    ("NOITE_EDGE_AUTH_COOKIES", cookies),
+                    ("NOITE_EDGE_AUTH_CHALLENGE_PATH", challenge),
+                    ("NOITE_EDGE_AUTH_TIMEOUT_MS", timeout),
+                ],
+                || {
+                    let mut problems = Vec::new();
+                    parse_edge_auth("/.noite", &mut problems);
+                    assert!(!problems.is_empty(), "{name} accepted");
+                },
+            );
+        }
     }
 
     #[test]
@@ -3225,6 +3539,7 @@ mod tests {
         "NOITE_EDGE_APP_RPM",
         "RUNNER_WAKE_CONCURRENCY",
         "RUNNER_DEPLOY_PROBE_TIMEOUT_S",
+        "NOITE_EDGE_AUTH_TIMEOUT_MS",
     ];
 
     /// Run `f` with a hermetic env: every strictly-parsed numeric var
@@ -3275,6 +3590,11 @@ mod tests {
                 "NOITE_R2_CREDENTIAL_TTL_S",
                 "NOITE_R2_PARENT_ACCESS_KEY_ID",
                 "NOITE_COOKIE_ISOLATION",
+                "NOITE_EDGE_AUTH_URL",
+                "NOITE_EDGE_AUTH_SECRET",
+                "NOITE_EDGE_AUTH_TIMEOUT_MS",
+                "NOITE_EDGE_AUTH_COOKIES",
+                "NOITE_EDGE_AUTH_CHALLENGE_PATH",
                 // The canary probe path reads a plain string var; a test-set
                 // value must not leak into a parallel `from_env` either.
                 "RUNNER_DEPLOY_PROBE_PATH",
