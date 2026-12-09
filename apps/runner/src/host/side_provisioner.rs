@@ -560,12 +560,12 @@ impl SideProvisioner for CelloSideProvisioner {
         })?;
         let cgroup_dir = match crate::host::cgroups::anchor() {
             None => {
-                if self.config.tenancy == Tenancy::Multi {
+                if self.config.tenancy.enforces_isolation() {
                     abort(None, None, Some(ephemeral_key)).await;
                     return Err(provision_error(
                         Some(side),
                         "boot",
-                        "multi tenancy needs a cgroup anchor for the side fleet; refusing uncapped",
+                        "enforcing tenancy needs a cgroup anchor for the side fleet; refusing uncapped",
                     ));
                 }
                 tracing::warn!(replay = %replay_id, side = %side.as_str(), "replay side runs in the shared cgroup (no anchor)");
@@ -579,13 +579,13 @@ impl SideProvisioner for CelloSideProvisioner {
                 ) {
                     Ok(dir) => Some(dir),
                     Err(e) => {
-                        if self.config.tenancy == Tenancy::Multi {
+                        if self.config.tenancy.enforces_isolation() {
                             tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side cgroup refused");
                             abort(None, None, Some(ephemeral_key)).await;
                             return Err(provision_error(
                                 Some(side),
                                 "boot",
-                                "side fleet cgroup unavailable in multi; refusing uncapped",
+                                "side fleet cgroup unavailable in enforcing tenancy; refusing uncapped",
                             ));
                         }
                         tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side runs in the shared cgroup");
@@ -718,13 +718,13 @@ impl SideProvisioner for CelloSideProvisioner {
         if has_leaf {
             if let (Some(pid), Some(dir)) = (child.id(), cgroup_dir.as_deref()) {
                 if let Err(e) = crate::host::cgroups::enter_cgroup(dir, pid) {
-                    if self.config.tenancy == Tenancy::Multi {
+                    if self.config.tenancy.enforces_isolation() {
                         tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side missed its cgroup");
                         abort(Some(child), cgroup_dir, Some(ephemeral_key)).await;
                         return Err(provision_error(
                             Some(side),
                             "boot",
-                            "side fleet missed its cgroup in multi; refusing uncapped",
+                            "side fleet missed its cgroup in enforcing tenancy; refusing uncapped",
                         ));
                     }
                     tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side runs outside its cgroup leaf");

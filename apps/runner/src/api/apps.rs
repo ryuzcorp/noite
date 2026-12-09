@@ -18,10 +18,10 @@ use crate::AppState;
 use crate::{Readiness, ReadyFailure};
 
 /// Live cgroup contribution to `/ready`: a failed fleet limit trips
-/// install-wide containment after boot, so `multi` refuses exactly like a
-/// boot-time failure while `single` keeps warning.
+/// install-wide containment after boot, so `multi` and `hosted` refuse
+/// exactly like a boot-time failure while `single` keeps warning.
 fn cgroup_readiness(tenancy: &Tenancy, active: bool, detail: &str) -> Option<ReadyFailure> {
-    (!active && *tenancy == Tenancy::Multi).then(|| ReadyFailure::Cgroups(detail.to_string()))
+    (!active && tenancy.enforces_isolation()).then(|| ReadyFailure::Cgroups(detail.to_string()))
 }
 
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -62,10 +62,11 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     {
         let iso = state.isolation.read().await;
         // The live probe, not the boot snapshot: a capability that failed
-        // after boot blocks here exactly like a boot-time failure. Only a
-        // `multi` install blocks (single runs the checks and warns).
+        // after boot blocks here exactly like a boot-time failure. Only an
+        // enforcing install (`multi`, `hosted`) blocks; single runs the
+        // checks and warns.
         let iso_failures = iso.failures();
-        if iso.tenancy == "multi" && !iso_failures.is_empty() {
+        if iso.blocked() {
             failures.push(ReadyFailure::Isolation(iso_failures.join("; ")));
         }
     }

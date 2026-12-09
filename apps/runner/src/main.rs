@@ -350,9 +350,9 @@ async fn main() -> anyhow::Result<()> {
         tenancy = %config.tenancy.as_str(),
         "tenant bucket credentials"
     );
-    if !config.credentials.is_scoped() && config.tenancy == crate::config::Tenancy::Multi {
+    if !config.credentials.is_scoped() && config.tenancy.enforces_isolation() {
         tracing::warn!(
-            "multi-tenant install runs fleets with the root bucket keys: \
+            "multi/hosted-tenant install runs fleets with the root bucket keys: \
              a compromised fleet process can reach every prefix (SPEC, Scoped credentials)"
         );
     }

@@ -66,10 +66,10 @@ pub struct IsolationStatus {
 }
 
 impl IsolationStatus {
-    /// Hard failure in multi (blocks `/ready` and builds). Derived, never
+    /// Hard failure in multi/hosted (blocks `/ready` and builds). Derived, never
     /// stored: the boot warnings plus anything that failed since.
     pub fn blocked(&self) -> bool {
-        self.tenancy == "multi" && !self.failures().is_empty()
+        matches!(self.tenancy.as_str(), "multi" | "hosted") && !self.failures().is_empty()
     }
 
     /// Everything that makes the isolation checks fail right now, as
@@ -163,12 +163,12 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
     .into_iter()
     .filter_map(|(name, cap)| cap.failure().map(|why| format!("{name}: {why}")))
     .collect();
-    // Root bucket keys in multi are explicit, not silent: warn loudly here
+    // Root bucket keys in multi/hosted are explicit, not silent: warn loudly here
     // (and in the boot log, /ready and doctor) without blocking.
     let credentials = cfg.credentials.summary();
     if !cfg.credentials.is_scoped() {
-        if cfg.tenancy == Tenancy::Multi {
-            tracing::warn!(credentials = %credentials, "multi-tenant install without scoped bucket keys");
+        if cfg.tenancy.enforces_isolation() {
+            tracing::warn!(credentials = %credentials, "multi/hosted-tenant install without scoped bucket keys");
         }
         problems.push(format!(
             "tenant fleets hold the root bucket keys ({credentials})"
@@ -196,7 +196,7 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
         credentials,
     };
     if status.blocked() {
-        tracing::error!(tenancy = "multi", problems = ?problems, "isolation self-check failed");
+        tracing::error!(tenancy = %cfg.tenancy.as_str(), problems = ?problems, "isolation self-check failed");
     } else if !problems.is_empty() {
         tracing::warn!(tenancy = %cfg.tenancy.as_str(), problems = ?problems, "isolation self-check warnings");
     }

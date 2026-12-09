@@ -1289,7 +1289,7 @@ pub(crate) async fn fleet_memory_mb(pool: &SqlitePool, cfg: &Config, app_id: &st
         stored,
         cfg.fleet_memory_mb,
         cfg.fleet_memory_max_mb,
-        matches!(cfg.tenancy, crate::config::Tenancy::Multi),
+        cfg.tenancy.enforces_isolation(),
     )
 }
 
@@ -1911,15 +1911,15 @@ async fn spawn_fleet_inner(
     // supervisor restarts the fleet) instead of every fleet shedding.
     let fleet_cgroup = match crate::host::cgroups::anchor() {
         None => {
-            // `multi` promises every tenant fleet its own cgroup leaf. Without
-            // an anchor this spawn can only run it in the shared group, so it
-            // fails closed rather than silently running uncapped: boot's
-            // isolation check already reports the missing anchor (`/ready`
-            // 503), and this is the spawn that must not happen anyway.
-            if cfg.tenancy == crate::config::Tenancy::Multi {
+            // `multi` and `hosted` promise every tenant fleet its own cgroup
+            // leaf. Without an anchor this spawn can only run it in the shared
+            // group, so it fails closed rather than silently running uncapped:
+            // boot's isolation check already reports the missing anchor
+            // (`/ready` 503), and this is the spawn that must not happen anyway.
+            if cfg.tenancy.enforces_isolation() {
                 fleet_gone_cleanup(procs, &key, epoch).await;
                 return Err(anyhow::anyhow!(
-                    "multi tenancy requires per-fleet cgroups, but the runner has no cgroup anchor (see /ready isolation); refusing to spawn {key} uncapped"
+                    "enforcing tenancy requires per-fleet cgroups, but the runner has no cgroup anchor (see /ready isolation); refusing to spawn {key} uncapped"
                 ));
             }
             None
@@ -1933,15 +1933,15 @@ async fn spawn_fleet_inner(
                 Ok(dir) => Some(dir),
                 Err(e) => {
                     // `ensure_fleet_cgroup` already tripped containment
-                    // (`note_limit_failed`). In `multi` a fleet without its
-                    // own leaf would run uncapped, so the spawn fails closed
+                    // (`note_limit_failed`). In `multi`/`hosted` a fleet without
+                    // its own leaf would run uncapped, so the spawn fails closed
                     // instead — the same rule as a refused `cgroup.procs`
                     // move. `single` is one operator's own box: warn and run
                     // in the shared group, as before.
-                    if cfg.tenancy == crate::config::Tenancy::Multi {
+                    if cfg.tenancy.enforces_isolation() {
                         fleet_gone_cleanup(procs, &key, epoch).await;
                         return Err(anyhow::anyhow!(
-                            "fleet {key} could not get its cgroup leaf in multi: {e:#}"
+                            "fleet {key} could not get its cgroup leaf in enforcing tenancy: {e:#}"
                         ));
                     }
                     tracing::warn!(fleet = %key, error = %e, "fleet cgroup unavailable; shared cgroup");

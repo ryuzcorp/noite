@@ -98,7 +98,9 @@ fn limits_view(cfg: &Config, limit: &AppLimit) -> LimitsView {
             client_rpm: cfg.edge.client_rpm,
             app_rpm: cfg.edge.app_rpm,
             memory_mb: cfg.fleet_memory_mb,
-            memory_max_mb: matches!(cfg.tenancy, crate::config::Tenancy::Multi)
+            memory_max_mb: cfg
+                .tenancy
+                .enforces_isolation()
                 .then_some(cfg.fleet_memory_max_mb),
             default_sleep_after_s: cfg.sleep_after_s,
         },
@@ -106,8 +108,8 @@ fn limits_view(cfg: &Config, limit: &AppLimit) -> LimitsView {
 }
 
 /// Whether a per-app memory override is storable: the shared 64 MiB floor
-/// everywhere, and in `multi` the operator's ceiling (a tenant can only
-/// lower its cap, never raise it past this). `None` clears back to the
+/// everywhere, and in `multi`/`hosted` the operator's ceiling (a tenant can
+/// only lower its cap, never raise it past this). `None` clears back to the
 /// platform default in both modes.
 fn check_memory_override(
     tenancy: &crate::config::Tenancy,
@@ -122,9 +124,9 @@ fn check_memory_override(
             "memory must be between {MIN_FLEET_MEMORY_MB} and {MAX_FLEET_MEMORY_MB} MiB"
         )));
     }
-    if *tenancy == crate::config::Tenancy::Multi && (v as u64) > u64::from(ceiling_mb) {
+    if tenancy.enforces_isolation() && (v as u64) > u64::from(ceiling_mb) {
         return Err(ApiError::bad(format!(
-            "memory must be at most {ceiling_mb} MiB in multi-tenant mode (operator ceiling RUNNER_FLEET_MEMORY_MAX_MB)"
+            "memory must be at most {ceiling_mb} MiB in multi/hosted-tenant mode (operator ceiling RUNNER_FLEET_MEMORY_MAX_MB)"
         )));
     }
     Ok(())

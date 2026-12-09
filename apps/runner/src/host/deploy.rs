@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::config::{Config, Tenancy};
+use crate::config::Config;
 use crate::db;
 use crate::deployment_target::{
     fail_if_queued, get_deployment, get_target, queued_attempts, record_attempt_deploy_id,
@@ -2003,10 +2003,10 @@ async fn deploy_inner_stages(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    // Tenancy gate (SPEC, Tenancy mode): multi-tenant builds require the uid
-    // drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
+    // Tenancy gate (SPEC, Tenancy mode): multi/hosted-tenant builds require the
+    // uid drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
     // than running tenant scripts as itself with platform secrets in reach.
-    let multi = cfg.tenancy == Tenancy::Multi;
+    let multi = cfg.tenancy.enforces_isolation();
     if multi && cfg.build_uid_base.is_none() {
         anyhow::bail!(
             "build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode"
