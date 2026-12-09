@@ -502,4 +502,212 @@ mod tests {
         assert!(rows >= 2, "mint and denial audited, got {rows}");
         harness.finish().await;
     }
+
+    async fn http(
+        h: &Harness,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let mut builder = axum::http::Request::builder().method(method).uri(path);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(value.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("router call");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, value)
+    }
+
+    async fn service_bearer(pool: &sqlx::SqlitePool, scopes: &[Scope]) -> String {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "service", "test")
+            .await
+            .expect("seed service principal");
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: scopes.to_vec(),
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint service grant");
+        bearer
+    }
+
+    /// The grant plane over HTTP: mint (201), use on the own project
+    /// (200), cross-project confinement (403), no re-minting (403),
+    /// expiry (401), sandbox refusal (400), and the service's own
+    /// ceiling — no instance:admin mint, no invites, no OIDC trust.
+    #[tokio::test]
+    async fn grants_plane_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app_a = harness.seed_app("grant-a").await;
+        let app_b = harness.seed_app("grant-b").await;
+        let service = service_bearer(pool, Scope::SERVICE_INSTANCE_SCOPES).await;
+        // Mint over HTTP: 201 with a single-use bearer.
+        let (status, minted) = http(
+            &harness,
+            "POST",
+            "/v2/grants",
+            Some(&service),
+            Some(serde_json::json!({
+                "projectId": app_a.id,
+                "scopes": ["project:read"],
+                "ttlSecs": 60,
+                "label": "mcp:commit",
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        let bearer = minted
+            .get("bearer")
+            .and_then(|v| v.as_str())
+            .expect("minted bearer")
+            .to_string();
+        // The minted grant reads its own project and no other.
+        let (status, _) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}", app_a.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let (status, _) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}", app_b.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // A project grant never mints, even for its own project.
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/grants",
+            Some(&bearer),
+            Some(serde_json::json!({
+                "projectId": app_a.id,
+                "scopes": ["project:read"],
+                "label": "mcp:commit",
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // Sandbox and instance scopes are not mintable, even by the service.
+        for scopes in [
+            serde_json::json!(["project:sandbox"]),
+            serde_json::json!(["instance:admin"]),
+        ] {
+            let (status, _) = http(
+                &harness,
+                "POST",
+                "/v2/grants",
+                Some(&service),
+                Some(serde_json::json!({
+                    "projectId": app_a.id,
+                    "scopes": scopes,
+                    "label": "mcp:commit",
+                })),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        }
+        // A service grant without the minting scope cannot mint.
+        let narrow = service_bearer(pool, &[Scope::InstanceAudit]).await;
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/grants",
+            Some(&narrow),
+            Some(serde_json::json!({
+                "projectId": app_a.id,
+                "scopes": ["project:read"],
+                "label": "mcp:commit",
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        // An expired grant authenticates as nobody: 401, not 403.
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "service", "test")
+            .await
+            .expect("seed expired principal");
+        let (_, stale) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Project {
+                    project_id: app_a.id.clone(),
+                },
+                expires_at: Some(past),
+            },
+        )
+        .await
+        .expect("mint expired grant");
+        let (status, _) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}", app_a.id),
+            Some(&stale),
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        // The service ceiling: no principals-by-proxy — invites and OIDC
+        // trust both need instance:admin, which the service never holds.
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/invites",
+            Some(&service),
+            Some(serde_json::json!({"scopes": ["project:read"]})),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/oidc-trust",
+            Some(&service),
+            Some(serde_json::json!({
+                "repository": "o/r",
+                "scopes": ["project:read"],
+                "type": "instance",
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        harness.finish().await;
+    }
 }

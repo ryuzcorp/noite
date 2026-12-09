@@ -459,7 +459,6 @@ pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<
 /// 403 whether or not the row exists. Mutations audit under
 /// `project.create` / `project.labels` / `project.delete` (label values
 /// never reach the audit trail — only the action and outcome do).
-
 /// `POST /v2/projects` body: slug, display name, labels, and the key that
 /// makes a retry safe.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -3048,5 +3047,336 @@ mod tests {
             .expect("status again");
         assert_eq!(moved.desired_sha.as_deref(), Some(SHA_A));
         assert_eq!(moved.current_generation, 1);
+    }
+
+    /// Bearer-carrying HTTP helper: the service plane's acceptance contract
+    /// is the router's answer (status), not the handler's error value.
+    async fn http(
+        h: &Harness,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let mut builder = axum::http::Request::builder().method(method).uri(path);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(value.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(body).expect("request"))
+            .await
+            .expect("router call");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, value)
+    }
+
+    /// A live service bearer over HTTP: the full closed scope set.
+    async fn service_bearer(pool: &sqlx::SqlitePool) -> String {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "service", "test")
+            .await
+            .expect("seed service principal");
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: Scope::SERVICE_INSTANCE_SCOPES.to_vec(),
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint service grant");
+        bearer
+    }
+
+    /// The whole project lifecycle over HTTP: create (201), idempotent
+    /// retry (200, same project), label filter, patch, invalid labels
+    /// (400), delete, and the purge (GET reads 404 afterwards).
+    #[tokio::test]
+    async fn service_project_lifecycle_over_http() {
+        let harness = Harness::new().await;
+        let service = service_bearer(&harness.state.pool).await;
+        let create = serde_json::json!({
+            "slug": "svc-http",
+            "name": "HTTP Service",
+            "labels": {"outer.owner": "user-1"},
+            "idempotencyKey": "lifecycle-1",
+        });
+        let (status, body) = http(
+            &harness,
+            "POST",
+            "/v2/projects",
+            Some(&service),
+            Some(create.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("project id")
+            .to_string();
+        assert_eq!(
+            body.get("labels")
+                .and_then(|v| v.get("outer.owner"))
+                .and_then(|v| v.as_str()),
+            Some("user-1")
+        );
+        // A retry with the same key returns the first call's project.
+        let (status, again) = http(
+            &harness,
+            "POST",
+            "/v2/projects",
+            Some(&service),
+            Some(create),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again.get("id").and_then(|v| v.as_str()), Some(id.as_str()));
+        // A create without the key is refused, not defaulted (the JSON
+        // extractor rejects the missing field as 422).
+        let (status, _) = http(
+            &harness,
+            "POST",
+            "/v2/projects",
+            Some(&service),
+            Some(serde_json::json!({"slug": "no-key", "name": "No Key"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // The label filter finds it; a value it does not carry finds nothing.
+        let (status, page) = http(
+            &harness,
+            "GET",
+            "/v2/projects?label=outer.owner=user-1",
+            Some(&service),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let slugs: Vec<&str> = page
+            .get("projects")
+            .and_then(|v| v.as_array())
+            .map(|projects| {
+                projects
+                    .iter()
+                    .filter_map(|p| p.get("slug").and_then(|s| s.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(slugs.contains(&"svc-http"), "filter finds it: {slugs:?}");
+        let (status, page) = http(
+            &harness,
+            "GET",
+            "/v2/projects?label=outer.owner=user-2",
+            Some(&service),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page.get("projects")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len()),
+            Some(0)
+        );
+        // Merge and unset through PATCH; an invalid key is a 400.
+        let (status, patched) = http(
+            &harness,
+            "PATCH",
+            &format!("/v2/projects/{id}/labels"),
+            Some(&service),
+            Some(serde_json::json!({"set": {"tier": "hot"}, "unset": ["outer.owner"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            patched.get("labels"),
+            Some(&serde_json::json!({"tier": "hot"}))
+        );
+        let (status, _) = http(
+            &harness,
+            "PATCH",
+            &format!("/v2/projects/{id}/labels"),
+            Some(&service),
+            Some(serde_json::json!({"set": {"BAD KEY!": "x"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Delete, then the purge: the row no longer reads.
+        let (status, _) = http(
+            &harness,
+            "DELETE",
+            &format!("/v2/projects/{id}"),
+            Some(&service),
+            None,
+        )
+        .await;
+        assert!(
+            status == StatusCode::NO_CONTENT || status == StatusCode::ACCEPTED,
+            "delete, got {status}"
+        );
+        let mut gone = false;
+        // The purge of a fresh project is synchronous (`204`); an accepted
+        // background wipe (`202`) lands without any clock wait — yield to
+        // the runtime instead of sleeping.
+        for _ in 0..1000 {
+            let (status, _) = http(
+                &harness,
+                "GET",
+                &format!("/v2/projects/{id}"),
+                Some(&service),
+                None,
+            )
+            .await;
+            if status == StatusCode::NOT_FOUND {
+                gone = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(gone, "deleted project purges");
+        harness.finish().await;
+    }
+
+    /// Every service-plane mutation refuses without `instance:projects`:
+    /// a project grant (even for its own project), a service grant with a
+    /// narrower scope, and no bearer at all.
+    #[tokio::test]
+    async fn service_plane_refuses_without_its_scope_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let seed = seed_app(pool, "scoped-victim", 30200).await;
+        let service = service_bearer(pool).await;
+        // A project-scoped grant manages nothing, not even its own project.
+        let member_bearer = {
+            let principal = new_id();
+            authority::create_principal(pool, &principal, "service", "test")
+                .await
+                .expect("seed member principal");
+            let (_, bearer) = grants::create_grant(
+                pool,
+                &NewGrant {
+                    principal_id: principal,
+                    label: "test".into(),
+                    scopes: vec![Scope::ProjectRead],
+                    resource: Resource::Project {
+                        project_id: seed.id.clone(),
+                    },
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect("mint member grant");
+            bearer
+        };
+        // A service grant carrying only the audit scope cannot manage.
+        let narrow_principal = new_id();
+        authority::create_principal(pool, &narrow_principal, "service", "test")
+            .await
+            .expect("seed narrow principal");
+        let (_, narrow) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: narrow_principal,
+                label: "test".into(),
+                scopes: vec![Scope::InstanceAudit],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint narrow grant");
+        let create = Some(serde_json::json!({
+            "slug": "refused", "name": "Refused",
+            "labels": {}, "idempotencyKey": "refuse-1",
+        }));
+        for bearer in [Some(member_bearer.as_str()), Some(narrow.as_str()), None] {
+            let (status, _) = http(&harness, "POST", "/v2/projects", bearer, create.clone()).await;
+            assert_eq!(
+                status,
+                if bearer.is_none() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            let (status, _) = http(
+                &harness,
+                "PATCH",
+                &format!("/v2/projects/{}/labels", seed.id),
+                bearer,
+                Some(serde_json::json!({"set": {"a": "b"}})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                if bearer.is_none() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            let (status, _) = http(
+                &harness,
+                "DELETE",
+                &format!("/v2/projects/{}", seed.id),
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(
+                status,
+                if bearer.is_none() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            // Scope before existence: a missing project reads the same.
+            let (status, _) = http(
+                &harness,
+                "GET",
+                "/v2/projects/no-such-project",
+                bearer,
+                None,
+            )
+            .await;
+            assert_eq!(
+                status,
+                if bearer.is_none() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+        }
+        // The full service grant still manages: the seed survives the refusals.
+        let (status, _) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}", seed.id),
+            Some(&service),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        harness.finish().await;
     }
 }

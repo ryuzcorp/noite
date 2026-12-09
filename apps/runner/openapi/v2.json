@@ -13,6 +13,98 @@
         ],
         "type": "object"
       },
+      "AuditEntryView": {
+        "description": "One stored audit row, exactly as the writers left it.",
+        "properties": {
+          "action": {
+            "description": "What happened (`grant.mint`, `project.create`, …).",
+            "type": "string"
+          },
+          "actorId": {
+            "description": "Minting principal (empty for unauthenticated bootstrap rows).",
+            "type": "string"
+          },
+          "grantId": {
+            "description": "Grant used (empty for admin-socket rows).",
+            "type": "string"
+          },
+          "id": {
+            "description": "Monotonic row id; the paging cursor.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "description": "Fixed-word outcome (`ok`, `denied`, `failed`, `accepted`).",
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Project the mutation acted on, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes": {
+            "description": "Scopes the grant carried.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sha": {
+            "description": "Commit the mutation pinned, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetId": {
+            "description": "Target the mutation acted on, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ts": {
+            "description": "When the row was written (ISO-8601 UTC).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "ts",
+          "actorId",
+          "grantId",
+          "action",
+          "scopes",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "AuditPage": {
+        "description": "Keyset page of [`AuditEntryView`]: `next_cursor` carries the next page's\n`cursor`, and is `None` when this page is the last one.",
+        "properties": {
+          "entries": {
+            "description": "Entries in id order, at most the requested limit.",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntryView"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Cursor for the next page, if more entries remain.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "type": "object"
+      },
       "AuthError": {
         "description": "Fixed-shape error body: machine word plus a generic description. Secrets\nnever appear here (or in the logs below: see `deny`).",
         "properties": {
@@ -97,6 +189,39 @@
         },
         "required": [
           "sourceRef"
+        ],
+        "type": "object"
+      },
+      "CreateProjectBody": {
+        "description": "Service-plane project lifecycle (stack spec §§4.3, 4.9): create, label,\nand delete projects through `instance:projects`. Scope is verified\nbefore any existence lookup, so a grant that cannot manage projects gets\n403 whether or not the row exists. Mutations audit under\n`project.create` / `project.labels` / `project.delete` (label values\nnever reach the audit trail — only the action and outcome do).\n`POST /v2/projects` body: slug, display name, labels, and the key that\nmakes a retry safe.",
+        "properties": {
+          "idempotencyKey": {
+            "description": "Idempotency key (required): retrying with the same key returns the\nproject the first request created instead of a second project.",
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "External-owner entries (`outer.owner`, …), validated like every\nlabel write.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          },
+          "slug": {
+            "description": "DNS-safe handle; globally unique like every slug.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "name",
+          "idempotencyKey"
         ],
         "type": "object"
       },
@@ -987,6 +1112,63 @@
         ],
         "type": "object"
       },
+      "MintGrantBody": {
+        "description": "`POST /v2/grants` body.",
+        "properties": {
+          "label": {
+            "description": "Human-meaningful label for the audit trail (required, ≤ 64 bytes).",
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Project the minted grant is scoped to.",
+            "type": "string"
+          },
+          "scopes": {
+            "description": "Project scopes for the minted grant: a subset of\n[`Scope::MINTABLE_PROJECT_SCOPES`] the caller could use there.\n`project:sandbox` is never mintable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ttlSecs": {
+            "description": "Lifetime in seconds (default 900, capped at 900 and at the caller's\nremaining lifetime).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "scopes",
+          "label"
+        ],
+        "type": "object"
+      },
+      "MintedGrant": {
+        "description": "`POST /v2/grants` answer. The bearer travels here exactly once.",
+        "properties": {
+          "bearer": {
+            "description": "The bearer. Only its SHA-256 digest is ever stored.",
+            "type": "string"
+          },
+          "expiresAt": {
+            "description": "When the minted grant stops authenticating (ISO-8601 UTC).",
+            "type": "string"
+          },
+          "grantId": {
+            "description": "Grant row id (for revocation and audit joins).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grantId",
+          "bearer",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
       "MutationResult": {
         "description": "One curated D1 write or R2 delete-many outcome.",
         "properties": {
@@ -1043,6 +1225,29 @@
           "sha",
           "image"
         ],
+        "type": "object"
+      },
+      "PatchLabelsBody": {
+        "description": "`PATCH /v2/projects/{id}/labels` body: `set` upserts entries, `unset`\ndeletes them. The 16-entry cap applies to the merged result.",
+        "properties": {
+          "set": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Entries to add or overwrite.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "unset": {
+            "description": "Keys to remove. Unknown keys are ignored.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "PatchSettingsBody": {
@@ -1246,6 +1451,16 @@
             "description": "Stable project id (`app.id`).",
             "type": "string"
           },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "External-owner labels (`outer.owner`, …). Noite stores and filters\nthem but never interprets them. Absent on the wire for projects\nthat carry none.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
           "name": {
             "description": "Display name.",
             "type": "string"
@@ -1278,6 +1493,25 @@
           "desiredState",
           "createdAt",
           "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ProjectLabels": {
+        "description": "`PATCH …/labels` answer: the project's full label map after the patch.",
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The project's labels after the patch.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "labels"
         ],
         "type": "object"
       },
@@ -3347,6 +3581,61 @@
         "tags": []
       }
     },
+    "/v2/audit": {
+      "get": {
+        "operationId": "audit_handler",
+        "parameters": [
+          {
+            "description": "Last id of the previous page; absent/empty starts from the first\nentry. Must be a non-negative integer when present.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Max entries to return; defaults to 50, clamps to 1–100.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Narrow to one project. A value naming nothing reads as an empty\npage, never an error.",
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            },
+            "description": "Audit rows, id-paged"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/v2/events/stream": {
       "get": {
         "operationId": "events_stream",
@@ -3398,6 +3687,39 @@
           }
         ],
         "summary": "Project event feed as server-sent events (`project:read` on the project).\nThe `projectId` selector is required: there is no instance-wide feed.\nBrowsers use `fetch`, not `EventSource`: the grant travels in the\n`Authorization` header and is rechecked on every frame.",
+        "tags": []
+      }
+    },
+    "/v2/grants": {
+      "post": {
+        "operationId": "mint_grant_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MintGrantBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MintedGrant"
+                }
+              }
+            },
+            "description": "The minted grant (bearer shown once)"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
         "tags": []
       }
     },
@@ -3927,6 +4249,15 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "description": "Label filter `key=value`: only projects carrying the entry. Both\nsides must be non-empty; the key must be a valid label key.",
+            "in": "query",
+            "name": "label",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -3947,9 +4278,78 @@
           }
         ],
         "tags": []
+      },
+      "post": {
+        "operationId": "create_project_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            },
+            "description": "The project the idempotency key already created"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            },
+            "description": "The created project"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
       }
     },
     "/v2/projects/{project_id}": {
+      "delete": {
+        "operationId": "delete_project_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Delete accepted; the purge still runs in the background"
+          },
+          "204": {
+            "description": "The project is deleted and purged"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
       "get": {
         "operationId": "get_project_handler",
         "parameters": [
@@ -5969,6 +6369,50 @@
               }
             },
             "description": "Triage applied"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/labels": {
+      "patch": {
+        "operationId": "patch_project_labels_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchLabelsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLabels"
+                }
+              }
+            },
+            "description": "The project's labels after the patch"
           }
         },
         "security": [

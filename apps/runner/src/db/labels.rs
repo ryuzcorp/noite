@@ -178,7 +178,6 @@ pub async fn projects_with_label(
 mod tests {
     use super::*;
     use crate::db::connect;
-    use crate::models::new_id;
 
     async fn pool() -> (SqlitePool, crate::testutil::TempDir) {
         let guard = crate::testutil::TempDir::new("noite-labels");

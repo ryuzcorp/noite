@@ -368,4 +368,153 @@ mod tests {
             .all(|entry| entry.project_id.as_deref() == Some("proj-3")));
         harness.finish().await;
     }
+
+    async fn http(
+        h: &Harness,
+        path: &str,
+        bearer: Option<&str>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let mut builder = axum::http::Request::builder().method("GET").uri(path);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let res = h
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::empty()).expect("request"))
+            .await
+            .expect("router call");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, value)
+    }
+
+    /// The audit trail over HTTP: the service reads it (200), paging
+    /// cursors advance, the project filter narrows, every served row is
+    /// secret-free, and anything without `instance:audit` gets 403 (401
+    /// with no bearer at all).
+    #[tokio::test]
+    async fn audit_plane_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "service", "test")
+            .await
+            .expect("seed service principal");
+        let (_, service) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: Scope::SERVICE_INSTANCE_SCOPES.to_vec(),
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint service grant");
+        // Leave rows through the real writers: two audited mints and the
+        // audited reads below.
+        let app = harness.seed_app("audit-http").await;
+        for label in ["mcp:commit", "mcp:ship"] {
+            crate::api::farol_grants::mint_grant(
+                &harness.state,
+                &authority::authenticate(pool, &service)
+                    .await
+                    .expect("db")
+                    .expect("service authenticates"),
+                crate::api::farol_grants::MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: vec!["project:read".to_string()],
+                    ttl_secs: None,
+                    label: label.to_string(),
+                },
+            )
+            .await
+            .expect("mint");
+        }
+        let (status, first) = http(&harness, "/v2/audit?limit=1", Some(&service)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(
+            first
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len()),
+            Some(1)
+        );
+        let cursor = first
+            .get("nextCursor")
+            .and_then(|v| v.as_i64())
+            .expect("more rows remain");
+        let (status, second) = http(
+            &harness,
+            &format!("/v2/audit?cursor={cursor}"),
+            Some(&service),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let second_entries = second
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .expect("entries");
+        assert!(!second_entries.is_empty());
+        assert!(second_entries
+            .iter()
+            .all(|e| e.get("id").and_then(|v| v.as_i64()).unwrap_or(0) > cursor));
+        // Served rows are secret-free: fixed vocabulary, no bearer-shaped
+        // values, no bearer/token/secret keys.
+        for entry in second_entries {
+            let text = serde_json::to_string(entry).expect("serializes");
+            assert!(!text.contains("nt_"), "audit row leaks a bearer: {text}");
+            let keys: Vec<&str> = entry
+                .as_object()
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            for forbidden in ["bearer", "token", "secret", "ciphertext"] {
+                assert!(!keys.contains(&forbidden), "audit row carries {forbidden}");
+            }
+        }
+        // The project filter narrows to the project's own mints.
+        let (status, filtered) = http(
+            &harness,
+            &format!("/v2/audit?project={}", app.id),
+            Some(&service),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let filtered_entries = filtered
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .expect("entries");
+        assert!(!filtered_entries.is_empty());
+        assert!(filtered_entries
+            .iter()
+            .all(|e| { e.get("projectId").and_then(|v| v.as_str()) == Some(app.id.as_str()) }));
+        // A grant without the audit scope learns nothing; no bearer is 401.
+        let narrow_principal = new_id();
+        authority::create_principal(pool, &narrow_principal, "service", "test")
+            .await
+            .expect("seed narrow principal");
+        let (_, narrow) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: narrow_principal,
+                label: "test".into(),
+                scopes: vec![Scope::InstanceProjects],
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint narrow grant");
+        let (status, _) = http(&harness, "/v2/audit", Some(&narrow)).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        let (status, _) = http(&harness, "/v2/audit", None).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        harness.finish().await;
+    }
 }

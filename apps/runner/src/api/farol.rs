@@ -242,6 +242,7 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
     api.merge(farol_ops::OpsApi::openapi());
     api.merge(farol_pairing::PairingApi::openapi());
     api.merge(farol_replay::ReplayApi::openapi());
+    api.merge(farol_previews::PreviewApi::openapi());
     api.merge(farol_sandbox::SandboxApi::openapi());
     api.merge(farol_streams::StreamsApi::openapi());
     api.merge(farol_workflows::WorkflowsApi::openapi());
@@ -548,6 +549,9 @@ mod tests {
         let served = serde_json::to_value(&api).unwrap();
         for route in [
             "/v2/projects",
+            "/v2/projects/{project_id}/labels",
+            "/v2/grants",
+            "/v2/audit",
             "/v2/projects/{project_id}",
             "/v2/projects/{project_id}/deployments",
             "/v2/projects/{project_id}/deployments/{deployment_id}",
