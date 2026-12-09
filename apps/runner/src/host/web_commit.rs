@@ -237,6 +237,33 @@ async fn resolve_for(
     }
 }
 
+/// The tip of one v2 draft ref in the local read mirror, or `None` when the
+/// ref is absent. `list_refs` covers only branches and tags (the Git
+/// advertisement's scope), so only a validated draft ref is read here and a
+/// branch keeps coming from `list_refs`.
+///
+/// `for-each-ref` exits 0 with empty output for a missing ref, so "absent" is
+/// a real answer while a failed git run stays an error: folding the two
+/// together would turn an append into the create-only CAS below and refuse
+/// it as `tip_moved` even against the correct parent.
+async fn draft_tip(bare: &std::path::Path, refname: &str) -> anyhow::Result<Option<String>> {
+    debug_assert!(forge::is_draft_ref(refname));
+    let out = forge::git_out(
+        bare,
+        &["for-each-ref", "--format=%(objectname) %(refname)", refname],
+    )
+    .await?;
+    for line in out.lines() {
+        let Some((sha, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if name.trim() == refname {
+            return Ok(Some(sha.trim().to_lowercase()));
+        }
+    }
+    Ok(None)
+}
+
 /// The shared commit path: validate, resolve the parent, check the
 /// precondition and the blob pins, build the commit, publish with the same
 /// CAS the check used so a racing writer cannot slip through.
@@ -274,7 +301,19 @@ async fn commit_inner(
     let refs = list_refs(&bare).await?;
     // The ref this commit moves, and the parent it grows from: an existing
     // ref grows from its own tip (fromSha/main/root on creation).
-    let existing = refs.get(refname).cloned();
+    //
+    // `list_refs` indexes the Git advertisement's scope (branches and tags),
+    // so a v2 draft ref — hidden from that advertisement by design — is
+    // never in it. Read a draft's tip straight from the same mirror instead:
+    // missing must mean the ref really is absent, never that git failed, or
+    // an append would degrade to a create-only CAS and be refused as
+    // `tip_moved` even with the right parent.
+    let draft_target = scope == ResolveScope::Api && forge::is_draft_ref(refname);
+    let existing = if draft_target {
+        draft_tip(&bare, refname).await?
+    } else {
+        refs.get(refname).cloned()
+    };
     let parent = match &existing {
         Some(sha) => Some(sha.clone()),
         None => match from_sha {
@@ -298,7 +337,7 @@ async fn commit_inner(
         // seed ref) is refused as `invalid ref` instead of silently
         // accepted.
         Some(tip) if existing.is_none() => {
-            if scope == ResolveScope::Api && forge::is_draft_ref(refname) {
+            if draft_target {
                 forge::resolve_ref(&bare, tip).await?;
             } else {
                 resolve_for(&bare, scope, tip).await?;
@@ -306,18 +345,17 @@ async fn commit_inner(
             None
         }
         Some(tip) => {
-            let tip_sha = if scope == ResolveScope::Api && forge::is_draft_ref(refname) {
+            let tip_sha = if draft_target {
                 forge::resolve_ref(&bare, tip).await?
             } else {
                 resolve_for(&bare, scope, tip).await?
             };
-            let current = refs.get(refname).cloned();
-            if current.as_deref() != Some(tip_sha.as_str()) {
-                bail!("tip moved under this update: {refname} is {current:?}, expected {tip_sha}");
+            if existing.as_deref() != Some(tip_sha.as_str()) {
+                bail!("tip moved under this update: {refname} is {existing:?}, expected {tip_sha}");
             }
             Some(tip_sha)
         }
-        None => refs.get(refname).cloned(),
+        None => existing.clone(),
     };
     // Per-file pins, against the parent the commit will grow from: an absent
     // file and a changed blob both read as a conflict naming both sides, so

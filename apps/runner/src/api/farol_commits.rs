@@ -2786,6 +2786,156 @@ mod tests {
         h.finish().await;
     }
 
+    /// A draft ref is hidden from `list_refs` (branches and tags only), so an
+    /// append must discover its real tip in the mirror: the second commit
+    /// grows from the draft's own tip and CASes against it, a replay of the
+    /// same key returns the first sha, and a stale parent is a 409 that
+    /// leaves the ref and tree exactly where they were.
+    #[tokio::test]
+    async fn draft_append_cas_replay_and_stale() {
+        let h = Harness::new().await;
+        let app = h.seed_app("append-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+
+        // Create the draft on top of `main`.
+        let mut first = commit_put("src/one.ts", "one\n");
+        first["mode"] = json!("draft");
+        first["draft"] = json!("ap1");
+        first["parent"] = json!(t0.clone());
+        first["idempotencyKey"] = json!("append-1");
+        let (status, created) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(first.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let d1 = created["sha"].as_str().expect("sha").to_string();
+        assert_eq!(created["ref"], "refs/drafts/ap1");
+
+        // Append: the explicit parent is the draft's own (draft-only) sha.
+        let mut second = commit_put("src/two.ts", "two\n");
+        second["mode"] = json!("draft");
+        second["draft"] = json!("ap1");
+        second["parent"] = json!(d1.clone());
+        second["idempotencyKey"] = json!("append-2");
+        let (status, created) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(second.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let d2 = created["sha"].as_str().expect("sha").to_string();
+        assert_ne!(d2, d1);
+
+        // The draft reads back at its new tip, carrying both files; `main`
+        // never moved.
+        let (status, dtree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=refs/drafts/ap1", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dtree["sha"], d2);
+        assert!(dtree.to_string().contains("src/one.ts"));
+        assert!(dtree.to_string().contains("src/two.ts"));
+        let (_, file) = req(
+            &h,
+            "GET",
+            &format!(
+                "/v2/projects/{}/files/src/two.ts?ref=refs/drafts/ap1",
+                app.id
+            ),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(file["text"], "two\n");
+        let (_, main_tree) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(main_tree["sha"], t0);
+        assert!(!main_tree.to_string().contains("src/one.ts"));
+
+        // Replaying the same key and body returns the second commit, never a
+        // new one.
+        let (status, replay) =
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(second)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["sha"], d2);
+
+        // A stale parent (the pre-append tip) loses the compare-and-swap and
+        // does not move the ref or change its tree.
+        let mut stale = commit_put("src/three.ts", "three\n");
+        stale["mode"] = json!("draft");
+        stale["draft"] = json!("ap1");
+        stale["parent"] = json!(d1.clone());
+        stale["idempotencyKey"] = json!("append-3");
+        let (status, body) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(stale)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "tip_moved");
+        let (_, after) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=refs/drafts/ap1", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(after["sha"], d2);
+        assert!(!after.to_string().contains("src/three.ts"));
+
+        // No parent still appends to the draft's current tip (never resets it
+        // to `main`), CASing against that tip.
+        let mut third = commit_put("src/four.ts", "four\n");
+        third["mode"] = json!("draft");
+        third["draft"] = json!("ap1");
+        third["idempotencyKey"] = json!("append-4");
+        let (status, created) =
+            req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(third)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let d3 = created["sha"].as_str().expect("sha").to_string();
+        assert_ne!(d3, d1);
+        let (_, after) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/tree?ref=refs/drafts/ap1", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(after["sha"], d3);
+        for name in ["src/one.ts", "src/two.ts", "src/four.ts"] {
+            assert!(after.to_string().contains(name), "{name}");
+        }
+
+        // Git still hides the draft and advertises only `main` at `t0`.
+        let (status, adv) = req_git_text(
+            &h,
+            &format!("/v1/git/{}/info/refs?service=git-upload-pack", app.slug),
+            &rw,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(adv.contains("refs/heads/main"));
+        assert!(!adv.contains("refs/drafts/"));
+        h.finish().await;
+    }
+
     /// Promotion is fast-forward-only: a moved `main` refuses with
     /// `tip_moved`, a diverged draft with a plain 409 (never a rewrite).
     #[tokio::test]
