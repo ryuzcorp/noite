@@ -796,6 +796,41 @@ pub async fn s3_cp_upload(cfg: &Config, src: &Path, key: &str) -> anyhow::Result
         .map(|_| ())
 }
 
+/// A presigned GET URL for one instance-bucket key, signed against the public
+/// endpoint so the caller's browser (or Outer) can fetch it directly. Pure
+/// signing, no I/O: works offline and never touches the object. The caller
+/// gates access before minting — the URL itself carries the full read.
+pub(crate) fn s3_presign_get(
+    cfg: &Config,
+    key: &str,
+    ttl: Duration,
+) -> anyhow::Result<String> {
+    let endpoint: reqwest::Url = cfg
+        .s3_public_endpoint
+        .parse()
+        .with_context(|| {
+            format!(
+                "S3_PUBLIC_ENDPOINT is not a URL: {}",
+                cfg.s3_public_endpoint
+            )
+        })?;
+    let handle = Bucket::new(
+        endpoint,
+        UrlStyle::Path,
+        cfg.s3_bucket.clone(),
+        cfg.aws_region.clone(),
+    )
+    .context("S3 bucket handle")?;
+    let creds = Credentials::new(
+        cfg.aws_access_key_id.clone(),
+        cfg.aws_secret_access_key.clone(),
+    );
+    Ok(handle
+        .get_object(Some(&creds), key)
+        .sign(ttl)
+        .to_string())
+}
+
 pub async fn s3_delete_key(cfg: &Config, key: &str) -> anyhow::Result<()> {
     let bucket = cfg.s3_bucket.clone();
     let (handle, creds) = s3_bucket(cfg, &bucket)?;

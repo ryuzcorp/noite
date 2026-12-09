@@ -92,7 +92,8 @@ pub use errors::{
 };
 pub use events::{
     get_app_user_props, inc_app_insight, insert_app_event, list_app_channels, list_app_events,
-    list_app_insights, set_app_insight, upsert_app_user_props,
+    list_app_events_after, list_app_insights, max_app_event_rowid, set_app_insight,
+    upsert_app_user_props,
 };
 pub use ingest_keys::{app_for_project, get_or_create_ingest_key, rotate_ingest_key};
 pub use instance_setting::{

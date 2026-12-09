@@ -71,6 +71,79 @@ pub async fn list_app_events(
     }
 }
 
+/// One tenant event with its stable cursor: `rowid` orders every insert,
+/// so `(rowid)` pages while `(ts)` ties collide. Oldest first, so a
+/// consumer advances `after` to the last row it kept and misses nothing.
+#[derive(Debug, sqlx::FromRow)]
+struct EventCursorRow {
+    rowid: i64,
+    #[sqlx(flatten)]
+    event: crate::models::AppEvent,
+}
+
+pub async fn list_app_events_after(
+    pool: &SqlitePool,
+    app_id: &str,
+    channel: Option<&str>,
+    after_rowid: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<(i64, AppEvent)>> {
+    let rows: Vec<EventCursorRow> = match channel {
+        Some(c) => {
+            sqlx::query_as(
+                r#"SELECT rowid, id, app_id, channel, event, description, icon, tags, user_id, ts
+                   FROM app_event WHERE app_id = ? AND channel = ? AND rowid > ?
+                   ORDER BY rowid ASC LIMIT ?"#,
+            )
+            .bind(app_id)
+            .bind(c)
+            .bind(after_rowid)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as(
+                r#"SELECT rowid, id, app_id, channel, event, description, icon, tags, user_id, ts
+                   FROM app_event WHERE app_id = ? AND rowid > ?
+                   ORDER BY rowid ASC LIMIT ?"#,
+            )
+            .bind(app_id)
+            .bind(after_rowid)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+        }
+    }?;
+    Ok(rows.into_iter().map(|row| (row.rowid, row.event)).collect())
+}
+
+/// Newest `rowid` for one project (and optional channel): the cursor a new
+/// subscriber starts from, and the `id:` every snapshot frame carries. 0
+/// when the project has no events yet.
+pub async fn max_app_event_rowid(
+    pool: &SqlitePool,
+    app_id: &str,
+    channel: Option<&str>,
+) -> sqlx::Result<i64> {
+    let rowid: Option<i64> = match channel {
+        Some(c) => {
+            sqlx::query_scalar("SELECT MAX(rowid) FROM app_event WHERE app_id = ? AND channel = ?")
+                .bind(app_id)
+                .bind(c)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => {
+            sqlx::query_scalar("SELECT MAX(rowid) FROM app_event WHERE app_id = ?")
+                .bind(app_id)
+                .fetch_optional(pool)
+                .await?
+        }
+    };
+    Ok(rowid.unwrap_or(0))
+}
+
 pub async fn list_app_channels(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT channel FROM app_event WHERE app_id = ? ORDER BY channel ASC",

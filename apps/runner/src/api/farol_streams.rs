@@ -44,7 +44,9 @@ pub fn router() -> Router<AppState> {
             get(deployment_stream),
         )
 }
-
+/// Cap on one stream-open replay burst: a gap past this needs the
+/// cursor-paged REST endpoint, which pages without bound.
+const REPLAY_LIMIT: i64 = 200;
 /// OpenAPI surface of this module: the three SSE stream routes. The body
 /// is the raw event stream (`text/event-stream`); the parent merges this
 /// into the combined v2 document and supplies the shared security scheme.
@@ -64,6 +66,12 @@ struct EventsStreamQuery {
     channel: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
+    /// Resume cursor: the rowid after which to replay. Absent starts the
+    /// live tail with no replay; `Last-Event-ID` fills the same role when
+    /// the query param is absent, so standard `EventSource` reconnects
+    /// resume without client code.
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -88,12 +96,16 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "bearer token required").into_response()
 }
 
-/// What one live-loop tick decided: emit, withhold, or stop delivery.
+/// What one live-loop tick decided: emit, withhold, or stop delivery. A
+/// frame carries the SSE `id:` its snapshot covers (`None` for streams
+/// without a cursor contract): the id rides beside the machine, which only
+/// compares payloads — every stream whose data changes refetches its id in
+/// the same tick, so the latest id always matches the latest payload.
 enum Gated {
-    Frame(String),
+    Frame { data: String, id: Option<String> },
     /// Datastore or snapshot failure: no frame this tick, retry the next.
     Hold,
-    /// Unknown, revoked, expired, or no-longer-admitted bearer: end at once.
+    /// Unknown, revoked, expired, or no-longer-admitted credential: end at once.
     Revoked,
     /// The project or target vanished: end at once (reopening 404s).
     Gone,
@@ -239,6 +251,8 @@ fn spawn_poll_stream<S, F>(
     interval: Duration,
     gated: F,
     yield_gate: YieldGate,
+    initial: Vec<Event>,
+    resumed_id: Option<String>,
 ) -> Response
 where
     F: FnMut() -> S + Send + 'static,
@@ -249,9 +263,23 @@ where
     let mut gated = gated;
     tokio::spawn(async move {
         let mut machine = StreamMachine::new();
+        // Replay burst first: missed events with their own `id:`s, so a
+        // reconnecting consumer sees the gap before the live tail. They ride
+        // the same channel, so the yield gate still discards them on
+        // revocation before delivery.
+        let mut pending_id: Option<String> = resumed_id;
+        for frame in initial {
+            if tx.send(Ok(frame)).await.is_err() {
+                crate::host::stats::sse_exit(scope);
+                return;
+            }
+        }
         loop {
             let gated_outcome = match tokio::time::timeout(SNAPSHOT_TIMEOUT, gated()).await {
-                Ok(Gated::Frame(data)) => Ok(StreamEvent::Snapshot(Some(data))),
+                Ok(Gated::Frame { data, id }) => {
+                    pending_id = id;
+                    Ok(StreamEvent::Snapshot(Some(data)))
+                }
                 Ok(Gated::Hold) => Ok(StreamEvent::PollFailed("snapshot withheld")),
                 Ok(Gated::Revoked) => Err("grant revoked, expired, or no longer admitted"),
                 Ok(Gated::Gone) => Err("project or target no longer exists"),
@@ -273,7 +301,11 @@ where
             }
             if let Some(data) = step.frame {
                 // A failed send means the client left; end without another event.
-                if tx.send(Ok(Event::default().data(data))).await.is_err() {
+                let mut frame = Event::default().data(data);
+                if let Some(id) = pending_id.clone() {
+                    frame = frame.id(id);
+                }
+                if tx.send(Ok(frame)).await.is_err() {
                     break;
                 }
             }
@@ -308,13 +340,21 @@ where
 /// The `projectId` selector is required: there is no instance-wide feed.
 /// Browsers use `fetch`, not `EventSource`: the grant travels in the
 /// `Authorization` header and is rechecked on every frame.
+///
+/// Resumable: `?cursor=` (or the `Last-Event-ID` header when the param is
+/// absent) replays every event after that rowid as individual `replay`
+/// frames with `id:`, before the live tail. Every snapshot frame also
+/// carries `id:` = the newest rowid it covers, so a client that tracks the
+/// last id it saw misses nothing across restarts. Gaps past
+/// [`REPLAY_LIMIT`] need the cursor-paged REST endpoint below instead.
 #[utoipa::path(
     get,
     path = "/v2/events/stream",
     params(
         ("projectId" = Option<String>, Query, description = "Project id (`project_id` is accepted too)"),
         ("channel" = Option<String>, Query, description = "Optional channel filter"),
-        ("limit" = Option<i64>, Query, description = "Optional replay limit before the live tail")
+        ("limit" = Option<i64>, Query, description = "Optional replay limit before the live tail"),
+        ("cursor" = Option<String>, Query, description = "Rowid to resume after (`Last-Event-ID` works too)")
     ),
     responses(
         (status = 200, description = "Project event feed as server-sent events", content_type = "text/event-stream", body = String),
@@ -340,8 +380,56 @@ async fn events_stream(
     let Some(token) = super::farol::bearer(&headers).map(str::to_string) else {
         return unauthorized();
     };
+    // The query param wins; the header lets standard `EventSource`
+    // reconnects resume without client code.
+    let cursor_raw = q
+        .cursor
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        });
+    let after: i64 = match cursor_raw.as_deref() {
+        None => 0,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => return ApiError::bad("cursor must be a non-negative integer").into_response(),
+        },
+    };
     let limit = q.limit.unwrap_or(200).clamp(1, 200);
     let channel = non_empty(q.channel.as_deref());
+    // The gap replay, capped: a client that slept past the cap pages the
+    // REST endpoint instead of drowning the stream.
+    let (initial, resumed_id) = match db::list_app_events_after(
+        &state.pool,
+        &app.id,
+        channel.as_deref(),
+        after,
+        REPLAY_LIMIT,
+    )
+    .await
+    {
+        Ok(rows) => {
+            let frames: Vec<Event> = rows
+                .iter()
+                .filter_map(|(rowid, event)| {
+                    serde_json::to_string(event)
+                        .ok()
+                        .map(|data| Event::default().event("replay").data(data).id(rowid.to_string()))
+                })
+                .collect();
+            let resumed = rows.last().map(|(rowid, _)| rowid.to_string());
+            (frames, resumed)
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "farol-events: replay read failed");
+            (Vec::new(), None)
+        }
+    };
     let pool = state.pool.clone();
     let app_id = app.id.clone();
     let yield_token = token.clone();
@@ -355,6 +443,11 @@ async fn events_stream(
             let app_id = app_id.clone();
             let channel = channel.clone();
             async move {
+                // The id first, then the feed: an event landing between the
+                // two reads appears in the snapshot, and the stale id replays
+                // it as a duplicate — at-least-once, never a loss.
+                let max_rowid =
+                    db::max_app_event_rowid(&pool, &app_id, channel.as_deref()).await.ok();
                 let snapshot = {
                     let feed = db::list_app_events(&pool, &app_id, channel.as_deref(), limit).await;
                     let channels = db::list_app_channels(&pool, &app_id).await;
@@ -377,7 +470,10 @@ async fn events_stream(
                     snapshot,
                     gate(&pool, &token, Scope::ProjectRead, &app_id, None).await,
                 ) {
-                    (Some(data), Gate::Open) => Gated::Frame(data),
+                    (Some(data), Gate::Open) => Gated::Frame {
+                        data,
+                        id: max_rowid.map(|n| n.to_string()),
+                    },
                     (_, Gate::Revoked) => Gated::Revoked,
                     _ => Gated::Hold,
                 }
@@ -390,6 +486,8 @@ async fn events_stream(
             target_id: None,
             scope: "farol-events",
         },
+        initial,
+        resumed_id,
     )
 }
 
@@ -453,7 +551,7 @@ async fn logs_stream(
             )
             .await
             {
-                Ok(Gated::Frame(data)) => Ok(StreamEvent::Snapshot(Some(data))),
+                Ok(Gated::Frame { data, id: _ }) => Ok(StreamEvent::Snapshot(Some(data))),
                 Ok(Gated::Hold) => Ok(StreamEvent::PollFailed("snapshot withheld")),
                 Ok(Gated::Revoked) => Err("grant revoked, expired, or no longer admitted"),
                 Ok(Gated::Gone) => Err("project or target no longer exists"),
@@ -555,7 +653,7 @@ async fn gated_log_frame(
         )
         .await,
     ) {
-        (Some(data), Gate::Open) => Gated::Frame(data),
+        (Some(data), Gate::Open) => Gated::Frame { data, id: None },
         (_, Gate::Revoked) => Gated::Revoked,
         _ => Gated::Hold,
     }
@@ -636,7 +734,7 @@ pub async fn deployment_stream(
                     )
                     .await,
                 ) {
-                    (Some(json), Gate::Open) => Gated::Frame(json),
+                    (Some(json), Gate::Open) => Gated::Frame { data: json, id: None },
                     (_, Gate::Revoked) => Gated::Revoked,
                     _ => Gated::Hold,
                 }
@@ -649,6 +747,8 @@ pub async fn deployment_stream(
             target_id: yield_target,
             scope: "farol-deployment",
         },
+        Vec::new(),
+        None,
     )
 }
 

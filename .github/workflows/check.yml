@@ -167,6 +167,7 @@ jobs:
           auth_session
           auth_token
           commit_idempotency
+          d1_snapshot
           deploy
           deployment_idempotency
           domain_cf
@@ -195,6 +196,7 @@ jobs:
           project_create_idempotency
           project_edge
           project_label
+          project_retention
           project_state
           scoped_credential
           telemetry_replay

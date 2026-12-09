@@ -940,3 +940,34 @@ CREATE TABLE IF NOT EXISTS look_tokens (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_look_tokens_app ON look_tokens(app_id);
+
+-- Per-project D1 snapshots (stack spec §4.7): SQL dumps taken through the
+-- same mutation lane and slug lock as every other D1 call, stored in the
+-- instance bucket under `backups/{slug}/d1/` — outside `fleets/{slug}/`, so
+-- tenant-scoped credentials can never reach them. One row per dump of a
+-- production database (preview snapshots are out of scope: previews are
+-- ephemeral and redeployed, never restored). The app row's DELETE
+-- cascades, and the orphaned objects are wiped by the same prefix sweep
+-- that owns `backups/{slug}/`.
+CREATE TABLE IF NOT EXISTS d1_snapshot (
+  id TEXT PRIMARY KEY NOT NULL,
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  database TEXT NOT NULL,
+  store_key TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_d1_snapshot_app_db ON d1_snapshot(app_id, database, created_at DESC);
+
+-- Per-project data policies set through PUT …/limits (stack spec §4.7):
+-- log retention in days and D1 snapshots kept per database. Absent means
+-- the platform defaults (24 h of logs, 7 snapshots per database). A table
+-- of its own (not columns on `app_limit`) so an existing install gains it
+-- at boot with no forward migration step.
+CREATE TABLE IF NOT EXISTS project_retention (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  log_retention_days INTEGER,
+  backups_keep INTEGER,
+  updated_at TEXT NOT NULL
+);
