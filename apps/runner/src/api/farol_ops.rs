@@ -145,12 +145,17 @@ pub struct EnvVarView {
     pub updated_at: String,
 }
 
-/// `POST .../env` body: which variable to write.
+/// `POST .../env` body: which variable to write. `secret: true` seals the
+/// value under the instance master key (stack spec §4.8): it is write-only
+/// on read (masked, never in audit or logs) and only the deploy inject
+/// path unseals it. Absent means plaintext, like before.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SetEnvBody {
     pub name: String,
     pub value: String,
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// One custom domain as settings serve it: the claim state, plus the
@@ -1014,17 +1019,46 @@ async fn resolve_env_address(
     }
 }
 
+/// Overlay sealed names onto masked plaintext rows: sealed wins (a name is
+/// either secret or plaintext, never both — the writers keep it that way,
+/// this does not trust it). Sealed rows always render `value: ""` with
+/// `secret: true`, even for `FLAG_*` names: the sealed value never travels.
+fn overlay_sealed_views(
+    views: Vec<EnvVarView>,
+    sealed: &[crate::db::SealedEnv],
+) -> Vec<EnvVarView> {
+    if sealed.is_empty() {
+        return views;
+    }
+    let mut by_name: std::collections::BTreeMap<String, EnvVarView> =
+        views.into_iter().map(|v| (v.name.clone(), v)).collect();
+    for row in sealed {
+        by_name.insert(
+            row.name.clone(),
+            EnvVarView {
+                name: row.name.clone(),
+                value: String::new(),
+                secret: true,
+                updated_at: row.updated_at.clone(),
+            },
+        );
+    }
+    by_name.into_values().collect()
+}
+
 /// MCP/HTTP shared read: the addressed env names with masked values.
 /// Needs `project:read` on the project, or on the named target for a
 /// target-scoped grant; a preview-only grant (no read scope) reads as 403,
 /// so preview grants never reach production secrets through this API.
+/// Sealed names (stack spec §4.8) render `value: ""` with `secret: true`;
+/// secret values never appear in any response, log, audit or error body.
 pub async fn list_env_masked(
     state: &AppState,
     access: &Access,
     project: &str,
     target: Option<&str>,
 ) -> Result<Vec<EnvVarView>, ApiError> {
-    let (_, address) = resolve_env_address(
+    let (project_id, address) = resolve_env_address(
         state,
         access,
         "env.list",
@@ -1033,21 +1067,40 @@ pub async fn list_env_masked(
         target,
     )
     .await?;
-    let rows = match address {
-        EnvAddress::Project { .. } => service::env::list(state, project.trim())
+    let (views, sealed) = match address {
+        EnvAddress::Project { .. } => {
+            let rows = service::env::list(state, project.trim())
+                .await
+                .map_err(scrub)?;
+            let sealed =
+                crate::db::list_sealed_env(&state.pool, crate::db::SecretOwner::App, &project_id)
+                    .await
+                    .map_err(|e| scrub(ApiError::internal(format!("sealed env list failed: {e}"))))?;
+            (rows.iter().map(mask_row).collect(), sealed)
+        }
+        EnvAddress::Preview { env_id, .. } => {
+            let rows = crate::db::list_env_override(&state.pool, &env_id)
+                .await
+                .map_err(|e| scrub(ApiError::internal(format!("override list failed: {e:#}"))))?;
+            let sealed = crate::db::list_sealed_env(
+                &state.pool,
+                crate::db::SecretOwner::Environment,
+                &env_id,
+            )
             .await
-            .map_err(scrub)?,
-        EnvAddress::Preview { env_id, .. } => crate::db::list_env_override(&state.pool, &env_id)
-            .await
-            .map_err(|e| scrub(ApiError::internal(format!("override list failed: {e:#}"))))?,
+            .map_err(|e| scrub(ApiError::internal(format!("sealed env list failed: {e}"))))?;
+            (rows.iter().map(mask_row).collect(), sealed)
+        }
     };
-    Ok(rows.iter().map(mask_row).collect())
+    Ok(overlay_sealed_views(views, &sealed))
 }
 
 /// MCP/HTTP shared mutation: write one variable on the addressed rows
 /// (project-level, or one preview's overrides via `?target=`). Needs
 /// `project:deploy` on the project, or on the named target for a
 /// target-scoped grant. The audit row names the variable, never its value.
+/// `secret: true` seals under the instance master key (stack spec §4.8)
+/// and the response carries the masked row, never the value.
 pub async fn set_env_var(
     state: &AppState,
     access: &Access,
@@ -1055,6 +1108,7 @@ pub async fn set_env_var(
     target: Option<&str>,
     name: &str,
     value: &str,
+    secret: bool,
 ) -> Result<EnvVarView, ApiError> {
     let (project_id, address) = resolve_env_address(
         state,
@@ -1101,14 +1155,44 @@ pub async fn set_env_var(
         .await;
         return Err(error);
     }
+    // Every writer keeps the exclusivity invariant (a name is either secret
+    // or plaintext, never both): the service setters clear the other row.
     let write = match address {
+        EnvAddress::Project { .. } if secret => service::env::set_secret(
+            state,
+            crate::db::SecretOwner::App,
+            &project_id,
+            &name,
+            value,
+        )
+        .await
+        .map_err(scrub),
         EnvAddress::Project { .. } => service::env::set(state, &project_id, &name, value)
             .await
             .map_err(scrub),
+        EnvAddress::Preview { env_id, .. } if secret => service::env::set_secret(
+            state,
+            crate::db::SecretOwner::Environment,
+            &env_id,
+            &name,
+            value,
+        )
+        .await
+        .map_err(scrub),
         EnvAddress::Preview { env_id, .. } => {
             crate::db::set_env_override(&state.pool, &env_id, &name, value)
                 .await
                 .map_err(|e| scrub(ApiError::internal(format!("override write failed: {e:#}"))))?;
+            // A v1-style plaintext write clears the sealed twin, like
+            // `service::env::set` does for project rows.
+            crate::db::delete_sealed_env(
+                &state.pool,
+                crate::db::SecretOwner::Environment,
+                &env_id,
+                &name,
+            )
+            .await
+            .map_err(|e| scrub(ApiError::internal(format!("sealed env delete failed: {e}"))))?;
             Ok(name.clone())
         }
     };
@@ -1125,13 +1209,22 @@ pub async fn set_env_var(
             )
             .await;
             let updated_at = crate::models::now_iso();
-            let (value, secret) = mask_value(&name, value);
-            Ok(EnvVarView {
-                name,
-                value,
-                secret,
-                updated_at,
-            })
+            if secret {
+                Ok(EnvVarView {
+                    name,
+                    value: String::new(),
+                    secret: true,
+                    updated_at,
+                })
+            } else {
+                let (value, is_secret) = mask_value(&name, value);
+                Ok(EnvVarView {
+                    name,
+                    value,
+                    secret: is_secret,
+                    updated_at,
+                })
+            }
         }
         Err(error) => {
             audit_mutation(
@@ -1188,6 +1281,8 @@ pub async fn delete_env_var(
         .await;
         return Err(error);
     }
+    // Delete clears both rows (a name is either secret or plaintext: a
+    // stale sealed value must never resurface under a re-set name).
     let write = match address {
         EnvAddress::Project { .. } => service::env::delete(state, &project_id, name)
             .await
@@ -1195,7 +1290,15 @@ pub async fn delete_env_var(
         EnvAddress::Preview { env_id, .. } => {
             crate::db::delete_env_override(&state.pool, &env_id, name)
                 .await
-                .map_err(|e| scrub(ApiError::internal(format!("override delete failed: {e:#}"))))
+                .map_err(|e| scrub(ApiError::internal(format!("override delete failed: {e:#}"))))?;
+            crate::db::delete_sealed_env(
+                &state.pool,
+                crate::db::SecretOwner::Environment,
+                &env_id,
+                name,
+            )
+            .await
+            .map_err(|e| scrub(ApiError::internal(format!("sealed env delete failed: {e}"))))
         }
     };
     match write {
@@ -1760,6 +1863,7 @@ async fn set_env_handler(
         query.target.as_deref(),
         &body.name,
         &body.value,
+        body.secret,
     )
     .await
     .map(Json)
@@ -2274,7 +2378,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            set_env_var(&harness.state, &reader, &app.id, None, "A", "b").await,
+            set_env_var(&harness.state, &reader, &app.id, None, "A", "b", false).await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
@@ -2517,7 +2621,7 @@ mod tests {
             },
         )
         .await;
-        let written = set_env_var(&harness.state, &deployer, &app.id, None, "ROTATED", &secret)
+        let written = set_env_var(&harness.state, &deployer, &app.id, None, "ROTATED", &secret, false)
             .await
             .expect("set env");
         assert!(written.secret);
@@ -2537,6 +2641,121 @@ mod tests {
         for (line,) in raw {
             assert!(!line.contains(&secret), "audit leaks a value: {line}");
         }
+        harness.finish().await;
+    }
+    /// Stack spec §4.8: `secret: true` seals under the instance master key.
+    /// The value is write-only on read (masked), never in `app_env`, never
+    /// in audit or error bodies; only the resolved deploy path unseals it,
+    /// and unsealing without the master key fails instead of shipping empty.
+    #[tokio::test]
+    async fn secret_env_sealed_masked_and_resolved() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("sealed").await;
+        let value = format!("live-secret-{}", new_id());
+        let deployer = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDeploy],
+            crate::authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            crate::authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // A validation failure names the rule, never the value.
+        let err = set_env_var(&harness.state, &deployer, &app.id, None, "BAD NAME", &value, true)
+            .await
+            .expect_err("bad name fails");
+        assert!(!err.to_string().contains(&value), "error leaks a value");
+        // Write the secret: the response carries the masked row only.
+        let written =
+            set_env_var(&harness.state, &deployer, &app.id, None, "API_TOKEN", &value, true)
+                .await
+                .expect("set secret");
+        assert_eq!(written.name, "API_TOKEN");
+        assert!(written.secret);
+        assert!(written.value.is_empty());
+        // No plaintext row exists; one sealed row does.
+        assert!(
+            crate::db::get_env(&harness.state.pool, &app.id, "API_TOKEN")
+                .await
+                .expect("read")
+                .is_none(),
+            "a secret never lands in app_env"
+        );
+        let sealed =
+            crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::App, &app.id)
+                .await
+                .expect("sealed");
+        assert_eq!(sealed.len(), 1);
+        // Even a FLAG_* name reads masked once sealed: the sealed value
+        // never travels, whatever the toggle rule would do.
+        set_env_var(&harness.state, &deployer, &app.id, None, "FLAG_DARK", "1", true)
+            .await
+            .expect("set sealed flag");
+        let vars = list_env_masked(&harness.state, &reader, &app.id, None)
+            .await
+            .expect("list");
+        assert_eq!(vars.len(), 2);
+        for row in &vars {
+            assert!(row.secret, "{} reads secret", row.name);
+            assert!(row.value.is_empty(), "{} reads empty", row.name);
+        }
+        let blob = serde_json::to_string(&vars).expect("json");
+        assert!(!blob.contains(&value), "list response leaks a value");
+        // The audit trail names the variable without ever carrying values.
+        let raw: Vec<(String,)> = sqlx::query_as("SELECT action || '|' || IFNULL(project_id,'') || '|' || IFNULL(sha,'') || '|' || outcome FROM audit_log")
+            .fetch_all(&harness.state.pool)
+            .await
+            .expect("audit text");
+        assert!(!raw.is_empty());
+        for (line,) in raw {
+            assert!(!line.contains(&value), "audit leaks a value: {line}");
+        }
+        // The resolved deploy paths unseal; without the master key they
+        // fail instead of shipping a missing or empty secret.
+        let master = harness.state.config.master_key.as_ref();
+        assert!(master.is_some(), "tests run with a master key");
+        for resolved in [
+            service::env::tenant_env_resolved_parts(&harness.state.pool, master, &app.id).await,
+            service::env::worker_settings_resolved_parts(&harness.state.pool, master, &app.id).await,
+        ] {
+            let pairs = resolved.expect("resolved inject");
+            assert!(
+                pairs.contains(&("API_TOKEN".to_string(), value.clone())),
+                "resolved pairs unseal: {pairs:?}"
+            );
+        }
+        let err = service::env::tenant_env_resolved_parts(&harness.state.pool, None, &app.id)
+            .await
+            .expect_err("unseal without the master key fails");
+        assert!(!err.to_string().contains(&value), "unseal error leaks a value");
+        // Toggling back to plaintext clears the sealed row: a name is
+        // either secret or plaintext, never both.
+        set_env_var(&harness.state, &deployer, &app.id, None, "API_TOKEN", "plain", false)
+            .await
+            .expect("set plaintext");
+        assert!(
+            crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::App, &app.id)
+                .await
+                .expect("sealed")
+                .iter()
+                .all(|row| row.name != "API_TOKEN"),
+            "plaintext write clears the sealed twin"
+        );
+        assert!(
+            crate::db::get_env(&harness.state.pool, &app.id, "API_TOKEN")
+                .await
+                .expect("read")
+                .is_some(),
+            "plaintext write lands in app_env"
+        );
         harness.finish().await;
     }
 
@@ -2607,6 +2826,7 @@ mod tests {
             None,
             "SECRET_TOKEN",
             "prod-secret",
+            false,
         )
         .await
         .expect("project var");
@@ -2618,6 +2838,7 @@ mod tests {
             Some(&preview_target),
             "PREVIEW_ONLY",
             "1",
+            false,
         )
         .await
         .expect("preview override");
@@ -2666,6 +2887,7 @@ mod tests {
             Some(&prod_target),
             "VIA_PROD_TARGET",
             "1",
+            false,
         )
         .await
         .expect("production-target grant writes project rows");
@@ -2725,11 +2947,12 @@ mod tests {
             Some(&preview_target),
             "SCOPED_WRITE",
             "yes",
+            false,
         )
         .await
         .expect("scoped preview write");
         assert!(matches!(
-            set_env_var(&harness.state, &scoped_deploy, &app.id, None, "ESCAPE", "x").await,
+            set_env_var(&harness.state, &scoped_deploy, &app.id, None, "ESCAPE", "x", false).await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(matches!(
@@ -2770,6 +2993,157 @@ mod tests {
             list_env_masked(&harness.state, &reader, &app.id, Some(&alien_target)).await,
             Err(ApiError::NotFound(_))
         ));
+        harness.finish().await;
+    }
+    /// Stack spec §4.8 on previews: a preview's own override seals under
+    /// its environment id, never inherits production, and both rows clear
+    /// on delete; the environment delete reaps the sealed rows too.
+    #[tokio::test]
+    async fn secret_preview_override_resolved_and_delete_clears_both() {
+        use crate::authority::Resource;
+        use crate::models::EnvironmentKind;
+        let harness = Harness::new().await;
+        let app = harness.seed_app("sealedpreview").await;
+        let preview_target = seed_target_with_attempts(
+            &harness.state.pool,
+            &app.id,
+            "refs/heads/feature",
+            TargetKind::Preview,
+            &["2026-12-01T00:00:00Z"],
+        )
+        .await;
+        let env = crate::db::create_environment(
+            &harness.state.pool,
+            &harness.state.config,
+            crate::db::NewEnvironment {
+                app_id: &app.id,
+                slug: &app.slug,
+                label: "feature",
+                kind: EnvironmentKind::Branch,
+                git_ref: "refs/heads/feature",
+                created_by: "test",
+                listen: 30030,
+                internal: 30031,
+            },
+        )
+        .await
+        .expect("preview environment");
+        let deployer = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let value = format!("preview-secret-{}", new_id());
+        // A production secret the preview must never inherit.
+        set_env_var(&harness.state, &deployer, &app.id, None, "API_TOKEN", "prod-value", true)
+            .await
+            .expect("production secret");
+        // The preview's own sealed override.
+        let written = set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            Some(&preview_target),
+            "PREVIEW_KEY",
+            &value,
+            true,
+        )
+        .await
+        .expect("preview secret");
+        assert!(written.secret);
+        assert!(written.value.is_empty());
+        assert!(
+            crate::db::get_env_override(&harness.state.pool, &env.id, "PREVIEW_KEY")
+                .await
+                .expect("read override")
+                .is_none(),
+            "a sealed override never lands in environment_env"
+        );
+        // The project address serves only its own secret; the preview
+        // address serves only its own override, masked.
+        let project_vars = list_env_masked(&harness.state, &reader, &app.id, None)
+            .await
+            .expect("project list");
+        assert!(project_vars.iter().any(|v| v.name == "API_TOKEN"));
+        assert!(!project_vars.iter().any(|v| v.name == "PREVIEW_KEY"));
+        let preview_vars =
+            list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
+                .await
+                .expect("preview list");
+        assert_eq!(
+            preview_vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            vec!["PREVIEW_KEY"]
+        );
+        assert!(preview_vars[0].secret);
+        assert!(preview_vars[0].value.is_empty());
+        // Resolved inject: the preview unseals only its own override, the
+        // project only its own secret — no heredity either way.
+        let master = harness.state.config.master_key.as_ref();
+        let env_pairs =
+            service::env::environment_tenant_env_resolved(&harness.state.pool, master, &env.id)
+                .await
+                .expect("preview resolved");
+        assert!(env_pairs.contains(&("PREVIEW_KEY".to_string(), value.clone())));
+        assert!(!env_pairs.iter().any(|(k, _)| k == "API_TOKEN"));
+        let app_pairs =
+            service::env::tenant_env_resolved_parts(&harness.state.pool, master, &app.id)
+                .await
+                .expect("project resolved");
+        assert!(!app_pairs.iter().any(|(k, _)| k == "PREVIEW_KEY"));
+        let env_vars =
+            service::env::environment_worker_settings_resolved(&harness.state.pool, master, &env.id)
+                .await
+                .expect("preview vars resolved");
+        assert!(env_vars.contains(&("PREVIEW_KEY".to_string(), value.clone())));
+        // Delete clears both rows: override and sealed twin.
+        delete_env_var(&harness.state, &deployer, &app.id, Some(&preview_target), "PREVIEW_KEY")
+            .await
+            .expect("delete override");
+        assert!(
+            crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::Environment, &env.id)
+                .await
+                .expect("sealed")
+                .is_empty(),
+            "delete clears the sealed twin"
+        );
+        let preview_vars =
+            list_env_masked(&harness.state, &reader, &app.id, Some(&preview_target))
+                .await
+                .expect("preview list");
+        assert!(preview_vars.is_empty());
+        // The environment delete reaps the sealed rows of its overrides.
+        set_env_var(
+            &harness.state,
+            &deployer,
+            &app.id,
+            Some(&preview_target),
+            "DOOMED",
+            &value,
+            true,
+        )
+        .await
+        .expect("preview secret again");
+        service::environments::delete(&harness.state, &app.id, &env.id, Some("admin"))
+            .await
+            .expect("environment delete");
+        assert!(
+            crate::db::list_sealed_env(&harness.state.pool, crate::db::SecretOwner::Environment, &env.id)
+                .await
+                .expect("sealed")
+                .is_empty(),
+            "environment delete reaps sealed overrides"
+        );
         harness.finish().await;
     }
 
@@ -3019,7 +3393,7 @@ mod tests {
         .await;
         // An invalid variable name fails validation and audits failed.
         assert!(matches!(
-            set_env_var(&harness.state, &deployer, &app.id, None, "BAD NAME", "v").await,
+            set_env_var(&harness.state, &deployer, &app.id, None, "BAD NAME", "v", false).await,
             Err(ApiError::BadRequest(_))
         ));
         assert!(

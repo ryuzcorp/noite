@@ -244,6 +244,14 @@ async fn delete_inner(
     env_teardown::teardown_env_by_id(state, &env.app_id, &env.id)
         .await
         .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    // Sealed override values go with the environment (stack spec §4.8):
+    // the rows are keyed by environment id with no FK cascade, and a
+    // re-created name must never resurrect a dead secret.
+    if let Err(e) =
+        db::delete_sealed_for_owner(&state.pool, db::SecretOwner::Environment, &env.id).await
+    {
+        tracing::warn!(env_id = %env.id, error = %e, "environment deleted but its sealed env rows remain");
+    }
     if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after environment delete");
     }
@@ -397,6 +405,11 @@ pub async fn vars_set(
     db::set_env_override(&state.pool, env_id, &name, value)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Plaintext and sealed are exclusive: a plaintext write clears the
+    // sealed twin so it can never resurface under a re-set name.
+    db::delete_sealed_env(&state.pool, db::SecretOwner::Environment, env_id, &name)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(name)
 }
 
@@ -414,6 +427,10 @@ pub async fn vars_delete(
     let app = app_or_404(state, id).await?;
     env_or_404(state, &app.id, env_id).await?;
     db::delete_env_override(&state.pool, env_id, name)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Delete clears both rows, like every other env writer.
+    db::delete_sealed_env(&state.pool, db::SecretOwner::Environment, env_id, name)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))
 }

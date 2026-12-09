@@ -158,32 +158,57 @@ fn short(e: &dyn std::fmt::Display) -> String {
     e.to_string().chars().take(160).collect()
 }
 
+/// Test stub shared by the client tests below and the service-level domain
+/// tests (`service::domains`): captures custom-hostname calls and serves a
+/// scripted status, so no real call ever leaves the test.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_stub {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    /// A stub Cloudflare API: captures custom-hostname calls, serves
-    /// scripted statuses. The client talks to it through `cf_api_base`,
-    /// so no real call ever leaves the test.
-    struct Stub {
-        addr: std::net::SocketAddr,
+    pub(crate) struct Stub {
+        pub(crate) addr: std::net::SocketAddr,
         seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
         status: Arc<Mutex<String>>,
     }
 
-    async fn stub() -> Stub {
-        let seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
-        let capture = seen.clone();
-        let status: Arc<Mutex<String>> = Arc::new(Mutex::new("pending".to_string()));
-        let current = status.clone();
-        let app = axum::Router::new().route(
-            "/client/v4/zones/{zone}/custom_hostnames/{rest}",
-            axum::routing::post(
-                move |axum::extract::Path((zone, rest)): axum::extract::Path<(String, String)>,
-                      headers: axum::http::HeaderMap,
-                      body: axum::Json<serde_json::Value>| async move {
-                    let _ = rest;
+    impl Stub {
+        pub(crate) async fn start() -> Stub {
+            Self::start_with("pending").await
+        }
+
+        pub(crate) async fn start_with(initial: &str) -> Stub {
+            let seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
+            let capture = seen.clone();
+            let status: Arc<Mutex<String>> = Arc::new(Mutex::new(initial.to_string()));
+            let current = status.clone();
+            let polled = status.clone();
+            let app = Self::app(capture, current, polled);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stub");
+            let addr = listener.local_addr().expect("stub addr");
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("stub serves");
+            });
+            Stub { addr, seen, status }
+        }
+
+        fn app(
+            capture: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
+            current: Arc<Mutex<String>>,
+            polled: Arc<Mutex<String>>,
+        ) -> axum::Router {
+            let delete_capture = capture.clone();
+            let delete_current = current.clone();
+            // The collection route takes the create POST (no id segment);
+            // the item route takes the poll GET and the delete.
+            let create = move |axum::extract::Path(zone): axum::extract::Path<String>,
+                               headers: axum::http::HeaderMap,
+                               body: axum::Json<serde_json::Value>| {
+                let capture = capture.clone();
+                let current = current.clone();
+                async move {
                     let mut value = body.0;
                     value["zone"] = serde_json::Value::String(zone);
                     value["auth"] = headers
@@ -192,6 +217,7 @@ mod tests {
                         .unwrap_or("")
                         .into();
                     value["method"] = "POST".into();
+                    let echoed = value["hostname"].clone();
                     capture.lock().unwrap().push((
                         "POST".to_string(),
                         current.lock().unwrap().clone(),
@@ -203,72 +229,101 @@ mod tests {
                             "success": true,
                             "result": {
                                 "id": "cf-host-1",
-                                "hostname": "app.example.com",
+                                "hostname": echoed,
                                 "status": current.lock().unwrap().clone(),
                             },
                         })),
                     )
-                },
+                }
+            };
+            axum::Router::new()
+                .route(
+                    "/client/v4/zones/{zone}/custom_hostnames",
+                    axum::routing::post(create),
+                )
+                .route(
+                    "/client/v4/zones/{zone}/custom_hostnames/{rest}",
+                    axum::routing::get(
+                    move |axum::extract::Path((_zone, rest)): axum::extract::Path<(String, String)>| {
+                        let polled = polled.clone();
+                        async move {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "success": true,
+                                    "result": {
+                                        "id": rest,
+                                        "hostname": "app.example.com",
+                                        "status": polled.lock().unwrap().clone(),
+                                    },
+                                })),
+                            )
+                        }
+                    },
+                )
+                .delete(
+                    move |axum::extract::Path((zone, rest)): axum::extract::Path<(
+                        String,
+                        String,
+                    )>| {
+                        let capture = delete_capture.clone();
+                        let current = delete_current.clone();
+                        async move {
+                            capture.lock().unwrap().push((
+                                "DELETE".to_string(),
+                                current.lock().unwrap().clone(),
+                                serde_json::json!({"zone": zone, "id": rest}),
+                            ));
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(
+                                    serde_json::json!({"success": true, "result": {"id": "cf-host-1"}}),
+                                ),
+                            )
+                        }
+                    },
+                ),
             )
-            .get(
-                move |axum::extract::Path((zone, rest)): axum::extract::Path<(String, String)>,
-                      headers: axum::http::HeaderMap| async move {
-                    let _ = (zone, headers);
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "success": true,
-                            "result": {
-                                "id": rest,
-                                "hostname": "app.example.com",
-                                "status": "active",
-                            },
-                        })),
-                    )
-                },
-            )
-            .delete(
-                move |axum::extract::Path((_zone, _rest)): axum::extract::Path<(
-                    String,
-                    String,
-                )>| async move {
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(
-                            serde_json::json!({"success": true, "result": {"id": "cf-host-1"}}),
-                        ),
-                    )
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind stub");
-        let addr = listener.local_addr().expect("stub addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("stub serves");
-        });
-        Stub { addr, seen, status }
-    }
+        }
 
-    fn stubbed_cfg(stub: &Stub) -> Config {
-        let mut cfg = crate::config::config_for_tests();
-        cfg.cf_api_token = Some("test-token".into());
-        cfg.cf_zone_id = Some("test-zone".into());
-        cfg.cf_api_base = format!("http://127.0.0.1:{}", stub.addr.port());
-        cfg
+        /// Script the status the stub serves from now on (`pending` holds
+        /// a verify, `active` flips it).
+        pub(crate) fn set_status(&self, status: &str) {
+            *self.status.lock().unwrap() = status.to_string();
+        }
+
+        /// Every captured call: `(method, served status, body + zone/auth)`.
+        pub(crate) fn calls(&self) -> Vec<(String, String, serde_json::Value)> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// A client config pointed at this stub (token + zone set, so the
+        /// CF path engages).
+        pub(crate) fn cfg(&self) -> Config {
+            let mut cfg = crate::config::config_for_tests();
+            cfg.cf_api_token = Some("test-token".into());
+            cfg.cf_zone_id = Some("test-zone".into());
+            cfg.cf_api_base = format!("http://127.0.0.1:{}", self.addr.port());
+            cfg
+        }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_stub::Stub;
+    use super::*;
 
     #[tokio::test]
     async fn create_registers_the_hostname_on_the_zone() {
-        let stub = stub().await;
-        let cfg = stubbed_cfg(&stub);
+        let stub = Stub::start().await;
+        let cfg = stub.cfg();
         let created = create_custom_hostname(&cfg, "app.example.com")
             .await
             .expect("create succeeds");
         assert_eq!(created.id, "cf-host-1");
         assert!(!created.is_active(), "fresh CF hostname is pending");
-        let seen = stub.seen.lock().unwrap();
+        let seen = stub.calls();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "POST");
         assert_eq!(seen[0].2["hostname"], "app.example.com");
@@ -278,8 +333,9 @@ mod tests {
 
     #[tokio::test]
     async fn poll_reports_active_and_delete_removes() {
-        let stub = stub().await;
-        let cfg = stubbed_cfg(&stub);
+        let stub = Stub::start().await;
+        stub.set_status("active");
+        let cfg = stub.cfg();
         let polled = get_custom_hostname(&cfg, "cf-host-1")
             .await
             .expect("poll succeeds");
@@ -291,14 +347,14 @@ mod tests {
 
     #[tokio::test]
     async fn unconfigured_client_makes_no_call() {
-        let stub = stub().await;
+        let stub = Stub::start().await;
         let cfg = crate::config::config_for_tests();
         assert!(cfg.cf_api_token.is_none());
         let err = create_custom_hostname(&cfg, "app.example.com")
             .await
             .expect_err("unconfigured create fails inside");
         assert!(
-            stub.seen.lock().unwrap().is_empty(),
+            stub.calls().is_empty(),
             "no credentials means no call is attempted"
         );
         assert!(!format!("{err:#}").contains("test-token"));
@@ -309,9 +365,9 @@ mod tests {
     #[tokio::test]
     async fn hostile_refusal_carries_no_token() {
         let app = axum::Router::new().route(
-            "/client/v4/zones/{zone}/custom_hostnames/{rest}",
+            "/client/v4/zones/{zone}/custom_hostnames",
             axum::routing::post(
-                |axum::extract::Path((_zone, _rest)): axum::extract::Path<(String, String)>| async move {
+                |axum::extract::Path(_zone): axum::extract::Path<String>| async move {
                     (
                         axum::http::StatusCode::FORBIDDEN,
                         axum::Json(serde_json::json!({"success": false, "errors": [{"code": 10000}]})),

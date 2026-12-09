@@ -382,6 +382,13 @@ pub async fn audit_gate(
     verdict: &GateVerdict,
 ) {
     let outcome = if verdict.proceed { "ok" } else { "failed" };
+    // The audit row carries the decision; the latency rides the debug log
+    // (the audit trail serves outcomes, never measurements per row).
+    tracing::debug!(
+        decision = %verdict.decision,
+        latency_ms = verdict.latency_ms,
+        "publish gate consulted"
+    );
     let entry = AuditEntry {
         actor_id: String::new(),
         grant_id: String::new(),

@@ -102,6 +102,8 @@ struct EnvSetArgs {
     value: String,
     #[serde(default)]
     target_id: Option<String>,
+    #[serde(default)]
+    secret: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,10 +213,10 @@ fn tools() -> Value {
           "inputSchema": {"type": "object", "required": ["projectId"],
             "properties": {"projectId": {"type": "string"}, "targetId": {"type": "string"}}, "additionalProperties": false},
           "annotations": {"readOnlyHint": true} },
-        { "name": "env_set", "description": "Write one env var; the audit row names the variable, never its value. Needs project:deploy. Optional targetId writes one preview target's own overrides.",
+        { "name": "env_set", "description": "Write one env var; the audit row names the variable, never its value. Needs project:deploy. Optional targetId writes one preview target's own overrides. Pass secret true to seal the value under the instance master key (write-only on read, only the deploy inject path unseals it).",
           "inputSchema": {"type": "object", "required": ["projectId", "name", "value"],
             "properties": {"projectId": {"type": "string"}, "name": {"type": "string"}, "value": {"type": "string"},
-              "targetId": {"type": "string"}},
+              "targetId": {"type": "string"}, "secret": {"type": "boolean"}},
             "additionalProperties": false} },
         { "name": "d1_query", "description": "Run one SQL statement (SELECT/VALUES wrapped to a row cap; everything else runs as-is) against a project's D1 database. Always needs project:data:write and is audited. Optional target addresses one preview target's own isolated storage (absent or production = production storage).",
           "inputSchema": {"type": "object", "required": ["projectId", "database", "sql"],
@@ -505,6 +507,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                     args.target_id.as_deref(),
                     &args.name,
                     &args.value,
+                    args.secret,
                 )
                 .await,
             )

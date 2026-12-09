@@ -113,6 +113,13 @@ async fn register_cf(
     let created = crate::host::cf_hostnames::create_custom_hostname(&state.config, hostname)
         .await
         .map_err(|e| ApiError::internal(format!("cloudflare registration failed: {e:#}")))?;
+    // The tracking stays keyed by our normalized hostname (every later
+    // lookup uses it); the echo is a consistency check on CF's answer.
+    debug_assert_eq!(
+        created.hostname.to_lowercase(),
+        hostname.to_lowercase(),
+        "Cloudflare echoed a different hostname"
+    );
     db::upsert_cf(&state.pool, hostname, app_id, &created.id, &created.status)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -122,7 +129,7 @@ async fn register_cf(
 /// Best-effort CF delete: the claim row is already gone, so a failure only
 /// warns (the next add/remove of the same hostname reaps the mapping).
 /// Never carries the token: the client names kinds, never credentials.
-async fn delete_cf_best_effort(state: &AppState, cf_id: &str, hostname: &str, context: &str) {
+pub(super) async fn delete_cf_best_effort(state: &AppState, cf_id: &str, hostname: &str, context: &str) {
     if let Err(e) = crate::host::cf_hostnames::delete_custom_hostname(&state.config, cf_id).await {
         tracing::warn!(
             error = %format!("{e:#}"),
@@ -299,6 +306,15 @@ pub async fn verify(
         let polled = crate::host::cf_hostnames::get_custom_hostname(&state.config, &tracked.cf_id)
             .await
             .map_err(|e| ApiError::internal(format!("cloudflare poll failed: {e:#}")))?;
+        // The previous poll state is debug context only (statuses travel,
+        // tokens never do); the row below records the new one.
+        tracing::debug!(
+            hostname,
+            previous_cf_status = %tracked.cf_status,
+            previous_poll_at = %tracked.updated_at,
+            current_cf_status = %polled.status,
+            "custom-hostname CF poll"
+        );
         db::set_cf_status(&state.pool, &hostname, app_id, &polled.status)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -402,6 +418,19 @@ mod tests {
         );
         cfg.tenancy = tenancy;
         cfg.control_extra_hosts = extra_hosts.iter().map(|host| host.to_string()).collect();
+        test_state_with(cfg, guard).await
+    }
+
+    /// Same state, but the caller supplies the config: the CF tests point
+    /// the client at the stub through `cf_api_base` (token + zone set).
+    async fn test_state_with(
+        cfg: crate::config::Config,
+        guard: crate::testutil::TempDir,
+    ) -> (
+        AppState,
+        Arc<crate::dns::FakeResolver>,
+        crate::testutil::TempDir,
+    ) {
         let fake = Arc::new(crate::dns::FakeResolver::default());
         let config = Arc::new(cfg);
         let pool = crate::db::connect(&config.database_url)
@@ -712,5 +741,181 @@ mod tests {
         }
         let rows = list(&state, &app.id, ADMIN).await.expect("list");
         assert_eq!(rows.len(), 1, "one claim row, not eight");
+    }
+    /// CF-backed state: the client points at the stub (token + zone set,
+    /// so the CF path engages) and the caller scripts its status.
+    async fn cf_state() -> (
+        AppState,
+        Arc<crate::dns::FakeResolver>,
+        crate::testutil::TempDir,
+        crate::host::cf_hostnames::test_stub::Stub,
+    ) {
+        use crate::host::cf_hostnames::test_stub::Stub;
+        let stub = Stub::start().await;
+        let guard = crate::testutil::TempDir::new("noite-domains-cf");
+        let mut cfg = stub.cfg();
+        cfg.database_url = format!(
+            "sqlite:{}?mode=rwc",
+            guard.path().join("noite.sqlite").display()
+        );
+        cfg.tenancy = Tenancy::Multi;
+        let (state, fake, guard) = test_state_with(cfg, guard).await;
+        (state, fake, guard, stub)
+    }
+
+    #[tokio::test]
+    async fn cf_add_registers_and_tracks() {
+        let (state, _fake, _guard, stub) = cf_state().await;
+        let app = seed_app(&state, "cf-add").await;
+        let rows = add(&state, &app.id, "shop.example.com", ADMIN)
+            .await
+            .expect("add");
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].is_verified(), "multi-tenancy claim starts pending");
+        // The CF object was registered, and the tracking row names it.
+        let calls = stub.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].2["hostname"], "shop.example.com");
+        let tracked = db::get_cf(&state.pool, "shop.example.com", &app.id)
+            .await
+            .expect("read tracking")
+            .expect("tracking row");
+        assert_eq!(tracked.cf_id, "cf-host-1");
+        assert_eq!(tracked.cf_status, "pending");
+        assert!(!tracked.updated_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cf_verify_pending_stays_pending() {
+        let (state, fake, _guard, _stub) = cf_state().await;
+        let app = seed_app(&state, "cf-pending").await;
+        let rows = add(&state, &app.id, "wait.example.com", ADMIN)
+            .await
+            .expect("add");
+        fake.set(
+            &dns::challenge_name("wait.example.com"),
+            vec![rows[0].token.clone()],
+        );
+        // Cloudflare still reports pending: the claim stays pending and
+        // the poll records what CF said.
+        let rows = verify(&state, &app.id, "wait.example.com", ADMIN)
+            .await
+            .expect("verify answers pending");
+        assert!(!rows[0].is_verified(), "pending CF never flips our claim");
+        let tracked = db::get_cf(&state.pool, "wait.example.com", &app.id)
+            .await
+            .expect("read tracking")
+            .expect("tracking row");
+        assert_eq!(tracked.cf_status, "pending");
+        assert!(
+            db::get_app_by_domain(&state.pool, "wait.example.com")
+                .await
+                .expect("resolve")
+                .is_none(),
+            "a pending domain gets no TLS"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_verify_active_flips_and_records() {
+        let (state, fake, _guard, stub) = cf_state().await;
+        let app = seed_app(&state, "cf-active").await;
+        let rows = add(&state, &app.id, "go.example.com", ADMIN)
+            .await
+            .expect("add");
+        fake.set(
+            &dns::challenge_name("go.example.com"),
+            vec![rows[0].token.clone()],
+        );
+        stub.set_status("active");
+        let rows = verify(&state, &app.id, "go.example.com", ADMIN)
+            .await
+            .expect("verify");
+        assert!(rows[0].is_verified(), "active CF flips our claim");
+        let tracked = db::get_cf(&state.pool, "go.example.com", &app.id)
+            .await
+            .expect("read tracking")
+            .expect("tracking row");
+        assert_eq!(tracked.cf_status, "active");
+        assert!(
+            db::get_app_by_domain(&state.pool, "go.example.com")
+                .await
+                .expect("resolve")
+                .is_some_and(|a| a.id == app.id),
+            "a verified hostname resolves"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_remove_deletes_the_object_best_effort() {
+        let (state, _fake, _guard, stub) = cf_state().await;
+        let app = seed_app(&state, "cf-remove").await;
+        add(&state, &app.id, "bye.example.com", ADMIN)
+            .await
+            .expect("add");
+        assert!(
+            db::get_cf(&state.pool, "bye.example.com", &app.id)
+                .await
+                .expect("read tracking")
+                .is_some(),
+            "tracked before remove"
+        );
+        remove(&state, &app.id, "bye.example.com", ADMIN)
+            .await
+            .expect("remove");
+        let calls = stub.calls();
+        assert!(
+            calls.iter().any(|(method, _, body)| method == "DELETE"
+                && body["id"] == "cf-host-1"),
+            "the CF object is deleted: {calls:?}"
+        );
+        assert!(
+            db::get_cf(&state.pool, "bye.example.com", &app.id)
+                .await
+                .expect("read tracking")
+                .is_none(),
+            "tracking goes with the claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_rival_cleanup_removes_the_loser_object() {
+        let (state, fake, _guard, stub) = cf_state().await;
+        let a = seed_app(&state, "cf-rival-a").await;
+        let b = seed_app(&state, "cf-rival-b").await;
+        let host = "duel.example.com";
+        add(&state, &a.id, host, ADMIN).await.expect("a claims");
+        add(&state, &b.id, host, ADMIN).await.expect("b claims");
+        let b_token = db::domain_claim(&state.pool, &b.id, host)
+            .await
+            .expect("read")
+            .expect("b claim")
+            .token;
+        fake.set(&dns::challenge_name(host), vec![b_token]);
+        stub.set_status("active");
+        verify(&state, &b.id, host, ADMIN)
+            .await
+            .expect("b verifies");
+        // The loser's tracking row is gone and its CF object was deleted.
+        assert!(
+            db::get_cf(&state.pool, host, &a.id)
+                .await
+                .expect("read tracking")
+                .is_none(),
+            "loser tracking is reaped"
+        );
+        let calls = stub.calls();
+        assert!(
+            calls.iter().any(|(method, _, _)| method == "DELETE"),
+            "the loser CF object is deleted: {calls:?}"
+        );
+        assert!(
+            db::get_cf(&state.pool, host, &b.id)
+                .await
+                .expect("read tracking")
+                .is_some(),
+            "winner tracking stays"
+        );
     }
 }

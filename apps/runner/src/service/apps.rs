@@ -781,12 +781,16 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // teardown's do: a slug or label reused after this delete must start from
     // the floor instead of inheriting the dead fleet's watermark and "already
     // compacted" hours. The labels are read before the row goes (the cascade
-    // takes the environment rows).
+    // takes the environment rows). The environment ids ride along for the
+    // sealed-env cleanup below, which is also keyed by owner id.
+    let mut env_ids: Vec<String> = Vec::new();
     let env_keys: Vec<String> = match db::list_environments(&state.pool, &app.id).await {
-        Ok(envs) => envs
-            .iter()
-            .map(|env| supervisor::env_fleet_key(&app.slug, &env.label))
-            .collect(),
+        Ok(envs) => {
+            env_ids.extend(envs.iter().map(|env| env.id.clone()));
+            envs.iter()
+                .map(|env| supervisor::env_fleet_key(&app.slug, &env.label))
+                .collect()
+        }
         Err(e) => {
             // Only in-memory marks read this: never fail a delete for it.
             tracing::warn!(app_id = %app.id, error = %e, "could not read the environments for the telemetry marks");
@@ -888,6 +892,39 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
         }
         if let Err(e) = db::delete_compactions_for(&state.pool, key).await {
             tracing::warn!(app_id = %app.id, error = %e, "app deleted but its compaction marks remain; the purge resume pass retries");
+        }
+    }
+    // Sealed env values go with the app (stack spec §4.8): project rows and
+    // every preview environment's overrides. The rows are keyed by owner id
+    // with no FK cascade; ids are never reused, but a re-set name under a
+    // re-created owner must never resurrect a dead secret. Best-effort with
+    // a loud warn, like the telemetry rows above.
+    if let Err(e) = db::delete_sealed_for_owner(&state.pool, db::SecretOwner::App, &app.id).await {
+        tracing::warn!(app_id = %app.id, error = %e, "app deleted but its sealed env rows remain");
+    }
+    for env_id in &env_ids {
+        if let Err(e) =
+            db::delete_sealed_for_owner(&state.pool, db::SecretOwner::Environment, env_id).await
+        {
+            tracing::warn!(app_id = %app.id, env_id = %env_id, error = %e, "app deleted but an environment's sealed env rows remain");
+        }
+    }
+    // Cloudflare custom hostnames go with the app (stack spec §4.5): the
+    // CF objects delete best-effort at Cloudflare first, then the tracking
+    // rows drop. A refused CF delete only warns; the claim rows are already
+    // gone with the app row's cascade.
+    match db::list_cf_for_app(&state.pool, &app.id).await {
+        Ok(tracked) => {
+            let tracked: Vec<db::DomainCf> = tracked;
+            for row in &tracked {
+                super::domains::delete_cf_best_effort(&state, &row.cf_id, &row.hostname, "app-delete").await;
+            }
+            if let Err(e) = db::delete_cf_for_app(&state.pool, &app.id).await {
+                tracing::warn!(app_id = %app.id, error = %e, "app deleted but its Cloudflare hostname tracking rows remain");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(app_id = %app.id, error = %e, "app deleted but its Cloudflare hostname tracking rows were not listed");
         }
     }
     // A reconcile tick (or a wake) that listed the app before the stop above

@@ -161,43 +161,103 @@ fn overlay_sealed(
 
 /// Project-level process env with sealed values unsealed (the deploy
 /// inject path). Replaces `db::tenant_env` where secrets may exist.
-pub async fn tenant_env_resolved(
-    state: &AppState,
+/// Fail-closed: any unseal or list failure is an error, never an empty
+/// deploy.
+pub async fn tenant_env_resolved_parts(
+    pool: &sqlx::SqlitePool,
+    master: Option<&crate::host::master_key::MasterKey>,
     app_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let pairs = db::tenant_env(&state.pool, app_id).await;
-    let sealed = db::list_sealed_env(&state.pool, db::SecretOwner::App, app_id)
+    let pairs = db::tenant_env(pool, app_id).await;
+    let sealed = db::list_sealed_env(pool, db::SecretOwner::App, app_id)
         .await
         .map_err(|e| anyhow::anyhow!("sealed env list failed: {e}"))?;
-    overlay_sealed(
-        state.config.master_key.as_ref(),
-        db::SecretOwner::App,
-        app_id,
-        pairs,
-        sealed,
-    )
+    overlay_sealed(master, db::SecretOwner::App, app_id, pairs, sealed)
 }
 
 /// Project-level Worker `vars` with sealed values unsealed. Replaces
 /// `db::worker_settings` where secrets may exist.
-pub async fn worker_settings_resolved(
-    state: &AppState,
+pub async fn worker_settings_resolved_parts(
+    pool: &sqlx::SqlitePool,
+    master: Option<&crate::host::master_key::MasterKey>,
     app_id: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let pairs = db::worker_settings(&state.pool, app_id)
+    let pairs = db::worker_settings(pool, app_id)
         .await
         .map_err(|e| anyhow::anyhow!("worker settings list failed: {e}"))?;
-    let sealed = db::list_sealed_env(&state.pool, db::SecretOwner::App, app_id)
+    let sealed = db::list_sealed_env(pool, db::SecretOwner::App, app_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("sealed env list failed: {e}"))?;
+    overlay_sealed(master, db::SecretOwner::App, app_id, pairs, sealed)
+}
+
+/// One preview environment's own overrides as process env, with its sealed
+/// values unsealed (SPEC-V2 §4.2: previews never inherit production, so
+/// the app's rows never enter — only the environment's own overrides).
+pub async fn environment_tenant_env_resolved(
+    pool: &sqlx::SqlitePool,
+    master: Option<&crate::host::master_key::MasterKey>,
+    environment_id: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for row in db::list_env_override(pool, environment_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("environment override list failed: {e}"))?
+    {
+        if row.source.is_provisioned() {
+            continue;
+        }
+        if db::env_reserved(&row.name) {
+            tracing::warn!(
+                environment_id,
+                name = %row.name,
+                "tenant env reserved; skipping environment override"
+            );
+            continue;
+        }
+        merged.insert(row.name, row.value);
+    }
+    let sealed = db::list_sealed_env(pool, db::SecretOwner::Environment, environment_id)
         .await
         .map_err(|e| anyhow::anyhow!("sealed env list failed: {e}"))?;
     overlay_sealed(
-        state.config.master_key.as_ref(),
-        db::SecretOwner::App,
-        app_id,
-        pairs,
+        master,
+        db::SecretOwner::Environment,
+        environment_id,
+        merged.into_iter().collect(),
         sealed,
     )
 }
+
+/// One preview environment's own overrides as Worker `vars`, with its
+/// sealed values unsealed. The app's rows never enter (SPEC-V2 §4.2).
+pub async fn environment_worker_settings_resolved(
+    pool: &sqlx::SqlitePool,
+    master: Option<&crate::host::master_key::MasterKey>,
+    environment_id: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for row in db::list_env_override(pool, environment_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("environment override list failed: {e}"))?
+    {
+        if row.source.is_runner_owned() {
+            continue;
+        }
+        merged.insert(row.name, row.value);
+    }
+    let sealed = db::list_sealed_env(pool, db::SecretOwner::Environment, environment_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("sealed env list failed: {e}"))?;
+    overlay_sealed(
+        master,
+        db::SecretOwner::Environment,
+        environment_id,
+        merged.into_iter().collect(),
+        sealed,
+    )
+}
+
 
 pub async fn delete(state: &AppState, id: &str, name: &str) -> Result<(), ApiError> {
     if !name_valid(name) {

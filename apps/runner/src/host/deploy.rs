@@ -1994,9 +1994,18 @@ async fn deploy_inner_stages(
     // including RUNNER_*/NOITE_*/BETTER_AUTH_*/CADDY_*/LD_*/NODE_OPTIONS/BUN_*).
     // A preview never inherits the app's variables (SPEC-V2 §4.2): the
     // fleet, the build and the release command see only its own overrides.
+    // Sealed values unseal here (stack spec §4.8): the resolved path fails
+    // the deploy on any unseal or list failure, never ships a missing or
+    // empty secret.
     let tenant = match target.environment() {
-        Some(env) => db::environment_tenant_env(pool, &app.id, &env.id).await,
-        None => db::tenant_env(pool, &app.id).await,
+        Some(env) => crate::service::env::environment_tenant_env_resolved(
+            pool,
+            cfg.master_key.as_ref(),
+            &env.id,
+        )
+        .await?,
+        None => crate::service::env::tenant_env_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
+            .await?,
     };
     let tenant_refs: Vec<(&str, &str)> = tenant
         .iter()
@@ -2629,11 +2638,20 @@ async fn deploy_inner_stages(
                 .await?;
         }
     }
+    // Sealed values unseal here too (stack spec §4.8): fail-closed like the
+    // process-env path above.
     let worker_settings = match target.environment() {
-        Some(env) => db::environment_worker_settings(pool, &app.id, &env.id).await,
-        None => db::worker_settings(pool, &app.id).await,
-    }
-    .map_err(|e| anyhow::Error::new(e).context("read the app's settings for the Worker"))?;
+        Some(env) => crate::service::env::environment_worker_settings_resolved(
+            pool,
+            cfg.master_key.as_ref(),
+            &env.id,
+        )
+        .await
+        .context("read the environment's settings for the Worker")?,
+        None => crate::service::env::worker_settings_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
+            .await
+            .context("read the app's settings for the Worker")?,
+    };
     worker_vars::check_required(
         &required_secrets,
         &worker_settings,
