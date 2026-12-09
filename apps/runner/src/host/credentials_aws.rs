@@ -329,6 +329,7 @@ impl CredentialProvider for AwsIam {
                 handle: user,
                 access_key,
                 secret_key,
+                session_token: None,
             })
         })
     }

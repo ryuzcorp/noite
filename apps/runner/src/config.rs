@@ -1,6 +1,9 @@
 use std::env;
 
-use crate::host::credentials::{Credentials, ProviderSetting, StoreAccess};
+use crate::host::credentials::{
+    r2_jurisdiction, Credentials, ProviderSetting, R2TempConfig, R2TempMinter, StoreAccess,
+    R2_DEFAULT_API_BASE,
+};
 use crate::host::master_key::MasterKey;
 
 /// Process-wide lock serializing tests that mutate process env (and every
@@ -1138,6 +1141,99 @@ fn parse_fleet_ports(problems: &mut Vec<String>) -> (u16, u16) {
     }
 }
 
+/// Default per-fleet `cpu.max` (`quota period`): half a core, the Outer
+/// `OUTER_FLEET_CPU_MAX` default.
+pub const FLEET_CPU_MAX_DEFAULT: &str = "50000 100000";
+
+/// Parse a cgroup v2 `"quota period"` CPU ceiling (`RUNNER_FLEET_CPU_MAX`):
+/// two positive integers, or `max <period>` for uncapped quota. Unset or
+/// blank is the default; a malformed value is a boot problem yielding the
+/// default, so one bad knob cannot uncap every fleet silently.
+fn parse_cpu_max(key: &str, default: &str, problems: &mut Vec<String>) -> String {
+    let raw = match env::var(key) {
+        Err(_) => return default.to_string(),
+        Ok(v) if v.trim().is_empty() => return default.to_string(),
+        Ok(v) => v,
+    };
+    let valid = match raw.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [quota, period] => {
+            (quota == &"max" || quota.parse::<u64>().is_ok_and(|q| q > 0))
+                && period.parse::<u64>().is_ok_and(|p| p > 0)
+        }
+        _ => false,
+    };
+    if !valid {
+        problems.push(format!(
+            "{key} must be `<quota> <period>` (cgroup v2 cpu.max, e.g. `50000 100000`), got {:?}",
+            raw.trim()
+        ));
+        return default.to_string();
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cloudflare R2 temporary-credentials inputs (`NOITE_R2_*`): `Some` only
+/// when the account id and API token are both set (the parent key defaults
+/// to the runner's own S3 access key). One-sided configuration is a boot
+/// problem, not a silent half: a fleet must never run on a grant minted by
+/// a key the operator did not mean. Mirrors Outer's `OUTER_R2_*` bounds
+/// (TTL 3600..=604800, refresh at TTL minus a day, at least half the TTL).
+fn parse_r2_temp_config(
+    setting: ProviderSetting,
+    s3_endpoint: &str,
+    s3_bucket: &str,
+    problems: &mut Vec<String>,
+) -> Option<R2TempConfig> {
+    let present = |key: &str| env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let account_id = present("NOITE_R2_ACCOUNT_ID");
+    let api_token = present("NOITE_R2_API_TOKEN");
+    match (setting, account_id, api_token) {
+        (ProviderSetting::R2, None, _) | (ProviderSetting::R2, _, None) => {
+            problems.push(
+                "NOITE_CREDENTIAL_PROVIDER=r2 needs NOITE_R2_ACCOUNT_ID and \
+                NOITE_R2_API_TOKEN both set (got one of two)"
+                    .to_string(),
+            );
+            None
+        }
+        (_, None, None) => None,
+        (_, None, _) | (_, _, None) => {
+            problems.push(
+                "NOITE_R2_ACCOUNT_ID and NOITE_R2_API_TOKEN must both be set or \
+                both be empty (got one of two)"
+                    .to_string(),
+            );
+            None
+        }
+        (_, Some(account_id), Some(api_token)) => {
+            let ttl_secs: u64 = env_num("NOITE_R2_CREDENTIAL_TTL_S", 604_800, "seconds", problems);
+            if !(3600..=604_800).contains(&ttl_secs) {
+                problems.push(format!(
+                    "NOITE_R2_CREDENTIAL_TTL_S={ttl_secs} must be between 3600 and 604800 \
+                    (Cloudflare caps temporary-credential TTL at 7 days)"
+                ));
+            }
+            let ttl = std::time::Duration::from_secs(ttl_secs.clamp(3600, 604_800));
+            Some(R2TempConfig {
+                api_base: env_or(&["NOITE_R2_API_BASE"], R2_DEFAULT_API_BASE),
+                account_id,
+                api_token,
+                bucket: s3_bucket.to_string(),
+                jurisdiction: r2_jurisdiction(s3_endpoint),
+                parent_access_key_id: present("NOITE_R2_PARENT_ACCESS_KEY_ID").unwrap_or_else(
+                    || {
+                        env::var("AWS_ACCESS_KEY_ID")
+                            .or_else(|_| env::var("RUSTFS_ACCESS_KEY"))
+                            .unwrap_or_else(|_| DEV_S3_ACCESS_KEY.into())
+                    },
+                ),
+                ttl,
+                refresh_after: R2TempMinter::refresh_after(ttl),
+            })
+        }
+    }
+}
+
 /// Instance policy for Farol project sandboxes (SPEC-V2 §8.2): quotas and
 /// reclamation for the opt-in container workspaces in `host::sandbox_mgr`.
 /// Disabled by default (`NOITE_FAROL_SANDBOX_ENABLE`): opening a workspace
@@ -1344,6 +1440,14 @@ pub struct Config {
     /// leaf too (`CELLO_MEMORY_SCOPE=self`), so an unset threshold sheds
     /// gracefully at 80% of it before the kernel OOM-kills the fleet.
     pub fleet_memory_mb: u32,
+    /// Per-fleet CPU ceiling as cgroup v2 `"quota period"`
+    /// (`RUNNER_FLEET_CPU_MAX`, `50000 100000` = half a core: the Outer
+    /// `OUTER_FLEET_CPU_MAX` default): every fleet leaf carries it as
+    /// `cpu.max`, so a spinner burns its own quota instead of starving its
+    /// neighbours (SPEC, Hosted tenancy). Platform-wide — the per-project
+    /// `PUT …/limits` knob is memory; CPU needs no per-app override because
+    /// the quota already shares the box fairly.
+    pub fleet_cpu_max: String,
     /// Ceiling for a tenant's per-app memory override in MiB
     /// (`RUNNER_FLEET_MEMORY_MAX_MB`, default = the effective default cap):
     /// in `multi` a tenant can only lower its cap, never raise it past this.
@@ -1630,6 +1734,11 @@ impl Config {
             "a non-negative integer",
             &mut env_problems,
         );
+        let fleet_cpu_max = parse_cpu_max(
+            "RUNNER_FLEET_CPU_MAX",
+            FLEET_CPU_MAX_DEFAULT,
+            &mut env_problems,
+        );
         // The same detection sizes the resident set: one budget for the
         // per-fleet caches and the shared-cgroup shed threshold, and the
         // core count for how many fleets and builds may start at once.
@@ -1810,6 +1919,7 @@ impl Config {
                 &mut env_problems,
             ),
             fleet_memory_mb,
+            fleet_cpu_max,
             fleet_memory_max_mb: env_num(
                 "RUNNER_FLEET_MEMORY_MAX_MB",
                 fleet_memory_mb,
@@ -1898,14 +2008,14 @@ impl Config {
                 &mut env_problems,
             ),
             tenancy,
-            credentials: Credentials::configure(
+            credentials: Credentials::configure_with_r2(
                 credential_setting,
                 &StoreAccess {
                     // The same stripped endpoint as `s3_endpoint` above; the
                     // other fields resolve from the same vars as the literal
                     // below, kept inline so the two cannot drift.
                     endpoint: s3_endpoint,
-                    identity_endpoint: s3_endpoint_as_configured,
+                    identity_endpoint: s3_endpoint_as_configured.clone(),
                     region: env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into()),
                     access_key: env::var("AWS_ACCESS_KEY_ID")
                         .or_else(|_| env::var("RUSTFS_ACCESS_KEY"))
@@ -1918,6 +2028,14 @@ impl Config {
                 // `host::credentials::install_tag`); read the same var as
                 // `s3_bucket` above so the two cannot drift.
                 &env_or(&["NOITE_S3_BUCKET"], "noite"),
+                // Cloudflare temporary-credential inputs for `r2` (and
+                // `auto` on R2 endpoints); problems land in the boot report.
+                parse_r2_temp_config(
+                    credential_setting,
+                    &s3_endpoint_as_configured,
+                    &env_or(&["NOITE_S3_BUCKET"], "noite"),
+                    &mut env_problems,
+                ),
             ),
             stop_budget_ms: env_num(
                 "NOITE_STOP_BUDGET_MS",
@@ -2499,6 +2617,7 @@ pub(crate) fn config_for_tests() -> Config {
         max_environments: 25,
         fleet_max_rss_mb: 0,
         fleet_memory_mb: 512,
+        fleet_cpu_max: FLEET_CPU_MAX_DEFAULT.to_string(),
         fleet_memory_max_mb: 512,
         cgroup_root: std::path::PathBuf::from("/sys/fs/cgroup"),
         fleet_idle_evict_s: 120,
@@ -2835,6 +2954,13 @@ mod tests {
                 "RUNNER_CI_IMAGES",
                 "RUNNER_CI_NETWORK",
                 "RUNNER_CI_DOCKER_BIN",
+                "RUNNER_FLEET_CPU_MAX",
+                "NOITE_CREDENTIAL_PROVIDER",
+                "NOITE_R2_ACCOUNT_ID",
+                "NOITE_R2_API_TOKEN",
+                "NOITE_R2_API_BASE",
+                "NOITE_R2_CREDENTIAL_TTL_S",
+                "NOITE_R2_PARENT_ACCESS_KEY_ID",
                 // The canary probe path reads a plain string var; a test-set
                 // value must not leak into a parallel `from_env` either.
                 "RUNNER_DEPLOY_PROBE_PATH",
@@ -3196,6 +3322,110 @@ mod tests {
         assert_eq!(sleep_sweep_default_s(3600), 900);
         assert_eq!(sleep_sweep_default_s(6 * 3600), 3600);
         assert_eq!(sleep_sweep_default_s(24 * 3600), 3600);
+    }
+
+    /// Port of the Outer hostile-3/4 gate config half: `RUNNER_FLEET_CPU_MAX`
+    /// parses as cgroup v2 `quota period` and a malformed value is a boot
+    /// problem that keeps the default — a bad knob never uncaps every fleet.
+    #[test]
+    fn fleet_cpu_max_parses_quota_period() {
+        with_env(&[("RUNNER_FLEET_CPU_MAX", "25000 100000")], || {
+            let cfg = Config::from_env().expect("valid cpu.max must boot");
+            assert!(cfg.env_problems.is_empty());
+            assert_eq!(cfg.fleet_cpu_max, "25000 100000");
+        });
+        with_env(&[("RUNNER_FLEET_CPU_MAX", "max 100000")], || {
+            let cfg = Config::from_env().expect("max quota must boot");
+            assert!(cfg.env_problems.is_empty());
+            assert_eq!(cfg.fleet_cpu_max, "max 100000");
+        });
+        for bad in ["half", "50000", "50000 0", "0 100000", "a b c"] {
+            with_env(&[("RUNNER_FLEET_CPU_MAX", bad)], || {
+                let err = Config::from_env().expect_err("malformed cpu.max must fail boot");
+                let msg = format!("{err:#}");
+                assert!(msg.contains("RUNNER_FLEET_CPU_MAX"), "names the var: {msg}");
+                assert!(msg.contains(bad), "names the bad value: {msg}");
+            });
+        }
+        // Blank is unset: the default boots clean.
+        with_env(&[("RUNNER_FLEET_CPU_MAX", "")], || {
+            let cfg = Config::from_env().expect("blank cpu.max must boot");
+            assert!(cfg.env_problems.is_empty());
+            assert_eq!(cfg.fleet_cpu_max, FLEET_CPU_MAX_DEFAULT);
+        });
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("unset cpu.max must boot");
+            assert!(cfg.env_problems.is_empty());
+            assert_eq!(cfg.fleet_cpu_max, FLEET_CPU_MAX_DEFAULT);
+        });
+    }
+
+    /// The `NOITE_R2_*` inputs resolve exactly when the account id and API
+    /// token are both set; one-sided configuration is a boot problem, and
+    /// `r2` without inputs is a boot problem too — a fleet must never run
+    /// on a grant minted by a key the operator did not mean.
+    #[test]
+    fn r2_temp_config_resolves_only_when_complete() {
+        with_env(
+            &[
+                ("NOITE_R2_ACCOUNT_ID", "acct"),
+                ("NOITE_R2_API_TOKEN", "tok"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_r2_temp_config(
+                    ProviderSetting::R2,
+                    "https://abc.eu.r2.cloudflarestorage.com",
+                    "noite",
+                    &mut problems,
+                )
+                .expect("complete inputs resolve");
+                assert!(problems.is_empty());
+                assert_eq!(cfg.jurisdiction.as_deref(), Some("eu"));
+                assert_eq!(cfg.refresh_after, R2TempMinter::refresh_after(cfg.ttl));
+            },
+        );
+        with_env(&[("NOITE_R2_ACCOUNT_ID", "acct")], || {
+            let mut problems = Vec::new();
+            assert!(parse_r2_temp_config(
+                ProviderSetting::Auto,
+                "https://abc.r2.cloudflarestorage.com",
+                "noite",
+                &mut problems
+            )
+            .is_none());
+            assert!(
+                problems.iter().any(|p| p.contains("NOITE_R2_ACCOUNT_ID")),
+                "one-sided R2 inputs are a boot problem"
+            );
+        });
+        with_env(&[], || {
+            let mut problems = Vec::new();
+            assert!(parse_r2_temp_config(
+                ProviderSetting::R2,
+                "https://abc.r2.cloudflarestorage.com",
+                "noite",
+                &mut problems
+            )
+            .is_none());
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("NOITE_CREDENTIAL_PROVIDER=r2")),
+                "explicit r2 without inputs is a boot problem"
+            );
+        });
+        with_env(&[], || {
+            let mut problems = Vec::new();
+            assert!(parse_r2_temp_config(
+                ProviderSetting::Auto,
+                "http://rustfs:9000",
+                "noite",
+                &mut problems
+            )
+            .is_none());
+            assert!(problems.is_empty());
+        });
     }
 
     #[test]

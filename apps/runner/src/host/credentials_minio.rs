@@ -285,6 +285,7 @@ impl CredentialProvider for MinioAdmin {
                 handle: access_key.clone(),
                 access_key,
                 secret_key,
+                session_token: None,
             })
         })
     }

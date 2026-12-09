@@ -433,7 +433,10 @@ impl SideProvisioner for CelloSideProvisioner {
 
         // Ephemeral prefix-scoped bucket key for this side only. Production
         // scopes are never minted, read, or inherited here.
-        let (ephemeral_key, ephemeral_access, ephemeral_secret) = match &self.config.credentials {
+        let (ephemeral_key, ephemeral_access, ephemeral_secret, ephemeral_session) = match &self
+            .config
+            .credentials
+        {
             crate::host::credentials::Credentials::Scoped(provider) => {
                 let minted = provider.mint(&bucket, &prefix).await.map_err(|e| {
                         tracing::warn!(replay = %replay_id, side = %side.as_str(), error = %format!("{e:#}"), "replay side key mint failed");
@@ -446,13 +449,14 @@ impl SideProvisioner for CelloSideProvisioner {
                     },
                     minted.access_key,
                     minted.secret_key,
+                    minted.session_token,
                 )
             }
             crate::host::credentials::Credentials::Root { .. }
                 if self.config.tenancy == Tenancy::Single =>
             {
                 tracing::warn!(replay = %replay_id, side = %side.as_str(), "replay side runs with the runner store env (single-tenancy root install has no scoped keys)");
-                (EphemeralKey::Root, String::new(), String::new())
+                (EphemeralKey::Root, String::new(), String::new(), None)
             }
             _ => {
                 let _ = tokio::fs::remove_dir_all(&state_dir).await;
@@ -576,6 +580,7 @@ impl SideProvisioner for CelloSideProvisioner {
                     &anchor,
                     &fleet_key,
                     u64::from(self.config.fleet_memory_mb),
+                    &self.config.fleet_cpu_max,
                 ) {
                     Ok(dir) => Some(dir),
                     Err(e) => {
@@ -609,6 +614,7 @@ impl SideProvisioner for CelloSideProvisioner {
                 state_dir: &state_dir_str,
                 access_key: &ephemeral_access,
                 secret_key: &ephemeral_secret,
+                session_token: ephemeral_session.as_deref(),
                 operator_token: &operator_token,
                 tenant_env: &tenant_env,
                 has_cgroup_leaf: has_leaf,

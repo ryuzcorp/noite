@@ -2401,6 +2401,9 @@ async fn deploy_inner_stages(
             if let Some(s) = scoped {
                 owned.push(("AWS_ACCESS_KEY_ID".into(), s.access_key));
                 owned.push(("AWS_SECRET_ACCESS_KEY".into(), s.secret_key));
+                if let Some(token) = s.session_token {
+                    owned.push(("AWS_SESSION_TOKEN".into(), token));
+                }
                 owned.push(("AWS_REGION".into(), cfg.aws_region.clone()));
                 owned.push(("AWS_DEFAULT_REGION".into(), cfg.aws_region.clone()));
                 owned.push(("AWS_EC2_METADATA_DISABLED".into(), "true".into()));

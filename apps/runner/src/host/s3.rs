@@ -67,7 +67,7 @@ pub fn aws_env(cfg: &Config) -> Vec<(&'static str, String)> {
 /// uses): on installs with scoped credential providers (the bundled RustFS
 /// or MinIO) a preview call carries keys that cannot name the production
 /// prefix even with a crafted argv or bucket. Root-key installs
-/// (single-tenant on root credentials, or `Auto` resolving to AWS/R2) mint
+/// (single-tenant on root credentials, or `Auto` resolving to AWS) mint
 /// no scoped keys: `tenant_process_credentials` returns `None` there and
 /// the call falls back to root keys, exactly like the release command.
 pub async fn cello_cli_env_scoped(
@@ -78,14 +78,22 @@ pub async fn cello_cli_env_scoped(
     let scope = store.scope();
     let mut env =
         match crate::host::credentials::tenant_process_credentials(pool, cfg, &scope).await? {
-            Some(creds) => vec![
-                ("AWS_ACCESS_KEY_ID", creds.access_key),
-                ("AWS_SECRET_ACCESS_KEY", creds.secret_key),
-                ("AWS_REGION", cfg.aws_region.clone()),
-                ("AWS_DEFAULT_REGION", cfg.aws_region.clone()),
-                ("AWS_EC2_METADATA_DISABLED", "true".into()),
-                ("AWS_MAX_ATTEMPTS", "2".into()),
-            ],
+            Some(creds) => {
+                let mut scoped = vec![
+                    ("AWS_ACCESS_KEY_ID", creds.access_key),
+                    ("AWS_SECRET_ACCESS_KEY", creds.secret_key),
+                    ("AWS_REGION", cfg.aws_region.clone()),
+                    ("AWS_DEFAULT_REGION", cfg.aws_region.clone()),
+                    ("AWS_EC2_METADATA_DISABLED", "true".into()),
+                    ("AWS_MAX_ATTEMPTS", "2".into()),
+                ];
+                // R2 temporary credentials are unusable without their
+                // session token; IAM keys carry none.
+                if let Some(token) = creds.session_token {
+                    scoped.push(("AWS_SESSION_TOKEN", token));
+                }
+                scoped
+            }
             None => aws_env(cfg),
         };
     env.push(("S3_ENDPOINT", cfg.s3_endpoint.clone()));
