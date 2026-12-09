@@ -8,8 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,14 +22,16 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
-// authzHook is one test hook: it captures the signed request and answers
-// with the test's chosen status/headers/body.
+// authzHook is one test hook on a Unix socket: it captures the signed
+// request and answers with the test's chosen status/headers/body.
 type authzHook struct {
-	server  *httptest.Server
+	server  *http.Server
+	socket  string
+	dir     string
 	secret  string
 	calls   atomic.Int32
 	last    atomic.Pointer[hookCapture]
-	respond func(w http.ResponseWriter)
+	respond func(w http.ResponseWriter, r *http.Request, payload authzPayload)
 }
 
 type hookCapture struct {
@@ -35,10 +40,25 @@ type hookCapture struct {
 	body   authzPayload
 }
 
-func newAuthzHook(t *testing.T, secret string, respond func(http.ResponseWriter)) *authzHook {
+func authzTempDir(t *testing.T) string {
 	t.Helper()
-	h := &authzHook{secret: secret}
-	h.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod temp dir: %v", err)
+	}
+	return dir
+}
+
+func newAuthzHook(t *testing.T, secret string, respond func(http.ResponseWriter, *http.Request, authzPayload)) *authzHook {
+	t.Helper()
+	dir := authzTempDir(t)
+	socket := filepath.Join(dir, "auth.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	h := &authzHook{socket: socket, dir: dir, secret: secret, respond: respond}
+	h.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.calls.Add(1)
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -49,9 +69,13 @@ func newAuthzHook(t *testing.T, secret string, respond func(http.ResponseWriter)
 			t.Errorf("hook payload: %v", err)
 		}
 		h.last.Store(&hookCapture{header: r.Header.Clone(), raw: raw, body: payload})
-		respond(w)
-	}))
-	t.Cleanup(h.server.Close)
+		respond(w, r, payload)
+	})}
+	go func() { _ = h.server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = h.server.Close()
+		_ = listener.Close()
+	})
 	return h
 }
 
@@ -64,10 +88,32 @@ func (h *authzHook) capture(t *testing.T) hookCapture {
 	return *got
 }
 
-// authzFor builds the table hook config against a test server path.
+// signResponse is the hook side of the response HMAC.
+func signResponse(t *testing.T, secret, requestID string, status int, header http.Header, body []byte) string {
+	t.Helper()
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(authzResponseMaterial(requestID, status, header, body))
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// reply writes a signed hook answer.
+func reply(t *testing.T, w http.ResponseWriter, secret, requestID string, status int, headers map[string][]string, body string) {
+	t.Helper()
+	for name, values := range headers {
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+	raw := []byte(body)
+	w.Header().Set(authzResponseSignature, signResponse(t, secret, requestID, status, w.Header(), raw))
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+// authzFor builds the table hook config against a test Unix socket.
 func authzFor(h *authzHook, challenge string) *Authz {
 	return &Authz{
-		URL:           h.server.URL + "/edge-auth",
+		Socket:        h.socket,
 		Secret:        h.secret,
 		TimeoutMS:     500,
 		Cookies:       []string{"__Host-outer-access"},
@@ -115,19 +161,28 @@ func servingNext(body string) (caddyhttp.Handler, *atomic.Bool) {
 	}), called
 }
 
+// wrappedNext runs a before-hook on the request then the next handler.
+func wrappedNext(t *testing.T, next caddyhttp.Handler, before func(*http.Request)) caddyhttp.Handler {
+	t.Helper()
+	return caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		before(r)
+		return next.ServeHTTP(w, r)
+	})
+}
+
 // TestAuthzAllowMintsIdentityAndKeepsReservedCookiesOutOfTheApp pins the
-// wire identity: project from the route, no client header or app cookie,
-// only reserved auth cookies, signed with the operator secret.
+// wire identity: project from the route, decoded path, no client header or
+// app cookie, only reserved auth cookies, signed with the operator secret.
 func TestAuthzAllowMintsIdentityAndKeepsReservedCookiesOutOfTheApp(t *testing.T) {
-	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) {
-		w.WriteHeader(http.StatusNoContent)
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
 	})
 	handler := authzTable(t, h, KindTenant, "proj-1", nil)
 	next, called := servingNext("app")
 	var seenCookie string
 	next = wrappedNext(t, next, func(r *http.Request) { seenCookie = r.Header.Get("Cookie") })
 
-	r := authzRequest(http.MethodGet, "myapp.example", "/hello?x=1&y=2")
+	r := authzRequest(http.MethodGet, "myapp.example", "/%61dmin?x=1&y=2")
 	r.Header.Set("Cookie", "app=1; __Host-outer-access=attested; __Host-other=2")
 	r.Header.Set("Authorization", "Bearer platform-token")
 	r.Header.Set("X-Noite-Project-Id", "spoofed")
@@ -162,19 +217,16 @@ func TestAuthzAllowMintsIdentityAndKeepsReservedCookiesOutOfTheApp(t *testing.T)
 		c.header.Get("Cookie") != "" || c.header.Get("X-Noite-Project-Id") != "" {
 		t.Fatalf("hook saw client headers: %v", c.header)
 	}
-	if c.header.Get("X-Noite-Edge-Auth") != "1" {
+	if c.header.Get("X-Noite-Edge-Auth") != "2" {
 		t.Fatalf("missing version header: %v", c.header)
-	}
-	if !strings.HasPrefix(c.header.Get("X-Noite-Edge-Auth-Signature"), "sha256=") {
-		t.Fatalf("missing signature: %v", c.header)
 	}
 	wantSig := "sha256=" + signAuthz("hook-secret", c.header.Get("X-Noite-Edge-Auth-Timestamp"), c.raw)
 	if got := c.header.Get("X-Noite-Edge-Auth-Signature"); got != wantSig {
-		t.Fatalf("signature = %q, want %q", got, wantSig)
+		t.Fatalf("request signature = %q, want %q", got, wantSig)
 	}
 	if c.body.Version != 1 || c.body.ProjectID != "proj-1" || c.body.Host != "myapp.example" ||
-		c.body.Surface != "live" || c.body.Method != "GET" || c.body.Path != "/hello" ||
-		c.body.Query != "x=1&y=2" || c.body.ClientIP != "203.0.113.9" {
+		c.body.Surface != "live" || c.body.Method != "GET" || c.body.Path != "/admin" ||
+		c.body.EscapedPath != "/%61dmin" || c.body.Query != "x=1&y=2" || c.body.ClientIP != "203.0.113.9" {
 		t.Fatalf("identity = %+v", c.body)
 	}
 	if len(c.body.Cookies) != 1 || c.body.Cookies["__Host-outer-access"] != "attested" {
@@ -191,26 +243,17 @@ func TestAuthzAllowMintsIdentityAndKeepsReservedCookiesOutOfTheApp(t *testing.T)
 	}
 }
 
-// wrappedNext runs a before-hook on the request then the next handler.
-func wrappedNext(t *testing.T, next caddyhttp.Handler, before func(*http.Request)) caddyhttp.Handler {
-	t.Helper()
-	return caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		before(r)
-		return next.ServeHTTP(w, r)
-	})
-}
-
 // TestAuthzDenyAllowlistsHeaders pins the refusal path: only a rooted
-// relative Location, reserved cookies, and a text content type survive.
+// relative Location, reserved cookies (host-locked and HttpOnly) and a text
+// content type survive; valued cookie attributes are kept.
 func TestAuthzDenyAllowlistsHeaders(t *testing.T) {
-	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) {
-		w.Header().Set("Location", "//evil.example")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("X-Secret", "leak")
-		w.Header().Add("Set-Cookie", "__Host-outer-access=ok; Domain=evil.example; Path=/x; HttpOnly")
-		w.Header().Add("Set-Cookie", "foreign=1; Path=/")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte("<p>denied</p>"))
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusForbidden, map[string][]string{
+			"Location":     {"//evil.example"},
+			"Content-Type": {"text/html; charset=utf-8"},
+			"X-Secret":     {"leak"},
+			"Set-Cookie":   {"__Host-outer-access=ok; Domain=evil.example; Path=/x; SameSite=None; Max-Age=600", "foreign=1; Path=/"},
+		}, "<p>denied</p>")
 	})
 	handler := authzTable(t, h, KindTenant, "proj-1", nil)
 	next, called := servingNext("app")
@@ -234,17 +277,25 @@ func TestAuthzDenyAllowlistsHeaders(t *testing.T) {
 	if len(cookies) != 1 || !strings.HasPrefix(cookies[0], "__Host-outer-access=ok; Path=/; Secure") {
 		t.Fatalf("cookies = %v", cookies)
 	}
-	if strings.Contains(cookies[0], "Domain=") || strings.Contains(cookies[0], "Path=/x") {
-		t.Fatalf("cookie not host-locked: %q", cookies[0])
+	for _, part := range []string{"Domain=", "Path=/x"} {
+		if strings.Contains(cookies[0], part) {
+			t.Fatalf("cookie not host-locked: %q", cookies[0])
+		}
+	}
+	for _, part := range []string{"SameSite=None", "Max-Age=600", "HttpOnly"} {
+		if !strings.Contains(cookies[0], part) {
+			t.Fatalf("cookie dropped %q: %q", part, cookies[0])
+		}
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("denial cache-control = %q", rec.Header().Get("Cache-Control"))
 	}
 
 	// A rooted relative Location is passed through.
-	h2 := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) {
-		w.Header().Set("Location", "/continue?x=1")
-		w.WriteHeader(http.StatusFound)
+	h2 := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusFound, map[string][]string{
+			"Location": {"/continue?x=1"},
+		}, "")
 	})
 	rec = httptest.NewRecorder()
 	if err := authzTable(t, h2, KindTenant, "proj-1", nil).
@@ -260,7 +311,7 @@ func TestAuthzDenyAllowlistsHeaders(t *testing.T) {
 func TestAuthzLocationRejectsUnsafeShapes(t *testing.T) {
 	for _, loc := range []string{
 		"", "//evil.example", "https://evil.example", "/ok/../x", "/%2fevil", "/%2Fevil",
-		"/%5cevil", "/%00", "/a\\b", "/a\nb",
+		"/%5cevil", "/%00", "/%2e%2e/x", "/%0d%0a", "/a\\b", "/a\nb",
 	} {
 		if safeAuthzLocation(loc) {
 			t.Errorf("safeAuthzLocation(%q) = true", loc)
@@ -273,20 +324,32 @@ func TestAuthzLocationRejectsUnsafeShapes(t *testing.T) {
 	}
 }
 
-// TestAuthzFailsClosed pins transport failures, timeouts, invalid
-// decisions and oversized answers: no forwarding, no wake, no leak.
+// TestAuthzFailsClosed pins transport failures, unsigned/spoofed answers,
+// invalid statuses, timeouts, missing or non-socket endpoints, and
+// oversized bodies: no forwarding, no wake, no leak.
 func TestAuthzFailsClosed(t *testing.T) {
-	cases := map[string]func(http.ResponseWriter){
-		"invalid status": func(w http.ResponseWriter) { w.WriteHeader(http.StatusOK) },
-		"server error":   func(w http.ResponseWriter) { w.WriteHeader(http.StatusInternalServerError) },
-		"oversized body": func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(strings.Repeat("x", maxAuthzResponse+1)))
+	cases := map[string]func(*testing.T, http.ResponseWriter, authzPayload){
+		"invalid status": func(t *testing.T, w http.ResponseWriter, p authzPayload) {
+			reply(t, w, "hook-secret", p.RequestID, http.StatusOK, nil, "")
+		},
+		"server error": func(t *testing.T, w http.ResponseWriter, p authzPayload) {
+			reply(t, w, "hook-secret", p.RequestID, http.StatusInternalServerError, nil, "")
+		},
+		"oversized body": func(t *testing.T, w http.ResponseWriter, p authzPayload) {
+			reply(t, w, "hook-secret", p.RequestID, http.StatusForbidden, nil, strings.Repeat("x", maxAuthzResponse+1))
+		},
+		"missing signature": func(t *testing.T, w http.ResponseWriter, p authzPayload) {
+			w.WriteHeader(http.StatusNoContent)
+		},
+		"wrong signature": func(t *testing.T, w http.ResponseWriter, p authzPayload) {
+			reply(t, w, "not-the-secret", p.RequestID, http.StatusNoContent, nil, "")
 		},
 	}
 	for name, respond := range cases {
 		t.Run(name, func(t *testing.T) {
-			h := newAuthzHook(t, "hook-secret", respond)
+			h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, r *http.Request, p authzPayload) {
+				respond(t, w, p)
+			})
 			handler := authzTable(t, h, KindTenant, "proj-1", nil)
 			next, called := servingNext("app")
 			rec := httptest.NewRecorder()
@@ -305,18 +368,17 @@ func TestAuthzFailsClosed(t *testing.T) {
 		})
 	}
 	t.Run("timeout", func(t *testing.T) {
-		h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) {
+		h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
 			time.Sleep(250 * time.Millisecond)
-			w.WriteHeader(http.StatusNoContent)
+			reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
 		})
-		handler := authzTable(t, h, KindTenant, "proj-1", func(r *Route) {})
-		// Replace the timeout with the minimum so the test stays fast.
+		handler := authzTable(t, h, KindTenant, "proj-1", nil)
 		handler = testHandler(t, &Table{
 			Generation:  1,
 			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
 			StatePrefix: "/.noite",
 			Authz: &Authz{
-				URL: h.server.URL + "/edge-auth", Secret: "hook-secret", TimeoutMS: 100,
+				Socket: h.socket, Secret: "hook-secret", TimeoutMS: 100,
 				Cookies: []string{"__Host-outer-access"},
 			},
 		})
@@ -329,17 +391,78 @@ func TestAuthzFailsClosed(t *testing.T) {
 			t.Fatalf("timeout response = %d, next=%v", rec.Code, called.Load())
 		}
 	})
-	t.Run("unreachable", func(t *testing.T) {
-		h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) })
-		handler := authzTable(t, h, KindTenant, "proj-1", nil)
-		h.server.Close()
+	t.Run("missing socket", func(t *testing.T) {
+		handler := testHandler(t, &Table{
+			Generation:  1,
+			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+			StatePrefix: "/.noite",
+			Authz:       &Authz{Socket: filepath.Join(authzTempDir(t), "absent.sock"), Secret: "s"},
+		})
 		next, called := servingNext("app")
 		rec := httptest.NewRecorder()
 		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
 			t.Fatalf("serve: %v", err)
 		}
 		if called.Load() || rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("unreachable response = %d, next=%v", rec.Code, called.Load())
+			t.Fatalf("missing socket response = %d, next=%v", rec.Code, called.Load())
+		}
+	})
+	t.Run("regular file is not a socket", func(t *testing.T) {
+		dir := authzTempDir(t)
+		path := filepath.Join(dir, "not-a-socket")
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		handler := testHandler(t, &Table{
+			Generation:  1,
+			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+			StatePrefix: "/.noite",
+			Authz:       &Authz{Socket: path, Secret: "s"},
+		})
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("regular file response = %d, next=%v", rec.Code, called.Load())
+		}
+	})
+	t.Run("a tcp listener cannot substitute", func(t *testing.T) {
+		var tcpCalls atomic.Int32
+		tcp, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tcp.Close()
+		go func() {
+			for {
+				conn, err := tcp.Accept()
+				if err != nil {
+					return
+				}
+				tcpCalls.Add(1)
+				_ = conn.Close()
+			}
+		}()
+		dir := authzTempDir(t)
+		path := filepath.Join(dir, "regular")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		handler := testHandler(t, &Table{
+			Generation:  1,
+			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+			StatePrefix: "/.noite",
+			Authz:       &Authz{Socket: path, Secret: "s"},
+		})
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || rec.Code != http.StatusServiceUnavailable || tcpCalls.Load() != 0 {
+			t.Fatalf("tcp fallback: code=%d next=%v tcp=%d", rec.Code, called.Load(), tcpCalls.Load())
 		}
 	})
 }
@@ -356,7 +479,9 @@ func TestAuthzBeforeWakeAndCoversCustomAndPreview(t *testing.T) {
 		{"preview", "preview", Route{Kind: KindEnv, ProjectID: "proj-preview", Upstream: "127.0.0.1:20011", Asleep: true}},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
-			h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) })
+			h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+				reply(t, w, "hook-secret", p.RequestID, http.StatusForbidden, nil, "denied")
+			})
 			handler := testHandler(t, &Table{
 				Generation:  1,
 				Exact:       map[string]Route{"app.example": tc.route},
@@ -387,14 +512,17 @@ func TestAuthzBeforeWakeAndCoversCustomAndPreview(t *testing.T) {
 }
 
 // TestAuthzChallengeIsExactBoundedAndBudgeted pins the challenge contract:
-// exact canonical path, GET/HEAD/POST only, bounded body in `form`,
-// budgets spent before dispatch, never forwarded to the app.
+// exact canonical path (encoded aliases are not it), GET/HEAD/POST only,
+// bounded body in `form`, budgets spent before dispatch, never forwarded
+// to the app, never woken.
 func TestAuthzChallengeIsExactBoundedAndBudgeted(t *testing.T) {
-	var capturedForm atomic.Value
-	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) {
-		w.Header().Set("Location", "/continue")
-		w.Header().Add("Set-Cookie", "__Host-outer-access=granted; Path=/")
-		w.WriteHeader(http.StatusSeeOther)
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusSeeOther, map[string][]string{
+			"Location": {"/continue"},
+			"Set-Cookie": {
+				"__Host-outer-access=granted; Path=/",
+			},
+		}, "")
 	})
 	handler := authzTable(t, h, KindTenant, "proj-1", nil)
 
@@ -427,10 +555,23 @@ func TestAuthzChallengeIsExactBoundedAndBudgeted(t *testing.T) {
 	if strings.Contains(string(c.raw), "secret") {
 		t.Fatalf("challenge hook saw the look credential: %s", c.raw)
 	}
-	capturedForm.Store(c.body.Form)
+
+	// HEAD is allowed and carries no form.
+	before := h.calls.Load()
+	rec = httptest.NewRecorder()
+	r = authzRequest(http.MethodHead, "myapp.example", "/.noite/auth")
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if rec.Code != http.StatusSeeOther || h.calls.Load() != before+1 {
+		t.Fatalf("HEAD challenge = %d calls=%d", rec.Code, h.calls.Load())
+	}
+	if v, _ := caddyhttp.GetVar(r.Context(), VarWake).(string); v != "" {
+		t.Fatalf("challenge published wake: %q", v)
+	}
 
 	// GET carries no form; PUT is refused without a hook call.
-	before := h.calls.Load()
+	before = h.calls.Load()
 	rec = httptest.NewRecorder()
 	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/.noite/auth"), next); err != nil {
 		t.Fatalf("serve: %v", err)
@@ -445,8 +586,9 @@ func TestAuthzChallengeIsExactBoundedAndBudgeted(t *testing.T) {
 	if rec.Code != http.StatusMethodNotAllowed || h.calls.Load() != before+1 {
 		t.Fatalf("PUT challenge = %d calls=%d", rec.Code, h.calls.Load())
 	}
-	// A subpath is not the challenge, and a traversal-shaped path never is.
-	for _, path := range []string{"/.noite/auth/extra", "/.noite/auth%2fextra"} {
+	// Subpaths, encoded aliases and case variants are reserved, not the
+	// challenge.
+	for _, path := range []string{"/.noite/auth/extra", "/.noite/%61uth", "/.noite/AUTH", "/.noite/aut", "/.noite/auth/"} {
 		rec = httptest.NewRecorder()
 		if err := handler.ServeHTTP(rec, authzRequest(http.MethodPost, "myapp.example", path), next); err != nil {
 			t.Fatalf("serve: %v", err)
@@ -469,7 +611,9 @@ func TestAuthzChallengeIsExactBoundedAndBudgeted(t *testing.T) {
 	}
 
 	// Challenge dispatch spends the rate budget before the hook.
-	h2 := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) })
+	h2 := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
 	limited := testHandler(t, &Table{
 		Generation: 1,
 		Exact: map[string]Route{"myapp.example": {
@@ -496,10 +640,13 @@ func TestAuthzChallengeIsExactBoundedAndBudgeted(t *testing.T) {
 }
 
 // TestAuthzStateAndLookOrdering pins: a state page answers before the
-// hook, and a look token (operator-granted) bypasses it but still gets a
-// private/no-store response and never hands the credential to the hook.
+// hook; a look token bypasses the state page but NOT the external
+// authority (a project:read tenant could mint one); the credential never
+// reaches the hook; admitted responses stay private/no-store.
 func TestAuthzStateAndLookOrdering(t *testing.T) {
-	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) })
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
 	route := Route{
 		Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011",
 		State:      StateHeld,
@@ -520,14 +667,14 @@ func TestAuthzStateAndLookOrdering(t *testing.T) {
 		t.Fatalf("held page = %d hook=%d next=%v", rec.Code, h.calls.Load(), called.Load())
 	}
 
-	// Look token: admitted, hook bypassed, no credential in the hook.
+	// Look token: state page bypassed, hook still consulted, no credential.
 	r := authzRequest(http.MethodGet, "myapp.example", "/show?noite_look=look1&a=1")
 	r.Header.Set("X-Noite-Look", "look1")
 	rec = httptest.NewRecorder()
 	if err := handler.ServeHTTP(rec, r, next); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
-	if !called.Load() || h.calls.Load() != 0 {
+	if !called.Load() || h.calls.Load() != 1 {
 		t.Fatalf("look admit next=%v hook=%d", called.Load(), h.calls.Load())
 	}
 	if rec.Header().Get("Cache-Control") != "private, no-store" {
@@ -536,34 +683,42 @@ func TestAuthzStateAndLookOrdering(t *testing.T) {
 	if rec.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("look response referrer-policy = %q", rec.Header().Get("Referrer-Policy"))
 	}
-
-	// A normal (active) request still hands no look credential to the hook.
-	active := testHandler(t, &Table{
-		Generation: 1,
-		Exact: map[string]Route{"myapp.example": {
-			Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011",
-		}},
-		StatePrefix: "/.noite", Authz: authzFor(h, ""),
-	})
-	r = authzRequest(http.MethodGet, "myapp.example", "/?noite_look=secret&a=1")
-	r.Header.Set("X-Noite-Look", "secret")
-	rec = httptest.NewRecorder()
-	if err := active.ServeHTTP(rec, r, next); err != nil {
-		t.Fatalf("serve: %v", err)
-	}
 	c := h.capture(t)
-	if strings.Contains(c.body.Query, "noite_look") || strings.Contains(string(c.raw), "secret") {
+	if strings.Contains(c.body.Query, "noite_look") || strings.Contains(string(c.raw), "look1") {
 		t.Fatalf("hook saw the look credential: %s", c.raw)
 	}
 	if c.body.Query != "a=1" {
 		t.Fatalf("hook query = %q", c.body.Query)
 	}
+
+	// A hook denial still wins over a look token.
+	deny := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusForbidden, nil, "no")
+	})
+	route2 := route
+	route2.LookTokens = []LookToken{{Hash: hashLookToken("look2"), Expires: time.Now().Unix() + 60}}
+	hold := testHandler(t, &Table{
+		Generation: 1, Exact: map[string]Route{"myapp.example": route2},
+		StatePrefix: "/.noite", Authz: authzFor(deny, "/.noite/auth"),
+	})
+	next, called = servingNext("app")
+	rec = httptest.NewRecorder()
+	r = authzRequest(http.MethodGet, "myapp.example", "/show?noite_look=look2")
+	r.Header.Set("X-Noite-Look", "look2")
+	if err := hold.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if called.Load() || rec.Code != http.StatusForbidden {
+		t.Fatalf("look+deny = %d next=%v", rec.Code, called.Load())
+	}
 }
 
 // TestAuthzReservedCookiesOnCustomDomains pins bidirectional reservation
-// where isolation does not run.
+// where isolation does not run, plus duplicate Cookie headers.
 func TestAuthzReservedCookiesOnCustomDomains(t *testing.T) {
-	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) })
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
 	handler := testHandler(t, &Table{
 		Generation: 1,
 		Exact: map[string]Route{"myapp.example": {
@@ -575,16 +730,68 @@ func TestAuthzReservedCookiesOnCustomDomains(t *testing.T) {
 	next, _ := servingNext("app")
 	next = wrappedNext(t, next, func(r *http.Request) { seen = r.Header.Get("Cookie") })
 	r := authzRequest(http.MethodGet, "myapp.example", "/")
-	r.Header.Set("Cookie", "app=1; __Host-outer-access=s; other=2")
+	r.Header.Add("Cookie", "app=1; __Host-outer-access=first")
+	r.Header.Add("Cookie", "other=2; __Host-outer-access=second")
 	rec := httptest.NewRecorder()
 	if err := handler.ServeHTTP(rec, r, next); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
-	if strings.Contains(seen, "__Host-outer-access") || !strings.Contains(seen, "other=2") {
+	if strings.Contains(seen, "__Host-outer-access") || !strings.Contains(seen, "other=2") || !strings.Contains(seen, "app=1") {
 		t.Fatalf("app cookies = %q", seen)
 	}
 	if rec.Header().Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("authorized cache-control = %q", rec.Header().Get("Cache-Control"))
+	}
+	for _, cookie := range rec.Header().Values("Set-Cookie") {
+		if strings.Contains(cookie, "__Host-outer-access") {
+			t.Fatalf("app set a reserved cookie: %q", cookie)
+		}
+	}
+	c := h.capture(t)
+	if c.body.Cookies["__Host-outer-access"] != "first" {
+		t.Fatalf("hook reserved cookies = %v", c.body.Cookies)
+	}
+}
+
+// TestAuthzIsolateStripsReservedCookiesBothWays exercises the hosted
+// shared-domain branch (Isolate=true) the runner uses by default.
+func TestAuthzIsolateStripsReservedCookiesBothWays(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
+	handler := testHandler(t, &Table{
+		Generation: 1,
+		Exact: map[string]Route{"myapp.example": {
+			Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011", Isolate: true,
+		}},
+		StatePrefix: "/.noite", CookiePrefix: "__Host-n.", Authz: authzFor(h, ""),
+	})
+	var seen string
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		seen = r.Header.Get("Cookie")
+		w.Header().Set("Set-Cookie", "__Host-outer-access=forged; Path=/")
+		w.Header().Add("Set-Cookie", "foo=2; Path=/")
+		_, _ = w.Write([]byte("app"))
+		return nil
+	})
+	r := authzRequest(http.MethodGet, "myapp.example", "/")
+	r.Header.Set("Cookie", "__Host-n.sid=1; __Host-outer-access=attested; app=1")
+	rec := httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if seen != "sid=1" {
+		t.Fatalf("app cookie = %q", seen)
+	}
+	cookies := rec.Header().Values("Set-Cookie")
+	if len(cookies) != 1 || !strings.HasPrefix(cookies[0], "__Host-n.foo=2") {
+		t.Fatalf("response cookies = %v", cookies)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("cache-control = %q", got)
+	}
+	if c := h.capture(t); len(c.body.Cookies) != 1 || c.body.Cookies["__Host-outer-access"] != "attested" {
+		t.Fatalf("hook cookies = %v", c.body.Cookies)
 	}
 }
 
@@ -596,18 +803,17 @@ func TestAuthzWireValidation(t *testing.T) {
 			Generation:  1,
 			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "p", Upstream: "127.0.0.1:20011"}},
 			StatePrefix: "/.noite",
-			Authz:       &Authz{URL: "http://127.0.0.1:9080/edge-auth", Secret: "s"},
+			Authz:       &Authz{Socket: filepath.Join(authzTempDir(t), "auth.sock"), Secret: "s"},
 		}
 	}
 	if err := base().Validate(); err != nil {
 		t.Fatalf("valid table refused: %v", err)
 	}
 	for name, mutate := range map[string]func(*Table){
-		"remote host":      func(tb *Table) { tb.Authz.URL = "http://example.com/edge-auth" },
-		"https":            func(tb *Table) { tb.Authz.URL = "https://127.0.0.1:9080/edge-auth" },
-		"missing port":     func(tb *Table) { tb.Authz.URL = "http://127.0.0.1/edge-auth" },
-		"userinfo":         func(tb *Table) { tb.Authz.URL = "http://u:p@127.0.0.1:9080/edge-auth" },
-		"query":            func(tb *Table) { tb.Authz.URL = "http://127.0.0.1:9080/edge-auth?x=1" },
+		"relative socket":  func(tb *Table) { tb.Authz.Socket = "run/auth.sock" },
+		"dot socket":       func(tb *Table) { tb.Authz.Socket = "/run/./auth.sock" },
+		"parent socket":    func(tb *Table) { tb.Authz.Socket = "/run/../auth.sock" },
+		"tcp endpoint":     func(tb *Table) { tb.Authz.Socket = "127.0.0.1:9080" },
 		"empty secret":     func(tb *Table) { tb.Authz.Secret = "" },
 		"short timeout":    func(tb *Table) { tb.Authz.TimeoutMS = 10 },
 		"long timeout":     func(tb *Table) { tb.Authz.TimeoutMS = 20_000 },
@@ -618,9 +824,12 @@ func TestAuthzWireValidation(t *testing.T) {
 		},
 		"challenge traversal": func(tb *Table) { tb.Authz.ChallengePath = "/.noite/../auth" },
 		"challenge encoded":   func(tb *Table) { tb.Authz.ChallengePath = "/.noite/%2f/auth" },
+		"challenge space":     func(tb *Table) { tb.Authz.ChallengePath = "/.noite/a b" },
 		"missing project": func(tb *Table) {
-			delete(tb.Exact, "myapp.example")
 			tb.Exact["myapp.example"] = Route{Kind: KindTenant, Upstream: "127.0.0.1:20011"}
+		},
+		"missing wildcard project": func(tb *Table) {
+			tb.Wildcards = []Wildcard{{Suffix: ".myapp.example", Route: Route{Kind: KindEnv, Upstream: "127.0.0.1:20011"}}}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -629,8 +838,36 @@ func TestAuthzWireValidation(t *testing.T) {
 			if err := tb.Validate(); err == nil {
 				t.Fatal("invalid authz table accepted")
 			}
+			if out, err := shared.install(tb); err == nil || out != InstallInvalid {
+				t.Fatalf("install = %v %v", out, err)
+			}
 		})
 	}
+	t.Run("insecure parent arms the table but fails every request closed", func(t *testing.T) {
+		dir := authzTempDir(t)
+		if err := os.Chmod(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		tb := &Table{
+			Generation:  1,
+			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "p", Upstream: "127.0.0.1:20011"}},
+			StatePrefix: "/.noite",
+			Authz:       &Authz{Socket: filepath.Join(dir, "auth.sock"), Secret: "s"},
+		}
+		// Never fall back to an unhooked old table: the table arms and the
+		// request path refuses to dial an insecure parent.
+		if out, err := shared.install(tb); err != nil || out != InstallApplied {
+			t.Fatalf("install = %v %v", out, err)
+		}
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := (&EdgeRoutes{}).ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("insecure parent response = %d next=%v", rec.Code, called.Load())
+		}
+	})
 }
 
 // TestAuthzTableConfigChangeAppliesAtEqualGeneration pins that arming or
@@ -649,7 +886,7 @@ func TestAuthzTableConfigChangeAppliesAtEqualGeneration(t *testing.T) {
 		Generation:  1,
 		Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "p", Upstream: "127.0.0.1:20011"}},
 		StatePrefix: "/.noite",
-		Authz:       &Authz{URL: "http://127.0.0.1:9080/edge-auth", Secret: "s"},
+		Authz:       &Authz{Socket: filepath.Join(authzTempDir(t), "auth.sock"), Secret: "s"},
 	}
 	if out, err := shared.install(armed); err != nil || out != InstallApplied {
 		t.Fatalf("armed install = %v %v", out, err)
@@ -659,48 +896,84 @@ func TestAuthzTableConfigChangeAppliesAtEqualGeneration(t *testing.T) {
 	}
 }
 
-// TestAuthzSignatureGolden pins the signature construction exactly.
+// TestAuthzSignatureGolden pins both signatures exactly.
 func TestAuthzSignatureGolden(t *testing.T) {
 	body := []byte(`{"version":1}`)
 	got := signAuthz("secret", "1700000000", body)
 	mac := hmac.New(sha256.New, []byte("secret"))
 	mac.Write([]byte("1700000000."))
 	mac.Write(body)
-	want := hex.EncodeToString(mac.Sum(nil))
-	if got != want {
-		t.Fatalf("signature = %q, want %q", got, want)
+	if want := hex.EncodeToString(mac.Sum(nil)); got != want {
+		t.Fatalf("request signature = %q, want %q", got, want)
+	}
+
+	header := http.Header{}
+	header.Set("Location", "/continue")
+	header.Add("Set-Cookie", "__Host-a=1; Path=/")
+	header.Add("Set-Cookie", "__Host-b=2; Path=/")
+	status, answer := http.StatusForbidden, []byte("denied")
+	header.Set(authzResponseSignature, signResponse(t, "secret", "rid", status, header, answer))
+	if !verifyAuthzResponse("secret", "rid", status, header, answer) {
+		t.Fatal("valid response signature rejected")
+	}
+	if verifyAuthzResponse("other", "rid", status, header, answer) {
+		t.Fatal("wrong response secret accepted")
+	}
+	if verifyAuthzResponse("secret", "rid", status+1, header, answer) {
+		t.Fatal("tampered status accepted")
+	}
+	if verifyAuthzResponse("secret", "rid", status, header, []byte("other")) {
+		t.Fatal("tampered body accepted")
+	}
+	header.Add("Set-Cookie", "tampered=1")
+	if verifyAuthzResponse("secret", "rid", status, header, answer) {
+		t.Fatal("tampered headers accepted")
 	}
 }
 
-// TestAuthzMintsAFreshRequestIDAndRecentTimestamp pins the dedupe/skew
-// fields Outer checks.
-func TestAuthzMintsAFreshRequestIDAndRecentTimestamp(t *testing.T) {
-	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) })
+// TestAuthzWithoutAttestedClientIPFailsClosed pins that an unset client IP
+// is never silently signed as empty.
+func TestAuthzWithoutAttestedClientIPFailsClosed(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
+	handler := authzTable(t, h, KindTenant, "proj-1", nil)
+	next, called := servingNext("app")
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "http://myapp.example/", nil)
+	r = r.WithContext(context.WithValue(r.Context(), caddyhttp.VarsCtxKey, map[string]any{}))
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if called.Load() || h.calls.Load() != 0 || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("no-ip response = %d next=%v hook=%d", rec.Code, called.Load(), h.calls.Load())
+	}
+}
+
+// TestAuthzMintsAFreshRequestID pins the dedupe key Outer checks.
+func TestAuthzMintsAFreshRequestID(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
 	handler := authzTable(t, h, KindTenant, "proj-1", nil)
 	next, _ := servingNext("app")
-	for i := range 2 {
+	ids := make([]string, 0, 3)
+	for range 3 {
 		rec := httptest.NewRecorder()
 		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
-			t.Fatalf("serve %d: %v", i, err)
+			t.Fatalf("serve: %v", err)
 		}
+		ids = append(ids, h.capture(t).body.RequestID)
 	}
-	first := h.capture(t)
-	ts := first.header.Get("X-Noite-Edge-Auth-Timestamp")
+	if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+		t.Fatalf("request ids repeated: %v", ids)
+	}
+	ts := h.capture(t).header.Get("X-Noite-Edge-Auth-Timestamp")
 	when, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
 		t.Fatalf("timestamp %q: %v", ts, err)
 	}
 	if d := time.Since(time.Unix(when, 0)); d < -5*time.Second || d > 65*time.Second {
 		t.Fatalf("timestamp %q is %v old", ts, d)
-	}
-	second := h.capture(t)
-	// The second call overwrote the capture; mint one more and compare ids.
-	rec := httptest.NewRecorder()
-	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
-		t.Fatalf("serve: %v", err)
-	}
-	third := h.capture(t)
-	if second.body.RequestID == third.body.RequestID {
-		t.Fatalf("request ids repeated: %q", second.body.RequestID)
 	}
 }

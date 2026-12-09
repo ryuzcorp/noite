@@ -7,8 +7,9 @@
 // the edge enforces the answer before any wake or fleet forwarding.
 //
 // Trust boundary:
-//   - The endpoint is a literal loopback URL (`http://127.0.0.1:<port>/…`):
-//     no DNS, no https, no userinfo, no redirects, no env proxy.
+//   - The endpoint is an absolute Unix-socket path in a parent directory
+//     with no group/other access. There is no TCP form, no fallback, no
+//     redirect following and no environment proxy.
 //   - The request is HMAC-SHA256 signed with an operator secret separate
 //     from every platform token. The body carries only edge-minted identity
 //     (project id from the validated route, host, surface, method/path/query,
@@ -33,9 +34,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -47,14 +52,20 @@ const (
 	// maxAuthzForm bounds a challenge form the edge forwards.
 	maxAuthzForm = 8 * 1024
 	// authzHeaderVersion identifies the wire contract.
-	authzHeaderVersion = "1"
+	authzHeaderVersion = "2"
+	// authzResource is the one HTTP resource on the Unix socket.
+	authzResource = "/v1/edge-auth"
+	// authzResponseSignature authenticates the hook's answer.
+	authzResponseSignature = "X-Noite-Edge-Auth-Response-Signature"
 )
 
 // Authz is the wire config the runner renders into the table (mirrors
 // `EdgeAuthWire` in apps/runner/src/host/edge_table.rs). It is operator
 // config, never tenant env or a log line.
 type Authz struct {
-	URL           string   `json:"url"`
+	// Socket is an absolute path to the operator's Unix socket. There is no
+	// TCP fallback: a missing/unsafe socket fails closed.
+	Socket        string   `json:"socket"`
 	Secret        string   `json:"secret"`
 	TimeoutMS     int      `json:"timeout_ms,omitempty"`
 	Cookies       []string `json:"cookies,omitempty"`
@@ -65,24 +76,25 @@ type Authz struct {
 // contract; JSON object order is not semantically meaningful, but tests
 // pin the wire fields so Outer cannot silently drift.
 type authzPayload struct {
-	Version   int               `json:"version"`
-	RequestID string            `json:"request_id"`
-	ProjectID string            `json:"project_id"`
-	Host      string            `json:"host"`
-	Surface   string            `json:"surface"`
-	Method    string            `json:"method"`
-	Path      string            `json:"path"`
-	Query     string            `json:"query"`
-	ClientIP  string            `json:"client_ip"`
-	Cookies   map[string]string `json:"cookies,omitempty"`
-	Form      string            `json:"form,omitempty"`
+	Version     int               `json:"version"`
+	RequestID   string            `json:"request_id"`
+	ProjectID   string            `json:"project_id"`
+	Host        string            `json:"host"`
+	Surface     string            `json:"surface"`
+	Method      string            `json:"method"`
+	Path        string            `json:"path"`
+	EscapedPath string            `json:"escaped_path"`
+	Query       string            `json:"query"`
+	ClientIP    string            `json:"client_ip"`
+	Cookies     map[string]string `json:"cookies,omitempty"`
+	Form        string            `json:"form,omitempty"`
 }
 
-// authzRuntime is the compiled hook: a literal loopback URL, the signing
-// key, the reserved cookie set and a client that never follows redirects
-// and never consults proxy environment variables.
+// authzRuntime is the compiled hook: the Unix socket, the signing key, the
+// reserved cookie set and a client that never follows redirects and never
+// consults proxy environment variables.
 type authzRuntime struct {
-	url       *url.URL
+	socket    string
 	secret    string
 	timeout   time.Duration
 	cookies   map[string]bool
@@ -107,14 +119,9 @@ func (t *Table) compileAuthz() error {
 		return nil
 	}
 	a := t.Authz
-	u, err := url.Parse(a.URL)
-	if err != nil {
-		return fmt.Errorf("edge: authz URL is not a loopback URL")
-	}
-	literal := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"
-	if u.Scheme != "http" || !literal || u.Port() == "" || u.User != nil ||
-		u.RawQuery != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") {
-		return fmt.Errorf("edge: authz URL must be http://127.0.0.1:<port>/<path> or http://[::1]:<port>/<path>")
+	socket := a.Socket
+	if !validAuthzSocket(socket) {
+		return fmt.Errorf("edge: authz socket must be an absolute, clean path")
 	}
 	if strings.TrimSpace(a.Secret) == "" {
 		return fmt.Errorf("edge: authz secret is required")
@@ -140,7 +147,7 @@ func (t *Table) compileAuthz() error {
 		if !validChallengePath(a.ChallengePath) {
 			return fmt.Errorf("edge: authz challenge path is not canonical")
 		}
-		prefix := t.StatePrefix
+		prefix := strings.TrimRight(t.StatePrefix, "/")
 		if prefix == "" {
 			prefix = "/.noite"
 		}
@@ -148,8 +155,22 @@ func (t *Table) compileAuthz() error {
 			return fmt.Errorf("edge: authz challenge path must sit under the state prefix")
 		}
 	}
+	sock := socket
+	transport := &http.Transport{
+		// No proxy, and the only dialable address is the configured Unix
+		// socket: neither TCP nor the environment can substitute one.
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if err := checkAuthzSocket(sock); err != nil {
+				return nil, err
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+	}
 	t.auth = &authzRuntime{
-		url:       u,
+		socket:    socket,
 		secret:    a.Secret,
 		timeout:   timeout,
 		cookies:   cookies,
@@ -160,14 +181,67 @@ func (t *Table) compileAuthz() error {
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
-			Transport: &http.Transport{
-				// nil means no proxy from the environment: the endpoint is
-				// a literal loopback address and must stay one.
-				Proxy:              nil,
-				DisableKeepAlives:  true,
-				DisableCompression: true,
-			},
+			Transport: transport,
 		},
+	}
+	return nil
+}
+
+// validAuthzSocket admits only an absolute, already-clean path: no `..`,
+// no NUL, no relative form.
+func validAuthzSocket(path string) bool {
+	if path == "" || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return false
+	}
+	return filepath.Clean(path) == path
+}
+
+// checkAuthzSocketParent enforces the protected mount: a real directory
+// owned by root or this process, with no group/other permission bits, so a
+// fleet or build uid can neither traverse it nor replace the socket.
+func checkAuthzSocketParent(socket string) error {
+	parent := filepath.Dir(socket)
+	info, err := os.Lstat(parent)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("edge: authz socket parent must be a real directory")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("edge: authz socket parent must not be group/other accessible")
+	}
+	if !ownedByRootOrSelf(info) {
+		return fmt.Errorf("edge: authz socket parent must be owned by root or this process")
+	}
+	return nil
+}
+
+// ownedByRootOrSelf accepts the socket parent owner the runner can trust:
+// root, or this process's effective uid.
+func ownedByRootOrSelf(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if os.Geteuid() == 0 {
+		// root can traverse any parent; the dir mode keeps non-root users
+		// (fleets/builds) out.
+		return true
+	}
+	return st.Uid == 0 || int(st.Uid) == os.Geteuid()
+}
+
+// checkAuthzSocket runs before every dial: the socket must be a real Unix
+// socket (never a symlink or a regular file) and its parent must still be
+// protected. A missing socket fails the request closed.
+func checkAuthzSocket(socket string) error {
+	if err := checkAuthzSocketParent(socket); err != nil {
+		return err
+	}
+	info, err := os.Lstat(socket)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("edge: authz endpoint is not a Unix socket")
 	}
 	return nil
 }
@@ -204,6 +278,14 @@ func validChallengePath(path string) bool {
 	}
 	for _, seg := range strings.Split(path, "/") {
 		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	// Only pchar/unreserved ASCII: a path that would percent-encode cannot
+	// be compared against r.URL.EscapedPath() and is refused instead.
+	for _, r := range path {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			strings.ContainsRune("-._~!$&'()*+,;=:@/", r)) {
 			return false
 		}
 	}
@@ -246,16 +328,17 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 		return authzOutcome{}, err
 	}
 	payload := authzPayload{
-		Version:   1,
-		RequestID: requestID,
-		ProjectID: route.ProjectID,
-		Host:      normalizeHost(r.Host),
-		Surface:   "live",
-		Method:    r.Method,
-		Path:      r.URL.EscapedPath(),
-		Query:     r.URL.RawQuery,
-		ClientIP:  ip,
-		Cookies:   reservedRequestCookies(r.Header.Get("Cookie"), a.cookies),
+		Version:     1,
+		RequestID:   requestID,
+		ProjectID:   route.ProjectID,
+		Host:        normalizeHost(r.Host),
+		Surface:     "live",
+		Method:      r.Method,
+		Path:        r.URL.Path,
+		EscapedPath: r.URL.EscapedPath(),
+		Query:       r.URL.RawQuery,
+		ClientIP:    ip,
+		Cookies:     reservedRequestCookies(r.Header.Get("Cookie"), a.cookies),
 	}
 	if route.Kind == KindEnv || route.Kind == KindEnvPark {
 		payload.Surface = "preview"
@@ -270,7 +353,7 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
 	sig := signAuthz(a.secret, timestamp, body)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.url.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+authzResource, bytes.NewReader(body))
 	if err != nil {
 		return authzOutcome{}, err
 	}
@@ -291,6 +374,9 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 	}
 	if len(answer) > maxAuthzResponse {
 		return authzOutcome{}, errors.New("edge: authz response too large")
+	}
+	if !verifyAuthzResponse(a.secret, requestID, resp.StatusCode, resp.Header, answer) {
+		return authzOutcome{}, errors.New("edge: authz response signature missing or invalid")
 	}
 	switch resp.StatusCode {
 	case http.StatusNoContent:
@@ -318,6 +404,40 @@ func signAuthz(secret, timestamp string, body []byte) string {
 	mac.Write([]byte("."))
 	mac.Write(body)
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// authzResponseMaterial is the exact bytes Outer signs: the response
+// domain, request id, status, Location, every Set-Cookie in order and the
+// raw body, newline separated.
+func authzResponseMaterial(requestID string, status int, header http.Header, body []byte) []byte {
+	var b bytes.Buffer
+	b.WriteString("response\n")
+	b.WriteString(requestID)
+	b.WriteByte('\n')
+	b.WriteString(strconv.Itoa(status))
+	b.WriteByte('\n')
+	b.WriteString(header.Get("Location"))
+	b.WriteByte('\n')
+	b.WriteString(strings.Join(header.Values("Set-Cookie"), "\n"))
+	b.WriteByte('\n')
+	b.Write(body)
+	return b.Bytes()
+}
+
+// verifyAuthzResponse checks the hook's HMAC over material before any
+// status, header or body is trusted.
+func verifyAuthzResponse(secret, requestID string, status int, header http.Header, body []byte) bool {
+	claimed, ok := strings.CutPrefix(header.Get(authzResponseSignature), "sha256=")
+	if !ok {
+		return false
+	}
+	decoded, err := hex.DecodeString(claimed)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(authzResponseMaterial(requestID, status, header, body))
+	return hmac.Equal(decoded, mac.Sum(nil))
 }
 
 // newRequestID mints a fresh dedupe key for the hook. A failure is a
@@ -395,7 +515,8 @@ func safeAuthzLocation(loc string) bool {
 	}
 	lower := strings.ToLower(loc)
 	if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") ||
-		strings.Contains(lower, "%00") || strings.Contains(lower, "%2e") {
+		strings.Contains(lower, "%00") || strings.Contains(lower, "%2e") ||
+		strings.Contains(lower, "%0d") || strings.Contains(lower, "%0a") {
 		return false
 	}
 	for _, r := range loc {
@@ -435,6 +556,7 @@ func sanitizeAuthzCookie(value string, reserved map[string]bool) string {
 		return ""
 	}
 	var out strings.Builder
+	httpOnly := false
 	out.WriteString(name)
 	out.WriteByte('=')
 	out.WriteString(val)
@@ -448,10 +570,16 @@ func sanitizeAuthzCookie(value string, reserved map[string]bool) string {
 		if lower == "domain" || lower == "path" || lower == "secure" {
 			continue
 		}
-		if isKeptAttr(kept) {
+		if lower == "httponly" {
+			httpOnly = true
+		}
+		if isKeptAttr(attrName(kept)) {
 			out.WriteString("; ")
 			out.WriteString(kept)
 		}
+	}
+	if !httpOnly {
+		out.WriteString("; HttpOnly")
 	}
 	return out.String()
 }
@@ -505,6 +633,10 @@ func (w *authzWriter) Write(p []byte) (int, error) {
 	}
 	return w.ResponseWriter.Write(p)
 }
+
+// Unwrap exposes the underlying writer so http.ResponseController can reach
+// its Hijacker (protocol upgrades) and deadline setters.
+func (w *authzWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Flush forwards the flush.
 func (w *authzWriter) Flush() {

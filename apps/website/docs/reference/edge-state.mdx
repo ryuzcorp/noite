@@ -74,30 +74,53 @@ isolation never applies to them.
 ## External authorization hook
 
 A hosted install can ask a co-located product service whether one request
-may proceed. Set `NOITE_EDGE_AUTH_URL` (a literal loopback endpoint,
-`http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`) and
-`NOITE_EDGE_AUTH_SECRET`; the edge then consults it for every tenant, custom
-and preview request before any wake or fleet forwarding. Unset, native
-routing is unchanged.
+may proceed. Set `NOITE_EDGE_AUTH_SOCKET` (an absolute Unix-socket path,
+for example `/run/noite-auth/edge.sock`) and `NOITE_EDGE_AUTH_SECRET`; the
+edge then POSTs to the fixed resource `/v1/edge-auth` on that socket for
+every tenant, custom and preview request before any wake or fleet
+forwarding. There is no TCP form and no fallback: a missing socket, a
+symlink or a parent directory with group/other permission bits fails
+closed. Unset, native routing is unchanged.
 
-The hook receives a signed identity only: the validated route's Noite
-project id, host, `live`/`preview` surface, original method/path/query,
-Caddy-attested client IP, and the operator-reserved auth cookies
-(`NOITE_EDGE_AUTH_COOKIES`). No client header — `Authorization`, the app's
-cookie jar, forwarding headers — is copied. A `204` allows. A
+The socket's parent must be a dedicated `0700` mount owned by root or by
+the socket server's uid, not reachable by any fleet or build uid; mount it
+into the runner container and point the variable at the container path.
+The shipped image runs Caddy as root, so a parent owned by the (possibly
+non-root) authority still works for the edge; Caddy and the authority must
+share one uid when neither is root (group-accessible parents are refused).
+The hook receives only a signed identity: the validated route's Noite
+project id, host, `live`/`preview` surface, original method, decoded path,
+raw escaped path and raw query, Caddy-attested client IP, and the
+operator-reserved auth cookies (`NOITE_EDGE_AUTH_COOKIES`). No client header — `Authorization`, the app's
+cookie jar, forwarding headers — is copied, and the Noite look credential
+is never sent.
+
+Requests are HMAC-SHA256-signed over `<timestamp>.<body>`. The hook must
+sign every response with the same secret over
+`response\n<request_id>\n<status>\n<Location>\n<Set-Cookie values>\n<body>`;
+a missing or invalid signature fails closed with `503`. A `204` allows. A
 `302/303/307/308/401/403/404/429/451` is passed back with a bounded
 `text/plain`/`text/html` body and only a rooted relative `Location`, a
-reserved `Set-Cookie`, and a text content type. Anything else, a timeout or
-a transport failure fails closed with `503`. Responses the hook owns and app
-responses it authorized are `private, no-store`. Reserved `__Host-` auth
-cookies never reach the app in either direction, custom domains included,
-and the hook never sees a look token.
+reserved `Set-Cookie` (forced `Path=/; Secure; HttpOnly`) and a text
+content type. Anything else, a timeout or a transport failure fails
+closed. Responses the hook owns and app responses it authorized are
+`private, no-store`. Reserved `__Host-` auth cookies never reach the app in
+either direction, custom domains included.
 
 The hook replaces Noite's passkey gate for previews when configured (those
 passkeys are unavailable over tenant ingress). A hook-owned challenge path
 (`NOITE_EDGE_AUTH_CHALLENGE_PATH`, default `<state prefix>/auth`) is the one
-place a small form body is forwarded; it is exact-match, `GET`/`HEAD`/`POST`
-only, rate-budgeted before dispatch, and never reaches a fleet or wakes one.
+place a small form body is forwarded; it is exact-match on the escaped
+path, `GET`/`HEAD`/`POST` only, rate-budgeted before dispatch, and never
+reaches a fleet or wakes one. A Noite look token bypasses the held or
+suspended state page but not the external authority.
+
+Exactly one order applies: route lookup, then the non-active state page (a
+look token bypasses only that page), then the exact challenge path with its
+own rate budgets, then the reserved-prefix 404, then the normal limits,
+then the external authority, then wake and fleet forwarding. A challenge on
+a non-active project without a look token therefore gets the state page,
+not the challenge.
 
 :::warning
 Before moving protected hosts onto a hooked edge, disable or bypass CDN

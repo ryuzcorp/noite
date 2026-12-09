@@ -191,14 +191,15 @@ pub enum PublishGateOnError {
 }
 
 /// External edge-authorization hook (stack spec §4.5/§4.4, hosted tenancy):
-/// the operator-configured loopback endpoint the edge consults before any
-/// wake or fleet forwarding. It carries its own secret, so the hook can
+/// the operator-configured Unix socket the edge consults before any wake or
+/// fleet forwarding. It carries its own secret, so the hook can
 /// prove the request came from this edge; the edge table carries it to the
 /// Caddy module (never tenant env, never a log line).
 #[derive(Clone, PartialEq, Eq)]
 pub struct EdgeAuthConfig {
-    /// Literal loopback endpoint (`http://127.0.0.1:<port>/<path>`).
-    pub url: String,
+    /// Absolute path to the operator's Unix socket (fixed resource
+    /// `/v1/edge-auth`). Never a TCP endpoint.
+    pub socket: String,
     /// HMAC-SHA256 secret, separate from the publish gate and every
     /// platform token.
     pub secret: String,
@@ -214,7 +215,7 @@ pub struct EdgeAuthConfig {
 impl std::fmt::Debug for EdgeAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EdgeAuthConfig")
-            .field("url", &"<redacted>")
+            .field("socket", &"<redacted>")
             .field("secret", &"<redacted>")
             .field("timeout_ms", &self.timeout_ms)
             .field("cookies", &self.cookies)
@@ -234,12 +235,12 @@ fn valid_edge_auth_cookie_name(name: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'=' | b' ' | b'"' | b'\\'))
 }
 
-/// Parse `NOITE_EDGE_AUTH_*`. The URL and the secret are a pair; the URL
-/// must be a literal loopback endpoint (no DNS, no https, no userinfo,
-/// query or fragment), so a config typo can never send signed identities —
-/// or a challenge form body — to a remote host.
+/// Parse `NOITE_EDGE_AUTH_*`. The socket and the secret are a pair; the
+/// socket must be an absolute, clean path, so a config typo can never send
+/// signed identities — or a challenge form body — anywhere but the mounted
+/// Unix socket. The edge enforces the protected parent at runtime.
 fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Option<EdgeAuthConfig> {
-    let url = env::var("NOITE_EDGE_AUTH_URL")
+    let socket = env::var("NOITE_EDGE_AUTH_SOCKET")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
@@ -262,55 +263,69 @@ fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Optio
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    match (url, secret) {
+    match (socket, secret) {
         (None, None) => {
             if !cookies.is_empty() || challenge_raw.is_some() {
                 problems.push(
-                    "NOITE_EDGE_AUTH_COOKIES / NOITE_EDGE_AUTH_CHALLENGE_PATH need NOITE_EDGE_AUTH_URL and NOITE_EDGE_AUTH_SECRET (the hook is inert without its endpoint)".into(),
+                    "NOITE_EDGE_AUTH_COOKIES / NOITE_EDGE_AUTH_CHALLENGE_PATH need NOITE_EDGE_AUTH_SOCKET and NOITE_EDGE_AUTH_SECRET (the hook is inert without its endpoint)".into(),
                 );
             }
             None
         }
         (Some(_), None) => {
             problems.push(
-                "NOITE_EDGE_AUTH_URL needs NOITE_EDGE_AUTH_SECRET (unsigned hook requests are refused)"
+                "NOITE_EDGE_AUTH_SOCKET needs NOITE_EDGE_AUTH_SECRET (unsigned hook requests are refused)"
                     .into(),
             );
             None
         }
         (None, Some(_)) => {
             problems.push(
-                "NOITE_EDGE_AUTH_SECRET needs NOITE_EDGE_AUTH_URL (the hook has no endpoint)"
+                "NOITE_EDGE_AUTH_SECRET needs NOITE_EDGE_AUTH_SOCKET (the hook has no endpoint)"
                     .into(),
             );
             None
         }
-        (Some(url), Some(secret)) => {
-            let parsed = match reqwest::Url::parse(&url) {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    problems.push(
-                        "NOITE_EDGE_AUTH_URL must be a literal loopback URL like `http://127.0.0.1:9080/edge-auth`"
-                            .into(),
-                    );
-                    return None;
-                }
-            };
-            let literal_loopback = parsed
-                .host_str()
-                .is_some_and(|h| matches!(h, "127.0.0.1" | "::1" | "[::1]"));
-            if parsed.scheme() != "http"
-                || !literal_loopback
-                || parsed.port().is_none()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-            {
+        (Some(socket), Some(secret)) => {
+            let path = std::path::Path::new(&socket);
+            let normalized: std::path::PathBuf = path.components().collect();
+            let clean = path.is_absolute()
+                && !socket.contains('\0')
+                && path.components().all(|c| {
+                    !matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+                && normalized.to_str().is_some_and(|n| n == socket);
+            if !clean {
                 problems.push(
-                    "NOITE_EDGE_AUTH_URL must be `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>` (literal loopback, no DNS/https/userinfo/query/fragment)".into(),
+                    "NOITE_EDGE_AUTH_SOCKET must be an absolute, clean Unix-socket path (no `..` or `.` components)".into(),
                 );
                 return None;
+            }
+            // When the mount already exists, refuse an insecure one at boot;
+            // a missing parent is allowed (the authority may create it) and
+            // every request then fails closed until it is present.
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::PermissionsExt;
+                match std::fs::symlink_metadata(parent) {
+                    Ok(md) => {
+                        if !md.is_dir()
+                            || md.file_type().is_symlink()
+                            || md.permissions().mode() & 0o077 != 0
+                        {
+                            problems.push(
+                                "NOITE_EDGE_AUTH_SOCKET parent must be a real directory with no group/other permission bits".into(),
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => problems.push(format!(
+                        "NOITE_EDGE_AUTH_SOCKET parent cannot be inspected: {e}"
+                    )),
+                }
             }
             for name in &cookies {
                 if !valid_edge_auth_cookie_name(name) {
@@ -337,26 +352,28 @@ fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Optio
                 },
                 _ => 2_000,
             };
-            let challenge_path = challenge_raw
-                .unwrap_or_else(|| format!("{}/auth", state_path_prefix.trim_end_matches('/')));
-            let inside_prefix = challenge_path == state_path_prefix
+            let prefix = state_path_prefix.trim_end_matches('/');
+            let challenge_path = challenge_raw.unwrap_or_else(|| format!("{prefix}/auth"));
+            let inside_prefix = challenge_path == prefix
                 || challenge_path
-                    .strip_prefix(state_path_prefix)
+                    .strip_prefix(prefix)
                     .is_some_and(|rest| rest.starts_with('/'));
             let clean = challenge_path.starts_with('/')
                 && challenge_path != "/"
-                && !challenge_path.contains(['?', '#', '%', '\\'])
+                && !challenge_path.contains("//")
                 && !challenge_path
                     .split('/')
                     .any(|seg| seg == "." || seg == "..")
-                && !challenge_path.contains("//");
+                && challenge_path
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/".contains(c));
             if !clean || !inside_prefix {
                 problems.push(
-                    "NOITE_EDGE_AUTH_CHALLENGE_PATH must be a canonical path under NOITE_STATE_PATH_PREFIX (no `%`, `//`, dot segments, query or fragment)".into(),
+                    "NOITE_EDGE_AUTH_CHALLENGE_PATH must be a canonical ASCII path under NOITE_STATE_PATH_PREFIX (no `%`, `//`, dot segments, query or fragment)".into(),
                 );
             }
             Some(EdgeAuthConfig {
-                url,
+                socket,
                 secret,
                 timeout_ms,
                 cookies,
@@ -1847,7 +1864,7 @@ pub struct Config {
     /// whole site.
     pub state_path_prefix: String,
     /// External edge-authorization hook (stack spec §4.5): when configured,
-    /// the edge consults this loopback endpoint before any wake or fleet
+    /// the edge consults this Unix socket before any wake or fleet
     /// forwarding and fails closed on any non-allow decision. Absent (the
     /// default) leaves native Noite routing untouched.
     pub edge_auth: Option<EdgeAuthConfig>,
@@ -3185,14 +3202,14 @@ mod tests {
     }
 
     #[test]
-    fn edge_auth_requires_a_loopback_url_and_secret() {
+    fn edge_auth_requires_an_absolute_socket_and_secret() {
         with_env(&[], || {
             let mut problems = Vec::new();
             assert!(parse_edge_auth("/.noite", &mut problems).is_none());
             assert!(problems.is_empty(), "unset hook is not a problem");
         });
         with_env(
-            &[("NOITE_EDGE_AUTH_URL", "http://127.0.0.1:9080/edge-auth")],
+            &[("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock")],
             || {
                 let mut problems = Vec::new();
                 assert!(parse_edge_auth("/.noite", &mut problems).is_none());
@@ -3208,41 +3225,40 @@ mod tests {
             let mut problems = Vec::new();
             assert!(parse_edge_auth("/.noite", &mut problems).is_none());
             assert!(
-                problems.iter().any(|p| p.contains("NOITE_EDGE_AUTH_URL")),
+                problems
+                    .iter()
+                    .any(|p| p.contains("NOITE_EDGE_AUTH_SOCKET")),
                 "{problems:?}"
             );
         });
         with_env(
             &[
-                ("NOITE_EDGE_AUTH_URL", "http://127.0.0.1:9080/edge-auth"),
+                ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
                 ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
             ],
             || {
                 let mut problems = Vec::new();
                 let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
                 assert!(problems.is_empty(), "{problems:?}");
-                assert_eq!(cfg.url, "http://127.0.0.1:9080/edge-auth");
+                assert_eq!(cfg.socket, "/run/noite-auth/edge.sock");
                 assert_eq!(cfg.timeout_ms, 2_000);
                 assert_eq!(cfg.challenge_path, "/.noite/auth");
                 assert!(cfg.cookies.is_empty());
-                // Debug never renders the secret or the endpoint.
+                // Debug never renders the secret or the socket path.
                 let debug = format!("{cfg:?}");
                 assert!(!debug.contains("hook-secret"), "{debug}");
-                assert!(!debug.contains("9080"), "{debug}");
+                assert!(!debug.contains("edge.sock"), "{debug}");
             },
         );
-        for (name, url) in [
-            ("remote", "http://example.com:9080/edge-auth"),
-            ("https", "https://127.0.0.1:9080/edge-auth"),
-            ("no port", "http://127.0.0.1/edge-auth"),
-            ("userinfo", "http://u:p@127.0.0.1:9080/edge-auth"),
-            ("query", "http://127.0.0.1:9080/edge-auth?x=1"),
-            ("fragment", "http://127.0.0.1:9080/edge-auth#x"),
-            ("relative", "/edge-auth"),
+        for (name, socket) in [
+            ("relative", "run/edge.sock"),
+            ("parent", "/run/../edge.sock"),
+            ("dot", "/run/./edge.sock"),
+            ("empty", ""),
         ] {
             with_env(
                 &[
-                    ("NOITE_EDGE_AUTH_URL", url),
+                    ("NOITE_EDGE_AUTH_SOCKET", socket),
                     ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
                 ],
                 || {
@@ -3252,7 +3268,9 @@ mod tests {
                         "{name} accepted"
                     );
                     assert!(
-                        problems.iter().any(|p| p.contains("NOITE_EDGE_AUTH_URL")),
+                        problems
+                            .iter()
+                            .any(|p| p.contains("NOITE_EDGE_AUTH_SOCKET")),
                         "{name}: {problems:?}"
                     );
                 },
@@ -3261,10 +3279,35 @@ mod tests {
     }
 
     #[test]
+    fn edge_auth_refuses_an_insecure_socket_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("noite-edge-auth-parent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let socket = dir.join("edge.sock").to_string_lossy().into_owned();
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_SOCKET", &socket),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let _ = parse_edge_auth("/.noite", &mut problems);
+                assert!(
+                    problems.iter().any(|p| p.contains("parent")),
+                    "{problems:?}"
+                );
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn edge_auth_reserves_host_locked_cookies_and_a_bounded_challenge() {
         with_env(
             &[
-                ("NOITE_EDGE_AUTH_URL", "http://[::1]:9080/edge-auth"),
+                ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
                 ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
                 (
                     "NOITE_EDGE_AUTH_COOKIES",
@@ -3293,13 +3336,15 @@ mod tests {
             ("outside prefix", "__Host-a", "/auth", "2000"),
             ("traversal", "__Host-a", "/.noite/../auth", "2000"),
             ("encoded", "__Host-a", "/.noite/%2f/auth", "2000"),
+            ("space", "__Host-a", "/.noite/a b", "2000"),
+            ("control", "__Host-a", "/.noite/a\tb", "2000"),
             ("empty challenge", "__Host-a", "/", "2000"),
             ("short timeout", "__Host-a", "/.noite/auth", "10"),
             ("long timeout", "__Host-a", "/.noite/auth", "20000"),
         ] {
             with_env(
                 &[
-                    ("NOITE_EDGE_AUTH_URL", "http://127.0.0.1:9080/edge-auth"),
+                    ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
                     ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
                     ("NOITE_EDGE_AUTH_COOKIES", cookies),
                     ("NOITE_EDGE_AUTH_CHALLENGE_PATH", challenge),
@@ -3590,7 +3635,7 @@ mod tests {
                 "NOITE_R2_CREDENTIAL_TTL_S",
                 "NOITE_R2_PARENT_ACCESS_KEY_ID",
                 "NOITE_COOKIE_ISOLATION",
-                "NOITE_EDGE_AUTH_URL",
+                "NOITE_EDGE_AUTH_SOCKET",
                 "NOITE_EDGE_AUTH_SECRET",
                 "NOITE_EDGE_AUTH_TIMEOUT_MS",
                 "NOITE_EDGE_AUTH_COOKIES",

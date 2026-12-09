@@ -114,6 +114,10 @@ func (w *cookieWriter) Write(p []byte) (int, error) {
 	return w.body.Write(p)
 }
 
+// Unwrap exposes the underlying writer to http.ResponseController (protocol
+// upgrades, deadlines) without exposing the buffering.
+func (w *cookieWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // Flush forwards the flush: a buffered HTML page flushes what it holds,
 // a streamed response flushes the underlying writer.
 func (w *cookieWriter) Flush() {

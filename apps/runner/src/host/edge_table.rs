@@ -107,10 +107,11 @@ pub struct EdgeWildcard {
 
 /// External edge-authorization hook config (mirrors `edge.Authz`). The
 /// secret travels only in the runner-owned table file and the loopback
-/// admin push, never in tenant env or a log line.
+/// admin push, never in tenant env or a log line. The endpoint is a Unix
+/// socket in a protected parent, never a TCP address.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeAuthWire {
-    pub url: String,
+    pub socket: String,
     pub secret: String,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub timeout_ms: u64,
@@ -123,7 +124,7 @@ pub struct EdgeAuthWire {
 impl std::fmt::Debug for EdgeAuthWire {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EdgeAuthWire")
-            .field("url", &"<redacted>")
+            .field("socket", &"<redacted>")
             .field("secret", &"<redacted>")
             .field("timeout_ms", &self.timeout_ms)
             .field("cookies", &self.cookies)
@@ -635,7 +636,7 @@ pub fn build_table_with(
         state_prefix: cfg.state_path_prefix.clone(),
         cookie_prefix: cfg.cookie_prefix.clone(),
         authz: cfg.edge_auth.as_ref().map(|a| EdgeAuthWire {
-            url: a.url.clone(),
+            socket: a.socket.clone(),
             secret: a.secret.clone(),
             timeout_ms: a.timeout_ms,
             cookies: a.cookies.clone(),
@@ -687,8 +688,14 @@ pub enum Pushed {
 /// Shared admin-API client. The reconcile tick probes the edge before every
 /// push, so keep-alive matters: a fresh client per tick allocated a pool and
 /// a connector for a request that is usually a few bytes over loopback.
-static ADMIN_CLIENT: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(reqwest::Client::new);
+static ADMIN_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        // The admin URL is loopback and the body can carry the hook
+        // secret: an environment proxy must never see it.
+        .no_proxy()
+        .build()
+        .expect("admin client")
+});
 
 fn admin_url(cfg: &Config) -> String {
     format!("{}/edge/routes", cfg.caddy_admin_url.trim_end_matches('/'))
@@ -1416,7 +1423,7 @@ mod tests {
     fn edge_auth_arms_app_routes_and_replaces_the_preview_gate() {
         let mut cfg = config_for_tests();
         cfg.edge_auth = Some(EdgeAuthConfig {
-            url: "http://127.0.0.1:9080/edge-auth".into(),
+            socket: "/run/noite-auth/edge.sock".into(),
             secret: "hook-secret".into(),
             timeout_ms: 2000,
             cookies: vec!["__Host-outer-access".into()],
@@ -1455,7 +1462,7 @@ mod tests {
         assert!(!public.gated);
 
         let authz = t.authz.as_ref().expect("authz config on the table");
-        assert_eq!(authz.url, "http://127.0.0.1:9080/edge-auth");
+        assert_eq!(authz.socket, "/run/noite-auth/edge.sock");
         assert_eq!(authz.secret, "hook-secret");
         assert_eq!(authz.challenge_path, "/.noite/auth");
         assert_eq!(authz.cookies, vec!["__Host-outer-access".to_string()]);
@@ -1597,7 +1604,7 @@ mod tests {
 
         let mut armed = config_for_tests();
         armed.edge_auth = Some(EdgeAuthConfig {
-            url: "http://127.0.0.1:9080/edge-auth".into(),
+            socket: "/run/noite-auth/edge.sock".into(),
             secret: "hook-secret".into(),
             timeout_ms: 2000,
             cookies: Vec::new(),

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -384,7 +385,7 @@ func authzEqual(a, b *Authz) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return a.URL == b.URL &&
+	return a.Socket == b.Socket &&
 		a.Secret == b.Secret &&
 		a.TimeoutMS == b.TimeoutMS &&
 		a.ChallengePath == b.ChallengePath &&
@@ -548,6 +549,10 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		prefix = "/.noite"
 	}
 	authz := snap.tab.auth
+	// Merge duplicate Cookie headers before any reader sees them: Go's
+	// Header.Get returns only the first value, which would let a second
+	// `Cookie:` line smuggle a reserved auth cookie past the strip.
+	mergeCookieHeaders(r)
 	// A non-active project never reaches the fleet: the edge answers its
 	// state page. "sleeping" is not a page — it wakes on request below.
 	// A one-time look token admits its single request past the page; a
@@ -570,7 +575,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// The hook-owned challenge is one canonical path under the reserved
 	// prefix: exact match only, GET/HEAD/POST only, budgeted before any
 	// dispatch. It never reaches the fleet and never wakes anything.
-	if authz != nil && mode.appShape() && authz.isChallenge(r.URL.Path) {
+	if authz != nil && mode.appShape() && authz.isChallenge(r.URL.EscapedPath()) {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodPost:
 		default:
@@ -653,16 +658,17 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			failAuthzClosed(w)
 			return nil
 		}
-		if !lookAdmitted {
-			out, err := authz.authorize(r.Context(), r, route, nil)
-			if err != nil {
-				failAuthzClosed(w)
-				return nil
-			}
-			if !out.allow {
-				writeAuthzOutcome(w, out)
-				return nil
-			}
+		// A look token bypasses the state page only; the external authority
+		// still decides every app request (a project:read tenant could mint
+		// tokens, so bypassing the hook here would be a tenant authz bypass).
+		out, err := authz.authorize(r.Context(), r, route, nil)
+		if err != nil {
+			failAuthzClosed(w)
+			return nil
+		}
+		if !out.allow {
+			writeAuthzOutcome(w, out)
+			return nil
 		}
 		// The app never sees a reserved auth cookie, and the hook saw only
 		// those names (never the app's own jar).
@@ -747,6 +753,18 @@ func (s *sharedState) admitLimits(w http.ResponseWriter, r *http.Request, route 
 	}
 	s.ctr.Record(route.AppZone)
 	return true
+}
+
+// mergeCookieHeaders joins every Cookie request header into the single
+// header the rest of the edge (and Go) reads, preserving order. HTTP allows
+// repeated Cookie fields; collapsing them is the only way to strip a name
+// from all of them.
+func mergeCookieHeaders(r *http.Request) {
+	values := r.Header.Values("Cookie")
+	if len(values) <= 1 {
+		return
+	}
+	r.Header.Set("Cookie", strings.Join(values, "; "))
 }
 
 // EdgeHold is the fleet readiness hold. It runs after the wake/gate hops

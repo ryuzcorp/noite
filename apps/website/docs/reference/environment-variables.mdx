@@ -45,11 +45,11 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `NOITE_COOKIE_PREFIX` | `__Host-n.` | Isolation prefix an app cookie travels under; must start with `__Host-` | runner-owned (Caddy) |
 | `NOITE_CF_API_TOKEN` | _(empty)_ | Cloudflare API token for cache purges on state change; needs `NOITE_CF_ZONE_ID` (set one without the other refuses the boot) | runner-owned |
 | `NOITE_CF_ZONE_ID` | _(empty)_ | Cloudflare zone id the purge targets | runner-owned |
-| `NOITE_EDGE_AUTH_URL` | _(empty)_ | External edge-authorization hook endpoint: literal loopback (`http://127.0.0.1:<port>/<path>` or `[::1]`), never DNS/https. Needs `NOITE_EDGE_AUTH_SECRET`; unset leaves native routing unchanged | runner-owned (Caddy) |
+| `NOITE_EDGE_AUTH_SOCKET` | _(empty)_ | Absolute path to the external authorization hook's Unix socket (fixed resource `/v1/edge-auth`); never TCP. Parent must be a protected mount with no group/other access. Needs `NOITE_EDGE_AUTH_SECRET`; unset leaves native routing unchanged | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_SECRET` | _(empty)_ | HMAC-SHA256 secret for hook requests, separate from every platform token | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_TIMEOUT_MS` | `2000` | Hook timeout, 100–10000 ms; any timeout fails closed | runner-owned (Caddy) |
 | `NOITE_EDGE_AUTH_COOKIES` | _(empty)_ | Comma-separated `__Host-` auth cookie names the hook may receive and the app may never set or read | runner-owned (Caddy) |
-| `NOITE_EDGE_AUTH_CHALLENGE_PATH` | `<NOITE_STATE_PATH_PREFIX>/auth` | Canonical hook-owned challenge path (exact, under the state prefix); the only path whose POST body is forwarded | runner-owned (Caddy) |
+| `NOITE_EDGE_AUTH_CHALLENGE_PATH` | `<NOITE_STATE_PATH_PREFIX>/auth` | Canonical ASCII hook-owned challenge path (exact on the escaped path, under the state prefix); the only path whose POST body is forwarded | runner-owned (Caddy) |
 
 See [Edge state](/reference/edge-state) for the semantics.
 
