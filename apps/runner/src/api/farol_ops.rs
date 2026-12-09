@@ -356,6 +356,10 @@ pub fn router() -> Router<AppState> {
             "/v2/projects/{project_id}/state",
             get(get_state_handler).put(put_state_handler),
         )
+        .route(
+            "/v2/projects/{project_id}/look-tokens",
+            post(mint_look_token_handler),
+        )
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
@@ -386,7 +390,8 @@ pub fn router() -> Router<AppState> {
         get_limits_handler,
         put_limits_handler,
         get_state_handler,
-        put_state_handler
+        put_state_handler,
+        mint_look_token_handler
     ),
     components(schemas(
         DeploymentPage,
@@ -403,7 +408,9 @@ pub fn router() -> Router<AppState> {
         PutLimitsBody,
         VerifyDomainBody,
         ProjectStateView,
-        PutStateBody
+        PutStateBody,
+        LookTokenMintView,
+        MintLookTokenBody
     ))
 )]
 pub(super) struct OpsApi;
@@ -2038,6 +2045,78 @@ async fn put_state_handler(
         .map(Json)
 }
 
+/// A minted one-time look token as `/v2` serves it. `token` is the raw
+/// bearer: it appears here once and is never stored — the database holds
+/// only its SHA-256 hash.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LookTokenMintView {
+    /// Project id.
+    pub project_id: String,
+    /// The raw bearer (shown once). Present as `?noite_look=<token>`.
+    pub token: String,
+    /// Expiry (ISO-8601 UTC, at most 60 s out).
+    pub expires_at: String,
+}
+
+/// `POST .../look-tokens` body: every field optional. `ttlSecs` defaults
+/// to 60 and is refused past it.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MintLookTokenBody {
+    /// Seconds until expiry (1..=60, default 60).
+    pub ttl_secs: Option<i64>,
+}
+
+/// MCP/HTTP shared mint: a one-time bearer admitting a single request past
+/// a non-active state page. Needs `project:read` on the project — the scope
+/// gate runs before the existence lookup, so a grant scoped to another
+/// project reads as 403 here and can never mint for it. The mint joins the
+/// pushed table within one push; denials audit as `denied` under
+/// `look_token.mint` like every other mutation attempt.
+pub async fn mint_look_token_v2(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: MintLookTokenBody,
+) -> Result<LookTokenMintView, ApiError> {
+    let project = require_mutation(
+        &state.pool,
+        access,
+        "look_token.mint",
+        Scope::ProjectRead,
+        project,
+    )
+    .await?;
+    let outcome = service::look_tokens::mint(state, &project, body.ttl_secs).await;
+    audit_result(&state.pool, access, "look_token.mint", &project, outcome)
+        .await
+        .map(|mint| LookTokenMintView {
+            project_id: mint.project_id,
+            token: mint.token,
+            expires_at: mint.expires_at,
+        })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/look-tokens",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = MintLookTokenBody,
+    responses((status = 200, description = "Minted one-time look token (shown once)", body = LookTokenMintView)),
+    security(("grant" = []))
+)]
+async fn mint_look_token_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<MintLookTokenBody>,
+) -> Result<Json<LookTokenMintView>, ApiError> {
+    mint_look_token_v2(&state, &access, &project_id, body)
+        .await
+        .map(Json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3035,75 +3114,153 @@ mod tests {
             passthrough.to_string(),
             "name must match [A-Za-z_][A-Za-z0-9]*"
         );
-        #[tokio::test]
-        async fn project_state_round_trips_through_the_router() {
-            use crate::authority::Resource;
-            use axum::body::Body;
-            use axum::http::{header, Request, StatusCode};
-            use tower::ServiceExt;
-            let harness = Harness::new().await;
-            let pool = &harness.state.pool;
-            let app = harness.seed_app("edgestate").await;
-            let (reader_bearer, _) = grant_token(
-                pool,
-                &[Scope::ProjectRead],
-                Resource::Project {
-                    project_id: app.id.clone(),
-                },
-            )
-            .await;
-            let (admin_bearer, _) =
-                grant_token(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
-            let put = |bearer: &str, state: &str| {
-                Request::put(format!("/v2/projects/{}/state", app.id))
-                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::json!({"state": state}).to_string()))
-                    .unwrap()
-            };
-            // A project reader cannot set state: fail-before proof that the
-            // route is gated (403, and the row stays absent).
-            let response = harness
-                .router
-                .clone()
-                .oneshot(put(&reader_bearer, "held"))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert_eq!(
-                crate::db::get_project_state(pool, &app.id).await.unwrap(),
-                "active"
-            );
-            // An unknown state is refused before any write (400, no row).
-            let response = harness
-                .router
-                .clone()
-                .oneshot(put(&admin_bearer, "quarantined"))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(
-                crate::db::get_project_state(pool, &app.id).await.unwrap(),
-                "active"
-            );
-            // An instance admin holds the project; the readback names it.
-            let response = harness
-                .router
-                .clone()
-                .oneshot(put(&admin_bearer, "held"))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(value["state"], "held");
-            assert_eq!(
-                crate::db::get_project_state(pool, &app.id).await.unwrap(),
-                "held"
-            );
-            harness.finish().await;
-        }
+    }
+
+    #[tokio::test]
+    async fn project_state_round_trips_through_the_router() {
+        use crate::authority::Resource;
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("edgestate").await;
+        let (reader_bearer, _) = grant_token(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let (admin_bearer, _) =
+            grant_token(pool, &[Scope::InstanceAdmin], Resource::Instance).await;
+        let put = |bearer: &str, state: &str| {
+            Request::put(format!("/v2/projects/{}/state", app.id))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({"state": state}).to_string()))
+                .unwrap()
+        };
+        // A project reader cannot set state: fail-before proof that the
+        // route is gated (403, and the row stays absent).
+        let response = harness
+            .router
+            .clone()
+            .oneshot(put(&reader_bearer, "held"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            crate::db::get_project_state(pool, &app.id).await.unwrap(),
+            "active"
+        );
+        // An unknown state is refused before any write (400, no row).
+        let response = harness
+            .router
+            .clone()
+            .oneshot(put(&admin_bearer, "quarantined"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            crate::db::get_project_state(pool, &app.id).await.unwrap(),
+            "active"
+        );
+        // An instance admin holds the project; the readback names it.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(put(&admin_bearer, "held"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["state"], "held");
+        assert_eq!(
+            crate::db::get_project_state(pool, &app.id).await.unwrap(),
+            "held"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn look_token_mint_round_trips_through_the_router() {
+        use crate::authority::Resource;
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("lookmint").await;
+        let other = harness.seed_app("lookother").await;
+        let (reader_bearer, _) = grant_token(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let mint = |project: &str, bearer: &str, body: serde_json::Value| {
+            Request::post(format!("/v2/projects/{project}/look-tokens"))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        // A grant scoped to another project is refused before any mint
+        // (403, no row): cross-project mints never happen.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(mint(&other.id, &reader_bearer, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // A TTL past 60 s is refused before any write (400, no row).
+        let response = harness
+            .router
+            .clone()
+            .oneshot(mint(
+                &app.id,
+                &reader_bearer,
+                serde_json::json!({"ttlSecs": 61}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // The mint returns the raw token once; the table stores its hash.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(mint(
+                &app.id,
+                &reader_bearer,
+                serde_json::json!({"ttlSecs": 30}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let raw = value["token"].as_str().expect("mint carries the token");
+        assert!(!raw.is_empty());
+        assert_eq!(value["projectId"], app.id);
+        let rows = crate::db::list_active_look_tokens(pool, &app.id, "2000-01-01T00:00:00Z")
+            .await
+            .expect("minted row");
+        assert_eq!(rows.len(), 1, "exactly one live mint");
+        assert_eq!(rows[0].0, service::look_tokens::hex_hash(raw));
+        assert!(
+            !rows[0].0.contains(raw),
+            "the stored hash never embeds the raw bearer"
+        );
+        harness.finish().await;
     }
 }

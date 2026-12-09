@@ -1050,6 +1050,25 @@ mod tests {
         assert!(redirect.contains("redir https://"), "{redirect}");
         assert!(redirect.contains("\theader >Server noite"), "{redirect}");
     }
+
+    #[test]
+    fn external_ingress_publishes_nothing_beyond_loopback() {
+        // Stack spec §4.1: external mode serves the loopback bind only —
+        // no public site is rendered, so the platform API hosts stay off
+        // the public internet while the co-located product reaches the
+        // edge on loopback. Fail-before shape: a regressed render that
+        // adds a public listener fails here.
+        let mut cfg = prod_config();
+        cfg.external_ingress = true;
+        let out = static_caddyfile(&cfg);
+        assert!(!out.contains(":80 {"), "no public :80 site:\n{out}");
+        assert!(!out.contains(":443"), "no public :443 listener:\n{out}");
+        // The loopback edge still renders, pinned to loopback via bind
+        // (the wildcard-port address alone never pins the interface).
+        let (ip, port) = TUNNEL_EDGE_BIND.rsplit_once(':').expect("ip:port");
+        assert!(out.contains(&format!("http://:{port} {{")), "{out}");
+        assert!(out.contains(&format!("\tbind {ip}")), "{out}");
+    }
     /// The `caddy` binary that can adapt the rendered Caddyfile:
     /// `NOITE_CADDY_BIN` first, then `caddy` on PATH. The binary must be
     /// the image-built one (`docker/Dockerfile` caddy-build stage): stock

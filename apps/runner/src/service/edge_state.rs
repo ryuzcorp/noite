@@ -75,6 +75,11 @@ pub async fn set(
     crate::host::edge_table::push_routes(&state.pool, &state.config)
         .await
         .map_err(|_| ApiError::internal("edge push failed"))?;
+    // The served variant flipped (app <-> state page): purge the project's
+    // hosts so edge caches stop serving the stale one. Best-effort — a
+    // failed purge warns, the write already landed.
+    crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, &app).await)
+        .await;
     let updated_at = crate::models::now_iso();
     Ok(ProjectState {
         project_id: app.id,
@@ -82,4 +87,27 @@ pub async fn set(
         updated_at,
         updated_by: updated_by.to_string(),
     })
+}
+
+/// Every host that can serve one project: its tenant host under each DNS
+/// base plus its verified custom claims. A purge names exactly these, so
+/// one project's state flip never clears another project's cache.
+async fn state_hosts(state: &AppState, app: &crate::models::App) -> Vec<String> {
+    let mut hosts: Vec<String> = state
+        .config
+        .tenant_bases()
+        .iter()
+        .map(|base| format!("{}.{}", app.slug, base).to_lowercase())
+        .collect();
+    if let Ok(domains) = db::list_app_domains(&state.pool).await {
+        hosts.extend(
+            domains
+                .iter()
+                .filter(|d| d.app_id == app.id && d.is_verified())
+                .map(|d| d.hostname.to_lowercase()),
+        );
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts
 }

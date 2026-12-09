@@ -149,6 +149,9 @@ pub async fn get(state: &AppState, id: &str) -> Result<LimitsView, ApiError> {
     Ok(limits_view(&state.config, &limit, &edge))
 }
 
+/// The limit fields ride as one argument each: they map 1:1 onto the
+/// `PUT .../limits` body and the call sites pass them straight through.
+#[allow(clippy::too_many_arguments)]
 pub async fn set(
     state: &AppState,
     id: &str,

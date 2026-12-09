@@ -266,11 +266,25 @@ describe("schemas the dashboard reads", () => {
     expectFields("SetEnvBody", ["name", "value"]);
     expectFields("ProjectSettings", ["project", "domains", "limits"]);
     expectFields("SettingsDomain", ["hostname", "status", "verificationToken", "verifiedAt"]);
-    expectFields("SettingsLimits", ["clientRpm", "appRpm", "memoryMb", "sleepAfterS"]);
+    expectFields("SettingsLimits", [
+      "clientRpm",
+      "appRpm",
+      "memoryMb",
+      "sleepAfterS",
+      "monthlyCap",
+      "indexPolicy",
+    ]);
     expectFields("TriageErrorBody", ["status"]);
     expectFields("AddDomainBody", ["hostname"]);
     expectFields("VerifyDomainBody", ["hostname"]);
-    expectFields("PutLimitsBody", ["clientRpm", "appRpm", "memoryMb", "sleepAfterS"]);
+    expectFields("PutLimitsBody", [
+      "clientRpm",
+      "appRpm",
+      "memoryMb",
+      "sleepAfterS",
+      "monthlyCap",
+      "indexPolicy",
+    ]);
   });
 
   test("data D1 DTOs", () => {

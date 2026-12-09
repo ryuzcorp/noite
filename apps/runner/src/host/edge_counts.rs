@@ -104,12 +104,14 @@ async fn pull_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<()>
             next.month_used = edge_total;
             db::set_project_edge(pool, &next).await?;
         }
+    }
     // One-time look admissions are spent: marking them used drops them
     // from the next pushed table (durable single use to back the edge's
-    // in-memory first-presentation-wins mark).
+    // in-memory first-presentation-wins mark). Runs once per pull, not per
+    // policy: the mark is idempotent, but a per-policy call would re-mark
+    // (and re-GC) the same set once per project.
     if !payload.consumed.is_empty() {
         db::mark_look_tokens_used(pool, &payload.consumed).await?;
-    }
     }
     Ok(())
 }

@@ -3,6 +3,7 @@ pub mod auto_deploy;
 pub mod build_output;
 pub mod caddy;
 pub mod cancel;
+pub mod cf_purge;
 pub mod cgroups;
 pub mod children;
 pub mod container_image;

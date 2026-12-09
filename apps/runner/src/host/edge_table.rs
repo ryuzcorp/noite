@@ -393,6 +393,9 @@ fn insert_env_route(
 /// Build the route table from the same DB rows `rewrite_caddy` rendered.
 /// `states` maps `app_id` to its edge state (`project_state`; absent is
 /// `active`); `policies` maps `app_id` to its edge policy (`project_edge`).
+/// The table inputs ride as one argument each (all borrowed DB rows and
+/// maps); a context struct would only obfuscate the two call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn build_table_with(
     cfg: &Config,
     apps: &[App],
@@ -978,7 +981,9 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             );
         }
     }
-    let fresh = build_table_with(cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens);
+    let fresh = build_table_with(
+        cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens,
+    );
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<EdgeTable>(&raw).ok());

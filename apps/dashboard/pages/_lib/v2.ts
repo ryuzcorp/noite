@@ -663,6 +663,8 @@ export interface SettingsLimits {
   appRpm?: number | null;
   memoryMb?: number | null;
   sleepAfterS?: number | null;
+  monthlyCap?: number | null;
+  indexPolicy?: string | null;
 }
 
 /** `GET .../settings`: safe identity fields plus domains and limits. */
@@ -679,6 +681,8 @@ export interface PatchSettingsBody {
   appRpm?: number | null;
   memoryMb?: number | null;
   sleepAfterS?: number | null;
+  monthlyCap?: number | null;
+  indexPolicy?: string | null;
 }
 
 /** `POST .../domains` body: which hostname to claim. */
@@ -696,4 +700,6 @@ export interface PutLimitsBody {
   appRpm?: number | null;
   memoryMb?: number | null;
   sleepAfterS?: number | null;
+  monthlyCap?: number | null;
+  indexPolicy?: string | null;
 }

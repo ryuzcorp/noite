@@ -35,11 +35,24 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `RUST_LOG` | `noite_runner=info,tower_http=info` | Runner log filter | runner-owned |
 | `CELLO_ADVERTISE` | `RAILWAY_PRIVATE_DOMAIN`, else the container hostname | Address other control nodes dial during an overlapping redeploy (`:8091`); must be reachable from a peer | runner-owned |
 
+## Edge state
+
+| Var | Default | Effect | Owner |
+| --- | --- | --- | --- |
+| `NOITE_INGRESS` | unset = direct | `external` serves the loopback edge only: no public site is rendered and no `cloudflared` is supervised ([External ingress](/reference/edge-state#external-ingress)); `tunnel` serves through a Cloudflare Tunnel instead of ports 80/443; anything else unrecognised refuses the boot | runner-owned |
+| `NOITE_STATE_PATH_PREFIX` | `/.noite` | Reserved prefix the edge serves state pages under; an app can never serve it. Must name a path (`/` refuses the boot) | runner-owned (Caddy) |
+| `NOITE_COOKIE_ISOLATION` | unset = off | `1` host-locks app cookies on shared base domains (never on custom domains) | runner-owned (Caddy) |
+| `NOITE_COOKIE_PREFIX` | `__Host-n.` | Isolation prefix an app cookie travels under; must start with `__Host-` | runner-owned (Caddy) |
+| `NOITE_CF_API_TOKEN` | _(empty)_ | Cloudflare API token for cache purges on state change; needs `NOITE_CF_ZONE_ID` (set one without the other refuses the boot) | runner-owned |
+| `NOITE_CF_ZONE_ID` | _(empty)_ | Cloudflare zone id the purge targets | runner-owned |
+
+See [Edge state](/reference/edge-state) for the semantics.
+
 ## Tunnel
 
 | Var | Default | Effect | Owner |
 | --- | --- | --- | --- |
-| `NOITE_INGRESS` | unset = direct | `tunnel` serves the install through a Cloudflare Tunnel instead of ports 80/443; anything else unrecognised refuses the boot | runner-owned |
+| `NOITE_INGRESS` | unset = direct | See [Edge state](#edge-state): `external` serves the loopback edge only, `tunnel` serves through a Cloudflare Tunnel; anything else unrecognised refuses the boot | runner-owned |
 | `NOITE_TUNNEL_TOKEN_FILE` | _(empty)_ | Path to a file holding a tunnel token (token mode). Exclusive with `NOITE_TUNNEL_ID` + `NOITE_TUNNEL_CREDENTIALS_FILE`. Prefer credentials-file mode: in token mode the service URLs live in the Cloudflare dashboard, which the runner cannot audit — every public hostname must point at `http://127.0.0.1:8091`, never at the runner (`:8080`, which trusts loopback peer headers), Caddy's admin (`:2019`), the Docker socket or RustFS | runner-owned |
 | `NOITE_TUNNEL_ID` | _(empty)_ | Tunnel id (credentials-file mode; needs `NOITE_TUNNEL_CREDENTIALS_FILE`) | runner-owned |
 | `NOITE_TUNNEL_CREDENTIALS_FILE` | _(empty)_ | Path to the tunnel credentials file minted with `cloudflared tunnel create` | runner-owned |

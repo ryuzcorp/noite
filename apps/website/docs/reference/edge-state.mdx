@@ -1,0 +1,84 @@
+---
+title: Edge state
+description: Project states, search indexing, monthly caps, cookie isolation, external ingress, and one-time look tokens.
+---
+
+Non-active projects are an edge concern, not a fleet one: the edge serves
+them from a pushed route table without waking anything. Five pieces work
+together — the per-project state, the indexing policy, the monthly cap,
+cookie isolation on shared domains, and the ingress mode that decides what
+the edge publishes at all.
+
+## Project state
+
+Every project has a state — `active`, `sleeping`, `held`, `suspended` or
+`expired` — stored in the `project_state` table (absent means `active`).
+Only a state change rebuilds the edge table, so enforcement lags one push,
+never one reconcile tick.
+
+Non-active states are served as instance-branded pages under the reserved
+prefix (`NOITE_STATE_PATH_PREFIX`, default `/.noite`): the edge answers
+there before the fleet, wake/gate hops and limits, and an app can never
+serve that prefix. `sleeping` still parks through the wake-on-request hop;
+the other states never reach the fleet.
+
+Manage it over `/v2`:
+
+| Method | Route | Scope |
+| --- | --- | --- |
+| `GET` | `/v2/projects/{id}/state` | `project:read` |
+| `PUT` | `/v2/projects/{id}/state` (`{"state": "held"}`) | `instance:admin` (interim; moves to `instance:state`) |
+
+A state flip also purges the project's hosts from the Cloudflare cache by
+hostname when `NOITE_CF_API_TOKEN` + `NOITE_CF_ZONE_ID` are set, so edge
+caches stop serving the stale variant. The purge is best-effort: it runs
+after the table push lands, and a failure warns in the runner log without
+failing the write.
+
+## Indexing
+
+Per-project `indexPolicy` (`index` or `noindex`, default `index`), set
+through [Limits](/reference/limits) (`PUT .../limits`,
+`PATCH .../settings`). `noindex` answers `X-Robots-Tag: noindex` on every
+response and serves a denying `/robots.txt` that overrides the app's own.
+
+## Monthly caps
+
+Per-project `monthlyCap` (requests per calendar month, `null` = none), set
+through the same limits routes. The edge counts every admitted request per
+app zone, per minute and per month; the runner persists the buckets
+(`edge_minute`) for the usage feed and carries the month total back as the
+next push's baseline. Enforcement lags at most one table push. The counter
+survives edge restarts (the runner keeps the max it has seen), and a push
+that raises the baseline never double-counts.
+
+## Cookie isolation
+
+On shared base domains (`NOITE_COOKIE_ISOLATION=1`, default off) the edge
+host-locks app cookies: on the way out an app cookie `foo` travels as
+`__Host-n.foo` (`NOITE_COOKIE_PREFIX`, default `__Host-n.`), and on the
+way in only the route's own prefixed cookies plus `__Host-` cookies are
+admitted — the platform `__Host-noite_session` stays reserved in both
+directions. The edge also injects the `document.cookie` shim so apps keep
+reading plain names. Custom domains are byte-identical: isolation never
+applies to them.
+
+## External ingress
+
+`NOITE_INGRESS=external` serves the loopback edge only: no public site is
+rendered, nothing is published beyond loopback, and no `cloudflared` is
+supervised. Platform API hosts stay off the public internet while the
+co-located product reaches tenants through the loopback listener. (With
+`NOITE_INGRESS=tunnel` the runner instead supervises `cloudflared`; see
+[Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel).)
+
+## Look tokens
+
+A held project can still be shown to one visitor: `POST
+/v2/projects/{id}/look-tokens` (`project:read`, optional `{"ttlSecs":
+30}`, at most 60) mints a single-use bearer that admits one request past
+the state page as `?noite_look=<token>`. The token travels once, in the
+mint response; the database holds only its SHA-256 hash. Consumption is
+first-presentation-wins at the edge, reported through the counts pull so
+the next push drops the hash (durable single use), and expiry bounds the
+row either way.

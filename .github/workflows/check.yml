@@ -168,12 +168,14 @@ jobs:
           auth_token
           deploy
           deployment_idempotency
+          edge_minute
           entitlement
           environment
           environment_env
           fleet_operator_token
           grant
           instance_setting
+          look_tokens
           oauth_cimd_cache
           oauth_client
           oauth_code
@@ -188,7 +190,9 @@ jobs:
           preview_session
           principal
           project_create_idempotency
+          project_edge
           project_label
+          project_state
           scoped_credential
           telemetry_replay
           void_cohost_hash
