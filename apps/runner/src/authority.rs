@@ -57,10 +57,18 @@ use sqlx::SqlitePool;
 
 use crate::models::now_iso;
 
-/// The closed least-privilege scope vocabulary (SPEC-V2 §4.2). Scopes never
-/// imply each other: holding `project:deploy` does not grant
-/// `project:read`; the one wildcard is [`Scope::InstanceAdmin`] on an
-/// instance-scoped grant (see [`Access::allows`]).
+/// The closed least-privilege scope vocabulary (SPEC-V2 §4.2, stack spec
+/// §4.3). Scopes never imply each other: holding `project:deploy` does not
+/// grant `project:read`. The one wildcard is [`Scope::InstanceAdmin`] on an
+/// instance-scoped grant (see [`Access::allows`]): it still implies every
+/// scope after the service-principal slices below landed.
+///
+/// The `instance:*` family (except `instance:admin`) is the closed
+/// service-principal set: each names exactly one instance-level operation
+/// (`projects` create/delete/labels, `limits`, `state`, `domains`, `usage`,
+/// `grants` minting, `audit` reads). They match exactly, only on
+/// instance-scoped grants — a project-scoped grant carrying one authorizes
+/// nothing — and they never imply each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
     ProjectRead,
@@ -71,9 +79,26 @@ pub enum Scope {
     ProjectDataWrite,
     /// Opt-in interactive workspace access (SPEC-V2 §8.2). Never implied by
     /// `preview`, `replay`, `deploy`, or any other scope: `allows` matches
-    /// exactly, so a grant carries this only when minted with it.
+    /// exactly, so a grant carries this only when minted with it. Never
+    /// mintable for or held by a `service` principal.
     ProjectSandbox,
     InstanceAdmin,
+    /// Project lifecycle: create, delete, and label projects (`POST`/`DELETE
+    /// `/v2/projects`, label patches). Held by the service principal.
+    InstanceProjects,
+    /// Per-project limit overrides (`PUT …/limits`).
+    InstanceLimits,
+    /// Project lifecycle state (`PUT …/state`). Consumed by the hosted-state
+    /// slice; defined here so the vocabulary stays in one place.
+    InstanceState,
+    /// Custom-domain claims (`POST`/`DELETE …/domains`).
+    InstanceDomains,
+    /// Usage metering reads (`GET /v2/usage`).
+    InstanceUsage,
+    /// Minting short-lived project-scoped grants (`POST /v2/grants`).
+    InstanceGrants,
+    /// Reading the audit trail (`GET /v2/audit`).
+    InstanceAudit,
 }
 
 impl Scope {
@@ -88,6 +113,13 @@ impl Scope {
             Self::ProjectDataWrite => "project:data:write",
             Self::ProjectSandbox => "project:sandbox",
             Self::InstanceAdmin => "instance:admin",
+            Self::InstanceProjects => "instance:projects",
+            Self::InstanceLimits => "instance:limits",
+            Self::InstanceState => "instance:state",
+            Self::InstanceDomains => "instance:domains",
+            Self::InstanceUsage => "instance:usage",
+            Self::InstanceGrants => "instance:grants",
+            Self::InstanceAudit => "instance:audit",
         }
     }
 
@@ -102,6 +134,13 @@ impl Scope {
             "project:data:write" => Some(Self::ProjectDataWrite),
             "project:sandbox" => Some(Self::ProjectSandbox),
             "instance:admin" => Some(Self::InstanceAdmin),
+            "instance:projects" => Some(Self::InstanceProjects),
+            "instance:limits" => Some(Self::InstanceLimits),
+            "instance:state" => Some(Self::InstanceState),
+            "instance:domains" => Some(Self::InstanceDomains),
+            "instance:usage" => Some(Self::InstanceUsage),
+            "instance:grants" => Some(Self::InstanceGrants),
+            "instance:audit" => Some(Self::InstanceAudit),
             _ => None,
         }
     }
@@ -116,6 +155,38 @@ impl Scope {
         "project:data:write",
         "project:sandbox",
         "instance:admin",
+        "instance:projects",
+        "instance:limits",
+        "instance:state",
+        "instance:domains",
+        "instance:usage",
+        "instance:grants",
+        "instance:audit",
+    ];
+
+    /// The closed set a `service` principal's instance grant may carry
+    /// (stack spec §4.3): project lifecycle, quotas, state, ingress,
+    /// metering, grant minting, and audit reads. Never `instance:admin`,
+    /// never `project:sandbox` (enforced in `admin.rs` and at mint time).
+    pub const SERVICE_INSTANCE_SCOPES: &[Scope] = &[
+        Scope::InstanceProjects,
+        Scope::InstanceLimits,
+        Scope::InstanceState,
+        Scope::InstanceDomains,
+        Scope::InstanceUsage,
+        Scope::InstanceGrants,
+        Scope::InstanceAudit,
+    ];
+
+    /// Project scopes a minted grant may carry: the readable/runnable set.
+    /// `project:sandbox` is never mintable through `POST /v2/grants`.
+    pub const MINTABLE_PROJECT_SCOPES: &[Scope] = &[
+        Scope::ProjectRead,
+        Scope::ProjectPreview,
+        Scope::ProjectReplay,
+        Scope::ProjectDeploy,
+        Scope::ProjectDataRead,
+        Scope::ProjectDataWrite,
     ];
 }
 

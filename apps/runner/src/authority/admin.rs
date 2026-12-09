@@ -42,7 +42,7 @@ use crate::host::master_key::MasterKey;
 use crate::models::new_id;
 const USAGE: &str = "usage:
   admin init [--display <name>]
-  admin principal create [--kind operator|ci|agent] [--display <name>]
+  admin principal create [--kind operator|ci|agent|service] [--display <name>]
   admin principal disable --principal <id>
   admin principal enable --principal <id>
   admin grant create --principal <id> --scope <scope> [--scope …] (--instance | --project <id> [--target <id>]) [--ttl-secs <n>] [--label <text>]
@@ -1120,8 +1120,8 @@ async fn mutate_in(
             }))
         }
         Op::PrincipalCreate { kind, display } => {
-            if !matches!(kind.as_str(), "operator" | "ci" | "agent") {
-                bail!("--kind is one of operator|ci|agent");
+            if !matches!(kind.as_str(), "operator" | "ci" | "agent" | "service") {
+                bail!("--kind is one of operator|ci|agent|service");
             }
             let principal_id = new_id();
             create_principal(&mut **conn, &principal_id, kind, display).await?;
@@ -1170,6 +1170,35 @@ async fn mutate_in(
             // keys can hold project/target grants, never instance admin.
             if g.scopes.contains(&Scope::InstanceAdmin) && kind != "operator" {
                 bail!("instance:admin requires an operator principal");
+            }
+            // A `service` principal holds exactly one shape: an instance
+            // grant over the closed service set (stack spec §4.3). It never
+            // holds `instance:admin` (refused above), never `project:sandbox`,
+            // and never a project/target grant from this channel — those are
+            // minted by itself through `POST /v2/grants`, scoped to the call.
+            if kind == "service" {
+                if g.scopes.contains(&Scope::ProjectSandbox) {
+                    bail!("project:sandbox is never granted to a service principal");
+                }
+                if g.resource != Resource::Instance {
+                    bail!(
+                        "service principals hold instance grants; project grants are minted \
+                         via POST /v2/grants"
+                    );
+                }
+                for scope in &g.scopes {
+                    if !Scope::SERVICE_INSTANCE_SCOPES.contains(scope) {
+                        bail!(
+                            "scope `{}` is outside the service closed set (one of: {})",
+                            scope.as_str(),
+                            Scope::SERVICE_INSTANCE_SCOPES
+                                .iter()
+                                .map(|scope| scope.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                }
             }
             let (meta, bearer) = create_grant(
                 &mut **conn,
@@ -1829,6 +1858,115 @@ mod tests {
         ]))
         .expect("parse");
         assert!(exec_op(&pool, &admin, "t", None, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn service_principal_holds_only_the_closed_instance_set() {
+        let (pool, _guard) = pool().await;
+        let (created, _) = exec_op(
+            &pool,
+            &parse_op(&args(&[
+                "principal",
+                "create",
+                "--kind",
+                "service",
+                "--display",
+                "outer",
+            ]))
+            .expect("parse"),
+            "t",
+            None,
+            None,
+        )
+        .await
+        .expect("principal create");
+        let principal_id = created
+            .get("principal_id")
+            .and_then(|v| v.as_str())
+            .expect("principal id");
+        let kind: String = sqlx::query_scalar("SELECT kind FROM principal WHERE id = ?")
+            .bind(principal_id)
+            .fetch_one(&pool)
+            .await
+            .expect("kind");
+        assert_eq!(kind, "service");
+        // The closed set mints and authorizes as an instance grant.
+        let closed = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "instance:projects,instance:grants,instance:audit",
+            "--instance",
+        ]))
+        .expect("parse");
+        let (grant, _) = exec_op(&pool, &closed, "t", None, None)
+            .await
+            .expect("closed grant");
+        let bearer = grant
+            .get("bearer")
+            .and_then(|v| v.as_str())
+            .expect("bearer");
+        let access = authenticate(&pool, bearer)
+            .await
+            .expect("db")
+            .expect("grant");
+        assert!(access.allows(Scope::InstanceProjects, None, None));
+        assert!(access.allows(Scope::InstanceGrants, Some("proj-a"), None));
+        assert!(!access.allows(Scope::InstanceLimits, None, None));
+        // `instance:admin` is refused, never minted.
+        let admin = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "instance:admin",
+            "--instance",
+        ]))
+        .expect("parse");
+        assert!(exec_op(&pool, &admin, "t", None, None).await.is_err());
+        // `project:sandbox` is refused, never minted.
+        let sandbox = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "project:sandbox",
+            "--project",
+            "proj-a",
+        ]))
+        .expect("parse");
+        assert!(exec_op(&pool, &sandbox, "t", None, None).await.is_err());
+        // A project-scoped grant is refused even with an inoffensive scope:
+        // service project grants come from `POST /v2/grants`, not the admin
+        // channel.
+        let scoped = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "project:read",
+            "--project",
+            "proj-a",
+        ]))
+        .expect("parse");
+        assert!(exec_op(&pool, &scoped, "t", None, None).await.is_err());
+        // A project scope on an instance grant is outside the closed set.
+        let wide = parse_op(&args(&[
+            "grant",
+            "create",
+            "--principal",
+            principal_id,
+            "--scope",
+            "project:read",
+            "--instance",
+        ]))
+        .expect("parse");
+        assert!(exec_op(&pool, &wide, "t", None, None).await.is_err());
     }
 
     #[tokio::test]
