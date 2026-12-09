@@ -155,4 +155,25 @@ mod tests {
         purge_project_hosts(&cfg, &["app.example.com".into()]).await;
         assert_eq!(stub.seen.lock().unwrap().len(), 1);
     }
+
+    /// Port of Outer hostile test 12 (Cloudflare half): a refused purge
+    /// carries Cloudflare's status, never this install's token — and the
+    /// refusal stays in the operator log, never in an error body.
+    #[tokio::test]
+    async fn hostile_purge_refusal_carries_no_token() {
+        let stub = stub(500, false).await;
+        let cfg = stubbed_cfg(&stub);
+        let error = purge_inner(&cfg, &["app.example.com".to_string()])
+            .await
+            .expect_err("a 500 purge fails inside");
+        let text = format!("{error:#}");
+        assert!(
+            !text.contains("test-token"),
+            "purge refusal echoes the token: {text}"
+        );
+        assert!(
+            text.contains("500"),
+            "the refusal names the status: {text}"
+        );
+    }
 }

@@ -134,6 +134,17 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        // Internal chains can carry bucket names, paths, build stderr, or
+        // upstream API text (Cloudflare/R2/deploy): the 500 body is the
+        // generic word and the chain goes to the operator log — the same
+        // contract the per-route `scrub` helpers already enforce. Only
+        // operator-authored refusals (bad/forbidden/not-found/conflict)
+        // render verbatim, because those strings are built from fixed
+        // words plus caller input the route already vetted.
+        if let Self::Internal(chain) = &self {
+            tracing::warn!("request failed: {chain}");
+            return (status, "runner could not complete the request").into_response();
+        }
         (status, self.to_string()).into_response()
     }
 }

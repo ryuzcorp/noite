@@ -600,4 +600,120 @@ mod tests {
         minter.forget(&["fleets/gone/".to_string()]);
         assert_eq!(minter.cache_lock().len(), 0);
     }
+
+    /// Port of Outer hostile test 12 (R2 half): a refused Cloudflare mint
+    /// carries Cloudflare's codes, never this install's token, parent key
+    /// id, or any minted secret — and the minter's `Debug` redacts the
+    /// token so a log line can never carry it either.
+    #[test]
+    fn hostile_minter_debug_redacts_the_token() {
+        let minter = R2TempMinter::new(R2TempConfig {
+            api_base: DEFAULT_API_BASE.to_string(),
+            account_id: "acct".to_string(),
+            api_token: "hostile-canary-token-12".to_string(),
+            bucket: "b".to_string(),
+            jurisdiction: None,
+            parent_access_key_id: "hostile-canary-parent-12".to_string(),
+            ttl: Duration::from_secs(604800),
+            refresh_after: Duration::from_secs(604800 - 86400),
+        })
+        .expect("test minter");
+        let debug = format!("{minter:?}");
+        assert!(
+            !debug.contains("hostile-canary-token-12"),
+            "Debug echoes the token: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "Debug names the redaction: {debug}"
+        );
+    }
+
+    /// A stub Cloudflare API answering the temp-credential mint: JSON
+    /// refusals carry `errors`, non-JSON ones carry raw text.
+    struct MintStub {
+        addr: std::net::SocketAddr,
+    }
+
+    async fn mint_stub(status: u16, body: serde_json::Value, raw: Option<String>) -> MintStub {
+        let app = axum::Router::new().route(
+            "/accounts/{account}/r2/temp-access-credentials",
+            axum::routing::post(move || async move {
+                match raw.clone() {
+                    Some(text) => (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        text,
+                    ),
+                    None => (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        body.to_string(),
+                    ),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serves");
+        });
+        MintStub { addr }
+    }
+
+    fn stubbed_minter(stub: &MintStub) -> R2TempMinter {
+        R2TempMinter::new(R2TempConfig {
+            api_base: format!("http://127.0.0.1:{}", stub.addr.port()),
+            account_id: "acct".to_string(),
+            api_token: "hostile-canary-token-12".to_string(),
+            bucket: "b".to_string(),
+            jurisdiction: None,
+            parent_access_key_id: "hostile-canary-parent-12".to_string(),
+            ttl: Duration::from_secs(604800),
+            refresh_after: Duration::from_secs(604800 - 86400),
+        })
+        .expect("stubbed minter")
+    }
+
+    #[tokio::test]
+    async fn hostile_mint_refusal_carries_no_secrets() {
+        let stub = mint_stub(
+            400,
+            serde_json::json!({"success": false, "errors": [{"code": 1003, "message": "bad prefix"}]}),
+            None,
+        )
+        .await;
+        let minter = stubbed_minter(&stub);
+        let error = match minter.mint_fresh(&["fleets/shop/".to_string()]).await {
+            Ok(_) => panic!("a refused mint fails"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("[1003]"),
+            "the refusal carries Cloudflare's code: {text}"
+        );
+        for secret in ["hostile-canary-token-12", "hostile-canary-parent-12"] {
+            assert!(
+                !text.contains(secret),
+                "mint refusal echoes a secret: {text}"
+            );
+        }
+        // A non-JSON upstream body still names its status without ever
+        // carrying our key material (the stub never sees it back).
+        let stub = mint_stub(500, serde_json::Value::Null, Some("upstream exploded".into())).await;
+        let minter = stubbed_minter(&stub);
+        let error = match minter.mint_fresh(&["fleets/shop/".to_string()]).await {
+            Ok(_) => panic!("a 500 mint fails"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("HTTP 500"), "the refusal names the status: {text}");
+        for secret in ["hostile-canary-token-12", "hostile-canary-parent-12"] {
+            assert!(
+                !text.contains(secret),
+                "mint refusal echoes a secret: {text}"
+            );
+        }
+    }
 }
