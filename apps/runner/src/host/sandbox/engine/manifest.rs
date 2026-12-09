@@ -88,15 +88,20 @@ struct VariantData {
     /// The `CELLO_NFT` bytes the installer carries on this variant.
     installed_payload: String,
     /// The inet base half (the composition test rebuilds the payload).
+    #[cfg(test)]
     fence_ruleset: String,
     /// The bridge-table half (same).
+    #[cfg(test)]
     bridge_fence_rules: String,
     /// The installer's `sh -c` body.
+    #[cfg(test)]
     fence_shell: String,
     /// The `cello-default` profile (AppArmor shape only at runtime, but
     /// every variant carries the same reviewed bytes).
+    #[cfg(test)]
     apparmor_profile: String,
     /// The kill-scan template with `{id}`/`{signal}` markers.
+    #[cfg(test)]
     kill_scan_template: String,
     /// sha256 over each canonical network-create body (all instances).
     network_shas: HashSet<String>,
@@ -112,14 +117,14 @@ struct VariantData {
     exec_always: Vec<String>,
     exec_conditional: Vec<String>,
     /// The fence-create template with `{ruleset}`/`{image}`/`{node}`
-    /// markers, plus its `static_sha256`.
+    /// markers.
     fence_template: Value,
-    fence_static_sha256: String,
 }
 
 /// The parsed, self-checked manifest. Constructed once; every accessor
 /// fails closed when construction did.
 struct Parsed {
+    #[cfg(test)]
     cello_version: String,
     docker: VariantData,
     podman: VariantData,
@@ -139,14 +144,9 @@ fn parsed() -> Result<&'static Parsed, String> {
 }
 
 fn get<'a>(object: &'a Value, key: &str) -> Result<&'a Value, String> {
-    object.get(key).ok_or_else(|| format!("engine manifest: missing {key}"))
-}
-
-fn string_in(object: &Value, key: &str) -> Result<String, String> {
-    get(object, key)?
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("engine manifest: {key} is not a string"))
+    object
+        .get(key)
+        .ok_or_else(|| format!("engine manifest: missing {key}"))
 }
 
 fn check_string_hash(object: &Value, key: &str) -> Result<String, String> {
@@ -167,16 +167,21 @@ fn check_string_hash(object: &Value, key: &str) -> Result<String, String> {
 
 fn load_variant(name: &str, value: &Value) -> Result<VariantData, String> {
     let constants = get(value, "constants")?;
-    let strings = ["fence_ruleset", "installed_payload", "fence_shell", "apparmor_profile"];
+    let strings = [
+        "fence_ruleset",
+        "installed_payload",
+        "fence_shell",
+        "apparmor_profile",
+    ];
     let mut checked = HashMap::new();
     for key in strings {
         checked.insert(key, check_string_hash(constants, key)?);
     }
     // The halves the installer composes are pinned too, so a bump that
     // moves a line between them fails here instead of passing a half.
-    let fence_ruleset = check_string_hash(constants, "fence_rules_docker")
+    let _fence_ruleset = check_string_hash(constants, "fence_rules_docker")
         .or_else(|_| check_string_hash(constants, "fence_ruleset"))?;
-    let bridge_fence_rules = check_string_hash(constants, "bridge_fence_rules")?;
+    let _bridge_fence_rules = check_string_hash(constants, "bridge_fence_rules")?;
     let kill_scan = get(constants, "kill_scan")?;
     let kill_scan_template = kill_scan
         .get("template")
@@ -188,7 +193,9 @@ fn load_variant(name: &str, value: &Value) -> Result<VariantData, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| format!("engine manifest: {name} kill_scan has no sha256"))?;
     if sha256_hex(kill_scan_template.as_bytes()) != kill_sha {
-        return Err(format!("engine manifest: {name} kill_scan fails its sha256"));
+        return Err(format!(
+            "engine manifest: {name} kill_scan fails its sha256"
+        ));
     }
     if kill_scan_template.matches("{id}").count() != 1
         || kill_scan_template.matches("{signal}").count() != 1
@@ -281,10 +288,15 @@ fn load_variant(name: &str, value: &Value) -> Result<VariantData, String> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(VariantData {
         installed_payload: checked.remove("installed_payload").expect("checked above"),
-        fence_ruleset,
-        bridge_fence_rules,
+        #[cfg(test)]
+        fence_ruleset: _fence_ruleset,
+        #[cfg(test)]
+        bridge_fence_rules: _bridge_fence_rules,
+        #[cfg(test)]
         fence_shell: checked.remove("fence_shell").expect("checked above"),
+        #[cfg(test)]
         apparmor_profile: checked.remove("apparmor_profile").expect("checked above"),
+        #[cfg(test)]
         kill_scan_template,
         network_shas,
         nano_cpus_max: u64_in("nano_cpus_max")?,
@@ -295,7 +307,6 @@ fn load_variant(name: &str, value: &Value) -> Result<VariantData, String> {
         exec_always,
         exec_conditional,
         fence_template,
-        fence_static_sha256,
     })
 }
 
@@ -356,8 +367,7 @@ fn load(text: &str) -> Result<Parsed, String> {
     let variant = |name: &str| {
         load_variant(
             name,
-            get(variants, name)
-                .map_err(|_| format!("engine manifest: missing variant {name}"))?,
+            get(variants, name).map_err(|_| format!("engine manifest: missing variant {name}"))?,
         )
     };
     // The confined workload opt is the AppArmor variant's shape; every
@@ -408,6 +418,7 @@ fn load(text: &str) -> Result<Parsed, String> {
     // Podman, so the plain workload opt (shared by docker and podman) plus
     // the AppArmor variant's confined opt are the two workload shapes.
     Ok(Parsed {
+        #[cfg(test)]
         cello_version: document
             .get("cello_version")
             .and_then(Value::as_str)
@@ -419,6 +430,26 @@ fn load(text: &str) -> Result<Parsed, String> {
         routes,
         queries,
     })
+}
+
+/// The variant Cello runs on this engine: Docker, or Podman once `/version`
+/// names it (the AppArmor installer is a shape of the Podman variant, not
+/// a fourth engine).
+#[cfg(test)]
+fn active_variant(podman: bool) -> Result<&'static VariantData, String> {
+    let manifest = parsed()?;
+    Ok(if podman {
+        &manifest.podman
+    } else {
+        &manifest.docker
+    })
+}
+
+/// The manifest's own Cello version: the tripwire test pins it, so a bump
+/// without a version change fails loudly.
+#[cfg(test)]
+pub fn cello_version() -> Result<String, String> {
+    Ok(parsed()?.cello_version.clone())
 }
 
 /// The `CELLO_NFT` bytes Cello installs on this engine: the Docker inet
@@ -460,7 +491,9 @@ pub fn apparmor_profile() -> Result<String, String> {
 #[cfg(test)]
 pub fn kill_scan_script(id: u64, signal: u32) -> Result<String, String> {
     let template = parsed()?.docker.kill_scan_template.clone();
-    Ok(template.replace("{id}", &id.to_string()).replace("{signal}", &signal.to_string()))
+    Ok(template
+        .replace("{id}", &id.to_string())
+        .replace("{signal}", &signal.to_string()))
 }
 
 /// sha256 over every canonical network-create body the manifest carries
@@ -481,7 +514,11 @@ pub fn network_body_shas() -> Result<HashSet<String>, String> {
 /// The workload bounds: largest NanoCpus, largest Memory, pid ceiling.
 pub fn workload_bounds() -> Result<(u64, u64, u64), String> {
     let bounds = &parsed()?.docker;
-    Ok((bounds.nano_cpus_max, bounds.memory_bytes_max, bounds.pids_limit))
+    Ok((
+        bounds.nano_cpus_max,
+        bounds.memory_bytes_max,
+        bounds.pids_limit,
+    ))
 }
 
 /// The workload `SecurityOpt` shapes: plain, and confined (Podman with the
@@ -546,9 +583,12 @@ pub enum FenceShapeKind {
 fn substitute_ruleset(value: &Value, payload: &str) -> Value {
     match value {
         Value::String(s) => Value::String(s.replace("{ruleset}", payload)),
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|v| substitute_ruleset(v, payload)).collect())
-        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| substitute_ruleset(v, payload))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(k, v)| (k.clone(), substitute_ruleset(v, payload)))
@@ -560,17 +600,20 @@ fn substitute_ruleset(value: &Value, payload: &str) -> Value {
 
 fn fence_shape(kind: FenceShapeKind) -> Result<FenceShape, String> {
     let manifest = parsed()?;
+    // The Docker and Podman plain installers share one template (same
+    // `static_sha256` in the manifest); only the substituted ruleset and
+    // the AppArmor shape differ.
     let (template, payload) = match kind {
         FenceShapeKind::Docker => (
-            manifest.docker.fence_template.clone(),
+            fence_template(false)?,
             manifest.docker.installed_payload.clone(),
         ),
         FenceShapeKind::Podman => (
-            manifest.podman.fence_template.clone(),
+            fence_template(false)?,
             manifest.podman.installed_payload.clone(),
         ),
         FenceShapeKind::PodmanApparmor => (
-            manifest.podman_apparmor.fence_template.clone(),
+            fence_template(true)?,
             manifest.podman_apparmor.installed_payload.clone(),
         ),
     };
@@ -599,7 +642,13 @@ fn fence_shape(kind: FenceShapeKind) -> Result<FenceShape, String> {
         .get("HostConfig")
         .ok_or_else(|| "engine manifest: fence template has no HostConfig".to_string())?
         .clone();
-    Ok(FenceShape { keys, env, cmd, label_keys, host_config })
+    Ok(FenceShape {
+        keys,
+        env,
+        cmd,
+        label_keys,
+        host_config,
+    })
 }
 
 /// Every installer shape the proxy admits, with the match order: Docker
@@ -645,8 +694,9 @@ pub fn match_route<'m>(method: &str, path: &'m str) -> Option<(&'static str, Vec
                     // daemon past the allowlist; network names must be
                     // non-empty; image tags pass through to the tag check.
                     let ok = match name.as_str() {
-                        "id" | "exec_id" | "cell" | "name" if entry.template.starts_with("/containers")
-                            || entry.template.starts_with("/exec") =>
+                        "id" | "exec_id" | "cell" | "name"
+                            if entry.template.starts_with("/containers")
+                                || entry.template.starts_with("/exec") =>
                         {
                             super::validate::valid_ref(actual)
                         }
@@ -740,7 +790,9 @@ pub mod facts {
             serde_json::from_str(super::VENDORED)
                 .map_err(|e| format!("engine manifest: unparsable: {e}"))
         });
-        RAW.as_ref().map_err(|e| e.clone())?.get("variants")
+        RAW.as_ref()
+            .map_err(|e| e.clone())?
+            .get("variants")
             .and_then(|v| v.get("docker"))
             .and_then(|v| v.get("constants"))
             .ok_or_else(|| "engine manifest: docker constants missing".to_string())
@@ -750,7 +802,7 @@ pub mod facts {
 /// The boot gate: run the bundled cello's `engine-manifest` and prove its
 /// output equals the vendored file.
 pub mod boot {
-    use super::{MANIFEST_VERSION, VENDORED, sha256_hex};
+    use super::{sha256_hex, MANIFEST_VERSION, VENDORED};
 
     /// Why the boot gate refused.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,7 +847,9 @@ pub mod boot {
         let version = document
             .get("manifest_version")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BootError::Rejected("cello engine-manifest has no manifest_version".to_string()))?;
+            .ok_or_else(|| {
+                BootError::Rejected("cello engine-manifest has no manifest_version".to_string())
+            })?;
         if version != MANIFEST_VERSION {
             return Err(BootError::Rejected(format!(
                 "unknown engine manifest version {version:?} (want {MANIFEST_VERSION:?}): refusing boot"
@@ -821,7 +875,9 @@ pub mod boot {
         let output = std::process::Command::new(cello_bin)
             .arg("engine-manifest")
             .output()
-            .map_err(|e| BootError::Missing(format!("cannot run {cello_bin} engine-manifest: {e}")))?;
+            .map_err(|e| {
+                BootError::Missing(format!("cannot run {cello_bin} engine-manifest: {e}"))
+            })?;
         if !output.status.success() {
             return Err(BootError::Rejected(format!(
                 "{cello_bin} engine-manifest exited {}: {}",

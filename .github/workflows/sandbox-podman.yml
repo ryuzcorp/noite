@@ -3,7 +3,7 @@
 # Podman socket instead of dockerd. Every case must pass on both legs:
 # ubuntu-24.04 ships Podman 4.9, ubuntu-latest Podman 5.7 (netavark
 # `isolate` semantics differ between them, so the ICC-free bridge create
-# and the fence's DNS admit lines are pinned per Cello 0.3.6 on each).
+# and the fence's DNS admit lines are pinned per Cello 0.3.8 on each).
 #
 # Manual dispatch plus a nightly schedule (schedules only fire from the
 # default branch, so this activates on merge). Never on push: the Docker

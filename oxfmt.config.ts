@@ -5,5 +5,9 @@ export default defineConfig({
   ...ultracite,
   // Blume's `:::type` callouts: oxfmt joins a directive's lines into one,
   // and Blume then drops the whole callout from the page.
-  ignorePatterns: [...(ultracite.ignorePatterns ?? []), "**/*.mdx"],
+  ignorePatterns: [
+    ...(ultracite.ignorePatterns ?? []),
+    "**/*.mdx",
+    "apps/runner/src/host/sandbox/engine/cello-engine-manifest.json",
+  ],
 });

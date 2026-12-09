@@ -20,6 +20,7 @@
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+
 const fail = (message: string): never => {
   console.error(`vendor-cello-manifest: ${message}`);
   process.exit(1);
@@ -31,8 +32,10 @@ const VENDORED =
   "apps/runner/src/host/sandbox/engine/cello-engine-manifest.json";
 
 const dockerfile = readFileSync(path.join(root, "docker/Dockerfile"), "utf-8");
-const version = dockerfile.match(/^ARG CELLO_VERSION=(?<version>\d+\.\d+\.\d+)$/mu)
-  ?.groups?.version;
+
+const version = dockerfile.match(
+  /^ARG CELLO_VERSION=(?<version>\d+\.\d+\.\d+)$/mu
+)?.groups?.version;
 
 if (!version) {
   fail("docker/Dockerfile must pin ARG CELLO_VERSION=<x.y.z> exactly once");
@@ -45,32 +48,38 @@ const fetchText = async (url: string): Promise<string> => {
   const response = await fetch(url, {
     headers: { "user-agent": "noite-vendor-cello-manifest" },
   });
+
   if (!response.ok) {
     fail(`GET ${url}: HTTP ${response.status}`);
   }
+
   return response.text();
 };
 
 const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
+
   return Buffer.from(digest).toString("hex");
 };
 
 const sums = await fetchText(`${base}/SHA256SUMS`);
+
 const sumLine = sums
   .split("\n")
   .find((line) => line.trim().endsWith(` ${asset}`));
-const expected = sumLine?.split(/\s+/)[0];
 
-if (!expected || !/^[0-9a-f]{64}$/.test(expected)) {
+const expected = sumLine?.split(/\s+/u)[0];
+
+if (!expected || !/^[0-9a-f]{64}$/u.test(expected)) {
   fail(`release v${version} SHA256SUMS names no sha256 for ${asset}`);
 }
 
-const assetBytes = Buffer.from(
-  await (await fetch(`${base}/${asset}`, {
-    headers: { "user-agent": "noite-vendor-cello-manifest" },
-  })).arrayBuffer()
-);
+const assetResponse = await fetch(`${base}/${asset}`, {
+  headers: { "user-agent": "noite-vendor-cello-manifest" },
+});
+
+const assetBytes = Buffer.from(await assetResponse.arrayBuffer());
+
 const actual = await sha256Hex(assetBytes);
 
 if (actual !== expected) {
@@ -83,10 +92,12 @@ const vendoredPath = path.join(root, VENDORED);
 
 if (process.argv.includes("--check")) {
   const vendored = readFileSync(vendoredPath);
+
   if (vendored.equals(assetBytes)) {
     console.log(`${VENDORED} equals the v${version} release asset`);
   } else {
     const vendoredHash = await sha256Hex(vendored);
+
     fail(
       `${VENDORED} (sha256 ${vendoredHash}) differs from the v${version} release asset: run bun docker/vendor-cello-manifest.ts`
     );

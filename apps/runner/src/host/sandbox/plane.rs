@@ -438,8 +438,25 @@ pub fn record(engine: bool, subnets: Vec<String>, relay: bool, gateway_table: bo
 
 /// The `/ready` `sandbox` object: enabled/engine/relay booleans, the engine
 /// name (`docker`/`podman`, for lanes that must skip engine-specific cases),
-/// the known subnets, and the first problem (or `ok`).
+/// the known subnets, the engine-manifest pin state, and the first problem
+/// (or `ok`).
 pub fn sandbox_status(sandbox_disabled: bool) -> serde_json::Value {
+    let engine_manifest = match super::engine::manifest::boot::report() {
+        Some(report) => serde_json::json!({
+            "cello": report.cello_version,
+            "manifestVersion": report.manifest_version,
+            "sha256": report.sha256,
+            "verified": report.verified,
+            "detail": report.detail,
+        }),
+        None => serde_json::json!({
+            "cello": "unknown",
+            "manifestVersion": super::engine::manifest::MANIFEST_VERSION,
+            "sha256": serde_json::Value::Null,
+            "verified": false,
+            "detail": "boot gate has not run",
+        }),
+    };
     if sandbox_disabled {
         return serde_json::json!({
             "enabled": false,
@@ -447,6 +464,7 @@ pub fn sandbox_status(sandbox_disabled: bool) -> serde_json::Value {
             "relay": false,
             "engineName": engine_name(),
             "subnets": Vec::<String>::new(),
+            "engineManifest": engine_manifest,
             "detail": "sandbox disabled (NOITE_SANDBOX=off)",
         });
     }
@@ -470,6 +488,7 @@ pub fn sandbox_status(sandbox_disabled: bool) -> serde_json::Value {
         "relay": probe.relay,
         "engineName": engine_name(),
         "subnets": probe.subnets,
+        "engineManifest": engine_manifest,
         "detail": detail,
     })
 }

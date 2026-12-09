@@ -368,6 +368,48 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // The engine-manifest boot gate (stack spec §3): the running cello
+    // binary must serve byte-for-byte the vendored manifest the proxy was
+    // compiled against. A mismatch (or a failing subcommand) refuses the
+    // boot outright — the proxy would otherwise enforce a stale contract.
+    // A missing binary refuses only when sandboxes are enabled (fleets
+    // spawn through it); with sandboxes off the boot warns and `/ready`
+    // reports the pin unverified.
+    match host::sandbox::engine::manifest::boot::run_boot_check(&config.cello_bin) {
+        Ok(report) => {
+            tracing::info!(
+                cello = %report.cello_version,
+                sha256 = %report.sha256,
+                "engine manifest verified"
+            );
+            host::sandbox::engine::manifest::boot::record(report);
+        }
+        Err(host::sandbox::engine::manifest::boot::BootError::Rejected(detail)) => {
+            anyhow::bail!("engine manifest rejected: refusing boot: {detail}");
+        }
+        Err(host::sandbox::engine::manifest::boot::BootError::Missing(detail)) => {
+            if config.sandbox_disabled {
+                tracing::warn!("{detail}: sandboxes disabled, continuing unverified");
+                host::sandbox::engine::manifest::boot::record(
+                    host::sandbox::engine::manifest::boot::BootReport {
+                        cello_version: "unknown".to_string(),
+                        manifest_version: host::sandbox::engine::manifest::MANIFEST_VERSION
+                            .to_string(),
+                        sha256: host::sandbox::engine::manifest::sha256_of(
+                            host::sandbox::engine::manifest::VENDORED.as_bytes(),
+                        ),
+                        verified: false,
+                        detail,
+                    },
+                );
+            } else {
+                anyhow::bail!(
+                    "cello binary missing: refusing boot with sandboxes enabled: {detail}"
+                );
+            }
+        }
+    }
+
     let state_sync = host::state::StateSync::new();
     if let Err(e) = state_sync.claim(&config).await {
         tracing::warn!(error = %e, "could not claim runner state in the bucket; snapshots keep trying");

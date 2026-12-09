@@ -17,7 +17,7 @@ use std::net::Ipv4Addr;
 use bytes::Bytes;
 use serde_json::Value;
 
-use super::super::{INSTALL_LABEL, FLEET_LABEL, INTERNAL_NETWORK, OPEN_NETWORK, install};
+use super::super::{install, FLEET_LABEL, INSTALL_LABEL, INTERNAL_NETWORK, OPEN_NETWORK};
 
 /// Strip an optional `/v1.NN` API prefix for matching. Cello sends
 /// unversioned paths; a versioned caller is matched (and forwarded) on the
@@ -149,9 +149,9 @@ fn route_for<'a>(method: &str, template: &str, slots: &[&'a str]) -> Route<'a> {
         ("GET", "/images/{image}/json") => Route::ImageInspect { name: slot(0) },
         ("POST", "/images/load") => Route::ImageLoad,
         ("GET", "/networks/{name}") => Route::NetworkInspect { name: slot(0) },
-        ("GET", "/v4.0.0/libpod/networks/{name}/json") => Route::LibpodNetworkInspect {
-            name: slot(0),
-        },
+        ("GET", "/v4.0.0/libpod/networks/{name}/json") => {
+            Route::LibpodNetworkInspect { name: slot(0) }
+        }
         ("POST", "/networks/create") => Route::NetworkCreate,
         ("DELETE", "/networks/{name}") => {
             Route::Refused("the runner owns the bridges: fleets never delete them")
@@ -582,8 +582,8 @@ pub fn validate_exec_create(body: &Value) -> Result<(), String> {
     let Some(object) = body.as_object() else {
         return Err("exec body must be an object".to_string());
     };
-    let (always, conditional) = super::manifest::exec_field_sets()
-        .map_err(|e| format!("exec fields unverifiable: {e}"))?;
+    let (always, conditional) =
+        super::manifest::exec_field_sets().map_err(|e| format!("exec fields unverifiable: {e}"))?;
     let mut allowed: Vec<&str> = always.iter().map(String::as_str).collect();
     allowed.extend(conditional.iter().map(String::as_str));
     if let Some(key) = keys_subset(object, &allowed) {
@@ -762,8 +762,8 @@ fn distinct_query_templates(method: &str, template: &str) -> Result<Vec<Option<S
 /// sha256, which pins every key, value and option without copying a byte
 /// here. Anything else is refused.
 pub fn validate_network_create(body: &Value) -> Result<(), String> {
-    let shas =
-        super::manifest::network_body_shas().map_err(|e| format!("network body unverifiable: {e}"))?;
+    let shas = super::manifest::network_body_shas()
+        .map_err(|e| format!("network body unverifiable: {e}"))?;
     // Canonical bytes (sorted keys, array order kept): the manifest hashes
     // the same form, so key order on the wire never matters and every
     // value still must match exactly.
@@ -888,7 +888,7 @@ mod tests {
         "cello-image:6a76000000000000000000000000000000000000000000000000000000000000";
     const NODE: &str = "node-test-1";
 
-    /// Cello 0.2.0's app-container create body (`container.rs`) for
+    /// Cello 0.3.8's app-container create body (`container.rs`) for
     /// the default `dev` instance type, with a tenant entrypoint.
     fn app_create_body() -> Value {
         json!({
@@ -923,65 +923,78 @@ mod tests {
         })
     }
 
-    /// Cello 0.3.6's fence installer body (`container.rs`): the inet plus
-    /// bridge tables in `CELLO_NFT`, the nft/AppArmor shell as `Cmd`.
+    /// One installer body straight from the manifest: the admitted shape's
+    /// exact `Env`/`Cmd`/`HostConfig` with the test node label. Whatever the
+    /// pin carries is what the tests admit — and what the mutation tests
+    /// break byte by byte.
+    fn fence_create_body_for(kind: super::super::manifest::FenceShapeKind, podman: bool) -> Value {
+        let shapes = super::super::manifest::fence_shapes(podman).expect("manifest shapes");
+        let (_, shape) = shapes
+            .into_iter()
+            .find(|(k, _)| *k == kind)
+            .expect("installer shape");
+        let mut labels = serde_json::Map::new();
+        labels.insert("cello.node".to_string(), json!(NODE));
+        labels.insert("cello.fence".to_string(), json!("1"));
+        json!({
+            "Image": IMAGE,
+            "Env": shape.env,
+            "Cmd": shape.cmd,
+            "Labels": labels,
+            "HostConfig": shape.host_config,
+        })
+    }
+
+    /// Cello 0.3.8's fence installer body: the Docker shape from the
+    /// manifest (admitted on either engine).
     fn fence_create_body() -> Value {
-        json!({
-            "Image": IMAGE,
-            "Env": [format!("CELLO_NFT={}", fence_payload())],
-            "Cmd": ["sh", "-c", FENCE_CMD],
-            "Labels": { "cello.node": NODE, "cello.fence": "1" },
-            "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] },
-        })
+        use super::super::manifest::FenceShapeKind;
+        fence_create_body_for(FenceShapeKind::Docker, false)
     }
 
-    /// Cello 0.3.6's Podman fence installer without host AppArmor: the
-    /// DNS-admitting ruleset with the plain `NET_ADMIN` spec.
+    /// Cello 0.3.8's Podman fence installer: the DNS-admitting ruleset with
+    /// the plain `NET_ADMIN` spec.
     fn fence_create_body_podman() -> Value {
-        json!({
-            "Image": IMAGE,
-            "Env": [format!("CELLO_NFT={}", fence_payload_for(true))],
-            "Cmd": ["sh", "-c", FENCE_CMD],
-            "Labels": { "cello.node": NODE, "cello.fence": "1" },
-            "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] },
-        })
+        use super::super::manifest::FenceShapeKind;
+        fence_create_body_for(FenceShapeKind::Podman, true)
     }
 
-    /// Cello 0.3.6's Podman fence installer with host AppArmor: the profile
-    /// load env plus the widened spec (`ensure_fence` in `container.rs`).
+    /// Cello 0.3.8's Podman fence installer with host AppArmor: the profile
+    /// load env plus the widened spec.
     fn fence_create_body_podman_apparmor() -> Value {
-        json!({
-            "Image": IMAGE,
-            "Env": [
-                format!("CELLO_NFT={}", fence_payload_for(true)),
-                "CELLO_APPARMOR=1",
-                format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"),
-            ],
-            "Cmd": ["sh", "-c", FENCE_CMD],
-            "Labels": { "cello.node": NODE, "cello.fence": "1" },
-            "HostConfig": {
-                "NetworkMode": "host",
-                "CapAdd": ["NET_ADMIN", "MAC_ADMIN"],
-                "SecurityOpt": ["apparmor=unconfined"],
-                "Binds": [
-                    "/sys/kernel/security:/sys/kernel/security",
-                    "/etc/apparmor.d:/etc/apparmor.d:ro",
-                ],
-            },
-        })
+        use super::super::manifest::FenceShapeKind;
+        fence_create_body_for(FenceShapeKind::PodmanApparmor, true)
     }
 
-    /// Cello 0.3.6's kill scan (`kill_scan_script`, `container.rs`) for one
-    /// exec id and signal, byte-identical to what the daemon receives: the
-    /// NUL-split entry match, with a nonzero exit when nothing matched.
+    /// Test shorthands over the manifest accessors: the suites below read
+    /// like the old byte-pinning tests, but every value comes from the
+    /// vendored manifest, so a pin diff moves them automatically.
+    fn fence_payload() -> String {
+        super::super::manifest::installed_payload(false).expect("docker payload")
+    }
+    fn fence_payload_for(podman: bool) -> String {
+        super::super::manifest::installed_payload(podman).expect("payload")
+    }
+    fn fence_cmd() -> String {
+        super::super::manifest::fence_shell().expect("installer shell")
+    }
+    fn apparmor_profile() -> String {
+        super::super::manifest::apparmor_profile().expect("apparmor profile")
+    }
+    fn fence_rules() -> String {
+        super::super::manifest::fence_ruleset().expect("inet base")
+    }
+    fn bridge_fence_rules() -> String {
+        super::super::manifest::bridge_fence_rules().expect("bridge table")
+    }
+    /// Cello 0.3.8's kill scan for one exec id and signal, byte-identical to
+    /// what the daemon receives. Built by the manifest, never copied here.
     fn kill_scan(id: u64, signal: u32) -> String {
-        format!(
-            "m=0;for d in /proc/[0-9]*;do if tr '\\0' '\\n' <\"$d/environ\" 2>/dev/null|grep -qx \"CELLO_EXEC_ID={id};\" 2>/dev/null;then kill -{signal} \"${{d#/proc/}}\" 2>/dev/null;m=$((m+1));fi;done;exit $((m == 0))"
-        )
+        super::super::manifest::kill_scan_script(id, signal).expect("kill scan")
     }
 
-    /// Cello's kill exec create (`kill_exec_body`, `container.rs`):
-    /// the attachless `sh -c` scan, run as the exec's user when it had one.
+    /// Cello's kill exec create: the attachless `sh -c` scan, run as the
+    /// exec's user when it had one.
     fn kill_exec_body(id: u64, signal: u32, user: Option<&str>) -> Value {
         let mut body = json!({
             "AttachStdin": false, "AttachStdout": false, "AttachStderr": false,
@@ -1063,7 +1076,7 @@ mod tests {
             classify("GET", "/networks/cello"),
             Route::NetworkInspect { name: "cello" }
         );
-        // Cello 0.3.6 reads Podman freshness from the native inspect.
+        // Cello 0.3.8 reads Podman freshness from the native inspect.
         assert_eq!(
             classify("GET", "/v4.0.0/libpod/networks/cello/json"),
             Route::LibpodNetworkInspect { name: "cello" }
@@ -1075,7 +1088,7 @@ mod tests {
             }
         );
         assert_eq!(classify("POST", "/networks/create"), Route::NetworkCreate);
-        // Cello 0.3.6 detects the engine from `GET /version` (unversioned,
+        // Cello 0.3.8 detects the engine from `GET /version` (unversioned,
         // like every Cello call): the answer is scrubbed to component names.
         assert_eq!(classify("GET", "/version"), Route::Version);
         // Cello never calls these: no ping handshake, no daemon
@@ -1352,7 +1365,7 @@ mod tests {
 
     #[test]
     fn fence_payload_is_cellos_composition() {
-        // The admitted payload must read exactly as Cello 0.3.6 composes it
+        // The admitted payload must read exactly as Cello 0.3.8 composes it
         // (`fence_install_payload(fence_base_rules(..))`): the inet base
         // with the bridge table appended, no separator. A bump that changes
         // either half fails here until the halves are re-verified too.
@@ -1392,7 +1405,7 @@ table bridge cello {
         assert_eq!(checked.pointer("/Image"), Some(&json!(TRUSTED)));
         assert_eq!(
             checked.pointer("/Entrypoint"),
-            Some(&json!(["sh", "-c", FENCE_CMD]))
+            Some(&json!(["sh", "-c", fence_cmd()])),
         );
         assert_eq!(checked.get("Cmd"), None);
         assert_eq!(
@@ -1418,11 +1431,11 @@ table bridge cello {
         // The 0.3.5 installer (inet table only, nft-only command) is no
         // longer Cello's installer: accepting it would run the old fence.
         let mut stale_installer = base.clone();
-        stale_installer["Env"] = json!([format!("CELLO_NFT={FENCE_RULES}")]);
+        stale_installer["Env"] = json!([format!("CELLO_NFT={}", fence_rules())]);
         stale_installer["Cmd"] = json!(["sh", "-c", "printf '%s' \"$CELLO_NFT\" | nft -f -"]);
         // The bridge half alone is not the installer either.
         let mut bridge_only = base.clone();
-        bridge_only["Env"] = json!([format!("CELLO_NFT={BRIDGE_FENCE_RULES}")]);
+        bridge_only["Env"] = json!([format!("CELLO_NFT={}", bridge_fence_rules())]);
         let mut extra_env = base.clone();
         extra_env["Env"] = json!([format!("CELLO_NFT={}", fence_payload()), "EXTRA=1"]);
         let mut altered_cmd = base.clone();
@@ -1693,7 +1706,7 @@ table bridge cello {
             }))
             .expect(name);
         }
-        // Cello 0.3.6 on Podman sends the bridge name alone: no ICC
+        // Cello 0.3.8 on Podman sends the bridge name alone: no ICC
         // option, which Podman warns on and maps onto netavark isolate.
         for (name, internal, bridge) in [
             ("cello", false, "cello0"),
@@ -1867,7 +1880,7 @@ table bridge cello {
 
     #[test]
     fn fence_payload_podman_pins_cellos_dns_shape() {
-        // The admitted Podman payload must read exactly as Cello 0.3.6
+        // The admitted Podman payload must read exactly as Cello 0.3.8
         // composes it (`fence_install_payload(fence_base_rules(Podman))`):
         // the Docker inet base with the bridge-DNS lines ahead of the
         // input reject, plus the bridge table. Anything else is refused
@@ -1914,7 +1927,7 @@ table bridge cello {
         assert_eq!(checked.pointer("/Image"), Some(&json!(TRUSTED)));
         assert_eq!(
             checked.pointer("/Entrypoint"),
-            Some(&json!(["sh", "-c", FENCE_CMD]))
+            Some(&json!(["sh", "-c", fence_cmd()])),
         );
         assert_eq!(
             checked.pointer("/Env"),
@@ -1936,7 +1949,7 @@ table bridge cello {
             Some(&json!([
                 format!("CELLO_NFT={}", fence_payload_for(true)),
                 "CELLO_APPARMOR=1",
-                format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"),
+                format!("CELLO_PROFILE={}", apparmor_profile()),
             ]))
         );
         assert_eq!(
@@ -1978,7 +1991,7 @@ table bridge cello {
         docker_rules_on_podman_spec["Env"] = json!([
             format!("CELLO_NFT={}", fence_payload()),
             "CELLO_APPARMOR=1",
-            format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"),
+            format!("CELLO_PROFILE={}", apparmor_profile()),
         ]);
         // One profile byte off: a smuggled profile never loads.
         let mut wrong_profile = fence_create_body_podman_apparmor();
@@ -1987,14 +2000,14 @@ table bridge cello {
             "CELLO_APPARMOR=1",
             format!(
                 "CELLO_PROFILE={}",
-                CELLO_APPARMOR_PROFILE.replacen("deny mount,", "allow mount,", 1)
+                apparmor_profile().replacen("deny mount,", "allow mount,", 1)
             ),
         ]);
         let mut apparmor_off = fence_create_body_podman_apparmor();
         apparmor_off["Env"] = json!([
             format!("CELLO_NFT={}", fence_payload_for(true)),
             "CELLO_APPARMOR=0",
-            format!("CELLO_PROFILE={CELLO_APPARMOR_PROFILE}"),
+            format!("CELLO_PROFILE={}", apparmor_profile()),
         ]);
         let mut plain_spec_with_apparmor_env = fence_create_body_podman_apparmor();
         plain_spec_with_apparmor_env["HostConfig"] =
@@ -2086,6 +2099,208 @@ table bridge cello {
             assert!(
                 validate_app_create(&body, "shop", false).is_err(),
                 "{name} refused"
+            );
+        }
+    }
+    /// The vendored manifest's own sha256: swapping the file without
+    /// updating this literal fails loudly, forcing the pin review.
+    #[test]
+    fn vendored_manifest_sha256_is_pinned() {
+        let sha = super::super::manifest::sha256_of(super::super::manifest::VENDORED.as_bytes());
+        assert_eq!(
+            sha,
+            "d977394e248a425d6d33ac0d53a92e243c9d1fe8d4c114cccb770dc772874e51"
+        );
+    }
+
+    /// String-constant tripwires: the security-exact bytes hash to literals,
+    /// so a manifest edit that touches them fails here until re-verified.
+    #[test]
+    fn manifest_security_bytes_hash_to_literals() {
+        use super::super::manifest::sha256_of;
+        for (name, value, want) in [
+            (
+                "docker payload",
+                fence_payload(),
+                "af5d5afa4d59ee3f486ce22a12efe46727820f16fd6264be1fad0bd2dd030fa6",
+            ),
+            (
+                "podman payload",
+                fence_payload_for(true),
+                "e4d7d324bc46cd857e2bc6d26c1d0e7b24e7f0e1b62bfcf294f62ef32ae0bca8",
+            ),
+            (
+                "docker ruleset",
+                fence_rules(),
+                "36f61f6b25cc94f479582ded7461c1287292891dc4303cfa8bf650a5b1da3879",
+            ),
+            (
+                "bridge table",
+                bridge_fence_rules(),
+                "2d7b4c599b5f6dd86f8784af0c6db499c89aa3fcf0b05ed278e2897862708569",
+            ),
+            (
+                "installer shell",
+                fence_cmd(),
+                "e38eb74c77628cf5c61419219bafc2396627a7cf81d62ca7237a52c2aba0a9b0",
+            ),
+            (
+                "docker profile",
+                apparmor_profile(),
+                "284caf6d9fd495f57e5f5c109ef5984dcce495687fc3c14f21e8599d72ffb1d4",
+            ),
+        ] {
+            assert_eq!(sha256_of(value.as_bytes()), want, "{name} moved");
+        }
+    }
+
+    /// Every manifest request maps onto an explicit route: no Cello call the
+    /// manifest documents falls into the catch-all refusal. The two policy
+    /// refusals (`POST /images/load`, `DELETE /networks/{name}`) classify
+    /// to their explicit reasons, never to "no such engine call".
+    #[test]
+    fn every_manifest_request_maps_to_an_explicit_route() {
+        use super::super::manifest::all_route_templates;
+        let templates = all_route_templates();
+        assert!(!templates.is_empty(), "manifest documents requests");
+        for (method, template) in &templates {
+            let path = template
+                .replace("{id}", "abc")
+                .replace("{name}", "abc")
+                .replace("{cell}", "abc")
+                .replace("{exec_id}", "abc")
+                .replace("{image}", "cello-image:ab");
+            if let Route::Refused(reason) = classify(method, &path) {
+                assert_ne!(
+                    reason, "no such engine call",
+                    "{method} {template} unmapped"
+                );
+            }
+        }
+        // The policy refusals stay refused, with their explicit reasons.
+        assert!(matches!(classify("POST", "/images/load"), Route::ImageLoad));
+        assert!(matches!(
+            classify("DELETE", "/networks/cello"),
+            Route::Refused(_)
+        ));
+    }
+
+    /// Query validators pin the manifest's query templates exactly.
+    #[test]
+    fn query_validators_pin_the_manifest_templates() {
+        assert_eq!(
+            validate_remove_query(Some("force=true")),
+            Ok("force=true".to_string())
+        );
+        for bad in [None, Some(""), Some("force=false"), Some("force=true&x=1")] {
+            assert!(validate_remove_query(bad).is_err(), "{bad:?} refused");
+        }
+        assert_eq!(
+            validate_logs_query(Some("stdout=true&stderr=true&tail=50")),
+            Ok("stdout=true&stderr=true&tail=50".to_string())
+        );
+        for bad in [None, Some(""), Some("stdout=true"), Some("tail=51")] {
+            assert!(validate_logs_query(bad).is_err(), "{bad:?} refused");
+        }
+        assert_eq!(
+            validate_kill_query(Some("signal=SIGKILL")),
+            Ok("signal=SIGKILL".to_string())
+        );
+        assert_eq!(
+            validate_kill_query(Some("signal=9")),
+            Ok("signal=9".to_string())
+        );
+        for bad in [None, Some(""), Some("signal=TERM"), Some("signal=9&x=1")] {
+            assert!(validate_kill_query(bad).is_err(), "{bad:?} refused");
+        }
+        assert!(validate_no_query(None, "start").is_ok());
+        assert!(validate_no_query(Some(""), "start").is_ok());
+        assert!(validate_no_query(Some("force=true"), "start").is_err());
+    }
+
+    /// The boot gate: the vendored output verifies, anything else refuses.
+    #[test]
+    fn boot_gate_verifies_vendored_and_refuses_the_rest() {
+        use super::super::manifest::boot::verify_output;
+        use super::super::manifest::VENDORED;
+        let (version, sha) = verify_output(VENDORED).expect("vendored verifies");
+        assert_eq!(version, "0.3.8");
+        assert_eq!(
+            version,
+            super::super::manifest::cello_version().expect("manifest version"),
+            "boot reports the manifest's own version"
+        );
+        assert_eq!(
+            sha,
+            "d977394e248a425d6d33ac0d53a92e243c9d1fe8d4c114cccb770dc772874e51"
+        );
+        // Unknown manifest version: refused, never warned past.
+        let unknown = VENDORED.replace("cello-engine/v1", "cello-engine/v2");
+        assert!(verify_output(&unknown).is_err(), "unknown version refused");
+        // One body byte off: the sha no longer matches the vendored file.
+        let mut mutated = VENDORED.to_string();
+        let anchor = mutated.find("cello-engine/v1").expect("version anchor");
+        mutated.replace_range(anchor..anchor + 1, "X");
+        assert!(verify_output(&mutated).is_err(), "mutated file refused");
+        // Not JSON at all: refused.
+        assert!(verify_output("not json").is_err(), "garbage refused");
+    }
+
+    /// One fence byte off refuses: flip a single `reject` to `rejecx` in an
+    /// otherwise exact installer.
+    #[test]
+    fn one_fence_byte_off_refuses() {
+        let mut body = fence_create_body();
+        let env = body["Env"][0].as_str().expect("ruleset env").to_string();
+        let mutated = env.replacen("reject", "rejecx", 1);
+        assert_ne!(env, mutated, "mutation took effect");
+        body["Env"] = json!([mutated]);
+        assert!(
+            validate_fence_create(&body, "shop", "sha256:runner-image", false).is_err(),
+            "one-byte fence mutation refused"
+        );
+    }
+
+    /// Calls Cello never documents refuse closed, even shaped plausibly.
+    #[test]
+    fn unknown_requests_refuse_closed() {
+        for (method, path) in [
+            ("POST", "/containers/abc/stop"),
+            ("POST", "/containers/abc/restart"),
+            ("GET", "/containers/abc/top"),
+            ("POST", "/images/create"),
+            ("GET", "/info"),
+            ("POST", "/auth"),
+            ("GET", "/events"),
+        ] {
+            assert!(
+                matches!(classify(method, path), Route::Refused(_)),
+                "{method} {path} refused"
+            );
+        }
+    }
+
+    /// The manifest's own bridge facts agree with the admitted names: the
+    /// proxy cannot drift from the manifest's network-create bodies, and
+    /// the plane reads the same bridges (review gate as code).
+    #[test]
+    fn manifest_bridge_facts_match_the_admitted_names() {
+        let bridges = super::super::manifest::facts::bridges().expect("bridge facts");
+        let names: Vec<&str> = bridges.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert!(names.contains(&"cello"), "{names:?}");
+        assert!(names.contains(&"cello-internal"), "{names:?}");
+        for name in &names {
+            assert!(valid_network_name(name), "{name} admitted");
+        }
+        for (name, internal, iface) in &bridges {
+            assert_eq!(
+                (*internal, iface.as_str()),
+                if name == "cello" {
+                    (false, "cello0")
+                } else {
+                    (true, "cello1")
+                },
+                "{name} shape"
             );
         }
     }

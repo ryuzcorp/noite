@@ -21,7 +21,7 @@ const SANDBOX_SLUG = "e2e-sandbox";
 // per sandbox (`enableInternet: true`): the opted-in fetch must answer
 // 200, and the same fetch without the opt-in must fail (offline by
 // default). Every case must pass on both engines (Docker and Podman): the
-// Podman fence, DNS and kill paths ride Cello 0.3.6's Podman handling
+// Podman fence, DNS and kill paths ride Cello 0.3.8's Podman handling
 // through the engine proxy's scrubbed `GET /version` answer.
 //
 // The fixture (`e2e/sandbox/`) builds with zero deps (plain `bun build.mjs`
@@ -42,6 +42,13 @@ interface ReadyBody {
     engineName?: string;
     relay?: boolean;
     detail?: string;
+    engineManifest?: {
+      cello?: string;
+      manifestVersion?: string;
+      sha256?: string | null;
+      verified?: boolean;
+      detail?: string;
+    };
   };
 }
 
@@ -252,7 +259,7 @@ test("sandbox conformance: kill and abort settle under 10 s", async ({
 // DNS resolution + one external HTTPS fetch from inside a sandbox whose
 // app opted in to egress: the runner attaches the opted-in cell to the
 // open bridge. On Podman the lookup crosses the fence's bridge-DNS admit
-// lines (Cello 0.3.6's Podman inet shape, pinned in the proxy).
+// lines (Cello 0.3.8's Podman inet shape, pinned in the proxy).
 test("sandbox conformance: DNS + external HTTPS fetch", async ({ request }) => {
   expect(
     await findAppId(request, SANDBOX_SLUG),
