@@ -573,7 +573,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let isolation = host::isolation::self_check(&config, nft_installed).await;
     if isolation.blocked() {
-        tracing::error!(detail = %isolation.detail, "multi-tenant isolation checks failed; /ready stays 503");
+        tracing::error!(tenancy = %config.tenancy.as_str(), detail = %isolation.detail, "tenant isolation checks failed; /ready stays 503");
     }
 
     // The edge first: Caddy as a supervised child, on the Caddyfile the volume
