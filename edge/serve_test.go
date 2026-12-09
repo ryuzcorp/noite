@@ -1,0 +1,311 @@
+// Edge-state primitives (stack spec §4.5): state pages, the reserved
+// prefix, indexing policy, monthly caps with exact per-minute counts, and
+// cookie isolation — including the hostile sibling-toss case.
+package edge
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+)
+
+func serveRequest(host, path string, headers map[string]string) (*httptest.ResponseRecorder, bool) {
+	r := httptest.NewRequest(http.MethodGet, "http://"+host+path, nil)
+	ctx := r.Context()
+	ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+	r = r.WithContext(ctx)
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	called := false
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		called = true
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html><head><title>t</title></head><body>app</body></html>"))
+		return nil
+	})
+	h := &EdgeRoutes{}
+	if err := h.ServeHTTP(w, r, next); err != nil {
+		panic(err)
+	}
+	_ = called
+	return w, called
+}
+
+func stateTable(route Route) *Table {
+	return &Table{
+		Generation:   1,
+		StatePrefix:  "/.noite",
+		CookiePrefix: "__Host-n.",
+		Exact:        map[string]Route{"app.noite.localhost": route},
+	}
+}
+
+func tenantRoute() Route {
+	return Route{Kind: KindTenant, Upstream: "127.0.0.1:20011", AppZone: "app:app:all"}
+}
+
+// A non-active route never reaches the fleet: every path gets the
+// instance-branded page with the state status.
+func TestStatePagesServedAtEdge(t *testing.T) {
+	cases := []struct {
+		state  string
+		status int
+	}{
+		{StateHeld, http.StatusServiceUnavailable},
+		{StateSuspended, 451},
+		{StateExpired, http.StatusGone},
+	}
+	for _, tc := range cases {
+		route := tenantRoute()
+		route.State = tc.state
+		testHandler(t, stateTable(route))
+		w, called := serveRequest("app.noite.localhost", "/anything", nil)
+		if called {
+			t.Fatalf("%s: fleet reached on a %s route", tc.state, tc.state)
+		}
+		if w.Code != tc.status {
+			t.Fatalf("%s: status %d, want %d", tc.state, w.Code, tc.status)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Fatalf("%s: content type %q, want html", tc.state, ct)
+		}
+	}
+	// Active serves through to the fleet.
+	route := tenantRoute()
+	route.State = "active"
+	testHandler(t, stateTable(route))
+	w, called := serveRequest("app.noite.localhost", "/", nil)
+	if !called || w.Code != http.StatusOK {
+		t.Fatalf("active: fleet not reached (called=%v, status=%d)", called, w.Code)
+	}
+}
+
+// The reserved prefix is the edge's own: an app cannot serve it, and on a
+// non-active route it carries the state page.
+func TestReservedPrefixNeverReachesApp(t *testing.T) {
+	route := tenantRoute()
+	testHandler(t, stateTable(route))
+	if w, called := serveRequest("app.noite.localhost", "/.noite/health", nil); called || w.Code != http.StatusNotFound {
+		t.Fatalf("active prefix: called=%v status=%d, want 404 without fleet", called, w.Code)
+	}
+	if w, called := serveRequest("app.noite.localhost", "/.noite", nil); called || w.Code != http.StatusNotFound {
+		t.Fatalf("active bare prefix: called=%v status=%d, want 404 without fleet", called, w.Code)
+	}
+	// A lookalike path still reaches the app.
+	if w, called := serveRequest("app.noite.localhost", "/.noite-evil", nil); !called || w.Code != http.StatusOK {
+		t.Fatalf("lookalike: called=%v status=%d, want fleet", called, w.Code)
+	}
+	route.State = StateHeld
+	testHandler(t, stateTable(route))
+	if w, called := serveRequest("app.noite.localhost", "/.noite/status", nil); called || w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("held prefix: called=%v status=%d, want held page", called, w.Code)
+	}
+}
+
+// Noindex marks every response and denies the crawl outright, overriding
+// whatever the app would serve at /robots.txt.
+func TestNoindexHeadersAndRobots(t *testing.T) {
+	route := tenantRoute()
+	route.NoIndex = true
+	testHandler(t, stateTable(route))
+	w, called := serveRequest("app.noite.localhost", "/", nil)
+	if !called {
+		t.Fatal("noindex: fleet not reached")
+	}
+	if got := w.Header().Get("X-Robots-Tag"); got != noindexValue {
+		t.Fatalf("X-Robots-Tag %q, want %q", got, noindexValue)
+	}
+	w, called = serveRequest("app.noite.localhost", "/robots.txt", nil)
+	if called {
+		t.Fatal("robots.txt reached the fleet on a noindex route")
+	}
+	if body := w.Body.String(); body != robotsDeny {
+		t.Fatalf("robots.txt %q, want deny", body)
+	}
+	// Indexed routes pass robots.txt through untouched.
+	route.NoIndex = false
+	testHandler(t, stateTable(route))
+	if _, called := serveRequest("app.noite.localhost", "/robots.txt", nil); !called {
+		t.Fatal("index: robots.txt did not reach the fleet")
+	}
+}
+
+// The monthly cap refuses past the budget with a bounded lag (the push),
+// and only admitted requests count.
+func TestMonthlyCapEnforced(t *testing.T) {
+	window := time.Now().Format("2006-01")
+	route := tenantRoute()
+	route.MonthlyCap = 2
+	route.MonthUsed = 0
+	route.MonthWindow = window
+	testHandler(t, stateTable(route))
+	for i := 0; i < 2; i++ {
+		if w, _ := serveRequest("app.noite.localhost", "/", nil); w.Code != http.StatusOK {
+			t.Fatalf("request %d: status %d, want 200", i, w.Code)
+		}
+	}
+	w, called := serveRequest("app.noite.localhost", "/", nil)
+	if called || w.Code != http.StatusTooManyRequests {
+		t.Fatalf("over cap: called=%v status=%d, want 429 without fleet", called, w.Code)
+	}
+	if got := shared.ctr.MonthTotal("app:app:all", window); got != 2 {
+		t.Fatalf("month total %d, want exactly 2", got)
+	}
+	// The runner-reported baseline counts against the same budget.
+	route.MonthUsed = 2
+	testHandler(t, stateTable(route))
+	if w, called := serveRequest("app.noite.localhost", "/", nil); called || w.Code != http.StatusTooManyRequests {
+		t.Fatalf("baseline over cap: called=%v status=%d, want 429", called, w.Code)
+	}
+}
+
+// Counts are exact per minute: three requests in one minute read back as
+// three, keyed by the minute floor.
+func TestPerMinuteCountsExact(t *testing.T) {
+	route := tenantRoute()
+	testHandler(t, stateTable(route))
+	for i := 0; i < 3; i++ {
+		if w, _ := serveRequest("app.noite.localhost", "/", nil); w.Code != http.StatusOK {
+			t.Fatalf("request %d refused: %d", i, w.Code)
+		}
+	}
+	minute := time.Now().Truncate(time.Minute).Unix()
+	got := shared.ctr.MinuteCounts("app:app:all")[minute]
+	if got != 3 {
+		t.Fatalf("minute count %d, want exactly 3", got)
+	}
+}
+
+// The hostile sibling toss (ported from Outer hostile test 8): what app A
+// sets is host-locked on the way out, and a bare tossed cookie never
+// reaches app B's server.
+func TestCookieTossNeverReachesSibling(t *testing.T) {
+	const prefix = "__Host-n."
+	// What hostile app A sets: a cross-host cookie the old way.
+	h := http.Header{}
+	h.Set("Set-Cookie", "sid=victim; Domain=noite.localhost; Path=/")
+	rewriteSetCookieHeaders(h, prefix)
+	stored := h.Get("Set-Cookie")
+	if !strings.HasPrefix(stored, prefix+"sid=victim") {
+		t.Fatalf("not host-locked: %q", stored)
+	}
+	if strings.Contains(strings.ToLower(stored), "domain") {
+		t.Fatalf("Domain survived: %q", stored)
+	}
+	// What the browser would send to B if the toss worked: the bare name
+	// carries no host-locked prefix and dies at the filter.
+	if got := isolateRequestCookies("sid=victim", prefix); got != "" {
+		t.Fatalf("toss reached the app: %q", got)
+	}
+	// B's own host-locked cookie maps back under the name it set.
+	if got := isolateRequestCookies(prefix+"sid=abc", prefix); got != "sid=abc" {
+		t.Fatalf("own cookie did not map back: %q", got)
+	}
+	// A platform name smuggled in the same header stays stripped.
+	if got := isolateRequestCookies(prefix+"sid=abc; __Host-noite_session=s", prefix); got != "sid=abc" {
+		t.Fatalf("platform cookie reached the app: %q", got)
+	}
+}
+
+// Full edge round trip with isolation: the fleet sees only its own cookie,
+// and the response comes back host-locked with the shim injected.
+func TestCookieIsolationRoundTrip(t *testing.T) {
+	route := tenantRoute()
+	route.Isolate = true
+	testHandler(t, stateTable(route))
+	var sawCookie string
+	r := httptest.NewRequest(http.MethodGet, "http://app.noite.localhost/", nil)
+	ctx := r.Context()
+	ctx = context.WithValue(ctx, caddyhttp.VarsCtxKey, map[string]any{})
+	r = r.WithContext(ctx)
+	r.Header.Set("Cookie", "sid=victim; __Host-n.sid=abc; __Host-noite_session=s")
+	w := httptest.NewRecorder()
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		sawCookie = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Add("Set-Cookie", "sid=xyz; Domain=noite.localhost; Path=/app")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html><head><title>t</title></head><body>app</body></html>"))
+		return nil
+	})
+	if err := (&EdgeRoutes{}).ServeHTTP(w, r, next); err != nil {
+		t.Fatal(err)
+	}
+	if sawCookie != "sid=abc" {
+		t.Fatalf("fleet saw %q, want only its own cookie", sawCookie)
+	}
+	set := w.Header().Get("Set-Cookie")
+	if !strings.HasPrefix(set, "__Host-n.sid=xyz") {
+		t.Fatalf("response not host-locked: %q", set)
+	}
+	if body := w.Body.String(); !strings.Contains(body, "storedOf") || !strings.Contains(body, "__Host-n.") {
+		t.Fatalf("shim not injected: %.120q", body)
+	}
+	// Custom-domain routes never isolate: the runner leaves Isolate off
+	// and cookies pass through byte-identical.
+	route.Isolate = false
+	customTable := stateTable(route)
+	customTable.Exact["custom.example"] = route
+	testHandler(t, customTable)
+	r2 := httptest.NewRequest(http.MethodGet, "http://custom.example/", nil)
+	ctx2 := r2.Context()
+	ctx2 = context.WithValue(ctx2, caddyhttp.VarsCtxKey, map[string]any{})
+	r2 = r2.WithContext(ctx2)
+	r2.Header.Set("Cookie", "sid=victim")
+	w2 := httptest.NewRecorder()
+	var saw2 string
+	next2 := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		saw2 = r.Header.Get("Cookie")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	if err := (&EdgeRoutes{}).ServeHTTP(w2, r2, next2); err != nil {
+		t.Fatal(err)
+	}
+	if saw2 != "sid=victim" {
+		t.Fatalf("custom route rewritten: %q", saw2)
+	}
+}
+
+// The shim substitutes the instance prefix and names no foreign cookie.
+func TestCookieShimSubstitution(t *testing.T) {
+	js := cookieShimJS("__Host-n.")
+	if strings.Contains(js, "__Host-o.") || strings.Contains(js, "__Host-outer") {
+		t.Fatal("shim still names Outer cookies")
+	}
+	if !strings.Contains(js, `P="__Host-n."`) || !strings.Contains(js, platformCookie) {
+		t.Fatalf("shim missing prefix/platform: %.80q", js)
+	}
+}
+
+// Wire validation refuses what no behavior can express.
+func TestStateWireValidation(t *testing.T) {
+	good := tenantRoute()
+	good.State = StateHeld
+	if err := good.validate(); err != nil {
+		t.Fatalf("held refused: %v", err)
+	}
+	bad := tenantRoute()
+	bad.State = "quarantined"
+	if err := bad.validate(); err == nil {
+		t.Fatal("unknown state accepted")
+	}
+	deny := Route{Kind: KindDeny, State: StateHeld}
+	if err := deny.validate(); err == nil {
+		t.Fatal("deny with state accepted")
+	}
+	cap := tenantRoute()
+	cap.MonthlyCap = 100
+	cap.AppZone = ""
+	if err := cap.validate(); err == nil {
+		t.Fatal("monthly cap without zone accepted")
+	}
+}

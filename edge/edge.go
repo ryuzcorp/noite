@@ -142,6 +142,10 @@ type sharedState struct {
 	// newProber builds the prober a Loaded edge owns. Tests replace it with
 	// one whose check they control.
 	newProber func() *Prober
+	// ctr counts admitted requests per app zone for the monthly cap and
+	// the usage feed. It outlives table swaps (counts accumulate across
+	// pushes) and is pruned, never reset, on reconcile.
+	ctr *Counter
 }
 
 var shared = newSharedState()
@@ -152,6 +156,7 @@ func newSharedState() *sharedState {
 		holdRecheck: HoldRecheck,
 		holdCap:     HoldCap,
 		newProber:   func() *Prober { return NewProber(ProbeEvery, ProbeTimeout, nil) },
+		ctr:         NewCounter(nil),
 	}
 	s.cur.Store(&edgeSnapshot{phase: PhaseBooting})
 	return s
@@ -367,6 +372,9 @@ func (s *sharedState) reconcileLocked(t *Table) {
 	}
 	s.st.prober.Track(fleet)
 	s.st.lim.Sweep(keep, time.Hour)
+	if s.ctr != nil {
+		s.ctr.Prune(keep, 2*time.Hour)
+	}
 }
 
 // EdgeRoutes holds the pushed route table and serves it per request.
@@ -479,6 +487,42 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		http.Error(w, "not found", http.StatusNotFound)
 		return nil
 	}
+	prefix := snap.tab.StatePrefix
+	if prefix == "" {
+		prefix = "/.noite"
+	}
+	// The reserved prefix is the edge's own: it answers there on every
+	// route and an app never serves it.
+	if reserved(prefix, r.URL.Path) {
+		if nonActive(route.State) {
+			status, body := statePage(route.State)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return nil
+		}
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil
+	}
+	// A non-active project never reaches the fleet: the edge answers its
+	// state page. "sleeping" is not a page — it wakes on request below.
+	if nonActive(route.State) {
+		status, body := statePage(route.State)
+		if route.State == StateHeld {
+			w.Header().Set("Retry-After", "30")
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return nil
+	}
+	// Noindex overrides the app's own robots.txt, not just its headers.
+	if route.NoIndex && r.URL.Path == "/robots.txt" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(robotsDeny))
+		return nil
+	}
 	// Both zones are decided in one step: a refusal in the app zone must not
 	// spend the client's budget, and Retry-After reports whichever zone is
 	// still over budget the longest.
@@ -495,6 +539,32 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return nil
 	}
+	// The monthly cap refuses past the budget; a 429 spends nothing.
+	if !monthlyAllowed(route, shared.ctr) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return nil
+	}
+	// Admitted: exact per-minute accounting for the usage feed.
+	shared.ctr.Record(route.AppZone)
+	// Cookie isolation maps the request to the app's own host-locked
+	// cookies before the fleet ever sees it.
+	cookiePrefix := snap.tab.CookiePrefix
+	if cookiePrefix == "" {
+		cookiePrefix = "__Host-n."
+	}
+	if route.Isolate {
+		if merged := r.Header.Get("Cookie"); merged != "" {
+			if iso := isolateRequestCookies(merged, cookiePrefix); iso != "" {
+				r.Header.Set("Cookie", iso)
+			} else {
+				r.Header.Del("Cookie")
+			}
+		}
+	}
+	if route.NoIndex {
+		w.Header().Set("X-Robots-Tag", noindexValue)
+	}
 	caddyhttp.SetVar(r.Context(), VarRoute, mode.Kind())
 	caddyhttp.SetVar(r.Context(), VarUpstream, route.Upstream)
 	if mode.Wake() {
@@ -505,6 +575,12 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	if mode.Hold() {
 		caddyhttp.SetVar(r.Context(), VarHold, "1")
+	}
+	if route.Isolate {
+		cw := &cookieWriter{ResponseWriter: w, prefix: cookiePrefix}
+		err := next.ServeHTTP(cw, r)
+		cw.finish()
+		return err
 	}
 	return next.ServeHTTP(w, r)
 }
@@ -603,7 +679,57 @@ func (*EdgeAdmin) Routes() []caddy.AdminRoute {
 			Pattern: "/edge/routes",
 			Handler: caddy.AdminHandlerFunc(handleAdmin),
 		},
+		{
+			Pattern: "/edge/counts",
+			Handler: caddy.AdminHandlerFunc(handleCounts),
+		},
 	}
+}
+
+// countsPayload is what GET /edge/counts serves: exact per-minute buckets
+// per app zone plus the month totals the runner persists for the usage
+// feed and the monthly-cap baseline. Minutes are unix floors; months are
+// `YYYY-MM` windows as the table carries them.
+type countsPayload struct {
+	Minutes map[string]map[int64]uint64  `json:"minutes"`
+	Months  map[string]map[string]uint64 `json:"months"`
+}
+
+// handleCounts serves the runner's pull of the edge's counters. Loopback
+// admin only, like the routes endpoint.
+func handleCounts(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodGet {
+		return caddy.APIError{
+			HTTPStatus: http.StatusMethodNotAllowed,
+			Err:        fmt.Errorf("edge: method %s not allowed", r.Method),
+		}
+	}
+	out := countsPayload{
+		Minutes: map[string]map[int64]uint64{},
+		Months:  map[string]map[string]uint64{},
+	}
+	shared.mu.Lock()
+	ctr := shared.ctr
+	shared.mu.Unlock()
+	if ctr != nil {
+		ctr.mu.Lock()
+		defer ctr.mu.Unlock()
+		for zone, minutes := range ctr.minutes {
+			cp := make(map[int64]uint64, len(minutes))
+			for m, n := range minutes {
+				cp[m] = n
+			}
+			out.Minutes[zone] = cp
+		}
+		for zone, months := range ctr.months {
+			cp := make(map[string]uint64, len(months))
+			for win, n := range months {
+				cp[win] = n
+			}
+			out.Months[zone] = cp
+		}
+	}
+	return writeJSON(w, out)
 }
 
 // handleAdmin serves GET/POST on the shared state.

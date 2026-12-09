@@ -143,6 +143,23 @@ type Route struct {
 	// for the static forward_auth hops.
 	Asleep bool `json:"asleep,omitempty"`
 	Gated  bool `json:"gated,omitempty"`
+	// State is the project's edge state (stack spec §4.5): "" or "active"
+	// serves normally, "sleeping" wakes on request (the runner also sets
+	// Asleep), and "held"/"suspended"/"expired" answer instance-branded
+	// pages from the edge, never reaching the fleet.
+	State string `json:"state,omitempty"`
+	// NoIndex marks the route unindexable: X-Robots-Tag on every response
+	// and a denying /robots.txt that overrides the app.
+	NoIndex bool `json:"noindex,omitempty"`
+	// MonthlyCap bounds admitted requests per MonthWindow (0 = off).
+	// MonthUsed is the runner-reported baseline the edge's own counts add
+	// to; enforcement lags the limits write by at most one table push.
+	MonthlyCap  uint64 `json:"monthly_cap,omitempty"`
+	MonthUsed   uint64 `json:"month_used,omitempty"`
+	MonthWindow string `json:"month_window,omitempty"`
+	// Isolate enables cookie isolation on this shared-domain route. The
+	// runner never sets it on custom-domain routes.
+	Isolate bool `json:"isolate,omitempty"`
 }
 
 // Wildcard matches every host under Suffix (which includes the leading
@@ -157,6 +174,10 @@ type Table struct {
 	Generation uint64           `json:"generation"`
 	Exact      map[string]Route `json:"exact"`
 	Wildcards  []Wildcard       `json:"wildcards"`
+	// StatePrefix is the reserved path prefix the edge answers itself
+	// (never reaching an app). CookiePrefix mints isolation cookies.
+	StatePrefix  string `json:"state_prefix,omitempty"`
+	CookiePrefix string `json:"cookie_prefix,omitempty"`
 }
 
 // validUpstream admits only loopback upstreams: the runner's upstreams
@@ -238,6 +259,9 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.AppRPM > 0 {
 			return fmt.Errorf("deny route must not set rate limits")
 		}
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate {
+			return fmt.Errorf("deny route must not set state, indexing, caps or isolation")
+		}
 		return nil
 	}
 	if !validUpstream(r.Upstream) {
@@ -260,6 +284,12 @@ func (r Route) validate() error {
 	}
 	if r.Rewrite != "" && !rewritesKind(r.Kind) {
 		return fmt.Errorf("kind %q must not set rewrite", r.Kind)
+	}
+	if r.State != "" && !validState(r.State) {
+		return fmt.Errorf("unknown state %q", r.State)
+	}
+	if r.MonthlyCap > 0 && (r.AppZone == "" || r.MonthWindow == "") {
+		return fmt.Errorf("monthly_cap needs app_zone and month_window")
 	}
 	return nil
 }
