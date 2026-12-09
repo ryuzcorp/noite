@@ -35,15 +35,20 @@
 //! narrows to its single project row, and a target-scoped grant sees an
 //! empty list (a target grant never confers project-level reads).
 
+use std::collections::BTreeMap;
+
 use axum::{
     extract::{Path, Query, State},
-    routing::{get, post},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::{Access, Resource, Scope};
+use crate::db::labels as project_labels;
 use crate::deployment_target::TargetDeployStatus;
 use crate::models::{AppStatus, DesiredState};
 use crate::AppState;
@@ -99,6 +104,11 @@ pub struct Project {
     pub created_at: String,
     /// Last row update (ISO-8601 UTC).
     pub updated_at: String,
+    /// External-owner labels (`outer.owner`, …). Noite stores and filters
+    /// them but never interprets them. Absent on the wire for projects
+    /// that carry none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// One deployment's outcome line. Finished deployments never change, so
@@ -258,6 +268,11 @@ pub struct PageRequest {
     #[serde(default)]
     #[param(required = false, minimum = 1, maximum = 100)]
     pub limit: Option<u16>,
+    /// Label filter `key=value`: only projects carrying the entry. Both
+    /// sides must be non-empty; the key must be a valid label key.
+    #[serde(default)]
+    #[param(required = false)]
+    pub label: Option<String>,
 }
 
 impl PageRequest {
@@ -268,6 +283,24 @@ impl PageRequest {
     fn effective_cursor(&self) -> Option<&str> {
         self.cursor.as_deref().filter(|cursor| !cursor.is_empty())
     }
+
+    /// Split `?label=k=v` into its entry, or complain about the shape.
+    /// Scope failures stay 403s from the caller; a malformed filter is a
+    /// 400 — it names no project either way.
+    fn label_filter(&self) -> Result<Option<(String, String)>, ApiError> {
+        let Some(raw) = self.label.as_deref().filter(|label| !label.is_empty()) else {
+            return Ok(None);
+        };
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(ApiError::bad("label filter must be key=value"));
+        };
+        if key.is_empty() || value.is_empty() || value.len() > 256 {
+            return Err(ApiError::bad("label filter must be key=value"));
+        }
+        project_labels::validate_label_key(key)
+            .map_err(|detail| ApiError::bad(format!("invalid label filter: {detail}")))?;
+        Ok(Some((key.to_string(), value.to_string())))
+    }
 }
 
 /// v2 route table for this module. The parent merges it into the combined
@@ -275,8 +308,18 @@ impl PageRequest {
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/v2/projects", get(list_projects_handler))
-        .route("/v2/projects/{project_id}", get(get_project_handler))
+        .route(
+            "/v2/projects",
+            get(list_projects_handler).post(create_project_handler),
+        )
+        .route(
+            "/v2/projects/{project_id}",
+            get(get_project_handler).delete(delete_project_handler),
+        )
+        .route(
+            "/v2/projects/{project_id}/labels",
+            patch(patch_project_labels_handler),
+        )
         .route(
             "/v2/projects/{project_id}/deployments/{deployment_id}",
             get(deployment_status_handler),
@@ -308,6 +351,9 @@ pub fn router() -> Router<AppState> {
     paths(
         list_projects_handler,
         get_project_handler,
+        create_project_handler,
+        patch_project_labels_handler,
+        delete_project_handler,
         deployment_status_handler,
         deployment_log_handler,
         trigger_deployment_handler,
@@ -317,6 +363,9 @@ pub fn router() -> Router<AppState> {
     components(schemas(
         Project,
         ProjectPage,
+        CreateProjectBody,
+        PatchLabelsBody,
+        ProjectLabels,
         DeploymentLog,
         TargetAttempt,
         TriggerDeploymentBody,
@@ -328,26 +377,56 @@ pub(super) struct ProjectApi;
 
 /// MCP/HTTP shared read: the projects this grant may see, keyset-paginated.
 /// An instance grant pages the whole table; a project grant narrows to its
-/// single row; a target grant sees an empty list.
+/// single row; a target grant sees an empty list. With `?label=k=v`, an
+/// instance grant narrows to the projects carrying the entry, and a project
+/// grant keeps its row only when it carries the entry.
+///
+/// Reads need `project:read` — or the service plane's `instance:projects`,
+/// which sees every project the way an instance `project:read` does.
 pub async fn list_projects(
     state: &AppState,
     access: &Access,
     page: PageRequest,
 ) -> Result<ProjectPage, ApiError> {
     let limit = page.effective_limit();
+    let filter = page.label_filter()?;
     match &access.resource {
         Resource::Instance => {
             require_instance_read(access)?;
-            keyset_page(&state.pool, page.effective_cursor(), limit).await
+            match filter {
+                // `keyset_page` attaches labels itself, so the DTO query
+                // stays column-exact.
+                None => keyset_page(&state.pool, page.effective_cursor(), limit).await,
+                Some((key, value)) => {
+                    filtered_page(&state.pool, &key, &value, page.effective_cursor(), limit).await
+                }
+            }
         }
         Resource::Project { project_id } => {
             require_project_read(access, project_id)?;
             match project_lookup(&state.pool, project_id).await {
-                Ok(row) => Ok(paginate(
-                    vec![project_from_row(&row)],
-                    page.effective_cursor(),
-                    limit,
-                )),
+                Ok(row) => {
+                    let labels = project_labels::list_labels(&state.pool, &row.id)
+                        .await
+                        .map_err(internal)?;
+                    let visible = match &filter {
+                        None => true,
+                        Some((key, value)) => {
+                            labels.get(key).map(String::as_str) == Some(value.as_str())
+                        }
+                    };
+                    if !visible {
+                        return Ok(ProjectPage {
+                            projects: Vec::new(),
+                            next_cursor: None,
+                        });
+                    }
+                    Ok(paginate(
+                        vec![project_from_row(&row, labels)],
+                        page.effective_cursor(),
+                        limit,
+                    ))
+                }
                 Err(ApiError::NotFound(_)) => Ok(ProjectPage {
                     projects: Vec::new(),
                     next_cursor: None,
@@ -367,7 +446,361 @@ pub async fn list_projects(
 pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<Project, ApiError> {
     let id = id.trim();
     require_project_read(access, id)?;
-    Ok(project_from_row(&project_lookup(&state.pool, id).await?))
+    let row = project_lookup(&state.pool, id).await?;
+    let labels = project_labels::list_labels(&state.pool, &row.id)
+        .await
+        .map_err(internal)?;
+    Ok(project_from_row(&row, labels))
+}
+
+/// Service-plane project lifecycle (stack spec §§4.3, 4.9): create, label,
+/// and delete projects through `instance:projects`. Scope is verified
+/// before any existence lookup, so a grant that cannot manage projects gets
+/// 403 whether or not the row exists. Mutations audit under
+/// `project.create` / `project.labels` / `project.delete` (label values
+/// never reach the audit trail — only the action and outcome do).
+
+/// `POST /v2/projects` body: slug, display name, labels, and the key that
+/// makes a retry safe.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectBody {
+    /// DNS-safe handle; globally unique like every slug.
+    pub slug: String,
+    /// Display name.
+    pub name: String,
+    /// External-owner entries (`outer.owner`, …), validated like every
+    /// label write.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Idempotency key (required): retrying with the same key returns the
+    /// project the first request created instead of a second project.
+    pub idempotency_key: String,
+}
+
+/// `PATCH /v2/projects/{id}/labels` body: `set` upserts entries, `unset`
+/// deletes them. The 16-entry cap applies to the merged result.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchLabelsBody {
+    /// Entries to add or overwrite.
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    /// Keys to remove. Unknown keys are ignored.
+    #[serde(default)]
+    pub unset: Vec<String>,
+}
+
+/// `PATCH …/labels` answer: the project's full label map after the patch.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectLabels {
+    /// The project's labels after the patch.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Max idempotency-key length, in bytes.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+/// Audit one service-plane step. Best-effort like every audit write: a
+/// failed append warns, never fails the call.
+async fn audit_service_step(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    action: &str,
+    project_id: Option<&str>,
+    outcome: &str,
+) {
+    if let Err(e) = crate::authority::write_audit(
+        pool,
+        &crate::authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: action.to_string(),
+            project_id: project_id.map(str::to_string),
+            target_id: None,
+            sha: None,
+            scopes: access.scopes.clone(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(action, error = %format!("{e:#}"), "audit append failed");
+    }
+}
+
+/// Scope gate for the service-plane mutations: `instance:projects` only.
+/// A project-scoped grant never manages projects, not even its own — the
+/// service plane is a separate privilege from project membership. Returns
+/// the trimmed project id the mutation acts on.
+fn require_service_manage(access: &Access, project: &str) -> Result<String, ApiError> {
+    let project = project.trim();
+    if access.allows(Scope::InstanceProjects, Some(project), None) {
+        Ok(project.to_string())
+    } else {
+        Err(ApiError::forbidden(
+            "managing projects requires the instance:projects scope",
+        ))
+    }
+}
+
+/// Load the project a create receipt names, or `None` when the receipt is
+/// missing or names a deleted project (a stale receipt is removed, so the
+/// key becomes usable again).
+async fn receipt_project(
+    pool: &sqlx::SqlitePool,
+    idem_key: &str,
+) -> Result<Option<Project>, ApiError> {
+    let project_id: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM project_create_idempotency WHERE idem_key = ?")
+            .bind(idem_key)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    match project_lookup(pool, &project_id).await {
+        Ok(row) => {
+            let labels = project_labels::list_labels(pool, &row.id)
+                .await
+                .map_err(internal)?;
+            Ok(Some(project_from_row(&row, labels)))
+        }
+        Err(ApiError::NotFound(_)) => {
+            sqlx::query("DELETE FROM project_create_idempotency WHERE idem_key = ?")
+                .bind(idem_key)
+                .execute(pool)
+                .await
+                .map_err(internal)?;
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// MCP/HTTP shared mutation: create a project with slug, name, and labels.
+/// Returns the project and whether this call created it (a repeated
+/// idempotency key returns the first call's project, uncreated).
+pub async fn create_project(
+    state: &AppState,
+    access: &Access,
+    body: CreateProjectBody,
+) -> Result<(Project, bool), ApiError> {
+    if !access.allows(Scope::InstanceProjects, None, None) {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::forbidden(
+            "managing projects requires the instance:projects scope",
+        ));
+    }
+    let slug = body.slug.trim().to_lowercase();
+    let name = body.name.trim().to_string();
+    let idem_key = body.idempotency_key.trim().to_string();
+    if slug.is_empty() || name.is_empty() {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::bad("slug and name are required"));
+    }
+    if idem_key.is_empty() || idem_key.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::bad(
+            "idempotencyKey is required (at most 128 bytes)",
+        ));
+    }
+    if let Err(detail) = project_labels::validate_labels(&body.labels) {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::bad(format!("invalid labels: {detail}")));
+    }
+    // A retry returns the first call's project before touching anything.
+    if let Some(project) = receipt_project(&state.pool, &idem_key).await? {
+        audit_service_step(
+            &state.pool,
+            access,
+            "project.create",
+            Some(&project.id),
+            "ok",
+        )
+        .await;
+        return Ok((project, false));
+    }
+    let app = match crate::service::apps::create(state, &name, &slug, None, None).await {
+        Ok(app) => app,
+        Err(ApiError::Conflict(_)) => {
+            // A concurrent create with the same key may have won while this
+            // call created nothing: converge to the winner instead of a
+            // bare conflict.
+            if let Some(project) = receipt_project(&state.pool, &idem_key).await? {
+                audit_service_step(
+                    &state.pool,
+                    access,
+                    "project.create",
+                    Some(&project.id),
+                    "ok",
+                )
+                .await;
+                return Ok((project, false));
+            }
+            audit_service_step(&state.pool, access, "project.create", None, "failed").await;
+            return Err(ApiError::conflict("slug already taken"));
+        }
+        Err(e) => {
+            audit_service_step(&state.pool, access, "project.create", None, "failed").await;
+            return Err(e);
+        }
+    };
+    if let Err(e) = project_labels::replace_labels(&state.pool, &app.id, &body.labels).await {
+        tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "create labels failed; removing the just-created project");
+        let _ = crate::service::apps::delete(state, &app.id).await;
+        audit_service_step(
+            &state.pool,
+            access,
+            "project.create",
+            Some(&app.id),
+            "failed",
+        )
+        .await;
+        return Err(ApiError::internal(
+            "project created but its labels failed; retry the create",
+        ));
+    }
+    // Record the receipt last: a crash before it leaves a live project with
+    // no receipt (the retry then reports the taken slug). A concurrent
+    // winner converges below.
+    let recorded = sqlx::query(
+        "INSERT INTO project_create_idempotency (idem_key, project_id, created_at) \
+         VALUES (?, ?, ?)",
+    )
+    .bind(&idem_key)
+    .bind(&app.id)
+    .bind(crate::models::now_iso())
+    .execute(&state.pool)
+    .await;
+    if recorded.is_err() {
+        if let Some(project) = receipt_project(&state.pool, &idem_key).await? {
+            let _ = crate::service::apps::delete(state, &app.id).await;
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.create",
+                Some(&project.id),
+                "ok",
+            )
+            .await;
+            return Ok((project, false));
+        }
+    }
+    let row = project_lookup(&state.pool, &app.id).await?;
+    let labels = project_labels::list_labels(&state.pool, &app.id)
+        .await
+        .map_err(internal)?;
+    let project = project_from_row(&row, labels);
+    audit_service_step(
+        &state.pool,
+        access,
+        "project.create",
+        Some(&project.id),
+        "ok",
+    )
+    .await;
+    Ok((project, true))
+}
+
+/// MCP/HTTP shared mutation: merge a label patch onto a project.
+pub async fn patch_project_labels(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: PatchLabelsBody,
+) -> Result<ProjectLabels, ApiError> {
+    // Scope first: a grant that cannot manage projects learns nothing
+    // about whether the row exists.
+    let project = require_service_manage(access, project)?;
+    let row = project_lookup(&state.pool, &project).await?;
+    for (key, value) in &body.set {
+        if let Err(detail) = project_labels::validate_label_key(key)
+            .and_then(|()| project_labels::validate_label_value(value))
+        {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.labels",
+                Some(&row.id),
+                "denied",
+            )
+            .await;
+            return Err(ApiError::bad(format!("invalid labels: {detail}")));
+        }
+    }
+    for key in &body.unset {
+        if let Err(detail) = project_labels::validate_label_key(key) {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.labels",
+                Some(&row.id),
+                "denied",
+            )
+            .await;
+            return Err(ApiError::bad(format!("invalid labels: {detail}")));
+        }
+    }
+    let merged = project_labels::merge_labels(&state.pool, &row.id, &body.set, &body.unset)
+        .await
+        .map_err(internal)?;
+    if let Err(detail) = project_labels::validate_labels(&merged) {
+        audit_service_step(
+            &state.pool,
+            access,
+            "project.labels",
+            Some(&row.id),
+            "denied",
+        )
+        .await;
+        return Err(ApiError::bad(format!("invalid labels: {detail}")));
+    }
+    audit_service_step(&state.pool, access, "project.labels", Some(&row.id), "ok").await;
+    Ok(ProjectLabels { labels: merged })
+}
+
+/// MCP/HTTP shared mutation: delete a project through the same path as the
+/// app delete — fleets stop, the row goes with its purge tombstone and
+/// revoking scoped keys, and the background wipe clears local dirs plus the
+/// `git/`, `fleets/`, and `envs/` S3 prefixes, telemetry, and edge routes
+/// (see `service::apps::delete` and `host::purge::purge_slug`).
+pub async fn delete_project(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+) -> Result<crate::service::apps::Deletion, ApiError> {
+    let project = require_service_manage(access, project)?;
+    match crate::service::apps::delete(state, &project).await {
+        Ok(deletion) => {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.delete",
+                Some(&project),
+                match deletion {
+                    crate::service::apps::Deletion::Done => "ok",
+                    crate::service::apps::Deletion::InProgress => "accepted",
+                },
+            )
+            .await;
+            Ok(deletion)
+        }
+        Err(e @ ApiError::Conflict(_)) | Err(e @ ApiError::NotFound(_)) => Err(e),
+        Err(e) => {
+            audit_service_step(
+                &state.pool,
+                access,
+                "project.delete",
+                Some(&project),
+                "failed",
+            )
+            .await;
+            Err(e)
+        }
+    }
 }
 
 /// MCP/HTTP shared read: one deployment's persisted status. An attempt id
@@ -1008,7 +1441,15 @@ async fn keyset_page(
         .await
         .map_err(internal)?;
     let has_more = rows.len() > limit;
-    let page: Vec<Project> = rows.iter().take(limit).map(project_from_row).collect();
+    let ids: Vec<String> = rows.iter().take(limit).map(|row| row.id.clone()).collect();
+    let labels = project_labels::list_labels_for(pool, &ids)
+        .await
+        .map_err(internal)?;
+    let page: Vec<Project> = rows
+        .iter()
+        .take(limit)
+        .map(|row| project_from_row(row, labels.get(&row.id).cloned().unwrap_or_default()))
+        .collect();
     let next_cursor = has_more
         .then(|| page.last().map(|project| project.slug.clone()))
         .flatten();
@@ -1016,6 +1457,41 @@ async fn keyset_page(
         projects: page,
         next_cursor,
     })
+}
+
+/// One page of the projects carrying `key = value`, in slug order. Label
+/// cardinality is small (at most 16 entries per project), so the match set
+/// loads whole and pages in memory; the cursor keeps its keyset meaning.
+async fn filtered_page(
+    pool: &sqlx::SqlitePool,
+    key: &str,
+    value: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<ProjectPage, ApiError> {
+    let mut ids = project_labels::projects_with_label(pool, key, value)
+        .await
+        .map_err(internal)?;
+    ids.sort();
+    ids.dedup();
+    let mut projects = Vec::with_capacity(ids.len());
+    for id in ids {
+        // A label row whose app row is gone (a cascade still in flight)
+        // reads as absent, never as a row from another project.
+        let sql = format!("SELECT {PROJECT_COLS} FROM app WHERE id = ? LIMIT 1");
+        let row: Option<ProjectRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(&id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+        if let Some(row) = row {
+            let labels = project_labels::list_labels(pool, &row.id)
+                .await
+                .map_err(internal)?;
+            projects.push(project_from_row(&row, labels));
+        }
+    }
+    Ok(paginate(projects, cursor, limit))
 }
 
 /// Load one project row (DTO columns only) or answer 404. Trims the id, so
@@ -1033,7 +1509,12 @@ async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<ProjectRow,
 }
 
 fn require_instance_read(access: &Access) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectRead, None, None) {
+    // The service plane's `instance:projects` sees every project the way an
+    // instance `project:read` does (create/delete/labels imply listing what
+    // those operations act on).
+    if access.allows(Scope::ProjectRead, None, None)
+        || access.allows(Scope::InstanceProjects, None, None)
+    {
         Ok(())
     } else {
         Err(ApiError::forbidden("project not visible to this grant"))
@@ -1041,7 +1522,12 @@ fn require_instance_read(access: &Access) -> Result<(), ApiError> {
 }
 
 fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
-    if access.allows(Scope::ProjectRead, Some(project_id), None) {
+    // `instance:projects` on an instance grant passes for any project id
+    // (the `Resource::Instance` arm); on a project grant it stays inside
+    // its own project, like `project:read`.
+    if access.allows(Scope::ProjectRead, Some(project_id), None)
+        || access.allows(Scope::InstanceProjects, Some(project_id), None)
+    {
         Ok(())
     } else {
         Err(ApiError::forbidden("project not visible to this grant"))
@@ -1073,7 +1559,7 @@ fn paginate(mut projects: Vec<Project>, cursor: Option<&str>, limit: usize) -> P
     }
 }
 
-fn project_from_row(row: &ProjectRow) -> Project {
+fn project_from_row(row: &ProjectRow, labels: BTreeMap<String, String>) -> Project {
     // A stopped app serves nothing: its last SHA is history, not the
     // current route. Gate on both the operator intent and the observed
     // status, so a stop racing a deploy cannot leak a stale SHA as serving.
@@ -1092,6 +1578,7 @@ fn project_from_row(row: &ProjectRow) -> Project {
         },
         created_at: row.created_at.clone(),
         updated_at: row.updated_at.clone(),
+        labels,
     }
 }
 
@@ -1130,6 +1617,73 @@ async fn get_project_handler(
     Path(project_id): Path<String>,
 ) -> Result<Json<Project>, ApiError> {
     get_project(&state, &access, &project_id).await.map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects",
+    request_body = CreateProjectBody,
+    responses(
+        (status = 201, description = "The created project", body = Project),
+        (status = 200, description = "The project the idempotency key already created", body = Project)
+    ),
+    security(("grant" = []))
+)]
+async fn create_project_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Json(body): Json<CreateProjectBody>,
+) -> Result<Response, ApiError> {
+    let (project, created) = create_project(&state, &access, body).await?;
+    if created {
+        Ok((StatusCode::CREATED, Json(project)).into_response())
+    } else {
+        Ok(Json(project).into_response())
+    }
+}
+
+#[utoipa::path(
+    patch,
+    path = "/v2/projects/{project_id}/labels",
+    params(("project_id" = String, Path, description = "Project id")),
+    request_body = PatchLabelsBody,
+    responses((status = 200, description = "The project's labels after the patch", body = ProjectLabels)),
+    security(("grant" = []))
+)]
+async fn patch_project_labels_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<PatchLabelsBody>,
+) -> Result<Json<ProjectLabels>, ApiError> {
+    patch_project_labels(&state, &access, &project_id, body)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/v2/projects/{project_id}",
+    params(("project_id" = String, Path, description = "Project id")),
+    responses(
+        (status = 204, description = "The project is deleted and purged"),
+        (status = 202, description = "Delete accepted; the purge still runs in the background")
+    ),
+    security(("grant" = []))
+)]
+async fn delete_project_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+) -> Result<Response, ApiError> {
+    match delete_project(&state, &access, &project_id).await? {
+        crate::service::apps::Deletion::Done => Ok(StatusCode::NO_CONTENT.into_response()),
+        crate::service::apps::Deletion::InProgress => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "deleting": true })),
+        )
+            .into_response()),
+    }
 }
 
 #[utoipa::path(
@@ -1291,18 +1845,21 @@ mod tests {
         let defaulted = PageRequest {
             cursor: None,
             limit: None,
+            label: None,
         };
         assert_eq!(defaulted.effective_limit(), 50);
         assert_eq!(defaulted.effective_cursor(), None);
         let clamped = PageRequest {
             cursor: Some(String::new()),
             limit: Some(500),
+            label: None,
         };
         assert_eq!(clamped.effective_limit(), 100);
         assert_eq!(clamped.effective_cursor(), None);
         let floored = PageRequest {
             cursor: Some("b".into()),
             limit: Some(0),
+            label: None,
         };
         assert_eq!(floored.effective_limit(), 1);
         assert_eq!(floored.effective_cursor(), Some("b"));
@@ -1321,6 +1878,7 @@ mod tests {
                 serving_sha: None,
                 created_at: String::new(),
                 updated_at: String::new(),
+                labels: BTreeMap::new(),
             })
             .collect::<Vec<_>>();
         // Unordered input still pages in (slug, id) order, one per page.
@@ -1373,6 +1931,7 @@ mod tests {
             PageRequest {
                 cursor: None,
                 limit: Some(1),
+                label: None,
             },
         )
         .await
@@ -1385,6 +1944,7 @@ mod tests {
             PageRequest {
                 cursor: Some(cursor),
                 limit: Some(1),
+                label: None,
             },
         )
         .await
@@ -1397,6 +1957,7 @@ mod tests {
             PageRequest {
                 cursor: Some(cursor),
                 limit: Some(10),
+                label: None,
             },
         )
         .await
@@ -1432,6 +1993,7 @@ mod tests {
             PageRequest {
                 cursor: Some("one".into()),
                 limit: None,
+                label: None,
             },
         )
         .await
@@ -1536,7 +2098,8 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let value = serde_json::to_value(project_from_row(&row)).expect("serializes");
+        let value =
+            serde_json::to_value(project_from_row(&row, BTreeMap::new())).expect("serializes");
         for present in [
             "id",
             "slug",
@@ -1575,7 +2138,8 @@ mod tests {
             desired_state: DesiredState::Stopped.as_str().into(),
             ..row
         };
-        let parked_value = serde_json::to_value(project_from_row(&parked)).expect("serializes");
+        let parked_value =
+            serde_json::to_value(project_from_row(&parked, BTreeMap::new())).expect("serializes");
         assert!(parked_value.get("servingSha").is_none());
         let attempt_value = serde_json::to_value(attempt_from_row(
             "p",

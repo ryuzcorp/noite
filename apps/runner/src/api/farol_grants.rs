@@ -1,0 +1,505 @@
+//! `POST /v2/grants`: the service plane's short-lived project grants
+//! (stack spec §4.3).
+//!
+//! A caller holding `instance:grants` (or `instance:admin`) on an instance
+//! grant mints a project-scoped bearer for **its own principal**: TTL at
+//! most 15 minutes (default 15), scopes a subset of the mintable project
+//! scopes the caller itself could use on that project, never
+//! `project:sandbox`, with a required human-meaningful label (for example
+//! `mcp:commit`). The bearer is shown once, at mint; the mint is audited,
+//! and every later use is audited by the mutation paths themselves.
+//!
+//! Scope is verified before the project lookup, so a caller that cannot
+//! mint learns nothing about whether the project exists.
+
+use axum::{extract::State, routing::post, Extension, Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::api_error::ApiError;
+use crate::authority::{self, Access, NewGrant, Resource, Scope};
+use crate::AppState;
+
+/// Hard ceiling: 15 minutes (stack spec §4.3).
+pub const MAX_GRANT_TTL_SECS: i64 = 900;
+/// TTL when the caller names none.
+pub const DEFAULT_GRANT_TTL_SECS: i64 = 900;
+/// Max mint label length, in bytes.
+pub const MAX_GRANT_LABEL_LEN: usize = 64;
+
+/// `POST /v2/grants` body.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MintGrantBody {
+    /// Project the minted grant is scoped to.
+    pub project_id: String,
+    /// Project scopes for the minted grant: a subset of
+    /// [`Scope::MINTABLE_PROJECT_SCOPES`] the caller could use there.
+    /// `project:sandbox` is never mintable.
+    pub scopes: Vec<String>,
+    /// Lifetime in seconds (default 900, capped at 900 and at the caller's
+    /// remaining lifetime).
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
+    /// Human-meaningful label for the audit trail (required, ≤ 64 bytes).
+    pub label: String,
+}
+
+/// `POST /v2/grants` answer. The bearer travels here exactly once.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MintedGrant {
+    /// Grant row id (for revocation and audit joins).
+    pub grant_id: String,
+    /// The bearer. Only its SHA-256 digest is ever stored.
+    pub bearer: String,
+    /// When the minted grant stops authenticating (ISO-8601 UTC).
+    pub expires_at: String,
+}
+
+/// v2 route table for this module. The parent merges it into the combined
+/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// middleware places [`Access`] in `Extension` before these run.
+pub fn router() -> Router<AppState> {
+    Router::new().route("/v2/grants", post(mint_grant_handler))
+}
+
+/// OpenAPI surface of this module: REST paths plus the schemas they serve.
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(mint_grant_handler),
+    components(schemas(MintGrantBody, MintedGrant))
+)]
+pub(super) struct GrantsApi;
+
+async fn audit_mint(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project_id: Option<&str>,
+    scopes: &[Scope],
+    outcome: &str,
+) {
+    if let Err(e) = authority::write_audit(
+        pool,
+        &authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "grant.mint".to_string(),
+            project_id: project_id.map(str::to_string),
+            target_id: None,
+            sha: None,
+            scopes: scopes.to_vec(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "audit append failed");
+    }
+}
+
+/// Whether the caller may mint `scope` on `project`: exactly what the
+/// caller could do there itself, plus — for a holder of the instance
+/// minting privilege — every mintable project scope (the minting privilege
+/// is the delegation; the minted scopes stay inside
+/// [`Scope::MINTABLE_PROJECT_SCOPES`] regardless).
+fn grantable(access: &Access, scope: Scope, project: &str) -> bool {
+    if access.allows(scope, Some(project), None) {
+        return true;
+    }
+    let minter = access.allows(Scope::InstanceGrants, None, None)
+        || access.allows(Scope::InstanceAdmin, None, None);
+    minter && Scope::MINTABLE_PROJECT_SCOPES.contains(&scope)
+}
+
+/// MCP/HTTP shared mutation: mint a short-lived project grant for the
+/// caller's own principal.
+pub async fn mint_grant(
+    state: &AppState,
+    access: &Access,
+    body: MintGrantBody,
+) -> Result<MintedGrant, ApiError> {
+    if !access.allows(Scope::InstanceGrants, None, None) {
+        audit_mint(&state.pool, access, None, &[], "denied").await;
+        return Err(ApiError::forbidden(
+            "minting grants requires the instance:grants scope",
+        ));
+    }
+    let project = body.project_id.trim().to_string();
+    if project.is_empty() {
+        audit_mint(&state.pool, access, None, &[], "denied").await;
+        return Err(ApiError::bad("projectId is required"));
+    }
+    let label = body.label.trim().to_string();
+    if label.is_empty() || label.len() > MAX_GRANT_LABEL_LEN {
+        audit_mint(&state.pool, access, Some(&project), &[], "denied").await;
+        return Err(ApiError::bad("label is required (at most 64 bytes)"));
+    }
+    if body.scopes.is_empty() {
+        audit_mint(&state.pool, access, Some(&project), &[], "denied").await;
+        return Err(ApiError::bad("at least one scope is required"));
+    }
+    let mut scopes = Vec::with_capacity(body.scopes.len());
+    for raw in &body.scopes {
+        match Scope::parse(raw.trim()) {
+            Some(scope) if Scope::MINTABLE_PROJECT_SCOPES.contains(&scope) => scopes.push(scope),
+            _ => {
+                audit_mint(&state.pool, access, Some(&project), &[], "denied").await;
+                return Err(ApiError::bad(format!(
+                    "scope `{raw}` is not mintable (one of: {})",
+                    Scope::MINTABLE_PROJECT_SCOPES
+                        .iter()
+                        .map(|scope| scope.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
+    }
+    // The project must exist: a grant for a missing project authorizes
+    // nothing, and minting one would only be a typo made durable.
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app WHERE id = ?)")
+        .bind(&project)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "grant mint: project lookup failed");
+            ApiError::internal("internal error")
+        })?;
+    if !exists {
+        audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
+        return Err(ApiError::not_found("project not found"));
+    }
+    for scope in &scopes {
+        if !grantable(access, *scope, &project) {
+            audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
+            return Err(ApiError::forbidden(
+                "grant mint is limited to scopes the caller holds on the project",
+            ));
+        }
+    }
+    let ttl = match body.ttl_secs {
+        None => DEFAULT_GRANT_TTL_SECS,
+        Some(ttl) if ttl > 0 => ttl.min(MAX_GRANT_TTL_SECS),
+        _ => {
+            audit_mint(&state.pool, access, Some(&project), &scopes, "denied").await;
+            return Err(ApiError::bad("ttlSecs must be positive"));
+        }
+    };
+    // Never outlive the caller's own grant: a minted bearer that survives
+    // its minter's revocation window would escape containment.
+    let ttl = match access
+        .expires_at
+        .as_deref()
+        .and_then(crate::models::parse_time)
+    {
+        Some(caller_expires) => {
+            let remaining = (caller_expires - chrono::Utc::now()).num_seconds();
+            ttl.min(remaining.max(0))
+        }
+        None => ttl,
+    };
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut tx = authority::begin_immediate(&state.pool).await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "grant mint: transaction failed");
+        ApiError::internal("internal error")
+    })?;
+    let minted = async {
+        let (meta, bearer) = authority::grants::create_grant(
+            &mut *tx,
+            &NewGrant {
+                principal_id: access.principal_id.clone(),
+                label: label.clone(),
+                scopes: scopes.clone(),
+                resource: Resource::Project {
+                    project_id: project.clone(),
+                },
+                expires_at: Some(expires_at.clone()),
+            },
+        )
+        .await?;
+        authority::write_audit(
+            &mut *tx,
+            &authority::AuditEntry {
+                actor_id: access.principal_id.clone(),
+                grant_id: meta.id.clone(),
+                action: "grant.mint".to_string(),
+                project_id: Some(project.clone()),
+                target_id: None,
+                sha: None,
+                scopes: scopes.clone(),
+                outcome: "ok".to_string(),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        anyhow::Result::<_>::Ok((meta, bearer))
+    }
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "grant mint failed");
+        ApiError::internal("internal error")
+    })?;
+    Ok(MintedGrant {
+        grant_id: minted.0.id,
+        bearer: minted.1,
+        expires_at,
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/grants",
+    request_body = MintGrantBody,
+    responses(
+        (status = 201, description = "The minted grant (bearer shown once)", body = MintedGrant),
+    ),
+    security(("grant" = []))
+)]
+async fn mint_grant_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Json(body): Json<MintGrantBody>,
+) -> Result<(axum::http::StatusCode, Json<MintedGrant>), ApiError> {
+    mint_grant(&state, &access, body)
+        .await
+        .map(|minted| (axum::http::StatusCode::CREATED, Json(minted)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+    use crate::authority::grants::{self, NewGrant};
+    use crate::models::new_id;
+
+    async fn grant_access(
+        pool: &sqlx::SqlitePool,
+        principal_kind: &str,
+        scopes: &[Scope],
+        resource: Resource,
+        expires_at: Option<String>,
+    ) -> Access {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, principal_kind, "test")
+            .await
+            .expect("seed principal");
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: scopes.to_vec(),
+                resource,
+                expires_at,
+            },
+        )
+        .await
+        .expect("mint grant");
+        authority::authenticate(pool, &bearer)
+            .await
+            .expect("authenticate")
+            .expect("grant authenticates")
+    }
+
+    fn instance(scopes: &[Scope]) -> (Vec<Scope>, Resource) {
+        (scopes.to_vec(), Resource::Instance)
+    }
+
+    #[tokio::test]
+    async fn mint_needs_the_minting_scope() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-gate").await;
+        // A project reader cannot mint, even for its own project.
+        let reader = grant_access(
+            &harness.state.pool,
+            "operator",
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+            None,
+        )
+        .await;
+        let denied = mint_grant(
+            &harness.state,
+            &reader,
+            MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn service_mints_a_capped_project_grant() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-ok").await;
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let service = grant_access(&harness.state.pool, "service", &scopes, resource, None).await;
+        let minted = mint_grant(
+            &harness.state,
+            &service,
+            MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:deploy".to_string(), "project:read".to_string()],
+                ttl_secs: Some(3600),
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await
+        .expect("mint");
+        // TTL caps at 15 minutes, and the bearer authenticates for the
+        // project only.
+        let minted_access = authority::authenticate(&harness.state.pool, &minted.bearer)
+            .await
+            .expect("db")
+            .expect("minted grant authenticates");
+        assert_eq!(minted_access.principal_id, service.principal_id);
+        assert!(minted_access.allows(Scope::ProjectDeploy, Some(&app.id), None));
+        assert!(!minted_access.allows(Scope::ProjectDeploy, Some("other"), None));
+        assert!(!minted_access.allows(Scope::ProjectSandbox, Some(&app.id), None));
+        let expires = crate::models::parse_time(&minted.expires_at).expect("expires_at parses");
+        let skew = (expires - chrono::Utc::now()).num_seconds();
+        assert!(skew > 800 && skew <= 900, "ttl capped at 900s, got {skew}");
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mint_refuses_sandbox_unknown_and_wide_scopes() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-no").await;
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let service = grant_access(&harness.state.pool, "service", &scopes, resource, None).await;
+        for bad in [
+            vec!["project:sandbox".to_string()],
+            vec!["instance:admin".to_string()],
+            vec!["project:teleport".to_string()],
+        ] {
+            let denied = mint_grant(
+                &harness.state,
+                &service,
+                MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: bad,
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await;
+            assert!(matches!(denied, Err(ApiError::BadRequest(_))));
+        }
+        // Missing label and missing project are refused, not defaulted.
+        for body in [
+            MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: String::new(),
+            },
+            MintGrantBody {
+                project_id: "   ".to_string(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        ] {
+            assert!(matches!(
+                mint_grant(&harness.state, &service, body).await,
+                Err(ApiError::BadRequest(_))
+            ));
+        }
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mint_never_outlives_the_caller() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-cap").await;
+        let caller_expires = (chrono::Utc::now() + chrono::Duration::seconds(60))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let short = grant_access(
+            &harness.state.pool,
+            "service",
+            &scopes,
+            resource,
+            Some(caller_expires),
+        )
+        .await;
+        let minted = mint_grant(
+            &harness.state,
+            &short,
+            MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await
+        .expect("mint");
+        let expires = crate::models::parse_time(&minted.expires_at).expect("parses");
+        assert!(
+            (expires - chrono::Utc::now()).num_seconds() <= 60,
+            "minted grant capped by the caller's remaining lifetime"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mint_is_audited_and_project_contained() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-audit").await;
+        let other = harness.seed_app("mint-other").await;
+        let (scopes, resource) = instance(Scope::SERVICE_INSTANCE_SCOPES);
+        let service = grant_access(&harness.state.pool, "service", &scopes, resource, None).await;
+        // Unknown project: 404, audited as denied.
+        let missing = mint_grant(
+            &harness.state,
+            &service,
+            MintGrantBody {
+                project_id: "no-such-project".to_string(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await;
+        assert!(matches!(missing, Err(ApiError::NotFound(_))));
+        let minted = mint_grant(
+            &harness.state,
+            &service,
+            MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await
+        .expect("mint");
+        // The minted grant reaches its own project and no other.
+        let minted_access = authority::authenticate(&harness.state.pool, &minted.bearer)
+            .await
+            .expect("db")
+            .expect("authenticates");
+        assert!(minted_access.allows(Scope::ProjectRead, Some(&app.id), None));
+        assert!(!minted_access.allows(Scope::ProjectRead, Some(&other.id), None));
+        // Both the refusal and the mint left audit rows.
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'grant.mint' AND actor_id = ?",
+        )
+        .bind(&service.principal_id)
+        .fetch_one(&harness.state.pool)
+        .await
+        .expect("audit rows");
+        assert!(rows >= 2, "mint and denial audited, got {rows}");
+        harness.finish().await;
+    }
+}

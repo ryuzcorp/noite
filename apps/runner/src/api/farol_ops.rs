@@ -1318,6 +1318,9 @@ async fn get_settings_inner(
 ) -> Result<ProjectSettings, ApiError> {
     let can_manage = can_manage_domains(access, project);
     let app = service::apps::get(state, project).await.map_err(scrub)?;
+    let labels = crate::db::labels::list_labels(&state.pool, &app.id)
+        .await
+        .map_err(|e| scrub(ApiError::internal(format!("labels read failed: {e}"))))?;
     let domains = service::domains::list(state, project, Some("view"))
         .await
         .map_err(scrub)?;
@@ -1332,6 +1335,7 @@ async fn get_settings_inner(
             serving_sha: app.last_deploy_sha,
             created_at: app.created_at,
             updated_at: app.updated_at,
+            labels,
         },
         domains: domains
             .iter()

@@ -1,0 +1,371 @@
+//! `GET /v2/audit`: the cursor-paged audit trail (stack spec §4.3).
+//!
+//! Rows are served exactly as stored — secret-free by construction (the
+//! writers record who, what, where, and a fixed-word outcome, never a
+//! bearer, key, datum, or caller message). Callers need `instance:audit`
+//! (or `instance:admin`). The read itself is audited (`audit.read`).
+
+use axum::{
+    extract::{Query, State},
+    routing::get,
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::api_error::ApiError;
+use crate::authority::{self, Access, Scope};
+use crate::AppState;
+
+/// Default page size for `GET /v2/audit`.
+const DEFAULT_LIMIT: u16 = 50;
+/// Hard cap: one page never carries more than this many entries.
+const MAX_LIMIT: u16 = 100;
+
+/// One stored audit row, exactly as the writers left it.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntryView {
+    /// Monotonic row id; the paging cursor.
+    pub id: i64,
+    /// When the row was written (ISO-8601 UTC).
+    pub ts: String,
+    /// Minting principal (empty for unauthenticated bootstrap rows).
+    pub actor_id: String,
+    /// Grant used (empty for admin-socket rows).
+    pub grant_id: String,
+    /// What happened (`grant.mint`, `project.create`, …).
+    pub action: String,
+    /// Project the mutation acted on, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Target the mutation acted on, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// Commit the mutation pinned, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    /// Scopes the grant carried.
+    pub scopes: Vec<String>,
+    /// Fixed-word outcome (`ok`, `denied`, `failed`, `accepted`).
+    pub outcome: String,
+}
+
+/// Keyset page of [`AuditEntryView`]: `next_cursor` carries the next page's
+/// `cursor`, and is `None` when this page is the last one.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditPage {
+    /// Entries in id order, at most the requested limit.
+    pub entries: Vec<AuditEntryView>,
+    /// Cursor for the next page, if more entries remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<i64>,
+}
+
+/// Query shape of `GET /v2/audit`.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditQuery {
+    /// Last id of the previous page; absent/empty starts from the first
+    /// entry. Must be a non-negative integer when present.
+    #[serde(default)]
+    #[param(required = false)]
+    pub cursor: Option<String>,
+    /// Max entries to return; defaults to 50, clamps to 1–100.
+    #[serde(default)]
+    #[param(required = false, minimum = 1, maximum = 100)]
+    pub limit: Option<u16>,
+    /// Narrow to one project. A value naming nothing reads as an empty
+    /// page, never an error.
+    #[serde(default)]
+    #[param(required = false)]
+    pub project: Option<String>,
+}
+
+/// v2 route table for this module. The parent merges it into the combined
+/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// middleware places [`Access`] in `Extension` before these run.
+pub fn router() -> Router<AppState> {
+    Router::new().route("/v2/audit", get(audit_handler))
+}
+
+/// OpenAPI surface of this module: REST paths plus the schemas they serve.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(audit_handler), components(schemas(AuditEntryView, AuditPage)))]
+pub(super) struct AuditApi;
+
+/// MCP/HTTP shared read: cursor-paged audit rows, optionally narrowed to
+/// one project. Scope first (403): a grant that cannot read the audit
+/// learns nothing about its contents.
+pub async fn read_audit(
+    state: &AppState,
+    access: &Access,
+    query: AuditQuery,
+) -> Result<AuditPage, ApiError> {
+    if !access.allows(Scope::InstanceAudit, None, None) {
+        audit_read(&state.pool, access, query.project.as_deref(), "denied").await;
+        return Err(ApiError::forbidden(
+            "reading the audit trail requires the instance:audit scope",
+        ));
+    }
+    let cursor: i64 = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => 0,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => return Err(ApiError::bad("cursor must be a non-negative integer")),
+        },
+    };
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as i64;
+    let project = query.project.as_deref().filter(|p| !p.is_empty());
+    let rows: Vec<StoredAudit> = if let Some(project) = project {
+        sqlx::query_as(
+            "SELECT id, ts, actor_id, grant_id, action, project_id, target_id, sha, scopes, outcome \
+             FROM audit_log WHERE id > ? AND project_id = ? ORDER BY id ASC LIMIT ?",
+        )
+        .bind(cursor)
+        .bind(project)
+        .bind(limit + 1)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, ts, actor_id, grant_id, action, project_id, target_id, sha, scopes, outcome \
+             FROM audit_log WHERE id > ? ORDER BY id ASC LIMIT ?",
+        )
+        .bind(cursor)
+        .bind(limit + 1)
+        .fetch_all(&state.pool)
+        .await
+    }
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "audit read failed");
+        ApiError::internal("internal error")
+    })?;
+    let has_more = rows.len() as i64 > limit;
+    let mut entries: Vec<AuditEntryView> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(AuditEntryView::from)
+        .collect();
+    // The read's own audit row lands after the page is cut, so a page never
+    // contains its own read and a cursor never skips it.
+    let next_cursor = has_more
+        .then(|| entries.last().map(|entry| entry.id))
+        .flatten();
+    audit_read(&state.pool, access, project, "ok").await;
+    // Re-sort defensively: the query already orders, this is the page
+    // invariant in one place.
+    entries.sort_by_key(|entry| entry.id);
+    Ok(AuditPage {
+        entries,
+        next_cursor,
+    })
+}
+
+async fn audit_read(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    project: Option<&str>,
+    outcome: &str,
+) {
+    if let Err(e) = authority::write_audit(
+        pool,
+        &authority::AuditEntry {
+            actor_id: access.principal_id.clone(),
+            grant_id: access.grant_id.clone(),
+            action: "audit.read".to_string(),
+            project_id: project.map(str::to_string),
+            target_id: None,
+            sha: None,
+            scopes: access.scopes.clone(),
+            outcome: outcome.to_string(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "audit append failed");
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct StoredAudit {
+    id: i64,
+    ts: String,
+    actor_id: String,
+    grant_id: String,
+    action: String,
+    project_id: Option<String>,
+    target_id: Option<String>,
+    sha: Option<String>,
+    scopes: String,
+    outcome: String,
+}
+
+impl From<StoredAudit> for AuditEntryView {
+    fn from(row: StoredAudit) -> Self {
+        let scopes: Vec<String> = serde_json::from_str(&row.scopes).unwrap_or_default();
+        AuditEntryView {
+            id: row.id,
+            ts: row.ts,
+            actor_id: row.actor_id,
+            grant_id: row.grant_id,
+            action: row.action,
+            project_id: row.project_id.filter(|s| !s.is_empty()),
+            target_id: row.target_id.filter(|s| !s.is_empty()),
+            sha: row.sha.filter(|s| !s.is_empty()),
+            scopes,
+            outcome: row.outcome,
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/audit",
+    params(AuditQuery),
+    responses((status = 200, description = "Audit rows, id-paged", body = AuditPage)),
+    security(("grant" = []))
+)]
+async fn audit_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    read_audit(&state, &access, query).await.map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::Harness;
+    use crate::authority::grants::{self, NewGrant};
+    use crate::authority::Resource;
+    use crate::models::new_id;
+
+    async fn grant_access(pool: &sqlx::SqlitePool, scopes: &[Scope], resource: Resource) -> Access {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "operator", "test")
+            .await
+            .expect("seed principal");
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: scopes.to_vec(),
+                resource,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        authority::authenticate(pool, &bearer)
+            .await
+            .expect("authenticate")
+            .expect("grant authenticates")
+    }
+
+    /// Seed audit rows through the real writers, the way production rows
+    /// land (secret-free by construction).
+    async fn seed_rows(pool: &sqlx::SqlitePool, actor: &str, grant: &str, n: i64) {
+        for i in 0..n {
+            authority::write_audit(
+                pool,
+                &authority::AuditEntry {
+                    actor_id: actor.to_string(),
+                    grant_id: grant.to_string(),
+                    action: "project.create".to_string(),
+                    project_id: Some(format!("proj-{i}")),
+                    target_id: None,
+                    sha: None,
+                    scopes: vec![Scope::InstanceProjects],
+                    outcome: "ok".to_string(),
+                },
+            )
+            .await
+            .expect("seed audit");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_read_needs_the_audit_scope() {
+        let harness = Harness::new().await;
+        let reader = grant_access(
+            &harness.state.pool,
+            &[Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let denied = read_audit(&harness.state, &reader, AuditQuery::default()).await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn audit_pages_by_cursor_and_filters_by_project() {
+        let harness = Harness::new().await;
+        let auditor = grant_access(
+            &harness.state.pool,
+            &[Scope::InstanceAudit],
+            Resource::Instance,
+        )
+        .await;
+        // Unauthorized projects read as empty, never as an error.
+        let empty = read_audit(
+            &harness.state,
+            &auditor,
+            AuditQuery {
+                project: Some("no-such-project".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reads");
+        // The read itself audited, but under no project — the filter stays
+        // empty.
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.next_cursor, None);
+        // 70 seeded rows + the 1 audit.read for the empty page above.
+        seed_rows(&harness.state.pool, "op-1", "g-1", 70).await;
+        let first = read_audit(&harness.state, &auditor, AuditQuery::default())
+            .await
+            .expect("reads");
+        assert_eq!(first.entries.len(), 50);
+        let cursor = first.next_cursor.expect("more pages");
+        let second = read_audit(
+            &harness.state,
+            &auditor,
+            AuditQuery {
+                cursor: Some(cursor.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reads");
+        assert!(!second.entries.is_empty());
+        assert!(second.entries.iter().all(|entry| entry.id > cursor));
+        // Every served row is secret-free: no bearer-shaped value anywhere.
+        for entry in first.entries.iter().chain(second.entries.iter()) {
+            let text = serde_json::to_string(entry).expect("serializes");
+            assert!(!text.contains("nt_"), "audit row leaks a bearer: {text}");
+        }
+        // Project filter narrows; other projects' rows stay out.
+        let filtered = read_audit(
+            &harness.state,
+            &auditor,
+            AuditQuery {
+                project: Some("proj-3".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reads");
+        assert!(!filtered.entries.is_empty());
+        assert!(filtered
+            .entries
+            .iter()
+            .all(|entry| entry.project_id.as_deref() == Some("proj-3")));
+        harness.finish().await;
+    }
+}

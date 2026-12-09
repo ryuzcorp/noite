@@ -21,8 +21,8 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_data, farol_mcp, farol_ops, farol_pairing, farol_previews, farol_projects, farol_replay,
-    farol_sandbox, farol_streams, farol_workflows,
+    farol_audit, farol_data, farol_grants, farol_mcp, farol_ops, farol_pairing, farol_previews,
+    farol_projects, farol_replay, farol_sandbox, farol_streams, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
@@ -237,7 +237,8 @@ static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::ne
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
     api.merge(farol_projects::ProjectApi::openapi());
-    api.merge(farol_previews::PreviewApi::openapi());
+    api.merge(farol_audit::AuditApi::openapi());
+    api.merge(farol_grants::GrantsApi::openapi());
     api.merge(farol_ops::OpsApi::openapi());
     api.merge(farol_pairing::PairingApi::openapi());
     api.merge(farol_replay::ReplayApi::openapi());
@@ -294,6 +295,8 @@ pub(crate) fn dashboard_cors(origins: &DashboardOrigins) -> CorsLayer {
 pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppState> {
     Router::new()
         .merge(farol_projects::router())
+        .merge(farol_audit::router())
+        .merge(farol_grants::router())
         .merge(farol_previews::router())
         .merge(farol_ops::router())
         .merge(farol_replay::router())
