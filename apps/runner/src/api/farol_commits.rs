@@ -317,11 +317,26 @@ pub struct TreeQuery {
     #[param(required = false)]
     pub prefix: Option<String>,
     /// Also report each blob's line count (`null` for binary files and
-    /// anything over the 256 KiB text cap). Off by default, so the listing
-    /// stays a single `ls-tree`.
+    /// anything over the 256 KiB text cap, and once the 16 MiB aggregate
+    /// read budget is spent). Off by default, so the listing stays a single
+    /// `ls-tree`; an asked-for listing reads eligible blobs through one
+    /// `git cat-file --batch`.
     #[serde(default)]
     #[param(required = false)]
     pub lines: bool,
+}
+
+/// `GET /v2/projects/{project_id}/files/{path}` query. One file read takes
+/// only `ref`; the tree-only `prefix`/`lines` keys stay accepted (unknown
+/// query keys are ignored), so older callers keep working.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct FileQuery {
+    /// Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).
+    #[serde(default)]
+    #[param(required = false)]
+    pub r#ref: Option<String>,
 }
 
 /// `GET /v2/projects/{project_id}/history` query.
@@ -542,6 +557,7 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
         Promoted,
         source::TreeResponse,
         source::TreeEntry,
+        DiffMode,
         forge::GitLog,
         forge::GitCommitSummary,
         forge::GitCommitDetail,
@@ -1305,24 +1321,22 @@ pub async fn read_tree(
     let (app, bare) = app_repo(state, project).await?;
     let _ = app;
     let sha = resolve_read_ref(&bare, query.r#ref.as_deref()).await?;
-    let mut tree = source::list_tree(&bare, &sha, query.lines)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if let Some(prefix) = query
+    let prefix = query
         .prefix
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty())
-    {
-        let prefix = prefix.trim_matches('/');
+        .map(|p| p.trim_matches('/'));
+    if let Some(prefix) = prefix {
         if !source::valid_path(prefix) {
             return Err(ApiError::bad(format!("invalid prefix {prefix:?}")));
         }
-        let needle = format!("{prefix}/");
-        tree.files
-            .retain(|entry| entry.path == prefix || entry.path.starts_with(&needle));
     }
-    Ok(tree)
+    // The prefix narrows the listing before the opt-in line pass, so a
+    // subdirectory request never counts the whole tree.
+    source::list_tree(&bare, &sha, prefix, query.lines)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 /// MCP/HTTP shared read: one file at `ref` (default `main`'s tip), with the
@@ -2038,7 +2052,8 @@ async fn tree_handler(
     path = "/v2/projects/{project_id}/files/{path}",
     params(
         ("project_id" = String, Path, description = "Project id"),
-        ("path" = String, Path, description = "Repo-relative file path")
+        ("path" = String, Path, description = "Repo-relative file path"),
+        FileQuery
     ),
     responses((status = 200, description = "The file at the revision", body = source::BlobResponse)),
     security(("grant" = []))
@@ -2047,7 +2062,7 @@ async fn file_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path((project_id, path)): Path<(String, String)>,
-    Query(query): Query<TreeQuery>,
+    Query(query): Query<FileQuery>,
 ) -> Result<Json<source::BlobResponse>, ApiError> {
     read_file(&state, &access, &project_id, &path, query.r#ref.as_deref())
         .await
@@ -3537,6 +3552,154 @@ mod tests {
             .find(|f| f["path"] == "bin.dat")
             .expect("binary listed");
         assert!(bin_entry["lines"].is_null(), "binary lines are null");
+        // A prefix narrows the listing before the line pass.
+        let (status, prefixed) = req(
+            &h,
+            "GET",
+            &format!(
+                "/v2/projects/{}/tree?ref=main&lines=true&prefix=src",
+                app.id
+            ),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let prefixed_files = prefixed["files"].as_array().expect("files");
+        assert!(
+            prefixed_files.iter().all(|f| f["path"]
+                .as_str()
+                .is_some_and(|p| p == "src" || p.starts_with("src/"))),
+            "only the prefix is listed: {prefixed_files:?}"
+        );
+        let two = prefixed_files
+            .iter()
+            .find(|f| f["path"] == "src/two.ts")
+            .expect("src/two.ts listed");
+        assert_eq!(two["lines"], 2);
+        // The file read owns `ref` only, but the tree-only keys it used to
+        // share stay accepted (unknown query keys are ignored).
+        let (status, blob) = req(
+            &h,
+            "GET",
+            &format!(
+                "/v2/projects/{}/files/src/two.ts?ref=main&lines=true&prefix=src",
+                app.id
+            ),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blob["text"], "one\ntwo\n");
+        h.finish().await;
+    }
+
+    /// A multipart subject paragraph belongs to `subject` alone: history,
+    /// diff and the detail's nested commit carry the same `%b` body (its
+    /// subject lines are never repeated), while the detail's legacy
+    /// top-level body keeps its `%B` first-line split.
+    #[tokio::test]
+    async fn multipart_subject_body_matches_history_and_detail() {
+        let h = Harness::new().await;
+        let app = h.seed_app("multipart-body-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut separated = commit_put("src/a.ts", "aaa\n");
+        separated["message"] = json!("deploy api\nand worker\n\nbecause reasons");
+        let (status, c1) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(separated),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = c1["sha"].as_str().expect("sha").to_string();
+        let mut unseparated = commit_put("src/b.ts", "bbb\n");
+        unseparated["message"] = json!("quick fix\nwith detail");
+        unseparated["parent"] = json!(s1.clone());
+        let (status, c2) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(unseparated),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s2 = c2["sha"].as_str().expect("sha").to_string();
+        let (status, log) = req(
+            &h,
+            "GET",
+            &format!("/v2/projects/{}/history?ref=main", app.id),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let commits = log["commits"].as_array().expect("commits");
+        let first = commits
+            .iter()
+            .find(|c| c["sha"] == s1)
+            .expect("separated commit");
+        assert_eq!(first["subject"], "deploy api and worker");
+        assert_eq!(first["body"], "because reasons");
+        assert!(
+            !first["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("deploy api") || b.contains("and worker")),
+            "a multipart subject is not repeated in body: {first:?}"
+        );
+        let second = commits
+            .iter()
+            .find(|c| c["sha"] == s2)
+            .expect("unseparated commit");
+        assert_eq!(second["subject"], "quick fix with detail");
+        assert_eq!(second["body"], "", "no separate body reads empty");
+        for (sha, subject, body, legacy) in [
+            (
+                &s1,
+                "deploy api and worker",
+                "because reasons",
+                "and worker\n\nbecause reasons",
+            ),
+            (&s2, "quick fix with detail", "", "with detail"),
+        ] {
+            let (status, detail) = req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/commits/{sha}", app.id),
+                Some(&rw),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(detail["commit"]["subject"], subject);
+            assert_eq!(detail["commit"]["body"], body, "detail agrees with history");
+            assert_eq!(detail["body"], legacy, "legacy top-level body is unchanged");
+        }
+        // The diff's commit list goes through the same `%b` normalization.
+        let (status, diff) = req(
+            &h,
+            "GET",
+            &format!(
+                "/v2/projects/{}/diff?base={t0}&head={s1}&mode=two-dot",
+                app.id
+            ),
+            Some(&rw),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entry = diff["commits"]
+            .as_array()
+            .expect("commits")
+            .iter()
+            .find(|c| c["sha"] == s1)
+            .expect("commit in diff");
+        assert_eq!(entry["body"], "because reasons");
         h.finish().await;
     }
 

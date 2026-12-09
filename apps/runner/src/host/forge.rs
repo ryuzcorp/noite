@@ -34,6 +34,10 @@ const MAX_LOG_LIMIT: i64 = 100;
 const DEFAULT_LOG_LIMIT: i64 = 50;
 /// A compare lists at most this many commits (newest first, then reversed).
 const MAX_COMPARE_COMMITS: usize = 250;
+/// Cap on the summary `body` (`%b`) one commit carries. Git-pushed messages
+/// are not size-capped, so a single huge body would otherwise be echoed on
+/// every history/diff read.
+const MAX_SUMMARY_BODY: usize = 8 * 1024;
 /// Field separator inside one `git log` record (`%x1f` in the format).
 const US: char = '\u{1f}';
 
@@ -49,9 +53,10 @@ pub struct GitCommitSummary {
     pub committer_name: String,
     pub committed_at: i64,
     pub subject: String,
-    /// The commit message after the subject line (`""` for subject-only
-    /// messages). The v2 reads need it without a second round-trip; the v1
-    /// surfaces gain the same additive key.
+    /// The commit message after the subject paragraph (`%b`, `""` for
+    /// messages with no separate body), capped at 8 KiB on a UTF-8 boundary.
+    /// The v2 reads need it without a second round-trip; the v1 surfaces
+    /// gain the same additive key.
     pub body: String,
 }
 
@@ -108,7 +113,9 @@ pub struct GitFileStat {
 }
 
 /// One commit: metadata, body, files and the patch against its first parent
-/// (or the empty tree for a root commit).
+/// (or the empty tree for a root commit). The nested `commit.body` is the
+/// normalized `%b` summary; the top-level `body` keeps its legacy shape
+/// (`%B` minus its first line) for existing callers.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommitDetail {
@@ -964,13 +971,14 @@ pub async fn commit_detail_at(bare: &Path, sha: &str) -> anyhow::Result<GitCommi
         &["show", "-s", &format!("--format={}", log_format()), sha],
     )
     .await?;
-    let mut commit = parse_commit(summary.trim_end_matches('\n'))
+    let commit = parse_commit(summary.trim_end_matches('\n'))
         .with_context(|| format!("unreadable commit {sha}"))?;
+    // Legacy top-level body: `%B` minus its first line. The nested
+    // `commit.body` keeps the normalized `%b` `parse_commit` read, so the
+    // detail agrees with history and diff (no overwrite with the first-line
+    // split, which would duplicate a multipart subject).
     let body = git_out(bare, &["show", "-s", "--format=%B", sha]).await?;
     let body = commit_body(&body);
-    // The summary carries the same body `parse_commit` read from `%b`, so
-    // history and detail agree without a second format to keep in sync.
-    commit.body = body.clone();
     let target = match commit.parents.first() {
         Some(parent) => DiffTarget::Pair(parent.clone(), sha.to_string()),
         None => DiffTarget::Root(sha.to_string()),
@@ -1108,8 +1116,23 @@ fn parse_commit(record: &str) -> Option<GitCommitSummary> {
         committer_name: fields[5].to_string(),
         committed_at: fields[6].parse().unwrap_or(0),
         subject: fields[7].to_string(),
-        body: fields[8].trim_start_matches('\n').trim_end().to_string(),
+        body: summary_body(fields[8]),
     })
+}
+
+/// The summary body (`%b`), trimmed and capped at [`MAX_SUMMARY_BODY`] bytes
+/// without splitting a UTF-8 codepoint. Git already drops the subject
+/// paragraph from `%b`, so a multipart subject never appears here.
+fn summary_body(raw: &str) -> String {
+    let body = raw.trim_start_matches('\n').trim_end();
+    if body.len() <= MAX_SUMMARY_BODY {
+        return body.to_string();
+    }
+    let mut end = MAX_SUMMARY_BODY;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].to_string()
 }
 
 /// `%B` minus the subject line: what the commit page shows under the title.
@@ -1280,6 +1303,19 @@ pub(crate) async fn git_out(bare: &Path, args: &[&str]) -> anyhow::Result<String
     full.push(git_dir.as_str());
     full.extend_from_slice(args);
     exec::run_cmd("git", &full, None, &[], Duration::from_secs(30))
+        .await
+        .with_context(|| format!("git in {}", bare.display()))
+}
+
+/// Run git against a bare mirror with stdin, returning raw stdout bytes
+/// (batch `cat-file` answers binary content; a lossy UTF-8 decode would
+/// corrupt it).
+pub(crate) async fn git_stdin(bare: &Path, args: &[&str], stdin: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let git_dir = format!("--git-dir={}", bare.display());
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push(git_dir.as_str());
+    full.extend_from_slice(args);
+    exec::run_cmd_stdin("git", &full, stdin, None, &[], Duration::from_secs(30))
         .await
         .with_context(|| format!("git in {}", bare.display()))
 }
@@ -4082,5 +4118,24 @@ mod tests {
             DiffTarget::Range("a...b".into()).command(&["--name-status", "-z"]),
             vec!["diff", "--name-status", "-z", "-M", "a...b"]
         );
+        assert_eq!(
+            DiffTarget::Dots2("a".into(), "b".into()).command(&["-p"]),
+            vec!["diff", "-p", "-M", "a", "b"]
+        );
+    }
+
+    /// A huge body is capped without splitting a codepoint: the cap lands on
+    /// the last whole character before the byte limit.
+    #[test]
+    fn summary_body_caps_on_a_utf8_boundary() {
+        assert_eq!(summary_body("\n\nshort body\n"), "short body");
+        // One ASCII byte then two-byte characters: the 8 KiB cap falls inside
+        // a codepoint, so the result stops one byte earlier.
+        let mut raw = String::from("a");
+        raw.push_str(&"é".repeat(MAX_SUMMARY_BODY));
+        let capped = summary_body(&raw);
+        assert_eq!(capped.len(), MAX_SUMMARY_BODY - 1);
+        assert!(capped.ends_with('é'));
+        assert!(raw.starts_with(&capped));
     }
 }

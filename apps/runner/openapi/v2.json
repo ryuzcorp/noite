@@ -939,6 +939,14 @@
         ],
         "type": "object"
       },
+      "DiffMode": {
+        "description": "How `GET /v2/projects/{project_id}/diff` compares the two revisions.",
+        "enum": [
+          "three-dot",
+          "two-dot"
+        ],
+        "type": "string"
+      },
       "DiffView": {
         "description": "The immutable redacted comparison, as served to the grant that ran it\nor to a valid report-link bearer.",
         "properties": {
@@ -1212,7 +1220,7 @@
         "type": "object"
       },
       "GitCommitDetail": {
-        "description": "One commit: metadata, body, files and the patch against its first parent\n(or the empty tree for a root commit).",
+        "description": "One commit: metadata, body, files and the patch against its first parent\n(or the empty tree for a root commit). The nested `commit.body` is the\nnormalized `%b` summary; the top-level `body` keeps its legacy shape\n(`%B` minus its first line) for existing callers.",
         "properties": {
           "body": {
             "type": "string"
@@ -1256,7 +1264,7 @@
             "type": "integer"
           },
           "body": {
-            "description": "The commit message after the subject line (`\"\"` for subject-only\nmessages). The v2 reads need it without a second round-trip; the v1\nsurfaces gain the same additive key.",
+            "description": "The commit message after the subject paragraph (`%b`, `\"\"` for\nmessages with no separate body), capped at 8 KiB on a UTF-8 boundary.\nThe v2 reads need it without a second round-trip; the v1 surfaces\ngain the same additive key.",
             "type": "string"
           },
           "committedAt": {
@@ -3996,7 +4004,7 @@
       "TreeEntry": {
         "properties": {
           "lines": {
-            "description": "Line count, only when the caller asked (`?lines=true`): `null`\notherwise, for binary blobs, and above the [`MAX_BLOB`] text cap.",
+            "description": "Line count, only when the caller asked (`?lines=true`): `null`\notherwise, for binary blobs, and above the 256 KiB text cap.",
             "format": "int64",
             "minimum": 0,
             "type": [
@@ -8002,6 +8010,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).",
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -9787,7 +9804,7 @@
             }
           },
           {
-            "description": "Also report each blob's line count (`null` for binary files and\nanything over the 256 KiB text cap). Off by default, so the listing\nstays a single `ls-tree`.",
+            "description": "Also report each blob's line count (`null` for binary files and\nanything over the 256 KiB text cap, and once the 16 MiB aggregate\nread budget is spent). Off by default, so the listing stays a single\n`ls-tree`; an asked-for listing reads eligible blobs through one\n`git cat-file --batch`.",
             "in": "query",
             "name": "lines",
             "required": false,

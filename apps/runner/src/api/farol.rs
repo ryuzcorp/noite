@@ -632,4 +632,71 @@ mod tests {
             );
         }
     }
+
+    /// Every `$ref` must resolve inside the served document, and the diff
+    /// `mode` parameter must point at the shipped enum: byte equality with
+    /// the snapshot cannot tell a dangling reference from a valid one, and
+    /// an unresolvable `mode` leaves SDK generators without an enum.
+    #[test]
+    fn openapi_refs_resolve_and_diff_mode_is_the_shipped_enum() {
+        fn assert_refs_resolve(value: &Value, api: &Value, at: &str) {
+            match value {
+                Value::Object(map) => {
+                    if let Some(Value::String(reference)) = map.get("$ref") {
+                        let pointer = reference
+                            .strip_prefix('#')
+                            .unwrap_or_else(|| panic!("{at}: non-local $ref {reference}"));
+                        assert!(
+                            api.pointer(pointer).is_some(),
+                            "{at}: dangling $ref {reference}"
+                        );
+                    }
+                    for (key, child) in map {
+                        assert_refs_resolve(child, api, &format!("{at}/{key}"));
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, child) in items.iter().enumerate() {
+                        assert_refs_resolve(child, api, &format!("{at}/{index}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let api = serde_json::to_value(build_openapi()).unwrap();
+        assert_refs_resolve(&api, &api, "");
+        let parameters = api
+            .pointer("/paths/~1v2~1projects~1{project_id}~1diff/get/parameters")
+            .and_then(Value::as_array)
+            .expect("diff parameters");
+        let mode = parameters
+            .iter()
+            .find(|param| param["name"] == "mode")
+            .expect("mode parameter");
+        let reference = mode
+            .pointer("/schema/$ref")
+            .and_then(Value::as_str)
+            .expect("mode schema ref");
+        let schema = api
+            .pointer(reference.strip_prefix('#').expect("local ref"))
+            .expect("mode schema resolves");
+        assert_eq!(
+            schema["enum"],
+            json!(["three-dot", "two-dot"]),
+            "mode must resolve to the shipped DiffMode enum"
+        );
+        let file_parameters = api
+            .pointer("/paths/~1v2~1projects~1{project_id}~1files~1{path}/get/parameters")
+            .and_then(Value::as_array)
+            .expect("file parameters");
+        for tree_only in ["lines", "prefix"] {
+            assert!(
+                !file_parameters
+                    .iter()
+                    .any(|param| param["name"] == tree_only),
+                "the file read must not advertise tree-only `{tree_only}`"
+            );
+        }
+    }
 }

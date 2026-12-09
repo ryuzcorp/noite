@@ -51,7 +51,7 @@ pub async fn tree(
     reference: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     let (_app, bare, rev) = app_with_rev(state, id, reference).await?;
-    let tree = source::list_tree(&bare, &rev, false)
+    let tree = source::list_tree(&bare, &rev, None, false)
         .await
         .map_err(ApiError::from_anyhow)?;
     serde_json::to_value(tree).map_err(|e| ApiError::internal(e.to_string()))

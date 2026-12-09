@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use serde::Serialize;
 
 use crate::config::Config;
@@ -19,6 +19,12 @@ pub const MAX_PATCH: usize = 1024 * 1024;
 /// tree), not a checkout size. `truncated` marks a capped listing.
 pub const MAX_TREE_FILES: usize = 5_000;
 
+/// Aggregate blob bytes one opt-in line-count pass may read, accounted from
+/// `ls-tree` sizes before anything is fetched. Past it the remaining entries
+/// keep `lines: null`, so `?lines=true` cannot turn a huge tree into an
+/// unbounded read.
+const MAX_LINES_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeEntry {
@@ -29,7 +35,7 @@ pub struct TreeEntry {
     /// Blob mode: `100644`, `100755` or `120000` (symlink).
     pub mode: String,
     /// Line count, only when the caller asked (`?lines=true`): `null`
-    /// otherwise, for binary blobs, and above the [`MAX_BLOB`] text cap.
+    /// otherwise, for binary blobs, and above the 256 KiB text cap.
     pub lines: Option<u64>,
 }
 
@@ -153,25 +159,36 @@ pub async fn checkout_worktree(
 }
 
 /// Full recursive listing (git's own tree order — server-sorted, so the UI
-/// can use preparePresortedFileTreeInput). With `with_lines`, small text
-/// blobs also report their line count: at most one `cat-file` per file
-/// inside the [`MAX_BLOB`] text cap (binary and oversized blobs read
-/// `null`), so the default listing stays a single `ls-tree`.
+/// can use preparePresortedFileTreeInput), optionally narrowed to `prefix`.
+/// With `with_lines`, small text blobs also report their line count through
+/// one `git cat-file --batch` (binary and oversized blobs read `null`, as do
+/// blobs that would exceed the aggregate budget), so the default listing
+/// stays a single `ls-tree` and no eligible blob means no second process.
 pub async fn list_tree(
     bare: &std::path::Path,
     rev: &str,
+    prefix: Option<&str>,
     with_lines: bool,
 ) -> anyhow::Result<TreeResponse> {
+    list_tree_capped(bare, rev, prefix, with_lines, MAX_LINES_BYTES).await
+}
+
+/// [`list_tree`] with the line-read budget injected, so a test can prove the
+/// aggregate cap without a 16 MiB fixture.
+async fn list_tree_capped(
+    bare: &std::path::Path,
+    rev: &str,
+    prefix: Option<&str>,
+    with_lines: bool,
+    line_budget: u64,
+) -> anyhow::Result<TreeResponse> {
     let out = forge::git_out(bare, &["ls-tree", "-r", "-z", "-l", rev]).await?;
+    let needle = prefix.map(|prefix| format!("{prefix}/"));
     let mut files = Vec::new();
     let mut truncated = false;
     for rec in out.trim_end_matches('\0').split('\0') {
         if rec.is_empty() {
             continue;
-        }
-        if files.len() >= MAX_TREE_FILES {
-            truncated = true;
-            break;
         }
         let Some((ty, sha, size, path, mode)) = parse_tree_record(rec) else {
             continue;
@@ -179,18 +196,29 @@ pub async fn list_tree(
         if ty != "blob" {
             continue;
         }
-        let lines = if with_lines {
-            blob_lines(bare, &sha, size).await
-        } else {
-            None
-        };
+        if let Some(prefix) = prefix {
+            let under = path == prefix
+                || needle
+                    .as_deref()
+                    .is_some_and(|needle| path.starts_with(needle));
+            if !under {
+                continue;
+            }
+        }
+        if files.len() >= MAX_TREE_FILES {
+            truncated = true;
+            break;
+        }
         files.push(TreeEntry {
             path,
             size,
             sha,
             mode,
-            lines,
+            lines: None,
         });
+    }
+    if with_lines {
+        fill_line_counts(bare, &mut files, line_budget).await?;
     }
     Ok(TreeResponse {
         sha: rev.to_string(),
@@ -199,23 +227,75 @@ pub async fn list_tree(
     })
 }
 
-/// Line count for one blob: `None` for anything over the text cap (counting
-/// would read what `read_blob` refuses to serve), for binary content (NUL,
-/// the same probe `read_blob` uses), and when the object will not decode.
-/// `run_cmd` decodes lossy, so undecodable bytes surface as replacement
-/// characters rather than an error; an empty blob counts 0.
-async fn blob_lines(bare: &std::path::Path, sha: &str, size: u64) -> Option<u64> {
-    if size > MAX_BLOB as u64 {
-        return None;
+/// Add line counts to a filtered listing under one aggregate byte budget:
+/// blobs over the text cap and blobs that would overrun the remaining budget
+/// keep `lines: null`. A listing with no eligible blob spawns nothing.
+async fn fill_line_counts(
+    bare: &std::path::Path,
+    files: &mut [TreeEntry],
+    line_budget: u64,
+) -> anyhow::Result<()> {
+    let mut spent = 0u64;
+    let mut pending = Vec::new();
+    let mut request = String::new();
+    for (idx, entry) in files.iter().enumerate() {
+        if entry.size > MAX_BLOB as u64 {
+            continue;
+        }
+        if spent.saturating_add(entry.size) > line_budget {
+            continue;
+        }
+        spent += entry.size;
+        pending.push(idx);
+        request.push_str(&entry.sha);
+        request.push('\n');
     }
-    // By the resolved object id — never from a caller-supplied path.
-    let text = forge::git_out(bare, &["cat-file", "blob", sha])
-        .await
-        .ok()?;
-    if text.contains('\0') {
-        return None;
+    if pending.is_empty() {
+        return Ok(());
     }
-    Some(text.lines().count() as u64)
+    let out = forge::git_stdin(bare, &["cat-file", "--batch"], request.as_bytes()).await?;
+    let mut cursor = 0usize;
+    for idx in pending {
+        let Some(header_end) = out[cursor..].iter().position(|b| *b == b'\n') else {
+            bail!("cat-file --batch ended before {}", files[idx].sha);
+        };
+        let header_end = cursor + header_end;
+        let header = String::from_utf8_lossy(&out[cursor..header_end]);
+        let mut parts = header.split(' ');
+        let _sha = parts.next();
+        let ty = parts.next().unwrap_or_default();
+        let size = parts.next().and_then(|n| n.parse::<usize>().ok());
+        cursor = header_end + 1;
+        if ty != "blob" {
+            // "missing" (or anything unexpected): no content follows.
+            continue;
+        }
+        let Some(size) = size else {
+            bail!(
+                "cat-file --batch answered a bad header for {}",
+                files[idx].sha
+            );
+        };
+        let end = cursor
+            .checked_add(size)
+            .filter(|end| *end <= out.len())
+            .with_context(|| format!("cat-file --batch truncated {}", files[idx].sha))?;
+        let content = &out[cursor..end];
+        // The protocol ends each object with one newline.
+        cursor = (end + 1).min(out.len());
+        if !content.contains(&0) {
+            files[idx].lines = Some(count_lines(content));
+        }
+    }
+    Ok(())
+}
+
+/// `str::lines().count()` over bytes: split at `\n` (a trailing `\r` does not
+/// change the count), with a final unterminated line still counted. Counting
+/// bytes avoids a lossy UTF-8 copy of every blob in the batch.
+fn count_lines(content: &[u8]) -> u64 {
+    let newlines = content.iter().filter(|byte| **byte == b'\n').count() as u64;
+    newlines + u64::from(!content.is_empty() && !content.ends_with(b"\n"))
 }
 
 fn parse_tree_record(rec: &str) -> Option<(String, String, u64, String, String)> {
@@ -507,6 +587,150 @@ mod tests {
             std::fs::read_to_string(bare.join("HEAD")).expect("HEAD"),
             head_before,
             "the mirror's HEAD still names its own branch"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A bare mirror with one commit of `files` at `main`, written through
+    /// git plumbing (no worktree): the smallest fixture the tree reads need.
+    async fn bare_with_files(bare: &std::path::Path, files: &[(&str, &[u8])]) -> String {
+        std::fs::create_dir_all(bare).expect("bare dir");
+        git(bare, &["init", "-q", "--bare", "."]).await;
+        // A bare repo has no index; the fixture owns a scratch one so nested
+        // paths work (mktree takes one tree level only).
+        let index = bare.join("test-index");
+        let index = index.to_string_lossy().into_owned();
+        let mut env = GIT_ENV.to_vec();
+        env.push(("GIT_INDEX_FILE", index.as_str()));
+        for (path, content) in files {
+            let sha = exec::run_cmd_stdin(
+                "git",
+                &["hash-object", "-w", "--stdin"],
+                content,
+                Some(bare),
+                GIT_ENV,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("hash-object");
+            let sha = String::from_utf8(sha).expect("sha");
+            exec::run_cmd(
+                "git",
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{},{}", sha.trim(), path),
+                ],
+                Some(bare),
+                &env,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("update-index");
+        }
+        let tree = exec::run_cmd(
+            "git",
+            &["write-tree"],
+            Some(bare),
+            &env,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("write-tree");
+        let commit = git(bare, &["commit-tree", tree.trim(), "-m", "seed"]).await;
+        git(bare, &["update-ref", "refs/heads/main", commit.trim()]).await;
+        commit.trim().to_string()
+    }
+
+    fn temp_bare(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("noite-src-{}-{}", name, crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bare = dir.join("probe.git");
+        (dir, bare)
+    }
+
+    /// The prefix narrows the listing before the line pass: files outside it
+    /// neither appear nor spend the read budget, and the aggregate budget
+    /// stops further reads once spent.
+    #[tokio::test]
+    async fn tree_prefix_and_line_budget_apply_before_blob_reads() {
+        let (dir, bare) = temp_bare("budget");
+        let large = "a".repeat(100);
+        bare_with_files(
+            &bare,
+            &[
+                ("a-large.txt", large.as_bytes()),
+                ("dir/one.txt", b"one\n"),
+                ("dir/two.txt", b"two\n"),
+            ],
+        )
+        .await;
+
+        let prefixed = list_tree_capped(&bare, "main", Some("dir"), true, 4)
+            .await
+            .expect("prefixed tree");
+        let paths: Vec<&str> = prefixed.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["dir/one.txt", "dir/two.txt"]);
+        assert_eq!(prefixed.files[0].lines, Some(1));
+        assert_eq!(
+            prefixed.files[1].lines, None,
+            "the 4-byte budget is spent after the first blob"
+        );
+
+        let all = list_tree_capped(&bare, "main", None, true, 4)
+            .await
+            .expect("full tree");
+        assert_eq!(all.files[0].path, "a-large.txt");
+        assert_eq!(
+            all.files[0].lines, None,
+            "a blob over the remaining budget is never read"
+        );
+        assert_eq!(all.files[1].lines, Some(1), "a later blob still fits");
+        assert_eq!(all.files[2].lines, None, "budget spent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Binary, empty and oversized blobs keep `lines: null` (empty counts 0),
+    /// the listing keeps its size/mode fields, and no opt-in means no counts.
+    #[tokio::test]
+    async fn tree_lines_keep_binary_empty_and_oversize_blobs_null() {
+        let (dir, bare) = temp_bare("blobs");
+        let big = vec![b'x'; MAX_BLOB + 1];
+        bare_with_files(
+            &bare,
+            &[
+                ("bin.dat", b"a\0b"),
+                ("empty.txt", b""),
+                ("big.txt", &big),
+                ("two.txt", b"one\ntwo\n"),
+            ],
+        )
+        .await;
+
+        let tree = list_tree(&bare, "main", None, true)
+            .await
+            .expect("tree with lines");
+        let entry = |path: &str| {
+            tree.files
+                .iter()
+                .find(|e| e.path == path)
+                .unwrap_or_else(|| panic!("{path} listed"))
+        };
+        assert_eq!(entry("bin.dat").lines, None, "binary is null");
+        assert_eq!(entry("empty.txt").lines, Some(0), "empty blob counts zero");
+        assert_eq!(entry("big.txt").lines, None, "over the text cap is null");
+        assert_eq!(entry("two.txt").lines, Some(2));
+        assert_eq!(entry("big.txt").size, (MAX_BLOB + 1) as u64);
+        assert_eq!(entry("two.txt").mode, "100644");
+
+        let plain = list_tree(&bare, "main", None, false)
+            .await
+            .expect("tree without lines");
+        assert!(
+            plain.files.iter().all(|e| e.lines.is_none()),
+            "line counts are opt-in"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
