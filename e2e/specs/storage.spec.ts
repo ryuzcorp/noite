@@ -369,16 +369,52 @@ test(
   "D1 snapshots round-trip through create, restore and delete",
   { tag: ["@fast"] },
   async ({ request }) => {
+    // Self-contained: sharding can split this file, so this test deploys
+    // its own copy of the sample instead of borrowing the first test's app.
+    const grant = grantToken();
+
+    const { appId } = await createApp(request, {
+      name: "Snapshots E2E",
+      slug: "snapshots-e2e",
+    });
+
+    pushAppDir(grant, new URL("../test", import.meta.url), "snapshots-e2e");
+    const ready = await waitForDeploy(request, appId);
+    expect(ready.status, ready.log).toBe("success");
+
     const marker = "e2e-snapshot-probe";
-    const appId = storageApp();
     const base = `/v2/projects/${appId}/data/d1/demo/snapshots`;
 
-    // A marker row the restore must bring back.
-    await expect.poll(() => d1Total(request, marker)).toBe(0);
+    const snapJson = async <T>(
+      path: string,
+      init?: { body?: unknown; method?: "GET" | "POST" | "DELETE" }
+    ): Promise<{ body: T; status: number }> => {
+      const res = await runnerCall(request, `/v1/apps/${appId}${path}`, init);
 
-    const inserted = await storageJson<{ ok: boolean }>(
+      // SAFETY: the caller names the exact response type of the storage endpoint it hit.
+      return { body: res.body as T, status: res.status };
+    };
+
+    const rowsTotal = async (search: string): Promise<number> => {
+      const { body, status } = await snapJson<D1Rows>(
+        "/storage/d1/demo/tables/migration_probe/rows",
+        {
+          body: { filters: [], page: 0, pageSize: 25, search, sort: null },
+          method: "POST",
+        }
+      );
+
+      expect(status).toBe(200);
+
+      return body.total;
+    };
+
+    // A marker row the restore must bring back.
+    await expect.poll(() => rowsTotal(marker)).toBe(0);
+
+    const inserted = await runnerCall(
       request,
-      "/storage/d1/demo/write",
+      `/v1/apps/${appId}/storage/d1/demo/write`,
       {
         body: {
           op: "insert",
@@ -390,7 +426,7 @@ test(
     );
 
     expect(inserted.status).toBe(200);
-    await expect.poll(() => d1Total(request, marker)).toBe(1);
+    await expect.poll(() => rowsTotal(marker)).toBe(1);
 
     // Create snapshots the dump with the marker row in it.
     const created = await grantCall<{ id: string; database: string }>(
@@ -412,8 +448,7 @@ test(
     expect(listed.body.snapshots.map((s) => s.id)).toContain(snapshotId);
 
     // Lose the row, then restore it from the dump.
-    const removed = await storageJson<{ deleted: number }>(
-      request,
+    const removed = await snapJson<{ deleted: number }>(
       "/storage/d1/demo/delete-rows",
       {
         body: { keys: [{ id: "4243" }], table: "migration_probe" },
@@ -422,7 +457,7 @@ test(
     );
 
     expect(removed.status).toBe(200);
-    await expect.poll(() => d1Total(request, marker)).toBe(0);
+    await expect.poll(() => rowsTotal(marker)).toBe(0);
 
     const restored = await grantCall<{ restored: { id: string } }>(
       request,
@@ -432,7 +467,7 @@ test(
 
     expect(restored.status).toBe(200);
     expect(restored.body.restored.id).toBe(snapshotId);
-    await expect.poll(() => d1Total(request, marker)).toBe(1);
+    await expect.poll(() => rowsTotal(marker)).toBe(1);
 
     // The download presigns offline; delete drops the dump.
     const downloaded = await grantCall<{ downloadUrl: string }>(
@@ -448,5 +483,7 @@ test(
     });
 
     expect(deleted.status).toBe(204);
+
+    await deleteApp(request, "snapshots-e2e");
   }
 );
