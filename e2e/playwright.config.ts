@@ -60,6 +60,9 @@ const workers = Number(process.env.E2E_WORKERS ?? 3);
 // in both suites (every other test needs the grant ceremony).
 const SUITE_TAGS = {
   multi: /@isolation/u,
+  // The hosted lane proves the same isolation set as multi, plus the
+  // per-project uid guarantees: it runs the hostile-tenant specs.
+  hosted: /@isolation/u,
   single: /@fast/u,
 };
 
@@ -71,8 +74,10 @@ if (suite !== "fast" && suite !== "release") {
 
 const tenancy = process.env.E2E_TENANCY ?? "single";
 
-if (tenancy !== "single" && tenancy !== "multi") {
-  throw new Error(`E2E_TENANCY must be single or multi, not ${tenancy}`);
+if (tenancy !== "single" && tenancy !== "multi" && tenancy !== "hosted") {
+  throw new Error(
+    `E2E_TENANCY must be single, multi or hosted, not ${tenancy}`
+  );
 }
 
 // Parallel lanes (E2E_SLOT, set by docker/e2e-local.sh) keep their Playwright

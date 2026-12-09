@@ -280,11 +280,11 @@ pub fn harden_data_dir(cfg: &Config) {
     for dir in &traverse {
         set(dir, 0o755);
     }
-    // Per-slug build/cache/environment parents: builds/<slug>/, cache/<slug>/
-    // and envs/<slug>/ too. The bun cache leaf itself stays owner-only (build
-    // uid after the deploy hands it over), so the fleet uid can traverse but
-    // never read.
-    for top in ["builds", "cache", "envs"] {
+    // Per-slug build/fleet/cache/environment parents: builds/<slug>/,
+    // fleets/<slug>/, cache/<slug>/ and envs/<slug>/ too. The bun cache
+    // leaf itself stays owner-only (build uid after the deploy hands it
+    // over), so the fleet uid can traverse but never read.
+    for top in ["builds", "fleets", "cache", "envs"] {
         if let Ok(entries) = std::fs::read_dir(work.join(top)) {
             for entry in entries.flatten() {
                 set(&entry.path(), 0o755);
@@ -340,5 +340,88 @@ mod tests {
         assert!(!sandbox_unattributed(&Tenancy::Multi, false, false));
         assert!(!sandbox_unattributed(&Tenancy::Multi, true, false));
         assert!(!sandbox_unattributed(&Tenancy::Multi, false, true));
+    }
+    /// Restores the process umask on drop. `harden_data_dir` sets 077
+    /// process-wide (production relies on it from boot), but tests share
+    /// one process across parallel threads: a leaked 077 strips the
+    /// group/other exec bits from files other tests check out mid-suite.
+    #[cfg(unix)]
+    struct RestoreUmask(libc::mode_t);
+    #[cfg(unix)]
+    impl Drop for RestoreUmask {
+        fn drop(&mut self) {
+            // SAFETY: restores the mask this scope found; async-signal-safe.
+            unsafe { libc::umask(self.0) };
+        }
+    }
+
+    /// Port of Outer hostile test 10 (per-project data dirs isolated): the
+    /// parents a sandboxed uid must cross stay traverse-only in practice —
+    /// names visible (bun resolves projects by listing them) but every
+    /// content owner-only — while per-slug fleet dirs join the same
+    /// tightening as builds/cache/envs, so a world-writable `fleets/<slug>`
+    /// left behind by an earlier install cannot stay listable.
+    #[cfg(unix)]
+    #[test]
+    fn hostile_data_dir_layout_isolates_apps() {
+        // `harden_data_dir` sets the process umask 077 (production relies
+        // on it process-wide); restore it on drop so parallel tests never
+        // observe it.
+        let _restore = RestoreUmask(unsafe { libc::umask(0o077) });
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "noite-harden-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        // A hostile leftover: world-writable per-slug dirs everywhere,
+        // plus a private leaf and stray files at the top.
+        for top in ["builds", "fleets", "envs", "cache"] {
+            for slug in ["hostile", "sibling"] {
+                let dir = work.join(top).join(slug);
+                std::fs::create_dir_all(&dir).expect("seed slug dir");
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+                    .expect("seed mode");
+            }
+        }
+        let leaf = work.join("builds").join("hostile").join("worktree");
+        std::fs::create_dir_all(&leaf).expect("seed leaf");
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700))
+            .expect("seed leaf mode");
+        std::fs::write(work.join("stray.txt"), "x").expect("seed stray file");
+        std::fs::set_permissions(
+            work.join("stray.txt"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .expect("seed stray mode");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = work.to_string_lossy().into_owned();
+        super::harden_data_dir(&cfg);
+        let mode = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap_or_else(|_| panic!("{} exists", path.display()))
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        // Traverse parents: names visible, contents owner-only.
+        for top in ["builds", "fleets", "envs", "cache"] {
+            assert_eq!(mode(&work.join(top)), 0o755, "{top} traverses only");
+            for slug in ["hostile", "sibling"] {
+                assert_eq!(
+                    mode(&work.join(top).join(slug)),
+                    0o755,
+                    "{top}/{slug} tightened from its hostile leftover"
+                );
+            }
+        }
+        // Deeper leaves keep their owner-only mode; strays go private.
+        assert_eq!(mode(&leaf), 0o700, "app leaf stays private");
+        assert_eq!(mode(&work.join("stray.txt")), 0o600, "stray file private");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

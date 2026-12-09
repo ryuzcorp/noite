@@ -118,6 +118,18 @@ fn maps_prefix(bucket_uri: &str, bucket: &str, sha: &str) -> Option<String> {
     if key.is_empty() {
         return None;
     }
+    // Maps live beside fleet state, never inside a worktree or an asset
+    // root a deploy uploads: only an app's own prefix (`fleets/<slug>`) or
+    // an environment's (`envs/<slug>/<label>`) names a maps dir. Anything
+    // else — a deploy pointer, a foreign prefix, a traversal — yields no
+    // dir instead of a writable maps path under attacker-shaped key.
+    let scoped = key
+        .strip_prefix("fleets/")
+        .or_else(|| key.strip_prefix("envs/"))
+        .is_some_and(|rest| !rest.is_empty());
+    if !scoped {
+        return None;
+    }
     Some(format!("{key}/{MAPS_DIR}/{sha}"))
 }
 
@@ -2376,6 +2388,51 @@ mod tests {
         assert!(!is_key_sha(""));
         assert!(!is_key_sha("../evil"));
         assert!(!is_key_sha("not a sha"));
+    }
+    /// Port of Outer hostile test 13 (source maps outside the deploy
+    /// root): maps sit under `maps/<sha>/` beside fleet state — keyed by
+    /// hex sha, never inside a worktree or an asset root a deploy uploads
+    /// — and only an app's own prefix (or its environment's) names a maps
+    /// dir, so a crafted bucket URI can never smuggle the store into an
+    /// attacker-shaped maps path.
+    #[test]
+    fn hostile_sourcemaps_stay_outside_the_deploy_root() {
+        assert_eq!(WORKER_MAP_FILE, "worker.js.map");
+        // Maps beside fleet state, never under a deploy root.
+        for root in ["work/hostile", "fleets/hostile", "cache/hostile"] {
+            assert!(
+                !format!("maps/deadbeef/{WORKER_MAP_FILE}").starts_with(root),
+                "maps dir escapes {root}"
+            );
+        }
+        for (uri, sha, want) in [
+            (
+                "s3://bucket/fleets/grocery",
+                "abc123",
+                Some("fleets/grocery/maps/abc123".to_string()),
+            ),
+            (
+                "s3://bucket/envs/grocery/preview",
+                "abc123",
+                Some("envs/grocery/preview/maps/abc123".to_string()),
+            ),
+            // Deploy pointers, foreign prefixes and traversals name no dir.
+            ("s3://bucket/deploy/current.json", "abc123", None),
+            ("s3://bucket/fleets", "abc123", None),
+            ("s3://bucket/envs", "abc123", None),
+            ("s3://bucket/other/app", "abc123", None),
+            ("s3://bucket/fleets/app", "../maps", None),
+            ("s3://bucket/fleets/app", "", None),
+            ("s3://bucket/fleets/app", "/abs", None),
+            ("s3://bucket/fleets/app", "ABCDEF02!?", None),
+            ("s3://bucket/fleets/app", "xyz", None),
+        ] {
+            assert_eq!(maps_prefix(uri, "bucket", sha), want, "{uri} {sha}");
+        }
+        assert!(is_key_sha("abc123"));
+        for bad in ["", "..", "../maps", "/abs", "ABCDEF02!?", "xyz"] {
+            assert!(!is_key_sha(bad), "{bad} must not key the maps dir");
+        }
     }
 
     #[test]

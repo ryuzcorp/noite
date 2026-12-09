@@ -185,7 +185,15 @@ pub struct TenantFleetEnv<'a> {
 pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     let cfg = input.cfg;
     let mut env: Vec<(String, String)> = Vec::new();
+    // Belt and braces over `db::env_reserved` at write time: a reserved name
+    // smuggled into the spawn input (a row written before the filter, a
+    // caller bypass) never reaches the child — the platform entries below
+    // would win the keys they set, but nothing would stop `PORT`, a
+    // `RUNNER_*` secret or a `NOITE_*` knob the platform never sets.
     for (key, value) in input.tenant_env {
+        if crate::db::env_reserved(key) {
+            continue;
+        }
         env.push((key.clone(), value.clone()));
     }
     env.extend(base_env(input.state_dir, input.inherited));
@@ -739,5 +747,74 @@ mod tests {
         }
         assert_eq!(seen["CELLO_EGRESS"], "public");
         assert_eq!(seen["AWS_ACCESS_KEY_ID"], "scoped-access");
+    }
+    /// Port of Outer hostile test 9 (fleet control loopback-only + scoped):
+    /// a worker that reads its own environment finds no fleet port to aim
+    /// at and no platform secret. Reserved names smuggled into the spawn
+    /// input never reach the child — even the ones the platform never sets
+    /// itself (`PORT`, `RUNNER_*`, `NOITE_*`), where ordering alone could
+    /// not win — while the scoped store grant rides along with its session
+    /// token and the operator token the internal listener requires.
+    #[test]
+    fn hostile_fleet_control_is_scoped_and_token_guarded() {
+        let cfg = test_cfg(Tenancy::Hosted);
+        let tenant_env = vec![
+            ("APP_KEY".to_string(), "app-value".to_string()),
+            ("PORT".to_string(), "9999".to_string()),
+            ("HOST".to_string(), "0.0.0.0".to_string()),
+            ("RUNNER_TOKEN".to_string(), "planted".to_string()),
+            ("NOITE_SMTP_FROM".to_string(), "planted".to_string()),
+            ("VOID_PROXY_KEYS".to_string(), "planted".to_string()),
+            ("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string()),
+            (
+                "NODE_OPTIONS".to_string(),
+                "--require /tmp/evil.js".to_string(),
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY".to_string(),
+                "tenant-secret".to_string(),
+            ),
+            (
+                "CELLO_OPERATOR_TOKEN".to_string(),
+                "tenant-token".to_string(),
+            ),
+            ("CELLO_EGRESS".to_string(), "off".to_string()),
+        ];
+        let inherited = inherited(hostile_lookup(&[]));
+        let mut input = tenant_input(&cfg, &tenant_env, &inherited);
+        input.session_token = Some("scoped-token");
+        let flat = flattened(&tenant_fleet_env(&input));
+        for planted in [
+            "PORT",
+            "HOST",
+            "RUNNER_TOKEN",
+            "NOITE_SMTP_FROM",
+            "VOID_PROXY_KEYS",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+        ] {
+            assert!(
+                !flat.contains_key(planted),
+                "{planted} smuggled in tenant env must not reach the fleet"
+            );
+        }
+        assert_eq!(flat["APP_KEY"], "app-value", "app env passes through");
+        assert_eq!(
+            flat["AWS_SECRET_ACCESS_KEY"], "scoped-secret",
+            "scoped store key wins over the planted one"
+        );
+        assert_eq!(
+            flat.get("AWS_SESSION_TOKEN").map(String::as_str),
+            Some("scoped-token"),
+            "session token rides along"
+        );
+        assert_eq!(
+            flat["CELLO_OPERATOR_TOKEN"], "op-token",
+            "platform operator token wins over the planted one"
+        );
+        assert_eq!(
+            flat["CELLO_EGRESS"], "public",
+            "hosted sets the public-egress policy"
+        );
     }
 }
