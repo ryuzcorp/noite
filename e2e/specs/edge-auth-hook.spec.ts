@@ -1,6 +1,7 @@
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { expect, test } from "@playwright/test";
 import type { APIRequestContext, APIResponse } from "@playwright/test";
@@ -71,15 +72,20 @@ const control = async <T>(
   if (controlBase === "") {
     throw new Error("E2E_EDGE_AUTH_CONTROL_URL is not set");
   }
+
   const res = await fetch(`${controlBase}${path}`, {
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
     headers:
-      init.body === undefined ? undefined : { "content-type": "application/json" },
+      init.body === undefined
+        ? undefined
+        : { "content-type": "application/json" },
     method: init.method ?? "GET",
   });
+
   if (!res.ok) {
     throw new Error(`hook control ${path}: ${res.status} ${await res.text()}`);
   }
+
   // SAFETY: the fixture is the only writer and answers JSON for every route.
   return (await res.json()) as T;
 };
@@ -92,9 +98,11 @@ const setMode = async (
 
 const lastCapture = async (): Promise<HookCapture> => {
   const captured = await control<HookCapture | null>("/last");
+
   if (captured === null) {
     throw new Error("the edge-auth hook was not called");
   }
+
   return captured;
 };
 
@@ -214,6 +222,7 @@ test("challenge is signed, bounded and never wakes a sleeping fleet", async ({
     .poll(
       async () => {
         const app = await runnerApi<AppState>(request, `/v1/apps/${appId}`);
+
         return app.status;
       },
       { timeout: 30_000 }
@@ -226,9 +235,11 @@ test("challenge is signed, bounded and never wakes a sleeping fleet", async ({
   expect(challenged.headers()["location"]).toBe("/auth/continue");
   expect(challenged.headers()["content-type"]).toContain("text/plain");
   const cookies = challenged.headersArray();
+
   const setCookie = cookies.find(
     (header) => header.name.toLowerCase() === "set-cookie"
   )?.value;
+
   expect(setCookie).toContain(`${reservedCookie}=challenge`);
   expect(setCookie).toContain("Path=/");
   expect(setCookie).toContain("Secure");
@@ -245,6 +256,7 @@ test("challenge is signed, bounded and never wakes a sleeping fleet", async ({
   // The challenge POST forwards its bounded form only because the hook owns
   // the path; ordinary app requests carry no body.
   const formBody = "email=e2e%40noite.local";
+
   const posted = await request.post(`${edgeBase}/.noite/auth`, {
     data: formBody,
     headers: {
@@ -256,11 +268,11 @@ test("challenge is signed, bounded and never wakes a sleeping fleet", async ({
   });
 
   expect(posted.status()).toBe(302);
-  expect((await lastCapture()).form).toBe(
-    Buffer.from(formBody).toString("base64")
-  );
+  const postedCapture = await lastCapture();
 
-  await new Promise((resolve) => setTimeout(resolve, 1500));
+  expect(postedCapture.form).toBe(Buffer.from(formBody).toString("base64"));
+
+  await delay(1500);
 
   const stillAsleep = await runnerApi<AppState>(request, `/v1/apps/${appId}`);
   expect(stillAsleep.status).toBe("sleeping");
@@ -286,11 +298,10 @@ test("preview surface reaches the hook and is challengeable", async ({
 
   pushBranch(grant, SAMPLE, SLUG);
 
-  const created = await runnerCall(
-    request,
-    `/v1/apps/${appId}/environments`,
-    { body: { branch: "feature", role: "push" }, method: "POST" }
-  );
+  const created = await runnerCall(request, `/v1/apps/${appId}/environments`, {
+    body: { branch: "feature", role: "push" },
+    method: "POST",
+  });
 
   expect(created.status, JSON.stringify(created.body)).toBe(200);
 
@@ -303,13 +314,14 @@ test("preview surface reaches the hook and is challengeable", async ({
     .poll(
       async () => {
         const res = await edgeGet(request, "/?read=1", previewHost);
+
         if (res.status() !== 200) {
           return false;
         }
+
         const captured = await control<HookCapture | null>("/last");
-        return (
-          captured?.host === previewHost && captured.surface === "preview"
-        );
+
+        return captured?.host === previewHost && captured.surface === "preview";
       },
       { intervals: [1000], timeout: 8 * 60_000 }
     )
@@ -328,7 +340,9 @@ test("preview surface reaches the hook and is challengeable", async ({
   const challenged = await edgeGet(request, "/?read=1", previewHost);
 
   expect(challenged.status()).toBe(302);
-  expect((await lastCapture()).surface).toBe("preview");
+  const previewCapture = await lastCapture();
+
+  expect(previewCapture.surface).toBe("preview");
 
   await setMode("allow");
 });
