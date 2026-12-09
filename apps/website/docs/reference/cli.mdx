@@ -80,6 +80,13 @@ noite init --display operator     # on the server: bootstraps over the local adm
 noite grant create --principal <id> --scope project:deploy --project <id>   # on the server: mints a scoped grant
 ```
 
+A `service` principal is the program acting for a whole install. Create it and its closed instance grant over the same local socket (`--kind service`; see [Service plane](/reference/api#service-plane)):
+
+```bash
+noite principal create --kind service --display outer
+noite grant create --principal <id> --instance --scope instance:projects,instance:limits,instance:state,instance:domains,instance:usage,instance:grants,instance:audit --label outer
+```
+
 ## Void CLI login
 
 The stock Void CLI logs in through the browser against your install: `void connect` opens `GET /auth/login` on the runner (PKCE, `provider=noite`), which renders the runner-owned approval page. Approve it locally — `POST /auth/cli/approve` carrying any grant minted elsewhere — and the page hands the CLI a one-time code it exchanges for a login grant (`void cli login`, 30 days). Approval needs a grant minted anywhere else, so a leaked login grant can never approve further logins. See the discovery document at `/.well-known/void-platform` for the install's login method and capabilities.

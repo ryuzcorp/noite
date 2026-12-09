@@ -25,6 +25,28 @@ Public (no credential): `/health`, `/ready`, `/v1/git/*`, `/v1/edge/*`.
 
 `/v1/edge/*` is internal edge plumbing (fallback page, TLS ask gate, wake hop) — public and credential-less by design; not a client API.
 
+## Service plane
+
+One caller acts for a whole install — a program, not a person. Create its identity over the local admin socket on the server:
+
+```bash
+noite-runner admin principal create --kind service --display outer
+noite-runner admin grant create --principal <id> --instance \
+  --scope instance:projects,instance:limits,instance:state,instance:domains,instance:usage,instance:grants,instance:audit \
+  --label outer
+```
+
+That closed scope set is the whole service privilege: project lifecycle, limits, state, domains, usage reads, and grant minting. It is never `instance:admin`, and it cannot create principals, invites, or OIDC trust. Scope is verified before existence everywhere below: a grant that may not act gets `403` whether or not the row exists, and expired or revoked bearers read as `401`.
+
+| Method | Route | Notes |
+| --- | --- | --- |
+| `POST` | `/v2/projects` | Create a project: `slug`, `name`, optional `labels` (`outer.owner`, …), and a required `idempotencyKey` — retrying with the same key returns the first call's project (`200`) instead of a second one (`201`) |
+| `GET` | `/v2/projects?label=k=v` | List, optionally narrowed to projects carrying the label entry |
+| `GET` / `DELETE` | `/v2/projects/{id}` | One project; delete purges git, fleets, data, domains, and cache (`204` done, `202` still purging — `GET` reads `404` once the purge lands) |
+| `PATCH` | `/v2/projects/{id}/labels` | `set` upserts entries, `unset` removes them; at most 16 entries, keys `[a-z0-9.-]{1,64}`, values ≤ 128 bytes |
+| `POST` | `/v2/grants` | Mint a project-scoped bearer for one action: `projectId`, `scopes` (a subset of what the caller holds there, never `project:sandbox`), a required `label` (e.g. `mcp:commit`), and `ttlSecs` (default and ceiling 900 s, never outliving the caller's own grant). The bearer is shown once; the mint and every refusal are audited |
+| `GET` | `/v2/audit` | The audit trail, cursor-paged (`cursor`, `limit`, `project`). Rows are served exactly as written — who, what, where, outcome — never a bearer or secret; the read itself is audited |
+
 ## Apps
 
 | Method | Route | Notes |
