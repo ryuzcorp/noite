@@ -102,6 +102,32 @@ const storageJson = async <T>(
   return { body: res.body as T, status: res.status };
 };
 
+/** Mutating `/v2` calls under the lane grant (snapshots need
+ * `project:data:write`, which the runner token lane does not carry). */
+const grantCall = async <T>(
+  request: APIRequestContext,
+  path: string,
+  init?: { body?: unknown; method?: "GET" | "POST" | "DELETE" }
+): Promise<{ body: T; status: number }> => {
+  const res = await request.fetch(`${apiBase}${path}`, {
+    data: init?.body,
+    headers: { authorization: `Bearer ${grantToken()}` },
+    method: init?.method ?? "GET",
+  });
+
+  const text = await res.text();
+  let parsed: unknown = text;
+
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Plain-text errors and empty bodies stay text.
+  }
+
+  // SAFETY: the caller names the exact response type of the snapshot endpoint it hit.
+  return { body: parsed as T, status: res.status() };
+};
+
 /** The referee for every D1 write below: the runner's own D1 rows endpoint
  * reads exactly what the tenant database holds. */
 const d1Total = async (
@@ -338,3 +364,89 @@ test("the Durable Object view reads the instance's stored state", async ({
   const parsed = JSON.parse(preview) as { n?: unknown };
   expect(Number.isInteger(parsed.n)).toBe(true);
 });
+
+test(
+  "D1 snapshots round-trip through create, restore and delete",
+  { tag: ["@fast"] },
+  async ({ request }) => {
+    const marker = "e2e-snapshot-probe";
+    const appId = storageApp();
+    const base = `/v2/projects/${appId}/data/d1/demo/snapshots`;
+
+    // A marker row the restore must bring back.
+    await expect.poll(() => d1Total(request, marker)).toBe(0);
+
+    const inserted = await storageJson<{ ok: boolean }>(
+      request,
+      "/storage/d1/demo/write",
+      {
+        body: {
+          op: "insert",
+          table: "migration_probe",
+          values: { id: "4243", note: marker },
+        },
+        method: "POST",
+      }
+    );
+
+    expect(inserted.status).toBe(200);
+    await expect.poll(() => d1Total(request, marker)).toBe(1);
+
+    // Create snapshots the dump with the marker row in it.
+    const created = await grantCall<{ id: string; database: string }>(
+      request,
+      base,
+      { body: { note: "e2e round-trip" }, method: "POST" }
+    );
+
+    expect(created.status).toBe(201);
+    const snapshotId = created.body.id;
+    expect(snapshotId.length).toBeGreaterThan(0);
+
+    const listed = await grantCall<{ snapshots: { id: string }[] }>(
+      request,
+      base
+    );
+
+    expect(listed.status).toBe(200);
+    expect(listed.body.snapshots.map((s) => s.id)).toContain(snapshotId);
+
+    // Lose the row, then restore it from the dump.
+    const removed = await storageJson<{ deleted: number }>(
+      request,
+      "/storage/d1/demo/delete-rows",
+      {
+        body: { keys: [{ id: "4243" }], table: "migration_probe" },
+        method: "POST",
+      }
+    );
+
+    expect(removed.status).toBe(200);
+    await expect.poll(() => d1Total(request, marker)).toBe(0);
+
+    const restored = await grantCall<{ restored: { id: string } }>(
+      request,
+      `${base}/${snapshotId}/restore`,
+      { method: "POST" }
+    );
+
+    expect(restored.status).toBe(200);
+    expect(restored.body.restored.id).toBe(snapshotId);
+    await expect.poll(() => d1Total(request, marker)).toBe(1);
+
+    // The download presigns offline; delete drops the dump.
+    const downloaded = await grantCall<{ downloadUrl: string }>(
+      request,
+      `${base}/${snapshotId}`
+    );
+
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.body.downloadUrl).toContain(snapshotId);
+
+    const deleted = await grantCall<unknown>(request, `${base}/${snapshotId}`, {
+      method: "DELETE",
+    });
+
+    expect(deleted.status).toBe(204);
+  }
+);

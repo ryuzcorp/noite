@@ -27,6 +27,10 @@ pub struct SetLimitsBody {
     #[serde(default)]
     index_policy: Option<String>,
     #[serde(default)]
+    log_retention_days: Option<i64>,
+    #[serde(default)]
+    backups_keep: Option<i64>,
+    #[serde(default)]
     role: Option<String>,
 }
 
@@ -51,6 +55,8 @@ pub async fn set_limits(
         body.sleep_after_s,
         body.monthly_cap,
         body.index_policy,
+        body.log_retention_days,
+        body.backups_keep,
         body.role.as_deref(),
     )
     .await

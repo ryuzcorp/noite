@@ -158,6 +158,35 @@ Compare-and-set everywhere a ref moves: `parent` pins the tip the caller read, a
 | `POST` | `/v1/apps/{id}/storage/r2/{bucket}/delete` | Delete 1..100 objects by key in one batch (body: `keys`) |
 | `GET` | `/v1/apps/{id}/storage/r2/{bucket}/raw?key=` | Raw object bytes with the object's own content type |
 
+## Data, usage and events (v2)
+
+Per-project data, metering and the event feed behind scoped grants (`project:data:read` for reads, `project:data:write` for writes and restores, `instance:usage` for the metering feed). Scope is verified before existence everywhere: a grant that may not act gets `403` whether or not the row exists.
+
+| Method | Route | Notes |
+| --- | --- | --- |
+| `POST` | `/v2/projects/{id}/data/d1/{database}/snapshots` | Take a point-in-time SQL dump through the mutation lane (body: optional `note`, ≤ 280 chars). Dumps cap at `NOITE_SNAPSHOT_MAX_BYTES` (default 32 MiB) — bigger refuses instead of storing an unrestorable dump |
+| `GET` | `/v2/projects/{id}/data/d1/{database}/snapshots` | Newest-first dump page (`cursor`, `limit`); rows carry `sizeBytes` |
+| `GET` | `/v2/projects/{id}/data/d1/{database}/snapshots/{snapshotId}` | Dump plus a one-hour presigned `downloadUrl` (minted only after the `data:read` gate) |
+| `POST` | `/v2/projects/{id}/data/d1/{database}/snapshots/{snapshotId}/restore` | Take an automatic `pre-restore …` safety net, then replay the dump whole on the same slug lock deploys use — a restore never interleaves with a migration |
+| `DELETE` | `/v2/projects/{id}/data/d1/{database}/snapshots/{snapshotId}` | Delete one dump (object first, then the row) |
+| `GET` | `/v2/usage?cursor=&project=&kind=&since=` | The metering feed — see kinds below. Keyset-paged (`nextCursor`), at-least-once: dedupe on `(project, kind, window)` |
+| `GET` | `/v2/projects/{id}/events?cursor=&limit=&channel=` | The tenant event feed as JSON, oldest first, same ordering as the stream. `cursor` is the last rowid kept; absent starts from the first row. `200` past the stream's replay cap pages without bound |
+| `GET` | `/v2/events/stream?projectId=&channel=&cursor=` | The same feed as SSE. `?cursor=` (or the `Last-Event-ID` header when the param is absent) replays every row after that rowid as `replay` frames with `id:` before the live tail; every snapshot frame carries `id:` = the newest rowid it covers. Gaps past 200 rows need the REST endpoint above. A bad cursor is `400`, never a replay from zero |
+
+`GET /v2/usage` kinds (`kind` filter accepts one; unknown kinds are `400`):
+
+| Kind | Window | Definition |
+| --- | --- | --- |
+| `requests` | UTC minute | Exact per-minute edge counts, persisted by the runner |
+| `build_ms` | Completion minute | Wall time per terminal deploy (success, failed, cancelled, stalled all count) |
+| `cpu_ms` | Project-hour | Fleet CPU summed over the project's environments from the hourly rollups |
+| `memory_bytes` | Project-hour | Peak fleet memory: the max of the hourly peaks across environments |
+| `log_bytes` | Project-hour | Ingested log bytes summed over the project's environments |
+| `durable_bytes` | Current hour | Storage gauge measured live from the bucket: every byte under the fleet prefix that is not an R2 object — the D1 files and journals plus the co-located Cello engine state (DO snapshots, lease and fence artefacts) sharing the prefix. Backups under `backups/` are outside the fleet prefix and never counted. No per-database split, no separate DO kind |
+| `r2_bytes` | Current hour | Storage gauge: the fleet prefix's `r2/` segment |
+
+Retention is per project through `PUT …/limits` (and `PATCH …/settings`): `logRetentionDays` (1–365, default the platform's `RUNNER_TELEMETRY_RETENTION_DAYS`) bounds logs, errors and hourly rollups, and `backupsKeep` (1–31, default 7) bounds snapshots per database. The oldest dumps past the keep count are deleted synchronously on create; a sweep on the prune cadence deletes per-project rows and dumps past policy for live and idle projects alike, and event ingest refuses rows already older than the project's retention (`400`).
+
 ## Metrics and telemetry
 
 | Method | Route | Notes |

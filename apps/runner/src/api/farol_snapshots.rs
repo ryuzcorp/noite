@@ -23,7 +23,7 @@
 //! snapshot, the replay, and any concurrent migration apply all hold the
 //! same checkout (slug) lock inside the mutation lane, so a restore cannot
 //! interleave with a deploy's migration step. The replay refuses dumps past
-//! the whole-file exec cap, so a stored dump is always restorable.
+//! the snapshot cap, so a stored dump is always restorable.
 //!
 //! Retention (`backups_keep` through PUT …/limits, default 7 per database)
 //! is enforced synchronously on create: the oldest dumps past the keep
@@ -46,19 +46,17 @@ use crate::models::{new_id, now_iso};
 use crate::service;
 use crate::AppState;
 
-/// Snapshots kept per database when the project sets no `backups_keep`.
-pub const DEFAULT_BACKUPS_KEEP: i64 = 7;
-/// Bounds on `backups_keep` through limits: at least one (the restore safety
-/// net), at most a month of daily dumps.
-pub const MIN_BACKUPS_KEEP: i64 = 1;
-pub const MAX_BACKUPS_KEEP: i64 = 31;
 /// Presigned snapshot downloads stay valid for one hour: long enough to
 /// hand to a console, short enough that a leaked URL dies on its own.
 pub const DOWNLOAD_TTL: Duration = Duration::from_secs(3600);
-/// Dumps are stored — and restored — whole; past the exec cap a dump is not
-/// restorable, so create refuses it instead of storing a dead snapshot.
-fn max_dump_bytes() -> u64 {
-    farol_data::D1_EXEC_MAX_SQL as u64
+/// Dumps are stored — and restored — whole, so the cap is a dedicated
+/// instance knob (`NOITE_SNAPSHOT_MAX_BYTES`, default 32 MiB like Outer's
+/// `MAX_DUMP_BYTES`), not the 1 MiB D1 statement cap: a restorable dump is
+/// routinely bigger than one statement. Past the cap create refuses instead
+/// of storing a dump the restore could not replay. The dump travels as a
+/// temp file on disk and streams to the bucket, never buffered whole in memory.
+fn max_dump_bytes(state: &AppState) -> u64 {
+    state.config.snapshot_max_bytes
 }
 
 /// Bucket prefix owning one slug's D1 snapshots. Deliberately outside the
@@ -127,21 +125,12 @@ async fn resolve(
     scope: Scope,
 ) -> Result<crate::models::App, ApiError> {
     if !access.allows(scope, Some(project), None) {
-        return Err(ApiError::forbidden(
-            "grant does not allow this operation",
-        ));
+        return Err(ApiError::forbidden("grant does not allow this operation"));
     }
     service::apps::app_or_404(state, project).await
 }
 
-
-async fn audit(
-    state: &AppState,
-    access: &Access,
-    action: &str,
-    project: &str,
-    outcome: &str,
-) {
+async fn audit(state: &AppState, access: &Access, action: &str, project: &str, outcome: &str) {
     if let Err(e) = authority::write_audit(
         &state.pool,
         &authority::AuditEntry {
@@ -354,16 +343,11 @@ pub async fn list_snapshots(
 }
 
 /// `backups_keep` for one project: the limits-set value, else the default.
+/// Shares the clamp with the retention sweep through the service helper.
 pub async fn backups_keep_for(pool: &sqlx::SqlitePool, app_id: &str) -> i64 {
-    let keep: Option<i64> = sqlx::query_scalar(
-        "SELECT backups_keep FROM project_retention WHERE app_id = ?",
+    crate::service::limits::effective_backups_keep_for(
+        crate::service::limits::get_retention(pool, app_id).await,
     )
-    .bind(app_id)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None)
-    .flatten();
-    keep.unwrap_or(DEFAULT_BACKUPS_KEEP).clamp(MIN_BACKUPS_KEEP, MAX_BACKUPS_KEEP)
 }
 
 /// A temp file that removes itself on drop: any early return — a refused
@@ -476,8 +460,7 @@ pub async fn create_snapshot(
     database: &str,
     note: Option<String>,
 ) -> Result<SnapshotView, ApiError> {
-    let app = resolve(state, access, project, Scope::ProjectDataWrite)
-    .await?;
+    let app = resolve(state, access, project, Scope::ProjectDataWrite).await?;
     let database = segment(database, "database")?.to_string();
     let note = note.unwrap_or_default();
     if note.len() > 280 {
@@ -504,13 +487,11 @@ pub async fn create_snapshot(
         &tmp_path,
     )
     .await?;
-    let size_bytes = std::fs::metadata(&tmp_path)
-        .map(|m| m.len())
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "snapshot dump unreadable");
-            ApiError::internal("internal error")
-        })?;
-    if size_bytes > max_dump_bytes() {
+    let size_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "snapshot dump unreadable");
+        ApiError::internal("internal error")
+    })?;
+    if size_bytes > max_dump_bytes(state) {
         return Err(ApiError::bad(
             "snapshot too large to restore; slim the database first",
         ));
@@ -536,8 +517,7 @@ pub async fn download_snapshot(
     database: &str,
     snapshot_id: &str,
 ) -> Result<SnapshotDownload, ApiError> {
-    let app = resolve(state, access, project, Scope::ProjectDataRead)
-    .await?;
+    let app = resolve(state, access, project, Scope::ProjectDataRead).await?;
     let database = segment(database, "database")?;
     let snapshot_id = segment(snapshot_id, "snapshot")?;
     let row: Option<SnapshotView> = sqlx::query_as(
@@ -569,12 +549,13 @@ pub async fn download_snapshot(
     let Some(store_key) = store_key else {
         return Err(ApiError::not_found("snapshot not found"));
     };
-    let download_url = s3::s3_presign_get(&state.config, &store_key, DOWNLOAD_TTL).map_err(|e| {
-        tracing::warn!(error = %format!("{e:#}"), "snapshot presign failed");
-        ApiError::internal("data store unavailable")
-    })?;
-    let expires_at =
-        chrono::Utc::now() + chrono::Duration::from_std(DOWNLOAD_TTL).unwrap_or(chrono::Duration::hours(1));
+    let download_url =
+        s3::s3_presign_get(&state.config, &store_key, DOWNLOAD_TTL).map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "snapshot presign failed");
+            ApiError::internal("data store unavailable")
+        })?;
+    let expires_at = chrono::Utc::now()
+        + chrono::Duration::from_std(DOWNLOAD_TTL).unwrap_or(chrono::Duration::hours(1));
     audit(state, access, "d1.snapshot.download", &app.id, "ok").await;
     Ok(SnapshotDownload {
         snapshot,
@@ -594,8 +575,7 @@ pub async fn restore_snapshot(
     database: &str,
     snapshot_id: &str,
 ) -> Result<RestoreResult, ApiError> {
-    let app = resolve(state, access, project, Scope::ProjectDataWrite)
-    .await?;
+    let app = resolve(state, access, project, Scope::ProjectDataWrite).await?;
     let database = segment(database, "database")?.to_string();
     let snapshot_id = segment(snapshot_id, "snapshot")?.to_string();
     let row: Option<SnapshotView> = sqlx::query_as(
@@ -620,7 +600,9 @@ pub async fn restore_snapshot(
     };
     s3::s3_cp_download(
         &state.config,
-        &state.config.s3_uri(&snapshot_store_key(&state.pool, &snapshot.id).await?),
+        &state
+            .config
+            .s3_uri(&snapshot_store_key(&state.pool, &snapshot.id).await?),
         &tmp_path,
     )
     .await
@@ -632,7 +614,7 @@ pub async fn restore_snapshot(
         tracing::warn!(error = %format!("{e:#}"), "snapshot dump unreadable");
         ApiError::internal("internal error")
     })?;
-    if sql.len() as u64 > max_dump_bytes() {
+    if sql.len() as u64 > max_dump_bytes(state) {
         return Err(ApiError::bad(
             "snapshot too large to restore; slim the database first",
         ));
@@ -647,9 +629,8 @@ pub async fn restore_snapshot(
         Some(format!("pre-restore {}", snapshot.id)),
     )
     .await
-    .map_err(|e| {
+    .inspect_err(|_| {
         tracing::warn!("pre-restore snapshot failed; restore refused");
-        e
     })?;
     farol_data::d1_exec(
         state,
@@ -696,25 +677,25 @@ pub async fn delete_snapshot(
     database: &str,
     snapshot_id: &str,
 ) -> Result<(), ApiError> {
-    let app = resolve(state, access, project, Scope::ProjectDataWrite)
-    .await?;
+    let app = resolve(state, access, project, Scope::ProjectDataWrite).await?;
     let database = segment(database, "database")?;
     let snapshot_id = segment(snapshot_id, "snapshot")?;
     let store_key = snapshot_store_key_scoped(&state.pool, &app.id, database, snapshot_id).await?;
     if let Err(e) = s3::s3_delete_key(&state.config, &store_key).await {
         tracing::warn!(error = %format!("{e:#}"), snapshot = snapshot_id, "snapshot object delete failed");
     }
-    let deleted = sqlx::query("DELETE FROM d1_snapshot WHERE id = ? AND app_id = ? AND database = ?")
-        .bind(snapshot_id)
-        .bind(&app.id)
-        .bind(database)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "snapshot delete failed");
-            ApiError::internal("internal error")
-        })?
-        .rows_affected();
+    let deleted =
+        sqlx::query("DELETE FROM d1_snapshot WHERE id = ? AND app_id = ? AND database = ?")
+            .bind(snapshot_id)
+            .bind(&app.id)
+            .bind(database)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "snapshot delete failed");
+                ApiError::internal("internal error")
+            })?
+            .rows_affected();
     if deleted == 0 {
         return Err(ApiError::not_found("snapshot not found"));
     }
@@ -845,10 +826,7 @@ mod tests {
 
     /// A real instance grant minted in runner SQLite, authenticated back to
     /// an [`Access`] for the service calls (plus its bearer for HTTP).
-    async fn instance_grant(
-        pool: &sqlx::SqlitePool,
-        scopes: &[Scope],
-    ) -> (Access, String) {
+    async fn instance_grant(pool: &sqlx::SqlitePool, scopes: &[Scope]) -> (Access, String) {
         let principal = new_id();
         crate::authority::create_principal(pool, &principal, "operator", "test")
             .await
@@ -946,7 +924,12 @@ mod tests {
         let (_, admin) = instance_grant(&h.state.pool, &[Scope::ProjectDataRead]).await;
         let (status, page) = http(&h, "GET", &path, Some(&admin)).await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        assert_eq!(page.get("snapshots").and_then(|v| v.as_array()).map(|v| v.len()), Some(0));
+        assert_eq!(
+            page.get("snapshots")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len()),
+            Some(0)
+        );
         h.finish().await;
     }
 
@@ -995,14 +978,120 @@ mod tests {
         let (status, _) = http(
             &h,
             "POST",
-            &format!(
-                "/v2/projects/{}/data/d1/db/snapshots/nope/restore",
-                app.id
-            ),
+            &format!("/v2/projects/{}/data/d1/db/snapshots/nope/restore", app.id),
             Some(&bearer),
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        h.finish().await;
+    }
+
+    /// Hermetic store round-trip against the recording S3 stub (PUT and
+    /// DELETE answer 200, presigning is offline): a dump written to a temp
+    /// file stores, lists, presigns and deletes, so the row lifecycle is
+    /// covered without a live fleet or bucket. The cello export lane itself
+    /// is covered by the storage e2e spec.
+    #[tokio::test]
+    async fn snapshot_store_lists_presigns_and_deletes() {
+        let h = Harness::new().await;
+        let app = h.seed_app("snap-roundtrip").await;
+        let (access, _) = instance_grant(
+            &h.state.pool,
+            &[Scope::ProjectDataRead, Scope::ProjectDataWrite],
+        )
+        .await;
+        let tmp = std::env::temp_dir().join(format!("noite-snap-test-{}.sql", new_id()));
+        std::fs::write(&tmp, "CREATE TABLE t(x); INSERT INTO t VALUES (1);").expect("dump file");
+        let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) as i64;
+        let stored = store_dump(&h.state, &access, &app, "db", "roundtrip", &tmp, size)
+            .await
+            .expect("store dump");
+        assert_eq!(stored.size_bytes, size);
+        let page = list_snapshots(
+            &h.state,
+            &access,
+            &app.id,
+            "db",
+            SnapshotListQuery::default(),
+        )
+        .await
+        .expect("list");
+        assert_eq!(page.snapshots.len(), 1);
+        assert_eq!(page.snapshots[0].id, stored.id);
+        assert!(page.next_cursor.is_none());
+        let download = download_snapshot(&h.state, &access, &app.id, "db", &stored.id)
+            .await
+            .expect("download");
+        assert_eq!(download.snapshot.id, stored.id);
+        assert!(
+            download.download_url.contains(&stored.id),
+            "presigned URL names the stored key"
+        );
+        delete_snapshot(&h.state, &access, &app.id, "db", &stored.id)
+            .await
+            .expect("delete");
+        let page = list_snapshots(
+            &h.state,
+            &access,
+            &app.id,
+            "db",
+            SnapshotListQuery::default(),
+        )
+        .await
+        .expect("list after delete");
+        assert!(page.snapshots.is_empty());
+        h.finish().await;
+    }
+
+    /// Lowering `backups_keep` prunes without a new snapshot: the second
+    /// store past a keep of 1 deletes the first dump's row (the stub's
+    /// DELETE answers 200, so the object side succeeds too).
+    #[tokio::test]
+    async fn snapshot_keep_enforced_on_create() {
+        let h = Harness::new().await;
+        let app = h.seed_app("snap-keep").await;
+        let (access, _) = instance_grant(
+            &h.state.pool,
+            &[Scope::ProjectDataRead, Scope::ProjectDataWrite],
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO project_retention (app_id, log_retention_days, backups_keep, updated_at)              VALUES (?, NULL, 1, ?)",
+        )
+        .bind(&app.id)
+        .bind(crate::models::now_iso())
+        .execute(&h.state.pool)
+        .await
+        .expect("retention row");
+        for name in ["first", "second"] {
+            let tmp = std::env::temp_dir().join(format!("noite-snap-test-{}-{name}.sql", new_id()));
+            std::fs::write(&tmp, "SELECT 1;").expect("dump file");
+            let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) as i64;
+            let stored = store_dump(&h.state, &access, &app, "db", name, &tmp, size)
+                .await
+                .expect("store dump");
+            // Force the age order: wall-clock millis could tie.
+            if name == "first" {
+                sqlx::query(
+                    "UPDATE d1_snapshot SET created_at = '2026-01-01T00:00:00.000Z' WHERE id = ?",
+                )
+                .bind(&stored.id)
+                .execute(&h.state.pool)
+                .await
+                .expect("age the first dump");
+            }
+        }
+        let page = list_snapshots(
+            &h.state,
+            &access,
+            &app.id,
+            "db",
+            SnapshotListQuery::default(),
+        )
+        .await
+        .expect("list");
+        assert_eq!(page.snapshots.len(), 1);
+        assert_eq!(page.snapshots[0].note, "second");
         h.finish().await;
     }
 

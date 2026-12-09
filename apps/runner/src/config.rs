@@ -1613,6 +1613,11 @@ pub struct Config {
     /// Days of telemetry kept everywhere (RUNNER_TELEMETRY_RETENTION_DAYS):
     /// Cello's bucket prune, the metric table prune and the glob floor.
     pub telemetry_retention_days: i64,
+    /// Largest D1 snapshot dump kept or restored, in bytes
+    /// (`NOITE_SNAPSHOT_MAX_BYTES`, default 32 MiB like Outer's `MAX_DUMP_BYTES`):
+    /// dumps are files on disk (never buffered whole in memory), and past this
+    /// cap create refuses instead of storing a dump the restore could not replay.
+    pub snapshot_max_bytes: u64,
     /// Cello OTel bucket-flush interval in ms (`CELLO_OTEL_FLUSH_MS`), and the
     /// ingest tick cadence (spec T3.4). 30 s means ~6x fewer Parquet PUTs and
     /// files than the old 5 s; dashboards lag live traffic by up to ~40 s.
@@ -2268,6 +2273,12 @@ impl Config {
                 "an integer",
                 &mut env_problems,
             ),
+            snapshot_max_bytes: env_num(
+                "NOITE_SNAPSHOT_MAX_BYTES",
+                32 * 1024 * 1024,
+                "a non-negative integer",
+                &mut env_problems,
+            ),
             otel_flush_ms: env_num(
                 "RUNNER_OTEL_FLUSH_MS",
                 30000,
@@ -2408,8 +2419,8 @@ impl Config {
         if self.stop_budget_ms < 5000 {
             problems.push("NOITE_STOP_BUDGET_MS must be >= 5000".into());
         }
-        if self.telemetry_retention_days < 1 {
-            problems.push("RUNNER_TELEMETRY_RETENTION_DAYS must be >= 1".into());
+        if self.snapshot_max_bytes < 1024 * 1024 {
+            problems.push("NOITE_SNAPSHOT_MAX_BYTES must be >= 1048576".into());
         }
         // Cello's own default is the floor: shorter only self-fences fleets
         // sooner on a slow store, and 0 would stop every Cello node from booting.
@@ -2864,6 +2875,7 @@ pub(crate) fn config_for_tests() -> Config {
         ci_docker_bin: "noite-test-no-container-cli".into(),
         telemetry_retention_days: 30,
         otel_flush_ms: 30000,
+        snapshot_max_bytes: 32 * 1024 * 1024,
         build_uid_base: None,
         build_uid_range: BUILD_UID_RANGE,
         app_uid_base: None,

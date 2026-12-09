@@ -34,6 +34,7 @@ mod ingest;
 mod otel;
 mod parquet_io;
 mod plan;
+mod retention;
 mod tick;
 
 pub use cpu::otel_env;

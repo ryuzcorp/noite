@@ -36,6 +36,18 @@ const MAX_EDGE_RPM: i64 = 600_000;
 const MIN_FLEET_MEMORY_MB: i64 = 64;
 const MAX_FLEET_MEMORY_MB: i64 = 1_048_576;
 
+/// Bounds on `log_retention_days` through limits: at least a day (the sweep
+/// below coarsens to whole days), at most a year. `None` keeps the platform
+/// default (`RUNNER_TELEMETRY_RETENTION_DAYS`).
+pub const MIN_LOG_RETENTION_DAYS: i64 = 1;
+pub const MAX_LOG_RETENTION_DAYS: i64 = 365;
+/// Snapshots kept per database when the project sets no `backups_keep`.
+pub const DEFAULT_BACKUPS_KEEP: i64 = 7;
+/// Bounds on `backups_keep` through limits: at least one (the restore safety
+/// net), at most a month of daily dumps.
+pub const MIN_BACKUPS_KEEP: i64 = 1;
+pub const MAX_BACKUPS_KEEP: i64 = 31;
+
 /// Bounds on a per-app idle-sleep override in seconds: below a minute the
 /// sweep would park an app between two normal requests, so a typo'd `5`
 /// refuses loudly instead of flapping the fleet. `0` means never sleep; the
@@ -87,11 +99,70 @@ pub struct LimitsView {
     pub index_policy: String,
     /// Monthly request cap (`None` = off).
     pub monthly_cap: Option<i64>,
+    /// Log retention in days (`None` = platform default). Caps how long
+    /// per-project logs, errors and hourly rollups survive the sweep.
+    pub log_retention_days: Option<i64>,
+    /// D1 snapshots kept per database (`None` = 7). The oldest dumps past
+    /// the keep count are deleted, object first, then the row.
+    pub backups_keep: Option<i64>,
     pub per_client: bool,
     pub defaults: LimitDefaults,
 }
 
-fn limits_view(cfg: &Config, limit: &AppLimit, edge: &crate::models::ProjectEdge) -> LimitsView {
+/// One project's retention overrides (`None` = platform default), as the
+/// `project_retention` row holds them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Retention {
+    pub log_retention_days: Option<i64>,
+    pub backups_keep: Option<i64>,
+}
+
+/// Read one project's retention overrides. No row (or NULL columns) means
+/// platform defaults; out-of-range stored values clamp rather than fail the
+/// read, so an old row never breaks the settings page.
+pub async fn get_retention(pool: &sqlx::SqlitePool, app_id: &str) -> Retention {
+    let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT log_retention_days, backups_keep FROM project_retention WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (days, keep) = row.unwrap_or((None, None));
+    Retention {
+        log_retention_days: days
+            .filter(|v| (MIN_LOG_RETENTION_DAYS..=MAX_LOG_RETENTION_DAYS).contains(v)),
+        backups_keep: keep.filter(|v| (MIN_BACKUPS_KEEP..=MAX_BACKUPS_KEEP).contains(v)),
+    }
+}
+
+/// Effective log retention in days: the project's override, else the
+/// platform default. Always at least one.
+pub async fn effective_log_days(state: &AppState, app_id: &str) -> i64 {
+    let retention = get_retention(&state.pool, app_id).await;
+    retention
+        .log_retention_days
+        .unwrap_or(state.config.telemetry_retention_days)
+        .max(1)
+}
+
+/// Effective keep from an already-read [`Retention`]: the pool-level read
+/// the snapshot keep and the retention sweep share, so the two never
+/// diverge.
+pub fn effective_backups_keep_for(retention: Retention) -> i64 {
+    retention
+        .backups_keep
+        .unwrap_or(DEFAULT_BACKUPS_KEEP)
+        .clamp(MIN_BACKUPS_KEEP, MAX_BACKUPS_KEEP)
+}
+
+fn limits_view(
+    cfg: &Config,
+    limit: &AppLimit,
+    edge: &crate::models::ProjectEdge,
+    retention: Retention,
+) -> LimitsView {
     LimitsView {
         client_rpm: limit.client_rpm,
         app_rpm: limit.app_rpm,
@@ -99,6 +170,8 @@ fn limits_view(cfg: &Config, limit: &AppLimit, edge: &crate::models::ProjectEdge
         sleep_after_s: limit.sleep_after_s,
         index_policy: edge.index_policy.clone(),
         monthly_cap: edge.monthly_cap,
+        log_retention_days: retention.log_retention_days,
+        backups_keep: retention.backups_keep,
         per_client: cfg.edge_sees_clients(),
         defaults: LimitDefaults {
             client_rpm: cfg.edge.client_rpm,
@@ -146,7 +219,8 @@ pub async fn get(state: &AppState, id: &str) -> Result<LimitsView, ApiError> {
     let edge = db::get_project_edge(&state.pool, &app.id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(limits_view(&state.config, &limit, &edge))
+    let retention = get_retention(&state.pool, &app.id).await;
+    Ok(limits_view(&state.config, &limit, &edge, retention))
 }
 
 /// The limit fields ride as one argument each: they map 1:1 onto the
@@ -161,6 +235,8 @@ pub async fn set(
     sleep_after_s: Option<i64>,
     monthly_cap: Option<i64>,
     index_policy: Option<String>,
+    log_retention_days: Option<i64>,
+    backups_keep: Option<i64>,
     role: Option<&str>,
 ) -> Result<LimitsView, ApiError> {
     require(role, "admin")?;
@@ -183,6 +259,20 @@ pub async fn set(
         }
         v => v,
     };
+    if let Some(v) = log_retention_days {
+        if !(MIN_LOG_RETENTION_DAYS..=MAX_LOG_RETENTION_DAYS).contains(&v) {
+            return Err(ApiError::bad(format!(
+                "log_retention_days must be between {MIN_LOG_RETENTION_DAYS} and {MAX_LOG_RETENTION_DAYS}"
+            )));
+        }
+    }
+    if let Some(v) = backups_keep {
+        if !(MIN_BACKUPS_KEEP..=MAX_BACKUPS_KEEP).contains(&v) {
+            return Err(ApiError::bad(format!(
+                "backups_keep must be between {MIN_BACKUPS_KEEP} and {MAX_BACKUPS_KEEP}"
+            )));
+        }
+    }
     // Absent edge fields keep the stored policy: an unrelated limits write
     // must never silently clear a `noindex` or reset the month count.
     let app = app_or_404(state, id).await?;
@@ -227,10 +317,24 @@ pub async fn set(
     db::set_project_edge(&state.pool, &edge)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO project_retention (app_id, log_retention_days, backups_keep, updated_at)          VALUES (?, ?, ?, ?)          ON CONFLICT (app_id) DO UPDATE SET log_retention_days = excluded.log_retention_days,          backups_keep = excluded.backups_keep, updated_at = excluded.updated_at",
+    )
+    .bind(&app.id)
+    .bind(log_retention_days)
+    .bind(backups_keep)
+    .bind(crate::models::now_iso())
+    .execute(&state.pool)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "edge push after limits change");
     }
-    Ok(limits_view(&state.config, &limit, &edge))
+    let retention = Retention {
+        log_retention_days,
+        backups_keep,
+    };
+    Ok(limits_view(&state.config, &limit, &edge, retention))
 }
 
 #[cfg(test)]
@@ -306,13 +410,13 @@ mod tests {
         let app = seed_app(&state, "gated").await;
         // No role is a refusal, never a default.
         assert!(matches!(
-            set(&state, &app.id, None, None, None, None, None, None, None).await,
+            set(&state, &app.id, None, None, None, None, None, None, None, None, None).await,
             Err(ApiError::Forbidden(_))
         ));
         // A viewer or pusher writes nothing here.
         for role in [Some("view"), Some("push")] {
             assert!(matches!(
-                set(&state, &app.id, None, None, None, None, None, None, role).await,
+                set(&state, &app.id, None, None, None, None, None, None, None, None, role).await,
                 Err(ApiError::Forbidden(_))
             ));
         }
@@ -322,6 +426,8 @@ mod tests {
             &app.id,
             Some(100),
             Some(200),
+            None,
+            None,
             None,
             None,
             None,
@@ -402,6 +508,8 @@ mod tests {
             Some(3600),
             None,
             None,
+            None,
+            None,
             ADMIN,
         )
         .await
@@ -410,9 +518,11 @@ mod tests {
         let reread = get(&state, &app.id).await.expect("get");
         assert_eq!(reread.sleep_after_s, Some(3600));
         // Clearing returns the row to all-defaults (deleted).
-        let cleared = set(&state, &app.id, None, None, None, None, None, None, ADMIN)
-            .await
-            .expect("admin clears");
+        let cleared = set(
+            &state, &app.id, None, None, None, None, None, None, None, None, ADMIN,
+        )
+        .await
+        .expect("admin clears");
         assert_eq!(cleared.sleep_after_s, None);
         assert!(
             set(
@@ -424,11 +534,98 @@ mod tests {
                 Some(30),
                 None,
                 None,
+                None,
+                None,
                 ADMIN
             )
             .await
             .is_err(),
             "set refuses below-floor sleep"
         );
+    }
+
+    #[tokio::test]
+    async fn retention_overrides_round_trip_through_set() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "retained").await;
+        // Unset reads as platform defaults.
+        let fresh = get(&state, &app.id).await.expect("get");
+        assert_eq!(fresh.log_retention_days, None);
+        assert_eq!(fresh.backups_keep, None);
+        assert_eq!(
+            effective_log_days(&state, &app.id).await,
+            state.config.telemetry_retention_days
+        );
+        // Set persists and reads back.
+        let view = set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(7),
+            Some(3),
+            ADMIN,
+        )
+        .await
+        .expect("admin sets retention");
+        assert_eq!(view.log_retention_days, Some(7));
+        assert_eq!(view.backups_keep, Some(3));
+        let reread = get(&state, &app.id).await.expect("get");
+        assert_eq!(reread.log_retention_days, Some(7));
+        assert_eq!(reread.backups_keep, Some(3));
+        assert_eq!(effective_log_days(&state, &app.id).await, 7);
+        assert_eq!(
+            effective_backups_keep_for(get_retention(&state.pool, &app.id).await),
+            3
+        );
+        // Clearing returns to platform defaults.
+        let cleared = set(
+            &state, &app.id, None, None, None, None, None, None, None, None, ADMIN,
+        )
+        .await
+        .expect("admin clears");
+        assert_eq!(cleared.log_retention_days, None);
+        assert_eq!(cleared.backups_keep, None);
+    }
+
+    #[tokio::test]
+    async fn retention_bounds_hold() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "bounded").await;
+        for (days, keep) in [
+            (Some(0), None),
+            (Some(366), None),
+            (None, Some(0)),
+            (None, Some(32)),
+        ] {
+            assert!(
+                set(&state, &app.id, None, None, None, None, None, None, days, keep, ADMIN)
+                    .await
+                    .is_err(),
+                "set refuses out-of-range retention (days={days:?}, keep={keep:?})"
+            );
+        }
+        set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+            Some(31),
+            ADMIN,
+        )
+        .await
+        .expect("edges accepted");
+        // A failed write stores nothing.
+        let reread = get(&state, &app.id).await.expect("get");
+        assert_eq!(reread.log_retention_days, Some(1));
     }
 }

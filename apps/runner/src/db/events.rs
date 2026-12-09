@@ -88,9 +88,9 @@ pub async fn list_app_events_after(
     after_rowid: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<(i64, AppEvent)>> {
-    let rows: Vec<EventCursorRow> = match channel {
-        Some(c) => {
-            sqlx::query_as(
+    let rows: Vec<EventCursorRow> =
+        match channel {
+            Some(c) => sqlx::query_as(
                 r#"SELECT rowid, id, app_id, channel, event, description, icon, tags, user_id, ts
                    FROM app_event WHERE app_id = ? AND channel = ? AND rowid > ?
                    ORDER BY rowid ASC LIMIT ?"#,
@@ -100,10 +100,8 @@ pub async fn list_app_events_after(
             .bind(after_rowid)
             .bind(limit)
             .fetch_all(pool)
-            .await
-        }
-        None => {
-            sqlx::query_as(
+            .await,
+            None => sqlx::query_as(
                 r#"SELECT rowid, id, app_id, channel, event, description, icon, tags, user_id, ts
                    FROM app_event WHERE app_id = ? AND rowid > ?
                    ORDER BY rowid ASC LIMIT ?"#,
@@ -112,9 +110,8 @@ pub async fn list_app_events_after(
             .bind(after_rowid)
             .bind(limit)
             .fetch_all(pool)
-            .await
-        }
-    }?;
+            .await,
+        }?;
     Ok(rows.into_iter().map(|row| (row.rowid, row.event)).collect())
 }
 

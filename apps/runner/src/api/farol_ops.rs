@@ -183,6 +183,10 @@ pub struct SettingsLimits {
     pub sleep_after_s: Option<i64>,
     pub monthly_cap: Option<i64>,
     pub index_policy: String,
+    /// Log retention in days (`None` = platform default).
+    pub log_retention_days: Option<i64>,
+    /// D1 snapshots kept per database (`None` = 7).
+    pub backups_keep: Option<i64>,
 }
 
 /// Project settings as v2 serves them: safe identity fields plus the
@@ -215,6 +219,10 @@ pub struct PatchSettingsBody {
     pub sleep_after_s: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt")]
     pub monthly_cap: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub log_retention_days: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub backups_keep: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt_string")]
     pub index_policy: Option<Option<String>>,
 }
@@ -275,6 +283,12 @@ pub struct PutLimitsBody {
     pub monthly_cap: Option<i64>,
     #[serde(default)]
     pub index_policy: Option<String>,
+    /// Log retention in days (`None` = platform default).
+    #[serde(default)]
+    pub log_retention_days: Option<i64>,
+    /// D1 snapshots kept per database (`None` = 7).
+    #[serde(default)]
+    pub backups_keep: Option<i64>,
 }
 
 /// Query shape of the metrics/log/error reads: the optional preview
@@ -1360,6 +1374,8 @@ fn settings_limits(view: &service::limits::LimitsView) -> SettingsLimits {
         sleep_after_s: view.sleep_after_s,
         monthly_cap: view.monthly_cap,
         index_policy: view.index_policy.clone(),
+        log_retention_days: view.log_retention_days,
+        backups_keep: view.backups_keep,
     }
 }
 
@@ -1399,7 +1415,9 @@ pub async fn patch_settings(
     let limits_touched = body.client_rpm.is_some()
         || body.app_rpm.is_some()
         || body.memory_mb.is_some()
-        || body.sleep_after_s.is_some();
+        || body.sleep_after_s.is_some()
+        || body.log_retention_days.is_some()
+        || body.backups_keep.is_some();
     // The endpoint is a mutation either way: an empty patch still needs a
     // write scope before it reads anything back.
     let project = require_mutation(
@@ -1461,6 +1479,9 @@ async fn apply_limits_patch(
         body.index_policy
             .clone()
             .unwrap_or(Some(current.index_policy.clone())),
+        body.log_retention_days
+            .unwrap_or(current.log_retention_days),
+        body.backups_keep.unwrap_or(current.backups_keep),
         Some("admin"),
     )
     .await?;
@@ -1645,6 +1666,8 @@ pub async fn put_limits_v2(
         body.sleep_after_s,
         body.monthly_cap,
         body.index_policy,
+        body.log_retention_days,
+        body.backups_keep,
         Some("admin"),
     )
     .await;
@@ -2038,6 +2061,8 @@ async fn put_limits_handler(
             sleep_after_s: body.sleep_after_s,
             monthly_cap: body.monthly_cap,
             index_policy: body.index_policy,
+            log_retention_days: body.log_retention_days,
+            backups_keep: body.backups_keep,
         },
     )
     .await

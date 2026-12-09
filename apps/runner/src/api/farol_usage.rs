@@ -19,13 +19,18 @@
 //!   hourly peaks across environments).
 //! - `log_bytes`: ingested log bytes per project-hour, summed over the
 //!   project's environments.
-//! - `d1_bytes` / `r2_bytes`: storage gauges for the current hour, measured
+//! - `durable_bytes` / `r2_bytes`: storage gauges for the current hour, measured
 //!   from the bucket at read time: `r2/` prefix bytes are R2 objects, all
 //!   other bytes under the fleet prefix are D1 durability plus co-located
 //!   engine state (there is no separate DO kind). A storage kind that cannot
 //!   be measured (bucket unreachable, prefix truncated past the page cap) is
 //!   omitted for that project — the page never fails because the bucket is
 //!   slow. Egress is not tracked anywhere, so there is no egress kind.
+//!   `durable_bytes` counts every byte under the fleet prefix that is not an
+//!   R2 object: the D1 SQLite files and journals plus the co-located Cello
+//!   engine state (DO snapshots, lease and fence artefacts) that shares the
+//!   prefix. Backups under `backups/` are outside the fleet prefix and never
+//!   counted. There is no separate DO kind and no per-database split.
 //!
 //! At-least-once: counter kinds are stable per `(project, kind, window)`,
 //! but the storage gauges re-emit while their hour is current — a consumer
@@ -66,7 +71,7 @@ pub struct UsageRecord {
     /// Project id (stable; Outer maps it through its labels).
     pub project: String,
     /// `requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,
-    /// `d1_bytes` or `r2_bytes`.
+    /// `durable_bytes` or `r2_bytes`.
     pub kind: String,
     /// Minute (`…T07:42:00Z`) for per-minute kinds, hour
     /// (`…T07:00:00Z`) for hourly kinds and gauges.
@@ -136,7 +141,7 @@ const KINDS: &[&str] = &[
     "cpu_ms",
     "memory_bytes",
     "log_bytes",
-    "d1_bytes",
+    "durable_bytes",
     "r2_bytes",
 ];
 
@@ -199,10 +204,7 @@ pub async fn read_usage(
     // `allows` on an instance grant with an instance scope is exact; project
     // and target grants are refused above by the same check (their resource
     // is not `Instance`). Belt and braces: only instance grants proceed.
-    if !matches!(
-        access.resource,
-        crate::authority::Resource::Instance
-    ) {
+    if !matches!(access.resource, crate::authority::Resource::Instance) {
         audit_read(&state.pool, access, query.project.as_deref(), "denied").await;
         return Err(ApiError::forbidden(
             "reading usage requires the instance:usage scope",
@@ -236,14 +238,10 @@ pub async fn read_usage(
     let want = limit + 1;
     let mut merged: Vec<UsageRecord> = Vec::new();
     if kinds.contains(&"requests") {
-        merged.extend(
-            requests_after(&state.pool, project, &since, &cursor_window, want).await?,
-        );
+        merged.extend(requests_after(&state.pool, project, &since, &cursor_window, want).await?);
     }
     if kinds.contains(&"build_ms") {
-        merged.extend(
-            builds_after(&state.pool, project, &since, &cursor_window, want).await?,
-        );
+        merged.extend(builds_after(&state.pool, project, &since, &cursor_window, want).await?);
     }
     if kinds.contains(&"cpu_ms") || kinds.contains(&"memory_bytes") {
         merged.extend(
@@ -251,23 +249,18 @@ pub async fn read_usage(
         );
     }
     if kinds.contains(&"log_bytes") {
-        merged.extend(
-            logs_after(&state.pool, project, &since, &cursor_window, want).await?,
-        );
+        merged.extend(logs_after(&state.pool, project, &since, &cursor_window, want).await?);
     }
-    if kinds.iter().any(|k| *k == "d1_bytes" || *k == "r2_bytes") {
-        merged.extend(
-            storage_gauges(state, project, &since, &cursor_window, &kinds).await,
-        );
+    if kinds
+        .iter()
+        .any(|k| *k == "durable_bytes" || *k == "r2_bytes")
+    {
+        merged.extend(storage_gauges(state, project, &since, &cursor_window, &kinds).await);
     }
     // The keyset filter: strictly past the cursor, at or after `since`.
     merged.retain(|r| {
         r.window >= since
-            && (
-                    r.window.as_str(),
-                    r.project.as_str(),
-                    r.kind.as_str(),
-                )
+            && (r.window.as_str(), r.project.as_str(), r.kind.as_str())
                 > (
                     cursor_window.as_str(),
                     cursor_project.as_str(),
@@ -283,9 +276,7 @@ pub async fn read_usage(
     });
     let has_more = merged.len() > limit;
     let mut records: Vec<UsageRecord> = merged.into_iter().take(limit).collect();
-    let next_cursor = has_more
-        .then(|| records.last().map(page_cursor))
-        .flatten();
+    let next_cursor = has_more.then(|| records.last().map(page_cursor)).flatten();
     // Re-sort defensively: the merge already orders, this is the page
     // invariant in one place.
     records.sort_by(|a, b| {
@@ -552,7 +543,7 @@ fn hour_of_ts(ts_us: i64) -> String {
 }
 
 /// Storage gauges for the current hour: `r2_bytes` under the fleet prefix's
-/// `r2/` segment, `d1_bytes` everything else there. Measured live at read
+/// `r2/` segment, `durable_bytes` everything else there. Measured live at read
 /// time; a project whose prefix cannot be listed exactly is omitted (warned),
 /// never estimated.
 async fn storage_gauges(
@@ -587,10 +578,10 @@ async fn storage_gauges(
                 value: r2,
             });
         }
-        if kinds.contains(&"d1_bytes") {
+        if kinds.contains(&"durable_bytes") {
             records.push(UsageRecord {
                 project: app.id.clone(),
-                kind: "d1_bytes".to_string(),
+                kind: "durable_bytes".to_string(),
                 window: window.clone(),
                 value: d1,
             });
@@ -599,7 +590,7 @@ async fn storage_gauges(
     records
 }
 
-/// `(r2_bytes, d1_bytes)` for one project, or `None` when the prefix cannot
+/// `(r2_bytes, durable_bytes)` for one project, or `None` when the prefix cannot
 /// be listed exactly (truncated past the page cap, bucket unreachable): the
 /// caller omits the kind rather than guessing.
 async fn measure_storage(state: &AppState, app: &crate::models::App) -> Option<(i64, i64)> {
@@ -619,7 +610,11 @@ async fn measure_storage(state: &AppState, app: &crate::models::App) -> Option<(
         .await
         .ok()?;
         for object in &page.objects {
-            if object.key.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with("r2/")) {
+            if object
+                .key
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with("r2/"))
+            {
                 r2_bytes += object.size;
             } else {
                 other_bytes += object.size;
@@ -627,7 +622,10 @@ async fn measure_storage(state: &AppState, app: &crate::models::App) -> Option<(
         }
         continuation = page.next;
         if continuation.is_none() {
-            return Some((r2_bytes.min(i64::MAX as u64) as i64, other_bytes.min(i64::MAX as u64) as i64));
+            return Some((
+                r2_bytes.min(i64::MAX as u64) as i64,
+                other_bytes.min(i64::MAX as u64) as i64,
+            ));
         }
     }
     tracing::warn!(project = %app.id, "storage gauge truncated past the page cap; omitting");
@@ -674,10 +672,7 @@ mod tests {
 
     /// A real instance grant minted in runner SQLite, authenticated back to
     /// an [`Access`] for the service calls (plus its bearer for HTTP).
-    async fn instance_grant(
-        pool: &sqlx::SqlitePool,
-        scopes: &[Scope],
-    ) -> (Access, String) {
+    async fn instance_grant(pool: &sqlx::SqlitePool, scopes: &[Scope]) -> (Access, String) {
         let principal = new_id();
         crate::authority::create_principal(pool, &principal, "operator", "test")
             .await
@@ -734,10 +729,16 @@ mod tests {
         };
         let cursor = page_cursor(&record);
         let (window, project, kind) = split_cursor(&cursor).expect("round trip");
-        assert_eq!((window, project, kind), (record.window, record.project, record.kind));
+        assert_eq!(
+            (window, project, kind),
+            (record.window, record.project, record.kind)
+        );
         assert!(split_cursor("no-separators").is_err());
         assert!(split_cursor("w|p|bogus").is_err());
-        assert_eq!(minute_of("2026-12-09T07:42:11.123Z"), "2026-12-09T07:42:00Z");
+        assert_eq!(
+            minute_of("2026-12-09T07:42:11.123Z"),
+            "2026-12-09T07:42:00Z"
+        );
     }
 
     #[test]
@@ -783,8 +784,7 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
 
         // Unknown kinds are 400, never silently empty.
-        let (_, service) =
-            instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
         let (status, _) = http(&h, "/v2/usage?kind=bogus", Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
         h.finish().await;
@@ -796,8 +796,7 @@ mod tests {
     async fn usage_requests_round_trip() {
         let h = Harness::new().await;
         let app = h.seed_app("usage-req").await;
-        let (_, service) =
-            instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
         for (window, requests) in [
             ("2026-12-09T07:41:00Z", 11_i64),
             ("2026-12-09T07:42:00Z", 17_i64),
@@ -818,12 +817,24 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        let records = page.get("records").and_then(|v| v.as_array()).expect("records");
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].get("window").and_then(|v| v.as_str()), Some("2026-12-09T07:41:00Z"));
+        assert_eq!(
+            records[0].get("window").and_then(|v| v.as_str()),
+            Some("2026-12-09T07:41:00Z")
+        );
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(11));
-        assert_eq!(records[0].get("project").and_then(|v| v.as_str()), Some(app.id.as_str()));
-        let cursor = page.get("nextCursor").and_then(|v| v.as_str()).expect("cursor");
+        assert_eq!(
+            records[0].get("project").and_then(|v| v.as_str()),
+            Some(app.id.as_str())
+        );
+        let cursor = page
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .expect("cursor");
         let (status, next) = http(
             &h,
             &format!("/v2/usage?project={}&kind=requests&cursor={cursor}", app.id),
@@ -831,21 +842,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        let second = next.get("records").and_then(|v| v.as_array()).expect("records");
+        let second = next
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].get("window").and_then(|v| v.as_str()), Some(window));
+        assert_eq!(
+            second[0].get("window").and_then(|v| v.as_str()),
+            Some(window)
+        );
         assert_eq!(second[0].get("value").and_then(|v| v.as_i64()), Some(17));
-        assert!(next.get("nextCursor").is_none(), "last page carries no cursor");
+        assert!(
+            next.get("nextCursor").is_none(),
+            "last page carries no cursor"
+        );
         // Unknown projects read as empty pages, never errors.
-        let (status, empty) = http(
-            &h,
-            "/v2/usage?project=nope&kind=requests",
-            Some(&service),
-        )
-        .await;
+        let (status, empty) =
+            http(&h, "/v2/usage?project=nope&kind=requests", Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(
-            empty.get("records").and_then(|v| v.as_array()).map(|v| v.len()),
+            empty
+                .get("records")
+                .and_then(|v| v.as_array())
+                .map(|v| v.len()),
             Some(0)
         );
         h.finish().await;
@@ -857,8 +876,7 @@ mod tests {
     async fn usage_builds_from_terminal_deploys() {
         let h = Harness::new().await;
         let app = h.seed_app("usage-build").await;
-        let (_, service) =
-            instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
         let now = now_iso();
         sqlx::query(
             "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -891,10 +909,22 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        let records = page.get("records").and_then(|v| v.as_array()).expect("records");
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
         assert_eq!(records.len(), 1, "only the terminal row reports");
-        assert_eq!(records[0].get("kind").and_then(|v| v.as_str()), Some("build_ms"));
-        assert!(records[0].get("value").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+        assert_eq!(
+            records[0].get("kind").and_then(|v| v.as_str()),
+            Some("build_ms")
+        );
+        assert!(
+            records[0]
+                .get("value")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                > 0
+        );
         h.finish().await;
     }
 
@@ -903,8 +933,7 @@ mod tests {
     async fn usage_hourly_and_logs() {
         let h = Harness::new().await;
         let app = h.seed_app("usage-hour").await;
-        let (_, service) =
-            instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
         let hour = "2026-01-05T07:00:00Z";
         sqlx::query(
             "INSERT INTO metrics.app_hour (app_id, environment_id, bucket_hour, requests, cpu_ms, mem_max_bytes) VALUES (?, '', ?, 5, 120, 8192)",
@@ -930,18 +959,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        let records = page.get("records").and_then(|v| v.as_array()).expect("records");
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
         // The seeded 2026 hour predates the default 24 h `since`; an
         // explicit `since` reaches it.
         assert_eq!(records.len(), 0);
         let (status, page) = http(
             &h,
-            &format!("/v2/usage?project={}&kind=cpu_ms&since=2026-01-01T00:00:00Z", app.id),
+            &format!(
+                "/v2/usage?project={}&kind=cpu_ms&since=2026-01-01T00:00:00Z",
+                app.id
+            ),
             Some(&service),
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        let records = page.get("records").and_then(|v| v.as_array()).expect("records");
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(120));
         let (status, page) = http(
@@ -951,7 +989,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        let records = page.get("records").and_then(|v| v.as_array()).expect("records");
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
         assert_eq!(records.len(), 1, "this hour's log bytes report");
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(5));
         h.finish().await;

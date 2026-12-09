@@ -21,10 +21,10 @@ use axum::{
         IntoResponse, Response,
     },
     routing::get,
-    Extension, Router,
+    Extension, Json, Router,
 };
 use futures::stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::sse::{StreamEvent, StreamMachine, SNAPSHOT_TIMEOUT, STALL_BUDGET};
 use crate::api_error::ApiError;
@@ -38,6 +38,7 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v2/events/stream", get(events_stream))
+        .route("/v2/projects/{project_id}/events", get(events_handler))
         .route("/v2/projects/{project_id}/logs/stream", get(logs_stream))
         .route(
             "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
@@ -51,7 +52,10 @@ const REPLAY_LIMIT: i64 = 200;
 /// is the raw event stream (`text/event-stream`); the parent merges this
 /// into the combined v2 document and supplies the shared security scheme.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(events_stream, logs_stream, deployment_stream))]
+#[openapi(
+    paths(events_stream, events_handler, logs_stream, deployment_stream),
+    components(schemas(EventRecord, EventPage))
+)]
 pub(super) struct StreamsApi;
 
 #[derive(Deserialize)]
@@ -102,7 +106,10 @@ fn unauthorized() -> Response {
 /// compares payloads — every stream whose data changes refetches its id in
 /// the same tick, so the latest id always matches the latest payload.
 enum Gated {
-    Frame { data: String, id: Option<String> },
+    Frame {
+        data: String,
+        id: Option<String>,
+    },
     /// Datastore or snapshot failure: no frame this tick, retry the next.
     Hold,
     /// Unknown, revoked, expired, or no-longer-admitted credential: end at once.
@@ -393,12 +400,9 @@ async fn events_stream(
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         });
-    let after: i64 = match cursor_raw.as_deref() {
-        None => 0,
-        Some(raw) => match raw.trim().parse::<i64>() {
-            Ok(n) if n >= 0 => n,
-            _ => return ApiError::bad("cursor must be a non-negative integer").into_response(),
-        },
+    let after = match parse_cursor(cursor_raw.as_deref()) {
+        Ok(n) => n,
+        Err(e) => return e.into_response(),
     };
     let limit = q.limit.unwrap_or(200).clamp(1, 200);
     let channel = non_empty(q.channel.as_deref());
@@ -414,15 +418,11 @@ async fn events_stream(
     .await
     {
         Ok(rows) => {
-            let frames: Vec<Event> = rows
-                .iter()
-                .filter_map(|(rowid, event)| {
-                    serde_json::to_string(event)
-                        .ok()
-                        .map(|data| Event::default().event("replay").data(data).id(rowid.to_string()))
-                })
+            let (pairs, resumed) = replay_frames(&rows);
+            let frames: Vec<Event> = pairs
+                .into_iter()
+                .map(|(id, data)| Event::default().event("replay").data(data).id(id))
                 .collect();
-            let resumed = rows.last().map(|(rowid, _)| rowid.to_string());
             (frames, resumed)
         }
         Err(e) => {
@@ -446,8 +446,9 @@ async fn events_stream(
                 // The id first, then the feed: an event landing between the
                 // two reads appears in the snapshot, and the stale id replays
                 // it as a duplicate — at-least-once, never a loss.
-                let max_rowid =
-                    db::max_app_event_rowid(&pool, &app_id, channel.as_deref()).await.ok();
+                let max_rowid = db::max_app_event_rowid(&pool, &app_id, channel.as_deref())
+                    .await
+                    .ok();
                 let snapshot = {
                     let feed = db::list_app_events(&pool, &app_id, channel.as_deref(), limit).await;
                     let channels = db::list_app_channels(&pool, &app_id).await;
@@ -489,6 +490,150 @@ async fn events_stream(
         initial,
         resumed_id,
     )
+}
+
+/// One tenant event with its stable resume cursor: `rowid` orders every
+/// insert while `ts` ties collide, so a consumer that advances `cursor` to
+/// the last row it kept misses nothing. The SSE stream's replay frames carry
+/// the same `id:`.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRecord {
+    /// Resume cursor for this row (`Last-Event-ID` / `?cursor=` upstream).
+    pub cursor: String,
+    /// The tenant event (same shape as the stream's `replay` frames).
+    pub event: serde_json::Value,
+}
+
+/// Keyset page of [`EventRecord`]: `next_cursor` carries the next page's
+/// `cursor`, and is `None` when this page is the last one.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EventPage {
+    /// Events in oldest-first order, at most the requested limit.
+    pub events: Vec<EventRecord>,
+    /// Cursor for the next page, if more rows remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Query shape of `GET /v2/projects/{project_id}/events`.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsQuery {
+    /// Resume after this rowid; absent/empty starts from the first row.
+    #[serde(default)]
+    #[param(required = false)]
+    pub cursor: Option<String>,
+    /// Max rows; defaults to 100, clamps to 1–200 (the stream's replay cap).
+    #[serde(default)]
+    #[param(required = false, minimum = 1, maximum = 200)]
+    pub limit: Option<i64>,
+    /// Narrow to one channel. A value naming nothing reads as an empty
+    /// page, never an error.
+    #[serde(default)]
+    #[param(required = false)]
+    pub channel: Option<String>,
+}
+
+/// Build the SSE replay burst for rows already read: one `(id, data)` pair
+/// per row plus the cursor the live tail resumes from. Pure, so the resume
+/// contract stays unit-testable without opening a stream; the caller turns
+/// each pair into a `replay` frame with its `id:`.
+fn replay_frames(
+    rows: &[(i64, crate::models::AppEvent)],
+) -> (Vec<(String, String)>, Option<String>) {
+    let frames: Vec<(String, String)> = rows
+        .iter()
+        .filter_map(|(rowid, event)| {
+            serde_json::to_string(event)
+                .ok()
+                .map(|data| (rowid.to_string(), data))
+        })
+        .collect();
+    let resumed = rows.last().map(|(rowid, _)| rowid.to_string());
+    (frames, resumed)
+}
+
+/// Parse a resume cursor: absent/empty is the live tail (0), otherwise a
+/// non-negative integer rowid.
+fn parse_cursor(raw: Option<&str>) -> Result<i64, ApiError> {
+    match raw.filter(|c| !c.is_empty()) {
+        None => Ok(0),
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) if n >= 0 => Ok(n),
+            _ => Err(ApiError::bad("cursor must be a non-negative integer")),
+        },
+    }
+}
+
+/// MCP/HTTP shared read: cursor-paged tenant events, oldest first. Scope
+/// first (403): a grant that cannot read the project learns nothing about
+/// its events.
+pub async fn read_events(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    query: EventsQuery,
+) -> Result<EventPage, ApiError> {
+    if !access.allows(Scope::ProjectRead, Some(project), None) {
+        return Err(ApiError::forbidden("grant does not allow this project"));
+    }
+    let app = service::apps::app_or_404(state, project).await?;
+    let after = parse_cursor(query.cursor.as_deref())?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let channel = non_empty(query.channel.as_deref());
+    let rows =
+        db::list_app_events_after(&state.pool, &app.id, channel.as_deref(), after, limit + 1)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "farol-events: read failed");
+                ApiError::internal("internal error")
+            })?;
+    let has_more = rows.len() as i64 > limit;
+    let events: Vec<EventRecord> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|(rowid, event)| EventRecord {
+            cursor: rowid.to_string(),
+            event: serde_json::to_value(&event).unwrap_or(serde_json::Value::Null),
+        })
+        .collect();
+    let next_cursor = has_more
+        .then(|| events.last().map(|r| r.cursor.clone()))
+        .flatten();
+    Ok(EventPage {
+        events,
+        next_cursor,
+    })
+}
+
+/// Cursor-paged project event feed (`project:read` on the project): the
+/// restart-proof counterpart to `/v2/events/stream`. A client that slept
+/// past the stream's replay cap pages here instead of drowning the stream,
+/// and a client that tracks the last `id:` it saw resumes exactly there.
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/events",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        EventsQuery
+    ),
+    responses(
+        (status = 200, description = "Oldest-first event page", body = EventPage),
+    ),
+    security(("grant" = []))
+)]
+async fn events_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<EventPage>, ApiError> {
+    read_events(&state, &access, &project_id, query)
+        .await
+        .map(Json)
 }
 
 /// Live log tail for one project (or one of its targets): the merged
@@ -734,7 +879,10 @@ pub async fn deployment_stream(
                     )
                     .await,
                 ) {
-                    (Some(json), Gate::Open) => Gated::Frame { data: json, id: None },
+                    (Some(json), Gate::Open) => Gated::Frame {
+                        data: json,
+                        id: None,
+                    },
                     (_, Gate::Revoked) => Gated::Revoked,
                     _ => Gated::Hold,
                 }
@@ -1371,6 +1519,235 @@ mod tests {
         assert!(
             matches!(ended.next().await, Some(Err(_))),
             "producer terminal errors pass through even for a dead grant"
+        );
+        harness.finish().await;
+    }
+
+    fn event_row(id: &str, channel: &str, name: &str) -> (i64, crate::models::AppEvent) {
+        (
+            id.parse().expect("numeric rowid"),
+            crate::models::AppEvent {
+                id: format!("evt-{id}"),
+                app_id: "app".into(),
+                channel: channel.into(),
+                event: name.into(),
+                description: String::new(),
+                icon: String::new(),
+                tags: "{}".into(),
+                user_id: String::new(),
+                ts: "2026-12-09T07:42:00Z".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn replay_frames_carry_ids_in_rowid_order() {
+        let rows = vec![
+            event_row("7", "ops", "first"),
+            event_row("9", "ops", "second"),
+        ];
+        let (frames, resumed) = replay_frames(&rows);
+        assert_eq!(frames.len(), 2, "one replay frame per missed row");
+        assert_eq!(resumed.as_deref(), Some("9"));
+        assert_eq!(frames[0].0, "7", "first frame carries the first rowid");
+        assert!(
+            frames[0].1.contains("\"event\":\"first\""),
+            "first frame carries the first row, got {}",
+            frames[0].1
+        );
+        assert_eq!(frames[1].0, "9", "second frame carries the second rowid");
+        assert!(
+            frames[1].1.contains("\"event\":\"second\""),
+            "second frame carries the second row, got {}",
+            frames[1].1
+        );
+        let no_rows: &[(i64, crate::models::AppEvent)] = &[];
+        let (empty, none) = replay_frames(no_rows);
+        assert!(empty.is_empty() && none.is_none());
+    }
+
+    #[test]
+    fn parse_cursor_accepts_empty_and_refuses_junk() {
+        assert_eq!(parse_cursor(None).expect("absent"), 0);
+        assert_eq!(parse_cursor(Some("")).expect("empty"), 0);
+        assert_eq!(parse_cursor(Some("42")).expect("rowid"), 42);
+        assert!(parse_cursor(Some("bogus")).is_err());
+        assert!(parse_cursor(Some("-1")).is_err());
+    }
+
+    async fn seed_events(pool: &sqlx::SqlitePool, app: &crate::models::App) {
+        for (i, name) in ["first", "second", "third"].iter().enumerate() {
+            db::insert_app_event(
+                pool,
+                &format!("evt-{i}"),
+                &app.id,
+                "ops",
+                name,
+                "",
+                "",
+                "{}",
+                "",
+                &format!("2026-12-09T07:4{i}:00Z"),
+            )
+            .await
+            .expect("seed event");
+        }
+    }
+
+    async fn get_json(
+        router: &axum::Router,
+        req: Request<Body>,
+    ) -> (StatusCode, serde_json::Value) {
+        let res = router.clone().oneshot(req).await.expect("response");
+        let status = res.status();
+        let bytes = res.into_body().collect().await.expect("body").to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn events_rest_pages_oldest_first_by_cursor() {
+        let harness = crate::api::tests::Harness::new().await;
+        let app = harness.seed_app("farol-events-rest").await;
+        seed_events(&harness.state.pool, &app).await;
+        let grant = GrantFixture::issue(
+            &harness.state.pool,
+            vec![Scope::ProjectRead],
+            Resource::Instance,
+        )
+        .await;
+        let router = combined(&harness.state);
+        let base = format!("/v2/projects/{}/events", app.id);
+
+        // Bad cursors refuse before any read.
+        assert_eq!(
+            get_json(&router, grant.authed(&format!("{base}?cursor=bogus")))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Unknown projects 404 for a grant that passes scope.
+        assert_eq!(
+            get_json(&router, grant.authed("/v2/projects/no-such/events"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // First page: the two oldest rows plus the next cursor.
+        let (code, page) = get_json(&router, grant.authed(&format!("{base}?limit=2"))).await;
+        assert_eq!(code, StatusCode::OK);
+        let names: Vec<String> = page
+            .get("events")
+            .and_then(|v| v.as_array())
+            .expect("events array")
+            .iter()
+            .map(|e| {
+                e.get("event")
+                    .and_then(|v| v.get("event"))
+                    .and_then(|v| v.as_str())
+                    .expect("event name")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, vec!["first".to_string(), "second".to_string()]);
+        let next = page
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .expect("next cursor")
+            .to_string();
+
+        // Second page resumes after the cursor: only the last row, no cursor.
+        let (code, tail) = get_json(&router, grant.authed(&format!("{base}?cursor={next}"))).await;
+        assert_eq!(code, StatusCode::OK);
+        let names: Vec<String> = tail
+            .get("events")
+            .and_then(|v| v.as_array())
+            .expect("events array")
+            .iter()
+            .map(|e| {
+                e.get("event")
+                    .and_then(|v| v.get("event"))
+                    .and_then(|v| v.as_str())
+                    .expect("event name")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, vec!["third".to_string()]);
+        assert!(
+            tail.get("nextCursor").is_none(),
+            "the last page carries no next cursor"
+        );
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn events_rest_and_stream_share_scope_before_existence() {
+        let harness = crate::api::tests::Harness::new().await;
+        let own = harness.seed_app("farol-events-own").await;
+        let other = harness.seed_app("farol-events-other").await;
+        let grant = GrantFixture::issue(
+            &harness.state.pool,
+            vec![Scope::ProjectRead],
+            Resource::Project {
+                project_id: own.id.clone(),
+            },
+        )
+        .await;
+        let router = combined(&harness.state);
+        // No bearer is 401 on the REST feed too.
+        assert_eq!(
+            get_json(&router, plain(&format!("/v2/projects/{}/events", own.id)))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // A foreign project is 403 before any existence check.
+        for uri in [
+            format!("/v2/projects/{}/events", other.id),
+            "/v2/events/stream?project_id=no-such-project".to_string(),
+        ] {
+            assert_eq!(
+                status(&router, grant.authed(&uri)).await.0,
+                StatusCode::FORBIDDEN,
+                "{uri} stays inside the grant's project"
+            );
+        }
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn events_stream_rejects_bad_resume_cursors() {
+        let harness = crate::api::tests::Harness::new().await;
+        let app = harness.seed_app("farol-events-cursor").await;
+        let grant = GrantFixture::issue(
+            &harness.state.pool,
+            vec![Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let router = combined(&harness.state);
+        let uri = format!("/v2/events/stream?project_id={}&cursor=bogus", app.id);
+        assert_eq!(
+            status(&router, grant.authed(&uri)).await.0,
+            StatusCode::BAD_REQUEST,
+            "a junk ?cursor= refuses instead of replaying from zero"
+        );
+        // `Last-Event-ID` fills the same role when the query param is absent:
+        // junk there refuses the same way.
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/v2/events/stream?project_id={}", app.id))
+            .header("authorization", format!("Bearer {}", grant.bearer))
+            .header("last-event-id", "bogus")
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(
+            status(&router, req).await.0,
+            StatusCode::BAD_REQUEST,
+            "a junk Last-Event-ID refuses instead of replaying from zero"
         );
         harness.finish().await;
     }

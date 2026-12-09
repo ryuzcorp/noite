@@ -78,6 +78,17 @@ An app idle past its threshold stops costing anything; the next request brings i
 
 Concurrent requests share one wake (per-app lock), and at most `RUNNER_WAKE_CONCURRENCY` apps (default 4) cold-start at once; the rest queue within the same timeout. Only a failed wake answers `503` — and records a tenant-visible `wake failed` fleet event plus the `wake_failed` sleep counter. A deploy, rollback, or web commit to an asleep app wakes it first; TLS ask treats asleep apps as live so certificates renew. First-request cost after a quiet day: one cold fleet start (Cello boot + ready gate, typically seconds).
 
+## Data retention
+
+Per-project, through **Settings → Limits** (`PUT …/limits`, `PATCH …/settings`):
+
+| Field | Range | Default | Effect |
+| --- | --- | --- | --- |
+| Log retention (`logRetentionDays`) | `1`–`365` | The install's `RUNNER_TELEMETRY_RETENTION_DAYS` | Logs, errors and hourly rollups older than this delete — including for idle projects, on the prune-cadence sweep. Event ingest refuses rows already older than the cutoff (`400`) |
+| Snapshots kept (`backupsKeep`) | `1`–`31` | `7` per database | D1 dumps older than the keep count delete (object first, then the row) — on create, and on the same sweep when the keep was lowered |
+
+Snapshot dumps themselves cap at `NOITE_SNAPSHOT_MAX_BYTES` (default 32 MiB): bigger refuses instead of storing a dump the restore could not replay.
+
 ## Memory pressure
 
 The runner samples memory use every `RUNNER_PRESSURE_SWEEP_S` seconds (default `30`): the container's memory charge when the container is bounded, or host used memory when it is unbounded. At or above `RUNNER_PRESSURE_PCT` of the detected limit (default `85`; `0` disables), it parks the least-recently-active app that has been idle for `RUNNER_PRESSURE_IDLE_S` seconds (default `300`), stopping at 10 percentage points below the trigger. A parked app wakes on its next request like any sleeping app, and an app with an in-flight deploy is never chosen. Setting `RUNNER_PRESSURE_PCT=0` turns the guard off; the fleet and deploy bounds in the tables above are the first line, and this is the last one before the kernel OOM-killer.

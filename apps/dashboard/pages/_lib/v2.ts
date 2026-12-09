@@ -666,6 +666,8 @@ export interface SettingsLimits {
   sleepAfterS?: number | null;
   monthlyCap?: number | null;
   indexPolicy?: string | null;
+  logRetentionDays?: number | null;
+  backupsKeep?: number | null;
 }
 
 /** `GET .../settings`: safe identity fields plus domains and limits. */
@@ -684,6 +686,8 @@ export interface PatchSettingsBody {
   sleepAfterS?: number | null;
   monthlyCap?: number | null;
   indexPolicy?: string | null;
+  logRetentionDays?: number | null;
+  backupsKeep?: number | null;
 }
 
 /** `POST .../domains` body: which hostname to claim. */
@@ -703,4 +707,6 @@ export interface PutLimitsBody {
   sleepAfterS?: number | null;
   monthlyCap?: number | null;
   indexPolicy?: string | null;
+  logRetentionDays?: number | null;
+  backupsKeep?: number | null;
 }

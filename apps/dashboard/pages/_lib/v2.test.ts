@@ -273,6 +273,8 @@ describe("schemas the dashboard reads", () => {
       "sleepAfterS",
       "monthlyCap",
       "indexPolicy",
+      "logRetentionDays",
+      "backupsKeep",
     ]);
     expectFields("TriageErrorBody", ["status"]);
     expectFields("AddDomainBody", ["hostname"]);
@@ -284,6 +286,8 @@ describe("schemas the dashboard reads", () => {
       "sleepAfterS",
       "monthlyCap",
       "indexPolicy",
+      "logRetentionDays",
+      "backupsKeep",
     ]);
   });
 

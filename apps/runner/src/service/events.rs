@@ -106,6 +106,20 @@ pub async fn log_event(state: &AppState, id: &str, body: &LogBody) -> Result<Str
             .unwrap_or_else(now_iso),
         None => now_iso(),
     };
+    // Per-project ingest cutoff: an event already older than the project's
+    // log retention is past the sweep on arrival, so storing it would only
+    // create a row the next sweep deletes. Refused, never silently dropped.
+    if let Some(secs) = body.timestamp {
+        let days = super::limits::effective_log_days(state, &app.id).await;
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
+        if let Some(ts) = chrono::DateTime::from_timestamp(secs, 0) {
+            if ts < cutoff {
+                return Err(ApiError::bad(
+                    "event timestamp is older than the project's log retention",
+                ));
+            }
+        }
+    }
     let tags_json = serde_json::Value::Object(tags.into_iter().collect()).to_string();
     let event_id = new_id();
     db::insert_app_event(

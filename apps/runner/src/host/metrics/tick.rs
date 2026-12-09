@@ -498,6 +498,17 @@ async fn prune_step(pool: &SqlitePool, cfg: &Config, state: &mut MetricsState) {
             tracing::info!(pruned = n, "pruned old errors");
         }
     }
+    // Per-project retention for idle projects: the live-fleet ingest above
+    // never touches a parked project's rows, so overrides set through limits
+    // are swept here, on the prune cadence, for every project that holds one.
+    let (swept_logs, swept_snapshots) = super::retention::retention_sweep(pool, cfg).await;
+    if swept_logs > 0 || swept_snapshots > 0 {
+        tracing::info!(
+            swept_logs,
+            swept_snapshots,
+            "retention sweep pruned past-policy rows"
+        );
+    }
     let oldest_hour = hour_dir(now_us() - cfg.telemetry_retention_days * 86_400_000_000);
     prune_marks(state, &oldest_hour);
     if let Ok(n) = db::prune_compactions(pool, &oldest_hour).await {

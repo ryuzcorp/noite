@@ -133,6 +133,7 @@ Enabled-but-uncredentialed refuses the boot. Either credential file must be mode
 | `RUNNER_OTEL_FLUSH_MS` | `30000` | → `CELLO_OTEL_FLUSH_MS`; bucket-flush + ingest tick cadence (min `1000`); dashboards lag ~40 s | worker-passthrough (fleet) |
 | `RUNNER_BUILD_CACHE_MB` | `1024` | Per-app persistent build cache cap (package managers and their caches); `0` disables | runner-owned |
 | `RUNNER_TELEMETRY_RETENTION_DAYS` | `30` | Days kept in bucket prune, metric tables, glob floor (min `1`; a non-integer or `< 1` value fails boot validation) | runner-owned |
+| `NOITE_SNAPSHOT_MAX_BYTES` | `33554432` | Largest D1 snapshot dump kept or restored, in bytes (min 1 MiB; smaller fails boot validation — a dump past the cap is refused instead of stored unrestorable) | runner-owned |
 | `RUNNER_TIP_SWEEP_S` | `60` | Fallback S3 tip sweep per app; covers out-of-band bundle writes | runner-owned |
 | `RUNNER_DEPLOY_PROBE_PATH` | `/` | Pre-activation canary: after staging, the deploy asks the staged generation for `HEAD <path>` through `cello invoke` before the one activate serves it; an answer below 500 moves the pointer, anything else fails the deploy with the old generation still serving. Empty disables the probe (a Cello without `invoke`) | runner-owned |
 | `RUNNER_DEPLOY_PROBE_TIMEOUT_S` | `30` | Seconds the canary waits for the staged generation | runner-owned |
