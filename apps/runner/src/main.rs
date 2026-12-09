@@ -235,6 +235,17 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // Hosted strangers share base domains, so cookie isolation defaults
+    // on there: reaching boot with it off means an explicit opt-out, and
+    // app cookies cross apps until the flag is back on (`/ready` reports
+    // the opt-out beside the tenancy).
+    if config.tenancy.is_hosted() && !config.cookie_isolation {
+        tracing::warn!(
+            "NOITE_COOKIE_ISOLATION=0 with NOITE_TENANCY=hosted: app cookies \
+             are not isolated on shared base domains; /ready reports the opt-out"
+        );
+    }
+
     // Before anything writes to /data: private by default (SPEC, Data directory).
     host::isolation::harden_data_dir(&config);
 

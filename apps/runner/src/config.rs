@@ -1633,7 +1633,8 @@ pub struct Config {
     /// `NOITE_COOKIE_ISOLATION=1`): app cookies are rewritten to
     /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
     /// the way in, with the `document.cookie` shim. Never applies to
-    /// custom domains. Off by default; the hosted profile enables it.
+    /// custom domains. On by default in hosted tenancy (explicit opt-out
+    /// warns at boot and reads on `/ready`); opt-in everywhere else.
     pub cookie_isolation: bool,
     /// Isolation cookie prefix (`NOITE_COOKIE_PREFIX`, default `__Host-n.`):
     /// an app cookie `foo` travels as `__Host-n.foo`. Must start with
@@ -1866,14 +1867,26 @@ impl Config {
                 "NOITE_STATE_PATH_PREFIX={state_path_prefix:?} must start with `/` and name a path (e.g. `/.noite`)"
             ));
         }
-        let cookie_isolation = matches!(
-            env::var("NOITE_COOKIE_ISOLATION")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes" | "on"
-        );
+        // Hostile strangers share base domains, so isolation defaults on
+        // in hosted tenancy: reaching boot with it off means an explicit
+        // opt-out, which the boot log warns about and `/ready` reports.
+        // Any other explicit value besides the bool spellings below is a
+        // boot problem, like every other strictly-parsed flag.
+        let cookie_isolation = match env::var("NOITE_COOKIE_ISOLATION")
+            .ok()
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") => tenancy.is_hosted(),
+            Some("1") | Some("true") | Some("yes") | Some("on") => true,
+            Some("0") | Some("false") | Some("no") | Some("off") => false,
+            Some(other) => {
+                env_problems.push(format!(
+                    "NOITE_COOKIE_ISOLATION={other:?} must be a bool (1/true/yes/on or 0/false/no/off); unset defaults to the tenancy (on for hosted)"
+                ));
+                false
+            }
+        };
         // The isolation prefix must itself be `__Host-`: only a host-locked
         // name is safe to mint, since a tossed `Domain=` cookie can never
         // carry a `__Host-` name back.
@@ -2938,6 +2951,61 @@ mod tests {
     }
 
     #[test]
+    fn cookie_isolation_defaults_on_for_hosted() {
+        // Hostile strangers share base domains: hosted boots isolated
+        // unless the operator explicitly opts out.
+        with_env(&[("NOITE_TENANCY", "hosted")], || {
+            let cfg = Config::from_env().expect("hosted boots");
+            assert!(cfg.cookie_isolation, "hosted defaults to isolation on");
+        });
+        // Opt-in everywhere else: an unset flag leaves single and multi
+        // exactly as before.
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("defaults boot");
+            assert!(!cfg.cookie_isolation, "opt-in outside hosted");
+        });
+        with_env(&[("NOITE_TENANCY", "multi")], || {
+            let cfg = Config::from_env().expect("multi boots");
+            assert!(!cfg.cookie_isolation, "opt-in for multi");
+        });
+        // Explicit opt-out boots (the boot log warns, `/ready` reports);
+        // explicit opt-in works in any mode; garbage refuses the boot.
+        with_env(
+            &[
+                ("NOITE_TENANCY", "hosted"),
+                ("NOITE_COOKIE_ISOLATION", "0"),
+            ],
+            || {
+                let cfg = Config::from_env().expect("explicit opt-out boots");
+                assert!(!cfg.cookie_isolation);
+            },
+        );
+        with_env(
+            &[
+                ("NOITE_TENANCY", "multi"),
+                ("NOITE_COOKIE_ISOLATION", "yes"),
+            ],
+            || {
+                let cfg = Config::from_env().expect("explicit opt-in boots");
+                assert!(cfg.cookie_isolation);
+            },
+        );
+        with_env(
+            &[
+                ("NOITE_TENANCY", "hosted"),
+                ("NOITE_COOKIE_ISOLATION", "bogus"),
+            ],
+            || {
+                let error = Config::from_env().expect_err("garbage must not boot");
+                assert!(
+                    format!("{error:#}").contains("NOITE_COOKIE_ISOLATION"),
+                    "the refusal names the flag: {error:#}"
+                );
+            },
+        );
+    }
+
+    #[test]
     fn the_edge_sees_clients_on_a_dev_base() {
         let mut cfg = config_for_tests();
         assert!(cfg.edge_sees_clients(), "bare localhost dev");
@@ -3048,6 +3116,7 @@ mod tests {
                 "NOITE_R2_API_BASE",
                 "NOITE_R2_CREDENTIAL_TTL_S",
                 "NOITE_R2_PARENT_ACCESS_KEY_ID",
+                "NOITE_COOKIE_ISOLATION",
                 // The canary probe path reads a plain string var; a test-set
                 // value must not leak into a parallel `from_env` either.
                 "RUNNER_DEPLOY_PROBE_PATH",

@@ -94,7 +94,19 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     let credential_sweep = crate::host::credentials::orphan_sweep_status();
     // Sandbox plane: informational only, never fails the gate.
     let sandbox = crate::host::sandbox::plane::sandbox_status(state.config.sandbox_disabled);
+    let hosted_without_isolation =
+        state.config.tenancy.is_hosted() && !state.config.cookie_isolation;
     let body = json!({ "ok": failing.is_empty(), "service": "noite-runner",
+        "tenancy": state.config.tenancy.as_str(),
+        // Shared-domain cookie isolation: on by default in hosted, so off
+        // there means an explicit opt-out (warned at boot). Informational
+        // only — never fails the gate — but visible next to the tenancy.
+        "cookie_isolation": {
+            "enabled": state.config.cookie_isolation,
+            "warning": hosted_without_isolation.then_some(
+                "NOITE_COOKIE_ISOLATION=0 with NOITE_TENANCY=hosted: app cookies are not isolated on shared base domains"
+            ),
+        },
         "cgroups": { "active": cgroups_active, "detail": cgroups_detail },
         "credentials": credentials,
         "credential_sweep": credential_sweep,

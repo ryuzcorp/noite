@@ -41,7 +41,7 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | --- | --- | --- | --- |
 | `NOITE_INGRESS` | unset = direct | `external` serves the loopback edge only: no public site is rendered and no `cloudflared` is supervised ([External ingress](/reference/edge-state#external-ingress)); `tunnel` serves through a Cloudflare Tunnel instead of ports 80/443; anything else unrecognised refuses the boot | runner-owned |
 | `NOITE_STATE_PATH_PREFIX` | `/.noite` | Reserved prefix the edge serves state pages under; an app can never serve it. Must name a path (`/` refuses the boot) | runner-owned (Caddy) |
-| `NOITE_COOKIE_ISOLATION` | unset = off | `1` host-locks app cookies on shared base domains (never on custom domains) | runner-owned (Caddy) |
+| `NOITE_COOKIE_ISOLATION` | unset = on in hosted, off elsewhere | `1`/`0` force host-locked app cookies on shared base domains on/off (never on custom domains); explicit `0` in hosted warns at boot and reads on `/ready` | runner-owned (Caddy) |
 | `NOITE_COOKIE_PREFIX` | `__Host-n.` | Isolation prefix an app cookie travels under; must start with `__Host-` | runner-owned (Caddy) |
 | `NOITE_CF_API_TOKEN` | _(empty)_ | Cloudflare API token for cache purges on state change; needs `NOITE_CF_ZONE_ID` (set one without the other refuses the boot) | runner-owned |
 | `NOITE_CF_ZONE_ID` | _(empty)_ | Cloudflare zone id the purge targets | runner-owned |

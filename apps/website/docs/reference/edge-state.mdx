@@ -57,7 +57,7 @@ that raises the baseline never double-counts.
 
 ## Cookie isolation
 
-On shared base domains (`NOITE_COOKIE_ISOLATION=1`, default off) the edge
+On shared base domains (`NOITE_COOKIE_ISOLATION=1`, on by default in hosted tenancy) the edge
 host-locks app cookies: on the way out an app cookie `foo` travels as
 `__Host-n.foo` (`NOITE_COOKIE_PREFIX`, default `__Host-n.`), and on the
 way in only the route's own prefixed cookies plus `__Host-` cookies are
