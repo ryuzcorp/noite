@@ -211,6 +211,62 @@ fn check_memory_override(
     Ok(())
 }
 
+/// Validate one limits write exactly as `PUT .../limits` accepts it. Shared
+/// with the service-plane create, which validates its initial policy before
+/// it creates any row, so a bad limit never leaves a project behind. No
+/// database access.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_set(
+    state: &AppState,
+    client_rpm: Option<i64>,
+    app_rpm: Option<i64>,
+    memory_mb: Option<i64>,
+    sleep_after_s: Option<i64>,
+    monthly_cap: Option<i64>,
+    index_policy: Option<&str>,
+    log_retention_days: Option<i64>,
+    backups_keep: Option<i64>,
+) -> Result<(), ApiError> {
+    // Requests per minute; null = the platform default, 0 = off.
+    let in_range = |v: Option<i64>| v.is_none_or(|v| (0..=MAX_EDGE_RPM).contains(&v));
+    if !in_range(client_rpm) || !in_range(app_rpm) {
+        return Err(ApiError::bad(format!(
+            "limits must be between 0 and {MAX_EDGE_RPM} requests per minute"
+        )));
+    }
+    check_sleep_override(sleep_after_s)?;
+    check_memory_override(
+        &state.config.tenancy,
+        memory_mb,
+        state.config.fleet_memory_max_mb,
+    )?;
+    if monthly_cap.is_some_and(|v| v < 0) {
+        return Err(ApiError::bad("monthly_cap must be non-negative"));
+    }
+    if let Some(other) = index_policy {
+        if other != "index" && other != "noindex" {
+            return Err(ApiError::bad(format!(
+                "index_policy must be `index` or `noindex`, not {other:?}"
+            )));
+        }
+    }
+    if let Some(v) = log_retention_days {
+        if !(MIN_LOG_RETENTION_DAYS..=MAX_LOG_RETENTION_DAYS).contains(&v) {
+            return Err(ApiError::bad(format!(
+                "log_retention_days must be between {MIN_LOG_RETENTION_DAYS} and {MAX_LOG_RETENTION_DAYS}"
+            )));
+        }
+    }
+    if let Some(v) = backups_keep {
+        if !(MIN_BACKUPS_KEEP..=MAX_BACKUPS_KEEP).contains(&v) {
+            return Err(ApiError::bad(format!(
+                "backups_keep must be between {MIN_BACKUPS_KEEP} and {MAX_BACKUPS_KEEP}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn get(state: &AppState, id: &str) -> Result<LimitsView, ApiError> {
     let app = app_or_404(state, id).await?;
     let limit = db::get_app_limit(&state.pool, &app.id)
@@ -240,39 +296,17 @@ pub async fn set(
     role: Option<&str>,
 ) -> Result<LimitsView, ApiError> {
     require(role, "admin")?;
-    // Requests per minute; null = the platform default, 0 = off.
-    let in_range = |v: Option<i64>| v.is_none_or(|v| (0..=MAX_EDGE_RPM).contains(&v));
-    if !in_range(client_rpm) || !in_range(app_rpm) {
-        return Err(ApiError::bad(format!(
-            "limits must be between 0 and {MAX_EDGE_RPM} requests per minute"
-        )));
-    }
-    check_sleep_override(sleep_after_s)?;
-    check_memory_override(
-        &state.config.tenancy,
+    validate_set(
+        state,
+        client_rpm,
+        app_rpm,
         memory_mb,
-        state.config.fleet_memory_max_mb,
+        sleep_after_s,
+        monthly_cap,
+        index_policy.as_deref(),
+        log_retention_days,
+        backups_keep,
     )?;
-    let monthly_cap = match monthly_cap {
-        Some(v) if v < 0 => {
-            return Err(ApiError::bad("monthly_cap must be non-negative"));
-        }
-        v => v,
-    };
-    if let Some(v) = log_retention_days {
-        if !(MIN_LOG_RETENTION_DAYS..=MAX_LOG_RETENTION_DAYS).contains(&v) {
-            return Err(ApiError::bad(format!(
-                "log_retention_days must be between {MIN_LOG_RETENTION_DAYS} and {MAX_LOG_RETENTION_DAYS}"
-            )));
-        }
-    }
-    if let Some(v) = backups_keep {
-        if !(MIN_BACKUPS_KEEP..=MAX_BACKUPS_KEEP).contains(&v) {
-            return Err(ApiError::bad(format!(
-                "backups_keep must be between {MIN_BACKUPS_KEEP} and {MAX_BACKUPS_KEEP}"
-            )));
-        }
-    }
     // Absent edge fields keep the stored policy: an unrelated limits write
     // must never silently clear a `noindex` or reset the month count.
     let app = app_or_404(state, id).await?;
@@ -282,12 +316,7 @@ pub async fn set(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let index_policy = match index_policy.as_deref() {
         Some("index") => "index".to_string(),
-        Some("noindex") => "noindex".to_string(),
-        Some(other) => {
-            return Err(ApiError::bad(format!(
-                "index_policy must be `index` or `noindex`, not {other:?}"
-            )));
-        }
+        Some(_) => "noindex".to_string(),
         None => stored.index_policy.clone(),
     };
     let monthly_cap = monthly_cap.or(stored.monthly_cap);
@@ -303,9 +332,6 @@ pub async fn set(
         memory_mb,
         sleep_after_s,
     };
-    db::set_app_limit(&state.pool, &limit)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
     let edge = crate::models::ProjectEdge {
         app_id: app.id.clone(),
         index_policy,
@@ -314,7 +340,18 @@ pub async fn set(
         month_window: window,
         updated_at: crate::models::now_iso(),
     };
-    db::set_project_edge(&state.pool, &edge)
+    // One transaction over the three policy tables: a failure halfway
+    // cannot leave memory capped but indexing open (or vice versa), which
+    // matters doubly when create applies the initial policy.
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    db::set_app_limit(&mut *tx, &limit)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    db::set_project_edge(&mut *tx, &edge)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     sqlx::query(
@@ -324,9 +361,12 @@ pub async fn set(
     .bind(log_retention_days)
     .bind(backups_keep)
     .bind(crate::models::now_iso())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "edge push after limits change");
     }

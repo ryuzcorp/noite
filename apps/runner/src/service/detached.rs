@@ -19,6 +19,8 @@ pub(crate) async fn run<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     let name = task.clone();
     let handle = tokio::spawn(async move {
+        #[cfg(test)]
+        started(&name).notify_one();
         let out = work.await;
         tracing::debug!(task = %name, ok = out.is_ok(), "detached work finished");
         #[cfg(test)]
@@ -39,6 +41,8 @@ pub(crate) async fn run<T: Send + 'static>(
 pub(crate) fn spawn(task: String, work: impl Future<Output = ()> + Send + 'static) {
     let name = task.clone();
     tokio::spawn(async move {
+        #[cfg(test)]
+        started(&name).notify_one();
         work.await;
         tracing::debug!(task = %name, "background work finished");
         #[cfg(test)]
@@ -46,18 +50,34 @@ pub(crate) fn spawn(task: String, work: impl Future<Output = ()> + Send + 'stati
     });
 }
 
+/// The one notification slot for one detached task event (start or finish).
+#[cfg(test)]
+fn signal(slot: &str) -> std::sync::Arc<tokio::sync::Notify> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    static SLOTS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    SLOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(slot.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Fired once when the detached work named `task` starts running: a test
+/// that drops the caller can still know the owned work exists before it
+/// aborts the caller. `notify_one` keeps a permit, so waiting after the
+/// event is fine too.
+#[cfg(test)]
+pub(crate) fn started(task: &str) -> std::sync::Arc<tokio::sync::Notify> {
+    signal(&format!("start:{task}"))
+}
+
 /// Fired once when the detached work named `task` has finished, every
 /// effect included. `notify_one` keeps a permit, so a test may start
 /// waiting after the work already ended.
 #[cfg(test)]
 pub(crate) fn finished(task: &str) -> std::sync::Arc<tokio::sync::Notify> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, LazyLock, Mutex};
-    static DONE: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    DONE.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(task.to_string())
-        .or_default()
-        .clone()
+    signal(&format!("done:{task}"))
 }

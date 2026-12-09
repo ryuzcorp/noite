@@ -52,6 +52,19 @@ pub async fn get(state: &AppState, id: &str) -> Result<ProjectState, ApiError> {
     })
 }
 
+/// Validate one edge state value exactly as `PUT .../state` accepts it.
+/// Shared with the service-plane create, which refuses an invalid initial
+/// state before it creates any row.
+pub fn validate_state(next: &str) -> Result<(), ApiError> {
+    if db::PROJECT_STATES.contains(&next) {
+        return Ok(());
+    }
+    Err(ApiError::bad(format!(
+        "unknown state {next:?}: expected one of {}",
+        db::PROJECT_STATES.join(", ")
+    )))
+}
+
 pub async fn set(
     state: &AppState,
     id: &str,
@@ -60,12 +73,7 @@ pub async fn set(
     updated_by: &str,
 ) -> Result<ProjectState, ApiError> {
     require(role, "admin")?;
-    if !db::PROJECT_STATES.contains(&next) {
-        return Err(ApiError::bad(format!(
-            "unknown state {next:?}: expected one of {}",
-            db::PROJECT_STATES.join(", ")
-        )));
-    }
+    validate_state(next)?;
     let app = app_or_404(state, id.trim()).await?;
     db::set_project_state(&state.pool, &app.id, next, updated_by)
         .await

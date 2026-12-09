@@ -117,12 +117,35 @@ pub async fn get_by_slug(state: &AppState, slug: &str) -> Result<App, ApiError> 
     }
 }
 
+/// The service-plane create identity stored with the app row: enough for a
+/// same-key retry (after a crash or a dropped caller) to finish that exact
+/// project instead of adopting another.
+#[derive(Debug, Clone)]
+pub struct CreateIdentity {
+    pub idem_key: String,
+    pub principal_id: String,
+    pub body_hash: String,
+}
+
 pub async fn create(
     state: &AppState,
     name: &str,
     slug: &str,
     user_id: Option<&str>,
     source: Option<&AppSource>,
+) -> Result<App, ApiError> {
+    create_with_identity(state, name, slug, user_id, source, None).await
+}
+
+/// [`create`] with the service-plane create identity stored atomically with
+/// the app row, for a retry to reconcile against after a crash.
+pub async fn create_with_identity(
+    state: &AppState,
+    name: &str,
+    slug: &str,
+    user_id: Option<&str>,
+    source: Option<&AppSource>,
+    identity: Option<CreateIdentity>,
 ) -> Result<App, ApiError> {
     let name = name.trim().to_string();
     let slug = slug.trim().to_lowercase();
@@ -138,7 +161,15 @@ pub async fn create(
     let user_id = user_id.map(str::to_string);
     let source = source.cloned();
     super::detached::run(format!("create:{slug}"), async move {
-        let out = create_inner(&state, &name, &slug, user_id.as_deref(), source.as_ref()).await;
+        let out = create_inner(
+            &state,
+            &name,
+            &slug,
+            user_id.as_deref(),
+            source.as_ref(),
+            identity.as_ref(),
+        )
+        .await;
         if let Err(e) = &out {
             tracing::warn!(slug = %slug, error = %e, "app create failed");
         }
@@ -153,6 +184,7 @@ async fn create_inner(
     slug: &str,
     user_id: Option<&str>,
     source: Option<&AppSource>,
+    identity: Option<&CreateIdentity>,
 ) -> Result<App, ApiError> {
     // A2/A3: refuse a bad import URL before anything is created — the async
     // task only ever runs a source this validated.
@@ -333,20 +365,26 @@ async fn create_inner(
                 }
             }
         }
-        db::create_app(
-            &state.pool,
-            &state.config,
-            db::NewApp {
-                internal: ports.internal,
-                listen: ports.listen,
-                name,
-                slug,
-                subdomain: &subdomain,
-                user_id: owner,
-            },
-        )
-        .await
-        .map_err(|e| {
+        let new = db::NewApp {
+            internal: ports.internal,
+            listen: ports.listen,
+            name,
+            slug,
+            subdomain: &subdomain,
+            user_id: owner,
+        };
+        let stored = match identity {
+            Some(identity) => {
+                let pending = db::NewCreatePending {
+                    idem_key: &identity.idem_key,
+                    principal_id: &identity.principal_id,
+                    body_hash: &identity.body_hash,
+                };
+                db::create_app_with_pending(&state.pool, &state.config, new, Some(&pending)).await
+            }
+            None => db::create_app(&state.pool, &state.config, new).await,
+        };
+        stored.map_err(|e| {
             let step = step_failure("could not store the app", &e.to_string());
             ApiError::internal(format!("create {slug}: {step}"))
         })?
@@ -2893,12 +2931,20 @@ mod tests {
         // Stand in for the wipe of a just-deleted app (or a push in flight):
         // `busy-slug`'s guard is held for as long as this test wants.
         let busy = state.wal.lock("busy-slug").await;
-        let mut blocked = Box::pin(create_inner(&state, "Busy", "busy-slug", Some("u1"), None));
+        let mut blocked = Box::pin(create_inner(
+            &state,
+            "Busy",
+            "busy-slug",
+            Some("u1"),
+            None,
+            None,
+        ));
         let mut other = Box::pin(create_inner(
             &state,
             "Other",
             "other-slug",
             Some("u2"),
+            None,
             None,
         ));
         // Biased: the blocked create is polled first, so it is parked on the

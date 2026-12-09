@@ -198,8 +198,12 @@ pub async fn get_app_limit(pool: &SqlitePool, app_id: &str) -> sqlx::Result<AppL
 }
 
 /// Replace an app's limits. All `None` drops the row: back to the platform
-/// defaults.
-pub async fn set_app_limit(pool: &SqlitePool, limit: &AppLimit) -> sqlx::Result<()> {
+/// defaults. Generic over the executor so a limits write can join the edge
+/// policy and retention rows in one transaction.
+pub async fn set_app_limit<'e, E>(db: E, limit: &AppLimit) -> sqlx::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     if limit.client_rpm.is_none()
         && limit.app_rpm.is_none()
         && limit.memory_mb.is_none()
@@ -207,7 +211,7 @@ pub async fn set_app_limit(pool: &SqlitePool, limit: &AppLimit) -> sqlx::Result<
     {
         sqlx::query("DELETE FROM app_limit WHERE app_id = ?")
             .bind(&limit.app_id)
-            .execute(pool)
+            .execute(db)
             .await?;
         return Ok(());
     }
@@ -222,7 +226,7 @@ pub async fn set_app_limit(pool: &SqlitePool, limit: &AppLimit) -> sqlx::Result<
     .bind(limit.memory_mb)
     .bind(limit.sleep_after_s)
     .bind(now_iso())
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -307,12 +311,17 @@ pub async fn get_project_edge(pool: &SqlitePool, app_id: &str) -> sqlx::Result<P
 }
 
 /// Replace a project's edge policy. All-default drops the row. A stale
-/// `month_window` resets its count: the new window starts at zero.
-pub async fn set_project_edge(pool: &SqlitePool, edge: &ProjectEdge) -> sqlx::Result<()> {
+/// `month_window` resets its count: the new window starts at zero. Generic
+/// over the executor so a limits write can join the app limit and retention
+/// rows in one transaction.
+pub async fn set_project_edge<'e, E>(db: E, edge: &ProjectEdge) -> sqlx::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     if edge.index_policy == "index" && edge.monthly_cap.is_none() {
         sqlx::query("DELETE FROM project_edge WHERE app_id = ?")
             .bind(&edge.app_id)
-            .execute(pool)
+            .execute(db)
             .await?;
         return Ok(());
     }
@@ -327,7 +336,7 @@ pub async fn set_project_edge(pool: &SqlitePool, edge: &ProjectEdge) -> sqlx::Re
     .bind(edge.month_used)
     .bind(&edge.month_window)
     .bind(now_iso())
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }
@@ -600,8 +609,30 @@ pub async fn create_app(
     cfg: &crate::config::Config,
     new: NewApp<'_>,
 ) -> sqlx::Result<App> {
+    create_app_with_pending(pool, cfg, new, None).await
+}
+
+/// The in-flight create identity written in the same transaction as the app
+/// row: enough for a same-key retry (after a crash or a dropped caller) to
+/// finish that exact project instead of adopting another.
+pub struct NewCreatePending<'a> {
+    pub idem_key: &'a str,
+    pub principal_id: &'a str,
+    pub body_hash: &'a str,
+}
+
+/// Like [`create_app`], but when `pending` is set the app row and its
+/// in-flight create identity commit together, so the row can never exist
+/// without a name a retry can reconcile against.
+pub async fn create_app_with_pending(
+    pool: &SqlitePool,
+    cfg: &crate::config::Config,
+    new: NewApp<'_>,
+    pending: Option<&NewCreatePending<'_>>,
+) -> sqlx::Result<App> {
     let id = new_id();
     let ts = now_iso();
+    let mut tx = pool.begin().await?;
     sqlx::query(
         r#"INSERT INTO app (
             id, slug, name, user_id, status, subdomain, git_prefix, fleet_bucket,
@@ -620,11 +651,67 @@ pub async fn create_app(
     .bind(new.internal)
     .bind(&ts)
     .bind(&ts)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if let Some(pending) = pending {
+        sqlx::query(
+            "INSERT INTO project_create_pending \
+             (idem_key, project_id, principal_id, body_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(pending.idem_key)
+        .bind(&id)
+        .bind(pending.principal_id)
+        .bind(pending.body_hash)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     get_app(pool, &id)
         .await
         .map(|app| app.ok_or(sqlx::Error::RowNotFound))?
+}
+
+/// The in-flight create identity one idempotency key names:
+/// `(project_id, principal_id, body_hash)`. `None` means nothing is being
+/// created under that key.
+pub async fn get_create_pending(
+    pool: &SqlitePool,
+    idem_key: &str,
+) -> sqlx::Result<Option<(String, String, String)>> {
+    sqlx::query_as(
+        "SELECT project_id, principal_id, body_hash FROM project_create_pending \
+         WHERE idem_key = ?",
+    )
+    .bind(idem_key)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Drop one in-flight identity, but only when it still names this project:
+/// a converged retry must never clear another project's pending row.
+pub async fn delete_create_pending(
+    pool: &SqlitePool,
+    idem_key: &str,
+    project_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM project_create_pending WHERE idem_key = ? AND project_id = ?")
+        .bind(idem_key)
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Drop the in-flight identity one key names, whatever project it names.
+/// Only for a row whose project no longer exists (a broken reference the FK
+/// cannot explain, or a delete that landed between the two reads).
+pub async fn clear_create_pending(pool: &SqlitePool, idem_key: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM project_create_pending WHERE idem_key = ?")
+        .bind(idem_key)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Owner start/stop. Either way the app is no longer asleep, and a start

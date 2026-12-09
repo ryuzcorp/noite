@@ -460,6 +460,17 @@
             },
             "type": "object"
           },
+          "limits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PutLimitsBody",
+                "description": "Initial per-app limits, the same body `PUT .../limits` accepts.\nOmitted keeps the platform defaults; an explicit object needs\n`instance:limits` exactly as the separate mutation does."
+              }
+            ]
+          },
           "name": {
             "description": "Display name.",
             "type": "string"
@@ -467,6 +478,13 @@
           "slug": {
             "description": "DNS-safe handle; globally unique like every slug.",
             "type": "string"
+          },
+          "state": {
+            "description": "Initial edge state (`active | sleeping | held | suspended |\nexpired`). Omitted means `active`; an explicit value needs\n`instance:state` exactly as the separate mutation does.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

@@ -199,6 +199,7 @@ jobs:
           preview_session
           principal
           project_create_idempotency
+          project_create_pending
           project_edge
           project_label
           project_retention

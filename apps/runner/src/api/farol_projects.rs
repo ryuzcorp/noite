@@ -53,6 +53,8 @@ use crate::deployment_target::TargetDeployStatus;
 use crate::models::{AppStatus, DesiredState};
 use crate::AppState;
 
+use super::farol_ops::PutLimitsBody;
+
 /// Default page size for `GET /v2/projects`.
 const DEFAULT_LIMIT: u16 = 50;
 /// Hard cap: one page never carries more than this many projects.
@@ -483,6 +485,16 @@ pub struct CreateProjectBody {
     /// label write.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Initial per-app limits, the same body `PUT .../limits` accepts.
+    /// Omitted keeps the platform defaults; an explicit object needs
+    /// `instance:limits` exactly as the separate mutation does.
+    #[serde(default)]
+    pub limits: Option<PutLimitsBody>,
+    /// Initial edge state (`active | sleeping | held | suspended |
+    /// expired`). Omitted means `active`; an explicit value needs
+    /// `instance:state` exactly as the separate mutation does.
+    #[serde(default)]
+    pub state: Option<String>,
     /// Idempotency key (required): retrying with the same key returns the
     /// project the first request created instead of a second project.
     pub idempotency_key: String,
@@ -562,11 +574,63 @@ fn require_service_manage(access: &Access, project: &str) -> Result<String, ApiE
     }
 }
 
+/// The initial policy a create body asks for, normalized to what it will
+/// enforce: an omitted state is `active`, an omitted limit field is the
+/// platform default, and an omitted indexing policy is `index`. The receipt
+/// hash binds the key to this policy, so an explicit default and an omitted
+/// field are the same request, while any real variation is a 409.
+struct InitialPolicy {
+    state: String,
+    client_rpm: Option<i64>,
+    app_rpm: Option<i64>,
+    memory_mb: Option<i64>,
+    sleep_after_s: Option<i64>,
+    monthly_cap: Option<i64>,
+    index_policy: String,
+    log_retention_days: Option<i64>,
+    backups_keep: Option<i64>,
+}
+
+impl InitialPolicy {
+    fn is_default(&self) -> bool {
+        self.state == "active"
+            && self.client_rpm.is_none()
+            && self.app_rpm.is_none()
+            && self.memory_mb.is_none()
+            && self.sleep_after_s.is_none()
+            && self.monthly_cap.is_none()
+            && self.index_policy == "index"
+            && self.log_retention_days.is_none()
+            && self.backups_keep.is_none()
+    }
+}
+
+fn normalize_initial_policy(state: Option<&str>, limits: Option<&PutLimitsBody>) -> InitialPolicy {
+    let limits = limits.cloned().unwrap_or_default();
+    InitialPolicy {
+        state: state.unwrap_or("active").to_string(),
+        client_rpm: limits.client_rpm,
+        app_rpm: limits.app_rpm,
+        memory_mb: limits.memory_mb,
+        sleep_after_s: limits.sleep_after_s,
+        monthly_cap: limits.monthly_cap,
+        index_policy: limits.index_policy.unwrap_or_else(|| "index".to_string()),
+        log_retention_days: limits.log_retention_days,
+        backups_keep: limits.backups_keep,
+    }
+}
+
 /// Canonical hash of a create body: normalized slug and name plus the
 /// labels in key order (`BTreeMap` iterates sorted), field-separated so
-/// `("ab", "c")` and `("a", "bc")` never collide. Two requests hash equal
-/// exactly when they would create the same project.
-fn create_body_hash(slug: &str, name: &str, labels: &BTreeMap<String, String>) -> String {
+/// `("ab", "c")` and `("a", "bc")` never collide, then the normalized
+/// initial policy. Two requests hash equal exactly when they would create
+/// the same project with the same policy.
+fn create_body_hash(
+    slug: &str,
+    name: &str,
+    labels: &BTreeMap<String, String>,
+    policy: &InitialPolicy,
+) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(slug.as_bytes());
@@ -578,6 +642,33 @@ fn create_body_hash(slug: &str, name: &str, labels: &BTreeMap<String, String>) -
         hasher.update([0]);
         hasher.update(value.as_bytes());
         hasher.update([0]);
+    }
+    // A default policy adds no bytes, so receipts written before initial
+    // policy existed keep replaying. `0xff` cannot occur in the UTF-8 label
+    // stream, so a policy can never be confused with a label entry.
+    if !policy.is_default() {
+        hasher.update([0xff]);
+        hasher.update(policy.state.as_bytes());
+        hasher.update([0]);
+        for value in [
+            policy.client_rpm,
+            policy.app_rpm,
+            policy.memory_mb,
+            policy.sleep_after_s,
+            policy.monthly_cap,
+            policy.log_retention_days,
+            policy.backups_keep,
+        ] {
+            match value {
+                Some(v) => {
+                    hasher.update([1]);
+                    hasher.update(v.to_le_bytes());
+                }
+                None => hasher.update([0]),
+            }
+        }
+        hasher.update([0]);
+        hasher.update(policy.index_policy.as_bytes());
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
@@ -656,7 +747,11 @@ fn idempotency_mismatch() -> ApiError {
     )
 }
 
-/// MCP/HTTP shared mutation: create a project with slug, name, and labels.
+/// MCP/HTTP shared mutation: create a project with slug, name, labels, and
+/// an optional initial limits/state policy. The policy is validated before
+/// the app row lands, applied through the same services as the separate
+/// `PUT .../limits` and `PUT .../state` mutations, and never widens the
+/// create scope: an explicit limits or state needs its own instance scope.
 /// Returns the project and whether this call created it (a repeated
 /// idempotency key returns the first call's project, uncreated).
 pub async fn create_project(
@@ -671,6 +766,43 @@ pub async fn create_project(
         return Err(ApiError::forbidden(
             "managing projects requires the instance:projects scope",
         ));
+    }
+    // An initial policy is exactly its separate mutation smuggled into
+    // create: no scope is implied by `instance:projects`.
+    if body.limits.is_some() && !access.allows(Scope::InstanceLimits, None, None) {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::forbidden(
+            "initial project limits require the instance:limits scope",
+        ));
+    }
+    if body.state.is_some() && !access.allows(Scope::InstanceState, None, None) {
+        audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+        return Err(ApiError::forbidden(
+            "an initial project state requires the instance:state scope",
+        ));
+    }
+    let initial_state = body.state.as_deref().map(str::trim);
+    if let Some(next) = initial_state {
+        if let Err(e) = crate::service::edge_state::validate_state(next) {
+            audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+            return Err(e);
+        }
+    }
+    if let Some(limits) = &body.limits {
+        if let Err(e) = crate::service::limits::validate_set(
+            state,
+            limits.client_rpm,
+            limits.app_rpm,
+            limits.memory_mb,
+            limits.sleep_after_s,
+            limits.monthly_cap,
+            limits.index_policy.as_deref(),
+            limits.log_retention_days,
+            limits.backups_keep,
+        ) {
+            audit_service_step(&state.pool, access, "project.create", None, "denied").await;
+            return Err(e);
+        }
     }
     let slug = body.slug.trim().to_lowercase();
     let name = body.name.trim().to_string();
@@ -690,53 +822,199 @@ pub async fn create_project(
         return Err(ApiError::bad(format!("invalid labels: {detail}")));
     }
     // The body hash binds the key to one request: the same key + principal +
-    // body replays, any variation is a 409.
-    let body_hash = create_body_hash(&slug, &name, &body.labels);
-    // A retry returns the first call's project before touching anything.
-    match resolve_receipt(&state.pool, access, &idem_key, &body_hash).await? {
+    // body replays, any variation (including the initial policy) is a 409.
+    let policy = normalize_initial_policy(initial_state, body.limits.as_ref());
+    let body_hash = create_body_hash(&slug, &name, &body.labels, &policy);
+    // Own the whole side-effecting mutation, from the receipt check through
+    // creation and finalization: a control plane that times out or
+    // disconnects drops only the waiter, so the project this key creates
+    // still gets its labels, policy, and receipt instead of being stranded
+    // with no way for a retry to identify it.
+    let state = state.clone();
+    let access = access.clone();
+    let labels = body.labels.clone();
+    let limits = body.limits.clone();
+    let initial_state = initial_state.map(str::to_string);
+    crate::service::detached::run(format!("create-request:{slug}"), async move {
+        create_project_inner(
+            &state,
+            &access,
+            &slug,
+            &name,
+            &idem_key,
+            &body_hash,
+            &labels,
+            limits.as_ref(),
+            initial_state.as_deref(),
+        )
+        .await
+    })
+    .await
+}
+
+/// What one in-flight create identity means for this call.
+enum PendingOutcome {
+    /// No live identity under this key: proceed with a fresh create.
+    Absent,
+    /// The same principal and body are already creating this project: finish
+    /// that exact project. A different project's slug is never adopted.
+    Resume(String),
+    /// The key already names another request: the caller needs a fresh key.
+    Mismatch(String),
+}
+
+/// Load the in-flight create identity one idempotency key names and classify
+/// it for this call, exactly like [`resolve_receipt`]: a row whose project
+/// disappeared is stale and removed, and identity is principal plus body.
+async fn resolve_pending(
+    pool: &sqlx::SqlitePool,
+    access: &Access,
+    idem_key: &str,
+    body_hash: &str,
+) -> Result<PendingOutcome, ApiError> {
+    let Some((project_id, principal_id, stored_hash)) =
+        crate::db::get_create_pending(pool, idem_key)
+            .await
+            .map_err(internal)?
+    else {
+        return Ok(PendingOutcome::Absent);
+    };
+    match project_lookup(pool, &project_id).await {
+        Err(ApiError::NotFound(_)) => {
+            crate::db::clear_create_pending(pool, idem_key)
+                .await
+                .map_err(internal)?;
+            Ok(PendingOutcome::Absent)
+        }
+        Err(e) => Err(e),
+        Ok(row) => {
+            if principal_id != access.principal_id || stored_hash != body_hash {
+                return Ok(PendingOutcome::Mismatch(row.id));
+            }
+            Ok(PendingOutcome::Resume(row.id))
+        }
+    }
+}
+
+/// Refuse one key carrying two requests, auditing the refusal against the
+/// project the first request owns.
+async fn refuse_mismatch(state: &AppState, access: &Access, first_id: &str) -> ApiError {
+    audit_service_step(
+        &state.pool,
+        access,
+        "project.create",
+        Some(first_id),
+        "denied",
+    )
+    .await;
+    idempotency_mismatch()
+}
+
+/// The owned create mutation. Runs detached from the HTTP caller; every
+/// step after this point (receipt/pending resolution, app creation, labels,
+/// policy, receipt, compensation) survives a dropped caller.
+#[allow(clippy::too_many_arguments)]
+async fn create_project_inner(
+    state: &AppState,
+    access: &Access,
+    slug: &str,
+    name: &str,
+    idem_key: &str,
+    body_hash: &str,
+    labels: &BTreeMap<String, String>,
+    limits: Option<&PutLimitsBody>,
+    initial_state: Option<&str>,
+) -> Result<(Project, bool), ApiError> {
+    // A retry returns the first call's project before touching anything; a
+    // pending identity surviving beside a receipt is stale cleanup.
+    match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
         ReceiptOutcome::Replay(project) => {
             let id = project.id.clone();
+            let _ = crate::db::delete_create_pending(&state.pool, idem_key, &id).await;
             audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
             return Ok((*project, false));
         }
         ReceiptOutcome::Mismatch(first_id) => {
-            audit_service_step(
-                &state.pool,
-                access,
-                "project.create",
-                Some(&first_id),
-                "denied",
-            )
-            .await;
-            return Err(idempotency_mismatch());
+            return Err(refuse_mismatch(state, access, &first_id).await)
         }
         ReceiptOutcome::Absent => {}
     }
-    let app = match crate::service::apps::create(state, &name, &slug, None, None).await {
+    // An in-flight identity with this key names the project a crashed or
+    // dropped earlier attempt created: finish that project, never adopt a
+    // different one that happens to hold the slug.
+    match resolve_pending(&state.pool, access, idem_key, body_hash).await? {
+        PendingOutcome::Resume(project_id) => {
+            return finalize_create(
+                state,
+                access,
+                &project_id,
+                labels,
+                limits,
+                initial_state,
+                idem_key,
+                body_hash,
+                false,
+            )
+            .await;
+        }
+        PendingOutcome::Mismatch(first_id) => {
+            return Err(refuse_mismatch(state, access, &first_id).await)
+        }
+        PendingOutcome::Absent => {}
+    }
+    let identity = crate::service::apps::CreateIdentity {
+        idem_key: idem_key.to_string(),
+        principal_id: access.principal_id.clone(),
+        body_hash: body_hash.to_string(),
+    };
+    let app = match crate::service::apps::create_with_identity(
+        state,
+        name,
+        slug,
+        None,
+        None,
+        Some(identity),
+    )
+    .await
+    {
         Ok(app) => app,
         Err(ApiError::Conflict(_)) => {
-            // A concurrent create with the same key may have won while this
-            // call created nothing: converge to the winner instead of a
-            // bare conflict — unless the key belongs to another request.
-            match resolve_receipt(&state.pool, access, &idem_key, &body_hash).await? {
+            // A concurrent create won the slug while this call created
+            // nothing: converge to this key's receipt or in-flight
+            // identity instead of a bare conflict — unless the key
+            // belongs to another request.
+            match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
                 ReceiptOutcome::Replay(project) => {
                     let id = project.id.clone();
+                    let _ = crate::db::delete_create_pending(&state.pool, idem_key, &id).await;
                     audit_service_step(&state.pool, access, "project.create", Some(&id), "ok")
                         .await;
                     return Ok((*project, false));
                 }
                 ReceiptOutcome::Mismatch(first_id) => {
-                    audit_service_step(
-                        &state.pool,
-                        access,
-                        "project.create",
-                        Some(&first_id),
-                        "denied",
-                    )
-                    .await;
-                    return Err(idempotency_mismatch());
+                    return Err(refuse_mismatch(state, access, &first_id).await)
                 }
                 ReceiptOutcome::Absent => {}
+            }
+            match resolve_pending(&state.pool, access, idem_key, body_hash).await? {
+                PendingOutcome::Resume(project_id) => {
+                    return finalize_create(
+                        state,
+                        access,
+                        &project_id,
+                        labels,
+                        limits,
+                        initial_state,
+                        idem_key,
+                        body_hash,
+                        false,
+                    )
+                    .await;
+                }
+                PendingOutcome::Mismatch(first_id) => {
+                    return Err(refuse_mismatch(state, access, &first_id).await)
+                }
+                PendingOutcome::Absent => {}
             }
             audit_service_step(&state.pool, access, "project.create", None, "failed").await;
             return Err(ApiError::conflict("slug already taken"));
@@ -746,63 +1024,141 @@ pub async fn create_project(
             return Err(e);
         }
     };
-    if let Err(e) = project_labels::replace_labels(&state.pool, &app.id, &body.labels).await {
-        tracing::warn!(app_id = %app.id, error = %format!("{e:#}"), "create labels failed; removing the just-created project");
-        let _ = crate::service::apps::delete(state, &app.id).await;
-        audit_service_step(
-            &state.pool,
-            access,
-            "project.create",
-            Some(&app.id),
-            "failed",
+    finalize_create(
+        state,
+        access,
+        &app.id,
+        labels,
+        limits,
+        initial_state,
+        idem_key,
+        body_hash,
+        true,
+    )
+    .await
+}
+
+/// Apply the labels and initial policy to the project this key owns, then
+/// record the receipt and drop the in-flight identity. Shared by a fresh
+/// create and by a retry resuming a project a crash left half-initialized.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_create(
+    state: &AppState,
+    access: &Access,
+    app_id: &str,
+    labels: &BTreeMap<String, String>,
+    limits: Option<&PutLimitsBody>,
+    initial_state: Option<&str>,
+    idem_key: &str,
+    body_hash: &str,
+    created: bool,
+) -> Result<(Project, bool), ApiError> {
+    if let Err(e) = project_labels::replace_labels(&state.pool, app_id, labels).await {
+        return Err(
+            discard_incomplete_create(state, access, app_id, "labels", &e.to_string()).await,
+        );
+    }
+    // Apply the initial policy through the same services as the separate
+    // mutations (its values were validated before the app row existed). A
+    // failure removes the project, so a retry starts clean instead of
+    // leaving a provisioned project with half its policy.
+    if let Some(limits) = limits {
+        let applied = crate::service::limits::set(
+            state,
+            app_id,
+            limits.client_rpm,
+            limits.app_rpm,
+            limits.memory_mb,
+            limits.sleep_after_s,
+            limits.monthly_cap,
+            limits.index_policy.clone(),
+            limits.log_retention_days,
+            limits.backups_keep,
+            Some("admin"),
         )
         .await;
-        return Err(ApiError::internal(
-            "project created but its labels failed; retry the create",
-        ));
+        if let Err(e) = applied {
+            return Err(discard_incomplete_create(
+                state,
+                access,
+                app_id,
+                "initial limits",
+                &e.to_string(),
+            )
+            .await);
+        }
     }
-    // Record the receipt last: a crash before it leaves a live project with
-    // no receipt (the retry then reports the taken slug). A concurrent
-    // winner converges below.
-    let recorded = sqlx::query(
+    if let Some(next) = initial_state {
+        let applied = crate::service::edge_state::set(
+            state,
+            app_id,
+            next,
+            Some("admin"),
+            &access.principal_id,
+        )
+        .await;
+        if let Err(e) = applied {
+            return Err(discard_incomplete_create(
+                state,
+                access,
+                app_id,
+                "initial state",
+                &e.to_string(),
+            )
+            .await);
+        }
+    }
+    let mut created = created;
+    // Record the receipt last, but never overwrite an existing one: a
+    // concurrent finalize of the same project leaves this key's receipt
+    // naming it, and a different project's receipt is the winner to answer.
+    let inserted = sqlx::query(
         "INSERT INTO project_create_idempotency (idem_key, project_id, principal_id, body_hash, \
-         created_at) VALUES (?, ?, ?, ?, ?)",
+         created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(idem_key) DO NOTHING",
     )
-    .bind(&idem_key)
-    .bind(&app.id)
+    .bind(idem_key)
+    .bind(app_id)
     .bind(&access.principal_id)
-    .bind(&body_hash)
+    .bind(body_hash)
     .bind(crate::models::now_iso())
     .execute(&state.pool)
-    .await;
-    if recorded.is_err() {
-        // Someone else recorded this key first: converge to the winner
-        // (deleting the duplicate this call created), or refuse when the
-        // key belongs to another request.
-        match resolve_receipt(&state.pool, access, &idem_key, &body_hash).await? {
+    .await
+    .map_err(internal)?;
+    if inserted.rows_affected() == 0 {
+        match resolve_receipt(&state.pool, access, idem_key, body_hash).await? {
+            // A concurrent finalize of this same project already recorded
+            // it: this call still answers the project, just not as creator.
+            ReceiptOutcome::Replay(project) if project.id == app_id => {
+                created = false;
+            }
             ReceiptOutcome::Replay(project) => {
-                let _ = crate::service::apps::delete(state, &app.id).await;
+                // The key belongs to another project: drop the duplicate
+                // this attempt created and answer the winner.
+                let _ = crate::db::delete_create_pending(&state.pool, idem_key, app_id).await;
+                let _ = crate::service::apps::delete(state, app_id).await;
                 let id = project.id.clone();
                 audit_service_step(&state.pool, access, "project.create", Some(&id), "ok").await;
                 return Ok((*project, false));
             }
             ReceiptOutcome::Mismatch(first_id) => {
-                let _ = crate::service::apps::delete(state, &app.id).await;
-                audit_service_step(
-                    &state.pool,
-                    access,
-                    "project.create",
-                    Some(&first_id),
-                    "denied",
-                )
-                .await;
-                return Err(idempotency_mismatch());
+                return Err(refuse_mismatch(state, access, &first_id).await)
             }
-            ReceiptOutcome::Absent => {}
+            ReceiptOutcome::Absent => {
+                // The conflicting receipt vanished (its project was deleted)
+                // between the insert and this read. Keep the in-flight
+                // identity so a retry can finish instead of claiming the
+                // project with no receipt.
+                return Err(ApiError::internal(
+                    "project created but its idempotency receipt was lost; retry the create",
+                ));
+            }
         }
     }
-    let row = project_lookup(&state.pool, &app.id).await?;
-    let labels = project_labels::list_labels(&state.pool, &app.id)
+    crate::db::delete_create_pending(&state.pool, idem_key, app_id)
+        .await
+        .map_err(internal)?;
+    let row = project_lookup(&state.pool, app_id).await?;
+    let labels = project_labels::list_labels(&state.pool, app_id)
         .await
         .map_err(internal)?;
     let project = project_from_row(&row, labels);
@@ -814,7 +1170,39 @@ pub async fn create_project(
         "ok",
     )
     .await;
-    Ok((project, true))
+    Ok((project, created))
+}
+
+/// The compensating step when a create fails after the app row landed:
+/// remove that row (its labels, limits, state, and retention ride it) so a
+/// retry creates a clean project instead of leaving a provisioned one with
+/// half its policy. Best-effort like the pre-policy labels path: a failed
+/// delete only warns, and the caller's retry reports the taken slug.
+async fn discard_incomplete_create(
+    state: &AppState,
+    access: &Access,
+    app_id: &str,
+    what: &str,
+    detail: &str,
+) -> ApiError {
+    tracing::warn!(
+        app_id = %app_id,
+        step = %what,
+        error = %detail,
+        "create step failed; removing the just-created project"
+    );
+    let _ = crate::service::apps::delete(state, app_id).await;
+    audit_service_step(
+        &state.pool,
+        access,
+        "project.create",
+        Some(app_id),
+        "failed",
+    )
+    .await;
+    ApiError::internal(format!(
+        "project created but its {what} failed; retry the create"
+    ))
 }
 
 /// MCP/HTTP shared mutation: merge a label patch onto a project.
@@ -3771,6 +4159,690 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        harness.finish().await;
+    }
+
+    /// A live bearer over HTTP carrying exactly these instance scopes.
+    async fn scope_bearer(pool: &sqlx::SqlitePool, scopes: &[Scope]) -> String {
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "service", "test")
+            .await
+            .expect("seed service principal");
+        let (_, bearer) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: scopes.to_vec(),
+                resource: Resource::Instance,
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        bearer
+    }
+
+    async fn created_project(
+        harness: &Harness,
+        bearer: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String, serde_json::Value) {
+        let (status, value) = http(harness, "POST", "/v2/projects", Some(bearer), Some(body)).await;
+        let id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        (status, id, value)
+    }
+
+    /// A create with no policy needs only `instance:projects`: the project
+    /// adopts the platform defaults, and the separate reads return them.
+    #[tokio::test]
+    async fn create_without_policy_keeps_defaults_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(pool, &[Scope::InstanceProjects, Scope::ProjectRead]).await;
+        let (status, id, body) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-defaults",
+                "name": "Defaults",
+                "labels": {},
+                "idempotencyKey": "defaults-1",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}/limits"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(limits["indexPolicy"], "index", "{limits}");
+        for field in [
+            "clientRpm",
+            "appRpm",
+            "memoryMb",
+            "sleepAfterS",
+            "monthlyCap",
+            "logRetentionDays",
+            "backupsKeep",
+        ] {
+            assert!(
+                limits[field].is_null(),
+                "{field} is the platform default: {limits}"
+            );
+        }
+        let (status, state) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}/state"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state["state"], "active");
+        harness.finish().await;
+    }
+
+    /// An explicit initial policy is applied through the same services as
+    /// the separate mutations, and both HTTP reads and the DB rows return
+    /// exactly what the create asked for.
+    #[tokio::test]
+    async fn create_applies_initial_policy_and_reads_it_back_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let (status, id, body) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-set",
+                "name": "Policy Set",
+                "labels": {"outer.owner": "user-1"},
+                "limits": {
+                    "clientRpm": 120,
+                    "appRpm": 300,
+                    "memoryMb": 256,
+                    "sleepAfterS": 900,
+                    "monthlyCap": 5000,
+                    "indexPolicy": "noindex",
+                    "logRetentionDays": 14,
+                    "backupsKeep": 3,
+                },
+                "state": "held",
+                "idempotencyKey": "policy-set-1",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}/limits"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(limits["clientRpm"], 120, "{limits}");
+        assert_eq!(limits["appRpm"], 300, "{limits}");
+        assert_eq!(limits["memoryMb"], 256, "{limits}");
+        assert_eq!(limits["sleepAfterS"], 900, "{limits}");
+        assert_eq!(limits["monthlyCap"], 5000, "{limits}");
+        assert_eq!(limits["indexPolicy"], "noindex", "{limits}");
+        assert_eq!(limits["logRetentionDays"], 14, "{limits}");
+        assert_eq!(limits["backupsKeep"], 3, "{limits}");
+        let (status, state) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}/state"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(state["state"], "held", "{state}");
+        // The reads are the committed rows, not a projection of the body.
+        assert_eq!(
+            db::get_project_state(pool, &id).await.expect("state row"),
+            "held"
+        );
+        let limit = db::get_app_limit(pool, &id).await.expect("limit row");
+        assert_eq!(limit.client_rpm, Some(120));
+        assert_eq!(limit.memory_mb, Some(256));
+        assert_eq!(limit.sleep_after_s, Some(900));
+        // Explicit defaults are adopted exactly like an omitted policy.
+        let (status, defaults_id, body) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-explicit-defaults",
+                "name": "Explicit Defaults",
+                "limits": {},
+                "state": "active",
+                "idempotencyKey": "policy-explicit-1",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{defaults_id}/limits"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(limits["indexPolicy"], "index", "{limits}");
+        assert!(limits["clientRpm"].is_null(), "{limits}");
+        let (status, state) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{defaults_id}/state"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(state["state"], "active", "{state}");
+        harness.finish().await;
+    }
+
+    /// Invalid initial values are refused before the app row exists: the
+    /// caller sees the same 400 the separate mutations give, and no slug is
+    /// left behind.
+    #[tokio::test]
+    async fn create_refuses_invalid_policy_before_creating_anything() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+            ],
+        )
+        .await;
+        let invalid_state = serde_json::json!({
+            "slug": "policy-bad-state",
+            "name": "Bad State",
+            "state": "quarantined",
+            "idempotencyKey": "bad-state-1",
+        });
+        let (status, _, _) = created_project(&harness, &bearer, invalid_state).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            db::get_app_by_slug(pool, "policy-bad-state")
+                .await
+                .expect("slug lookup")
+                .is_none(),
+            "an invalid state must not create a project"
+        );
+        for (slug, limits) in [
+            ("policy-bad-memory", serde_json::json!({"memoryMb": 1})),
+            ("policy-bad-rpm", serde_json::json!({"clientRpm": -1})),
+            (
+                "policy-bad-index",
+                serde_json::json!({"indexPolicy": "INDEX"}),
+            ),
+            ("policy-bad-sleep", serde_json::json!({"sleepAfterS": 5})),
+        ] {
+            let (status, _, _) = created_project(
+                &harness,
+                &bearer,
+                serde_json::json!({
+                    "slug": slug,
+                    "name": slug,
+                    "limits": limits,
+                    "idempotencyKey": format!("{slug}-1"),
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{slug}");
+            assert!(
+                db::get_app_by_slug(pool, slug)
+                    .await
+                    .expect("slug lookup")
+                    .is_none(),
+                "an invalid limit must not create {slug}"
+            );
+        }
+        harness.finish().await;
+    }
+
+    /// `instance:projects` alone cannot smuggle a policy past the separate
+    /// mutation scopes, and a refused create leaves no project behind.
+    #[tokio::test]
+    async fn create_policy_needs_its_own_scope_over_http() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(pool, &[Scope::InstanceProjects, Scope::ProjectRead]).await;
+        let (status, _, body) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-no-limits-scope",
+                "name": "No Limits Scope",
+                "limits": {"clientRpm": 10},
+                "idempotencyKey": "no-limits-scope-1",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(db::get_app_by_slug(pool, "policy-no-limits-scope")
+            .await
+            .expect("slug lookup")
+            .is_none());
+        let (status, _, body) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-no-state-scope",
+                "name": "No State Scope",
+                "state": "held",
+                "idempotencyKey": "no-state-scope-1",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(db::get_app_by_slug(pool, "policy-no-state-scope")
+            .await
+            .expect("slug lookup")
+            .is_none());
+        harness.finish().await;
+    }
+
+    /// The receipt identity covers the normalized initial policy: an
+    /// explicit default replays an absent-policy create, a changed limit or
+    /// state is a 409, and a replay never re-applies the policy over later
+    /// mutations.
+    #[tokio::test]
+    async fn create_policy_receipt_replays_conflicts_and_never_resets_over_http() {
+        let harness = Harness::new().await;
+        let bearer = scope_bearer(
+            &harness.state.pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let body = serde_json::json!({
+            "slug": "policy-replay",
+            "name": "Policy Replay",
+            "labels": {"outer.owner": "user-1"},
+            "limits": {"clientRpm": 200, "indexPolicy": "noindex"},
+            "state": "held",
+            "idempotencyKey": "policy-replay-1",
+        });
+        let (status, id, created) = created_project(&harness, &bearer, body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, replayed_id, replayed) =
+            created_project(&harness, &bearer, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed_id, id);
+        // An explicit default is the same normalized policy as no policy at
+        // all: the second request replays the first project.
+        let defaults = serde_json::json!({
+            "slug": "policy-normalized",
+            "name": "Normalized",
+            "idempotencyKey": "policy-normalized-1",
+        });
+        let (status, normalized_id, created) = created_project(&harness, &bearer, defaults).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let explicit_defaults = serde_json::json!({
+            "slug": "policy-normalized",
+            "name": "Normalized",
+            "limits": {},
+            "state": "active",
+            "idempotencyKey": "policy-normalized-1",
+        });
+        let (status, same_id, replayed) =
+            created_project(&harness, &bearer, explicit_defaults).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(same_id, normalized_id);
+        // A changed limit or state is a different request for the key.
+        for changed in [
+            serde_json::json!({
+                "slug": "policy-replay",
+                "name": "Policy Replay",
+                "labels": {"outer.owner": "user-1"},
+                "limits": {"clientRpm": 201, "indexPolicy": "noindex"},
+                "state": "held",
+                "idempotencyKey": "policy-replay-1",
+            }),
+            serde_json::json!({
+                "slug": "policy-replay",
+                "name": "Policy Replay",
+                "labels": {"outer.owner": "user-1"},
+                "limits": {"clientRpm": 200, "indexPolicy": "noindex"},
+                "state": "suspended",
+                "idempotencyKey": "policy-replay-1",
+            }),
+        ] {
+            let (status, _, conflict) = created_project(&harness, &bearer, changed).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+            assert_eq!(
+                conflict.get("code").and_then(|v| v.as_str()),
+                Some("idempotency_key_mismatch"),
+                "{conflict}"
+            );
+        }
+        // Later settings changes stick: the replay returns the project but
+        // does not re-apply its initial policy.
+        let (status, _) = http(
+            &harness,
+            "PUT",
+            &format!("/v2/projects/{id}/limits"),
+            Some(&bearer),
+            Some(serde_json::json!({"clientRpm": 500})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = http(
+            &harness,
+            "PUT",
+            &format!("/v2/projects/{id}/state"),
+            Some(&bearer),
+            Some(serde_json::json!({"state": "active"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, replayed_id, replayed) = created_project(&harness, &bearer, body).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed_id, id);
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}/limits"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(
+            limits["clientRpm"], 500,
+            "replay must not reset a later limits write: {limits}"
+        );
+        let (status, state) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{id}/state"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(
+            state["state"], "active",
+            "replay must not reset a later state write: {state}"
+        );
+        harness.finish().await;
+    }
+
+    /// A caller that disconnects after its create started must not strand
+    /// the project between row and receipt: the owned mutation finishes the
+    /// labels and policy, records one receipt, and a same-key retry replays.
+    #[tokio::test]
+    async fn aborted_create_still_finishes_policy_and_retry_replays() {
+        use axum::http::{header, Request};
+        use tower::ServiceExt as _;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let body = serde_json::json!({
+            "slug": "policy-abort",
+            "name": "Policy Abort",
+            "labels": {"outer.owner": "user-abort"},
+            "limits": {"clientRpm": 90, "indexPolicy": "noindex"},
+            "state": "held",
+            "idempotencyKey": "abort-key-1",
+        });
+        let started = crate::service::detached::started("create-request:policy-abort");
+        let done = crate::service::detached::finished("create-request:policy-abort");
+        // Gate the app row: the create waits on the slug's WAL guard, so
+        // nothing exists before the caller disappears.
+        let gate = harness.state.wal.lock("policy-abort").await;
+        let caller = tokio::spawn({
+            let router = harness.router.clone();
+            let bearer = bearer.clone();
+            let body = body.clone();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v2/projects")
+                            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .expect("request"),
+                    )
+                    .await
+            }
+        });
+        // Wait for the handler's owned mutation to exist, then drop the
+        // caller exactly like a disconnected control plane. The mutation
+        // itself is blocked on the gate above, so no row exists yet.
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("the handler spawned its owned create");
+        caller.abort();
+        let _ = caller.await;
+        drop(gate);
+        // The detached mutation, not the caller, finishes the create.
+        tokio::time::timeout(std::time::Duration::from_secs(10), done.notified())
+            .await
+            .expect("the dropped caller's create finished");
+        let app = db::get_app_by_slug(pool, "policy-abort")
+            .await
+            .expect("slug lookup")
+            .expect("the aborted caller's project exists");
+        let receipts: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?")
+                .bind("abort-key-1")
+                .fetch_one(pool)
+                .await
+                .expect("receipt count");
+        assert_eq!(receipts.0, 1, "exactly one receipt");
+        let pending: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_pending WHERE idem_key = ?")
+                .bind("abort-key-1")
+                .fetch_one(pool)
+                .await
+                .expect("pending count");
+        assert_eq!(pending.0, 0, "the in-flight identity is gone");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held"
+        );
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}/limits", app.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(limits["clientRpm"], 90, "{limits}");
+        assert_eq!(limits["indexPolicy"], "noindex", "{limits}");
+        let (status, project) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}", app.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["labels"]["outer.owner"], "user-abort", "{project}");
+        // The same key replays the finished project, never a second create.
+        let (status, replayed_id, replayed) = created_project(&harness, &bearer, body).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed_id, app.id);
+        let apps: (i64,) = sqlx::query_as("SELECT count(*) FROM app WHERE slug = ?")
+            .bind("policy-abort")
+            .fetch_one(pool)
+            .await
+            .expect("app count");
+        assert_eq!(apps.0, 1, "one live project");
+        harness.finish().await;
+    }
+
+    /// A crash between the app row and the receipt leaves a pending identity;
+    /// the same key resumes that exact project, and another key never adopts
+    /// it by slug.
+    #[tokio::test]
+    async fn pending_create_from_a_crash_is_resumed_not_adopted() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let access = authority::authenticate(pool, &bearer)
+            .await
+            .expect("authenticate")
+            .expect("live grant");
+        let labels: BTreeMap<String, String> =
+            [("outer.owner".to_string(), "user-crash".to_string())].into();
+        let limits = PutLimitsBody {
+            client_rpm: Some(77),
+            index_policy: Some("noindex".into()),
+            ..Default::default()
+        };
+        let policy = normalize_initial_policy(Some("held"), Some(&limits));
+        let body_hash = create_body_hash("policy-orphan", "Policy Orphan", &labels, &policy);
+        // The state a crash between `create_app` and the receipt leaves.
+        let app = db::create_app_with_pending(
+            pool,
+            &harness.state.config,
+            db::NewApp {
+                name: "Policy Orphan",
+                slug: "policy-orphan",
+                user_id: "local",
+                subdomain: "policy-orphan.localhost",
+                listen: 30300,
+                internal: 30301,
+            },
+            Some(&db::NewCreatePending {
+                idem_key: "orphan-key-1",
+                principal_id: &access.principal_id,
+                body_hash: &body_hash,
+            }),
+        )
+        .await
+        .expect("seed crashed create");
+        // Another key sees a taken slug, never this key's in-flight project.
+        let (status, _, other) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-orphan",
+                "name": "Policy Orphan",
+                "labels": {"outer.owner": "user-crash"},
+                "idempotencyKey": "orphan-other-key",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{other}");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "active",
+            "a refused key applies no policy"
+        );
+        // The same principal, key, and body resume the exact project.
+        let (status, resumed_id, resumed) = created_project(
+            &harness,
+            &bearer,
+            serde_json::json!({
+                "slug": "policy-orphan",
+                "name": "Policy Orphan",
+                "labels": {"outer.owner": "user-crash"},
+                "limits": {"clientRpm": 77, "indexPolicy": "noindex"},
+                "state": "held",
+                "idempotencyKey": "orphan-key-1",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(
+            resumed_id, app.id,
+            "resumed the crashed project, not a new one"
+        );
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held"
+        );
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}/limits", app.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(limits["clientRpm"], 77, "{limits}");
+        assert_eq!(limits["indexPolicy"], "noindex", "{limits}");
+        let receipts: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?")
+                .bind("orphan-key-1")
+                .fetch_one(pool)
+                .await
+                .expect("receipt count");
+        assert_eq!(receipts.0, 1, "exactly one receipt");
+        let pending: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_pending WHERE idem_key = ?")
+                .bind("orphan-key-1")
+                .fetch_one(pool)
+                .await
+                .expect("pending count");
+        assert_eq!(pending.0, 0, "the in-flight identity is gone");
+        let apps: (i64,) = sqlx::query_as("SELECT count(*) FROM app WHERE slug = ?")
+            .bind("policy-orphan")
+            .fetch_one(pool)
+            .await
+            .expect("app count");
+        assert_eq!(apps.0, 1, "one live project");
         harness.finish().await;
     }
 }

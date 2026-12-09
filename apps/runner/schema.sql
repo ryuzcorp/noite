@@ -379,6 +379,24 @@ CREATE TABLE IF NOT EXISTS project_create_idempotency (
   created_at TEXT NOT NULL
 );
 
+-- In-flight project creates: one row per idempotency key naming the app row
+-- the create is still finalizing. Written in the same transaction as that
+-- app row, so a crash or a dropped caller between the row and the receipt
+-- leaves enough identity for a same-key retry to finish *that* project
+-- instead of adopting whatever slug happens to exist. The receipt's
+-- existence is the completion marker; this row goes away when it lands (or
+-- when the app row is deleted, via the cascade).
+CREATE TABLE IF NOT EXISTS project_create_pending (
+  idem_key TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  principal_id TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_create_pending_project
+  ON project_create_pending(project_id);
+
+
 -- Scoped bucket keys per tenant scope (SPEC, Scoped credentials): one row per
 -- scope (`app:<app_id>`, `env:<env_id>`). Nonce + AES-GCM ciphertext over
 -- JSON {access_key, secret_key}; the KEK derives from RUNNER_TOKEN via HKDF,
