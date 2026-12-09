@@ -4,8 +4,8 @@ use sqlx::SqlitePool;
 
 use crate::config::is_local_domain;
 use crate::models::{
-    new_id, now_iso, App, AppDomain, AppLimit, AppStatus, DesiredState, DomainStatus, ProjectEdge,
-    ProjectStateRow, StatusWrite, WriteGuard,
+    new_id, now_iso, App, AppDomain, AppLimit, AppStatus, DesiredState, DomainStatus, LookTokenRow,
+    ProjectEdge, ProjectStateRow, StatusWrite, WriteGuard,
 };
 
 use super::APP_COLS;
@@ -357,6 +357,69 @@ pub async fn record_edge_minutes(
 /// The running month window (`YYYY-MM`) the table writer bills caps to.
 pub fn current_month_window() -> String {
     chrono::Utc::now().format("%Y-%m").to_string()
+}
+
+/// Insert a one-time look-token mint. The hash is the whole secret: raw
+/// tokens never touch the database.
+pub async fn insert_look_token(
+    pool: &SqlitePool,
+    token_hash: &str,
+    app_id: &str,
+    expires_at: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO look_tokens (token_hash, app_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(token_hash)
+    .bind(app_id)
+    .bind(expires_at)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A project's live look tokens (unexpired and unspent) for the table
+/// writer, as `(hash, expires_unix)` pairs.
+pub async fn list_active_look_tokens(
+    pool: &SqlitePool,
+    app_id: &str,
+    now: &str,
+) -> sqlx::Result<Vec<(String, i64)>> {
+    let rows = sqlx::query_as::<_, LookTokenRow>(
+        "SELECT token_hash, app_id, expires_at, used_at, created_at FROM look_tokens \
+         WHERE app_id = ? AND used_at IS NULL AND expires_at > ?",
+    )
+    .bind(app_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let expires = chrono::DateTime::parse_from_rfc3339(&row.expires_at)
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        out.push((row.token_hash, expires));
+    }
+    Ok(out)
+}
+
+/// Mark look tokens used once the edge reports admitting them, and drop
+/// expired rows. Idempotent: a retried counts pull re-marks the same set.
+pub async fn mark_look_tokens_used(pool: &SqlitePool, hashes: &[String]) -> sqlx::Result<()> {
+    let now = now_iso();
+    for hash in hashes {
+        sqlx::query("UPDATE look_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
+            .bind(&now)
+            .bind(hash)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query("DELETE FROM look_tokens WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn add_domain(

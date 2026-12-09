@@ -149,7 +149,6 @@ type Route struct {
 	// pages from the edge, never reaching the fleet.
 	State string `json:"state,omitempty"`
 	// NoIndex marks the route unindexable: X-Robots-Tag on every response
-	// and a denying /robots.txt that overrides the app.
 	NoIndex bool `json:"noindex,omitempty"`
 	// MonthlyCap bounds admitted requests per MonthWindow (0 = off).
 	// MonthUsed is the runner-reported baseline the edge's own counts add
@@ -160,6 +159,19 @@ type Route struct {
 	// Isolate enables cookie isolation on this shared-domain route. The
 	// runner never sets it on custom-domain routes.
 	Isolate bool `json:"isolate,omitempty"`
+	// LookTokens are one-time access tokens (stack spec §4.5) that admit a
+	// single request past a non-active state page: the bearer presents the
+	// raw token as `?noite_look=`, the edge hashes it and admits the one
+	// request whose hash matches an unexpired, unconsumed entry. The table
+	// carries hashes, never raw tokens.
+	LookTokens []LookToken `json:"look_tokens,omitempty"`
+}
+
+// LookToken is one one-time admission hash: the SHA-256 hex of the raw
+// token the runner minted, expiring at Expires (unix seconds).
+type LookToken struct {
+	Hash    string `json:"hash"`
+	Expires int64  `json:"expires"`
 }
 
 // Wildcard matches every host under Suffix (which includes the leading
@@ -259,6 +271,9 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.AppRPM > 0 {
 			return fmt.Errorf("deny route must not set rate limits")
 		}
+		if len(r.LookTokens) > 0 {
+			return fmt.Errorf("deny route must not set look tokens")
+		}
 		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate {
 			return fmt.Errorf("deny route must not set state, indexing, caps or isolation")
 		}
@@ -290,6 +305,17 @@ func (r Route) validate() error {
 	}
 	if r.MonthlyCap > 0 && (r.AppZone == "" || r.MonthWindow == "") {
 		return fmt.Errorf("monthly_cap needs app_zone and month_window")
+	}
+	if len(r.LookTokens) > maxLookTokens {
+		return fmt.Errorf("too many look_tokens (%d > %d)", len(r.LookTokens), maxLookTokens)
+	}
+	for i, tok := range r.LookTokens {
+		if len(tok.Hash) != shaHexLen || !isHex(tok.Hash) {
+			return fmt.Errorf("look_tokens[%d] hash must be sha256 hex", i)
+		}
+		if tok.Expires <= 0 {
+			return fmt.Errorf("look_tokens[%d] needs an expiry", i)
+		}
 	}
 	return nil
 }

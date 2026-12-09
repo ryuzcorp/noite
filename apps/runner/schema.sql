@@ -875,3 +875,17 @@ CREATE TABLE IF NOT EXISTS edge_minute (
   PRIMARY KEY (app_id, minute_ts)
 );
 CREATE INDEX IF NOT EXISTS idx_edge_minute_ts ON edge_minute(minute_ts);
+
+-- One-time look tokens for non-active projects (stack spec §4.5): the
+-- SHA-256 hex of the raw token admits a single request past the state
+-- page. Raw tokens never touch the database; `used_at` lands when the
+-- edge reports the admission and expiry (≤60 s out) bounds the row either
+-- way. A table of its own so an existing install gains it at boot.
+CREATE TABLE IF NOT EXISTS look_tokens (
+  token_hash TEXT PRIMARY KEY NOT NULL,
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_look_tokens_app ON look_tokens(app_id);

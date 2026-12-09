@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -146,6 +147,10 @@ type sharedState struct {
 	// the usage feed. It outlives table swaps (counts accumulate across
 	// pushes) and is pruned, never reset, on reconcile.
 	ctr *Counter
+	// consumed marks one-time look-token hashes the edge already admitted
+	// (hash -> expiry unix). First presentation wins; the marks ride to
+	// the runner through /edge/counts so the next push drops them.
+	consumed map[string]int64
 }
 
 var shared = newSharedState()
@@ -322,6 +327,30 @@ func (s *sharedState) install(t *Table) (Install, error) {
 	return InstallApplied, nil
 }
 
+// routesEqual compares two routes. The token list is a slice, so the
+// struct is no longer comparable: tokens compare element-wise and the
+// rest compares by value.
+func routesEqual(a, b Route) bool {
+	if !slices.Equal(a.LookTokens, b.LookTokens) {
+		return false
+	}
+	return a.Kind == b.Kind &&
+		a.Upstream == b.Upstream &&
+		a.Rewrite == b.Rewrite &&
+		a.ClientRPM == b.ClientRPM &&
+		a.ClientZone == b.ClientZone &&
+		a.AppRPM == b.AppRPM &&
+		a.AppZone == b.AppZone &&
+		a.Asleep == b.Asleep &&
+		a.Gated == b.Gated &&
+		a.State == b.State &&
+		a.NoIndex == b.NoIndex &&
+		a.MonthlyCap == b.MonthlyCap &&
+		a.MonthUsed == b.MonthUsed &&
+		a.MonthWindow == b.MonthWindow &&
+		a.Isolate == b.Isolate
+}
+
 // sameRoutes compares two tables' routes. Map iteration order and the JSON
 // key order the runner's HashMap serializes with are irrelevant, so equal
 // content compares equal however it was decoded.
@@ -331,13 +360,13 @@ func sameRoutes(a, b *Table) bool {
 	}
 	for host, ra := range a.Exact {
 		rb, ok := b.Exact[host]
-		if !ok || ra != rb {
+		if !ok || !routesEqual(ra, rb) {
 			return false
 		}
 	}
 	for i, wa := range a.Wildcards {
 		wb := b.Wildcards[i]
-		if wa.Suffix != wb.Suffix || wa.Route != wb.Route {
+		if wa.Suffix != wb.Suffix || !routesEqual(wa.Route, wb.Route) {
 			return false
 		}
 	}
@@ -347,8 +376,9 @@ func sameRoutes(a, b *Table) bool {
 // reconcileLocked tracks exactly the upstreams a hold can wait on and drops
 // the limiter zones the table no longer references. Asleep routes are never
 // probed: the wake hop waits for the fleet's health gate itself, so probing
-// them would only burn checks on a deliberately parked fleet. Callers hold
-// mu.
+// them would only burn checks on a deliberately parked fleet. It also
+// records each route's monthly baseline offset and drops spent look-token
+// marks the table no longer carries. Callers hold mu.
 func (s *sharedState) reconcileLocked(t *Table) {
 	keep := make(map[string]bool)
 	fleet := make(map[string]bool)
@@ -363,6 +393,13 @@ func (s *sharedState) reconcileLocked(t *Table) {
 		if m.Hold() && r.Upstream != "" {
 			fleet[r.Upstream] = true
 		}
+		// The table carries the runner-persisted baseline: from here the
+		// enforced total is that baseline plus only what this edge counts
+		// afterwards, so a baseline-raising push continues the budget
+		// instead of double-counting it (see Counter.SetBaseline).
+		if s.ctr != nil && r.MonthlyCap > 0 && r.AppZone != "" && r.MonthWindow != "" {
+			s.ctr.SetBaseline(r.AppZone, r.MonthWindow, r.MonthUsed)
+		}
 	}
 	for _, r := range t.Exact {
 		collect(r)
@@ -375,6 +412,7 @@ func (s *sharedState) reconcileLocked(t *Table) {
 	if s.ctr != nil {
 		s.ctr.Prune(keep, 2*time.Hour)
 	}
+	s.pruneConsumedLocked(t, time.Now().Unix())
 }
 
 // EdgeRoutes holds the pushed route table and serves it per request.
@@ -506,7 +544,9 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	// A non-active project never reaches the fleet: the edge answers its
 	// state page. "sleeping" is not a page — it wakes on request below.
-	if nonActive(route.State) {
+	// A one-time look token admits its single request past the page; a
+	// replay, or any other request, still gets the page.
+	if nonActive(route.State) && !shared.admitLookToken(route, r, time.Now().Unix()) {
 		status, body := statePage(route.State)
 		if route.State == StateHeld {
 			w.Header().Set("Retry-After", "30")
@@ -687,12 +727,17 @@ func (*EdgeAdmin) Routes() []caddy.AdminRoute {
 }
 
 // countsPayload is what GET /edge/counts serves: exact per-minute buckets
-// per app zone plus the month totals the runner persists for the usage
-// feed and the monthly-cap baseline. Minutes are unix floors; months are
-// `YYYY-MM` windows as the table carries them.
+// per app zone plus the served month totals the runner persists for the
+// usage feed and the monthly-cap baseline. The month totals are effective
+// (the install-time baseline plus this edge's counts since), so persisting
+// and re-pushing them continues the budget instead of double-counting it.
+// Minutes are unix floors; months are `YYYY-MM` windows as the table
+// carries them. Consumed lists one-time look-token hashes the edge already
+// admitted, so the runner marks them used.
 type countsPayload struct {
-	Minutes map[string]map[int64]uint64  `json:"minutes"`
-	Months  map[string]map[string]uint64 `json:"months"`
+	Minutes  map[string]map[int64]uint64  `json:"minutes"`
+	Months   map[string]map[string]uint64 `json:"months"`
+	Consumed []string                     `json:"consumed,omitempty"`
 }
 
 // handleCounts serves the runner's pull of the edge's counters. Loopback
@@ -712,23 +757,9 @@ func handleCounts(w http.ResponseWriter, r *http.Request) error {
 	ctr := shared.ctr
 	shared.mu.Unlock()
 	if ctr != nil {
-		ctr.mu.Lock()
-		defer ctr.mu.Unlock()
-		for zone, minutes := range ctr.minutes {
-			cp := make(map[int64]uint64, len(minutes))
-			for m, n := range minutes {
-				cp[m] = n
-			}
-			out.Minutes[zone] = cp
-		}
-		for zone, months := range ctr.months {
-			cp := make(map[string]uint64, len(months))
-			for win, n := range months {
-				cp[win] = n
-			}
-			out.Months[zone] = cp
-		}
+		out.Minutes, out.Months = ctr.Snapshot()
 	}
+	out.Consumed = shared.consumedSnapshot()
 	return writeJSON(w, out)
 }
 

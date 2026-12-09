@@ -79,6 +79,18 @@ pub struct EdgeRoute {
     /// Cookie isolation on this shared-domain route (never on custom).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolate: bool,
+    /// One-time look-token hashes admitting a single request past a
+    /// non-active state page (mirrors `edge.LookToken`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub look_tokens: Vec<EdgeLookToken>,
+}
+
+/// One one-time admission hash (mirrors `edge.LookToken`): the SHA-256
+/// hex of a minted token, expiring at `expires` (unix seconds).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeLookToken {
+    pub hash: String,
+    pub expires: i64,
 }
 
 /// A suffix rule (mirrors `edge.Wildcard`).
@@ -139,6 +151,8 @@ struct AppRoutes<'a> {
     states: &'a std::collections::HashMap<String, String>,
     /// `app_id -> edge policy` (`project_edge`; absent = defaults).
     policies: &'a std::collections::HashMap<String, crate::models::ProjectEdge>,
+    /// `app_id -> live look tokens` (`look_tokens`; absent = none).
+    tokens: &'a std::collections::HashMap<String, Vec<EdgeLookToken>>,
 }
 
 /// The per-visitor zone name of a platform host. Platform zones live under
@@ -215,6 +229,7 @@ fn fleet_route(
         month_used,
         month_window,
         isolate,
+        look_tokens: ctx.tokens.get(&ctx.app.id).cloned().unwrap_or_default(),
     }
 }
 
@@ -236,6 +251,7 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         month_used: 0,
         month_window: String::new(),
         isolate: false,
+        look_tokens: Vec::new(),
     }
 }
 
@@ -385,6 +401,7 @@ pub fn build_table_with(
     envs: &[EnvironmentRoute],
     states: &std::collections::HashMap<String, String>,
     policies: &std::collections::HashMap<String, crate::models::ProjectEdge>,
+    tokens: &std::collections::HashMap<String, Vec<EdgeLookToken>>,
 ) -> EdgeTable {
     // First-wins: `platform_routes` are inserted before any app route, so a
     // tenant slug or custom claim that spells one is dropped below instead
@@ -413,6 +430,7 @@ pub fn build_table_with(
                 limits,
                 states,
                 policies,
+                tokens,
             };
             insert_app_route(
                 &mut exact,
@@ -449,6 +467,7 @@ pub fn build_table_with(
             limits,
             states,
             policies,
+            tokens,
         };
         insert_app_route(
             &mut exact,
@@ -506,6 +525,7 @@ pub fn build_table_with(
                     limits,
                     states,
                     policies,
+                    tokens,
                 };
                 let route = fleet_route(&ctx, kind, up, rewrite, asleep, gated);
                 insert_env_route(
@@ -531,6 +551,7 @@ pub fn build_table_with(
                     limits,
                     states,
                     policies,
+                    tokens,
                 };
                 insert_env_route(
                     &mut exact,
@@ -590,6 +611,7 @@ pub fn build_table(
         domains,
         limits,
         envs,
+        &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
     )
@@ -942,7 +964,21 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
         .clone();
     apply_hold(&mut apps, &mut envs, &held);
     warn_if_blind(cfg, &limits);
-    let fresh = build_table_with(cfg, &apps, &domains, &limits, &envs, &states, &policies);
+    let now_iso = crate::models::now_iso();
+    let mut tokens: std::collections::HashMap<String, Vec<EdgeLookToken>> =
+        std::collections::HashMap::new();
+    for app in &apps {
+        let live = db::list_active_look_tokens(pool, &app.id, &now_iso).await?;
+        if !live.is_empty() {
+            tokens.insert(
+                app.id.clone(),
+                live.into_iter()
+                    .map(|(hash, expires)| EdgeLookToken { hash, expires })
+                    .collect(),
+            );
+        }
+    }
+    let fresh = build_table_with(cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<EdgeTable>(&raw).ok());

@@ -5,6 +5,8 @@ package edge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -307,5 +309,125 @@ func TestStateWireValidation(t *testing.T) {
 	cap.AppZone = ""
 	if err := cap.validate(); err == nil {
 		t.Fatal("monthly cap without zone accepted")
+	}
+}
+
+// A baseline-raising push continues the budget instead of double-counting
+// it (stack spec §4.5): the runner persists what the edge counted and
+// re-pushes it as the baseline, and the edge enforces the baseline plus
+// only what it counts after the push — never baseline plus the full
+// in-memory total.
+func TestMonthlyBaselinePushDoesNotDoubleCount(t *testing.T) {
+	window := time.Now().Format("2006-01")
+	route := tenantRoute()
+	route.MonthlyCap = 10
+	route.MonthUsed = 0
+	route.MonthWindow = window
+	tab := stateTable(route)
+	tab.Generation = 1
+	testHandler(t, tab)
+	for i := 0; i < 3; i++ {
+		if w, _ := serveRequest("app.noite.localhost", "/", nil); w.Code != http.StatusOK {
+			t.Fatalf("request %d: status %d, want 200", i, w.Code)
+		}
+	}
+	// The runner pulled the served total (3), persisted it, and pushed it
+	// back as the baseline. The budget continues at 3, not 6.
+	route.MonthUsed = 3
+	tab2 := stateTable(route)
+	tab2.Generation = 2
+	if _, err := shared.install(tab2); err != nil {
+		t.Fatalf("re-push with baseline: %v", err)
+	}
+	if got := shared.ctr.MonthTotal("app:app:all", window); got != 3 {
+		t.Fatalf("effective total after baseline push %d, want 3", got)
+	}
+	for i := 0; i < 7; i++ {
+		if w, _ := serveRequest("app.noite.localhost", "/", nil); w.Code != http.StatusOK {
+			t.Fatalf("continued request %d: status %d, want 200", i, w.Code)
+		}
+	}
+	w, called := serveRequest("app.noite.localhost", "/", nil)
+	if called || w.Code != http.StatusTooManyRequests {
+		t.Fatalf("over cap: called=%v status=%d, want 429 without fleet", called, w.Code)
+	}
+	if got := shared.ctr.MonthTotal("app:app:all", window); got != 10 {
+		t.Fatalf("month total %d, want exactly 10", got)
+	}
+}
+
+// A one-time look token admits its single request past a non-active state
+// page (stack spec §4.5): the first presentation proxies, a replay gets
+// the page again. Unknown and expired tokens never admit.
+func TestLookTokenAdmitsOneRequestPastHeld(t *testing.T) {
+	raw := "look-token-raw-for-held-test"
+	sum := sha256.Sum256([]byte(raw))
+	route := tenantRoute()
+	route.State = StateHeld
+	route.LookTokens = []LookToken{{
+		Hash:    hex.EncodeToString(sum[:]),
+		Expires: time.Now().Add(time.Minute).Unix(),
+	}}
+	testHandler(t, stateTable(route))
+	admitted := func(query string) (int, bool) {
+		w, called := serveRequest("app.noite.localhost", "/"+query, nil)
+		return w.Code, called
+	}
+	if code, called := admitted(""); called || code != http.StatusServiceUnavailable {
+		t.Fatalf("no token: called=%v status=%d, want held page 503", called, code)
+	}
+	if code, called := admitted("?noite_look=wrong"); called || code != http.StatusServiceUnavailable {
+		t.Fatalf("wrong token: called=%v status=%d, want held page 503", called, code)
+	}
+	if code, called := admitted("?noite_look=" + raw); !called || code != http.StatusOK {
+		t.Fatalf("first presentation: called=%v status=%d, want fleet 200", called, code)
+	}
+	if code, called := admitted("?noite_look=" + raw); called || code != http.StatusServiceUnavailable {
+		t.Fatalf("replay: called=%v status=%d, want held page 503", called, code)
+	}
+}
+
+// An expired look token never admits, even on first presentation.
+func TestLookTokenExpiredNeverAdmits(t *testing.T) {
+	raw := "look-token-raw-expired-test"
+	sum := sha256.Sum256([]byte(raw))
+	route := tenantRoute()
+	route.State = StateSuspended
+	route.LookTokens = []LookToken{{
+		Hash:    hex.EncodeToString(sum[:]),
+		Expires: time.Now().Add(-time.Minute).Unix(),
+	}}
+	testHandler(t, stateTable(route))
+	w, called := serveRequest("app.noite.localhost", "/?noite_look="+raw, nil)
+	if called || w.Code != 451 {
+		t.Fatalf("expired token: called=%v status=%d, want suspended page 451", called, w.Code)
+	}
+}
+
+// Look-token wire validation: hashes must be sha256 hex with an expiry,
+// and deny routes carry none.
+func TestLookTokenWireValidation(t *testing.T) {
+	good := tenantRoute()
+	good.LookTokens = []LookToken{{
+		Hash:    strings.Repeat("ab", 32),
+		Expires: time.Now().Add(time.Minute).Unix(),
+	}}
+	if err := good.validate(); err != nil {
+		t.Fatalf("valid look token refused: %v", err)
+	}
+	for i, bad := range []LookToken{
+		{Hash: "short", Expires: time.Now().Add(time.Minute).Unix()},
+		{Hash: strings.Repeat("zz", 32), Expires: time.Now().Add(time.Minute).Unix()},
+		{Hash: strings.Repeat("ab", 32)},
+	} {
+		r := tenantRoute()
+		r.LookTokens = []LookToken{bad}
+		if err := r.validate(); err == nil {
+			t.Fatalf("bad look token %d accepted", i)
+		}
+	}
+	deny := Route{Kind: KindDeny, LookTokens: good.LookTokens}
+	if err := deny.validate(); err == nil {
+		t.Fatal("deny with look tokens accepted")
 	}
 }

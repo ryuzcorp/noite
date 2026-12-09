@@ -10,8 +10,8 @@ import (
 )
 
 // monthlyAllowed reports whether one more request fits the route's monthly
-// cap: the runner-reported baseline plus what this edge counted in the
-// table's window. A zero cap is off.
+// cap: the served total (the install-time baseline plus what this edge
+// counted since — see Counter.SetBaseline). A zero cap is off.
 func monthlyAllowed(route Route, c *Counter) bool {
 	if route.MonthlyCap == 0 {
 		return true
@@ -19,8 +19,7 @@ func monthlyAllowed(route Route, c *Counter) bool {
 	if route.AppZone == "" || route.MonthWindow == "" {
 		return true
 	}
-	used := route.MonthUsed + c.MonthTotal(route.AppZone, route.MonthWindow)
-	return used < route.MonthlyCap
+	return c.MonthTotal(route.AppZone, route.MonthWindow) < route.MonthlyCap
 }
 
 // cookieWriter rewrites Set-Cookie into host-locked names and injects the

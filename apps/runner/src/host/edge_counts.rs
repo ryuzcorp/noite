@@ -22,6 +22,9 @@ struct CountsPayload {
     minutes: HashMap<String, HashMap<String, u64>>,
     #[serde(default)]
     months: HashMap<String, HashMap<String, u64>>,
+    /// One-time look-token hashes the edge admitted since the last pull.
+    #[serde(default)]
+    consumed: Vec<String>,
 }
 
 fn admin_url(cfg: &Config) -> String {
@@ -101,6 +104,12 @@ async fn pull_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<()>
             next.month_used = edge_total;
             db::set_project_edge(pool, &next).await?;
         }
+    // One-time look admissions are spent: marking them used drops them
+    // from the next pushed table (durable single use to back the edge's
+    // in-memory first-presentation-wins mark).
+    if !payload.consumed.is_empty() {
+        db::mark_look_tokens_used(pool, &payload.consumed).await?;
+    }
     }
     Ok(())
 }

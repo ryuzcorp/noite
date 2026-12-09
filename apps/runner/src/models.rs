@@ -827,6 +827,20 @@ pub struct ProjectEdge {
     pub updated_at: String,
 }
 
+/// One one-time look-token mint (stack spec §4.5): the SHA-256 hex of the
+/// raw token admits a single request past a non-active state page.
+/// `used_at` lands when the edge reports the admission; expiry (≤60 s out)
+/// bounds the row's life either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct LookTokenRow {
+    pub token_hash: String,
+    pub app_id: String,
+    pub expires_at: String,
+    pub used_at: Option<String>,
+    pub created_at: String,
+}
+
 /// One hourly counter row served to the dashboard (`metrics.app_hour`). The
 /// percentiles are the edges' own (p50/p95 over that hour's served requests,
 /// from the log-scale histogram) and the memory is the fleet cgroup's peak and
