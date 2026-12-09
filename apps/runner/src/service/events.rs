@@ -135,7 +135,10 @@ pub async fn log_event(state: &AppState, id: &str, body: &LogBody) -> Result<Str
         &ts,
     )
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "event insert failed");
+        ApiError::internal("internal error")
+    })?;
     Ok(event_id)
 }
 
@@ -152,7 +155,10 @@ pub async fn list(
     let channel = channel.map(str::trim).filter(|c| !c.is_empty());
     db::list_app_events(&state.pool, &app.id, channel, limit)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "event list failed");
+            ApiError::internal("internal error")
+        })
 }
 
 pub async fn channels(
@@ -164,7 +170,10 @@ pub async fn channels(
     require_env(state, &app.id, environment).await?;
     db::list_app_channels(&state.pool, &app.id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "event channels failed");
+            ApiError::internal("internal error")
+        })
 }
 
 pub async fn insights(
@@ -176,7 +185,10 @@ pub async fn insights(
     require_env(state, &app.id, environment).await?;
     db::list_app_insights(&state.pool, &app.id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "event insights failed");
+            ApiError::internal("internal error")
+        })
 }
 
 pub async fn identify(

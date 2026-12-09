@@ -63,6 +63,11 @@ const DEFAULT_SINCE_HOURS: i64 = 24;
 /// a partial sum would read as an exact one downstream).
 const STORAGE_MAX_PAGES: usize = 100;
 const STORAGE_PAGE_KEYS: usize = 1000;
+/// One S3 LIST deadline for the storage gauges: a hung store omits the kind
+/// for that project (warned) instead of stalling the whole page. The native
+/// call already carries its own 20 s transport timeout; this is the
+/// per-request budget above it.
+const STORAGE_GAUGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// One metering record.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -78,6 +83,13 @@ pub struct UsageRecord {
     pub window: String,
     /// Count, milliseconds, or bytes (never negative).
     pub value: i64,
+    /// Intra-window resume position (`updated_at|id` for `build_ms`, empty
+    /// otherwise): never serialized, so the wire shape is unchanged. Several
+    /// terminal deploys can share one `(window, project, kind)`; without a
+    /// tiebreak the cursor cannot advance past the first of them and the
+    /// next page re-reads the same rows.
+    #[serde(skip_serializing)]
+    pub pos: String,
 }
 
 /// Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's
@@ -97,8 +109,9 @@ pub struct UsagePage {
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageQuery {
-    /// Last page's `next_cursor` (`window|project|kind`); absent/empty
-    /// starts from the first record at or after `since`.
+    /// Last page's `next_cursor` (`window|project|kind`, with a
+    /// `|updated_at|id` suffix when the page ended on a `build_ms` record);
+    /// absent/empty starts from the first record at or after `since`.
     #[serde(default)]
     #[param(required = false)]
     pub cursor: Option<String>,
@@ -145,25 +158,58 @@ const KINDS: &[&str] = &[
     "r2_bytes",
 ];
 
-/// Split a page cursor back into its `(window, project, kind)` thirds. Ids
-/// and kinds never hold `|`, so the last two separators are the split points.
-fn split_cursor(cursor: &str) -> Result<(String, String, String), ApiError> {
-    let (head, kind) = cursor
-        .rsplit_once('|')
-        .filter(|(h, k)| !h.is_empty() && !k.is_empty())
-        .ok_or_else(|| ApiError::bad("cursor must be window|project|kind"))?;
-    let (window, project) = head
-        .rsplit_once('|')
-        .filter(|(w, p)| !w.is_empty() && !p.is_empty())
-        .ok_or_else(|| ApiError::bad("cursor must be window|project|kind"))?;
-    if !KINDS.contains(&kind) {
-        return Err(ApiError::bad("cursor must be window|project|kind"));
+/// A parsed page cursor: the `(window, project, kind)` triple plus the
+/// optional intra-window resume position. Only `build_ms` pages carry a
+/// position (several deploys share one window); every other kind keeps the
+/// bare triple. Old bare-triple cursors still parse, so in-flight pagers
+/// survive the upgrade.
+struct UsageCursor {
+    window: String,
+    project: String,
+    kind: String,
+    pos: String,
+}
+
+/// Split a page cursor back into its triple plus the optional `build_ms`
+/// resume position. Ids, kinds and ISO timestamps never hold `|`, so the
+/// segments split cleanly; anything else is a 400, never a silently
+/// restarted page.
+fn split_cursor(cursor: &str) -> Result<UsageCursor, ApiError> {
+    let bad = || ApiError::bad("cursor must be window|project|kind");
+    let mut parts = cursor.split('|');
+    let (Some(window), Some(project), Some(kind)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad());
+    };
+    // A `build_ms` resume carries `|updated_at|id`; nothing else may add
+    // segments, so a 4-segment cursor is a 400 rather than a guess.
+    let pos = match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => String::new(),
+        (Some(updated_at), Some(id), None) if !updated_at.is_empty() && !id.is_empty() => {
+            format!("{updated_at}|{id}")
+        }
+        _ => return Err(bad()),
+    };
+    if window.is_empty() || project.is_empty() || !KINDS.contains(&kind) {
+        return Err(bad());
     }
-    Ok((window.to_string(), project.to_string(), kind.to_string()))
+    Ok(UsageCursor {
+        window: window.to_string(),
+        project: project.to_string(),
+        kind: kind.to_string(),
+        pos,
+    })
 }
 
 fn page_cursor(record: &UsageRecord) -> String {
-    format!("{}|{}|{}", record.window, record.project, record.kind)
+    if record.kind == "build_ms" && !record.pos.is_empty() {
+        format!(
+            "{}|{}|{}|{}",
+            record.window, record.project, record.kind, record.pos
+        )
+    } else {
+        format!("{}|{}|{}", record.window, record.project, record.kind)
+    }
 }
 
 /// Truncate an ISO timestamp to its UTC minute (`…T07:42:11.123Z` →
@@ -226,11 +272,15 @@ pub async fn read_usage(
             raw.to_string()
         }
     };
-    let (cursor_window, cursor_project, cursor_kind) =
-        match query.cursor.as_deref().filter(|c| !c.is_empty()) {
-            None => (String::new(), String::new(), String::new()),
-            Some(raw) => split_cursor(raw)?,
-        };
+    let cursor = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => UsageCursor {
+            window: String::new(),
+            project: String::new(),
+            kind: String::new(),
+            pos: String::new(),
+        },
+        Some(raw) => split_cursor(raw)?,
+    };
     // Per-source fan-out, each source's smallest rows first: the merged top
     // `limit + 1` can only hold a source's smallest `limit + 1` rows (any
     // used row has at most `limit` rows before it overall, hence within its
@@ -238,41 +288,65 @@ pub async fn read_usage(
     let want = limit + 1;
     let mut merged: Vec<UsageRecord> = Vec::new();
     if kinds.contains(&"requests") {
-        merged.extend(requests_after(&state.pool, project, &since, &cursor_window, want).await?);
+        merged.extend(requests_after(&state.pool, project, &since, &cursor.window, want).await?);
     }
     if kinds.contains(&"build_ms") {
-        merged.extend(builds_after(&state.pool, project, &since, &cursor_window, want).await?);
+        merged.extend(
+            builds_after(
+                &state.pool,
+                project,
+                &since,
+                &cursor.window,
+                Some(cursor.pos.as_str()),
+                want,
+            )
+            .await?,
+        );
     }
     if kinds.contains(&"cpu_ms") || kinds.contains(&"memory_bytes") {
         merged.extend(
-            hourly_after(&state.pool, project, &since, &cursor_window, &kinds, want).await?,
+            hourly_after(&state.pool, project, &since, &cursor.window, &kinds, want).await?,
         );
     }
     if kinds.contains(&"log_bytes") {
-        merged.extend(logs_after(&state.pool, project, &since, &cursor_window, want).await?);
+        merged.extend(logs_after(&state.pool, project, &since, &cursor.window, want).await?);
     }
     if kinds
         .iter()
         .any(|k| *k == "durable_bytes" || *k == "r2_bytes")
     {
-        merged.extend(storage_gauges(state, project, &since, &cursor_window, &kinds).await);
+        merged.extend(storage_gauges(state, project, &since, &cursor.window, &kinds).await);
     }
-    // The keyset filter: strictly past the cursor, at or after `since`.
+    // The keyset filter: strictly past the cursor, at or after `since`. The
+    // fourth element breaks ties inside one `(window, project, kind)` (only
+    // `build_ms` carries a position; every other kind compares `""`).
     merged.retain(|r| {
         r.window >= since
-            && (r.window.as_str(), r.project.as_str(), r.kind.as_str())
-                > (
-                    cursor_window.as_str(),
-                    cursor_project.as_str(),
-                    cursor_kind.as_str(),
-                )
+            && (
+                r.window.as_str(),
+                r.project.as_str(),
+                r.kind.as_str(),
+                r.pos.as_str(),
+            ) > (
+                cursor.window.as_str(),
+                cursor.project.as_str(),
+                cursor.kind.as_str(),
+                cursor.pos.as_str(),
+            )
     });
     merged.sort_by(|a, b| {
-        (a.window.as_str(), a.project.as_str(), a.kind.as_str()).cmp(&(
-            b.window.as_str(),
-            b.project.as_str(),
-            b.kind.as_str(),
-        ))
+        (
+            a.window.as_str(),
+            a.project.as_str(),
+            a.kind.as_str(),
+            a.pos.as_str(),
+        )
+            .cmp(&(
+                b.window.as_str(),
+                b.project.as_str(),
+                b.kind.as_str(),
+                b.pos.as_str(),
+            ))
     });
     let has_more = merged.len() > limit;
     let mut records: Vec<UsageRecord> = merged.into_iter().take(limit).collect();
@@ -280,11 +354,18 @@ pub async fn read_usage(
     // Re-sort defensively: the merge already orders, this is the page
     // invariant in one place.
     records.sort_by(|a, b| {
-        (a.window.as_str(), a.project.as_str(), a.kind.as_str()).cmp(&(
-            b.window.as_str(),
-            b.project.as_str(),
-            b.kind.as_str(),
-        ))
+        (
+            a.window.as_str(),
+            a.project.as_str(),
+            a.kind.as_str(),
+            a.pos.as_str(),
+        )
+            .cmp(&(
+                b.window.as_str(),
+                b.project.as_str(),
+                b.kind.as_str(),
+                b.pos.as_str(),
+            ))
     });
     audit_read(&state.pool, access, project, "ok").await;
     Ok(UsagePage {
@@ -358,36 +439,68 @@ async fn requests_after(
             kind: "requests".to_string(),
             window,
             value: value.max(0),
+            pos: String::new(),
         })
         .collect())
 }
 
 /// One record per terminal deploy: wall ms from creation to close, windowed
 /// by completion minute.
+///
+/// The keyset is `(updated_at, id)` in SQL, consistent with the minute
+/// windowing: the completion minute is a truncation of `updated_at`, so
+/// `substr(updated_at, 1, 16)` at or past the floor minute is exactly
+/// `minute_of(updated_at)` at or past the floor. Within the floor minute
+/// the cursor's `(updated_at, id)` position resumes past already-returned
+/// rows; without a position every row of the minute is in play. An absent
+/// position binds `""`, which sorts before every real timestamp, so the
+/// same predicate serves both cases. The `ORDER BY` matches the predicate,
+/// so page 2+ continues where the previous page stopped instead of
+/// re-reading the first rows.
 async fn builds_after(
     pool: &sqlx::SqlitePool,
     project: Option<&str>,
     since: &str,
     floor: &str,
+    pos: Option<&str>,
     want: usize,
 ) -> Result<Vec<UsageRecord>, ApiError> {
     // Terminal rows never change, so completion order is stable paging.
-    let rows: Vec<(String, String, String)> = if let Some(project) = project {
+    // The position is the cursor's `updated_at|id` (or empty for a plain
+    // minute floor); splitting keeps a stray `|` from shifting the keyset.
+    let (pos_updated_at, pos_id) = pos.and_then(|raw| raw.rsplit_once('|')).unwrap_or(("", ""));
+    let rows: Vec<(String, String, String, String)> = if let Some(project) = project {
         sqlx::query_as(
-            "SELECT app_id, created_at, updated_at FROM deploy \
+            "SELECT app_id, created_at, updated_at, id FROM deploy \
              WHERE app_id = ? AND status IN ('success','failed','cancelled','stalled') \
+             AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
+             OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
+             AND (updated_at > ? OR (updated_at = ? AND id > ?)))) \
              ORDER BY updated_at ASC, id ASC LIMIT ?",
         )
         .bind(project)
+        .bind(floor)
+        .bind(floor)
+        .bind(pos_updated_at)
+        .bind(pos_updated_at)
+        .bind(pos_id)
         .bind(want as i64)
         .fetch_all(pool)
         .await
     } else {
         sqlx::query_as(
-            "SELECT app_id, created_at, updated_at FROM deploy \
+            "SELECT app_id, created_at, updated_at, id FROM deploy \
              WHERE status IN ('success','failed','cancelled','stalled') \
-             ORDER BY updated_at ASC, app_id ASC, id ASC LIMIT ?",
+             AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
+             OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
+             AND (updated_at > ? OR (updated_at = ? AND id > ?)))) \
+             ORDER BY updated_at ASC, id ASC LIMIT ?",
         )
+        .bind(floor)
+        .bind(floor)
+        .bind(pos_updated_at)
+        .bind(pos_updated_at)
+        .bind(pos_id)
         .bind(want as i64)
         .fetch_all(pool)
         .await
@@ -397,7 +510,7 @@ async fn builds_after(
         ApiError::internal("internal error")
     })?;
     let mut records = Vec::new();
-    for (project, created_at, updated_at) in rows {
+    for (project, created_at, updated_at, id) in rows {
         let window = minute_of(&updated_at);
         if window.as_str() < since || window.as_str() < floor {
             continue;
@@ -411,6 +524,7 @@ async fn builds_after(
             kind: "build_ms".to_string(),
             window,
             value: ms,
+            pos: format!("{updated_at}|{id}"),
         });
         if records.len() >= want {
             break;
@@ -464,6 +578,7 @@ async fn hourly_after(
                 kind: "cpu_ms".to_string(),
                 window: window.clone(),
                 value: cpu_ms.max(0),
+                pos: String::new(),
             });
         }
         if kinds.contains(&"memory_bytes") {
@@ -472,6 +587,7 @@ async fn hourly_after(
                 kind: "memory_bytes".to_string(),
                 window,
                 value: mem_max.max(0),
+                pos: String::new(),
             });
         }
     }
@@ -529,6 +645,7 @@ async fn logs_after(
             kind: "log_bytes".to_string(),
             window,
             value,
+            pos: String::new(),
         })
         .collect())
 }
@@ -576,6 +693,7 @@ async fn storage_gauges(
                 kind: "r2_bytes".to_string(),
                 window: window.clone(),
                 value: r2,
+                pos: String::new(),
             });
         }
         if kinds.contains(&"durable_bytes") {
@@ -584,6 +702,7 @@ async fn storage_gauges(
                 kind: "durable_bytes".to_string(),
                 window: window.clone(),
                 value: d1,
+                pos: String::new(),
             });
         }
     }
@@ -599,16 +718,32 @@ async fn measure_storage(state: &AppState, app: &crate::models::App) -> Option<(
     let mut other_bytes: u64 = 0;
     let mut continuation: Option<String> = None;
     for _ in 0..STORAGE_MAX_PAGES {
-        let page = s3::s3_list_page(
-            &state.config,
-            &bucket,
-            &prefix,
-            None,
-            STORAGE_PAGE_KEYS,
-            continuation.as_deref(),
+        // One bounded LIST per project: a hung store must not stall the
+        // whole page. A timeout omits the kind for this project (warned),
+        // like any other listing failure — never a partial sum.
+        let listed = tokio::time::timeout(
+            STORAGE_GAUGE_TIMEOUT,
+            s3::s3_list_page(
+                &state.config,
+                &bucket,
+                &prefix,
+                None,
+                STORAGE_PAGE_KEYS,
+                continuation.as_deref(),
+            ),
         )
-        .await
-        .ok()?;
+        .await;
+        let page = match listed {
+            Ok(Ok(page)) => page,
+            Ok(Err(e)) => {
+                tracing::warn!(project = %app.id, error = %format!("{e:#}"), "storage gauge list failed; omitting");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(project = %app.id, "storage gauge list timed out; omitting");
+                return None;
+            }
+        };
         for object in &page.objects {
             if object
                 .key
@@ -726,15 +861,36 @@ mod tests {
             kind: "requests".to_string(),
             window: "2026-12-09T07:42:00Z".to_string(),
             value: 3,
+            pos: String::new(),
         };
         let cursor = page_cursor(&record);
-        let (window, project, kind) = split_cursor(&cursor).expect("round trip");
+        assert_eq!(cursor, "2026-12-09T07:42:00Z|abc|requests");
+        let parsed = split_cursor(&cursor).expect("round trip");
         assert_eq!(
-            (window, project, kind),
-            (record.window, record.project, record.kind)
+            (parsed.window, parsed.project, parsed.kind, parsed.pos),
+            (record.window, record.project, record.kind, String::new())
         );
+        // A `build_ms` cursor carries the intra-window position.
+        let build = UsageRecord {
+            project: "abc".to_string(),
+            kind: "build_ms".to_string(),
+            window: "2026-12-09T07:42:00Z".to_string(),
+            value: 9,
+            pos: "2026-12-09T07:42:11Z|def".to_string(),
+        };
+        let cursor = page_cursor(&build);
+        assert_eq!(
+            cursor,
+            "2026-12-09T07:42:00Z|abc|build_ms|2026-12-09T07:42:11Z|def"
+        );
+        let parsed = split_cursor(&cursor).expect("positional round trip");
+        assert_eq!(parsed.pos, "2026-12-09T07:42:11Z|def");
+        // Old bare-triple cursors still parse (in-flight pagers survive).
+        assert!(split_cursor("2026-12-09T07:42:00Z|abc|build_ms").is_ok());
         assert!(split_cursor("no-separators").is_err());
         assert!(split_cursor("w|p|bogus").is_err());
+        assert!(split_cursor("w|p|requests|only-four").is_err());
+        assert!(split_cursor("w|p|requests|||").is_err());
         assert_eq!(
             minute_of("2026-12-09T07:42:11.123Z"),
             "2026-12-09T07:42:00Z"
@@ -925,6 +1081,73 @@ mod tests {
                 .unwrap_or(0)
                 > 0
         );
+        h.finish().await;
+    }
+
+    /// Five terminal deploys in one minute walk exactly once with `limit=2`:
+    /// the old page-2 SQL re-read the first rows (no floor in SQL) and the
+    /// minute-level cursor dropped same-window ties, so records vanished.
+    #[tokio::test]
+    async fn usage_builds_cursor_walk_exact() {
+        let h = Harness::new().await;
+        let app = h.seed_app("usage-walk").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let mut expected = Vec::new();
+        let base = chrono::Utc::now();
+        for i in 0..5 {
+            // Distinct completion seconds about a minute ago: distinct wall
+            // ms, all inside the default 24 h `since`.
+            let updated = base - chrono::Duration::seconds(60 + i);
+            let created = updated - chrono::Duration::seconds(120 + i);
+            let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let created_s = fmt(created);
+            let updated_s = fmt(updated);
+            let ms = (updated - created).num_milliseconds();
+            expected.push(ms);
+            sqlx::query(
+                "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id())
+            .bind(&app.id)
+            .bind(format!("walk{i}"))
+            .bind("success")
+            .bind(&created_s)
+            .bind(&updated_s)
+            .execute(&h.state.pool)
+            .await
+            .expect("seed deploy");
+        }
+        expected.sort_unstable();
+        let mut seen: Vec<i64> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..4 {
+            let uri = match &cursor {
+                None => format!("/v2/usage?project={}&kind=build_ms&limit=2", app.id),
+                Some(c) => format!(
+                    "/v2/usage?project={}&kind=build_ms&limit=2&cursor={c}",
+                    app.id
+                ),
+            };
+            let (status, page) = http(&h, &uri, Some(&service)).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            let records = page
+                .get("records")
+                .and_then(|v| v.as_array())
+                .expect("records");
+            for record in records {
+                seen.push(record.get("value").and_then(|v| v.as_i64()).expect("ms"));
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, expected, "all five builds exactly once");
+        assert!(cursor.is_none(), "the walk terminates");
         h.finish().await;
     }
 

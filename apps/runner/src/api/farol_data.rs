@@ -1528,6 +1528,88 @@ pub async fn d1_exec(
     )
     .await
 }
+/// Replay one dump file as-is in one `cello d1 execute --file` call: the
+/// snapshot-restore lane. Unlike [`d1_exec`] this is bounded by the
+/// snapshot byte cap, not the 1 MiB statement cap — a restorable dump is
+/// routinely bigger than one statement. The cap is checked from the file
+/// size before any backend runs, and the dump streams spool-to-spool
+/// without ever buffering whole in memory. The existing tables are dropped
+/// first (inside the same slug lock and mutation lane), so the dump's own
+/// `CREATE TABLE` statements land on an empty database. Lane, locks and
+/// audit are the same as [`d1_exec`]; the scope and action are the caller's.
+pub async fn d1_exec_dump_file(
+    state: &AppState,
+    access: &Access,
+    gate: D1Access<'_>,
+    database: &str,
+    dump: &std::path::Path,
+    max_bytes: u64,
+) -> Result<(), D1WriteError> {
+    check_dump_size(dump, max_bytes)?;
+    let resolved = resolve_scope(
+        state,
+        access,
+        gate.project,
+        gate.target,
+        gate.scope,
+        gate.action,
+    )
+    .await?;
+    let database = segment(database, "database")?.to_string();
+    let dump = dump.to_path_buf();
+    let task_state = state.clone();
+    let task_app = resolved.app.clone();
+    let task_env = resolved.env.clone();
+    let task_action = gate.action;
+    run_mutation(
+        state,
+        access,
+        task_action,
+        &resolved.app.id,
+        &resolved.app.user_id,
+        resolved.target_id.as_deref(),
+        move || async move {
+            let _sync = task_state.wal.sync().lock(&task_app.slug).await;
+            let _live = svc::live_env_guard(
+                &task_state.procs,
+                &task_state.pool,
+                &task_app.id,
+                task_env.as_ref(),
+            )
+            .await?;
+            host_storage::d1_restore_dump_file(
+                &task_state.config,
+                &task_state.pool,
+                host_storage::TargetStore {
+                    app: &task_app,
+                    env: task_env.as_ref(),
+                },
+                &database,
+                &dump,
+            )
+            .await
+            .map_err(write_error)
+        },
+    )
+    .await
+}
+
+/// Pure size gate for dump files: metadata only, never a read, so a dump
+/// past the snapshot cap refuses before any backend (or buffer) runs.
+/// Empty dumps refuse too — there is nothing to replay.
+fn check_dump_size(dump: &std::path::Path, max_bytes: u64) -> Result<(), D1WriteError> {
+    let len = std::fs::metadata(dump).map(|m| m.len()).map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "restore dump unreadable");
+        D1WriteError::Api(ApiError::internal("internal error"))
+    })?;
+    if len == 0 {
+        return Err(ApiError::bad("snapshot dump is empty").into());
+    }
+    if len > max_bytes {
+        return Err(ApiError::bad("snapshot too large to restore; slim the database first").into());
+    }
+    Ok(())
+}
 
 /// Export one D1 to a dump file inside the mutation lane with the slug lock
 /// held: the pre-apply snapshot reads the tenant's own database through the
@@ -4306,5 +4388,31 @@ mod tests {
             .expect("preview bindings");
         assert_eq!(preview_dbs.databases, vec!["DB".to_string()]);
         harness.finish().await;
+    }
+
+    /// The restore replay gate is the snapshot cap, not the 1 MiB statement
+    /// cap: a 2 MiB dump passes a 32 MiB gate (the old `d1_exec` path
+    /// refused it) while an over-cap dump still refuses — checked from
+    /// metadata, never by buffering the file.
+    #[test]
+    fn restore_dump_gate_uses_the_snapshot_cap() {
+        let dir = std::env::temp_dir();
+        let small = dir.join(format!("noite-gate-small-{}.sql", crate::models::new_id()));
+        let big = dir.join(format!("noite-gate-big-{}.sql", crate::models::new_id()));
+        std::fs::write(&small, "SELECT 1;").expect("small dump");
+        std::fs::write(&big, vec![b'x'; 2 * 1024 * 1024]).expect("big dump");
+        // The old statement path refused anything past 1 MiB: this is the
+        // wall the restore used to hit (BLOCKING 1).
+        assert!(validate_sql_capped(&"x".repeat(2 * 1024 * 1024), D1_EXEC_MAX_SQL).is_err());
+        // The file gate passes the same bytes under the snapshot cap …
+        assert!(check_dump_size(&big, 32 * 1024 * 1024).is_ok());
+        assert!(check_dump_size(&small, 32 * 1024 * 1024).is_ok());
+        // … refuses past it, refuses empties, and refuses missing files.
+        assert!(check_dump_size(&big, 1024 * 1024).is_err());
+        std::fs::write(&small, "").expect("empty dump");
+        assert!(check_dump_size(&small, 32 * 1024 * 1024).is_err());
+        assert!(check_dump_size(&dir.join("noite-gate-missing.sql"), 32 * 1024 * 1024).is_err());
+        let _ = std::fs::remove_file(&small);
+        let _ = std::fs::remove_file(&big);
     }
 }

@@ -15,8 +15,8 @@ pub mod r2;
 
 pub use d1::{
     d1_delete_rows, d1_exec_batch_raw, d1_exec_sql_raw, d1_export_dump, d1_query_raw,
-    d1_query_raw_unwrapped, d1_rows, d1_schema, d1_tables, d1_write, tenant_sql_message,
-    RAW_QUERY_MAX_ROWS,
+    d1_query_raw_unwrapped, d1_restore_dump_file, d1_rows, d1_schema, d1_tables, d1_write,
+    tenant_sql_message, RAW_QUERY_MAX_ROWS,
 };
 pub use durable::do_instances;
 pub use r2::{r2_delete_many, r2_get, r2_get_stream, r2_list, r2_put, r2_raw, R2Stream};

@@ -605,6 +605,42 @@ fn database_id_ok(id: &str) -> bool {
 /// Spool names for [`D1::exec_file`]: one process-wide counter keeps
 /// concurrent compound applies from sharing a file.
 static EXEC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One exclusive `0600` spool file under the per-pid `0700` dir, for the
+/// `--file` exec paths: stale files from a previous process under a recycled
+/// pid must not collide, so an exclusive-created name retries with the next
+/// sequence number. Shared by the SQL-string and dump-file paths so both
+/// keep the same permissions discipline.
+async fn spool_new_file() -> anyhow::Result<(PathBuf, tokio::fs::File)> {
+    let dir = std::env::temp_dir().join(format!("noite-void-exec-{}", std::process::id()));
+    if let Err(error) = tokio::fs::create_dir_all(&dir).await {
+        anyhow::bail!("spool exec dir: {error:#}");
+    }
+    if let Err(error) =
+        tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
+    {
+        anyhow::bail!("spool exec dir: {error:#}");
+    }
+    // Stale files from a previous process under a recycled pid must not
+    // collide: retry with the next sequence number on an exclusive hit.
+    for _ in 0..8 {
+        let candidate = dir.join(format!(
+            "exec-{}.sql",
+            EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => anyhow::bail!("spool exec SQL: {error:#}"),
+        }
+    }
+    anyhow::bail!("spool exec SQL: spool file already exists");
+}
 
 impl<'a> D1<'a> {
     async fn connect(
@@ -649,47 +685,49 @@ impl<'a> D1<'a> {
     /// each file is created exclusively (`0600`), so a tenant's migration
     /// SQL is never readable by other local users between write and run.
     async fn exec_file(&self, sql: &str) -> anyhow::Result<()> {
-        let dir = std::env::temp_dir().join(format!("noite-void-exec-{}", std::process::id()));
-        if let Err(error) = tokio::fs::create_dir_all(&dir).await {
-            anyhow::bail!("spool exec dir: {error:#}");
-        }
-        if let Err(error) =
-            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await
-        {
-            anyhow::bail!("spool exec dir: {error:#}");
-        }
-        // Stale files from a previous process under a recycled pid must not
-        // collide: retry with the next sequence number on an exclusive hit.
-        let mut path = PathBuf::new();
-        let mut spool = None;
-        for _ in 0..8 {
-            let candidate = dir.join(format!(
-                "exec-{}.sql",
-                EXEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&candidate)
-                .await
-            {
-                Ok(file) => {
-                    path = candidate;
-                    spool = Some(file);
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => anyhow::bail!("spool exec SQL: {error:#}"),
-            }
-        }
-        let Some(mut spool) = spool else {
-            anyhow::bail!("spool exec SQL: spool file already exists");
-        };
+        let (path, mut spool) = spool_new_file().await?;
         if let Err(error) = spool.write_all(sql.as_bytes()).await {
             let _ = tokio::fs::remove_file(&path).await;
             anyhow::bail!("spool exec SQL: {error:#}");
         }
+        drop(spool);
+        self.run_spooled_file(&path, Duration::from_secs(30)).await
+    }
+
+    /// One `cello d1 execute --file` call for a dump already on disk (a
+    /// snapshot restore): the dump streams spool-to-spool through the kernel
+    /// (never buffered whole in memory) and Cello reads the spool, like the
+    /// string path but without the 1 MiB statement cap — a restorable dump
+    /// is routinely bigger than one statement. The 300 s deadline matches
+    /// the export side: a 32 MiB replay can run past the 30 s query budget.
+    async fn exec_dump_file(&self, src: &std::path::Path) -> anyhow::Result<()> {
+        let (path, mut spool) = spool_new_file().await?;
+        let outcome = async {
+            let mut input = tokio::fs::File::open(src)
+                .await
+                .with_context(|| "spool restore dump: open")?;
+            tokio::io::copy(&mut input, &mut spool)
+                .await
+                .with_context(|| "spool restore dump: copy")?;
+            drop(spool);
+            self.run_spooled_file(&path, Duration::from_secs(300)).await
+        }
+        .await;
+        // The copy above may have failed mid-spool: the run helper removes
+        // its file on every path, but a copy failure never reaches it.
+        if outcome.is_err() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        outcome
+    }
+
+    /// Run `cello d1 execute --file` on one spool file, then remove the file
+    /// on every path: the SQL is never readable past its own call.
+    async fn run_spooled_file(
+        &self,
+        path: &std::path::Path,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         let outcome = async {
             let bucket = self.store.bucket();
             let Some(path) = path.to_str() else {
@@ -704,10 +742,10 @@ impl<'a> D1<'a> {
                 "--bucket",
                 bucket,
             ];
-            self.cello(&args, None).await.map(|_| ())
+            self.cello_timeout(&args, None, timeout).await.map(|_| ())
         }
         .await;
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(path).await;
         outcome
     }
 
@@ -1218,6 +1256,78 @@ pub async fn d1_exec_sql_raw(
 ) -> anyhow::Result<()> {
     let d1 = D1::connect(cfg, pool, store, database_id).await?;
     d1.exec_file(sql).await
+}
+
+/// Wipe every user table and view, then replay one dump file against the
+/// target's fleet: a snapshot restore. The wipe runs first so the dump's
+/// own `CREATE TABLE` statements (including the engine's `d1_migrations`
+/// bookkeeping) land on an empty database instead of failing with
+/// "already exists" — replaying a full export onto live tables 500s. A
+/// database whose cell was never opened has nothing to wipe: the replay
+/// alone still restores it.
+pub async fn d1_restore_dump_file(
+    cfg: &Config,
+    pool: &SqlitePool,
+    store: TargetStore<'_>,
+    database_id: &str,
+    dump: &std::path::Path,
+) -> anyhow::Result<()> {
+    let d1 = D1::connect(cfg, pool, store, database_id).await?;
+    reset_database(&d1).await?;
+    d1.exec_dump_file(dump).await
+}
+
+/// Drop every user table and view (views first, so a view never outlives
+/// the table it selects from). Names come from `sqlite_master`, never from
+/// tenant input, and are quoted — the only identifier splicing in this
+/// path. Pure statement building lives in [`reset_statements`] so the order
+/// and quoting stay unit-testable without a fleet.
+async fn reset_database(d1: &D1<'_>) -> anyhow::Result<()> {
+    let out = match d1
+        .exec(
+            "SELECT name, type FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+            true,
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(error) if unopened_database(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let found: Vec<(String, String)> = parse_json_rows(&out)
+        .iter()
+        .filter_map(|row| {
+            Some((
+                json_str(row, "name")?.to_string(),
+                json_str(row, "type")?.to_string(),
+            ))
+        })
+        .collect();
+    let stmts = reset_statements(&found);
+    if stmts.is_empty() {
+        return Ok(());
+    }
+    d1.exec_batch(&stmts).await.map(|_| ())
+}
+
+/// `DROP` statements for one wipe: views before tables, empty names skipped,
+/// everything quoted. Pure, so the restore order is pinned without a fleet.
+pub(crate) fn reset_statements(found: &[(String, String)]) -> Vec<String> {
+    let mut views = Vec::new();
+    let mut tables = Vec::new();
+    for (name, kind) in found {
+        if name.is_empty() {
+            continue;
+        }
+        if kind == "view" {
+            views.push(format!("DROP VIEW {}", quote_ident(name)));
+        } else {
+            tables.push(format!("DROP TABLE {}", quote_ident(name)));
+        }
+    }
+    views.extend(tables);
+    views
 }
 
 /// One `cello d1 export DATABASE --output PATH` against the target's fleet:
@@ -2794,5 +2904,30 @@ mod tests {
         assert!(!database_id_ok("--bucket"));
         assert!(!database_id_ok("--command"));
         assert!(!database_id_ok("-db"));
+    }
+
+    /// The restore wipe drops views before tables (a view never outlives
+    /// its table), skips empty names, and quotes everything: replaying the
+    /// dump's own `CREATE TABLE`s onto wiped tables is what keeps the
+    /// restore from 500ing with "already exists" (the CI e2e root cause).
+    #[test]
+    fn restore_wipe_drops_views_before_tables_quoted() {
+        let found = vec![
+            ("users".to_string(), "table".to_string()),
+            ("d1_migrations".to_string(), "table".to_string()),
+            ("active_users".to_string(), "view".to_string()),
+            ("we\"ird".to_string(), "table".to_string()),
+            (String::new(), "table".to_string()),
+        ];
+        assert_eq!(
+            reset_statements(&found),
+            vec![
+                "DROP VIEW \"active_users\"".to_string(),
+                "DROP TABLE \"users\"".to_string(),
+                "DROP TABLE \"d1_migrations\"".to_string(),
+                "DROP TABLE \"we\"\"ird\"".to_string(),
+            ]
+        );
+        assert!(reset_statements(&[]).is_empty());
     }
 }

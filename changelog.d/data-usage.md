@@ -4,3 +4,8 @@
 - The metering feed `GET /v2/usage` (`instance:usage`, cursor-paged, at-least-once): `requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`, plus live storage gauges `durable_bytes` (every non-R2 byte under the fleet prefix: D1 files and journals plus co-located engine state) and `r2_bytes`. Unmeasurable gauges omit the kind for that project instead of failing the page.
 - Cursor-resumable project events: `GET /v2/projects/{id}/events` (oldest-first, `cursor`/`limit`/`channel`) beside `/v2/events/stream`, whose `?cursor=` / `Last-Event-ID` replays missed rows as `id:`-tagged frames before the live tail.
 - Per-project retention through `PUT …/limits` (and `PATCH …/settings`, and the v1 limits body): `log_retention_days` (1–365, default the platform telemetry window) and `backups_keep` (1–31, default 7). Dumps past the keep count delete on create; a prune-cadence sweep deletes per-project rows and dumps past policy for idle projects too; event ingest refuses rows already older than the project's retention.
+
+### Fixed
+
+- Snapshot restore replays through a dedicated file lane bounded by the snapshot cap (never buffered whole, never through the 1 MiB statement cap): the existing tables drop first, so the dump's own `CREATE TABLE`s land on an empty database instead of 500ing with "already exists". Key reads stay scoped to `(project, database, snapshot)`, and over-cap dumps refuse from file size before the pre-restore safety net runs.
+- `build_ms` usage pages carry a `|updated_at|id` cursor suffix with a matching `(updated_at, id)` SQL keyset, so cursor walks over same-minute deploys return each exactly once. Storage gauges measure under a per-request LIST deadline and omit the kind on timeout, like any other listing failure.

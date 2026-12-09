@@ -536,19 +536,7 @@ pub async fn download_snapshot(
     let Some(snapshot) = row else {
         return Err(ApiError::not_found("snapshot not found"));
     };
-    let store_key: Option<String> =
-        sqlx::query_scalar("SELECT store_key FROM d1_snapshot WHERE id = ?")
-            .bind(&snapshot.id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %format!("{e:#}"), "snapshot key lookup failed");
-                ApiError::internal("internal error")
-            })?
-            .flatten();
-    let Some(store_key) = store_key else {
-        return Err(ApiError::not_found("snapshot not found"));
-    };
+    let store_key = snapshot_store_key_scoped(&state.pool, &app.id, database, &snapshot.id).await?;
     let download_url =
         s3::s3_presign_get(&state.config, &store_key, DOWNLOAD_TTL).map_err(|e| {
             tracing::warn!(error = %format!("{e:#}"), "snapshot presign failed");
@@ -600,9 +588,9 @@ pub async fn restore_snapshot(
     };
     s3::s3_cp_download(
         &state.config,
-        &state
-            .config
-            .s3_uri(&snapshot_store_key(&state.pool, &snapshot.id).await?),
+        &state.config.s3_uri(
+            &snapshot_store_key_scoped(&state.pool, &app.id, &database, &snapshot.id).await?,
+        ),
         &tmp_path,
     )
     .await
@@ -610,11 +598,14 @@ pub async fn restore_snapshot(
         tracing::warn!(error = %format!("{e:#}"), "snapshot fetch failed");
         ApiError::internal("data store unavailable")
     })?;
-    let sql = std::fs::read_to_string(&tmp_path).map_err(|e| {
+    // The size gate reads metadata only: a dump past the snapshot cap
+    // refuses before the safety net runs, without buffering the file. The
+    // replay entry point re-checks the same bound past the TOCTOU window.
+    let size_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).map_err(|e| {
         tracing::warn!(error = %format!("{e:#}"), "snapshot dump unreadable");
         ApiError::internal("internal error")
     })?;
-    if sql.len() as u64 > max_dump_bytes(state) {
+    if size_bytes > max_dump_bytes(state) {
         return Err(ApiError::bad(
             "snapshot too large to restore; slim the database first",
         ));
@@ -632,7 +623,7 @@ pub async fn restore_snapshot(
     .inspect_err(|_| {
         tracing::warn!("pre-restore snapshot failed; restore refused");
     })?;
-    farol_data::d1_exec(
+    farol_data::d1_exec_dump_file(
         state,
         access,
         D1Access {
@@ -642,7 +633,8 @@ pub async fn restore_snapshot(
             action: "d1.snapshot.restore",
         },
         &database,
-        &sql,
+        &tmp_path,
+        max_dump_bytes(state),
     )
     .await
     .map_err(D1WriteError::into_api)?;
@@ -652,19 +644,6 @@ pub async fn restore_snapshot(
         restored: snapshot,
         pre_restore,
     })
-}
-
-async fn snapshot_store_key(pool: &sqlx::SqlitePool, id: &str) -> Result<String, ApiError> {
-    let key: Option<String> = sqlx::query_scalar("SELECT store_key FROM d1_snapshot WHERE id = ?")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %format!("{e:#}"), "snapshot key lookup failed");
-            ApiError::internal("internal error")
-        })?
-        .flatten();
-    key.ok_or_else(|| ApiError::not_found("snapshot not found"))
 }
 
 /// Delete one dump: the object goes first (best-effort, warned), then the
@@ -1110,5 +1089,93 @@ mod tests {
         .await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
         h.finish().await;
+    }
+
+    /// Hermetic replay of the restore algorithm against in-memory SQLite: a
+    /// >1 MiB dump replayed naively fails with "already exists" (the CI e2e
+    /// restore 500 root cause: the dump carries `CREATE TABLE
+    /// d1_migrations` and the database still has its tables), while
+    /// wipe-then-replay round-trips the rows exactly.
+    #[tokio::test]
+    async fn snapshot_restore_replays_over_existing_tables() {
+        use crate::host::storage::d1::reset_statements;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(":memory:")
+            .await
+            .expect("memory db");
+        // One statement per line, padded past the 1 MiB statement cap.
+        let mut dump = String::from(
+            "CREATE TABLE \"d1_migrations\" (id INTEGER PRIMARY KEY, name TEXT UNIQUE);\n\
+             CREATE TABLE t (x TEXT);\n",
+        );
+        let pad = "a".repeat(1024);
+        for i in 0..1100 {
+            use std::fmt::Write as _;
+            writeln!(dump, "INSERT INTO t VALUES ('{i}-{pad}');").expect("dump line");
+        }
+        assert!(
+            dump.len() > crate::api::farol_data::D1_EXEC_MAX_SQL,
+            "dump must clear the old 1 MiB wall"
+        );
+        let stmts: Vec<&str> = dump.lines().collect();
+        // Baseline: the dump applies cleanly to an empty database.
+        for stmt in &stmts {
+            sqlx::query(sqlx::AssertSqlSafe(*stmt))
+                .execute(&pool)
+                .await
+                .expect("baseline");
+        }
+        // Drift: the live database moves on after the snapshot.
+        sqlx::query("INSERT INTO t VALUES ('drift')")
+            .execute(&pool)
+            .await
+            .expect("drift row");
+        sqlx::query("CREATE TABLE extra (y INTEGER)")
+            .execute(&pool)
+            .await
+            .expect("extra table");
+        // Naive replay — what the old restore did — 500s on the tables that
+        // are still there, exactly like the CI e2e `table "d1_migrations"
+        // already exists` failure.
+        let naive = sqlx::query(sqlx::AssertSqlSafe(stmts[0]))
+            .execute(&pool)
+            .await;
+        let err = naive.expect_err("naive replay must fail");
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected naive error: {err}"
+        );
+        // Wipe (the production `reset_statements` order) then replay.
+        let found: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, type FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("inventory");
+        for stmt in reset_statements(&found) {
+            sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
+                .execute(&pool)
+                .await
+                .expect("wipe");
+        }
+        for stmt in &stmts {
+            sqlx::query(sqlx::AssertSqlSafe(*stmt))
+                .execute(&pool)
+                .await
+                .expect("replay");
+        }
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM t")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(count, 1100, "replay restores exactly the dumped rows");
+        let (extra,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE name = 'extra'")
+                .fetch_one(&pool)
+                .await
+                .expect("extra gone");
+        assert_eq!(extra, 0, "the wipe removes post-snapshot tables");
     }
 }
