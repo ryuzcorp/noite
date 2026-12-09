@@ -1,15 +1,25 @@
 # Hosted tenancy gate (stack spec §4.4): the `@hosted` e2e lane boots
 # `NOITE_TENANCY=hosted` with the hostile-tenant spec, and the privileged
 # lane runs the contained-build / CPU-spin probes (Outer hostile 14–15
-# equivalents) with real kernel enforcement. Both run on the tenancy
-# branch and on dispatch; schedules only fire from the default branch, so
-# the nightly activates on merge. Never on the normal PR path: `ci.yml`
-# owns every-push coverage, this workflow owns `hosted`.
+# equivalents) with real kernel enforcement. Runs on main pushes touching
+# the isolation surface, on PRs touching it, on dispatch, and nightly;
+# schedules only fire from the default branch. Never on every push:
+# `ci.yml` owns every-push coverage, this workflow owns `hosted`.
 name: hosted
 
 on:
   push:
-    branches: [tenancy-hosted]
+    branches: [main]
+    paths:
+      - "apps/runner/src/host/**"
+      - "apps/runner/src/db/alloc.rs"
+      - "apps/runner/src/config.rs"
+      - "docker/e2e-local.sh"
+      - "docker/compose.multi.yaml"
+      - "e2e/playwright.config.ts"
+      - "e2e/specs/hostile.spec.ts"
+      - "e2e/specs/fleet-oom.spec.ts"
+      - ".github/workflows/hosted.yml"
   pull_request:
     branches: [main]
     paths:
