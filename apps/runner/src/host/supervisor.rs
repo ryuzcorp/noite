@@ -1260,6 +1260,11 @@ struct FleetSpec {
     /// The tenant scope whose key the fleet holds: the app's own prefix, or
     /// the environment's own when this fleet is a preview.
     scope: crate::host::credentials::Scope,
+    /// The uid/gid the fleet process runs as. In hosted tenancy this is the
+    /// project's own uid from `app_uid` (one uid per project for fleets and
+    /// builds); otherwise the install's shared fleet uid.
+    uid: Option<u32>,
+    gid: Option<u32>,
     bucket: String,
     listen: i64,
     internal: i64,
@@ -1270,6 +1275,27 @@ struct FleetSpec {
     /// threshold measures too once `CELLO_MEMORY_SCOPE=self` points Cello
     /// at the fleet's own leaf.
     memory_mb: u32,
+}
+
+/// The identity a fleet spawns as: in hosted tenancy the project's own uid
+/// from `app_uid` (allocated on first need, stable afterwards), otherwise the
+/// install's shared fleet uid. A hosted app without a uid never spawns —
+/// running it as the shared fleet uid would merge two tenants' identities.
+async fn fleet_identity(
+    pool: &SqlitePool,
+    cfg: &Config,
+    app_id: &str,
+) -> anyhow::Result<(Option<u32>, Option<u32>)> {
+    if cfg.tenancy.is_hosted() {
+        match db::alloc::ensure_app_uid(pool, cfg.app_uid_base, cfg.app_uid_range, app_id).await? {
+            Some(uid) => Ok((Some(uid), Some(uid))),
+            None => anyhow::bail!(
+                "hosted tenancy needs one uid per project, but app {app_id} has none (see /ready isolation); refusing to spawn uncapped"
+            ),
+        }
+    } else {
+        Ok((cfg.fleet_uid, cfg.fleet_gid))
+    }
 }
 
 /// Effective fleet memory cap: the app's `app_limit.memory_mb` override, or
@@ -1326,10 +1352,13 @@ pub async fn ensure_fleet(
     let (Some(listen), Some(internal)) = (app.listen_port, app.internal_port) else {
         return Ok(());
     };
+    let (uid, gid) = fleet_identity(pool, cfg, &app.id).await?;
     let spec = FleetSpec {
         key: app.slug.clone(),
         app_id: app.id.clone(),
         env_id: None,
+        uid,
+        gid,
         bucket: app.fleet_bucket.clone(),
         listen,
         internal,
@@ -1381,10 +1410,13 @@ pub async fn ensure_environment_fleet(
             tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).await?;
         }
     }
+    let (uid, gid) = fleet_identity(pool, cfg, &env.app_id).await?;
     let spec = FleetSpec {
         key: env_fleet_key(&env.app_slug, &env.label),
         app_id: env.app_id.clone(),
         env_id: Some(env.id.clone()),
+        uid,
+        gid,
         bucket: env.fleet_bucket.clone(),
         listen,
         internal,
@@ -1843,11 +1875,11 @@ async fn spawn_fleet_inner(
     // older build of this image) left there, or the fleet cannot open its
     // cells.
     #[cfg(unix)]
-    if let Some(uid) = cfg.fleet_uid {
+    if let Some(uid) = spec.uid {
         if !crate::host::exec::lchown_tree(
             std::path::Path::new(&state_dir),
             uid,
-            cfg.fleet_gid.unwrap_or(uid),
+            spec.gid.unwrap_or(uid),
         ) {
             tracing::warn!(fleet = %key, "could not hand the fleet state dir to the fleet user");
         }
@@ -1968,7 +2000,7 @@ async fn spawn_fleet_inner(
         // SAFETY: pre_exec runs between fork and exec; only
         // async-signal-safe libc calls, no allocation (failures surface as
         // raw errnos through the spawn errno pipe).
-        match (cfg.fleet_uid, cfg.fleet_gid) {
+        match (spec.uid, spec.gid) {
             (Some(uid), Some(gid)) => unsafe {
                 cmd.as_std_mut().pre_exec(move || {
                     if libc::geteuid() != 0 {

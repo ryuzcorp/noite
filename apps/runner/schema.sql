@@ -286,7 +286,18 @@ CREATE TABLE IF NOT EXISTS app_purge (
   build_uid INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_app_purge_slug ON app_purge(slug);
+-- Per-project uid for hosted tenancy (stack spec §4.4): one uid per project
+-- covers its fleets AND its builds, and no two projects share one. Rows are
+-- never deleted (not even on app delete): a recreated project must never
+-- inherit the departed tenant's uid while its trees may still exist, and the
+-- app_purge tombstone only reserves the *build* uid. A separate table (not a
+-- column on `app`) keeps this allocation independent of the app lifecycle.
+-- Exhaustion errors loudly at ensure time; raise RUNNER_APP_UID_RANGE.
+CREATE TABLE IF NOT EXISTS app_uid (
+  app_id TEXT PRIMARY KEY NOT NULL,
+  fleet_uid INTEGER NOT NULL UNIQUE,
+  created_at TEXT NOT NULL
+);
 
 -- Project labels (stack spec §4.3): the external-owner map Noite never
 -- interprets (`outer.owner`, `outer.app`). One row per entry; the app row's

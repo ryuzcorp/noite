@@ -2247,7 +2247,10 @@ impl Config {
             // Hostile tenants read numeric ids: stay clear of system users
             // and of the subuid ranges container runtimes hand out below.
             if base < 100_000 {
-                problems.push("RUNNER_APP_UID_BASE must be >= 100000 (system and container users below)".into());
+                problems.push(
+                    "RUNNER_APP_UID_BASE must be >= 100000 (system and container users below)"
+                        .into(),
+                );
             }
             if end > 600_000 {
                 problems.push(format!(
@@ -2700,6 +2703,32 @@ mod tests {
         assert!(Tenancy::Multi.enforces_isolation());
         assert!(!Tenancy::Multi.is_hosted());
         assert!(!Tenancy::Single.enforces_isolation());
+    }
+
+    #[test]
+    fn hosted_tenancy_validates_its_uid_range() {
+        let mut cfg = config_for_tests();
+        cfg.tenancy = Tenancy::Hosted;
+        // The test cfg carries no app range: hosted refuses without one.
+        assert!(cfg.validate().is_err(), "hosted without an app range");
+        cfg.app_uid_base = Some(APP_UID_BASE);
+        assert!(cfg.validate().is_ok(), "hosted with the default range");
+        // The per-project range must not take another range's uids.
+        cfg.app_uid_base = Some(10030);
+        cfg.app_uid_range = 1024;
+        assert!(cfg.validate().is_err(), "app range over build range");
+        cfg.app_uid_base = Some(10020);
+        cfg.app_uid_range = 1;
+        assert!(cfg.validate().is_err(), "app range over fleet uid");
+        // System users stay out of the tenant range.
+        cfg.app_uid_base = Some(999);
+        assert!(cfg.validate().is_err(), "app range under 100000");
+        cfg.app_uid_base = Some(APP_UID_BASE);
+        cfg.app_uid_range = 1_000_000;
+        assert!(cfg.validate().is_err(), "app range past 600000");
+        // Zero range refuses in every mode.
+        cfg.app_uid_range = 0;
+        assert!(cfg.validate().is_err(), "empty app range");
     }
 
     #[test]

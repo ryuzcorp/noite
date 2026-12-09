@@ -118,23 +118,39 @@ impl IsolationStatus {
 }
 
 /// The sandbox gateway runs without per-app attribution exactly when the
-/// install is single-tenant, sandboxing is on, and no per-fleet cgroup
-/// anchor exists to attribute with. Pure so the table test pins the
-/// single/multi × cgroups/no-cgroups branches.
+/// install is single-tenant (or hosted, whose strangers need attribution
+/// too), sandboxing is on, and no per-fleet cgroup anchor exists to
+/// attribute with. Pure so the table test pins the branches. Multi keeps its
+/// historical shape (a missing anchor fails the spawn closed instead).
 fn sandbox_unattributed(tenancy: &Tenancy, cgroup_anchor: bool, sandbox_disabled: bool) -> bool {
-    *tenancy == Tenancy::Single && !cgroup_anchor && !sandbox_disabled
+    matches!(tenancy, Tenancy::Single | Tenancy::Hosted) && !cgroup_anchor && !sandbox_disabled
 }
 
 pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
-    // One probe is enough: every uid in the range drops the same way.
-    let build_uid_ok = match cfg.build_uid_base {
+    // One probe is enough: every uid in the range drops the same way. In
+    // hosted tenancy the project's own uid covers fleets AND builds, so both
+    // probes target the per-project range; the shared fleet uid is unused.
+    let hosted = cfg.tenancy.is_hosted();
+    let build_base = if hosted {
+        cfg.app_uid_base
+    } else {
+        cfg.build_uid_base
+    };
+    let build_uid_ok = match build_base {
         Some(base) => exec::can_drop_uid(base, base),
         None => false,
     };
-    let fleet_uid_ok = match (cfg.fleet_uid, cfg.fleet_gid) {
-        (Some(u), Some(g)) => exec::can_drop_uid(u, g),
-        (Some(u), None) => exec::can_drop_uid(u, u),
-        _ => false,
+    let fleet_uid_ok = if hosted {
+        match cfg.app_uid_base {
+            Some(base) => exec::can_drop_uid(base, base),
+            None => false,
+        }
+    } else {
+        match (cfg.fleet_uid, cfg.fleet_gid) {
+            (Some(u), Some(g)) => exec::can_drop_uid(u, g),
+            (Some(u), None) => exec::can_drop_uid(u, u),
+            _ => false,
+        }
     };
     let (nft_ok, nft_detail) = if nft_installed {
         (true, "nft noite table installed".to_string())
@@ -308,14 +324,18 @@ mod tests {
     use super::{sandbox_unattributed, Tenancy};
 
     #[test]
-    fn degraded_attribution_is_single_without_cgroups_only() {
-        // The only install that cannot attribute: single tenancy with no
-        // per-fleet cgroup anchor and sandboxing on.
+    fn degraded_attribution_is_single_or_hosted_without_cgroups_only() {
+        // The installs that cannot attribute: single tenancy, and hosted
+        // (whose strangers need attribution too), with no per-fleet cgroup
+        // anchor and sandboxing on.
         assert!(sandbox_unattributed(&Tenancy::Single, false, false));
+        assert!(sandbox_unattributed(&Tenancy::Hosted, false, false));
         // Any per-fleet cgroups keep the cgroup verdict authoritative.
         assert!(!sandbox_unattributed(&Tenancy::Single, true, false));
+        assert!(!sandbox_unattributed(&Tenancy::Hosted, true, false));
         // Disabled sandboxing attributes nothing because nothing dials.
         assert!(!sandbox_unattributed(&Tenancy::Single, false, true));
+        assert!(!sandbox_unattributed(&Tenancy::Hosted, false, true));
         // Multi never takes the degraded path: unknown stays refused.
         assert!(!sandbox_unattributed(&Tenancy::Multi, false, false));
         assert!(!sandbox_unattributed(&Tenancy::Multi, true, false));
