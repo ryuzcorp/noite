@@ -23,15 +23,20 @@
 //!
 //! Size limits mirror the browser commit surface (100 files, 256 KB text,
 //! 10 MB per upload, 25 MB decoded per commit); search caps matches at 200
-//! per call and archives refuse trees over 64 MiB. Paths are validated
-//! before they touch git (no `..`, no absolute paths, no `.git` segments);
-//! the API never creates symlinks (moves re-point existing blobs with their
-//! mode, so a committed symlink keeps working through a rename).
+//! per call and archives refuse trees over 64 MiB. Search takes at most 20
+//! `paths` patterns with at most 4 `**` segments each (consecutive `**`
+//! collapse to one) under a 5 s filter budget. Commits and archives share a
+//! per-principal budget (60/min, 429 past it). Paths are validated before
+//! they touch git (no `..`, no absolute paths, no `.git` segments, no
+//! control characters); a PUT writes 100644 unless the entry it retargets
+//! is 100755 (never 120000/160000), and deleting the app purges its archive
+//! zips and idempotency rows with it.
 //!
 //! The MCP/HTTP shared functions below are the seam a future Noite MCP
 //! reuses, so HTTP and MCP cannot disagree.
 
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, RawQuery, State},
@@ -44,6 +49,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::farol_ingest::KeyRateLimiter;
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
 use crate::host::{exec, forge, git_http, git_identity, source, web_commit};
@@ -56,6 +62,23 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Presigned archive URL lifetime, in seconds (stack spec §4.6: 1 h).
 const ARCHIVE_URL_SECS: u64 = 3600;
+/// Per-principal mutation budget for the commit + archive endpoints (grants
+/// parity: commits hash, build and publish, archives zip and upload, so one
+/// principal may drive neither without bound). Past it both answer 429 with
+/// `Retry-After`. Checked before any authz detail, so a spent principal
+/// learns nothing new past this point, valid request or not.
+static COMMIT_MUTATION_LIMITER: LazyLock<KeyRateLimiter> =
+    LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
+
+fn mutation_rate_limit(access: &Access) -> Result<(), ApiError> {
+    if let Err(retry_after) = COMMIT_MUTATION_LIMITER.decision(
+        &format!("commit-mutation:{}", access.principal_id),
+        Instant::now(),
+    ) {
+        return Err(ApiError::rate_limited(retry_after.as_secs().max(1)));
+    }
+    Ok(())
+}
 /// Max files one search fans out to (per-file `git grep` calls).
 const MAX_SEARCH_FILES: usize = 100;
 /// Max matches one search returns.
@@ -68,6 +91,12 @@ const MAX_QUERY_BYTES: usize = 512;
 const MAX_SEARCH_CONTEXT: u8 = 5;
 /// Max search path patterns per call (Outer parity).
 const MAX_SEARCH_PATHS: usize = 20;
+/// Max `**` segments one search path pattern may carry (after collapsing
+/// consecutive runs, which match what one `**` matches). Bounds the filter
+/// loop's backtracking so a hostile pattern is a 400, not a worker hang.
+const MAX_GLOB_STARSTAR: usize = 4;
+/// CPU budget for the whole `paths` filter pass of one search.
+const MAX_GLOB_FILTER_TIME: Duration = Duration::from_secs(5);
 
 fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
     if access.allows(Scope::ProjectRead, Some(project_id), None) {
@@ -619,7 +648,10 @@ async fn record_receipt(
 /// retargeted writes are a different request).
 fn commit_body_hash(body: &CreateCommitBody, target: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update([body.puts.len() as u8]);
+    // Counts ride as full little-endian u64s: a bare `as u8` would collide a
+    // 256-put commit with an empty one (writes are capped at 100 today, but
+    // the hash must not depend on that).
+    hasher.update((body.puts.len() as u64).to_le_bytes());
     hasher.update(body.message.as_bytes());
     hasher.update([0]);
     hasher.update(target.as_bytes());
@@ -726,6 +758,18 @@ pub async fn create_commit(
     body: CreateCommitBody,
 ) -> Result<(CommitCreated, bool), ApiError> {
     let project = project.trim();
+    if let Err(limited) = mutation_rate_limit(access) {
+        audit_mutation(
+            &state.pool,
+            access,
+            "commit.create",
+            project,
+            None,
+            "denied",
+        )
+        .await;
+        return Err(limited);
+    }
     require_project_deploy(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
 
@@ -1300,6 +1344,44 @@ fn split(s: &str) -> Vec<&str> {
     s.split('/').collect()
 }
 
+/// Collapse consecutive `**` (they match exactly what one `**` matches) so
+/// a hostile run of them cannot fan the matcher out combinatorially.
+fn collapse_starstar<'a>(segments: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if *seg == "**" && out.last() == Some(&"**") {
+            continue;
+        }
+        out.push(*seg);
+    }
+    out
+}
+
+/// Validate one search path pattern before it reaches the filter loop:
+/// shape (no escapes, no control characters, at most [`MAX_GLOB_STARSTAR`]
+/// `**` segments). Returns the collapsed pattern (`**/**` matches what one
+/// `**` matches), so the loop can match through [`glob_match`] and keep its
+/// basename-at-any-depth rule for patterns without `/`.
+fn validate_search_pattern(pattern: &str) -> Result<String, ApiError> {
+    if pattern.is_empty()
+        || pattern.len() > MAX_QUERY_BYTES
+        || pattern.contains('\0')
+        || pattern.chars().any(|c| c.is_control())
+    {
+        return Err(ApiError::bad(format!("invalid path pattern {pattern:?}")));
+    }
+    if pattern.split('/').any(|seg| seg == "..") || pattern.starts_with('/') {
+        return Err(ApiError::bad(format!("invalid path pattern {pattern:?}")));
+    }
+    let collapsed = collapse_starstar(&split(pattern));
+    if collapsed.iter().filter(|seg| **seg == "**").count() > MAX_GLOB_STARSTAR {
+        return Err(ApiError::bad(format!(
+            "path pattern has more than {MAX_GLOB_STARSTAR} `**` segments: {pattern:?}"
+        )));
+    }
+    Ok(collapsed.join("/"))
+}
+
 fn segment_match(pattern: &str, text: &str) -> bool {
     let (mut px, mut tx) = (pattern.as_bytes(), text.as_bytes());
     let (mut star, mut mark) = (None::<usize>, 0usize);
@@ -1325,17 +1407,45 @@ fn segment_match(pattern: &str, text: &str) -> bool {
     px.is_empty()
 }
 
+/// Segment-list glob match in linear time: the classic two-pointer `**`
+/// backtrack (last `**` remembers how many path segments it has eaten, and
+/// gives it one more on mismatch) instead of recursing over every skip.
+/// Callers pass collapsed patterns (no consecutive `**`); one `**` still
+/// backtracks at most once per path segment, so a hostile pattern can never
+/// fan out combinatorially.
 fn segment_list_match(pattern: &[&str], path: &[&str]) -> bool {
-    if pattern.is_empty() {
-        return path.is_empty();
+    let collapsed;
+    let pattern = if pattern.windows(2).any(|w| w[0] == "**" && w[1] == "**") {
+        collapsed = collapse_starstar(pattern);
+        &collapsed
+    } else {
+        pattern
+    };
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star, mut ss) = (None::<usize>, 0usize);
+    while si < path.len() {
+        if pi < pattern.len() && pattern[pi] == "**" {
+            star = Some(pi);
+            pi += 1;
+            ss = si;
+        } else if pi < pattern.len() && segment_match(pattern[pi], path[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(s) = star {
+            ss += 1;
+            if ss > path.len() {
+                return false;
+            }
+            si = ss;
+            pi = s + 1;
+        } else {
+            return false;
+        }
     }
-    if pattern[0] == "**" {
-        return (0..=path.len()).any(|skip| segment_list_match(&pattern[1..], &path[skip..]));
+    while pi < pattern.len() && pattern[pi] == "**" {
+        pi += 1;
     }
-    if path.is_empty() {
-        return false;
-    }
-    segment_match(pattern[0], path[0]) && segment_list_match(&pattern[1..], &path[1..])
+    pi == pattern.len()
 }
 
 /// Generated paths a default search skips (Outer `search_code` parity):
@@ -1391,19 +1501,18 @@ pub async fn search_code(
     if query.query.contains('\n') || query.query.contains('\0') {
         return Err(ApiError::bad("query must be one line"));
     }
-    let patterns = query.paths.clone().unwrap_or_default();
-    if patterns.len() > MAX_SEARCH_PATHS {
+    let raw_patterns = query.paths.clone().unwrap_or_default();
+    if raw_patterns.len() > MAX_SEARCH_PATHS {
         return Err(ApiError::bad(format!(
             "at most {MAX_SEARCH_PATHS} path patterns"
         )));
     }
-    for pattern in &patterns {
-        if pattern.is_empty() || pattern.len() > MAX_QUERY_BYTES || pattern.contains('\0') {
-            return Err(ApiError::bad(format!("invalid path pattern {pattern:?}")));
-        }
-        if pattern.split('/').any(|seg| seg == "..") || pattern.starts_with('/') {
-            return Err(ApiError::bad(format!("invalid path pattern {pattern:?}")));
-        }
+    // Validated + collapsed (`**/**` matches what one `**` matches): the
+    // filter loop below matches through `glob_match` (linear per file), and
+    // the `**` cap keeps even a pathological-but-accepted pattern cheap.
+    let mut globs: Vec<String> = Vec::with_capacity(raw_patterns.len());
+    for pattern in &raw_patterns {
+        globs.push(validate_search_pattern(pattern)?);
     }
     let context = query.context.unwrap_or(0).min(MAX_SEARCH_CONTEXT);
     let limit = query
@@ -1464,13 +1573,24 @@ pub async fn search_code(
     files.sort();
     files.dedup();
     let mut truncated = false;
+    let filter_started = std::time::Instant::now();
     let mut kept: Vec<&str> = Vec::new();
     for file in files {
         if !include_generated && is_generated(file) {
             continue;
         }
-        if !patterns.is_empty() && !patterns.iter().any(|p| glob_match(p, file)) {
-            continue;
+        if !globs.is_empty() {
+            // CPU budget for the whole filter pass: `**` matching is linear
+            // per file, but a huge tree times 20 pathological patterns still
+            // must not pin a worker.
+            if filter_started.elapsed() > MAX_GLOB_FILTER_TIME {
+                return Err(ApiError::bad(
+                    "path patterns too expensive for this tree; narrow `paths`",
+                ));
+            }
+            if !globs.iter().any(|g| glob_match(g, file)) {
+                continue;
+            }
         }
         if kept.len() >= MAX_SEARCH_FILES {
             truncated = true;
@@ -1726,6 +1846,18 @@ pub async fn create_archive(
     body: &ArchiveBody,
 ) -> Result<Archive, ApiError> {
     let project = project.trim();
+    if let Err(limited) = mutation_rate_limit(access) {
+        audit_mutation(
+            &state.pool,
+            access,
+            "archive.create",
+            project,
+            None,
+            "denied",
+        )
+        .await;
+        return Err(limited);
+    }
     require_project_deploy(access, project)?;
     let (app, bare) = app_repo(state, project).await?;
     let sha = resolve_read_ref(&bare, body.r#ref.as_deref()).await?;
@@ -1797,7 +1929,8 @@ pub async fn create_archive(
     request_body = CreateCommitBody,
     responses(
         (status = 201, description = "The created commit", body = CommitCreated),
-        (status = 200, description = "The commit the idempotency key already created", body = CommitCreated)
+        (status = 200, description = "The commit the idempotency key already created", body = CommitCreated),
+        (status = 429, description = "Per-principal mutation budget spent; retry after `Retry-After`")
     ),
     security(("grant" = []))
 )]
@@ -2032,7 +2165,10 @@ async fn diff_handler(
     path = "/v2/projects/{project_id}/archives",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = ArchiveBody,
-    responses((status = 200, description = "One-hour presigned zip download", body = Archive)),
+    responses(
+        (status = 200, description = "One-hour presigned zip download", body = Archive),
+        (status = 429, description = "Per-principal mutation budget spent; retry after `Retry-After`")
+    ),
     security(("grant" = []))
 )]
 async fn archive_handler(
@@ -3017,5 +3153,249 @@ mod tests {
             .0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// Finding 1 (fail-before): a hostile `**` pattern must complete fast.
+    /// The naive `segment_list_match` recursion is C(n+k,k) on consecutive
+    /// `**`, so a 512-byte pattern hangs a worker with no timeout.
+    #[tokio::test]
+    async fn search_hostile_glob_completes_fast() {
+        // Consecutive `**` is the blowup: each one fans out over every
+        // remaining segment, so the naive recursion is C(n+k,k). A full
+        // 512-byte run of `**` against a 25-segment path never finishes it.
+        let pattern = vec!["**"; 40].join("/") + "/nomatch";
+        assert!(pattern.len() <= 512, "{}", pattern.len());
+        let path = (0..25)
+            .map(|i| format!("seg{i:02}"))
+            .collect::<Vec<_>>()
+            .join("/")
+            + "/file.ts";
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut hits = 0u32;
+                for _ in 0..100 {
+                    if glob_match(&pattern, &path) {
+                        hits += 1;
+                    }
+                }
+                hits
+            }),
+        )
+        .await;
+        assert!(done.is_ok(), "hostile glob did not finish in 5 s");
+    }
+
+    /// Finding 1 (fail-before): more than a handful of `**` segments in one
+    /// search pattern is a 400, not a filter pass.
+    #[tokio::test]
+    async fn search_too_many_starstar_is_400() {
+        let h = Harness::new().await;
+        let app = h.seed_app("glob-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        // Separated `**` segments (consecutive runs collapse to one `**`,
+        // which is why this pattern interleaves literals): five is over cap.
+        let uri = format!(
+            "/v2/projects/{}/search?query=index&paths=**/a/**/b/**/c/**/d/**/e",
+            app.id
+        );
+        assert_eq!(
+            req(&h, "GET", &uri, Some(&rw), None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        h.finish().await;
+    }
+
+    /// Finding 2 (fail-before): PUT over a pre-existing symlink must write a
+    /// regular file (100644), never inherit 120000; 100755 still survives.
+    #[tokio::test]
+    async fn put_over_symlink_writes_regular_file() {
+        let h = Harness::new().await;
+        let app = h.seed_app("link-app").await;
+        let work = h.dir.join("work-link");
+        std::fs::create_dir_all(work.join("src")).expect("worktree");
+        std::fs::write(work.join("src/index.ts"), "export const a = 1;\n").expect("source");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src/index.ts", work.join("link.ts")).expect("symlink");
+        git(&work, &["init", "-q", "--initial-branch=main", "."]).await;
+        git(&work, &["add", "-A"]).await;
+        git(&work, &["commit", "-qm", "init"]).await;
+        let sha = git(&work, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let bare = crate::host::forge::read_mirror(&h.state, &app.slug)
+            .await
+            .expect("mirror");
+        git(
+            &bare,
+            &[
+                "fetch",
+                "-q",
+                work.to_str().expect("work path"),
+                "+refs/heads/*:refs/heads/*",
+            ],
+        )
+        .await;
+        crate::host::forge::publish_ref(&h.state, &app, "main", None, Some(&sha))
+            .await
+            .expect("publish main");
+        let before = git(&bare, &["ls-tree", "HEAD", "--", "link.ts"]).await;
+        assert!(before.starts_with("120000"), "{before}");
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (status, _) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_put("link.ts", "export const link = 1;\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let after = git(&bare, &["ls-tree", "HEAD", "--", "link.ts"]).await;
+        assert!(after.starts_with("100644"), "{after}");
+        h.finish().await;
+    }
+
+    /// Minor (fail-before): control characters (including newline) in commit
+    /// paths and tree prefixes are a 400, never a git argument.
+    #[tokio::test]
+    async fn control_chars_in_paths_are_400() {
+        let h = Harness::new().await;
+        let app = h.seed_app("ctl-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (status, _) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_put("a\nb.ts", "export const x = 1;\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            req(
+                &h,
+                "GET",
+                &format!("/v2/projects/{}/tree?prefix=a%0Ab", app.id),
+                Some(&rw),
+                None,
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        h.finish().await;
+    }
+
+    /// Minor (fail-before): commit + archive share one per-principal budget
+    /// (grants parity); past it both answer 429 with `Retry-After`.
+    #[tokio::test]
+    async fn commit_and_archive_rate_limited_per_principal() {
+        let h = Harness::new().await;
+        let app = h.seed_app("limit-app").await;
+        seed_main(&h, &app.slug).await;
+        let deploy = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let bad_archive = json!({"ref": "refs/heads/no-such-branch"});
+        for _ in 0..60 {
+            assert_eq!(
+                req(
+                    &h,
+                    "POST",
+                    &format!("/v2/projects/{}/archives", app.id),
+                    Some(&deploy),
+                    Some(bad_archive.clone()),
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        let (status, _) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/archives", app.id),
+            Some(&deploy),
+            Some(bad_archive),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // The same principal is spent on the commit endpoint too.
+        let (status, _) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&deploy),
+            Some(commit_put("src/late.ts", "export const late = 1;\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        h.finish().await;
+    }
+
+    /// Finding 3 (fail-before): deleting the app purges its archive zips
+    /// (`archives/<app_id>/`) and its commit idempotency rows.
+    #[tokio::test]
+    async fn delete_purges_archives_and_idempotency() {
+        let h = Harness::new().await;
+        let app = h.seed_app("wipe-app").await;
+        seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let mut keyed = commit_put("src/wiped.ts", "export const wiped = 1;\n");
+        keyed["idempotencyKey"] = json!("wipe-1");
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(keyed)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM commit_idempotency WHERE project_id = ?")
+                .bind(&app.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("receipt rows");
+        assert_eq!(rows, 1);
+        let (status, _) = req(
+            &h,
+            "POST",
+            &format!("/v2/projects/{}/archives", app.id),
+            Some(&rw),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let prefix = format!("archives/{}/", app.id);
+        assert!(
+            h.s3_objects
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with(&prefix)),
+            "archive zip stored"
+        );
+        let (status, _) = h
+            .rest("DELETE", &format!("/v1/apps/{}", app.id), None)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM commit_idempotency WHERE project_id = ?")
+                .bind(&app.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .expect("receipt rows after delete");
+        assert_eq!(rows, 0, "idempotency rows go with the app");
+        // The wipe runs as a detached task after the 204: poll with plain
+        // yields (no wall-clock sleep), like the fleet-hold tests.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while h
+            .s3_objects
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with(&prefix))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "archive zips still in the store 30 s after delete"
+            );
+            tokio::task::yield_now().await;
+        }
+        h.finish().await;
     }
 }

@@ -5167,6 +5167,9 @@
               }
             },
             "description": "One-hour presigned zip download"
+          },
+          "429": {
+            "description": "Per-principal mutation budget spent; retry after `Retry-After`"
           }
         },
         "security": [
@@ -5400,6 +5403,9 @@
               }
             },
             "description": "The created commit"
+          },
+          "429": {
+            "description": "Per-principal mutation budget spent; retry after `Retry-After`"
           }
         },
         "security": [

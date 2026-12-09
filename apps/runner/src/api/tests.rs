@@ -26,6 +26,8 @@ pub(crate) struct Harness {
     pub(crate) router: axum::Router,
     pub(crate) state: AppState,
     pub(crate) dir: std::path::PathBuf,
+    pub(crate) s3_objects:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
 }
 
 impl Harness {
@@ -41,7 +43,7 @@ impl Harness {
         // Stateful: PUT/HEAD round-trip (the WAL manifest publish needs a
         // HEAD-readable object after PUT), while an empty store answers
         // exactly like the old LIST-only stub (empty listing, 404 objects).
-        let (s3, _objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let (s3, s3_objects) = crate::testutil::spawn_stateful_s3_stub().await;
         let mut cfg = crate::config::config_for_tests();
         cfg.database_url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
         cfg.s3_endpoint = s3.clone();
@@ -85,7 +87,12 @@ impl Harness {
             source_maps: Default::default(),
         };
         let router = crate::api::router::router_for_tests(state.clone());
-        Self { router, state, dir }
+        Self {
+            router,
+            state,
+            dir,
+            s3_objects,
+        }
     }
 
     pub(crate) async fn seed_app(&self, slug: &str) -> crate::models::App {

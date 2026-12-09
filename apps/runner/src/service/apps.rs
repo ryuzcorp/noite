@@ -1049,24 +1049,37 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
                 }
             };
             if satisfied {
-                // The tombstone goes only once the telemetry it owes is gone,
+                // The tombstone goes only once everything it owes is gone,
                 // or the warn below promises a retry that never comes: the
                 // row deletes re-run here, and the slug's marks when no row
                 // owns it (a re-created slug carries its new owner's marks).
-                // Any error keeps the tombstone for the resume pass.
-                let cleared = if row_owned {
-                    match purge::delete_tombstoned_telemetry(&state.pool, &slug).await {
-                        Ok(()) => {
-                            purge::clear_purges_if_no_rename(&state.config, &state.pool, &slug)
+                // The store zips go first: the tombstone clear below consumes
+                // the app ids this purge keys on, so afterwards it would find
+                // nothing to do. Any error keeps the tombstone for the resume
+                // pass (whose deletes are idempotent re-runs).
+                let cleared = purge::purge_tombstoned_archives(&state.config, &state.pool, &slug)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let cleared = match cleared {
+                    Ok(()) => {
+                        if row_owned {
+                            match purge::delete_tombstoned_telemetry(&state.pool, &slug).await {
+                                Ok(()) => purge::clear_purges_if_no_rename(
+                                    &state.config,
+                                    &state.pool,
+                                    &slug,
+                                )
+                                .await
+                                .map_err(|e| format!("{e:#}")),
+                                Err(e) => Err(format!("{e:#}")),
+                            }
+                        } else {
+                            purge::clear_app_telemetry_and_purges(&state.config, &state.pool, &slug)
                                 .await
                                 .map_err(|e| format!("{e:#}"))
                         }
-                        Err(e) => Err(format!("{e:#}")),
                     }
-                } else {
-                    purge::clear_app_telemetry_and_purges(&state.config, &state.pool, &slug)
-                        .await
-                        .map_err(|e| format!("{e:#}"))
+                    Err(e) => Err(e),
                 };
                 if let Err(e) = cleared {
                     tracing::warn!(slug, error = %e, "could not clear the slug's telemetry and purge tombstones; the resume pass retries");

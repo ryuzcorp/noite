@@ -203,11 +203,14 @@ fn parse_tree_record(rec: &str) -> Option<(String, String, u64, String, String)>
     Some((ty, sha, size, path.to_string(), mode))
 }
 
-/// Validate a browser-supplied path before it touches git.
+/// Validate a browser-supplied path before it touches git: no escapes, no
+/// NUL, and no control characters (a newline would split NUL-joined record
+/// parsing and the prefix filter).
 pub(crate) fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\0')
+        && !path.chars().any(|c| c.is_control())
         && !path.split('/').any(|seg| seg == "..")
 }
 

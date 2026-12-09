@@ -84,9 +84,15 @@ pub struct WebChanges<'a> {
     pub deletes: &'a [String],
 }
 
-/// Reject worktree escapes and git internals before a path touches git.
+/// Reject worktree escapes, git internals and control characters (a newline
+/// would split `update-index` input lines) before a path touches git.
 fn validate_web_path(path: &str) -> anyhow::Result<()> {
-    if path.is_empty() || path.len() > 512 || path.starts_with('/') || path.contains('\\') {
+    if path.is_empty()
+        || path.len() > 512
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control())
+    {
         bail!("bad path {}", path);
     }
     for comp in path.split('/') {
@@ -588,7 +594,10 @@ async fn build_commit(
             .await?;
         }
         for f in files {
-            // Existing mode wins (executable bit survives); new files 644.
+            // Only the executable bit survives a write (100755 stays, an
+            // absent entry starts 100644): a PUT must never inherit 120000
+            // (symlink) or 160000 (gitlink) from the entry it retargets, or
+            // attacker bytes would land behind a link the reader follows.
             // `:(literal)` keeps glob chars in names from acting as pathspec.
             let mode = match parent {
                 Some(parent) => {
@@ -607,11 +616,11 @@ async fn build_commit(
                     )
                     .await
                     .unwrap_or_default();
-                    listing
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("100644")
-                        .to_string()
+                    match listing.split_whitespace().next() {
+                        Some("100755") => "100755",
+                        _ => "100644",
+                    }
+                    .to_string()
                 }
                 None => "100644".to_string(),
             };

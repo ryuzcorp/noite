@@ -838,6 +838,11 @@ pub async fn delete_app(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
     // still resolve to this app. Afterwards the deployments are gone and
     // the rows would orphan forever.
     crate::deployment_target::delete_app_attempt_rows_for(&mut tx, id).await?;
+    // Commit idempotency receipts key on the project id with no FK (like the
+    sqlx::query("DELETE FROM main.commit_idempotency WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM main.app WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)

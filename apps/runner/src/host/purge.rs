@@ -301,6 +301,30 @@ pub(crate) async fn clear_purges_if_no_rename(
     Ok(cleared)
 }
 
+/// Drop the store zips a deleted app's archive calls left
+/// (`archives/<app_id>/`). App ids are never reused, so this is safe even
+/// when a new app already owns the slug. The first error aborts: the caller
+/// keeps the tombstone so the next pass retries.
+pub(crate) async fn purge_tombstoned_archives(
+    cfg: &Config,
+    pool: &sqlx::SqlitePool,
+    slug: &str,
+) -> anyhow::Result<()> {
+    for app_id in crate::db::purge_app_ids(pool, slug)
+        .await
+        .with_context(|| format!("list the tombstoned app ids of {slug}"))?
+    {
+        clear_s3_prefix(
+            cfg,
+            &format!("s3://{}/archives/{app_id}/", cfg.s3_bucket),
+            None,
+        )
+        .await
+        .with_context(|| format!("drop the archive zips of deleted app {app_id}"))?;
+    }
+    Ok(())
+}
+
 /// Drop the telemetry rows every tombstone for `slug` still owes: one
 /// [`crate::db::delete_app_telemetry`] per tombstoned app id. App ids are
 /// never reused, so this is safe even when a new app already owns the slug.
@@ -352,10 +376,11 @@ pub(crate) async fn clear_app_telemetry_and_purges(
 ///
 /// A hard delete writes its tombstone in the same transaction as the row
 /// (`db::delete_app`), so a crash, an S3 failure or a wipe a re-create
-/// stopped can never lose the fact that the tenant's `git/`, `fleets/` and
-/// `envs/` data is still in the bucket. This pass runs at boot and on the
-/// reconcile loop's slow tick, paced like every background wipe (the S3
-/// batches are serialized process-wide, see `s3::s3_rm_prefix_paced`), and is
+/// stopped can never lose the fact that the tenant's `git/`, `fleets/`,
+/// `envs/` and `archives/` data is still in the bucket. This pass runs at
+/// boot and on the reconcile loop's slow tick, paced like every background
+/// wipe (the S3 batches are serialized process-wide, see
+/// `s3::s3_rm_prefix_paced`), and is
 /// stoppable: a create or rename that wants the slug calls [`stop`] like it
 /// does for the delete's own chore and then wipes authoritatively.
 ///
@@ -418,10 +443,14 @@ pub async fn resume_pending(
         // delete from before that wipe existed). The slug-keyed marks only go
         // on the wipe branch below, where no row owns the slug. A failure
         // keeps the tombstone below, so the next pass retries the rows.
-        let mut telemetry_clean = true;
+        let mut tombstoned_clean = true;
         if let Err(e) = delete_tombstoned_telemetry(pool, &slug).await {
             tracing::warn!(slug, error = %e, "resumed purge could not drop the tombstoned telemetry rows; the next pass retries");
-            telemetry_clean = false;
+            tombstoned_clean = false;
+        }
+        if let Err(e) = purge_tombstoned_archives(cfg, pool, &slug).await {
+            tracing::warn!(slug, error = %e, "resumed purge could not drop the tombstoned archive zips; the next pass retries");
+            tombstoned_clean = false;
         }
         // `Ok(true)`: the prefixes are empty (or the taker's wipe made them so)
         // and every tombstone for the slug can go. `Ok(false)`: a create took
@@ -469,7 +498,7 @@ pub async fn resume_pending(
         };
         match satisfied {
             Ok(true) => {
-                if !telemetry_clean {
+                if !tombstoned_clean {
                     // The wipe is done but the app's metrics rows may remain:
                     // keep the tombstone so the next pass retries them with
                     // the (now empty) wipe.
