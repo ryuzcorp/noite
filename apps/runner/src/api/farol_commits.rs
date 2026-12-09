@@ -347,6 +347,21 @@ pub struct HistoryQuery {
     pub limit: Option<i64>,
 }
 
+/// How `GET /v2/projects/{project_id}/diff` compares the two revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffMode {
+    /// `git diff merge-base...head`: what would merge (the default, so
+    /// existing callers are unchanged).
+    #[default]
+    ThreeDot,
+    /// `git diff base head`: the literal tree difference, reversed ranges
+    /// included. The commits list is the literal `base..head` log;
+    /// `ahead`/`behind`, `mergeBase` and the merge check still describe the
+    /// pair relationship.
+    TwoDot,
+}
+
 /// `GET /v2/projects/{project_id}/diff` query.
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -356,6 +371,10 @@ pub struct DiffQuery {
     pub base: String,
     /// Head: branch, tag, `refs/drafts/<id>` or sha.
     pub head: String,
+    /// `three-dot` (default) or `two-dot` (the literal `git diff base head`).
+    #[serde(default)]
+    #[param(required = false)]
+    pub mode: DiffMode,
 }
 
 /// `GET /v2/projects/{project_id}/search` query.
@@ -1812,6 +1831,7 @@ pub async fn read_diff(
         &base_sha,
         query.head.trim(),
         &head_sha,
+        query.mode == DiffMode::TwoDot,
     )
     .await
     .map_err(forge_error)
@@ -3517,6 +3537,97 @@ mod tests {
             .find(|f| f["path"] == "bin.dat")
             .expect("binary listed");
         assert!(bin_entry["lines"].is_null(), "binary lines are null");
+        h.finish().await;
+    }
+
+    /// Two-dot diffs compare the two trees literally (`git diff base head`):
+    /// linear ranges agree with the three-dot default, reversed ranges show
+    /// the removal, and divergent ranges show both sides. An unknown mode is
+    /// a 400.
+    #[tokio::test]
+    async fn diff_two_dot_mode() {
+        let h = Harness::new().await;
+        let app = h.seed_app("twodot-app").await;
+        let t0 = seed_main(&h, &app.slug).await;
+        let rw = grant_token(&h, r#"["project:deploy","project:read"]"#, &app.id).await;
+        let (status, c1) = req(
+            &h,
+            "POST",
+            &commits_url(&app.id),
+            Some(&rw),
+            Some(commit_put("src/a.ts", "aaa\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s1 = c1["sha"].as_str().expect("sha").to_string();
+        let mut second = commit_put("src/b.ts", "bbb\n");
+        second["parent"] = json!(s1.clone());
+        let (status, c2) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(second)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let s2 = c2["sha"].as_str().expect("sha").to_string();
+        // One diff call: a macro, because a closure returning a future over
+        // its borrowed query cannot name the lifetimes involved.
+        macro_rules! diff {
+            ($($arg:tt)*) => {
+                req(
+                    &h,
+                    "GET",
+                    &format!("/v2/projects/{}/diff{}", app.id, format!($($arg)*)),
+                    Some(&rw),
+                    None,
+                )
+                .await
+            };
+        }
+        // Linear: the default three-dot and an explicit two-dot agree.
+        let (status, three) = diff!("?base={t0}&head={s2}");
+        assert_eq!(status, StatusCode::OK);
+        let (status, two) = diff!("?base={t0}&head={s2}&mode=two-dot");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(three["patch"], two["patch"], "linear ranges agree");
+        assert!(two.to_string().contains("src/a.ts"));
+        assert!(two.to_string().contains("src/b.ts"));
+        // An unknown mode is a 400, like any other malformed query value.
+        let (status, _) = diff!("?base={t0}&head={s2}&mode=sideways");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Reversed: three-dot diffs the merge-base against itself (empty),
+        // two-dot shows the removal.
+        let (status, rev_three) = diff!("?base={s2}&head={t0}");
+        assert_eq!(status, StatusCode::OK);
+        assert!(rev_three["files"].as_array().expect("files").is_empty());
+        assert_eq!(rev_three["patch"], "");
+        let (status, rev_two) = diff!("?base={s2}&head={t0}&mode=two-dot");
+        assert_eq!(status, StatusCode::OK);
+        let rev_files = rev_two["files"].as_array().expect("files").clone();
+        assert_eq!(rev_files.len(), 2);
+        for entry in &rev_files {
+            assert_eq!(entry["status"], "deleted");
+        }
+        assert!(rev_two["patch"].as_str().expect("patch").contains("-aaa"));
+        assert!(rev_two["patch"].as_str().expect("patch").contains("-bbb"));
+        // Divergent: a draft off the seed tip adds x.ts while main moved on.
+        let mut draft = commit_put("src/x.ts", "xxx\n");
+        draft["mode"] = json!("draft");
+        draft["draft"] = json!("dx");
+        draft["parent"] = json!(t0.clone());
+        let (status, _) = req(&h, "POST", &commits_url(&app.id), Some(&rw), Some(draft)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, div_three) = diff!("?base=main&head=refs/drafts/dx");
+        assert_eq!(status, StatusCode::OK);
+        let div_three_files = div_three["files"].as_array().expect("files");
+        assert_eq!(div_three_files.len(), 1);
+        assert_eq!(div_three_files[0]["path"], "src/x.ts");
+        let (status, div_two) = diff!("?base=main&head=refs/drafts/dx&mode=two-dot");
+        assert_eq!(status, StatusCode::OK);
+        let div_two_files = div_two["files"].as_array().expect("files").clone();
+        assert_eq!(div_two_files.len(), 3, "added x.ts plus removed a.ts/b.ts");
+        let added = div_two_files
+            .iter()
+            .find(|f| f["path"] == "src/x.ts")
+            .expect("x.ts listed");
+        assert_eq!(added["status"], "added");
+        assert!(div_two["patch"].as_str().expect("patch").contains("+xxx"));
+        assert!(div_two["patch"].as_str().expect("patch").contains("-aaa"));
         h.finish().await;
     }
 }

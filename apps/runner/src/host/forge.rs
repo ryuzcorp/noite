@@ -997,12 +997,16 @@ pub async fn compare(
 ) -> anyhow::Result<GitCompare> {
     let base_sha = resolve_user_ref(bare, base).await?;
     let head_sha = resolve_user_ref(bare, head).await?;
-    compare_shas(cfg, slug, bare, base, &base_sha, head, &head_sha).await
+    compare_shas(cfg, slug, bare, base, &base_sha, head, &head_sha, false).await
 }
 
 /// `base..head` from already-resolved shas, echoing the caller's labels. The
 /// v2 diff uses this after draft-aware resolution (`resolve_api_ref`); the
-/// merge check still runs `merge-tree` on the resolved pair.
+/// merge check still runs `merge-tree` on the resolved pair. With `two_dot`,
+/// the commits list is the literal `base..head` log and the files/patch are
+/// `git diff base head` (reversed ranges show the removal); otherwise both
+/// are three-dot (merge-base against head: what would merge).
+#[allow(clippy::too_many_arguments)] // label/sha pairs are the caller's vocabulary; a context struct would only obfuscate the two call sites
 pub async fn compare_shas(
     cfg: &Config,
     slug: &str,
@@ -1011,17 +1015,26 @@ pub async fn compare_shas(
     base_sha: &str,
     head: &str,
     head_sha: &str,
+    two_dot: bool,
 ) -> anyhow::Result<GitCompare> {
     let merge_base = merge_base(bare, base_sha, head_sha).await?;
     let (behind, ahead) = ahead_behind(bare, base_sha, head_sha).await?;
-    let range = match &merge_base {
-        // `base..head` and `mergeBase..head` select the same commits;
-        // naming the merge base keeps the intent explicit.
-        Some(merge_base) => format!("{merge_base}..{head_sha}"),
-        None => format!("{base_sha}..{head_sha}"),
+    let commits = if two_dot {
+        log_range(bare, &format!("{base_sha}..{head_sha}")).await?
+    } else {
+        let range = match &merge_base {
+            // `base..head` and `mergeBase..head` select the same commits;
+            // naming the merge base keeps the intent explicit.
+            Some(merge_base) => format!("{merge_base}..{head_sha}"),
+            None => format!("{base_sha}..{head_sha}"),
+        };
+        log_range(bare, &range).await?
     };
-    let commits = log_range(bare, &range).await?;
-    let target = DiffTarget::Range(format!("{base_sha}...{head_sha}"));
+    let target = if two_dot {
+        DiffTarget::Dots2(base_sha.to_string(), head_sha.to_string())
+    } else {
+        DiffTarget::Range(format!("{base_sha}...{head_sha}"))
+    };
     let files = diff_files(bare, &target).await?;
     let (patch, truncated) = cap_patch(diff_patch(bare, &target).await?);
     let merged = merge_tree(cfg, slug, base_sha, head_sha).await?;
@@ -1108,17 +1121,19 @@ fn commit_body(message: &str) -> String {
 }
 
 /// What two trees to diff: a parent/commit pair, one range (three-dot for
-/// compare), or a root commit against the empty tree.
+/// compare), a literal two-point diff (`git diff base head`, reversed ranges
+/// included), or a root commit against the empty tree.
 enum DiffTarget {
     Pair(String, String),
     Range(String),
+    Dots2(String, String),
     Root(String),
 }
 
 impl DiffTarget {
     /// `git diff-tree`/`git diff` invocation for a mode flag. diff-tree keeps
     /// the root case and the explicit first-parent pair working in a bare
-    /// mirror; `diff` is only used for ranges.
+    /// mirror; `diff` is used for ranges and two-point diffs.
     fn command(&self, mode: &[&str]) -> Vec<String> {
         let mut args = match self {
             Self::Pair(a, b) => vec![
@@ -1136,9 +1151,14 @@ impl DiffTarget {
                 commit.clone(),
             ],
             Self::Range(range) => vec!["diff".into(), "-M".into(), range.clone()],
+            Self::Dots2(a, b) => vec!["diff".into(), "-M".into(), a.clone(), b.clone()],
         };
         // Options go before the revisions/pathspecs they modify.
-        let insert_at = if matches!(self, Self::Range(_)) { 1 } else { 3 };
+        let insert_at = if matches!(self, Self::Range(_) | Self::Dots2(..)) {
+            1
+        } else {
+            3
+        };
         for flag in mode.iter().rev() {
             args.insert(insert_at, (*flag).to_string());
         }

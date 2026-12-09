@@ -7382,6 +7382,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "`three-dot` (default) or `two-dot` (the literal `git diff base head`).",
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/DiffMode"
+            }
           }
         ],
         "responses": {
