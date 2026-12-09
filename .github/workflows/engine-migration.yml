@@ -1,0 +1,586 @@
+# Engine-migration rehearsal: Docker -> Podman -> Docker -> Podman on a
+# prod-shaped stack, with seeded tenant data verified at every step.
+#
+# Triggers: hand dispatch, plus pushes to wip/podman-move only (never main:
+# this boots privileged stacks and moves volumes, which stays on a scratch
+# branch until the runbook lands). Green rehearsal uploads its logs as an
+# artifact — that artifact is the migration's evidence.
+#
+# Shape: compose.yaml + compose.multi.yaml (prod parity: multi) + a
+# tunnel-equivalent overlay (docker/compose.migrate-rehearsal.yaml, copied to
+# the install dir as compose.tunnel.yaml) that publishes loopback-only probe
+# ports and the fleet range — tunnel prod publishes none, but the seed and
+# the sandbox spec need loopback reachability. migrate-engine.sh's
+# loopback-only guard enforces that nothing here opens a host port.
+#
+# The stack boots on Docker from a Noite image (input `image`, default the
+# current main image ghcr.io/ryuzcorp/noite:<short sha of origin/main> — the
+# tag scheme images.yml publishes), seeds tenant state (a probe app via git
+# push, a D1 row, an R2 object, a principal + grant), migrates to Podman,
+# verifies the seed, runs e2e/specs/sandbox.spec.ts against the migrated
+# stack (Cello 0.3.6: every case runs on Podman, no skips), rolls back to
+# Docker, verifies again, then migrates forward once more. A closing
+# isolation leg boots a fresh (unmigrated) multi-tenant Podman stack and
+# runs the same spec: green there + red on the migrated stack isolates
+# migrated volume state, red on both proves an engine x multi gap.
+#
+# Every engine operation runs under sudo: the migration itself must run as
+# root on the host (volumes, systemd, nft), so the rehearsal keeps one
+# consistent root-owned engine view instead of splitting user/root contexts.
+name: engine-migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        default: ""
+        description: "Noite image to rehearse with (default: origin/main's short-SHA tag)"
+        required: false
+        type: string
+  push:
+    branches: [wip/podman-move]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-latest
+    # Image build fallback (~10 min cold) + four boots + seed + spec.
+    timeout-minutes: 120
+    env:
+      NOITE_DIR: /tmp/noite-rehearse
+      PROJECT: mig
+      MIGRATE_API_PORT: "18080"
+      MIGRATE_HTTP_PORT: "18090"
+      # One docker config store for every step, root included: without this
+      # sudo splits the CLI state (the `noite-podman` context lives under
+      # root's HOME while plain steps use the runner's). A sudoers drop-in
+      # (engine packages step) keeps it through sudo.
+      DOCKER_CONFIG: /tmp/noite-docker-config
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        timeout-minutes: 3
+      - name: cache bun packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+          path: ~/.bun/install/cache
+      - name: install root deps
+        timeout-minutes: 5
+        run: sh .github/scripts/bun-install.sh
+      - name: cache playwright browsers
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: playwright-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          path: ~/.cache/ms-playwright
+      - name: playwright chromium
+        working-directory: e2e
+        timeout-minutes: 10
+        run: bunx playwright install chromium
+
+      # The image under test: the input, else origin/main's short-SHA tag
+      # (what images.yml publishes for main pushes). A tag with no image
+      # (the push touched no image paths) falls back to building the tree —
+      # same Dockerfile target the lanes use, so the rehearsal always tests
+      # bytes matching the tree.
+      - name: resolve image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | sudo -n docker login ghcr.io -u "${{ github.actor }}" --password-stdin 2>/dev/null || true
+          IMG='${{ inputs.image }}'
+          if [ -z "$IMG" ]; then
+            IMG="ghcr.io/ryuzcorp/noite:$(git rev-parse --short=7 origin/main)"
+          fi
+          if sudo -n docker pull "$IMG" >/dev/null 2>&1; then
+            echo "image: ${IMG} (pulled)"
+          else
+            echo "image ${IMG} not pullable; building the tree instead"
+            sudo -n docker build -f docker/Dockerfile --target noite -t noite:migrate .
+            IMG="noite:migrate"
+          fi
+          echo "NOITE_IMAGE=${IMG}" >>"$GITHUB_ENV"
+
+      # Rootful Podman beside dockerd. The systemd socket unit can report
+      # listening while its socket file never appears on these runners (same
+      # finding as sandbox-podman.yml), so migrate-engine.sh's
+      # ensure_podman_host (enable --now, wait, direct-service fallback)
+      # owns this — the step below only guarantees the packages.
+      - name: engine packages and age
+        run: |
+          # Podman only when missing: ubuntu-latest runners ship Podman 5.7
+          # with a matched netavark/aardvark-dns, and an unconditional apt
+          # install overlays the archive's older network stack onto it —
+          # containers then run but their bridge networking (cell ports,
+          # DNS/egress) breaks. Prod is the same shape: its Podman is
+          # already installed, and ensure_podman_host only installs when
+          # the binary is absent.
+          if command -v podman >/dev/null 2>&1; then
+            echo "podman present: keeping the runner's matched network stack"
+          else
+            sudo -n apt-get update -qq >/dev/null 2>&1 || true
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman crun netavark aardvark-dns >/dev/null
+          fi
+          sudo -n apt-get update -qq >/dev/null 2>&1 || true
+          sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq age git python3 >/dev/null
+          podman --version
+          age --version
+          # Ephemeral backup identity: the rehearsal runs the real backup
+          # preflight, and the key dies with the runner.
+          age-keygen -o /tmp/migrate-age-identity 2>/dev/null
+          grep -E '^# public key: ' /tmp/migrate-age-identity | sed 's/^# public key: //' > /tmp/migrate-age-recipient
+          chmod 600 /tmp/migrate-age-identity
+          # Shared docker config store (see job env): one directory both
+          # the runner user and root write, plus a sudoers drop-in so
+          # `sudo -n docker` keeps DOCKER_CONFIG and the `noite-podman`
+          # context resolves identically on both sides of sudo.
+          mkdir -p "$DOCKER_CONFIG"
+          echo 'Defaults env_keep += "DOCKER_CONFIG"' | sudo -n tee /etc/sudoers.d/noite-docker-config >/dev/null
+          sudo -n chmod 440 /etc/sudoers.d/noite-docker-config
+
+      # Prod-shaped install dir: the base + multi overlays, the rehearsal
+      # overlay in the tunnel file's place, and a real .env (multi,
+      # localhost base, loopback store, ephemeral backup recipient).
+      - name: write install dir
+        run: |
+          set -euo pipefail
+          sudo -n rm -rf "$NOITE_DIR"
+          sudo -n mkdir -p "$NOITE_DIR"
+          sudo -n cp docker/compose.yaml docker/compose.multi.yaml "$NOITE_DIR/"
+          sudo -n cp docker/compose.migrate-rehearsal.yaml "$NOITE_DIR/compose.tunnel.yaml"
+          sudo -n tee "$NOITE_DIR/.env" >/dev/null <<EOF
+          NOITE_IMAGE=${NOITE_IMAGE}
+          BASE_DOMAIN=noite.localhost
+          NOITE_TENANCY=multi
+          RUNNER_TOKEN=rehearse-runner-token
+          RUSTFS_ACCESS_KEY=rehearseaccess
+          RUSTFS_SECRET_KEY=rehearsesecretnoitesecretnoite12
+          NOITE_BACKUP_RECIPIENT=$(cat /tmp/migrate-age-recipient)
+          MIGRATE_API_PORT=${MIGRATE_API_PORT}
+          MIGRATE_HTTP_PORT=${MIGRATE_HTTP_PORT}
+          EOF
+          sudo -n chmod 600 "$NOITE_DIR/.env"
+
+      - name: boot on Docker
+        run: |
+          set -euo pipefail
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $CE up -d
+          for _ in $(seq 1 100); do
+            # shellcheck disable=SC2086
+            if $CE exec -T noite curl -sS -m 10 http://127.0.0.1:8080/ready | grep -q '"engineName"[[:space:]]*:[[:space:]]*"docker"'; then
+              echo "stack ready on docker"
+              exit 0
+            fi
+            sleep 6
+          done
+          echo "stack never became ready on docker"
+          # shellcheck disable=SC2086
+          $CE logs --tail=200
+          exit 1
+
+      # Lane credentials, the e2e-local.sh way: a principal + scoped grant
+      # through the runner's local admin socket. The seed pushes with the
+      # grant; the API calls use the runner token.
+      - name: mint lane credentials
+        run: |
+          set -euo pipefail
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          PRINCIPAL_JSON="$($CE exec -T noite noite-runner admin principal create --kind operator --display migrate-rehearsal 2>&1)"
+          PRINCIPAL_ID="$(printf '%s\n' "$PRINCIPAL_JSON" | sed -n 's/.*"principal_id": "\([^"]*\)".*/\1/p')"
+          [ -n "$PRINCIPAL_ID" ] || { printf '%s\n' "$PRINCIPAL_JSON"; echo "principal mint failed"; exit 1; }
+          # shellcheck disable=SC2086
+          GRANT_JSON="$($CE exec -T noite noite-runner admin grant create --principal "$PRINCIPAL_ID" --scope project:read --scope project:preview --scope project:replay --scope project:deploy --scope project:data:read --scope project:data:write --scope instance:admin --instance --label migrate-rehearsal 2>&1)"
+          GRANT="$(printf '%s\n' "$GRANT_JSON" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')"
+          [ -n "$GRANT" ] || { printf '%s\n' "$GRANT_JSON"; echo "grant mint failed"; exit 1; }
+          echo "SEED_GRANT=${GRANT}" >>"$GITHUB_ENV"
+          echo "::add-mask::${GRANT}"
+          echo "lane credentials minted"
+
+      - name: seed tenant state
+        run: sudo -n --preserve-env=SEED_API,SEED_RUNNER_TOKEN,SEED_GRANT,SEED_SLUG,SEED_OUT,SEED_TIMEOUT_S sh docker/migrate-seed.sh seed
+        env:
+          SEED_API: http://localhost:18080
+          SEED_RUNNER_TOKEN: rehearse-runner-token
+          SEED_GRANT: ${{ env.SEED_GRANT }}
+
+      # Control: the same spec on the pre-migration Docker stack. Green
+      # here + red on Podman isolates an engine/regression cause from a
+      # migrated-stack artifact.
+      - name: sandbox spec on Docker (control)
+        working-directory: e2e
+        env:
+          E2E_API_BASE: http://localhost:18080
+          E2E_GIT_BASE: http://localhost:18080/v1/git
+          E2E_BASE_URL: http://noite.localhost:18090
+          E2E_RUNNER_TOKEN: rehearse-runner-token
+          E2E_GRANT_TOKEN: ${{ env.SEED_GRANT }}
+          E2E_ENGINE: docker
+          E2E_SUITE: release
+          E2E_TENANCY: multi
+        run: |
+          set -euo pipefail
+          npx playwright test specs/sandbox.spec.ts 2>&1 | tee /tmp/sandbox-docker-control.log
+
+      # Forward: Docker -> Podman. Root reads the host (volumes, systemd,
+      # nft), so the migration runs under sudo like on prod.
+      - name: migrate Docker to Podman
+        run: |
+          set -euo pipefail
+          sudo -n --preserve-env=PROJECT sh docker/migrate-engine.sh --dir "$NOITE_DIR" --to podman --yes 2>&1 | tee /tmp/migrate-forward1.log
+          grep -E "downtime window" /tmp/migrate-forward1.log
+
+      - name: verify on Podman
+        run: |
+          set -euo pipefail
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $CE exec -T noite curl -sS -m 10 http://127.0.0.1:8080/ready | tee /tmp/ready-podman.json
+          grep -q '"engineName"[[:space:]]*:[[:space:]]*"podman"' /tmp/ready-podman.json
+          sudo -n --preserve-env=SEED_API,SEED_RUNNER_TOKEN,SEED_GRANT,SEED_SLUG,SEED_OUT,SEED_TIMEOUT_S sh docker/migrate-seed.sh verify
+        env:
+          SEED_API: http://localhost:18080
+          SEED_RUNNER_TOKEN: rehearse-runner-token
+
+      # Podman network smoke before the spec: container-to-container fetch
+      # plus DNS/egress from a throwaway bridge. If the sandbox serve or
+      # egress cases fail below but this is green, the fault is migrated
+      # stack state; if this is red, it is the engine's network stack
+      # (netavark/aardvark), not the migration.
+      - name: podman network smoke (bridge + dns)
+        run: |
+          set -euo pipefail
+          sudo -n podman network create mig-netsmoke >/dev/null
+          sudo -n podman run -d --rm --name mig-serve --network mig-netsmoke docker.io/library/busybox:1.36 httpd -f -p 8080 -h /etc >/dev/null
+          sleep 2
+          sudo -n podman run --rm --network mig-netsmoke docker.io/library/busybox:1.36 wget -qO- http://mig-serve:8080/hosts | grep -q localhost && echo BRIDGE-FETCH-OK
+          sudo -n podman run --rm --network mig-netsmoke docker.io/library/busybox:1.36 sh -c 'nslookup example.com >/dev/null && wget -qO- https://example.com/ | grep -qi example && echo DNS-EGRESS-OK'
+          sudo -n podman rm -f mig-serve >/dev/null
+          sudo -n podman network rm -f mig-netsmoke >/dev/null
+
+      # Cello-bridge probe, forensic only: the `cello` network is ICC-off
+      # (Cello's `table bridge cello` drops port-to-port frames) and its DNS
+      # is admitted per cell by the fence, so plain containers on it cannot
+      # reach each other or the gateway by design. The output still shows the
+      # bridge state after the move; the sandbox spec below is the verdict.
+      - name: podman cello-bridge probe (forensic)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          trap 'sudo -n podman rm -f mig-cello-serve >/dev/null 2>&1 || true' EXIT
+          ip -br addr show dev cello0 || true
+          ip -br addr show dev cello1 || true
+          sudo -n podman network inspect cello --format '{{json .}}' || true
+          sudo -n podman run -d --rm --name mig-cello-serve --network cello docker.io/library/busybox:1.36 httpd -f -p 8080 -h /etc >/dev/null
+          sleep 2
+          sudo -n podman run --rm --network cello docker.io/library/busybox:1.36 wget -qO- http://mig-cello-serve:8080/hosts | grep -q localhost && echo CELLO-L2-OK
+          sudo -n podman run --rm --network cello docker.io/library/busybox:1.36 sh -c 'nslookup example.com >/dev/null && wget -qO- https://example.com/ | grep -qi example && echo CELLO-EGRESS-OK'
+          ip -br addr show dev cello0 || true
+
+      # The sandbox conformance block against the migrated stack (Cello
+      # 0.3.6: the Podman skips are removed, so kill/abort/DNS/egress run
+      # here too). Grant + operator token from the seed step above; the
+      # probe app and its data survived the move.
+      - name: sandbox spec on migrated stack
+        working-directory: e2e
+        env:
+          E2E_API_BASE: http://localhost:18080
+          E2E_GIT_BASE: http://localhost:18080/v1/git
+          E2E_BASE_URL: http://noite.localhost:18090
+          E2E_RUNNER_TOKEN: rehearse-runner-token
+          E2E_GRANT_TOKEN: ${{ env.SEED_GRANT }}
+          E2E_ENGINE: podman
+          E2E_SUITE: release
+          E2E_TENANCY: multi
+        run: |
+          set -euo pipefail
+          # Live cell forensics: poll for cello.cell containers and capture
+          # their inspect/bridge/gateway state plus fleet logs while the
+          # cells are alive (post-test captures see empty bridges). The
+          # trap kills the poller when this step ends, green or red.
+          sudo -n bash "$GITHUB_WORKSPACE/docker/migrate-cell-forensics.sh" \
+            /tmp/cell-forensics-migrated.log "$PROJECT" "$NOITE_DIR" \
+            http://localhost:18080 "${{ env.SEED_GRANT }}" &
+          FORENSICS_PID=$!
+          trap 'kill $FORENSICS_PID 2>/dev/null || true' EXIT
+          set +e
+          npx playwright test specs/sandbox.spec.ts 2>&1 | tee /tmp/sandbox-podman-rehearsed.log
+          SPEC_STATUS=${PIPESTATUS[0]}
+          set -e
+          kill $FORENSICS_PID 2>/dev/null || true
+          wait $FORENSICS_PID 2>/dev/null || true
+          trap - EXIT
+          exit $SPEC_STATUS
+      # Runner logs after the spec: cell startup errors surface here, not
+      # in the Playwright output. Always collected, so the artifact is
+      # complete on green runs too.
+      - name: dump runner logs after spec
+        if: always()
+        run: |
+          set -euo pipefail
+          # Belt and braces: the spec step traps the poller, but a killed
+          # step would strand it into the rollback leg.
+          sudo -n pkill -f migrate-cell-forensics 2>/dev/null || true
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $CE logs --tail=300 noite 2>&1 | tee /tmp/runner-spec-failure.log || true
+          echo "--- podman containers (all states) ---" | tee -a /tmp/runner-spec-failure.log
+          sudo -n docker --context noite-podman ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' 2>&1 | tee -a /tmp/runner-spec-failure.log || true
+          echo "--- relay containers ---" | tee -a /tmp/runner-spec-failure.log
+          sudo -n podman ps -a --filter "label=noite.relay" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' 2>&1 | tee -a /tmp/runner-spec-failure.log || true
+          echo "--- host nft ruleset (migrated stack up) ---" | tee /tmp/nft-migrated.txt >/dev/null
+          if command -v nft >/dev/null 2>&1; then sudo -n nft list ruleset >>/tmp/nft-migrated.txt 2>&1 || true; else echo "no nft binary" >>/tmp/nft-migrated.txt; fi
+          echo "--- podman networks (migrated stack up) ---" | tee /tmp/podman-networks.log >/dev/null
+          sudo -n podman network inspect cello cello-internal >>/tmp/podman-networks.log 2>&1 || true
+          # Gateway refusals / fence verdicts across the whole run (the
+          # tail-300 above drowns in caddy polls): appended to the live
+          # forensics log, plus the relay's own stderr.
+          {
+            echo "=== runner refusal/fence lines (full log, migrated) ==="
+            # shellcheck disable=SC2086
+            $CE logs noite 2>&1 | grep -aiE "refused a dial|gateway|relay unreachable|re-ensuring|sandbox plane|created cello bridge|predates container isolation|container_bridges_fenced|container_start_failed|apparmor|AppArmor" | tail -100 || true
+            echo "=== relay stderr (migrated) ==="
+            for r in $(sudo -n podman ps -a --format '{{.Names}}' --filter "label=noite.relay" 2>/dev/null); do
+              echo "--- $r ---"
+              sudo -n podman logs --tail 200 "$r" 2>&1 || true
+            done
+          } >>/tmp/cell-forensics-migrated.log 2>&1 || true
+
+      - name: roll back to Docker
+        run: |
+          set -euo pipefail
+          sudo -n --preserve-env=PROJECT sh docker/migrate-engine.sh --dir "$NOITE_DIR" --to docker --yes 2>&1 | tee /tmp/migrate-rollback.log
+
+      - name: verify on Docker
+        run: |
+          set -euo pipefail
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $CE exec -T noite curl -sS -m 10 http://127.0.0.1:8080/ready | tee /tmp/ready-docker.json
+          grep -q '"engineName"[[:space:]]*:[[:space:]]*"docker"' /tmp/ready-docker.json
+          sudo -n --preserve-env=SEED_API,SEED_RUNNER_TOKEN,SEED_GRANT,SEED_SLUG,SEED_OUT,SEED_TIMEOUT_S sh docker/migrate-seed.sh verify
+        env:
+          SEED_API: http://localhost:18080
+          SEED_RUNNER_TOKEN: rehearse-runner-token
+
+      - name: migrate forward again
+        run: |
+          set -euo pipefail
+          sudo -n --preserve-env=PROJECT sh docker/migrate-engine.sh --dir "$NOITE_DIR" --to podman --yes 2>&1 | tee /tmp/migrate-forward2.log
+
+      - name: verify final Podman state
+        run: |
+          set -euo pipefail
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $CE exec -T noite curl -sS -m 10 http://127.0.0.1:8080/ready | tee /tmp/ready-final.json
+          grep -q '"engineName"[[:space:]]*:[[:space:]]*"podman"' /tmp/ready-final.json
+          sudo -n --preserve-env=SEED_API,SEED_RUNNER_TOKEN,SEED_GRANT,SEED_SLUG,SEED_OUT,SEED_TIMEOUT_S sh docker/migrate-seed.sh verify
+          {
+            echo "## rehearsal result"
+            echo "forward 1: $(grep -Eo 'downtime window: [0-9]+ s' /tmp/migrate-forward1.log || echo unknown)"
+            echo "rollback: $(grep -Eo 'downtime window: [0-9]+ s' /tmp/migrate-rollback.log || echo unknown)"
+            echo "forward 2: $(grep -Eo 'downtime window: [0-9]+ s' /tmp/migrate-forward2.log || echo unknown)"
+          } >>"$GITHUB_STEP_SUMMARY"
+        env:
+          SEED_API: http://localhost:18080
+          SEED_RUNNER_TOKEN: rehearse-runner-token
+
+      # Finalize path, dry-run only: proves the health gate passes on the
+      # final Podman stack and prints the purge plan. The real --finalize
+      # stays a prod-day decision (it destroys rollback).
+      - name: finalize dry-run
+        run: |
+          set -euo pipefail
+          sudo -n --preserve-env=PROJECT sh docker/migrate-engine.sh --dir "$NOITE_DIR" --to podman --finalize --dry-run --yes 2>&1 | tee /tmp/migrate-finalize-dryrun.log
+
+      # Isolation leg: a FRESH multi-tenant Podman stack (no migration),
+      # same image, same overlay, same ports. The migrated stack is down
+      # by now, so the ports are free. Green here + red on the migrated
+      # stack isolates migrated volume state; red here too proves a
+      # Podman x multi runner gap independent of the migration.
+      - name: fresh Podman multi stack (no migration)
+        # Runs even when the migrated-stack spec failed: the isolation
+        # verdict is the point, and the first command below takes the
+        # migrated stack down to free the ports.
+        if: always()
+        run: |
+          set -euo pipefail
+          FRESH_DIR=/tmp/noite-fresh
+          FRESH_PROJECT=migfresh
+          FCE="sudo -n docker --context ${PODMAN_CONTEXT:-noite-podman} compose -p $FRESH_PROJECT -f $FRESH_DIR/compose.yaml -f $FRESH_DIR/compose.multi.yaml -f $FRESH_DIR/compose.tunnel.yaml"
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $CE down --remove-orphans >/dev/null 2>&1 || true
+          sudo -n rm -rf "$FRESH_DIR"
+          sudo -n mkdir -p "$FRESH_DIR"
+          sudo -n cp docker/compose.yaml docker/compose.multi.yaml "$FRESH_DIR/"
+          sudo -n cp docker/compose.migrate-rehearsal.yaml "$FRESH_DIR/compose.tunnel.yaml"
+          sudo -n tee "$FRESH_DIR/.env" >/dev/null <<EOF
+          NOITE_IMAGE=${NOITE_IMAGE}
+          BASE_DOMAIN=noite.localhost
+          NOITE_TENANCY=multi
+          # The migration writes these during the .env switch; a fresh
+          # Podman stack needs them up front or the runner defaults to
+          # the Docker engine name and socket.
+          NOITE_ENGINE=podman
+          DOCKER_SOCKET=/run/podman/podman.sock
+          RUNNER_TOKEN=rehearse-runner-token
+          RUSTFS_ACCESS_KEY=rehearseaccess
+          RUSTFS_SECRET_KEY=rehearsesecretnoitesecretnoite12
+          NOITE_BACKUP_RECIPIENT=$(cat /tmp/migrate-age-recipient)
+          MIGRATE_API_PORT=${MIGRATE_API_PORT}
+          MIGRATE_HTTP_PORT=${MIGRATE_HTTP_PORT}
+          EOF
+          sudo -n chmod 600 "$FRESH_DIR/.env"
+          # shellcheck disable=SC2086
+          $FCE up -d
+          # Poll /ready into a variable (the `|| true` keeps `set -e`
+          # from tripping on refused connections while the runner boots).
+          READY=""
+          for _ in $(seq 1 100); do
+            # shellcheck disable=SC2086
+            READY="$($FCE exec -T noite curl -sS -m 10 http://127.0.0.1:8080/ready 2>/dev/null || true)"
+            case "$READY" in
+              *'"engineName": "podman"'* | *'"engineName":"podman"'*)
+                echo "fresh stack ready on podman"
+                break
+                ;;
+            esac
+            sleep 6
+          done
+          printf '%s\n' "$READY" | grep -q '"engineName"[[:space:]]*:[[:space:]]*"podman"'
+
+      - name: mint fresh-stack credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          FRESH_DIR=/tmp/noite-fresh
+          FRESH_PROJECT=migfresh
+          FCE="sudo -n docker --context ${PODMAN_CONTEXT:-noite-podman} compose -p $FRESH_PROJECT -f $FRESH_DIR/compose.yaml -f $FRESH_DIR/compose.multi.yaml -f $FRESH_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          PRINCIPAL_JSON="$($FCE exec -T noite noite-runner admin principal create --kind operator --display migrate-rehearsal-fresh 2>&1)"
+          PRINCIPAL_ID="$(printf '%s\n' "$PRINCIPAL_JSON" | sed -n 's/.*"principal_id": "\([^"]*\)".*/\1/p')"
+          [ -n "$PRINCIPAL_ID" ] || { printf '%s\n' "$PRINCIPAL_JSON"; echo "fresh principal mint failed"; exit 1; }
+          # shellcheck disable=SC2086
+          GRANT_JSON="$($FCE exec -T noite noite-runner admin grant create --principal "$PRINCIPAL_ID" --scope project:read --scope project:preview --scope project:replay --scope project:deploy --scope project:data:read --scope project:data:write --scope instance:admin --instance --label migrate-rehearsal-fresh 2>&1)"
+          GRANT="$(printf '%s\n' "$GRANT_JSON" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')"
+          [ -n "$GRANT" ] || { printf '%s\n' "$GRANT_JSON"; echo "fresh grant mint failed"; exit 1; }
+          echo "SEED_GRANT_FRESH=${GRANT}" >>"$GITHUB_ENV"
+          echo "::add-mask::${GRANT}"
+          echo "fresh-stack credentials minted"
+
+      - name: sandbox spec on fresh Podman multi (no migration)
+        if: always()
+        working-directory: e2e
+        env:
+          E2E_API_BASE: http://localhost:18080
+          E2E_GIT_BASE: http://localhost:18080/v1/git
+          E2E_BASE_URL: http://noite.localhost:18090
+          E2E_RUNNER_TOKEN: rehearse-runner-token
+          E2E_GRANT_TOKEN: ${{ env.SEED_GRANT_FRESH }}
+          E2E_ENGINE: podman
+          E2E_SUITE: release
+          E2E_TENANCY: multi
+        run: |
+          set -euo pipefail
+          # Live cell forensics, same shape as the migrated leg (compare the
+          # two logs). Trapped like above; the next step reaps strays.
+          sudo -n bash "$GITHUB_WORKSPACE/docker/migrate-cell-forensics.sh" \
+            /tmp/cell-forensics-fresh.log migfresh /tmp/noite-fresh \
+            http://localhost:18080 "${{ env.SEED_GRANT_FRESH }}" "${PODMAN_CONTEXT:-noite-podman}" &
+          FORENSICS_PID=$!
+          trap 'kill $FORENSICS_PID 2>/dev/null || true' EXIT
+          set +e
+          npx playwright test specs/sandbox.spec.ts 2>&1 | tee /tmp/sandbox-fresh-podman.log
+          SPEC_STATUS=${PIPESTATUS[0]}
+          set -e
+          kill $FORENSICS_PID 2>/dev/null || true
+          wait $FORENSICS_PID 2>/dev/null || true
+          trap - EXIT
+          exit $SPEC_STATUS
+
+      # Fresh-stack forensics to diff against the migrated stack: runner
+      # boot log, host nft ruleset, and both .env files (rehearsal
+      # constants only — no prod secrets ever live in this workflow).
+      - name: dump fresh-stack forensics
+        if: always()
+        run: |
+          set -euo pipefail
+          # Belt and braces like the migrated leg.
+          sudo -n pkill -f migrate-cell-forensics 2>/dev/null || true
+          FRESH_DIR=/tmp/noite-fresh
+          FCE="sudo -n docker --context ${PODMAN_CONTEXT:-noite-podman} compose -p migfresh -f $FRESH_DIR/compose.yaml -f $FRESH_DIR/compose.multi.yaml -f $FRESH_DIR/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $FCE logs --tail=200 noite 2>&1 | tee /tmp/runner-fresh.log || true
+          echo "--- host nft ruleset (fresh stack up) ---" | tee /tmp/nft-fresh.txt >/dev/null
+          if command -v nft >/dev/null 2>&1; then sudo -n nft list ruleset >>/tmp/nft-fresh.txt 2>&1 || true; else echo "no nft binary" >>/tmp/nft-fresh.txt; fi
+          sudo -n cat "$NOITE_DIR/.env" > /tmp/env-migrated.txt 2>/dev/null || true
+          sudo -n cat "$FRESH_DIR/.env" > /tmp/env-fresh.txt 2>/dev/null || true
+          {
+            echo "=== runner refusal/fence lines (full log, fresh) ==="
+            # shellcheck disable=SC2086
+            $FCE logs noite 2>&1 | grep -aiE "refused a dial|gateway|relay unreachable|re-ensuring|sandbox plane|created cello bridge|predates container isolation|container_bridges_fenced|container_start_failed|apparmor|AppArmor" | tail -100 || true
+            echo "=== relay stderr (fresh) ==="
+            for r in $(sudo -n podman ps -a --format '{{.Names}}' --filter "label=noite.relay" 2>/dev/null); do
+              echo "--- $r ---"
+              sudo -n podman logs --tail 200 "$r" 2>&1 || true
+            done
+          } >>/tmp/cell-forensics-fresh.log 2>&1 || true
+
+      - name: upload rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: engine-migration-rehearsal
+          path: |
+            /tmp/migrate-forward1.log
+            /tmp/migrate-rollback.log
+            /tmp/migrate-forward2.log
+            /tmp/sandbox-podman-rehearsed.log
+            /tmp/sandbox-docker-control.log
+            /tmp/runner-spec-failure.log
+            /tmp/ready-podman.json
+            /tmp/ready-docker.json
+            /tmp/ready-final.json
+            /tmp/migrate-seed.json
+            /tmp/migrate-finalize-dryrun.log
+            /tmp/sandbox-fresh-podman.log
+            /tmp/runner-fresh.log
+            /tmp/nft-migrated.txt
+            /tmp/nft-fresh.txt
+            /tmp/podman-networks.log
+            /tmp/cell-forensics-migrated.log
+            /tmp/cell-forensics-fresh.log
+            /tmp/env-migrated.txt
+            /tmp/env-fresh.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: lane teardown
+        if: always()
+        run: |
+          set -euo pipefail
+          CE="sudo -n docker compose -p $PROJECT -f $NOITE_DIR/compose.yaml -f $NOITE_DIR/compose.multi.yaml -f $NOITE_DIR/compose.tunnel.yaml"
+          sudo -n docker context use noite-podman >/dev/null 2>&1 || true
+          # shellcheck disable=SC2086
+          $CE down -v --remove-orphans >/dev/null 2>&1 || true
+          sudo -n docker volume ls -q 2>/dev/null | grep "^${PROJECT}_" | xargs -r sudo -n docker volume rm -f >/dev/null 2>&1 || true
+          sudo -n docker context use default >/dev/null 2>&1 || true
+          # shellcheck disable=SC2086
+          $CE down -v --remove-orphans >/dev/null 2>&1 || true
+          sudo -n docker volume ls -q 2>/dev/null | grep "^${PROJECT}_" | xargs -r sudo -n docker volume rm -f >/dev/null 2>&1 || true
+          sudo -n podman ps -aq --filter "label=noite.relay" 2>/dev/null | xargs -r sudo -n podman rm -f >/dev/null 2>&1 || true
+          FCE="sudo -n docker --context ${PODMAN_CONTEXT:-noite-podman} compose -p migfresh -f /tmp/noite-fresh/compose.yaml -f /tmp/noite-fresh/compose.multi.yaml -f /tmp/noite-fresh/compose.tunnel.yaml"
+          # shellcheck disable=SC2086
+          $FCE down -v --remove-orphans >/dev/null 2>&1 || true
+          sudo -n docker volume ls -q 2>/dev/null | grep "^migfresh_" | xargs -r sudo -n docker volume rm -f >/dev/null 2>&1 || true

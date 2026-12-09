@@ -219,8 +219,8 @@ services:
       # Host engine socket for Sandbox containers (see NOITE_ENGINE above):
       # runner-only — fleets get filtered per-fleet sockets, never this.
       # `NOITE_ENGINE=podman` mounts `/run/podman/podman.sock` here (the
-      # installer writes DOCKER_SOCKET for it); compose then runs with
-      # `DOCKER_HOST=unix:///run/podman/podman.sock`.
+      # installer writes DOCKER_SOCKET for it); the host composes through
+      # the `noite-podman` docker context, never a DOCKER_HOST override.
       - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
     networks: [noite]
     labels:
