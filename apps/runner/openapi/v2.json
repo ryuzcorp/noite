@@ -1065,6 +1065,29 @@
         },
         "type": "object"
       },
+      "LookTokenMintView": {
+        "description": "A minted one-time look token as `/v2` serves it. `token` is the raw\nbearer: it appears here once and is never stored — the database holds\nonly its SHA-256 hash.",
+        "properties": {
+          "expiresAt": {
+            "description": "Expiry (ISO-8601 UTC, at most 60 s out).",
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Project id.",
+            "type": "string"
+          },
+          "token": {
+            "description": "The raw bearer (shown once). Present as `?noite_look=<token>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "token",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
       "MigrateBody": {
         "description": "`POST .../ci/migrate` body: one GHA workflow document.",
         "properties": {
@@ -1144,6 +1167,20 @@
           "scopes",
           "label"
         ],
+        "type": "object"
+      },
+      "MintLookTokenBody": {
+        "description": "`POST .../look-tokens` body: every field optional. `ttlSecs` defaults\nto 60 and is refused past it.",
+        "properties": {
+          "ttlSecs": {
+            "description": "Seconds until expiry (1..=60, default 60).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "MintedGrant": {
@@ -6685,6 +6722,50 @@
           }
         ],
         "summary": "Live log tail for one project (or one of its targets): the merged\ningested-OTel ring plus the fleet's in-memory tail, woken by the existing\n`log_notify` watch. Every wake resolves a fresh scope and re-checks\nliveness after the read, so a renamed slug or a deleted project never\nserves stale bytes; the grant verdict comes last, at the yield boundary.",
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/look-tokens": {
+      "post": {
+        "operationId": "mint_look_token_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MintLookTokenBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookTokenMintView"
+                }
+              }
+            },
+            "description": "Minted one-time look token (shown once)"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
         "tags": []
       }
     },
