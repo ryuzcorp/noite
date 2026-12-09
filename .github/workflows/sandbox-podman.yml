@@ -1,8 +1,9 @@
 # Sandbox conformance on rootful Podman (SPEC-V2 §14 slice 1): the same
 # `e2e/specs/sandbox.spec.ts` block the Docker lanes run, against the
-# Podman socket instead of dockerd. Kill/abort/DNS/egress cases skip on
-# Podman (// cello-podman-fixes) until Cello ships its fixes; everything
-# else must pass.
+# Podman socket instead of dockerd. Every case must pass on both legs:
+# ubuntu-24.04 ships Podman 4.9, ubuntu-latest Podman 5.7 (netavark
+# `isolate` semantics differ between them, so the ICC-free bridge create
+# and the fence's DNS admit lines are pinned per Cello 0.3.6 on each).
 #
 # Manual dispatch plus a nightly schedule (schedules only fire from the
 # default branch, so this activates on merge). Never on push: the Docker
@@ -19,11 +20,12 @@ permissions:
 
 jobs:
   conformance:
-    name: sandbox spec on rootful podman
-    runs-on: ubuntu-24.04
-    # Image build (~8 min cold) + stack boot + the server-side sandbox image
-    # build + the spec, with headroom for slow pulls.
-    timeout-minutes: 60
+    name: sandbox spec on rootful podman (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -111,7 +113,7 @@ jobs:
       # compose.yaml interpolates that into the runner container, where the
       # in-container socket path must stay /var/run/docker.sock (same rule
       # as install.sh's noite-podman context). E2E_ENGINE=podman is what
-      # /ready reports as sandbox.engineName, and what the spec skips on.
+      # /ready reports as sandbox.engineName, which the lane asserts.
       - name: point docker CLI at podman
         run: |
           if docker context inspect podman-ci >/dev/null 2>&1; then
@@ -133,7 +135,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: playwright-report-sandbox-podman
+          name: playwright-report-sandbox-podman-${{ matrix.os }}
           path: e2e/playwright-report/
           retention-days: 7
       - name: lane teardown

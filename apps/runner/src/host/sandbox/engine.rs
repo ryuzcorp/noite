@@ -433,6 +433,28 @@ async fn forward(
         }
         // Handled before the engine check; unreachable here.
         Route::ImageLoad | Route::Refused(_) => refuse("no such engine call"),
+        Route::Version => {
+            // Cello reads only `Components[].Name` here (engine detection):
+            // the answer is scrubbed to exactly that, so kernel, OS and
+            // host details never reach the fleet. A non-200 answer carries
+            // no components (Cello keeps its Docker default); an
+            // unreachable engine refuses, which Cello treats the same way.
+            let response = match engine_call(upstream, "GET", "/version", Bytes::new(), false).await
+            {
+                Ok(response) => response,
+                Err(e) => return refuse(&format!("engine unreachable: {e:#}")),
+            };
+            let status = response.status();
+            let Ok(body) = response.into_body().collect().await else {
+                return refuse("engine answer unreadable");
+            };
+            let scrubbed = if status.is_success() {
+                validate::scrub_version(&body.to_bytes())
+            } else {
+                Bytes::from_static(b"{\"Components\":[]}")
+            };
+            forward_bytes(status, scrubbed)
+        }
         Route::NetworkInspect { name } => {
             if !validate::valid_network_name(name) {
                 return refuse("unknown network");
@@ -633,8 +655,12 @@ async fn create(
     };
     // A name means an app container; the nameless create is the fence
     // installer, and only the installer's verbatim body passes there.
+    // Both validators need the real engine behind the proxy: the Podman
+    // installer shapes and the workload `cello-default` opt are admitted
+    // only when this node runs Podman (`NOITE_ENGINE`, fail-closed).
+    let podman = super::plane::engine_name() == "podman";
     let (checked, record) = match name {
-        Some(name) => match validate::validate_app_create(&body, &super::owner(fleet)) {
+        Some(name) => match validate::validate_app_create(&body, &super::owner(fleet), podman) {
             Ok(checked) => (checked, Some(name)),
             Err(reason) => return refuse(&reason),
         },
@@ -645,7 +671,7 @@ async fn create(
             let Some(image) = super::plane::own_image() else {
                 return refuse("fence image not known yet; retry");
             };
-            match validate::validate_fence_create(&body, &super::owner(fleet), &image) {
+            match validate::validate_fence_create(&body, &super::owner(fleet), &image, podman) {
                 Ok(checked) => (checked, None),
                 Err(reason) => return refuse(&reason),
             }

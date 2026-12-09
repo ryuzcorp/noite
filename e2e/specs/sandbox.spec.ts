@@ -20,11 +20,9 @@ const SANDBOX_SLUG = "e2e-sandbox";
 // abort settling fast, destroy, and the admission cap. Egress is opt-in
 // per sandbox (`enableInternet: true`): the opted-in fetch must answer
 // 200, and the same fetch without the opt-in must fail (offline by
-// default). Kill, abort and the opted-in fetch are engine-limited and
-// fail on Podman until Cello ships its fixes — those cases skip on
-// Podman (// cello-podman-fixes) while everything else must pass on both
-// engines. The offline-by-default case holds on every engine (a Podman
-// cell cannot resolve either way) and never skips.
+// default). Every case must pass on both engines (Docker and Podman): the
+// Podman fence, DNS and kill paths ride Cello 0.3.6's Podman handling
+// through the engine proxy's scrubbed `GET /version` answer.
 //
 // The fixture (`e2e/sandbox/`) builds with zero deps (plain `bun build.mjs`
 // writes Void's `dist/ssr/wrangler.json` shape) and talks to the managed
@@ -229,9 +227,9 @@ test("sandbox conformance: run/files/serve/pty/destroy/limits", async ({
   expect(limits.ok, `limits: ${limits.error}`).toBe(true);
 });
 
-// Kill and abort settle fast (SIGKILL through the exec kill path). Engine-
-// limited: Cello's environ-scan kill needs PID tracking on Podman.
-// cello-podman-fixes
+// Kill and abort settle fast (SIGKILL through the exec kill path). On Podman
+// the environ-scan kill needs Cello's `cello-default` profile, loaded by the
+// fence installer and selected through the proxy-admitted SecurityOpt.
 test("sandbox conformance: kill and abort settle under 10 s", async ({
   request,
 }) => {
@@ -241,12 +239,6 @@ test("sandbox conformance: kill and abort settle under 10 s", async ({
     await findAppId(request, SANDBOX_SLUG),
     "sandbox app vanished before the kill test (deleted mid-file)"
   ).not.toBeNull();
-
-  const plane = await waitForPlane(request);
-  test.skip(
-    plane.engineName === "podman",
-    "kill/abort hang on Podman until the Cello fixes land"
-  );
 
   const kill = await callOp(request, "kill");
   expect(kill.ok, `kill: ${kill.error}`).toBe(true);
@@ -259,19 +251,13 @@ test("sandbox conformance: kill and abort settle under 10 s", async ({
 
 // DNS resolution + one external HTTPS fetch from inside a sandbox whose
 // app opted in to egress: the runner attaches the opted-in cell to the
-// open bridge. Skips on Podman until the Cello fixes land.
-// cello-podman-fixes
+// open bridge. On Podman the lookup crosses the fence's bridge-DNS admit
+// lines (Cello 0.3.6's Podman inet shape, pinned in the proxy).
 test("sandbox conformance: DNS + external HTTPS fetch", async ({ request }) => {
   expect(
     await findAppId(request, SANDBOX_SLUG),
     "sandbox app vanished before the egress test (deleted mid-file)"
   ).not.toBeNull();
-
-  const plane = await waitForPlane(request);
-  test.skip(
-    plane.engineName === "podman",
-    "sandbox DNS/egress is dead on Podman until the Cello fixes land"
-  );
   const egress = await callOp(request, "egress");
 
   expect(egress.ok, `egress: ${egress.error}`).toBe(true);
@@ -284,8 +270,7 @@ test("sandbox conformance: DNS + external HTTPS fetch", async ({ request }) => {
 
 // Offline by default: the same fetch without the opt-in must fail.
 // This pins the Void opt-in contract (no `enableInternet` key means no
-// egress) and holds on every engine — a Podman cell cannot resolve
-// either way — so it never skips.
+// egress) and holds on every engine, so it never skips.
 test("sandbox conformance: no egress without opt-in", async ({ request }) => {
   expect(
     await findAppId(request, SANDBOX_SLUG),

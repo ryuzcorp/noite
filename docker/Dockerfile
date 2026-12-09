@@ -177,12 +177,14 @@ ARG CLOUDFLARED_SHA256_ARM64
 # runner seeds each app's JUP_HOME from it, so unpinned projects never touch
 # the registry for the manager itself (SPEC, Package managers); plain JS on
 # that Node.
-# nftables: the tenant egress policy (SPEC, Egress policy). git: the Git
-# smart-HTTP adapter and deploy worktrees. S3 goes through the runner's
-# native client (no awscli, no Python).
+# nftables: the tenant egress policy (SPEC, Egress policy). apparmor:
+# `apparmor_parser` for Cello's fence installer, which loads the
+# `cello-default` profile on Podman hosts with AppArmor enforced.
+# git: the Git smart-HTTP adapter and deploy worktrees. S3 goes through the
+# runner's native client (no awscli, no Python).
 COPY docker/install-sidecars.sh /tmp/install-sidecars.sh
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      tini ca-certificates curl git nftables iptables unzip xz-utils gnupg \
+      tini ca-certificates curl git nftables apparmor iptables unzip xz-utils gnupg \
   && install -m 0755 -d /etc/apt/keyrings \
   && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
   && chmod a+r /etc/apt/keyrings/docker.asc \
