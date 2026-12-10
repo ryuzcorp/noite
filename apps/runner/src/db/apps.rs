@@ -719,14 +719,40 @@ pub async fn create_app_with_pending(
     new: NewApp<'_>,
     pending: Option<&NewCreatePending<'_>>,
 ) -> sqlx::Result<App> {
+    create_app_with_pending_and_state(pool, cfg, new, pending, None).await
+}
+
+/// The desire a project created in `initial_state` must carry from its very
+/// first committed row. `held`, `suspended` and `expired` answer a state page
+/// and never run a fleet; `active` and `sleeping` keep the normal running
+/// desire (a sleeping project is woken through the edge).
+pub fn desired_for_initial_state(initial_state: Option<&str>) -> DesiredState {
+    match initial_state {
+        Some("held") | Some("suspended") | Some("expired") => DesiredState::Stopped,
+        _ => DesiredState::Running,
+    }
+}
+
+/// [`create_app_with_pending`] with the requested initial edge state written
+/// in the same transaction as the app row. No observer can see the project
+/// default-active before its policy lands, and a failure in any statement
+/// rolls the whole create back.
+pub async fn create_app_with_pending_and_state(
+    pool: &SqlitePool,
+    cfg: &crate::config::Config,
+    new: NewApp<'_>,
+    pending: Option<&NewCreatePending<'_>>,
+    initial_state: Option<&str>,
+) -> sqlx::Result<App> {
     let id = new_id();
     let ts = now_iso();
+    let desired = desired_for_initial_state(initial_state);
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"INSERT INTO app (
             id, slug, name, user_id, status, subdomain, git_prefix, fleet_bucket,
             listen_port, internal_port, desired_state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)"#,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(&id)
     .bind(new.slug)
@@ -738,10 +764,24 @@ pub async fn create_app_with_pending(
     .bind(cfg.fleets_uri(new.slug))
     .bind(new.listen)
     .bind(new.internal)
+    .bind(desired.as_str())
     .bind(&ts)
     .bind(&ts)
     .execute(&mut *tx)
     .await?;
+    // `active` is the absence of a row. Every other state commits beside the
+    // app row, so the default-active read can never win the race.
+    if let Some(state) = initial_state.filter(|state| *state != "active") {
+        sqlx::query(
+            "INSERT INTO project_state (app_id, state, updated_at, updated_by) \
+             VALUES (?, ?, ?, '')",
+        )
+        .bind(&id)
+        .bind(state)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+    }
     if let Some(pending) = pending {
         sqlx::query(
             "INSERT INTO project_create_pending \
