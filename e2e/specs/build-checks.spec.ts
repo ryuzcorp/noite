@@ -69,6 +69,7 @@ const commitDraft = async (
 
   expect(res.status(), await res.text()).toBe(201);
 
+  // SAFETY: the commits route answers the CommitCreated DTO (raw JSON).
   return (await res.json()) as DraftCommit;
 };
 
@@ -82,10 +83,12 @@ const startBuild = async (
     data: { idempotencyKey: key, ref },
     headers: auth(),
   });
+
   const text = await res.text();
 
   expect([200, 202], text).toContain(res.status());
 
+  // SAFETY: 200/202 bodies are the Build DTO (raw JSON), asserted above.
   return { build: JSON.parse(text) as Build, status: res.status() };
 };
 
@@ -108,13 +111,14 @@ const waitForBuild = async (
           return `http-${res.status()}`;
         }
 
+        // SAFETY: the status route answers the Build DTO (raw JSON).
         latest = (await res.json()) as Build;
 
         return latest.status;
       },
       { timeout: 8 * 60_000 }
     )
-    .toMatch(/^(success|failed|stale)$/u);
+    .toMatch(/^(?:success|failed|stale)$/u);
 
   if (!latest) {
     throw new Error("build never answered");
@@ -135,6 +139,7 @@ const buildLog = async (
 
   expect(res.ok(), await res.text()).toBe(true);
 
+  // SAFETY: the log route answers the BuildLog DTO (raw JSON).
   return (await res.json()) as BuildLog;
 };
 
@@ -143,6 +148,7 @@ test(
   { tag: "@isolation" },
   async ({ request }) => {
     const slug = "e2e-build-check";
+
     const { appId } = await createApp(request, {
       name: "Build Check",
       slug,
@@ -153,12 +159,15 @@ test(
       // main: the app has no deploy history, host or fleet at any point. The
       // check proves the same install → build → deploy-root path a deploy
       // would run.
-      const worker = "export default { async fetch() { return new Response('ok'); } };\n";
+      const worker =
+        "export default { async fetch() { return new Response('ok'); } };\n";
+
       const wrangler = JSON.stringify(
         { compatibility_date: "2026-01-01", main: "index.js", name: "bc" },
         null,
         2
       );
+
       const okDraft = await commitDraft(request, appId, "bc-ok", null, [
         { content: worker, path: "index.js" },
         {
@@ -171,12 +180,8 @@ test(
         },
         { content: wrangler, path: "wrangler.json" },
       ]);
-      const accepted = await startBuild(
-        request,
-        appId,
-        okDraft.ref,
-        "bc-ok-1"
-      );
+
+      const accepted = await startBuild(request, appId, okDraft.ref, "bc-ok-1");
 
       expect(accepted.status).toBe(202);
       expect(accepted.build.sha).toBe(okDraft.sha);
@@ -215,17 +220,15 @@ test(
         },
         { content: worker, path: "index.js" },
       ]);
+
       const failedAdmission = await startBuild(
         request,
         appId,
         badDraft.ref,
         "bc-bad-1"
       );
-      const bad = await waitForBuild(
-        request,
-        appId,
-        failedAdmission.build.id
-      );
+
+      const bad = await waitForBuild(request, appId, failedAdmission.build.id);
 
       expect(bad.status).toBe("failed");
       expect(bad.error ?? "").not.toBe("");
@@ -237,15 +240,18 @@ test(
       // Neither check deployed anything: the project never served, no
       // deployment exists, and the app is not running a fleet.
       const app = await runnerApi<RunnerApp>(request, `/v1/apps/${appId}`);
+
       const deploys = await runnerApi<unknown[]>(
         request,
         `/v1/apps/${appId}/deploys`
       );
-      const v2 = (await (
-        await request.get(`${apiBase}/v2/projects/${appId}`, {
-          headers: auth(),
-        })
-      ).json()) as V2Project;
+
+      const projectRes = await request.get(`${apiBase}/v2/projects/${appId}`, {
+        headers: auth(),
+      });
+
+      // SAFETY: the project read answers the Project DTO (raw JSON).
+      const v2 = (await projectRes.json()) as V2Project;
 
       expect(v2.servingSha ?? null).toBeNull();
       expect(app.status).not.toBe("running");
