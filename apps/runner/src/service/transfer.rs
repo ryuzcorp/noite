@@ -1167,6 +1167,24 @@ struct CopyContext<'a> {
     prefix: &'a str,
 }
 
+/// Content type recorded for a source object that has none. Cello's LTX
+/// store writes an object with only its `x-amz-meta-litestream-timestamp`,
+/// so a headerless object is a real source shape, not a corrupt one: it is
+/// copied and recorded as opaque bytes. Every object that does carry a
+/// content type keeps it exactly.
+const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// Give a header set the export's content type when the source carries none,
+/// keeping every other header untouched and the list sorted by name (the
+/// `Fetched.headers` shape the manifest and read-back comparison use).
+fn with_default_content_type(mut headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    if !headers.iter().any(|(name, _)| name == "content-type") {
+        headers.push(("content-type".to_string(), DEFAULT_CONTENT_TYPE.to_string()));
+        headers.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    headers
+}
+
 async fn copy_object(
     ctx: &CopyContext<'_>,
     source_key: &str,
@@ -1174,20 +1192,12 @@ async fn copy_object(
 ) -> Result<ObjectEntry, Failure> {
     let dest_key = destination_key(ctx.prefix, source_key);
     let spool = transfer::spool_path(ctx.spool_dir, "object");
-    let fetched = transfer::fetch_to_file(ctx.source, ctx.source_keys, source_key, &spool).await?;
-    if !fetched
-        .headers
-        .iter()
-        .any(|(name, _)| name == "content-type")
-    {
-        let _ = tokio::fs::remove_file(&spool).await;
-        return Err(Failure::Transfer(
-            transfer::TransferError::MetadataInvalid {
-                key: source_key.to_string(),
-                detail: "source object has no content-type".into(),
-            },
-        ));
-    }
+    let mut fetched =
+        transfer::fetch_to_file(ctx.source, ctx.source_keys, source_key, &spool).await?;
+    // The PUT, the destination read-back and the manifest entry all use this
+    // one header set, so a defaulted content type is verified exactly like a
+    // source one.
+    fetched.headers = with_default_content_type(fetched.headers);
     transfer::put_file(
         ctx.dest,
         ctx.dest_keys,
@@ -1828,6 +1838,40 @@ mod tests {
         assert!(normalize_prefix(Some("a/./b")).is_err());
         assert_eq!(destination_key("x", "fleets/a"), "x/fleets/a");
         assert_eq!(destination_key("", "fleets/a"), "fleets/a");
+    }
+
+    #[test]
+    fn only_a_missing_content_type_gets_the_octet_stream_default() {
+        let pairs = |headers: &[(&str, &str)]| -> Vec<(String, String)> {
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        // The real headerless LTX shape gets the default and keeps its
+        // metadata; the list stays sorted by name like `Fetched.headers`.
+        assert_eq!(
+            with_default_content_type(pairs(&[("x-amz-meta-litestream-timestamp", "t1")])),
+            pairs(&[
+                ("content-type", "application/octet-stream"),
+                ("x-amz-meta-litestream-timestamp", "t1"),
+            ])
+        );
+        // An object that carries a content type keeps it exactly.
+        assert_eq!(
+            with_default_content_type(pairs(&[
+                ("x-amz-meta-cello-owner", "node"),
+                ("content-type", "image/png"),
+            ])),
+            pairs(&[
+                ("x-amz-meta-cello-owner", "node"),
+                ("content-type", "image/png"),
+            ])
+        );
+        assert_eq!(
+            with_default_content_type(Vec::new()),
+            vec![("content-type".to_string(), DEFAULT_CONTENT_TYPE.to_string())]
+        );
     }
 
     fn configured(endpoint: &str) -> TransferDestination {

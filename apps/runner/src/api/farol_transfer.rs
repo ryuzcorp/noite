@@ -1256,6 +1256,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn headerless_ltx_object_exports_with_a_default_content_type() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-ltx").await;
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"source-node","epoch":7}"#,
+            Some("application/json"),
+            &[],
+        );
+        // The real Cello LTX shape: the replica store writes only the
+        // Litestream timestamp as object metadata, so the source object has
+        // no content-type at all.
+        let source_key = "fleets/shop/cells/do:Room/ltx/e7/00000001-00000001.ltx";
+        let dest_key = format!("exports/shop/{source_key}");
+        seed_s3_object_with_headers(
+            &h.s3_objects,
+            source_key,
+            "ltx-bytes",
+            &[("x-amz-meta-litestream-timestamp", "2026-12-10T00:00:00Z")],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, receipt) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-ltx", "fence-ltx"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+
+        let expected: std::collections::BTreeMap<String, String> = [
+            (
+                "content-type".to_string(),
+                "application/octet-stream".to_string(),
+            ),
+            (
+                "x-amz-meta-litestream-timestamp".to_string(),
+                "2026-12-10T00:00:00Z".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // The destination holds the default content type next to the source
+        // metadata, and the bytes are the source bytes.
+        assert_eq!(
+            s3_object_headers(&dest_objects, &dest_key),
+            Some(expected.clone()),
+            "{dest_key}"
+        );
+        let map = dest_objects.lock().unwrap().clone();
+        assert_eq!(map.get(&dest_key).map(String::as_str), Some("ltx-bytes"));
+
+        // The manifest records the same header set the destination holds, so
+        // an importer verifies that exact set back.
+        let manifest: Value =
+            serde_json::from_str(map.get("exports/shop/manifest.json").unwrap()).unwrap();
+        let entry = manifest["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["key"].as_str() == Some(dest_key.as_str()))
+            .unwrap_or_else(|| panic!("missing manifest entry for {dest_key}"));
+        assert_eq!(entry["headers"], serde_json::to_value(&expected).unwrap());
+        assert_eq!(entry["size"].as_u64().unwrap(), 9);
+        assert_eq!(
+            entry["sha256"].as_str().unwrap(),
+            crate::host::transfer::sha256_hex(b"ltx-bytes")
+        );
+    }
+
+    #[tokio::test]
     async fn d1_export_refuses_an_invalid_database_id_without_writing() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;

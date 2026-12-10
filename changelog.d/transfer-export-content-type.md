@@ -1,0 +1,3 @@
+### Fixed
+
+- **Export copies source objects that carry no content-type.** Cello's LTX replica store writes a data object with only `x-amz-meta-litestream-timestamp`, so a real project export previously failed with `409 transfer_metadata_mismatch` ("source object has no content-type"). Such an object is now copied and recorded as `application/octet-stream` in both the manifest and the destination PUT, and the read-back check proves that exact header set. An object that does carry a content type keeps it unchanged; headers that still cannot be represented as signed request headers continue to abort the export.
