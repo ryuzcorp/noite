@@ -709,6 +709,66 @@ async fn shadowed_flat_host_resolves_nowhere_and_bounces_nowhere() {
     harness.finish().await;
 }
 
+/// A flat preview host belongs to exactly one project: a gate cookie or a
+/// bearer grant minted for another project's environment challenges there.
+/// The host resolves to its own environment, so no credential can cross.
+#[tokio::test]
+async fn flat_preview_host_rejects_another_projects_credentials() {
+    let harness = Harness::new().await;
+    let alpha = harness.seed_app("alpha").await;
+    let beta = harness.seed_app("beta").await;
+    let alpha_env = seed_environment(&harness, &alpha, "feat").await;
+    let beta_env = seed_environment(&harness, &beta, "feat").await;
+    let state = &harness.state;
+    let bases = state.config.tenant_bases();
+    let base = bases.first().cloned().expect("tenant base");
+    let alpha_host = flat_preview_hostname(&alpha.slug, &alpha.id, "refs/heads/feat", &base);
+    let beta_host = flat_preview_hostname(&beta.slug, &beta.id, "refs/heads/feat", &base);
+    assert_ne!(alpha_host, beta_host);
+
+    // Each flat host resolves to its own environment, never the other's.
+    let alpha_route = resolve_environment_route(&state.pool, &bases, &alpha_host)
+        .await
+        .expect("alpha flat route");
+    assert_eq!(alpha_route.id, alpha_env.id);
+    let beta_route = resolve_environment_route(&state.pool, &bases, &beta_host)
+        .await
+        .expect("beta flat route");
+    assert_eq!(beta_route.id, beta_env.id);
+
+    // A gate cookie bound to beta's environment challenges on alpha's flat
+    // host and still admits on beta's own.
+    let cookie = env_gate::mint_cookie(&state.config, &beta_env.id);
+    assert_eq!(
+        gated_with_cookie(state, &alpha_host, &cookie).await,
+        StatusCode::FOUND
+    );
+    assert_eq!(
+        gated_with_cookie(state, &beta_host, &cookie).await,
+        StatusCode::OK
+    );
+
+    // A `project:preview` bearer for beta never admits alpha's flat host.
+    let principal = seed_preview_principal(&harness, "beta-agent").await;
+    let (_, bearer) = mint_preview_bearer_for(
+        &harness,
+        &principal,
+        &beta.id,
+        None,
+        vec![Scope::ProjectPreview],
+    )
+    .await;
+    assert_eq!(
+        gated_with_bearer(state, &bearer, &alpha_host).await,
+        StatusCode::FOUND
+    );
+    assert_eq!(
+        gated_with_bearer(state, &bearer, &beta_host).await,
+        StatusCode::OK
+    );
+    harness.finish().await;
+}
+
 /// Mint a live bearer grant for tests: returns (grant id, bearer).
 async fn mint_preview_bearer_for(
     harness: &Harness,
