@@ -237,21 +237,27 @@ async fn delete_inner(
     require(role, "admin")?;
     let app = app_or_404(state, id).await?;
     let env = env_or_404(state, &app.id, env_id).await?;
+    // Every runner metadata writer is fenced. Refusing here keeps the wipe
+    // (fleet stop, prefix clear) from starting under a live hold; the row
+    // delete at the end of the teardown repeats the check inside its own
+    // transaction, so a fence that starts mid-wipe still cannot be reverted
+    // by this deletion.
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     // Same id-keyed wipe as the ref-driven path: it re-reads the row under the
     // app's push guard (so a queued ref teardown and this delete cannot wipe
     // the environment twice, and a recycle of the slug is never touched) and
     // is a no-op if that task already removed the row.
-    env_teardown::teardown_env_by_id(state, &env.app_id, &env.id)
-        .await
-        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
-    // Sealed override values go with the environment (stack spec §4.8):
-    // the rows are keyed by environment id with no FK cascade, and a
-    // re-created name must never resurrect a dead secret.
-    if let Err(e) =
-        db::delete_sealed_for_owner(&state.pool, db::SecretOwner::Environment, &env.id).await
-    {
-        tracing::warn!(env_id = %env.id, error = %e, "environment deleted but its sealed env rows remain");
+    match env_teardown::teardown_env_by_id(state, &env.app_id, &env.id).await {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(match e.downcast::<db::fence::WriteRefusal>() {
+                Ok(refusal) => super::fence::write_refusal(refusal),
+                Err(e) => ApiError::internal(format!("{e:#}")),
+            })
+        }
     }
+    // Sealed override values and the row were removed by the teardown's
+    // fenced delete (one transaction, so the pair cannot split).
     if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
         tracing::warn!(error = %format!("{e:#}"), "caddy rewrite after environment delete");
     }
@@ -403,14 +409,11 @@ pub async fn vars_set(
     }
     let app = app_or_404(state, id).await?;
     env_or_404(state, &app.id, env_id).await?;
+    // The db writer takes the owning project's fence barrier and clears the
+    // sealed twin in the same transaction.
     db::set_env_override(&state.pool, env_id, &name, value)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    // Plaintext and sealed are exclusive: a plaintext write clears the
-    // sealed twin so it can never resurface under a re-set name.
-    db::delete_sealed_env(&state.pool, db::SecretOwner::Environment, env_id, &name)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(super::fence::write_refusal)?;
     Ok(name)
 }
 
@@ -427,11 +430,8 @@ pub async fn vars_delete(
     }
     let app = app_or_404(state, id).await?;
     env_or_404(state, &app.id, env_id).await?;
+    // One guarded transaction clears both rows, like every other env writer.
     db::delete_env_override(&state.pool, env_id, name)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    // Delete clears both rows, like every other env writer.
-    db::delete_sealed_env(&state.pool, db::SecretOwner::Environment, env_id, name)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(super::fence::write_refusal)
 }

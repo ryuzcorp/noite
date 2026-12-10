@@ -6,8 +6,9 @@
 //! (`NOITE_TRANSFER_DEST_*`). Both sides sign with the same native client
 //! (`rusty-s3` + one pooled `reqwest`), so an object is streamed from source
 //! to a local spool, hashed, uploaded with its real metadata headers, and
-//! read back from the destination to prove size, SHA-256, content type and
-//! `x-amz-meta-*` survived.
+//! read back from the destination to prove size, SHA-256 and every preserved
+//! header (`content-type`, the standard content headers, every `x-amz-meta-*`)
+//! survived.
 //!
 //! Never a bare `aws s3 cp`: the metadata headers are part of the request's
 //! signed headers and are verified after the write. A mismatch is a typed
@@ -490,7 +491,8 @@ pub async fn put_file(
     Ok(())
 }
 
-fn header_map(headers: &[(String, String)]) -> std::collections::BTreeMap<String, String> {
+/// The lowercase name/value map the manifest records and `verify` compares.
+pub fn header_map(headers: &[(String, String)]) -> std::collections::BTreeMap<String, String> {
     headers
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
@@ -498,8 +500,9 @@ fn header_map(headers: &[(String, String)]) -> std::collections::BTreeMap<String
 }
 
 /// Read the destination object back and prove it is byte-identical (size +
-/// SHA-256) and that its content type and `x-amz-meta-*` survived. Fails
-/// closed on every difference.
+/// SHA-256) and that every preserved header (`content-type`, the standard
+/// content headers and `x-amz-meta-*`) survived. Fails closed on every
+/// difference.
 pub async fn verify(
     store: &Store,
     keys: &Keys,

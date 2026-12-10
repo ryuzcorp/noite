@@ -348,13 +348,18 @@ pub async fn list_project_edges(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectEd
     .await
 }
 
-/// One project's edge policy; defaults when it never set any.
-pub async fn get_project_edge(pool: &SqlitePool, app_id: &str) -> sqlx::Result<ProjectEdge> {
+/// One project's edge policy; defaults when it never set any. Generic over the
+/// executor so a policy writer can read the current row inside its own write
+/// transaction and merge onto it instead of onto a pre-lock snapshot.
+pub async fn get_project_edge<'e, E>(db: E, app_id: &str) -> sqlx::Result<ProjectEdge>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let row = sqlx::query_as::<_, ProjectEdge>(
         "SELECT app_id, index_policy, monthly_cap, month_used, month_window, updated_at FROM project_edge WHERE app_id = ?",
     )
     .bind(app_id)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     Ok(row.unwrap_or_else(|| ProjectEdge {
         app_id: app_id.to_string(),
@@ -395,6 +400,34 @@ where
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Advance only the derived monthly counter of one project's edge policy, and
+/// only within the stored window: `MAX` keeps a retried or out-of-order pull
+/// from moving the baseline backwards, and the statement never touches
+/// `index_policy`/`monthly_cap`, so it cannot revert a policy change a
+/// concurrent limits writer committed. Runs on the writer's executor (inside
+/// the fence transaction).
+pub async fn advance_month_used<'e, E>(
+    db: E,
+    app_id: &str,
+    window: &str,
+    month_used: i64,
+) -> sqlx::Result<u64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query(
+        "UPDATE project_edge SET month_used = MAX(month_used, ?), updated_at = ? \
+         WHERE app_id = ? AND month_window = ?",
+    )
+    .bind(month_used)
+    .bind(now_iso())
+    .bind(app_id)
+    .bind(window)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected())
 }
 
 /// Persist the edge's exact per-minute counts for the usage feed (stack

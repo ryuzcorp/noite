@@ -24,7 +24,7 @@
 //! overwrites the row with a fresh fence id and key, so an old fence id can
 //! never unlock the new hold.
 
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool};
 
 use crate::models::now_iso;
 
@@ -115,6 +115,94 @@ pub async fn get(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Option<FenceRo
 /// path makes; a `resumed` row is released.
 pub async fn active(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Option<FenceRow>> {
     Ok(get(pool, app_id).await?.filter(FenceRow::blocks_writers))
+}
+
+/// A settings write refused because the project is fenced for migration.
+/// `Sql` keeps a real database failure distinct from the refusal, so callers
+/// never turn a broken read into an admission.
+#[derive(Debug)]
+pub enum WriteRefusal {
+    Fenced(Box<FenceRow>),
+    Sql(sqlx::Error),
+}
+
+impl WriteRefusal {
+    /// The live row that refused the write, if this was a fence refusal.
+    /// Test-only convenience: production callers map the refusal through
+    /// `service::fence::write_refusal`.
+    #[cfg(test)]
+    pub fn fenced(&self) -> Option<&FenceRow> {
+        match self {
+            WriteRefusal::Fenced(row) => Some(row.as_ref()),
+            WriteRefusal::Sql(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for WriteRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteRefusal::Fenced(row) => write!(
+                f,
+                "project is quiesced for migration (fence {} is {}); resume it before writing",
+                row.fence_id, row.state
+            ),
+            WriteRefusal::Sql(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for WriteRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WriteRefusal::Fenced(_) => None,
+            WriteRefusal::Sql(e) => Some(e),
+        }
+    }
+}
+
+impl From<sqlx::Error> for WriteRefusal {
+    fn from(error: sqlx::Error) -> Self {
+        WriteRefusal::Sql(error)
+    }
+}
+
+/// Start one write transaction for a mutation the transfer export reads
+/// (env values, sealed secrets, limit policy).
+///
+/// The transaction takes SQLite's write lock (`BEGIN IMMEDIATE`) *before*
+/// reading the fence row, and the mutation commits inside it. That ordering is
+/// the guarantee the route-level `require_writable` check cannot give: a write
+/// either holds the lock first — so `mark_quiesced`, which needs the same
+/// lock, serializes behind its commit and the value is part of the certified
+/// snapshot — or it reads the committed live row and refuses without writing
+/// anything. Check-then-write in two statements has neither property.
+pub async fn begin_write(
+    pool: &SqlitePool,
+    app_id: &str,
+) -> Result<sqlx::Transaction<'static, Sqlite>, WriteRefusal> {
+    let mut tx = crate::authority::begin_immediate(pool)
+        .await
+        .map_err(WriteRefusal::Sql)?;
+    ensure_unfenced(&mut *tx, app_id).await?;
+    Ok(tx)
+}
+
+/// The fence read inside an already-open `BEGIN IMMEDIATE` transaction. The
+/// caller owns the lock ordering; this only reads.
+async fn ensure_unfenced<'e, E>(db: E, app_id: &str) -> Result<(), WriteRefusal>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let row = sqlx::query_as::<_, FenceRow>(SELECT_BY_APP)
+        .bind(app_id)
+        .fetch_optional(db)
+        .await
+        .map_err(WriteRefusal::Sql)?;
+    match row {
+        Some(row) if row.blocks_writers() => Err(WriteRefusal::Fenced(Box::new(row))),
+        _ => Ok(()),
+    }
 }
 
 /// Every project currently fenced, for readers that build a whole-table view
@@ -525,5 +613,101 @@ mod tests {
             .is_none());
         let row = get(&pool, &app.id).await.unwrap().expect("row");
         assert_eq!(row.fence_state(), Some(FenceState::Quiescing));
+    }
+
+    /// A guarded write holds SQLite's write lock from the fence read to its
+    /// commit. While it is open the fence cannot even insert its row, so
+    /// certification cannot pass an admitted write; once the write commits,
+    /// the fence certifies a snapshot that contains it. No sleeps: the
+    /// second pool's zero busy timeout makes the lock conflict immediate.
+    #[tokio::test]
+    async fn guarded_write_serializes_before_certification() {
+        let pool = {
+            let guard = crate::testutil::TempDir::new("noite-fence-guard");
+            let url = format!("sqlite:{}/noite.sqlite?mode=rwc", guard.path().display());
+            (crate::db::connect(&url).await.expect("connect"), url, guard)
+        };
+        let (pool, url, _guard) = pool;
+        let app = seed(&pool, "move").await;
+
+        let mut writer = match begin_write(&pool, &app.id).await {
+            Ok(tx) => tx,
+            Err(e) => panic!("unfenced write must be admitted: {e}"),
+        };
+        sqlx::query(
+            "INSERT INTO app_env (app_id, name, value, updated_at, source) \
+             VALUES (?, 'K', 'V', 't', '')",
+        )
+        .bind(&app.id)
+        .execute(&mut *writer)
+        .await
+        .expect("stage write");
+
+        let impatient = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn: &mut sqlx::SqliteConnection, _| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA busy_timeout = 0")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok::<_, sqlx::Error>(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect impatient");
+        let blocked = match begin(&impatient, &app.id, "f1", "k1", "svc").await {
+            Err(e) => e,
+            Ok(_) => panic!("fence must not begin over an open writer"),
+        };
+        let message = format!("{blocked}");
+        assert!(
+            message.contains("locked") || message.contains("busy"),
+            "expected a lock conflict, got {message}"
+        );
+
+        writer.commit().await.expect("commit admitted write");
+        assert!(matches!(
+            begin(&pool, &app.id, "f1", "k1", "svc")
+                .await
+                .expect("fence begins after the write"),
+            BeginFence::Started(_)
+        ));
+        // `quiescing` already refuses: the hold begins before certification.
+        let early = match begin_write(&pool, &app.id).await {
+            Err(e) => e,
+            Ok(_) => panic!("quiescing write must be refused"),
+        };
+        assert_eq!(
+            early.fenced().map(|row| row.state.as_str()),
+            Some("quiescing")
+        );
+        assert!(mark_quiesced(&pool, &app.id, "f1", "stopped")
+            .await
+            .unwrap()
+            .is_some());
+        let (value,): (String,) =
+            sqlx::query_as("SELECT value FROM app_env WHERE app_id = ? AND name = 'K'")
+                .bind(&app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("certified snapshot holds the admitted write");
+        assert_eq!(value, "V");
+
+        // After certification the same guarded write refuses without writing.
+        let refused = match begin_write(&pool, &app.id).await {
+            Err(e) => e,
+            Ok(_) => panic!("fenced write must be refused"),
+        };
+        let row = refused.fenced().expect("fence refusal");
+        assert_eq!(row.fence_id, "f1");
+        assert_eq!(row.state, "quiesced");
+
+        // A real database failure is never folded into the fence refusal.
+        pool.close().await;
+        assert!(matches!(
+            begin_write(&pool, &app.id).await,
+            Err(WriteRefusal::Sql(_))
+        ));
     }
 }

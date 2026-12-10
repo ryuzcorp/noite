@@ -113,14 +113,20 @@ is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
    **Non-empty destination / rollback:** quiesce the source with a stable key;
    record `fenceId`, `priorState`, `priorDesired`. Never copy on `202` or on
    `409 fence_incomplete`.
-2. **Copy without lossy helpers:** preserve `Content-Type` and every
-   `x-amz-meta-*` header. The rename helper (`host::s3::s3_copy_key`) is a
-   download/re-upload that drops both and must not be used for a migration
-   copy. Copy the fleet prefix (D1 bytes ride in `cells/d1:*`), R2 objects and
-   a git bundle; verify object counts and SHA-256. `cello d1 export` needs a
-   reachable fleet, so no dump is taken from the fenced source: restore the
-   detached copy and run `cello d1 export` plus `PRAGMA integrity_check` on
-   that copy — never trust a single database file, and never wake the source.
+2. **Copy without lossy helpers:** preserve `Content-Type`,
+   `Content-Encoding`, `Content-Language`, `Content-Disposition`,
+   `Cache-Control` and every `x-amz-meta-*` header. The rename helper
+   (`host::s3::s3_copy_key`) is a download/re-upload that drops them and must
+   not be used for a migration copy. Copy the fleet prefix, the KV
+   large-value namespaces `kv/blobs/` and `kv/blobs-v2/` (Cello keeps those
+   value bodies outside `cells/`), R2 objects and a git bundle. Each D1
+   database's bytes ride in its `cells/__D1Database:<hex>` cell, keyed by
+   Cello's `d1_cell_scope` of the canonical identity — `database_id` when
+   set, otherwise `database_name`. Verify object counts and SHA-256.
+   `cello d1 export` needs a reachable fleet, so no dump is taken from the
+   fenced source: restore the detached copy and run `cello d1 export` plus
+   `PRAGMA integrity_check` on that copy — never trust a single database file,
+   and never wake the source.
 3. **Cello ownership records:** write `cells/<cell>/own.json` as a blank owner
    record `{node:"",epoch:E}` at the **source epoch E**; preserve epochs so the
    destination's first writer takes `E+1`. A missing `own.json` beside existing
@@ -141,7 +147,11 @@ is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
 
 The operator copy path now exists: `POST /v2/projects/{id}/transfer/export`
 requires the exact certified `fenceId`, preserves metadata, writes blank
-`own.json` records at the source epoch, copies no wake data, and records D1
-database identities with verification required at import. The import lock,
+`own.json` records at the source epoch, copies the two portable KV blob
+namespaces, copies no wake data, and records each deployed D1 declaration's
+binding, display name, canonical identity and `__D1Database` cell with
+verification required at import. It is a fence-bound
+copy, not an atomic snapshot: a write admitted before the fence can land while
+the copy runs, so re-verify the destination before cutover. The import lock,
 proven-empty check, pinned snapshot, and cutover transaction are the next
 slice. See [Transfer export](../self-hosting/transfer-export.mdx).

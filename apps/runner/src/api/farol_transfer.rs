@@ -77,7 +77,9 @@ async fn export_handler(
 mod tests {
     use crate::api::tests::Harness;
     use crate::config::TransferDestination;
-    use crate::testutil::{s3_object_meta, seed_s3_object};
+    use crate::testutil::{
+        s3_object_headers, s3_object_meta, seed_s3_object, seed_s3_object_with_headers,
+    };
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use serde_json::{json, Value};
@@ -230,7 +232,6 @@ mod tests {
     async fn export_preserves_metadata_blanks_owner_and_records_hashes() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
-        certified_fence(&h, &app, "fence-meta").await;
         sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
             .bind(
                 json!({"d1_databases": [{"binding": "DB", "database_name": "shop-db"}]})
@@ -261,6 +262,10 @@ mod tests {
         )
         .await
         .unwrap();
+        // The env/secret/provisioned rows are the certified snapshot the
+        // export must carry, so they are written before the fence (the
+        // admitted writers refuse under a live hold).
+        certified_fence(&h, &app, "fence-meta").await;
 
         seed_s3_object(
             &h.s3_objects,
@@ -319,7 +324,14 @@ mod tests {
         assert_eq!(receipt["fenceId"], "fence-meta");
         assert_eq!(
             receipt["d1"],
-            json!([{"database": "shop-db", "verification": "required_at_import"}])
+            json!([{
+                "binding": "DB",
+                "database": "shop-db",
+                "identity": "shop-db",
+                "cell": "__D1Database:546ab179d0766231cddbdca6df511fc22f607070999fc659b5dec6f228c69fcf",
+                "keyPrefix": "exports/shop/fleets/shop/cells/__D1Database:546ab179d0766231cddbdca6df511fc22f607070999fc659b5dec6f228c69fcf",
+                "verification": "required_at_import"
+            }])
         );
         assert_eq!(receipt["secrets"]["exported"], false);
         assert_eq!(receipt["secrets"]["resetRequired"], true);
@@ -413,8 +425,20 @@ mod tests {
         assert_eq!(manifest["fenceId"], "fence-meta");
         assert_eq!(
             manifest["d1"],
-            json!([{"database": "shop-db", "verification": "required_at_import"}])
+            json!([{
+                "binding": "DB",
+                "database": "shop-db",
+                "identity": "shop-db",
+                "cell": "__D1Database:546ab179d0766231cddbdca6df511fc22f607070999fc659b5dec6f228c69fcf",
+                "keyPrefix": "exports/shop/fleets/shop/cells/__D1Database:546ab179d0766231cddbdca6df511fc22f607070999fc659b5dec6f228c69fcf",
+                "verification": "required_at_import"
+            }])
         );
+        assert_eq!(manifest["snapshot"]["atomic"], false);
+        assert!(manifest["snapshot"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not an atomic snapshot"));
         assert_eq!(manifest["destination"]["prefix"], "exports/shop");
         let cells = manifest["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 2);
@@ -428,6 +452,14 @@ mod tests {
             assert_eq!(
                 object["sha256"].as_str().unwrap(),
                 crate::host::transfer::sha256_hex(body.as_bytes()),
+                "{key}"
+            );
+            // The manifest binds every header the destination actually
+            // holds, not only the content type and user metadata.
+            assert_eq!(
+                object["headers"],
+                serde_json::to_value(s3_object_headers(&dest_objects, key).unwrap_or_default())
+                    .unwrap(),
                 "{key}"
             );
         }
@@ -794,32 +826,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d1_export_uses_portable_cell_bytes_with_no_running_source() {
+    async fn d1_export_maps_binding_display_name_and_identity_to_canonical_cell() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
         certified_fence(&h, &app, "fence-d1").await;
+        // Two declarations: one alias whose identity is its display name,
+        // one with a Cloudflare id that the cell must derive from instead.
         sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
             .bind(
-                json!({"d1_databases": [{"binding": "DB", "database_name": "orders"}]}).to_string(),
+                json!({"d1_databases": [
+                    {"binding": "ORDERS", "database_name": "orders"},
+                    {
+                        "binding": "CATALOG",
+                        "database_name": "catalog",
+                        "database_id": "8f1c2d4a-9b3e-4f5a-9c7d-1e2f3a4b5c6d"
+                    }
+                ]})
+                .to_string(),
             )
             .bind(&app.id)
             .execute(&h.state.pool)
             .await
             .unwrap();
-        seed_s3_object(
-            &h.s3_objects,
-            "fleets/shop/cells/d1:7f/own.json",
-            r#"{"node":"fenced-node","epoch":4}"#,
-            Some("application/json"),
-            &[],
-        );
-        seed_s3_object(
-            &h.s3_objects,
-            "fleets/shop/cells/d1:7f/ltx/e4/00000001-00000001.ltx",
-            "d1-cell-bytes",
-            Some("application/octet-stream"),
-            &[("x-amz-meta-cello-owner", "fenced-node")],
-        );
+        for (cell, epoch, bytes) in [
+            (
+                "__D1Database:90ab46bbcb2db415216c967331ab44bcdd0dfe8677acbc3f41578110dce4f484",
+                4_u64,
+                "orders-cell-bytes",
+            ),
+            (
+                "__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5",
+                9_u64,
+                "catalog-cell-bytes",
+            ),
+        ] {
+            seed_s3_object(
+                &h.s3_objects,
+                &format!("fleets/shop/cells/{cell}/own.json"),
+                &format!(r#"{{"node":"fenced-node","epoch":{epoch}}}"#),
+                Some("application/json"),
+                &[],
+            );
+            seed_s3_object(
+                &h.s3_objects,
+                &format!("fleets/shop/cells/{cell}/ltx/e{epoch}/00000001-00000001.ltx"),
+                bytes,
+                Some("application/octet-stream"),
+                &[("x-amz-meta-cello-owner", "fenced-node")],
+            );
+        }
         let token = grant(&h, &["instance:state"], "instance", None).await;
         let (status, receipt) = call(
             &h,
@@ -829,22 +884,185 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
-        assert_eq!(
-            receipt["d1"],
-            json!([{"database": "orders", "verification": "required_at_import"}])
-        );
+        let expected = json!([
+            {
+                "binding": "CATALOG",
+                "database": "catalog",
+                "identity": "8f1c2d4a-9b3e-4f5a-9c7d-1e2f3a4b5c6d",
+                "cell": "__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5",
+                "keyPrefix": "exports/shop/fleets/shop/cells/__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5",
+                "verification": "required_at_import"
+            },
+            {
+                "binding": "ORDERS",
+                "database": "orders",
+                "identity": "orders",
+                "cell": "__D1Database:90ab46bbcb2db415216c967331ab44bcdd0dfe8677acbc3f41578110dce4f484",
+                "keyPrefix": "exports/shop/fleets/shop/cells/__D1Database:90ab46bbcb2db415216c967331ab44bcdd0dfe8677acbc3f41578110dce4f484",
+                "verification": "required_at_import"
+            }
+        ]);
+        assert_eq!(receipt["d1"], expected);
+
         let map = dest_objects.lock().unwrap().clone();
         let keys: Vec<&String> = map.keys().filter(|key| !key.starts_with('\u{0}')).collect();
-        assert!(keys.contains(
-            &&"exports/shop/fleets/shop/cells/d1:7f/ltx/e4/00000001-00000001.ltx".to_string()
-        ));
+        // Each declaration maps to the exact exported object keys; neither
+        // the binding nor the display name addresses a different cell.
+        for key in [
+            "exports/shop/fleets/shop/cells/__D1Database:90ab46bbcb2db415216c967331ab44bcdd0dfe8677acbc3f41578110dce4f484/ltx/e4/00000001-00000001.ltx",
+            "exports/shop/fleets/shop/cells/__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5/ltx/e9/00000001-00000001.ltx",
+        ] {
+            assert!(keys.contains(&&key.to_string()), "{keys:?}");
+        }
         assert!(keys.iter().all(|key| !key.ends_with(".sql")), "{keys:?}");
+        let manifest: Value =
+            serde_json::from_str(map.get("exports/shop/manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["d1"], expected);
+        assert_eq!(manifest["snapshot"]["atomic"], false);
         let owner: Value = serde_json::from_str(
-            map.get("exports/shop/fleets/shop/cells/d1:7f/own.json")
+            map.get("exports/shop/fleets/shop/cells/__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5/own.json")
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(owner, json!({"node": "", "epoch": 4}));
+        assert_eq!(owner, json!({"node": "", "epoch": 9}));
+    }
+
+    #[tokio::test]
+    async fn kv_blob_namespaces_export_with_exact_headers() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-kv").await;
+        // One representative body in each portable Cello 0.3.9 BlobRef
+        // namespace: legacy `kv/blobs/<cell>/<digest>` and epoch-scoped
+        // `kv/blobs-v2/<cell>/e<epoch>/<digest>`. The cell is the KV
+        // namespace identity plus its shard, which is where `cell_name`
+        // puts the slash.
+        let legacy_digest = "a".repeat(64);
+        let v2_digest = "b".repeat(64);
+        let legacy_key = format!("fleets/shop/kv/blobs/ns-a1b2/0/{legacy_digest}");
+        let v2_key = format!("fleets/shop/kv/blobs-v2/ns-a1b2/0/e7/{v2_digest}");
+        let legacy_headers = [
+            ("content-type", "application/octet-stream"),
+            ("content-encoding", "gzip"),
+            ("cache-control", "public, max-age=60"),
+            ("content-language", "en-GB"),
+            ("content-disposition", "inline; filename=\"legacy.bin\""),
+            ("x-amz-meta-cello-kind", "kv-blob-legacy"),
+        ];
+        let v2_headers = [
+            ("content-type", "application/octet-stream"),
+            ("content-encoding", "br"),
+            ("cache-control", "private, no-store"),
+            ("content-language", "de"),
+            ("content-disposition", "attachment; filename=\"v2.bin\""),
+            ("x-amz-meta-cello-kind", "kv-blob-v2"),
+        ];
+        seed_s3_object_with_headers(
+            &h.s3_objects,
+            &legacy_key,
+            "legacy-blob-bytes",
+            &legacy_headers,
+        );
+        seed_s3_object_with_headers(&h.s3_objects, &v2_key, "v2-blob-bytes", &v2_headers);
+        // Nothing else under kv/ is portable project state.
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/kv/notes/readme",
+            "not-a-value-body",
+            Some("application/json"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, receipt) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-kv", "fence-kv"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let map = dest_objects.lock().unwrap().clone();
+        let manifest: Value =
+            serde_json::from_str(map.get("exports/shop/manifest.json").unwrap()).unwrap();
+        for (source_key, body, headers) in [
+            (legacy_key.as_str(), "legacy-blob-bytes", legacy_headers),
+            (v2_key.as_str(), "v2-blob-bytes", v2_headers),
+        ] {
+            let dest_key = format!("exports/shop/{source_key}");
+            let expected: std::collections::BTreeMap<String, String> = headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(
+                s3_object_headers(&dest_objects, &dest_key),
+                Some(expected.clone()),
+                "{dest_key}"
+            );
+            let entry = manifest["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["key"].as_str() == Some(dest_key.as_str()))
+                .unwrap_or_else(|| panic!("missing manifest entry for {dest_key}"));
+            assert_eq!(entry["headers"], serde_json::to_value(&expected).unwrap());
+            assert_eq!(entry["size"].as_u64().unwrap(), body.len() as u64);
+            assert_eq!(
+                entry["sha256"].as_str().unwrap(),
+                crate::host::transfer::sha256_hex(body.as_bytes())
+            );
+        }
+        let kinds: Vec<&str> = manifest["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"kv-blob"), "{kinds:?}");
+        assert!(kinds.contains(&"kv-blob-v2"), "{kinds:?}");
+        assert!(!map.contains_key("exports/shop/fleets/shop/kv/notes/readme"));
+        assert!(map.keys().all(|key| !key.contains("kv/notes")));
+    }
+
+    #[tokio::test]
+    async fn d1_export_refuses_an_invalid_database_id_without_writing() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-d1-bad").await;
+        // A present non-string `database_id` is what the released resolver
+        // refuses. It must never be treated as absent and mapped to the
+        // display name's cell.
+        sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
+            .bind(
+                json!({"d1_databases": [{
+                    "binding": "ORDERS",
+                    "database_name": "orders",
+                    "database_id": 731946
+                }]})
+                .to_string(),
+            )
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, body) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-d1-bad", "fence-d1-bad"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!body.to_string().contains("731946"), "{body}");
+        assert!(dest_objects.lock().unwrap().is_empty());
+        let state: String = sqlx::query_scalar(
+            "SELECT status FROM transfer_export WHERE project_id = ? AND operation_key = 'op-d1-bad'",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "failed");
     }
 
     #[tokio::test]

@@ -100,9 +100,7 @@ async fn pull_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<()>
             .copied()
             .unwrap_or(0) as i64;
         if edge_total > policy.month_used {
-            let mut next = policy;
-            next.month_used = edge_total;
-            db::set_project_edge(pool, &next).await?;
+            persist_month_baseline(pool, &policy.app_id, &window, edge_total).await?;
         }
     }
     // One-time look admissions are spent: marking them used drops them
@@ -114,4 +112,128 @@ async fn pull_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Result<()>
         db::mark_look_tokens_used(pool, &payload.consumed).await?;
     }
     Ok(())
+}
+
+/// Persist one project's monthly baseline under the migration barrier, writing
+/// only the derived counter.
+///
+/// The caller's `list_project_edges` snapshot is pre-lock: another writer may
+/// have changed `index_policy`/`monthly_cap` since. So this takes
+/// `BEGIN IMMEDIATE` (like every settings writer), and the UPDATE itself is
+/// column-scoped (`month_used` only, `MAX`-merged, window-checked), never a
+/// whole-row rewrite that would revert that policy change. A fenced project
+/// keeps its old baseline; the next pull after resume retries.
+async fn persist_month_baseline(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    window: &str,
+    month_used: i64,
+) -> anyhow::Result<()> {
+    let mut tx = match crate::db::fence::begin_write(pool, app_id).await {
+        Ok(tx) => tx,
+        Err(crate::db::fence::WriteRefusal::Fenced(_)) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    db::advance_month_used(&mut *tx, app_id, window, month_used).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persist_month_baseline;
+    use crate::db;
+    use crate::models::ProjectEdge;
+
+    async fn pool_and_app() -> (
+        sqlx::SqlitePool,
+        crate::models::App,
+        crate::testutil::TempDir,
+    ) {
+        let guard = crate::testutil::TempDir::new("noite-edge-counts");
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            guard.path().join("noite.sqlite").display()
+        );
+        let pool = db::connect(&url).await.expect("boot");
+        let cfg = crate::config::config_for_tests();
+        let app = db::create_app(
+            &pool,
+            &cfg,
+            db::NewApp {
+                name: "counted",
+                slug: "counted",
+                user_id: "local",
+                subdomain: "counted.localhost",
+                listen: 30000,
+                internal: 30001,
+            },
+        )
+        .await
+        .expect("seed app");
+        (pool, app, guard)
+    }
+
+    /// The pull reads `list_project_edges` before its write transaction. A
+    /// whole-row rewrite from that snapshot reverted a policy change committed
+    /// in between (and ignored the `MAX` rule); the column-scoped advance
+    /// cannot.
+    #[tokio::test]
+    async fn a_stale_pull_snapshot_cannot_revert_a_policy_change() {
+        let (pool, app, _guard) = pool_and_app().await;
+        let window = db::current_month_window();
+        // What the pull's `list_project_edges` saw: the defaults.
+        let stale = db::get_project_edge(&pool, &app.id).await.unwrap();
+        assert_eq!(stale.index_policy, "index");
+        // A limits write commits after that snapshot and before the pull's
+        // own write transaction.
+        let mut tx = db::fence::begin_write(&pool, &app.id).await.unwrap();
+        db::set_project_edge(
+            &mut *tx,
+            &ProjectEdge {
+                app_id: app.id.clone(),
+                index_policy: "noindex".into(),
+                monthly_cap: Some(500),
+                month_used: 0,
+                month_window: window.clone(),
+                updated_at: crate::models::now_iso(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        // The pull persists its observation from the stale snapshot.
+        persist_month_baseline(&pool, &stale.app_id, &window, 42)
+            .await
+            .unwrap();
+        let edge = db::get_project_edge(&pool, &app.id).await.unwrap();
+        assert_eq!(edge.index_policy, "noindex", "policy reverted by the pull");
+        assert_eq!(edge.monthly_cap, Some(500), "cap reverted by the pull");
+        assert_eq!(edge.month_used, 42);
+        // A retried or lagging pull never moves the baseline backwards.
+        persist_month_baseline(&pool, &stale.app_id, &window, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            db::get_project_edge(&pool, &app.id)
+                .await
+                .unwrap()
+                .month_used,
+            42
+        );
+        // A fenced project keeps its old baseline; the next pull retries.
+        let _ = db::fence::begin(&pool, &app.id, "f1", "k1", "svc")
+            .await
+            .expect("begin fence");
+        persist_month_baseline(&pool, &stale.app_id, &window, 99)
+            .await
+            .expect("a fenced pull is skipped, not an error");
+        assert_eq!(
+            db::get_project_edge(&pool, &app.id)
+                .await
+                .unwrap()
+                .month_used,
+            42
+        );
+    }
 }

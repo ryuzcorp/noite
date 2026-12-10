@@ -33,9 +33,9 @@ mod void_cohost;
 #[cfg(test)]
 pub use apps::clear_app_purges;
 pub use apps::{
-    add_domain, app_ids, clear_app_purges_for_app, count_apps_for_user, create_app,
-    create_app_with_pending, current_month_window, delete_app, delete_create_pending, domain_claim,
-    finish_app_import, get_app, get_app_by_domain, get_app_by_slug, get_app_limit,
+    add_domain, advance_month_used, app_ids, clear_app_purges_for_app, count_apps_for_user,
+    create_app, create_app_with_pending, current_month_window, delete_app, delete_create_pending,
+    domain_claim, finish_app_import, get_app, get_app_by_domain, get_app_by_slug, get_app_limit,
     get_create_pending, get_project_edge, get_project_state, insert_look_token, last_edge_minute,
     last_edge_minutes, list_active_look_tokens, list_all_apps, list_app_domains, list_app_limits,
     list_apps, list_domains_for, list_project_edges, list_project_states, mark_look_tokens_used,
@@ -69,11 +69,12 @@ pub use domain_cf::{
     delete_cf_for_app, get_cf, list_cf_for_app, rivals_cf, set_cf_status, take_cf, upsert_cf,
     DomainCf,
 };
+#[cfg(test)]
+pub use env::delete_sealed_env;
 pub(crate) use env::env_reserved;
 pub use env::{
-    delete_env, delete_sealed_env, delete_sealed_for_owner, get_env, insert_provisioned, list_env,
-    list_sealed_env, set_env, set_provisioned, set_sealed_env, tenant_env, worker_settings,
-    SealedEnv, SecretOwner,
+    delete_env, delete_sealed_for_owner, get_env, insert_provisioned, list_env, list_sealed_env,
+    set_env, set_provisioned, set_sealed_env, tenant_env, worker_settings, SealedEnv, SecretOwner,
 };
 /// Test-only: production reads go through the sealed-aware `*_resolved`
 /// variants in `service::env`; only tests still call the raw merge.

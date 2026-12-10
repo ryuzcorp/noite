@@ -8,18 +8,23 @@
 //! request, the manifest, the audit row, or the OpenAPI document.
 //!
 //! Export set, and what is deliberately absent:
-//! - `fleets/{slug}/cells/**` with `content-type` and `x-amz-meta-*` intact;
+//! - `fleets/{slug}/cells/**`, `fleets/{slug}/r2/**` and the two portable KV
+//!   large-value namespaces `fleets/{slug}/kv/blobs/**` and
+//!   `fleets/{slug}/kv/blobs-v2/**`, each with every preserved header
+//!   (`content-type`, the standard content headers and `x-amz-meta-*`)
+//!   intact;
 //! - a **blank** `own.json` per cell (`{"node":"","epoch":E}`), never the
 //!   source owner record, with the source node/epoch recorded in the
 //!   manifest;
-//! - `fleets/{slug}/r2/**` app objects;
 //! - one `git bundle --all` of the project's mirror, with refs/tips recorded;
 //! - `project.json` with the project head, state, effective limits, plaintext
 //!   env values and sealed secret *names only* (sealed values are never
 //!   exported; the destination must re-set them);
-//! - `manifest.json` last, listing every object's size, SHA-256, content type
-//!   and `x-amz-meta-*`, plus the bound fence id, cells/epochs, D1 database
-//!   identities, git refs and exclusions.
+//! - `manifest.json` last, listing every object's size, SHA-256 and exact
+//!   preserved headers, plus the bound fence id, cells/epochs, each D1
+//!   declaration mapped to its portable Cello cell, git refs, exclusions and
+//!   an explicit no-atomic-snapshot caveat: the fence blocks new writers, but
+//!   a write admitted before it can land while objects are read.
 //!
 //! The export is admitted only under the exact fence id of a certified
 //! (`quiesced`) migration fence for the same project. A `held` edge page is
@@ -27,11 +32,15 @@
 //! Resume and export hold the same per-project lifecycle lock, so a resume
 //! cannot release the fence while the copy is running.
 //!
-//! D1 state is the portable Cello cell bytes under `cells/d1:*`; there is no
-//! `cello d1 export` step. A dump requires a reachable fleet, and waking or
-//! keeping the fenced source live would defeat the fence. The manifest
-//! records each deployed D1 database identity and requires integrity
-//! verification on a detached restored copy at import, never at export.
+//! D1 state is the portable Cello cell bytes under `cells/__D1Database:*`;
+//! there is no `cello d1 export` step. Each deployed declaration is mapped
+//! from its canonical Cello identity (`database_id` when set, else
+//! `database_name`, exactly `read_d1_project`) through the pinned Cello
+//! 0.3.9 `d1_cell_scope` HMAC to that cell, so an importer can associate the
+//! configured binding/display name with the bytes. A dump requires a
+//! reachable fleet, and waking or keeping the fenced source live would defeat
+//! the fence; the manifest requires integrity verification on a detached
+//! restored copy at import, never at export.
 //!
 //! No wake data is copied: the destination re-seeds it from `cells/`.
 //! Every copied object is written, read back, and verified; a size, hash or
@@ -169,12 +178,24 @@ pub struct CellView {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct D1View {
-    /// Deployed D1 database identity (`database_name`).
+    /// Configured binding name (`binding`), when the deployed config declares
+    /// one: what the app's code binds, which may differ from the display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    /// Configured display name (`database_name`).
     pub database: String,
+    /// Canonical Cello database identity: `database_id` when set, otherwise
+    /// the display name, exactly as Cello 0.3.9 `read_d1_project` derives it.
+    pub identity: String,
+    /// Portable cell the database's bytes live at:
+    /// `__D1Database:<hex>` from Cello's `d1_cell_scope(identity)`.
+    pub cell: String,
+    /// Destination key prefix holding this cell's objects:
+    /// `{destinationPrefix}/{fleetPrefix}cells/{cell}`.
+    pub key_prefix: String,
     /// Always `required_at_import`: no dump is produced from the fenced
-    /// source. The database's bytes are the exported `cells/d1:*` cell
-    /// objects; an importer restores a detached copy, then runs
-    /// `cello d1 export` and `PRAGMA integrity_check` there.
+    /// source. An importer restores a detached copy of the exported cell,
+    /// then runs `cello d1 export` and `PRAGMA integrity_check` there.
     pub verification: String,
 }
 
@@ -272,23 +293,138 @@ struct SourceView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ObjectEntry {
-    /// `cell`, `r2`, `owner`, `project`, `d1`, `git`.
+    /// `cell`, `r2`, `owner`, `project`, `git`, `kv-blob`, `kv-blob-v2`.
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_key: Option<String>,
     key: String,
     size: u64,
     sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content_type: Option<String>,
+    /// Every preserved header, exactly as copied and verified: lower-case
+    /// name to exact value (`content-type`, the standard content headers, and
+    /// every `x-amz-meta-*`). This is `transfer::header_map` of the same
+    /// `Fetched.headers` shape `verify` compares, not a second per-header
+    /// field list that could drift from what was actually written.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    metadata: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WakeView {
     exported: bool,
+}
+
+/// What point-in-time claim the manifest does and does not make. The fence
+/// blocks new writer admission, but it is a check, not a barrier: a write
+/// admitted before the fence can complete while the copy is reading objects.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotView {
+    /// Always false: the object set is fence-bound reads, not one atomic
+    /// instant, so it never claims a consistent point-in-time snapshot.
+    atomic: bool,
+    /// What an importer must do about it.
+    detail: &'static str,
+}
+
+const SNAPSHOT_DETAIL: &str = "fence-bound object reads, not an atomic snapshot: a write admitted before the certified fence can land while the copy runs; re-verify the destination before cutover";
+
+/// The fleet-wide D1 namespace key and reserved class name. Both are Cello
+/// addresses, written out in Cello 0.3.9 (`engine_api::D1_NAMESPACE_KEY`,
+/// `deploy::D1_CLASS`) rather than computed, and must stay byte-identical to
+/// the pinned runtime.
+const D1_NAMESPACE_KEY: &str = "cells:v1:d1:__D1Database";
+const D1_CLASS: &str = "__D1Database";
+
+/// One deployed D1 declaration reduced to structural identities: the binding
+/// and display names, and the canonical identity the cell derives from. No
+/// vars, ids beyond `database_id`, or credentials are copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct D1Declaration {
+    binding: Option<String>,
+    database: String,
+    identity: String,
+}
+
+/// A `d1_databases` entry Cello's resolver refuses: `database_id` is present
+/// but empty or not a string. It names the declaration, never the malformed
+/// value, so an error can be logged or returned without echoing config text.
+#[derive(Debug, PartialEq, Eq)]
+struct InvalidD1Config {
+    database: String,
+}
+
+/// The `d1_databases` declarations of a deployed wrangler config, in config
+/// order, resolved exactly like Cello 0.3.9 `read_d1_project`: an entry whose
+/// `database_name` is missing or not a string is skipped (an empty string is
+/// not filtered here — Cello's deploy builder refuses it before a config can
+/// be deployed, so a deployed config cannot hold one), identity is
+/// `database_id` when absent or a non-empty string, and a present empty or
+/// non-string `database_id` is a typed refusal, never a fallback to the
+/// display name.
+fn d1_declarations(config: &serde_json::Value) -> Result<Vec<D1Declaration>, InvalidD1Config> {
+    let Some(entries) = config
+        .get("d1_databases")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut declarations = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(database) = entry
+            .get("database_name")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let binding = entry
+            .get("binding")
+            .and_then(serde_json::Value::as_str)
+            .filter(|binding| !binding.is_empty())
+            .map(str::to_string);
+        let identity = match entry.get("database_id") {
+            None => database.to_string(),
+            Some(serde_json::Value::String(id)) if !id.is_empty() => id.clone(),
+            Some(_) => {
+                return Err(InvalidD1Config {
+                    database: database.to_string(),
+                });
+            }
+        };
+        declarations.push(D1Declaration {
+            binding,
+            database: database.to_string(),
+            identity,
+        });
+    }
+    Ok(declarations)
+}
+
+/// Cello 0.3.9 `engine_api::d1_cell_scope`: the cell a D1 database's bytes
+/// live at, derived from its canonical identity (never the binding name) by
+/// two HMAC-SHA256 rounds in the fleet-wide namespace. Pinned by goldens in
+/// this module's tests; a divergence here makes an import read an empty cell.
+fn d1_cell_scope(database_identity: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    let key: [u8; 32] = Sha256::digest(D1_NAMESPACE_KEY.as_bytes()).into();
+    let mut id = [0_u8; 32];
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key size");
+    mac.update(database_identity.as_bytes());
+    let first = mac.finalize().into_bytes();
+    id[..16].copy_from_slice(&first.as_slice()[..16]);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key size");
+    mac.update(&id[..16]);
+    let second = mac.finalize().into_bytes();
+    id[16..].copy_from_slice(&second.as_slice()[..16]);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(64);
+    for byte in id {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    format!("{D1_CLASS}:{hex}")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -313,6 +449,7 @@ struct Manifest {
     d1: Vec<D1View>,
     git: GitView,
     wake: WakeView,
+    snapshot: SnapshotView,
     secrets: SecretsView,
     counts: Counts,
     excluded: Vec<&'static str>,
@@ -323,8 +460,18 @@ struct Manifest {
 #[derive(Debug)]
 enum Failure {
     Transfer(transfer::TransferError),
-    OwnerMissing { cell: String },
-    OwnerInvalid { cell: String, detail: String },
+    OwnerMissing {
+        cell: String,
+    },
+    OwnerInvalid {
+        cell: String,
+        detail: String,
+    },
+    /// A deployed D1 declaration whose `database_id` Cello's resolver
+    /// refuses. Carries the display name only, never the malformed value.
+    InvalidD1Config {
+        database: String,
+    },
     Internal(anyhow::Error),
 }
 
@@ -363,6 +510,13 @@ impl Failure {
                 CODE_OWNER_INVALID,
                 format!("cell {cell} has an unreadable own.json owner record: {detail}"),
             ),
+            Self::InvalidD1Config { database } => {
+                tracing::warn!(
+                    database = %database,
+                    "deployed D1 config has an invalid database_id; refusing the export"
+                );
+                ApiError::internal_fixed("the source D1 config is not exportable")
+            }
             Self::Internal(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "transfer export failed");
                 ApiError::internal_fixed("runner could not complete the transfer")
@@ -801,8 +955,11 @@ async fn export_inner(
         ));
     }
 
-    // The same lock holds resume for its whole run: the fence this export
-    // validates cannot be released or replaced while bytes are copied.
+    // A resume holds this same lifecycle lock for its whole run, so the
+    // fence the export validates cannot be released while bytes are copied.
+    // A new quiesce cannot overwrite the live fence either (the fence begin
+    // transaction returns the existing row); the post-copy re-read below is
+    // the final check.
     let _lifecycle = service::project_lock::acquire(&app.id).await;
     let _fence = match certified_fence(&state.pool, &app.id, &fence_id).await {
         Ok(row) => row,
@@ -987,25 +1144,13 @@ async fn copy_object(
     .await?;
     transfer::verify(ctx.dest, ctx.dest_keys, &dest_key, &fetched).await?;
     let _ = tokio::fs::remove_file(&spool).await;
-    let content_type = fetched
-        .headers
-        .iter()
-        .find(|(name, _)| name == "content-type")
-        .map(|(_, value)| value.clone());
-    let metadata = fetched
-        .headers
-        .iter()
-        .filter(|(name, _)| name.starts_with("x-amz-meta-"))
-        .cloned()
-        .collect();
     Ok(ObjectEntry {
         kind: kind.to_string(),
         source_key: Some(source_key.to_string()),
         key: dest_key,
         size: fetched.size,
         sha256: fetched.sha256,
-        content_type,
-        metadata,
+        headers: transfer::header_map(&fetched.headers),
     })
 }
 
@@ -1015,25 +1160,13 @@ fn entry_from_fetched(
     key: String,
     fetched: &transfer::Fetched,
 ) -> ObjectEntry {
-    let content_type = fetched
-        .headers
-        .iter()
-        .find(|(name, _)| name == "content-type")
-        .map(|(_, value)| value.clone());
-    let metadata = fetched
-        .headers
-        .iter()
-        .filter(|(name, _)| name.starts_with("x-amz-meta-"))
-        .cloned()
-        .collect();
     ObjectEntry {
         kind: kind.to_string(),
         source_key,
         key,
         size: fetched.size,
         sha256: fetched.sha256.clone(),
-        content_type,
-        metadata,
+        headers: transfer::header_map(&fetched.headers),
     }
 }
 
@@ -1232,25 +1365,56 @@ async fn run_inner(
         objects.push(entry);
     }
 
-    // D1: identities only. The bytes are the `cells/d1:*` objects copied
-    // above; `cello d1 export` needs a reachable fleet, and waking or keeping
-    // the fenced source live would defeat the fence. The importer restores a
-    // detached copy of those exact bytes and verifies it there.
-    let d1_items = crate::host::storage::list_storage(&state.config, app, None)
+    // KV large values: Cello 0.3.9 `BlobRef` keeps value bodies outside
+    // `cells/`, under exactly two portable namespaces — `kv/blobs/`
+    // (legacy bare-digest references, still readable) and `kv/blobs-v2/`
+    // (epoch-scoped `e<epoch>/<digest>`). Copy both verbatim, like R2: no
+    // other `kv/` subtree, wake data, node lease, deploy/runtime object or
+    // grant is part of a project's portable state.
+    for (prefix, kind) in [("kv/blobs/", "kv-blob"), ("kv/blobs-v2/", "kv-blob-v2")] {
+        let kv_prefix = format!("{fleet_prefix}{prefix}");
+        let mut blobs = transfer::list(&source_store, &source_keys, &kv_prefix).await?;
+        blobs.sort_by(|a, b| a.key.cmp(&b.key));
+        for object in &blobs {
+            let entry = copy_object(&copy_ctx, &object.key, kind).await?;
+            objects.push(entry);
+        }
+    }
+
+    // D1: one manifest entry per deployed declaration, mapped by canonical
+    // identity to the portable Cello cell its bytes live at. The bytes are
+    // the `cells/__D1Database:*` objects copied above; `cello d1 export`
+    // needs a reachable fleet, and waking or keeping the fenced source live
+    // would defeat the fence. The importer restores a detached copy of those
+    // exact bytes and verifies it there.
+    let deployed = crate::host::storage::deployed_wrangler(&state.config, app)
         .await
         .map_err(Failure::Internal)?;
-    let mut d1: Vec<D1View> = d1_items
+    let deployed = deployed.unwrap_or(serde_json::Value::Null);
+    let mut d1: Vec<D1View> = d1_declarations(&deployed)
+        .map_err(|error| Failure::InvalidD1Config {
+            database: error.database,
+        })?
         .into_iter()
-        .filter(|item| item.kind == "d1")
-        .map(|item| D1View {
-            database: item.name,
-            verification: "required_at_import".into(),
+        .map(|declaration| {
+            let cell = d1_cell_scope(&declaration.identity);
+            let key_prefix =
+                destination_key(&destination.prefix, &format!("{fleet_prefix}cells/{cell}"));
+            D1View {
+                binding: declaration.binding,
+                database: declaration.database,
+                identity: declaration.identity,
+                cell,
+                key_prefix,
+                verification: "required_at_import".into(),
+            }
         })
         .collect();
-    d1.sort_by(|a, b| a.database.cmp(&b.database));
+    d1.sort_by(|a, b| a.database.cmp(&b.database).then(a.cell.cmp(&b.cell)));
 
     // Git: one bundle of every ref in the project's mirror.
-    let git = export_git(state, app, &dest_store, &dest_keys, destination, spool_dir).await?;
+    let (git, git_headers) =
+        export_git(state, app, &dest_store, &dest_keys, destination, spool_dir).await?;
     if let (Some(key), Some(size), Some(sha256)) = (git.key.clone(), git.size, git.sha256.clone()) {
         objects.push(ObjectEntry {
             kind: "git".into(),
@@ -1258,8 +1422,7 @@ async fn run_inner(
             key,
             size,
             sha256,
-            content_type: Some("application/x-git-bundle".into()),
-            metadata: BTreeMap::new(),
+            headers: transfer::header_map(&git_headers),
         });
     }
 
@@ -1354,6 +1517,10 @@ async fn run_inner(
         d1: d1.clone(),
         git: git.clone(),
         wake: WakeView { exported: false },
+        snapshot: SnapshotView {
+            atomic: false,
+            detail: SNAPSHOT_DETAIL,
+        },
         secrets: secrets.clone(),
         counts: Counts {
             objects: objects_count,
@@ -1363,7 +1530,9 @@ async fn run_inner(
             "fleets/{slug}/wake/** (wake data is re-seeded from cells/)",
             "fleets/{slug}/cells/{cell}/own.json (source owner record; a blank record is written instead)",
             "fleets/{slug}/nodes/** (node leases are not tenant data)",
-            "cello d1 export dumps (D1 bytes ride in cells/d1:*; a detached restored copy is verified at import, never by waking the fenced source)",
+            "fleets/{slug}/kv/** outside kv/blobs/ and kv/blobs-v2/ (only the portable KV large-value namespaces are exported)",
+            "deploy, runtime, telemetry and grant objects (never project data)",
+            "cello d1 export dumps (D1 bytes ride in the cells/__D1Database:* cell objects; a detached restored copy is verified at import, never by waking the fenced source)",
             "sealed secret values (names are listed; the destination must re-set them)",
         ],
     };
@@ -1407,33 +1576,39 @@ async fn export_git(
     dest_keys: &transfer::Keys,
     destination: &DestinationView,
     spool_dir: &std::path::Path,
-) -> Result<GitView, Failure> {
+) -> Result<(GitView, Vec<(String, String)>), Failure> {
     let bare = exec::work_root(&state.config)
         .join("git-http")
         .join(format!("{}.git", app.slug));
     if !bare.join("HEAD").exists() {
-        return Ok(GitView {
-            state: "empty".into(),
-            key: None,
-            head: None,
-            refs: BTreeMap::new(),
-            size: None,
-            sha256: None,
-        });
+        return Ok((
+            GitView {
+                state: "empty".into(),
+                key: None,
+                head: None,
+                refs: BTreeMap::new(),
+                size: None,
+                sha256: None,
+            },
+            Vec::new(),
+        ));
     }
     let bundle = transfer::spool_path(spool_dir, "project.bundle");
     let (refs, head) = {
         let _guard = state.wal.sync().lock(&app.slug).await;
         let refs = git_refs(&bare).await?;
         if refs.is_empty() {
-            return Ok(GitView {
-                state: "empty".into(),
-                key: None,
-                head: None,
-                refs,
-                size: None,
-                sha256: None,
-            });
+            return Ok((
+                GitView {
+                    state: "empty".into(),
+                    key: None,
+                    head: None,
+                    refs,
+                    size: None,
+                    sha256: None,
+                },
+                Vec::new(),
+            ));
         }
         let head = git_head(&bare).await?;
         let path = bundle.to_string_lossy().into_owned();
@@ -1481,14 +1656,17 @@ async fn export_git(
     };
     transfer::verify(dest_store, dest_keys, &key, &expected).await?;
     let _ = tokio::fs::remove_file(&bundle).await;
-    Ok(GitView {
-        state: "exported".into(),
-        key: Some(key),
-        head,
-        refs,
-        size: Some(size),
-        sha256: Some(sha256),
-    })
+    Ok((
+        GitView {
+            state: "exported".into(),
+            key: Some(key),
+            head,
+            refs,
+            size: Some(size),
+            sha256: Some(sha256),
+        },
+        expected.headers,
+    ))
 }
 
 async fn git_refs(bare: &std::path::Path) -> Result<BTreeMap<String, String>, Failure> {
@@ -1558,6 +1736,103 @@ mod tests {
         assert_eq!(idem_key("  op-1 ").unwrap(), "op-1");
         assert!(idem_key("   ").is_err());
         assert!(idem_key(&"x".repeat(129)).is_err());
+    }
+
+    /// Goldens computed externally from the released Cello 0.3.9
+    /// `engine_api::d1_cell_scope` (SHA-256 namespace key, two HMAC-SHA256
+    /// rounds, lower-case hex), not from this implementation.
+    #[test]
+    fn d1_cell_scope_matches_released_cello_goldens() {
+        assert_eq!(
+            d1_cell_scope("orders"),
+            "__D1Database:90ab46bbcb2db415216c967331ab44bcdd0dfe8677acbc3f41578110dce4f484"
+        );
+        assert_eq!(
+            d1_cell_scope("shop-db"),
+            "__D1Database:546ab179d0766231cddbdca6df511fc22f607070999fc659b5dec6f228c69fcf"
+        );
+        assert_eq!(
+            d1_cell_scope("8f1c2d4a-9b3e-4f5a-9c7d-1e2f3a4b5c6d"),
+            "__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5"
+        );
+        // The binding name never changes the address.
+        assert_ne!(d1_cell_scope("orders"), d1_cell_scope("ORDERS"));
+    }
+
+    #[test]
+    fn d1_declarations_match_the_released_resolver() {
+        let config = serde_json::json!({
+            "d1_databases": [
+                {"binding": "ORDERS", "database_name": "orders"},
+                {
+                    "binding": "CATALOG",
+                    "database_name": "catalog",
+                    "database_id": "8f1c2d4a-9b3e-4f5a-9c7d-1e2f3a4b5c6d"
+                },
+                {"binding": "MISSING_NAME"},
+                {"binding": "NON_STRING_NAME", "database_name": 7},
+                // Cello's resolver does not filter an empty display name; its
+                // deploy builder refuses it, so a deployed config cannot hold
+                // one, but the mapping mirrors the resolver rather than
+                // inventing a skip.
+                {"binding": "EMPTY_NAME", "database_name": ""},
+            ]
+        });
+        assert_eq!(
+            d1_declarations(&config).unwrap(),
+            vec![
+                D1Declaration {
+                    binding: Some("ORDERS".into()),
+                    database: "orders".into(),
+                    identity: "orders".into(),
+                },
+                D1Declaration {
+                    binding: Some("CATALOG".into()),
+                    database: "catalog".into(),
+                    identity: "8f1c2d4a-9b3e-4f5a-9c7d-1e2f3a4b5c6d".into(),
+                },
+                D1Declaration {
+                    binding: Some("EMPTY_NAME".into()),
+                    database: String::new(),
+                    identity: String::new(),
+                },
+            ]
+        );
+        assert!(d1_declarations(&serde_json::json!({"vars": {}}))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn d1_declarations_refuse_an_invalid_database_id() {
+        // Cello refuses a present empty or non-string `database_id`; it must
+        // never fall back to the display name and address an unrelated cell.
+        for id in [
+            serde_json::json!(""),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let config = serde_json::json!({
+                "d1_databases": [{
+                    "binding": "DB",
+                    "database_name": "orders",
+                    "database_id": id,
+                }]
+            });
+            assert_eq!(
+                d1_declarations(&config).unwrap_err(),
+                InvalidD1Config {
+                    database: "orders".into()
+                }
+            );
+        }
+        let failure = Failure::InvalidD1Config {
+            database: "orders".into(),
+        };
+        assert!(matches!(
+            failure.into_api(),
+            ApiError::InternalFixed("the source D1 config is not exportable")
+        ));
     }
 
     fn sample_receipt() -> ExportReceipt {

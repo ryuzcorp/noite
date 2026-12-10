@@ -401,7 +401,23 @@ pub async fn set(
     // must never silently clear a `noindex` or reset the month count.
     let app = app_or_404(state, id).await?;
     let window = db::current_month_window();
-    let stored = db::get_project_edge(&state.pool, &app.id)
+    // One transaction over the three policy tables: a failure halfway
+    // cannot leave memory capped but indexing open (or vice versa), which
+    // matters doubly when create applies the initial policy.
+    //
+    // `BEGIN IMMEDIATE` + the fence read inside it is the migration barrier:
+    // this commit either serializes ahead of `mark_quiesced` (so the policy
+    // is part of the certified snapshot) or reads the committed live fence
+    // and writes nothing.
+    let mut tx = db::fence::begin_write(&state.pool, &app.id)
+        .await
+        .map_err(super::fence::write_refusal)?;
+    // The merge input is the committed row read *under this transaction's
+    // write lock*, not a pre-lock snapshot: a concurrent limits or edge-count
+    // commit either landed before it (so it is merged) or waits behind this
+    // commit (so its own merge sees ours). Reading before the lock let two
+    // writers overwrite each other's policy and the month baseline.
+    let stored = db::get_project_edge(&mut *tx, &app.id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let index_policy = match index_policy.as_deref() {
@@ -432,14 +448,6 @@ pub async fn set(
         month_window: window,
         updated_at: crate::models::now_iso(),
     };
-    // One transaction over the three policy tables: a failure halfway
-    // cannot leave memory capped but indexing open (or vice versa), which
-    // matters doubly when create applies the initial policy.
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
     db::set_app_limit(&mut *tx, &limit)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -927,5 +935,238 @@ mod tests {
         let reread = get(&state, &app.id).await.expect("get");
         assert_eq!(reread.cpu_max_percent, Some(50));
         assert_eq!(reread.pids_max, Some(4_096));
+    }
+
+    /// Limits are part of the export's `project.json`, so a limits write is
+    /// fence-bound like env: one admitted before the fence is in the certified
+    /// snapshot, and every write after certification is the typed 409 without
+    /// storing anything. Resume releases it.
+    #[tokio::test]
+    async fn limits_write_refuses_a_live_fence_and_admits_after_resume() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "fence-limits").await;
+        set(
+            &state,
+            &app.id,
+            Some(25),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("admitted before the fence");
+        let _ = crate::db::fence::begin(&state.pool, &app.id, "f1", "k1", "svc")
+            .await
+            .expect("begin");
+        assert!(
+            crate::db::fence::mark_quiesced(&state.pool, &app.id, "f1", "stopped")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let snapshot = get(&state, &app.id).await.expect("get");
+        assert_eq!(
+            snapshot.client_rpm,
+            Some(25),
+            "the admitted limit is in the certified snapshot"
+        );
+
+        let refused = match set(
+            &state,
+            &app.id,
+            Some(50),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("fenced limits write must refuse"),
+        };
+        match &refused {
+            ApiError::ConflictCode { code, .. } => assert_eq!(code.as_str(), "project_quiesced"),
+            other => panic!("expected the typed fence conflict, got {other:?}"),
+        }
+        assert_eq!(get(&state, &app.id).await.unwrap().client_rpm, Some(25));
+
+        assert!(crate::db::fence::begin_resume(&state.pool, &app.id, "f1")
+            .await
+            .unwrap());
+        assert!(
+            crate::db::fence::finish_resume(&state.pool, &app.id, "f1", "active", "running")
+                .await
+                .unwrap()
+        );
+        let view = set(
+            &state,
+            &app.id,
+            Some(50),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("resume releases the barrier");
+        assert_eq!(view.client_rpm, Some(50));
+    }
+
+    /// The edge-policy merge must read the row *inside* the write transaction.
+    /// A writer whose snapshot was taken before the lock overwrites whatever
+    /// another writer committed in between; this holds the lock while a `set`
+    /// is already waiting, commits the other writer's policy, and proves the
+    /// waiting `set` merged it instead of reverting it to the stale defaults.
+    #[tokio::test]
+    async fn a_waiting_limits_write_merges_the_policy_it_blocked_on() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "lockmerge").await;
+        let window = db::current_month_window();
+        // A concurrent limits write already holds the write lock, its edge
+        // policy staged one statement before commit.
+        let mut held = crate::authority::begin_immediate(&state.pool)
+            .await
+            .expect("hold the write lock");
+        db::set_project_edge(
+            &mut *held,
+            &crate::models::ProjectEdge {
+                app_id: app.id.clone(),
+                index_policy: "noindex".into(),
+                monthly_cap: Some(500),
+                month_used: 0,
+                month_window: window.clone(),
+                updated_at: crate::models::now_iso(),
+            },
+        )
+        .await
+        .expect("stage the policy");
+        let waiter = {
+            let state = state.clone();
+            let id = app.id.clone();
+            tokio::spawn(async move {
+                set(
+                    &state,
+                    &id,
+                    Some(10),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ADMIN,
+                )
+                .await
+            })
+        };
+        // The waiting writer holds its own pool connection while it blocks on
+        // the write lock. That is the deterministic cue that a pre-lock read
+        // (the bug) has already happened; the short settle lets it finish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.pool.size() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the waiting limits write never reached its connection"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        held.commit().await.expect("the concurrent policy commits");
+
+        let view = waiter
+            .await
+            .expect("join the waiting write")
+            .expect("the waiting write succeeds");
+        assert_eq!(view.client_rpm, Some(10));
+        let edge = db::get_project_edge(&state.pool, &app.id).await.unwrap();
+        assert_eq!(
+            edge.index_policy, "noindex",
+            "the waiting write reverted a committed policy"
+        );
+        assert_eq!(
+            edge.monthly_cap,
+            Some(500),
+            "the waiting write reverted a committed cap"
+        );
+        assert_eq!(edge.month_window, window);
+    }
+
+    /// Admitted limits writes compose: an absent edge field keeps what another
+    /// call stored, and the edge pull's exported month baseline survives a
+    /// policy-only write.
+    #[tokio::test]
+    async fn sequential_limits_writes_keep_policy_and_baseline() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "compose").await;
+        set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(500),
+            Some("noindex".into()),
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("policy write");
+        // The edge pull advances the exported baseline under its own barrier.
+        let window = db::current_month_window();
+        let mut tx = db::fence::begin_write(&state.pool, &app.id).await.unwrap();
+        db::advance_month_used(&mut *tx, &app.id, &window, 42)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // An unrelated memory write carries no edge fields: both survive.
+        set(
+            &state,
+            &app.id,
+            None,
+            None,
+            Some(256),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("memory write");
+        let edge = db::get_project_edge(&state.pool, &app.id).await.unwrap();
+        assert_eq!(edge.index_policy, "noindex");
+        assert_eq!(edge.monthly_cap, Some(500));
+        assert_eq!(edge.month_used, 42, "the month baseline was reset");
+        assert_eq!(edge.month_window, window);
     }
 }

@@ -70,13 +70,13 @@ pub async fn set_cohost_hash(
 
 /// Drop one environment's cohost state (its teardown path): a reused label
 /// gets a fresh environment id and must not inherit skip state.
-pub async fn delete_environment_hashes(
-    pool: &SqlitePool,
-    environment_id: &str,
-) -> sqlx::Result<()> {
+pub async fn delete_environment_hashes<'e, E>(db: E, environment_id: &str) -> sqlx::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query("DELETE FROM void_cohost_hash WHERE environment_id = ?")
         .bind(environment_id)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(())
 }

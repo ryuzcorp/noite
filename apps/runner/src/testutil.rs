@@ -259,22 +259,20 @@ pub async fn spawn_stateful_s3_stub() -> (
                     .map(|pos| pos + 4)
                     .unwrap_or(request.len());
                 let body = text.get(body_start..).unwrap_or("").to_string();
-                // Headers the transfer copy carries: content type plus every
-                // `x-amz-meta-*`. The stub keeps them beside the body under a
-                // reserved companion key, invisible to LIST, so a test can
-                // prove a copy preserved the Cello object record.
-                let mut content_type: Option<String> = None;
-                let mut metadata = std::collections::BTreeMap::new();
+                // Headers the transfer copy carries: exactly the set
+                // `host::transfer::keeps_header` preserves — content type, the
+                // standard content headers, and every `x-amz-meta-*`. The stub
+                // keeps them beside the body under a reserved companion key,
+                // invisible to LIST, so a test can prove a copy preserved every
+                // header its manifest claims.
+                let mut headers = std::collections::BTreeMap::new();
                 for line in text.get(..body_start).unwrap_or("").split("\r\n").skip(1) {
                     let Some((name, value)) = line.split_once(':') else {
                         continue;
                     };
                     let name = name.trim().to_ascii_lowercase();
-                    let value = value.trim().to_string();
-                    if name == "content-type" {
-                        content_type = Some(value);
-                    } else if name.starts_with("x-amz-meta-") {
-                        metadata.insert(name, value);
+                    if crate::host::transfer::keeps_header(&name) {
+                        headers.insert(name, value.trim().to_string());
                     }
                 }
                 let meta_key = format!("{META_PREFIX}{key}");
@@ -326,10 +324,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                 } else {
                     match method {
                         "PUT" => {
-                            let meta = serde_json::json!({
-                                "contentType": content_type,
-                                "metadata": metadata,
-                            });
+                            let meta = serde_json::json!({ "headers": headers });
                             let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
                             map.insert(key.to_string(), body);
                             map.insert(meta_key.clone(), meta.to_string());
@@ -400,21 +395,20 @@ pub async fn spawn_stateful_s3_stub() -> (
                     }
                 };
                 let mut response_headers = String::new();
+                let mut has_content_type = false;
                 if method == "GET" && status == "200 OK" {
                     if let Some(meta) = &stored_meta {
-                        if let Some(ct) = meta.get("contentType").and_then(|v| v.as_str()) {
-                            response_headers.push_str(&format!("Content-Type: {ct}\r\n"));
-                        }
-                        if let Some(meta) = meta.get("metadata").and_then(|v| v.as_object()) {
-                            for (name, value) in meta {
+                        if let Some(headers) = meta.get("headers").and_then(|v| v.as_object()) {
+                            for (name, value) in headers {
                                 if let Some(value) = value.as_str() {
                                     response_headers.push_str(&format!("{name}: {value}\r\n"));
+                                    has_content_type |= name.eq_ignore_ascii_case("content-type");
                                 }
                             }
                         }
                     }
                 }
-                if !response_headers.contains("Content-Type:") {
+                if !has_content_type {
                     response_headers.push_str("Content-Type: application/xml\r\n");
                 }
                 let response = format!(
@@ -428,6 +422,26 @@ pub async fn spawn_stateful_s3_stub() -> (
     });
     (format!("http://{addr}"), objects)
 }
+/// Seed one object with the exact headers a transfer copy must preserve. The
+/// names are lower-cased into the same map the stub echoes back on GET.
+pub fn seed_s3_object_with_headers(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) {
+    let mut map = objects.lock().unwrap_or_else(|p| p.into_inner());
+    map.insert(key.to_string(), body.to_string());
+    let headers: std::collections::BTreeMap<String, String> = headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+        .collect();
+    map.insert(
+        format!("\u{0}meta\u{0}{key}"),
+        serde_json::json!({ "headers": headers }).to_string(),
+    );
+}
+
 /// Seed one object plus the content type and `x-amz-meta-*` headers a
 /// transfer copy must preserve. The stateful stub stores headers beside the
 /// body under a reserved companion key, invisible to listings.
@@ -438,16 +452,33 @@ pub fn seed_s3_object(
     content_type: Option<&str>,
     metadata: &[(&str, &str)],
 ) {
-    let mut map = objects.lock().unwrap_or_else(|p| p.into_inner());
-    map.insert(key.to_string(), body.to_string());
-    let metadata: std::collections::BTreeMap<String, String> = metadata
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect();
-    map.insert(
-        format!("\u{0}meta\u{0}{key}"),
-        serde_json::json!({ "contentType": content_type, "metadata": metadata }).to_string(),
-    );
+    let mut headers: Vec<(&str, &str)> = metadata.to_vec();
+    if let Some(content_type) = content_type {
+        headers.push(("content-type", content_type));
+    }
+    seed_s3_object_with_headers(objects, key, body, &headers);
+}
+
+/// Read back every header the stub stored for one object, in the same
+/// lower-case shape the transfer copy keeps.
+pub fn s3_object_headers(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let map = objects.lock().unwrap_or_else(|p| p.into_inner());
+    let value: serde_json::Value =
+        serde_json::from_str(map.get(&format!("\u{0}meta\u{0}{key}"))?).ok()?;
+    let headers = value.get("headers")?.as_object()?;
+    Some(
+        headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .as_str()
+                    .map(|value| (name.clone(), value.to_string()))
+            })
+            .collect(),
+    )
 }
 
 /// Read back a stub object's stored headers: content type plus the
@@ -456,24 +487,12 @@ pub fn s3_object_meta(
     objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     key: &str,
 ) -> Option<(Option<String>, std::collections::BTreeMap<String, String>)> {
-    let map = objects.lock().unwrap_or_else(|p| p.into_inner());
-    let value: serde_json::Value =
-        serde_json::from_str(map.get(&format!("\u{0}meta\u{0}{key}"))?).ok()?;
-    let content_type = value
-        .get("contentType")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let metadata = value
-        .get("metadata")
-        .and_then(|v| v.as_object())
-        .map(|map| {
-            map.iter()
-                .filter_map(|(key, value)| {
-                    value.as_str().map(|value| (key.clone(), value.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let headers = s3_object_headers(objects, key)?;
+    let content_type = headers.get("content-type").cloned();
+    let metadata = headers
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("x-amz-meta-"))
+        .collect();
     Some((content_type, metadata))
 }
 

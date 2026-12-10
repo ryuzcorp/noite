@@ -983,17 +983,39 @@
       },
       "D1View": {
         "properties": {
+          "binding": {
+            "description": "Configured binding name (`binding`), when the deployed config declares\none: what the app's code binds, which may differ from the display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cell": {
+            "description": "Portable cell the database's bytes live at:\n`__D1Database:<hex>` from Cello's `d1_cell_scope(identity)`.",
+            "type": "string"
+          },
           "database": {
-            "description": "Deployed D1 database identity (`database_name`).",
+            "description": "Configured display name (`database_name`).",
+            "type": "string"
+          },
+          "identity": {
+            "description": "Canonical Cello database identity: `database_id` when set, otherwise\nthe display name, exactly as Cello 0.3.9 `read_d1_project` derives it.",
+            "type": "string"
+          },
+          "keyPrefix": {
+            "description": "Destination key prefix holding this cell's objects:\n`{destinationPrefix}/{fleetPrefix}cells/{cell}`.",
             "type": "string"
           },
           "verification": {
-            "description": "Always `required_at_import`: no dump is produced from the fenced\nsource. The database's bytes are the exported `cells/d1:*` cell\nobjects; an importer restores a detached copy, then runs\n`cello d1 export` and `PRAGMA integrity_check` there.",
+            "description": "Always `required_at_import`: no dump is produced from the fenced\nsource. An importer restores a detached copy of the exported cell,\nthen runs `cello d1 export` and `PRAGMA integrity_check` there.",
             "type": "string"
           }
         },
         "required": [
           "database",
+          "identity",
+          "cell",
+          "keyPrefix",
           "verification"
         ],
         "type": "object"
