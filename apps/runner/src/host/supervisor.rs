@@ -3581,6 +3581,29 @@ mod tests {
             .expect("spawn sleep")
     }
 
+    /// Spawn a shell that prints `ready` on stdout after installing its TERM
+    /// disposition, and wait for that line: the test needs the trap in place
+    /// before it signals, or it measures the default disposition instead.
+    async fn ready_child(args: &[&str]) -> Child {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = Command::new("sh")
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn shell");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        let line = lines
+            .next_line()
+            .await
+            .expect("ready read")
+            .expect("ready line");
+        assert_eq!(line, "ready");
+        child
+    }
+
     /// A quiesce must be able to tell a self-completed exit from a chop: the
     /// stop now reports the observed fate instead of discarding it.
     #[tokio::test]
@@ -3588,44 +3611,27 @@ mod tests {
         let procs = new_procs();
 
         let graceful = "quiesce-graceful";
+        let child = ready_child(&[
+            "-c",
+            "trap 'exit 0' TERM; echo ready; while :; do sleep 0.1; done",
+        ])
+        .await;
         {
             let mut map = procs.lock().await;
-            map.insert(
-                graceful.into(),
-                FleetEntry::test_entry(
-                    Command::new("sh")
-                        .args(["-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"])
-                        .kill_on_drop(true)
-                        .spawn()
-                        .expect("spawn exit"),
-                ),
-            );
+            map.insert(graceful.into(), FleetEntry::test_entry(child));
         }
-        // Let the shell install its trap: a SIGTERM before it does is the
-        // default (signal) disposition, which is a different, unproven fate.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             stop_fleet(&procs, graceful, StopGrace::NORMAL).await,
             StopOutcome::Exited { code: Some(0) }
         );
 
         let stubborn = "quiesce-stubborn";
+        let child =
+            ready_child(&["-c", "trap '' TERM; echo ready; while :; do sleep 60; done"]).await;
         {
             let mut map = procs.lock().await;
-            map.insert(
-                stubborn.into(),
-                FleetEntry::test_entry(
-                    Command::new("sh")
-                        .args(["-c", "trap '' TERM; while :; do sleep 60; done"])
-                        .kill_on_drop(true)
-                        .spawn()
-                        .expect("spawn stubborn"),
-                ),
-            );
+            map.insert(stubborn.into(), FleetEntry::test_entry(child));
         }
-        // Same trap-install race as above: a SIGTERM before `trap ''` runs
-        // is the default disposition, not the ignore this case tests.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let grace = StopGrace {
             kill: Duration::from_millis(200),
             term: Duration::from_millis(300),

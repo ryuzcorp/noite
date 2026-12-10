@@ -830,15 +830,27 @@ mod tests {
         h.finish().await;
     }
 
-    fn drain_child(code: i32) -> tokio::process::Child {
-        tokio::process::Command::new("sh")
+    async fn drain_child(code: i32) -> tokio::process::Child {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = tokio::process::Command::new("sh")
             .args([
                 "-c",
-                &format!("trap 'exit {code}' TERM; while :; do sleep 0.1; done"),
+                &format!("trap 'exit {code}' TERM; echo ready; while :; do sleep 0.1; done"),
             ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .expect("drain child")
+            .expect("drain child");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        let line = lines
+            .next_line()
+            .await
+            .expect("ready read")
+            .expect("ready line");
+        assert_eq!(line, "ready");
+        child
     }
 
     #[tokio::test]
@@ -848,8 +860,8 @@ mod tests {
         let bad = h.seed_app("fence-drain-cut").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
 
-        crate::host::supervisor::test_insert_child(&h.state.procs, &app.slug, drain_child(0)).await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        crate::host::supervisor::test_insert_child(&h.state.procs, &app.slug, drain_child(0).await)
+            .await;
         let (status, body) = http(
             &h,
             "POST",
@@ -863,8 +875,8 @@ mod tests {
         assert_eq!(body["durability"], "certified");
         assert_eq!(body["code"], Value::Null);
 
-        crate::host::supervisor::test_insert_child(&h.state.procs, &bad.slug, drain_child(4)).await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        crate::host::supervisor::test_insert_child(&h.state.procs, &bad.slug, drain_child(4).await)
+            .await;
         let (status, body) = http(
             &h,
             "POST",
