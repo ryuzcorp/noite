@@ -143,6 +143,10 @@ jobs:
           workspaces: apps/runner
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         timeout-minutes: 3
+      # The ingress-owner enforcement probe applies a real nft table as root.
+      - name: install nftables
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install -y nftables
       - name: build test binaries
         timeout-minutes: 20
         run: cargo test --locked --no-run

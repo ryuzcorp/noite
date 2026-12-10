@@ -1,0 +1,5 @@
+### Security
+
+- External ingress (`NOITE_INGRESS=external`) now requires `NOITE_EXTERNAL_INGRESS_UID`, the co-located authority's non-root uid outside the build/app/fleet uid ranges. The runner installs a strict nft OUTPUT allowlist for the edge `ip:port`: one trusted-uid accept followed by a global reject for every other local uid, v4 and v6, before Caddy starts. Tenant/build/fleet uids can no longer dial the loopback edge to inject `X-Forwarded-For` / `CF-Connecting-IP` or poison hook/rate-limit identity.
+- `/ready` re-reads the live `inet noite` output chain and fails if the trusted accept/global reject is missing, widened to another uid, or ordered after the reject. It also publishes `edge_ingress: {mode, bind, trusted_uid, policy, netns}`; `policy` is `owner-match` only after that live check. The authority must verify the same uid, bind and netns before trusting the hop.
+- Operators need `CAP_NET_ADMIN` and `nft` in the runner container, and the authority must share the runner's network namespace. `single` tenancy refuses external ingress because it has no tenant uid separation or egress policy.

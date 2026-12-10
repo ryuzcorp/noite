@@ -108,6 +108,31 @@ fn record_applied_storage(storage: &Storage) {
 /// What one install polices: the per-app build range plus, in hosted
 /// tenancy, the per-project range (one uid per project for fleets AND
 /// builds) with per-uid loopback allowances for each fleet's own ports.
+/// The one local uid allowed to dial the external-ingress loopback edge.
+/// The strict OUTPUT allowlist accepts it and rejects every other uid on
+/// that exact ip:port, so a tenant/build/fleet uid cannot present spoofed
+/// `X-Forwarded-For` / `CF-Connecting-IP` to Caddy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngressEdge {
+    pub uid: u32,
+    pub host: IpAddr,
+    pub port: u16,
+}
+
+/// Parse the operator's ingress uid and the canonical loopback edge bind.
+pub fn ingress_edge(uid: u32, raw_bind: &str) -> Result<IngressEdge, String> {
+    let bind = crate::host::tunnel::parse_edge_bind(Some(raw_bind))?;
+    let host = bind
+        .host
+        .parse::<IpAddr>()
+        .map_err(|_| format!("ingress edge host {:?} is not an IP literal", bind.host))?;
+    Ok(IngressEdge {
+        uid,
+        host,
+        port: bind.port,
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     pub build: Option<(u32, u32)>,
@@ -117,6 +142,8 @@ pub struct Policy {
     /// API the runner drives), so exactly those stay reachable for that uid
     /// ahead of the loopback reject; every other fleet's ports stay closed.
     pub own_ports: Vec<(u32, Vec<u16>)>,
+    /// The external-ingress loopback allowlist (None outside external mode).
+    pub ingress: Option<IngressEdge>,
 }
 
 /// Keep the storage allowance current: the bundled store's container address
@@ -129,6 +156,7 @@ pub fn spawn_policy_refresh(
     pool: sqlx::SqlitePool,
     build: Option<(u32, u32)>,
     app: Option<(u32, u32)>,
+    ingress: Option<IngressEdge>,
     endpoint: String,
 ) {
     tokio::spawn(async move {
@@ -138,7 +166,7 @@ pub fn spawn_policy_refresh(
             if storage.addrs.is_empty() {
                 continue;
             }
-            let policy = current_policy(&pool, build, app).await;
+            let policy = current_policy(&pool, build, app, ingress.clone()).await;
             if applied_storage() == storage && applied_policy() == policy {
                 continue;
             }
@@ -159,6 +187,7 @@ pub async fn current_policy(
     pool: &sqlx::SqlitePool,
     build: Option<(u32, u32)>,
     app: Option<(u32, u32)>,
+    ingress: Option<IngressEdge>,
 ) -> Policy {
     let own_ports = if app.is_some() {
         hosted_own_ports(pool).await
@@ -169,6 +198,7 @@ pub async fn current_policy(
         build,
         app,
         own_ports,
+        ingress,
     }
 }
 
@@ -226,6 +256,7 @@ static APPLIED_POLICY: std::sync::Mutex<Policy> = std::sync::Mutex::new(Policy {
     build: None,
     app: None,
     own_ports: Vec::new(),
+    ingress: None,
 });
 
 fn applied_policy() -> Policy {
@@ -291,6 +322,26 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
     // table that did not exist yet is created empty first so the delete
     // cannot fail.
     let mut rules = Vec::new();
+    // External ingress first, before every other allow (including the
+    // established/replies rule): the authority uid may reach the edge
+    // socket, every other local uid is rejected on that exact ip:port. A
+    // tenant never reaches the DNS/storage/own-port accepts for this
+    // socket, and an already-established tenant flow is cut too.
+    // External ingress: one local uid (the co-located authority) may dial
+    // the loopback edge; every other uid is rejected on that exact ip:port
+    // before any later loopback allowance can match. The accept must come
+    // first; a first-match chain means no other accept can widen it.
+    if let Some(ingress) = &policy.ingress {
+        let family = if ingress.host.is_ipv4() { "ip" } else { "ip6" };
+        rules.push(format!(
+            "    meta skuid {} {family} daddr {} tcp dport {} accept",
+            ingress.uid, ingress.host, ingress.port
+        ));
+        rules.push(format!(
+            "    {family} daddr {} tcp dport {} reject",
+            ingress.host, ingress.port
+        ));
+    }
     // Replies first: these rules only restrict connections a tenant *opens*.
     // A reject must never swallow a reply on a connection someone else
     // opened.
@@ -428,8 +479,9 @@ pub async fn ensure(policy: &Policy, storage: &Storage) -> bool {
 }
 
 /// Run `nft` in this container's netns (shared with the sandbox gateway
-/// table, which lives in its own table but the same namespace).
-pub(crate) async fn nft_run(args: &[&str], stdin_text: Option<&str>) -> Result<(), String> {
+/// table, which lives in its own table but the same namespace), returning its
+/// stdout. `kill_on_drop` plus the timeout bounds a wedged netlink call.
+async fn nft_capture(args: &[&str], stdin_text: Option<&str>) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("nft");
     cmd.args(args)
         .env_clear()
@@ -452,11 +504,159 @@ pub(crate) async fn nft_run(args: &[&str], stdin_text: Option<&str>) -> Result<(
         }
     }
     match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await {
-        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
         Ok(Ok(out)) => Err(String::from_utf8_lossy(&out.stderr).into_owned()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("nft timed out".to_string()),
     }
+}
+
+/// Apply or inspect `nft` without exposing stdout.
+pub(crate) async fn nft_run(args: &[&str], stdin_text: Option<&str>) -> Result<(), String> {
+    nft_capture(args, stdin_text).await.map(|_| ())
+}
+
+/// Whether the live output chain carries the strict ingress allowlist:
+/// exactly one accept for the trusted uid on the edge ip:port, followed by a
+/// global reject on the same ip:port, with no second uid accepted. Reads the
+/// installed chain every time (a flushed or widened table fails `/ready`),
+/// bounded so a wedged netlink call cannot hang readiness.
+pub async fn ingress_status(uid: u32, raw_bind: &str) -> (bool, String) {
+    let edge = match ingress_edge(uid, raw_bind) {
+        Ok(edge) => edge,
+        Err(e) => return (false, e),
+    };
+    let text = match tokio::time::timeout(
+        Duration::from_secs(2),
+        nft_capture(&["list", "chain", "inet", "noite", "output"], None),
+    )
+    .await
+    {
+        Ok(Ok(text)) => text,
+        Ok(Err(e)) => return (false, format!("ingress allowlist unreadable: {e}")),
+        Err(_) => return (false, "ingress allowlist probe timed out".to_string()),
+    };
+    match check_ingress_rules(&text, &edge) {
+        Ok(()) => (
+            true,
+            format!(
+                "ingress allowlist uid {} on {}:{}",
+                edge.uid, edge.host, edge.port
+            ),
+        ),
+        Err(e) => (false, e),
+    }
+}
+
+/// This process's network-namespace inode, for the `/ready` ingress proof.
+/// The co-located authority must report the same value before it trusts the
+/// loopback hop; a different netns cannot reach this loopback in the first
+/// place, but the explicit value keeps a future socket/TCP change honest.
+pub fn netns_inode() -> String {
+    std::fs::metadata("/proc/self/ns/net")
+        .map(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino().to_string()
+        })
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// The strict-rule parse behind [`ingress_status`], split out so a unit test
+/// pins missing, widened and reordered rules without a live netns.
+pub fn check_ingress_rules(chain: &str, edge: &IngressEdge) -> Result<(), String> {
+    let family = if edge.host.is_ipv4() { "ip" } else { "ip6" };
+    let expected_accept = format!(
+        "meta skuid {} {family} daddr {} tcp dport {} accept",
+        edge.uid, edge.host, edge.port
+    );
+    let expected_reject = format!(
+        "{family} daddr {} tcp dport {} reject",
+        edge.host, edge.port
+    );
+    let rules: Vec<&str> = chain
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("table ")
+                && !line.starts_with("chain ")
+                && *line != "}"
+                && !line.starts_with("type filter")
+        })
+        .collect();
+
+    let first = rules.first().copied().unwrap_or("");
+    let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if first != expected_accept {
+        return Err(format!(
+            "ingress allowlist does not start with the trusted accept on {family} daddr {} tcp dport {}",
+            edge.host, edge.port
+        ));
+    }
+    let second = rules.get(1).copied().unwrap_or("");
+    let second = second.split_whitespace().collect::<Vec<_>>().join(" ");
+    if second != expected_reject && !second.starts_with(&format!("{expected_reject} with ")) {
+        return Err(format!(
+            "ingress allowlist does not follow the trusted accept with the global reject on {family} daddr {} tcp dport {}",
+            edge.host, edge.port
+        ));
+    }
+    for line in rules.iter().skip(2) {
+        if !line.ends_with(" accept") {
+            continue;
+        }
+        // Established replies and the DNS allowance cannot match the edge
+        // socket. Every other later accept must be proven not to cover the
+        // edge port; a broad no-dport accept or a set/range containing it
+        // fails closed.
+        if line.contains("ct state") || line.contains("ct original proto-dst") {
+            continue;
+        }
+        if accept_covers_port(line, edge.port) {
+            return Err(format!(
+                "ingress allowlist has a later accept that can cover {family} daddr {} tcp dport {}: {line}",
+                edge.host, edge.port
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an accept rule's `dport` expression admits `port` (or the rule is
+/// broad enough to admit every port). Used only for later accepts: the two
+/// proof rules themselves are compared token-for-token above.
+fn accept_covers_port(line: &str, port: u16) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let Some(at) = tokens.iter().position(|token| *token == "dport") else {
+        return true;
+    };
+    let spec = tokens[at + 1..tokens.len().saturating_sub(1)].join(" ");
+    let spec = spec.trim().trim_start_matches('{').trim_end_matches('}');
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((low, high)) = part.split_once('-') {
+            if let (Ok(low), Ok(high)) = (low.trim().parse::<u16>(), high.trim().parse::<u16>()) {
+                if low <= port && port <= high {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        } else if let Ok(value) = part.parse::<u16>() {
+            if value == port {
+                return true;
+            }
+        } else {
+            // A named service or unparsed set: fail closed, not proof.
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -471,6 +671,7 @@ mod tests {
             build: BUILD,
             app: None,
             own_ports: Vec::new(),
+            ingress: None,
         }
     }
 
@@ -479,7 +680,185 @@ mod tests {
             build: BUILD,
             app: APP,
             own_ports: vec![(200_000, vec![30001, 31001])],
+            ingress: None,
         }
+    }
+
+    fn ingress_policy() -> Policy {
+        Policy {
+            build: BUILD,
+            app: APP,
+            own_ports: Vec::new(),
+            ingress: Some(super::IngressEdge {
+                uid: 20_000,
+                host: "127.0.0.1".parse().unwrap(),
+                port: 8091,
+            }),
+        }
+    }
+
+    #[test]
+    fn ingress_allowlist_is_strict_and_precedes_the_loopback_reject() {
+        let rules = ruleset(&ingress_policy(), &Storage::default());
+        let accept = rules
+            .find("meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept")
+            .expect("trusted uid accept");
+        let reject = rules
+            .find("ip daddr 127.0.0.1 tcp dport 8091 reject")
+            .expect("global edge reject");
+        let loopback = rules
+            .find("meta skuid 10030-11053 ip daddr 127.0.0.0/8 reject")
+            .expect("general loopback reject");
+        assert!(accept < reject, "accept must come before the reject");
+        assert!(
+            reject < loopback,
+            "edge reject must come before the broad block"
+        );
+        // The trusted uid is not in the tenant ranges and is the only accept
+        // on that exact socket.
+        assert_eq!(rules.matches("tcp dport 8091 accept").count(), 1);
+    }
+
+    #[test]
+    fn ingress_allowlist_check_rejects_missing_widened_and_reordered_rules() {
+        let edge = super::IngressEdge {
+            uid: 20_000,
+            host: "127.0.0.1".parse().unwrap(),
+            port: 8091,
+        };
+        let good = "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n ct state established,related accept\n meta skuid 20000 ip daddr { 10.0.0.7 } tcp dport 9000 accept\n}\n";
+        assert!(super::check_ingress_rules(good, &edge).is_ok());
+        // nft renders the default reject as `reject with icmp port-unreachable`.
+        assert!(super::check_ingress_rules(
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject with icmp port-unreachable\n}\n",
+            &edge
+        )
+        .is_ok());
+        for bad in [
+            // missing either proof rule
+            "chain output {\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // range uid: contains the trusted uid as a substring, but admits tenants
+            "chain output {\n meta skuid 20000-201023 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // another uid and a port prefix
+            "chain output {\n meta skuid 200001 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 80910 accept\n ip daddr 127.0.0.1 tcp dport 80910 reject\n}\n",
+            // broad prefix before the proof rules
+            "chain output {\n ip daddr 127.0.0.0/8 tcp dport 8091 accept\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // reject before accept
+            "chain output {\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n}\n",
+            // a later accept for the same port or a set containing it
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 ip daddr 127.0.0.1 tcp dport 8091 accept\n}\n",
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 ip daddr 127.0.0.1 tcp dport { 9000, 8091 } accept\n}\n",
+            // a broad no-dport accept after the proof rules
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 accept\n}\n",
+        ] {
+            assert!(
+                super::check_ingress_rules(bad, &edge).is_err(),
+                "accepted widened chain: {bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs root, nft and CAP_NET_ADMIN; runs in the hosted privileged job"]
+    fn hostile_ingress_owner_allowlist_enforced() {
+        use std::os::unix::process::CommandExt;
+
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skip: ingress enforcement probe needs root");
+            return;
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let trusted = 23_456u32;
+        let tenant = 23_457u32;
+        let policy = Policy {
+            ingress: Some(super::IngressEdge {
+                uid: trusted,
+                host: "127.0.0.1".parse().unwrap(),
+                port,
+            }),
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            rt.block_on(super::ensure(&policy, &Storage::default())),
+            "nft policy must install"
+        );
+        let bind = format!("127.0.0.1:{port}");
+        let (ok, detail) = rt.block_on(super::ingress_status(trusted, &bind));
+        assert!(
+            ok,
+            "live /ready proof must parse the applied chain: {detail}"
+        );
+        let probe = |uid: u32| {
+            std::process::Command::new("/bin/bash")
+                .arg("-c")
+                .arg(format!("exec 3<>/dev/tcp/127.0.0.1/{port}"))
+                .current_dir("/")
+                .uid(uid)
+                .status()
+                .expect("spawn ingress probe")
+        };
+        let tenant_status = probe(tenant);
+        assert!(
+            !tenant_status.success(),
+            "a tenant uid must not dial the loopback edge"
+        );
+        assert!(
+            wait_accept(&listener, std::time::Duration::from_millis(400)).is_none(),
+            "a tenant connection reached the edge listener"
+        );
+        let trusted_status = probe(trusted);
+        assert!(
+            trusted_status.success(),
+            "the trusted uid must dial the loopback edge"
+        );
+        assert!(
+            wait_accept(&listener, std::time::Duration::from_secs(2)).is_some(),
+            "the trusted connection was not accepted"
+        );
+        // A broad rule inserted before the proof must make /ready fail even
+        // though the exact trusted accept/reject are still present.
+        let port_s = port.to_string();
+        rt.block_on(super::nft_run(
+            &[
+                "insert",
+                "rule",
+                "inet",
+                "noite",
+                "output",
+                "ip",
+                "daddr",
+                "127.0.0.0/8",
+                "tcp",
+                "dport",
+                &port_s,
+                "accept",
+            ],
+            None,
+        ))
+        .expect("insert adversarial rule");
+        let (ok, detail) = rt.block_on(super::ingress_status(trusted, &bind));
+        assert!(!ok, "widened live chain must fail /ready: {detail}");
+        let _ = rt.block_on(super::nft_run(&["delete", "table", "inet", "noite"], None));
+    }
+
+    #[cfg(unix)]
+    fn wait_accept(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> Option<std::net::TcpStream> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if let Ok((stream, _)) = listener.accept() {
+                return Some(stream);
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(5));
+        }
+        None
     }
 
     #[test]

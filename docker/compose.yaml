@@ -57,6 +57,10 @@ services:
       NOITE_TUNNEL_METRICS: ${NOITE_TUNNEL_METRICS:-}
       NOITE_TUNNEL_EDGE_UPSTREAM: ${NOITE_TUNNEL_EDGE_UPSTREAM:-}
       NOITE_TUNNEL_PUBLIC_API: ${NOITE_TUNNEL_PUBLIC_API:-}
+      # External ingress: the one local uid (the co-located authority) the
+      # nft OUTPUT allowlist lets dial the loopback edge. Required with
+      # NOITE_INGRESS=external; must sit outside every tenant uid range.
+      NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:-}
       # Unset = on except a `localhost` base; `off` behind a terminating proxy.
       CADDY_AUTO_HTTPS: ${CADDY_AUTO_HTTPS:-}
       HTTP_PORT: ${HTTP_PORT:-9080}
