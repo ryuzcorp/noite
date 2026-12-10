@@ -921,6 +921,16 @@ async fn write_routes_file_atomic(path: &Path, next: &str) -> std::io::Result<()
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp).await?;
+    // `create` mode only applies when the temp file is new. A leftover
+    // 0644 temp from an interrupted write must be tightened on the open
+    // descriptor before any secret byte is written, so the write→chmod
+    // window disappears even for that case.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+    }
     {
         use tokio::io::AsyncWriteExt;
         file.write_all(next.as_bytes()).await?;
@@ -2166,7 +2176,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn route_table_temp_file_is_owner_only_from_creation() {
+    async fn route_table_temp_file_is_owner_only_even_when_preexisting() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
@@ -2179,13 +2189,26 @@ mod tests {
         ));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("routes.json");
-        write_routes_file_atomic(&path, "{}").await.unwrap();
+        let tmp = dir.join("routes.json.tmp");
+        // An interrupted previous write can leave a world-readable temp. It
+        // must be tightened before the new secret is written, not after.
+        tokio::fs::write(&tmp, "previous").await.unwrap();
+        tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+        write_routes_file_atomic(&path, "{\"secret\":\"value\"}")
+            .await
+            .unwrap();
         let mode = tokio::fs::metadata(&path)
             .await
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "routes file is owner-only");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "{\"secret\":\"value\"}"
+        );
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
