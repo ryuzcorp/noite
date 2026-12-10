@@ -52,7 +52,7 @@ Every destination object is read back and checked for size, SHA-256 and metadata
 
 ## Idempotency and retries
 
-`operationKey` is the receipt key. Replaying the same key and destination returns the stored receipt; a different destination is `409 idempotency_key_mismatch`. A failed key is closed and needs a new key. A non-empty destination prefix is refused, so a failed partial copy is never silently resumed over.
+`operationKey` is the receipt key. Replaying the same key and destination returns the stored receipt; a different destination is `409 idempotency_key_mismatch`. A failed key is closed and needs a new key. If a caller loses its claim to a stale-lease retry, completion answers `409 transfer_claim_lost` instead of a 200 without a receipt; use a fresh key and prefix. A non-empty destination prefix is refused, so a failed partial copy is never silently resumed over.
 
 ## Limits
 

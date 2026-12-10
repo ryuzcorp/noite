@@ -57,7 +57,7 @@ pub(super) struct TransferApi;
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not instance:state/admin or not scoped to this project"),
         (status = 404, description = "No such project"),
-        (status = 409, description = "Idempotency conflict, source not held, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_source_not_held, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_integrity_failed)"),
+        (status = 409, description = "Idempotency conflict, source not held, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_source_not_held, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_integrity_failed, transfer_claim_lost)"),
         (status = 500, description = "Object store, git, D1 or local spool failure")
     ),
     security(("grant" = []))

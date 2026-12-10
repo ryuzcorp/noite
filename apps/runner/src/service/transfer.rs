@@ -1613,21 +1613,25 @@ mod tests {
     #[tokio::test]
     async fn an_old_token_cannot_close_a_newer_claim() {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let Claim::Run(old) = claim(&pool, "p", "k", "principal", "hash").await.unwrap() else {
+        let Claim::Run(_first) = claim(&pool, "p", "k", "principal", "hash").await.unwrap() else {
             panic!("fresh claim");
         };
+        // The superseded caller's token is the backdated value itself, years
+        // away from the reset token, so the fence is exercised deterministically.
+        let aged = "2000-01-01T00:00:00.000Z";
         sqlx::query(
-            "UPDATE transfer_export SET started_at = '2000-01-01T00:00:00.000Z' \
+            "UPDATE transfer_export SET started_at = ? \
              WHERE project_id = 'p' AND operation_key = 'k'",
         )
+        .bind(aged)
         .execute(&pool)
         .await
         .unwrap();
         let Claim::Run(new) = claim(&pool, "p", "k", "principal", "hash").await.unwrap() else {
             panic!("stale claim is reclaimed");
         };
-        assert_ne!(old, new);
-        mark_failed(&pool, "p", "k", &old).await;
+        assert_ne!(aged, new);
+        mark_failed(&pool, "p", "k", aged).await;
         let (status, started): (String, String) = sqlx::query_as(
             "SELECT status, started_at FROM transfer_export \
              WHERE project_id = 'p' AND operation_key = 'k'",
