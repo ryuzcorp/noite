@@ -1085,3 +1085,5 @@ func TestAuthzMintsAFreshRequestID(t *testing.T) {
 		t.Fatalf("timestamp %q is %v old", ts, d)
 	}
 }
+
+func TestCIGateProbeFails(t *testing.T) { t.Fatal("ci gate probe: edge must fail") }
