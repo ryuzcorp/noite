@@ -4622,7 +4622,7 @@
         "type": "object"
       },
       "UsagePage": {
-        "description": "Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's\n`cursor`, and is `None` when this page is the last one.",
+        "description": "Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's\n`cursor` and is `None` on the last page, while `resume_cursor` names the\nlast emitted record on every non-empty page (the final one included).",
         "properties": {
           "feedVersion": {
             "description": "Feed semantics version: 2 certifies stable `recordId` on every record,\n`resumeCursor` on every non-empty page, and revision-checked\n`d1_bytes` samples. Absent on pre-v2 feeds.",
