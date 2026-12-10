@@ -1930,12 +1930,222 @@ impl BuildLog for DeployBuildLog<'_, '_> {
     }
 }
 
+/// Upper bound on a plausible builder-stage measurement (24 h). A longer
+/// monotonic elapsed is a clock anomaly, not a real build: the outcome is
+/// unknown (omit), never a clamped understatement.
+const MAX_BUILD_STAGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// One monotonic elapsed reading as persisted milliseconds. `None` (unknown)
+/// only when the reading cannot be a real build duration; a measured
+/// sub-millisecond stage is `0`, which is not the same as unknown.
+fn measured_stage_ms(elapsed: Duration) -> Option<i64> {
+    i64::try_from(elapsed.as_millis())
+        .ok()
+        .filter(|ms| *ms <= MAX_BUILD_STAGE_MS)
+}
+
+/// The tenant builder-stage stopwatch shared by a deploy and a build check.
+/// It starts at the first tenant step — CI workflow, install, or a build
+/// command — never at queue admission, the source fetch or sandbox setup,
+/// and it is idempotent so a later step cannot reset the start.
+#[derive(Default)]
+pub(crate) struct BuildStageClock {
+    started: Option<std::time::Instant>,
+}
+
+impl BuildStageClock {
+    fn start(&mut self) {
+        if self.started.is_none() {
+            self.started = Some(std::time::Instant::now());
+        }
+    }
+
+    /// The measured builder-stage duration, `None` until a tenant step ran.
+    fn elapsed_ms(&self) -> Option<i64> {
+        measured_stage_ms(self.started?.elapsed())
+    }
+}
+
+/// The tenant builder steps a deploy and a build-only check share: the
+/// Noite CI workflow, or the package manager install plus Wrangler/package
+/// `build`. Returns whether the tree produced a build (CI ran or a build
+/// command ran), which the caller uses to decide where the deploy root may
+/// come from. The stopwatch covers exactly this work.
+#[allow(clippy::too_many_arguments)] // run_build_stage's context, minus what this stage does not use
+async fn run_builder_steps<L: BuildLog + ?Sized>(
+    cfg: &Config,
+    app_id: &str,
+    src_dir: &Path,
+    work: &Path,
+    sb: &Sandbox<'_>,
+    manager: Option<&package_manager::PackageManager>,
+    package: Option<&serde_json::Value>,
+    log: &mut L,
+    clock: &mut BuildStageClock,
+) -> anyhow::Result<bool> {
+    let step_timeout = Duration::from_secs(cfg.build_timeout_s);
+    // Noite CI (SPEC): a repo-root `noite.ci.yaml` runs the jobs in
+    // containers and replaces the built-in install/build; the workflow must
+    // leave a `dist/` for the deploy. A failure here runs no release or
+    // activate, so the live version is untouched. The engine is the shared
+    // `ryuz_workflow` crate (parsed here, integrated here); its events format
+    // into the same log lines the deploy progress records.
+    let mut ci_ran = false;
+    if cfg.ci_enabled {
+        match tokio::fs::read_to_string(src_dir.join(CI_CONFIG_NAME)).await {
+            Ok(contents) => {
+                let workflow = ryuz_workflow::parse(&contents)
+                    .with_context(|| format!("{CI_CONFIG_NAME} is invalid"))?;
+                log.step("ci", CI_CONFIG_NAME).await?;
+                let cores = crate::host::memory::cores().max(1) as u64;
+                // Effective budgets for this container: it is sized from
+                // these whether or not cgroup containment is active (without
+                // containment the cgroup globals stay unset, so the
+                // globals-based flags would silently vanish here).
+                let (ci_memory_mb, ci_cpu_cores) = ci_container_budgets(cfg.build_memory_mb, cores);
+                let mut ci_env: Vec<(String, String)> = sb
+                    .env
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect();
+                // The runner's own V8 ceiling, like the built-in steps — but
+                // RAM-only: CI containers run with `--memory-swap` equal to
+                // `--memory`, so there is no swap allowance to extend into.
+                // CI config (workflow/job/step) env applies over this default
+                // downstream, so a step may still override it inside its own
+                // memory-capped container; tenant `NODE_OPTIONS` rows are
+                // dropped upstream, so this default is always the runner's.
+                if let Some(flag) = exec::node_heap_flag_for(ci_memory_mb, 0) {
+                    ci_env.push(("NODE_OPTIONS".to_string(), flag));
+                }
+                // The runner's own pnpm worker cap, like the heap ceiling
+                // above (a CI step may likewise override it; tenant
+                // `PNPM_MAX_WORKERS` rows are dropped upstream).
+                if let Some(workers) = exec::pnpm_workers_flag_for(ci_memory_mb, ci_cpu_cores) {
+                    ci_env.push(("PNPM_MAX_WORKERS".to_string(), workers));
+                }
+                let settings = ryuz_workflow::Settings {
+                    docker_bin: cfg.ci_docker_bin.clone(),
+                    default_image: cfg.ci_default_image.clone(),
+                    allowed_images: cfg.ci_allowed_images.clone(),
+                    network: cfg.ci_network.clone(),
+                    memory_mb: ci_memory_mb,
+                    cpus: ci_cpu_cores as f64,
+                    uid: sb.uid.unwrap_or(0),
+                    gid: sb.gid.unwrap_or(0),
+                    cache_volume: Some(ci_cache_volume(cfg, app_id)),
+                    env: ci_env,
+                    container_prefix: "noite-ci".to_string(),
+                    artifact_dir: Some("dist".to_string()),
+                    platform: None,
+                    pull: ryuz_workflow::PullPolicy::Missing,
+                    max_parallel: 1,
+                    run_timeout: None,
+                };
+                // The engine's events begin only after it validated the run
+                // (settings, work dir, image allowlist) and started a job; the
+                // first `StepStarted` is the first real workflow step, so a
+                // pre-run rejection or a container that never starts stays
+                // unknown instead of measuring orchestration as build time.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
+                let running =
+                    ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
+                        let step_started =
+                            matches!(&event, ryuz_workflow::Event::StepStarted { .. });
+                        if let Some(line) = ryuz_workflow::format_event(&event) {
+                            let _ = tx.send((line, step_started));
+                        }
+                    });
+                tokio::pin!(running);
+                let outcome = loop {
+                    tokio::select! {
+                        Some((line, step_started)) = rx.recv() => {
+                            if step_started {
+                                clock.start();
+                            }
+                            log
+                                .log(&format!("{line}\n"))
+                                .await?;
+                        }
+                        result = &mut running => break result?,
+                    }
+                };
+                while let Ok((line, step_started)) = rx.try_recv() {
+                    if step_started {
+                        clock.start();
+                    }
+                    log.log(&format!("{line}\n")).await?;
+                }
+                if !outcome.success() {
+                    let failed = outcome
+                        .jobs
+                        .iter()
+                        .filter(|job| !job.success())
+                        .map(|job| job.name.as_str())
+                        .collect::<Vec<_>>();
+                    anyhow::bail!("{CI_CONFIG_NAME} failed: {}", failed.join(", "));
+                }
+                if outcome.artifact_path.is_none() {
+                    anyhow::bail!("{CI_CONFIG_NAME} finished but produced no dist/ to deploy");
+                }
+                exec::check_work_quota(work, cfg.build_max_mb)?;
+                ci_ran = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("read noite.ci.yaml"),
+        }
+    }
+    // CI's `dist/` is the build output: let the build-output selection rank it
+    // above a root Wrangler config, exactly as a built-in build does.
+    let mut built = ci_ran;
+    if !ci_ran {
+        let wrangler_build = wrangler_build(src_dir).await?;
+        if let Some(pm) = manager {
+            let (program, args) = pm.install();
+            log.step("install", &format!("{} install ({})", pm.name, pm.reason))
+                .await?;
+            clock.start();
+            let out = exec::run_sandboxed(program, &args, src_dir, sb, step_timeout).await?;
+            log.output(&out).await?;
+            exec::check_work_quota(work, cfg.build_max_mb)?;
+        }
+        // Wrangler's own custom build (`build.command`, run from `build.cwd`)
+        // wins over the package `build` script, as it does for `wrangler deploy`.
+        if let Some(build) = &wrangler_build {
+            log.step("build", &build.command).await?;
+            let cwd = src_dir.join(&build.cwd);
+            clock.start();
+            let out =
+                exec::run_sandboxed("sh", &["-c", &build.command], &cwd, sb, step_timeout).await?;
+            log.output(&out).await?;
+            built = true;
+        } else if let Some(pm) = manager.filter(|_| package.is_some_and(has_build_script)) {
+            let (program, args) = pm.run("build");
+            log.step("build", &format!("{} run build", pm.name)).await?;
+            clock.start();
+            let out = exec::run_sandboxed(program, &args, src_dir, sb, step_timeout).await?;
+            log.output(&out).await?;
+            built = true;
+        }
+        if built {
+            exec::check_work_quota(work, cfg.build_max_mb)?;
+        }
+    }
+    Ok(built)
+}
+
 /// Resolve, sandbox and build one worktree up to the deploy root. Runs the
 /// tenant env resolution, the tenancy/uid gate, the capped build cgroup,
 /// the persistent build cache, install/`build`/Noite CI/`cf` conversion and
 /// the build-output/config resolution — exactly the stages a deploy runs
 /// before its release command. Stops there: no release, no D1 migration,
 /// no `cello deploy`, no activation, no fleet.
+///
+/// `stage_ms` receives the measured tenant builder stage (monotonic
+/// install/build/CI milliseconds) only when one of those steps actually ran:
+/// `None` for a run rejected or failed before the first step, a tree with
+/// nothing to build, or a call whose future was cut mid-stage. The caller
+/// persists it; the value never includes queue wait, fetching or activation.
 #[allow(clippy::too_many_arguments)] // the deploy's own context; a struct would only obscure it
 pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
     pool: &SqlitePool,
@@ -1945,6 +2155,7 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
     work: &Path,
     src_dir: &Path,
     log: &mut L,
+    stage_ms: &mut Option<i64>,
 ) -> anyhow::Result<BuildStage> {
     let tenant = match target.environment() {
         Some(env) => {
@@ -2096,140 +2307,28 @@ pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
     };
 
     exec::check_work_quota(work, cfg.build_max_mb)?;
-    let step_timeout = Duration::from_secs(cfg.build_timeout_s);
-    // Noite CI (SPEC): a repo-root `noite.ci.yaml` runs the jobs in
-    // containers and replaces the built-in install/build; the workflow must
-    // leave a `dist/` for the deploy. A failure here runs no release or
-    // activate, so the live version is untouched. The engine is the shared
-    // `ryuz_workflow` crate (parsed here, integrated here); its events format
-    // into the same log lines the deploy progress records.
-    let mut ci_ran = false;
-    if cfg.ci_enabled {
-        match tokio::fs::read_to_string(src_dir.join(CI_CONFIG_NAME)).await {
-            Ok(contents) => {
-                let workflow = ryuz_workflow::parse(&contents)
-                    .with_context(|| format!("{CI_CONFIG_NAME} is invalid"))?;
-                log.step("ci", CI_CONFIG_NAME).await?;
-                let cores = crate::host::memory::cores().max(1) as u64;
-                // Effective budgets for this container: it is sized from
-                // these whether or not cgroup containment is active (without
-                // containment the cgroup globals stay unset, so the
-                // globals-based flags would silently vanish here).
-                let (ci_memory_mb, ci_cpu_cores) = ci_container_budgets(cfg.build_memory_mb, cores);
-                let mut ci_env: Vec<(String, String)> = step_env
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                    .collect();
-                // The runner's own V8 ceiling, like the built-in steps — but
-                // RAM-only: CI containers run with `--memory-swap` equal to
-                // `--memory`, so there is no swap allowance to extend into.
-                // CI config (workflow/job/step) env applies over this default
-                // downstream, so a step may still override it inside its own
-                // memory-capped container; tenant `NODE_OPTIONS` rows are
-                // dropped upstream, so this default is always the runner's.
-                if let Some(flag) = exec::node_heap_flag_for(ci_memory_mb, 0) {
-                    ci_env.push(("NODE_OPTIONS".to_string(), flag));
-                }
-                // The runner's own pnpm worker cap, like the heap ceiling
-                // above (a CI step may likewise override it; tenant
-                // `PNPM_MAX_WORKERS` rows are dropped upstream).
-                if let Some(workers) = exec::pnpm_workers_flag_for(ci_memory_mb, ci_cpu_cores) {
-                    ci_env.push(("PNPM_MAX_WORKERS".to_string(), workers));
-                }
-                let settings = ryuz_workflow::Settings {
-                    docker_bin: cfg.ci_docker_bin.clone(),
-                    default_image: cfg.ci_default_image.clone(),
-                    allowed_images: cfg.ci_allowed_images.clone(),
-                    network: cfg.ci_network.clone(),
-                    memory_mb: ci_memory_mb,
-                    cpus: ci_cpu_cores as f64,
-                    uid: sandbox_id.unwrap_or(0),
-                    gid: sandbox_id.unwrap_or(0),
-                    cache_volume: Some(ci_cache_volume(cfg, &app.id)),
-                    env: ci_env,
-                    container_prefix: "noite-ci".to_string(),
-                    artifact_dir: Some("dist".to_string()),
-                    platform: None,
-                    pull: ryuz_workflow::PullPolicy::Missing,
-                    max_parallel: 1,
-                    run_timeout: None,
-                };
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let running =
-                    ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
-                        if let Some(line) = ryuz_workflow::format_event(&event) {
-                            let _ = tx.send(line);
-                        }
-                    });
-                tokio::pin!(running);
-                let outcome = loop {
-                    tokio::select! {
-                        Some(line) = rx.recv() => {
-                            log
-                                .log(&format!("{line}\n"))
-                                .await?;
-                        }
-                        result = &mut running => break result?,
-                    }
-                };
-                while let Ok(line) = rx.try_recv() {
-                    log.log(&format!("{line}\n")).await?;
-                }
-                if !outcome.success() {
-                    let failed = outcome
-                        .jobs
-                        .iter()
-                        .filter(|job| !job.success())
-                        .map(|job| job.name.as_str())
-                        .collect::<Vec<_>>();
-                    anyhow::bail!("{CI_CONFIG_NAME} failed: {}", failed.join(", "));
-                }
-                if outcome.artifact_path.is_none() {
-                    anyhow::bail!("{CI_CONFIG_NAME} finished but produced no dist/ to deploy");
-                }
-                exec::check_work_quota(work, cfg.build_max_mb)?;
-                ci_ran = true;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("read noite.ci.yaml"),
-        }
-    }
-    // CI's `dist/` is the build output: let the build-output selection rank it
-    // above a root Wrangler config, exactly as a built-in build does.
-    let mut built = ci_ran;
-    if !ci_ran {
-        let wrangler_build = wrangler_build(src_dir).await?;
-        if let Some(pm) = &manager {
-            let (program, args) = pm.install();
-            log.step("install", &format!("{} install ({})", pm.name, pm.reason))
-                .await?;
-            let out = exec::run_sandboxed(program, &args, src_dir, &sb, step_timeout).await?;
-            log.output(&out).await?;
-            exec::check_work_quota(work, cfg.build_max_mb)?;
-        }
-        // Wrangler's own custom build (`build.command`, run from `build.cwd`)
-        // wins over the package `build` script, as it does for `wrangler deploy`.
-        if let Some(build) = &wrangler_build {
-            log.step("build", &build.command).await?;
-            let cwd = src_dir.join(&build.cwd);
-            let out =
-                exec::run_sandboxed("sh", &["-c", &build.command], &cwd, &sb, step_timeout).await?;
-            log.output(&out).await?;
-            built = true;
-        } else if let Some(pm) = manager
-            .as_ref()
-            .filter(|_| package.as_ref().is_some_and(has_build_script))
-        {
-            let (program, args) = pm.run("build");
-            log.step("build", &format!("{} run build", pm.name)).await?;
-            let out = exec::run_sandboxed(program, &args, src_dir, &sb, step_timeout).await?;
-            log.output(&out).await?;
-            built = true;
-        }
-        if built {
-            exec::check_work_quota(work, cfg.build_max_mb)?;
-        }
-    }
+    // The tenant builder stage is the only time this run measures: install,
+    // the CI workflow, and the build command, starting at the first of them.
+    // Queue wait, source fetch and sandbox setup happened above; everything
+    // after this call (deploy-root validation, migrations, release,
+    // activation) stays out.
+    let mut clock = BuildStageClock::default();
+    let builder = run_builder_steps(
+        cfg,
+        &app.id,
+        src_dir,
+        work,
+        &sb,
+        manager.as_ref(),
+        package.as_ref(),
+        log,
+        &mut clock,
+    )
+    .await;
+    // Capture the measurement *before* propagating a failure: a builder that
+    // ran and then failed consumed exactly this much machine time.
+    *stage_ms = clock.elapsed_ms();
+    let built = builder?;
 
     // `cf` CLI apps declare the Worker in cloudflare.config.ts; generate the
     // wrangler.json Cello deploys, unless the tree or the build has one.
@@ -2465,7 +2564,8 @@ async fn deploy_inner_stages(
     // Sealed values unseal here (stack spec §4.8): the resolved path fails
     // the deploy on any unseal or list failure, never ships a missing or
     // empty secret.
-    let staged = run_build_stage(
+    let mut stage_ms = None;
+    let staged_res = run_build_stage(
         pool,
         cfg,
         app,
@@ -2473,8 +2573,23 @@ async fn deploy_inner_stages(
         work.as_path(),
         src_dir.as_path(),
         &mut DeployBuildLog(progress),
+        &mut stage_ms,
     )
-    .await?;
+    .await;
+    // Persist the measured builder stage before a failure can propagate: a
+    // builder that ran and failed consumed exactly this much machine time. A
+    // persist failure must not mask the build outcome, so it only warns and
+    // leaves the row's NULL (unknown) in place.
+    if let (Some(id), Some(ms)) = (progress.id.as_deref(), stage_ms) {
+        if let Err(e) = db::set_deploy_build_stage_ms(pool, id, ms).await {
+            tracing::warn!(
+                deploy_id = %id,
+                error = %format!("{e:#}"),
+                "deploy: build-stage measurement not persisted"
+            );
+        }
+    }
+    let staged = staged_res?;
     let BuildStage {
         uid: build_uid,
         gid: build_gid,
@@ -2597,6 +2712,11 @@ async fn deploy_inner_stages(
         generated_config::write(&src_dir, &app.slug, plan)?;
     }
     let deploy_root = contained_deploy_root(&src_dir, &deploy_root)?;
+    // Hosted deploy admission: refuse more distinct D1 identities than the
+    // usage sampler reads (same canonical parser), so a tenant cannot stay
+    // unmetered by declaring 17 databases. Standalone/personal installs keep
+    // their existing behaviour.
+    tenant_d1::enforce_hosted_d1_identity_cap(cfg, &deploy_root)?;
     // `release` and `build` are keys the runner consumes: cello deploy
     // refuses any config key it does not know, so drop them once they ran.
     // Cloudflare-only keys Cello refuses are translated away too, and named
@@ -6850,17 +6970,237 @@ mod tests {
         contained_deploy_root, convert_failure_detail, d1_first_row, dead_lock_reclaimable,
         decide_staged_delivery, divert_restore_plan, export_d1_database, failure_summary, go_arch,
         has_build_script, has_pending_tenant_migrations, has_pending_void_migrations,
-        log_migrate_warnings, migrate_void_app, migrate_void_app_staged,
+        log_migrate_warnings, measured_stage_ms, migrate_void_app, migrate_void_app_staged,
         migration_deployment_closed, migration_holder_id_valid, migration_lock_stale,
         parse_serving_pins, parse_wrangler_build, pre_migration_snapshot_dirs_to_prune,
         probe_staged_generation, quoted, refuse_probe_miss, refuse_staged_unavailable,
-        sanitize_snapshot_name, seed_preview_after_migrate, snapshot_object_key,
-        snapshot_production_d1_before_migrate, translate_wrangler_config, wipe_worktree,
-        DeployTarget, DeployTrigger, DivertRestoreStep, HeavyGate, HeavyPriority, MigrateInputs,
-        Progress, SnapshotInputs, StagedDelivery, PRE_MIGRATION_SNAPSHOT_KEEP,
+        run_builder_steps, sanitize_snapshot_name, seed_preview_after_migrate, snapshot_object_key,
+        snapshot_production_d1_before_migrate, translate_wrangler_config, wipe_worktree, BuildLog,
+        BuildStageClock, DeployTarget, DeployTrigger, DivertRestoreStep, HeavyGate, HeavyPriority,
+        MigrateInputs, Progress, Sandbox, SnapshotInputs, StagedDelivery, MAX_BUILD_STAGE_MS,
+        PRE_MIGRATION_SNAPSHOT_KEEP,
     };
     use crate::models::DeployStatus;
     use serde_json::json;
+    use std::time::Duration;
+
+    /// A builder log that records nothing: the measurement tests care only
+    /// about the stopwatch and the step outcome.
+    struct NullLog;
+
+    #[async_trait::async_trait]
+    impl BuildLog for NullLog {
+        async fn step(&mut self, _step: &'static str, _detail: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn log(&mut self, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn output(&mut self, _out: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn builder_sandbox(cache: &std::path::Path) -> Sandbox<'_> {
+        Sandbox {
+            uid: None,
+            gid: None,
+            env: &[],
+            cache: Some(cache),
+            cgroup: None,
+        }
+    }
+
+    /// The builder stopwatch measures only an actual tenant step: a tree with
+    /// nothing to build (or a config rejected before the first step) yields
+    /// unknown, while a step that ran and failed is measured — not dropped
+    /// and not replaced by queue/activation time.
+    #[tokio::test]
+    async fn builder_stage_measures_only_the_tenant_steps() {
+        let cfg = crate::config::config_for_tests();
+        let work = crate::testutil::TempDir::new("noite-stage-work");
+        let cache = crate::testutil::TempDir::new("noite-stage-cache");
+
+        // No CI, no package manager, no build command: no builder step ran,
+        // so there is nothing to measure and nothing built.
+        let empty = crate::testutil::TempDir::new("noite-stage-empty");
+        let mut log = NullLog;
+        let mut clock = BuildStageClock::default();
+        let built = run_builder_steps(
+            &cfg,
+            "stage-empty",
+            empty.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect("an empty tree is not a build failure");
+        assert!(!built);
+        assert_eq!(
+            clock.elapsed_ms(),
+            None,
+            "no builder step must not report 0"
+        );
+
+        // A build command that runs and fails: the actual elapsed time is
+        // measured even though the stage failed.
+        let failing = crate::testutil::TempDir::new("noite-stage-failing");
+        std::fs::write(
+            failing.path().join("wrangler.json"),
+            r#"{"name":"a","build":{"command":"exit 7"}}"#,
+        )
+        .unwrap();
+        let mut log = NullLog;
+        let mut clock = BuildStageClock::default();
+        run_builder_steps(
+            &cfg,
+            "stage-failing",
+            failing.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect_err("exit 7 fails the stage");
+        assert!(
+            clock.elapsed_ms().is_some(),
+            "a failed builder step is still measured"
+        );
+
+        // A config rejected before any step (build cwd escapes the tree) is
+        // unknown: the clock never started.
+        let rejected = crate::testutil::TempDir::new("noite-stage-rejected");
+        std::fs::write(
+            rejected.path().join("wrangler.json"),
+            r#"{"name":"a","build":{"command":"true","cwd":"../up"}}"#,
+        )
+        .unwrap();
+        let mut log = NullLog;
+        let mut clock = BuildStageClock::default();
+        run_builder_steps(
+            &cfg,
+            "stage-rejected",
+            rejected.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect_err("an escaping build cwd is rejected");
+        assert_eq!(
+            clock.elapsed_ms(),
+            None,
+            "pre-build rejection is unknown, never 0"
+        );
+    }
+
+    /// The CI path starts the stopwatch on the engine's first validated
+    /// `StepStarted`, not before `run_with_events`: an allowed workflow whose
+    /// step runs and fails is measured, while an image the allowlist rejects
+    /// (a pre-run refusal that emits no event) stays unknown.
+    #[tokio::test]
+    async fn ci_measures_a_failed_step_but_not_a_rejected_run() {
+        let work = crate::testutil::TempDir::new("noite-ci-work");
+        let cache = crate::testutil::TempDir::new("noite-ci-cache");
+
+        let run = crate::testutil::TempDir::new("noite-ci-run");
+        let docker = run.path().join("docker");
+        std::fs::write(
+            &docker,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake-docker.sh"
+            )),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(run.path().join("step-exit"), "7").unwrap();
+        std::fs::write(
+            run.path().join("noite.ci.yaml"),
+            "jobs:\n  build:\n    image: oven/bun:1.4.4\n    steps:\n      - name: build\n        run: bun run build\n",
+        )
+        .unwrap();
+        let mut cfg = crate::config::config_for_tests();
+        cfg.ci_docker_bin = docker.to_string_lossy().into_owned();
+        let mut log = NullLog;
+        let mut clock = BuildStageClock::default();
+        run_builder_steps(
+            &cfg,
+            "ci-failed",
+            run.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect_err("the failing step fails the CI stage");
+        assert!(
+            clock.elapsed_ms().is_some(),
+            "an allowed step that ran and failed is measured"
+        );
+
+        // Image outside the allowlist: `run_with_events` refuses before it
+        // emits any event, so no step ran and the stage is unknown.
+        let rejected = crate::testutil::TempDir::new("noite-ci-rejected");
+        std::fs::write(
+            rejected.path().join("noite.ci.yaml"),
+            "jobs:\n  build:\n    image: evil:1\n    steps:\n      - name: build\n        run: true\n",
+        )
+        .unwrap();
+        let mut clock = BuildStageClock::default();
+        let mut log = NullLog;
+        run_builder_steps(
+            &cfg,
+            "ci-rejected",
+            rejected.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect_err("a disallowed image is rejected");
+        assert_eq!(
+            clock.elapsed_ms(),
+            None,
+            "a pre-run image rejection is unknown, never 0"
+        );
+    }
+
+    #[test]
+    fn measured_stage_ms_rejects_only_unrepresentable_durations() {
+        assert_eq!(measured_stage_ms(Duration::from_millis(0)), Some(0));
+        assert_eq!(measured_stage_ms(Duration::from_millis(1234)), Some(1234));
+        assert_eq!(
+            measured_stage_ms(Duration::from_millis(MAX_BUILD_STAGE_MS as u64)),
+            Some(MAX_BUILD_STAGE_MS)
+        );
+        assert_eq!(
+            measured_stage_ms(Duration::from_millis(MAX_BUILD_STAGE_MS as u64 + 1)),
+            None,
+            "an implausible monotonic elapsed is unknown, not clamped"
+        );
+    }
+
     /// Instance accepted-config-keys allowlist (stack spec §4.6): a config
     /// using a key outside the allowlist fails the deploy with the key
     /// named, before staging. Runner-consumed keys (`release`, `build`)

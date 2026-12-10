@@ -64,9 +64,9 @@ CREATE TABLE IF NOT EXISTS commit_idempotency (
 -- per-build bundle under `build-checks/<slug>/`), so a later ref move or
 -- draft delete can never change what a queued build reads. `log` keeps the
 -- bounded tail (`log_truncated` records that older bytes were dropped).
--- Terminal rows are receipts: their build_ms reads from `created_at` to
--- `updated_at`, and `finished_at` anchors the documented 24 h read horizon.
--- CREATE-only like every table here.
+-- Terminal rows are receipts: their `build_ms` feed record reads from
+-- `created_at` to `updated_at`, and `finished_at` anchors the documented 24 h
+-- read horizon. CREATE-only like every table here.
 CREATE TABLE IF NOT EXISTS project_build (
   id TEXT PRIMARY KEY NOT NULL,
   project_id TEXT NOT NULL,
@@ -80,7 +80,17 @@ CREATE TABLE IF NOT EXISTS project_build (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   started_at TEXT,
-  finished_at TEXT
+  finished_at TEXT,
+  -- Measured tenant builder stage only: monotonic milliseconds of the shared
+  -- deploy build stage (`deploy::run_build_stage`) from its first tenant step
+  -- (CI workflow, install, or a build command) to that stage finishing or
+  -- failing in this process. Never queue wait, source fetch, sandbox setup,
+  -- deploy-root validation, activation or operator delay. NULL is unknown:
+  -- no builder step ran (rejected/pre-build/no-build), the process crashed or
+  -- its future was cut mid-stage, or the row was already terminal. A
+  -- measured sub-millisecond stage is `0`; an unknown one is never `0`.
+  -- Schema version 303 added it (ALTER, preserving existing rows).
+  build_stage_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_project_build_queue ON project_build(status, created_at);
@@ -194,10 +204,22 @@ CREATE TABLE IF NOT EXISTS deploy (
   -- from the row's own `ERROR:` line. The deploy history shows it in the
   -- row; a successful or in-flight row has none. Schema version 105 added
   -- it. A terminal row is never written again, so `created_at` to
-  -- `updated_at` is how long the deploy took.
+  -- `updated_at` is how long the deploy took (admission to terminal, queue,
+  -- staging and activation included) — that span is not builder time.
   error TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- Measured tenant builder stage only: monotonic milliseconds of
+  -- `deploy::run_build_stage` from its first tenant step (CI workflow,
+  -- install, or a build command) to that stage finishing or failing in this
+  -- process. Never queue/scheduler wait, source fetch, sandbox setup,
+  -- deploy-root validation, migrations, release, activation or operator
+  -- delay. NULL is unknown: no builder step ran (rejected/pre-build/
+  -- no-build), the process crashed or its future was cut mid-stage, or the
+  -- row was already terminal. A measured sub-millisecond stage is `0`; an
+  -- unknown one is never `0`. Schema version 303 added it (ALTER, preserving
+  -- existing rows).
+  build_stage_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_deploy_app ON deploy(app_id);
@@ -1065,6 +1087,42 @@ CREATE TABLE IF NOT EXISTS d1_snapshot (
   size_bytes INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_d1_snapshot_app_db ON d1_snapshot(app_id, database, created_at DESC);
+
+-- Authoritative D1 byte meter (stack spec §4.4/§4.7), written by the bounded
+-- background sampler (`host/d1_usage`) and served as the `d1_bytes` usage
+-- gauge. One row per project holds the latest COMPLETE sample: the sum of
+-- Cello's measured live bytes for every distinct configured production D1
+-- database, the exact `sampledAt`, and the serving-config `revision` the
+-- sample belongs to. The feed only serves a row whose revision still matches
+-- the app's current deployed config; a partial, failed, overflowed or
+-- superseded sample never lands. `bytes` may be 0 only when every configured
+-- database is proven never materialized (`samples[*].materialized = false`).
+-- `serving_generation` / `serving_deployment_id` name the production
+-- activation the sample belongs to; the feed refuses the row once either no
+-- longer matches the target, so an identical-config deploy or rollback is
+-- unknown until resampled.
+-- `samples` is a JSON array of {database, identity, bytes, materialized};
+-- no credential, environment or stderr bytes ever enter this row.
+CREATE TABLE IF NOT EXISTS d1_usage (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  revision TEXT NOT NULL,
+  serving_generation INTEGER NOT NULL DEFAULT 0,
+  serving_deployment_id TEXT NOT NULL DEFAULT '',
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  databases INTEGER NOT NULL,
+  samples TEXT NOT NULL DEFAULT '[]',
+  window TEXT NOT NULL,
+  sampled_at TEXT NOT NULL
+);
+
+-- Fair sampler rotation: one row per project, written after every attempt
+-- (success, partial or error) so a project that never completes still moves
+-- behind the others. `next_attempt_at` is the durable round-robin key; an
+-- app row's DELETE cascades this row away.
+CREATE TABLE IF NOT EXISTS d1_usage_attempt (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  next_attempt_at TEXT NOT NULL
+);
 
 -- Per-project data policies set through PUT …/limits (stack spec §4.7):
 -- log retention in days and D1 snapshots kept per database. Absent means

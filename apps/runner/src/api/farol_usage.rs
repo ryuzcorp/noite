@@ -20,6 +20,15 @@
 //!   hourly peaks across environments).
 //! - `log_bytes`: ingested log bytes per project-hour, summed over the
 //!   project's environments.
+//! - `d1_bytes`: the authoritative D1 byte gauge for a project, read from the
+//!   durable row the bounded background sampler writes (`host::d1_usage`),
+//!   never measured on this request. Window and `sampledAt` name the last
+//!   complete sample (not necessarily the current hour); a stored sample
+//!   whose serving-config revision no longer matches the app, or that could
+//!   not be measured completely, is absent — unknown, never zero. Zero is
+//!   explicit only when every configured database is proven never
+//!   materialized. `durable_bytes` is a different, coarser gauge (all
+//!   non-R2 fleet-prefix bytes incl. engine state) and is never the D1 meter.
 //! - `durable_bytes` / `r2_bytes`: storage gauges for the current hour, measured
 //!   from the bucket at read time: `r2/` prefix bytes are R2 objects, all
 //!   other bytes under the fleet prefix are D1 durability plus co-located
@@ -33,10 +42,23 @@
 //!   prefix. Backups under `backups/` are outside the fleet prefix and never
 //!   counted. There is no separate DO kind and no per-database split.
 //!
+//! Wire identity and cursor semantics (`feedVersion: 2`): every record carries
+//! a stable `recordId` (never an index; build records name their persisted
+//! receipt) so a minute window holding several builds does not collapse them.
+//! Every non-empty page carries `resumeCursor`, the cursor of the last
+//! emitted record — including the final page — while `nextCursor` keeps its
+//! has-more-only meaning. Consumers commit `resumeCursor` as their checkpoint.
+//!
+//! Build `value` is admission-to-terminal wall clock, not measured builder
+//! time. `source` names the persisted receipt (`deploy` or `build`) and
+//! `gapMs`, when the receipt records a start, is the pre-build queue time
+//! included in the value. No estimated builder field is reported.
+//!
 //! At-least-once: counter kinds are stable per `(project, kind, window)`,
 //! but the storage gauges re-emit while their hour is current — a consumer
 //! that polls across an hour boundary sees the gauge twice. Dedupe on
-//! `(project, kind, window)`.
+//! `(project, kind, window, recordId)`; for pre-v2 feeds, `(project, kind,
+//! window)`.
 
 use axum::{
     extract::{Query, State},
@@ -77,13 +99,29 @@ pub struct UsageRecord {
     /// Project id (stable; Outer maps it through its labels).
     pub project: String,
     /// `requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,
-    /// `durable_bytes` or `r2_bytes`.
+    /// `d1_bytes`, `durable_bytes` or `r2_bytes`.
     pub kind: String,
     /// Minute (`…T07:42:00Z`) for per-minute kinds, hour
     /// (`…T07:00:00Z`) for hourly kinds and gauges.
     pub window: String,
     /// Count, milliseconds, or bytes (never negative).
     pub value: i64,
+    /// Stable wire identity, never an index. `build_ms` records name their
+    /// persisted receipt (`build_ms:deploy:<id>` / `build_ms:build:<id>`);
+    /// every other kind is `<kind>:<project>:<window>`.
+    pub record_id: String,
+    /// Exact sample time (`d1_bytes` only); absent for live-measured kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled_at: Option<String>,
+    /// `build_ms` only: which persisted receipt the wall-clock value came
+    /// from (`deploy` or `build`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// `build_ms` only: milliseconds between admission and the recorded
+    /// build start (pre-build queue), when the receipt has `started_at`.
+    /// Never a claim about measured builder time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_ms: Option<i64>,
     /// Intra-window resume position (`updated_at|id` for `build_ms`, empty
     /// otherwise): never serialized, so the wire shape is unchanged. Several
     /// terminal deploys can share one `(window, project, kind)`; without a
@@ -94,15 +132,24 @@ pub struct UsageRecord {
 }
 
 /// Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's
-/// `cursor`, and is `None` when this page is the last one.
+/// `cursor` and is `None` on the last page, while `resume_cursor` names the
+/// last emitted record on every non-empty page (the final one included).
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsagePage {
+    /// Feed semantics version: 2 certifies stable `recordId` on every record,
+    /// `resumeCursor` on every non-empty page, and revision-checked
+    /// `d1_bytes` samples. Absent on pre-v2 feeds.
+    pub feed_version: u32,
     /// Records in `(window, project, kind)` order, at most the limit.
     pub records: Vec<UsageRecord>,
-    /// Cursor for the next page, if more records remain.
+    /// Cursor for the next page, only when more records remain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Cursor of the last emitted record, on every non-empty page (the final
+    /// page included). Committing it as a checkpoint never re-reads a row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_cursor: Option<String>,
 }
 
 /// Query shape of `GET /v2/usage`.
@@ -155,9 +202,13 @@ const KINDS: &[&str] = &[
     "cpu_ms",
     "memory_bytes",
     "log_bytes",
+    "d1_bytes",
     "durable_bytes",
     "r2_bytes",
 ];
+
+/// This build's feed semantics (`UsagePage::feed_version`).
+const FEED_VERSION: u32 = 2;
 
 /// A parsed page cursor: the `(window, project, kind)` triple plus the
 /// optional intra-window resume position. Only `build_ms` pages carry a
@@ -216,6 +267,19 @@ fn page_cursor(record: &UsageRecord) -> String {
     } else {
         format!("{}|{}|{}", record.window, record.project, record.kind)
     }
+}
+
+/// Stable identity for counter/gauge rows: one persisted `(kind, project,
+/// window)` cell. Never an index.
+fn cell_id(kind: &str, project: &str, window: &str) -> String {
+    format!("{kind}:{project}:{window}")
+}
+
+/// Stable identity for one terminal build attempt: the persisted receipt's
+/// table plus its row id, so several attempts in the same minute stay
+/// distinct even though the wire `pos` is not serialized.
+fn attempt_id(table: &str, id: &str) -> String {
+    format!("build_ms:{table}:{id}")
 }
 
 /// Truncate an ISO timestamp to its UTC minute (`…T07:42:11.123Z` →
@@ -328,6 +392,9 @@ pub async fn read_usage(
     if kinds.contains(&"log_bytes") {
         merged.extend(logs_after(&state.pool, project, &since, &cursor.window, want).await?);
     }
+    if kinds.contains(&"d1_bytes") {
+        merged.extend(d1_gauges(state, project, &since, &cursor.window).await);
+    }
     if kinds
         .iter()
         .any(|k| *k == "durable_bytes" || *k == "r2_bytes")
@@ -367,7 +434,8 @@ pub async fn read_usage(
     });
     let has_more = merged.len() > limit;
     let mut records: Vec<UsageRecord> = merged.into_iter().take(limit).collect();
-    let next_cursor = has_more.then(|| records.last().map(page_cursor)).flatten();
+    let resume_cursor = records.last().map(page_cursor);
+    let next_cursor = has_more.then(|| resume_cursor.clone()).flatten();
     // Re-sort defensively: the merge already orders, this is the page
     // invariant in one place.
     records.sort_by(|a, b| {
@@ -386,8 +454,10 @@ pub async fn read_usage(
     });
     audit_read(&state.pool, access, project, "ok").await;
     Ok(UsagePage {
+        feed_version: FEED_VERSION,
         records,
         next_cursor,
+        resume_cursor,
     })
 }
 
@@ -452,11 +522,15 @@ async fn requests_after(
     Ok(rows
         .into_iter()
         .map(|(project, window, value)| UsageRecord {
+            record_id: cell_id("requests", &project, &window),
             project,
             kind: "requests".to_string(),
             window,
             value: value.max(0),
             pos: String::new(),
+            sampled_at: None,
+            source: None,
+            gap_ms: None,
         })
         .collect())
 }
@@ -537,11 +611,15 @@ async fn builds_after(
             _ => continue,
         };
         records.push(UsageRecord {
+            record_id: attempt_id("deploy", &id),
             project,
             kind: "build_ms".to_string(),
             window,
             value: ms,
             pos: format!("{updated_at}|{id}"),
+            sampled_at: None,
+            source: Some("deploy".to_string()),
+            gap_ms: None,
         });
         if records.len() >= want {
             break;
@@ -564,62 +642,75 @@ async fn build_checks_after(
     want: usize,
 ) -> Result<Vec<UsageRecord>, ApiError> {
     let (pos_updated_at, pos_id) = pos.and_then(|raw| raw.rsplit_once('|')).unwrap_or(("", ""));
-    let rows: Vec<(String, String, String, String)> = if let Some(project) = project {
-        sqlx::query_as(
-            "SELECT project_id, created_at, updated_at, id FROM project_build \
+    let rows: Vec<(String, String, String, String, Option<String>)> =
+        if let Some(project) = project {
+            sqlx::query_as(
+                "SELECT project_id, created_at, updated_at, id, started_at FROM project_build \
              WHERE project_id = ? AND status IN ('success','failed','stale') \
              AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
              OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
              AND (updated_at > ? OR (updated_at = ? AND id > ?)))) \
              ORDER BY updated_at ASC, id ASC LIMIT ?",
-        )
-        .bind(project)
-        .bind(floor)
-        .bind(floor)
-        .bind(pos_updated_at)
-        .bind(pos_updated_at)
-        .bind(pos_id)
-        .bind(want as i64)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query_as(
-            "SELECT project_id, created_at, updated_at, id FROM project_build \
+            )
+            .bind(project)
+            .bind(floor)
+            .bind(floor)
+            .bind(pos_updated_at)
+            .bind(pos_updated_at)
+            .bind(pos_id)
+            .bind(want as i64)
+            .fetch_all(pool)
+            .await
+        } else {
+            sqlx::query_as(
+                "SELECT project_id, created_at, updated_at, id, started_at FROM project_build \
              WHERE status IN ('success','failed','stale') \
              AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
              OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
              AND (updated_at > ? OR (updated_at = ? AND id > ?)))) \
              ORDER BY updated_at ASC, id ASC LIMIT ?",
-        )
-        .bind(floor)
-        .bind(floor)
-        .bind(pos_updated_at)
-        .bind(pos_updated_at)
-        .bind(pos_id)
-        .bind(want as i64)
-        .fetch_all(pool)
-        .await
-    }
-    .map_err(|e| {
-        tracing::warn!(error = %format!("{e:#}"), "usage build-check read failed");
-        ApiError::internal("internal error")
-    })?;
+            )
+            .bind(floor)
+            .bind(floor)
+            .bind(pos_updated_at)
+            .bind(pos_updated_at)
+            .bind(pos_id)
+            .bind(want as i64)
+            .fetch_all(pool)
+            .await
+        }
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "usage build-check read failed");
+            ApiError::internal("internal error")
+        })?;
     let mut records = Vec::new();
-    for (project, created_at, updated_at, id) in rows {
+    for (project, created_at, updated_at, id, started_at) in rows {
         let window = minute_of(&updated_at);
         if window.as_str() < since || window.as_str() < floor {
             continue;
         }
-        let ms = match (parse_time(&created_at), parse_time(&updated_at)) {
-            (Some(start), Some(end)) => (end - start).num_milliseconds().max(0),
+        let (created, finished) = match (parse_time(&created_at), parse_time(&updated_at)) {
+            (Some(start), Some(end)) => (start, end),
             _ => continue,
         };
+        let ms = (finished - created).num_milliseconds().max(0);
+        // The receipt records when the build actually started (admission and
+        // the queue before it are not builder time). Report that gap; never
+        // subtract it into an estimated builder field.
+        let gap_ms = started_at
+            .as_deref()
+            .and_then(parse_time)
+            .map(|start| (start - created).num_milliseconds().max(0));
         records.push(UsageRecord {
+            record_id: attempt_id("build", &id),
             project,
             kind: "build_ms".to_string(),
             window,
             value: ms,
             pos: format!("{updated_at}|{id}"),
+            sampled_at: None,
+            source: Some("build".to_string()),
+            gap_ms,
         });
         if records.len() >= want {
             break;
@@ -669,20 +760,28 @@ async fn hourly_after(
     for (project, window, cpu_ms, mem_max) in rows {
         if kinds.contains(&"cpu_ms") {
             records.push(UsageRecord {
+                record_id: cell_id("cpu_ms", &project, &window),
                 project: project.clone(),
                 kind: "cpu_ms".to_string(),
                 window: window.clone(),
                 value: cpu_ms.max(0),
                 pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
             });
         }
         if kinds.contains(&"memory_bytes") {
             records.push(UsageRecord {
+                record_id: cell_id("memory_bytes", &project, &window),
                 project,
                 kind: "memory_bytes".to_string(),
                 window,
                 value: mem_max.max(0),
                 pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
             });
         }
     }
@@ -736,11 +835,15 @@ async fn logs_after(
     Ok(hours
         .into_iter()
         .map(|((project, window), value)| UsageRecord {
+            record_id: cell_id("log_bytes", &project, &window),
             project,
             kind: "log_bytes".to_string(),
             window,
             value,
             pos: String::new(),
+            sampled_at: None,
+            source: None,
+            gap_ms: None,
         })
         .collect())
 }
@@ -752,6 +855,82 @@ fn hour_of_ts(ts_us: i64) -> String {
         Some(ts) => ts.format("%Y-%m-%dT%H:00:00Z").to_string(),
         None => "1970-01-01T00:00:00Z".to_string(),
     }
+}
+
+/// Authoritative `d1_bytes` gauges from the durable sampler rows. Only a
+/// sample whose production activation (`serving_generation` +
+/// `serving_deployment_id`) and config revision still equal the app's
+/// current production target is served: any activation (a deploy or
+/// rollback, even with identical config bytes) or a binding/config change
+/// invalidates the old sample until the next complete one lands. A missing
+/// row, no routable production target, or either mismatch omits the kind
+/// (unknown), never zero. The requested window still bounds how old a
+/// served sample may be; its exact age is in `sampledAt`. Nothing is
+/// measured here.
+async fn d1_gauges(
+    state: &AppState,
+    project: Option<&str>,
+    since: &str,
+    floor: &str,
+) -> Vec<UsageRecord> {
+    let gauges = crate::host::d1_usage::stored_gauges(&state.pool, project).await;
+    if gauges.is_empty() {
+        return Vec::new();
+    }
+    let serving: std::collections::HashMap<String, crate::host::d1_usage::ServingId> = match project
+    {
+        Some(id) => match crate::host::d1_usage::serving_id(&state.pool, id).await {
+            Some(found) => {
+                let mut map = std::collections::HashMap::new();
+                map.insert(id.to_string(), found);
+                map
+            }
+            None => std::collections::HashMap::new(),
+        },
+        None => crate::host::d1_usage::serving_ids(&state.pool).await,
+    };
+    let apps: Vec<crate::models::App> = match project {
+        Some(id) => match crate::db::get_app(&state.pool, id).await {
+            Ok(Some(app)) => vec![app],
+            _ => Vec::new(),
+        },
+        None => crate::db::list_apps(&state.pool).await.unwrap_or_default(),
+    };
+    let mut by_id: std::collections::HashMap<&str, &crate::models::App> =
+        apps.iter().map(|app| (app.id.as_str(), app)).collect();
+    let mut records = Vec::new();
+    for gauge in gauges {
+        if gauge.window.as_str() < since || gauge.window.as_str() < floor {
+            continue;
+        }
+        let Some(app) = by_id.remove(gauge.app_id.as_str()) else {
+            continue;
+        };
+        let Some(current_serving) = serving.get(&gauge.app_id) else {
+            continue;
+        };
+        if gauge.serving_generation != current_serving.generation
+            || gauge.serving_deployment_id != current_serving.deployment_id
+        {
+            continue;
+        }
+        let current = crate::host::d1_usage::current_revision(app);
+        if current.as_deref() != Some(gauge.revision.as_str()) {
+            continue;
+        }
+        records.push(UsageRecord {
+            record_id: cell_id("d1_bytes", &gauge.app_id, &gauge.window),
+            project: gauge.app_id,
+            kind: "d1_bytes".to_string(),
+            window: gauge.window,
+            value: gauge.bytes.max(0),
+            pos: String::new(),
+            sampled_at: Some(gauge.sampled_at),
+            source: None,
+            gap_ms: None,
+        });
+    }
+    records
 }
 
 /// Storage gauges for the current hour: `r2_bytes` under the fleet prefix's
@@ -784,20 +963,28 @@ async fn storage_gauges(
         };
         if kinds.contains(&"r2_bytes") {
             records.push(UsageRecord {
+                record_id: cell_id("r2_bytes", &app.id, &window),
                 project: app.id.clone(),
                 kind: "r2_bytes".to_string(),
                 window: window.clone(),
                 value: r2,
                 pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
             });
         }
         if kinds.contains(&"durable_bytes") {
             records.push(UsageRecord {
+                record_id: cell_id("durable_bytes", &app.id, &window),
                 project: app.id.clone(),
                 kind: "durable_bytes".to_string(),
                 window: window.clone(),
                 value: d1,
                 pos: String::new(),
+                sampled_at: None,
+                source: None,
+                gap_ms: None,
             });
         }
     }
@@ -900,6 +1087,14 @@ mod tests {
     use crate::models::{new_id, now_iso};
     use tower::ServiceExt;
 
+    /// `minutes` before now, truncated to the minute. Fixtures seeded from it
+    /// stay inside the default 24 h `since` no matter when the suite runs.
+    fn minutes_ago(minutes: i64) -> chrono::DateTime<chrono::Utc> {
+        let then = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        chrono::DateTime::from_timestamp(then.timestamp() - then.timestamp().rem_euclid(60), 0)
+            .expect("a valid UTC instant")
+    }
+
     /// A real instance grant minted in runner SQLite, authenticated back to
     /// an [`Access`] for the service calls (plus its bearer for HTTP).
     async fn instance_grant(pool: &sqlx::SqlitePool, scopes: &[Scope]) -> (Access, String) {
@@ -952,11 +1147,15 @@ mod tests {
     #[test]
     fn cursor_round_trips() {
         let record = UsageRecord {
+            record_id: cell_id("requests", "abc", "2026-12-09T07:42:00Z"),
             project: "abc".to_string(),
             kind: "requests".to_string(),
             window: "2026-12-09T07:42:00Z".to_string(),
             value: 3,
             pos: String::new(),
+            sampled_at: None,
+            source: None,
+            gap_ms: None,
         };
         let cursor = page_cursor(&record);
         assert_eq!(cursor, "2026-12-09T07:42:00Z|abc|requests");
@@ -967,11 +1166,15 @@ mod tests {
         );
         // A `build_ms` cursor carries the intra-window position.
         let build = UsageRecord {
+            record_id: attempt_id("deploy", "def"),
             project: "abc".to_string(),
             kind: "build_ms".to_string(),
             window: "2026-12-09T07:42:00Z".to_string(),
             value: 9,
             pos: "2026-12-09T07:42:11Z|def".to_string(),
+            sampled_at: None,
+            source: Some("deploy".to_string()),
+            gap_ms: None,
         };
         let cursor = page_cursor(&build);
         assert_eq!(
@@ -1053,10 +1256,11 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("usage-req").await;
         let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
-        for (window, requests) in [
-            ("2026-12-09T07:41:00Z", 11_i64),
-            ("2026-12-09T07:42:00Z", 17_i64),
-        ] {
+        let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:00Z").to_string();
+        let first = minutes_ago(10);
+        let first_window = fmt(first);
+        let window = fmt(first + chrono::Duration::minutes(1));
+        for (window, requests) in [(first_window.clone(), 11_i64), (window.clone(), 17_i64)] {
             sqlx::query("INSERT INTO edge_minute (app_id, minute_ts, requests) VALUES (?, ?, ?)")
                 .bind(&app.id)
                 .bind(window)
@@ -1065,7 +1269,6 @@ mod tests {
                 .await
                 .expect("seed minute");
         }
-        let window = "2026-12-09T07:42:00Z";
         let (status, page) = http(
             &h,
             &format!("/v2/usage?project={}&kind=requests&limit=1", app.id),
@@ -1080,7 +1283,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].get("window").and_then(|v| v.as_str()),
-            Some("2026-12-09T07:41:00Z")
+            Some(first_window.as_str())
         );
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(11));
         assert_eq!(
@@ -1105,7 +1308,7 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(
             second[0].get("window").and_then(|v| v.as_str()),
-            Some(window)
+            Some(window.as_str())
         );
         assert_eq!(second[0].get("value").and_then(|v| v.as_i64()), Some(17));
         assert!(
@@ -1192,6 +1395,12 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("usage-build-check").await;
         let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let base = minutes_ago(30);
+        let at = |secs: i64| {
+            (base + chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%S.000Z")
+                .to_string()
+        };
         sqlx::query(
             "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -1199,8 +1408,8 @@ mod tests {
         .bind(&app.id)
         .bind("abc")
         .bind("success")
-        .bind("2026-12-09T07:40:00.000Z")
-        .bind("2026-12-09T07:40:11.000Z")
+        .bind(at(0))
+        .bind(at(11))
         .execute(&h.state.pool)
         .await
         .expect("seed deploy");
@@ -1211,9 +1420,9 @@ mod tests {
         )
         .bind(new_id())
         .bind(&app.id)
-        .bind("2026-12-09T07:40:01.000Z")
-        .bind("2026-12-09T07:40:31.000Z")
-        .bind("2026-12-09T07:40:31.000Z")
+        .bind(at(1))
+        .bind(at(31))
+        .bind(at(31))
         .execute(&h.state.pool)
         .await
         .expect("seed build check");
@@ -1383,6 +1592,587 @@ mod tests {
             .expect("records");
         assert_eq!(records.len(), 1, "this hour's log bytes report");
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(5));
+        h.finish().await;
+    }
+
+    // --- authoritative d1_bytes meter (background sampler) -----------------
+
+    fn fake_cello(tag: &str) -> (crate::testutil::TempDir, String) {
+        let dir = crate::testutil::TempDir::new(&format!("noite-d1-size-{tag}"));
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fake-cello-d1-size.sh");
+        std::os::unix::fs::symlink(&fixture, dir.path().join("cello")).expect("symlink fake");
+        let bin = dir.path().join("cello").to_string_lossy().into_owned();
+        (dir, bin)
+    }
+
+    async fn harness_with_fake(tag: &str) -> (Harness, crate::testutil::TempDir) {
+        let (dir, bin) = fake_cello(tag);
+        let h = Harness::with_config(|cfg| {
+            cfg.cello_bin = bin;
+            // The sampler only ever uses store credentials; a root single
+            // install issues them without an IAM round trip.
+            cfg.credentials = crate::host::credentials::Credentials::Root {
+                reason: "test".into(),
+            };
+        })
+        .await;
+        (h, dir)
+    }
+
+    async fn serving_app(h: &Harness, slug: &str, databases: &[&str]) -> crate::models::App {
+        let app = h.seed_app(slug).await;
+        let list: Vec<serde_json::Value> = databases
+            .iter()
+            .map(|name| serde_json::json!({"binding": "DB", "database_name": name}))
+            .collect();
+        let config = serde_json::json!({"name": slug, "d1_databases": list}).to_string();
+        crate::db::set_deployed_config(&h.state.pool, &app.id, Some(&config))
+            .await
+            .expect("config");
+        sqlx::query("UPDATE app SET status = 'running', desired_state = 'running' WHERE id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .expect("running");
+        activate_serving(h, &app.id, 1).await;
+        crate::db::get_app(&h.state.pool, &app.id)
+            .await
+            .expect("db")
+            .expect("app")
+    }
+
+    /// Commit a production serving activation (generation + deployment) for
+    /// an app. The config bytes are untouched, so a second activation is the
+    /// identical-config deploy/rollback the feed must treat as unknown.
+    async fn activate_serving(h: &Harness, app_id: &str, generation: i64) -> String {
+        let now = now_iso();
+        let deployment = new_id();
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, current_generation, serving_sha, \
+              serving_deployment_id, created_at, updated_at) \
+             VALUES (?, ?, 'production', 'production', ?, ?, ?, ?, ?) \
+             ON CONFLICT(app_id, source_ref) DO UPDATE SET \
+             current_generation = excluded.current_generation, \
+             serving_sha = excluded.serving_sha, \
+             serving_deployment_id = excluded.serving_deployment_id, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(new_id())
+        .bind(app_id)
+        .bind(generation)
+        .bind(format!("sha-{generation}"))
+        .bind(&deployment)
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .expect("target");
+        let target: String = sqlx::query_scalar(
+            "SELECT id FROM deployment_target WHERE app_id = ? AND source_ref = 'production'",
+        )
+        .bind(app_id)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("target id");
+        sqlx::query(
+            "INSERT INTO target_deployment \
+             (id, target_id, generation, sha, intent, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'deploy', 'serving', ?, ?)",
+        )
+        .bind(&deployment)
+        .bind(&target)
+        .bind(generation)
+        .bind(format!("sha-{generation}"))
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .expect("activation");
+        target
+    }
+
+    async fn d1_records(h: &Harness, token: &str, app_id: &str) -> serde_json::Value {
+        let (status, page) = http(
+            h,
+            &format!("/v2/usage?project={app_id}&kind=d1_bytes"),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        page
+    }
+
+    /// Cello's explicit never-materialized zero is the only zero; a config
+    /// change invalidates the old sample (unknown until remeasured); a
+    /// partial measurement keeps the previous complete row.
+    #[tokio::test]
+    async fn d1_gauge_explicit_zero_revision_and_partial() {
+        let (h, fx) = harness_with_fake("zero").await;
+        let app = serving_app(&h, "d1-zero", &["main"]).await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        std::fs::write(
+            fx.path().join("size-main.json"),
+            r#"{"version":1,"bytes":0,"materialized":false}"#,
+        )
+        .unwrap();
+        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((report.sampled, report.omitted), (1, 0));
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["feedVersion"], 2);
+        let records = page["records"].as_array().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["kind"], "d1_bytes");
+        assert_eq!(records[0]["value"], 0, "explicit unused zero");
+        assert!(records[0]["sampledAt"].as_str().is_some());
+        assert!(records[0]["recordId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("d1_bytes:")));
+        assert!(records[0]["window"].as_str().is_some());
+        assert!(
+            page["resumeCursor"].as_str().is_some(),
+            "final page resumes"
+        );
+        assert!(
+            page.get("nextCursor").is_none(),
+            "final page has no next cursor"
+        );
+
+        // The serving config now declares another database: the stored sample
+        // belongs to the old revision and is not served.
+        let grown = serde_json::json!({
+            "name": "d1-zero",
+            "d1_databases": [
+                {"binding": "DB", "database_name": "main"},
+                {"binding": "EXTRA", "database_name": "extra"}
+            ]
+        })
+        .to_string();
+        crate::db::set_deployed_config(&h.state.pool, &app.id, Some(&grown))
+            .await
+            .unwrap();
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(
+            page["records"].as_array().map(Vec::len),
+            Some(0),
+            "stale revision is unknown, never the old total"
+        );
+
+        // A complete remeasurement sums the zero and the measured database.
+        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!(report.sampled, 1);
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"][0]["value"], 4096);
+
+        // One failing database omits the whole new sample; the previous
+        // complete 4096 stays served.
+        std::fs::write(fx.path().join("size-extra.fail"), "boom").unwrap();
+        std::fs::write(
+            fx.path().join("size-main.json"),
+            r#"{"version":1,"bytes":8192,"materialized":true}"#,
+        )
+        .unwrap();
+        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((report.sampled, report.omitted), (0, 1));
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"][0]["value"], 4096, "no partial total");
+        h.finish().await;
+    }
+
+    /// A measured database can shrink (delete/vacuum): the gauge reports the
+    /// new lower total, and a fresh router over the same database (a restart)
+    /// still serves the durable row without measuring.
+    #[tokio::test]
+    async fn d1_gauge_correction_downward_and_restart() {
+        let (h, fx) = harness_with_fake("shrink").await;
+        let app = serving_app(&h, "d1-shrink", &["main"]).await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        std::fs::write(
+            fx.path().join("size-main.json"),
+            r#"{"version":1,"bytes":8192,"materialized":true}"#,
+        )
+        .unwrap();
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"][0]["value"], 8192);
+
+        std::fs::write(
+            fx.path().join("size-main.json"),
+            r#"{"version":1,"bytes":4096,"materialized":true}"#,
+        )
+        .unwrap();
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"][0]["value"], 4096, "downward correction");
+
+        // Restart: a new router over the same pool serves the durable row;
+        // no sampler ran between the two reads.
+        let restarted = crate::api::router::router_for_tests(h.state.clone());
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/v2/usage?project={}&kind=d1_bytes", app.id))
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let res = tower::ServiceExt::oneshot(restarted, request)
+            .await
+            .expect("router");
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["records"][0]["value"], 4096);
+        h.finish().await;
+    }
+
+    /// An identical-config deploy/rollback activates a new production
+    /// generation: the stored sample no longer certifies until it is
+    /// remeasured, and removing the only production target makes it unknown.
+    #[tokio::test]
+    async fn d1_gauge_activation_change_is_unknown_until_remeasured() {
+        let (h, _fx) = harness_with_fake("activation").await;
+        let app = serving_app(&h, "d1-activation", &["main"]).await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"][0]["value"], 4096);
+
+        // Same config bytes, new activation (a code-only deploy or a
+        // rollback): the previous sample must not certify the new generation.
+        activate_serving(&h, &app.id, 2).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(
+            page["records"].as_array().map(Vec::len),
+            Some(0),
+            "identical-config activation invalidates the old sample"
+        );
+
+        // A fresh complete sample under the new activation serves again.
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"].as_array().map(Vec::len), Some(1));
+
+        // No production target at all: unknown, even with a stored row.
+        sqlx::query("DELETE FROM deployment_target WHERE app_id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .expect("delete target");
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(
+            page["records"].as_array().map(Vec::len),
+            Some(0),
+            "no production target is unknown"
+        );
+        h.finish().await;
+    }
+
+    /// A failing project's attempt key moves behind a successful project's,
+    /// so the next tick starts with the healthy one: one slow/failing
+    /// inventory cannot pin the head of the queue.
+    #[tokio::test]
+    async fn d1_tick_advances_failed_attempts_behind_healthy_projects() {
+        let (h, fx) = harness_with_fake("fair").await;
+        let a = serving_app(&h, "d1-fair-a", &["a"]).await;
+        let b = serving_app(&h, "d1-fair-b", &["b"]).await;
+        std::fs::write(fx.path().join("size-a.fail"), "boom").unwrap();
+        let _ = std::fs::write(
+            fx.path().join("size-b.json"),
+            r#"{"version":1,"bytes":4096,"materialized":true}"#,
+        );
+        let first = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((first.sampled, first.omitted), (1, 1));
+        let next = |id: String| {
+            let pool = h.state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT next_attempt_at FROM d1_usage_attempt WHERE app_id = ?",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("attempt key")
+            }
+        };
+        let (a_next, b_next) = tokio::join!(next(a.id.clone()), next(b.id.clone()));
+        assert!(
+            a_next > b_next,
+            "a failed attempt backs off past the healthy project"
+        );
+
+        // Clear the fake's argv log; the next tick must attempt the healthy
+        // project first despite the first tick's ordering.
+        let log = fx.path().join("argv.log");
+        std::fs::write(&log, "").unwrap();
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let argv = std::fs::read_to_string(&log).unwrap();
+        let first_line = argv.lines().next().expect("one size call");
+        assert!(
+            first_line.contains("d1 size b"),
+            "healthy project samples first: {argv}"
+        );
+        h.finish().await;
+    }
+
+    /// The gauge pages with every other kind exactly once, the final page
+    /// carries a resume cursor, and resuming from it reads nothing again.
+    #[tokio::test]
+    async fn d1_gauge_pages_and_final_resume_cursor() {
+        let (h, _fx) = harness_with_fake("pages").await;
+        let _a = serving_app(&h, "d1-pages-a", &["main"]).await;
+        let _b = serving_app(&h, "d1-pages-b", &["main"]).await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!(report.sampled, 2);
+        let mut cursor: Option<String> = None;
+        let mut seen: Vec<String> = Vec::new();
+        let mut final_resume: Option<String> = None;
+        for _ in 0..4 {
+            let uri = match &cursor {
+                Some(c) => format!("/v2/usage?kind=d1_bytes&limit=1&cursor={c}"),
+                None => "/v2/usage?kind=d1_bytes&limit=1&since=2026-12-01T00:00:00Z".to_string(),
+            };
+            let (status, page) = http(&h, &uri, Some(&token)).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(page["feedVersion"], 2);
+            let records = page["records"].as_array().expect("records");
+            if records.is_empty() {
+                assert!(page.get("resumeCursor").is_none());
+                assert!(page.get("nextCursor").is_none());
+                break;
+            }
+            for record in records {
+                assert_eq!(record["kind"], "d1_bytes");
+                seen.push(format!(
+                    "{}|{}",
+                    record["window"].as_str().unwrap(),
+                    record["project"].as_str().unwrap()
+                ));
+            }
+            assert!(page["resumeCursor"].as_str().is_some());
+            final_resume = page["resumeCursor"].as_str().map(str::to_string);
+            cursor = page["nextCursor"].as_str().map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 2, "two gauges, each exactly once");
+        // Resuming past the final page is empty, never a re-read.
+        let (status, page) = http(
+            &h,
+            &format!(
+                "/v2/usage?kind=d1_bytes&limit=1&since=2026-12-01T00:00:00Z&cursor={}",
+                final_resume.expect("final resume")
+            ),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(page["records"].as_array().map(Vec::len), Some(0));
+        h.finish().await;
+    }
+
+    /// Two terminal deploys in one minute stay distinct on the wire through
+    /// `recordId`; the final page's `resumeCursor` resumes past both builds.
+    #[tokio::test]
+    async fn build_records_have_stable_ids_and_final_resume_cursor() {
+        let h = Harness::new().await;
+        let app = h.seed_app("usage-build-ids").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let mut ids = Vec::new();
+        for (i, value) in [11_i64, 30_i64].into_iter().enumerate() {
+            let id = new_id();
+            ids.push(id.clone());
+            sqlx::query(
+                "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'success', ?, ?)",
+            )
+            .bind(&id)
+            .bind(&app.id)
+            .bind(format!("sha{i}"))
+            .bind("2026-12-09T07:40:00.000Z")
+            .bind(format!("2026-12-09T07:40:{:02}.000Z", 11 + i))
+            .execute(&h.state.pool)
+            .await
+            .expect("seed deploy");
+            let _ = value;
+        }
+        let uri = |cursor: Option<&str>| match cursor {
+            Some(c) => format!(
+                "/v2/usage?project={}&kind=build_ms&limit=1&since=2026-12-09T00:00:00Z&cursor={c}",
+                app.id
+            ),
+            None => format!(
+                "/v2/usage?project={}&kind=build_ms&limit=1&since=2026-12-09T00:00:00Z",
+                app.id
+            ),
+        };
+        let (status, first) = http(&h, &uri(None), Some(&service)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(first["feedVersion"], 2);
+        let first_records = first["records"].as_array().expect("records");
+        assert_eq!(first_records.len(), 1);
+        let first_id = first_records[0]["recordId"].as_str().expect("recordId");
+        assert!(first_id.starts_with("build_ms:deploy:"), "{first_id}");
+        assert!(first["nextCursor"].as_str().is_some());
+        assert!(first["resumeCursor"].as_str().is_some());
+
+        let (status, second) = http(&h, &uri(first["nextCursor"].as_str()), Some(&service)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let second_records = second["records"].as_array().expect("records");
+        assert_eq!(second_records.len(), 1, "both builds surface");
+        let second_id = second_records[0]["recordId"].as_str().expect("recordId");
+        assert_ne!(first_id, second_id, "same minute, distinct attempts");
+        assert!(second.get("nextCursor").is_none(), "final page");
+        let resume = second["resumeCursor"]
+            .as_str()
+            .expect("final resume cursor");
+
+        let (status, third) = http(&h, &uri(Some(resume)), Some(&service)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(third["records"].as_array().map(Vec::len), Some(0));
+        assert!(third.get("nextCursor").is_none());
+        assert!(third.get("resumeCursor").is_none());
+        h.finish().await;
+    }
+
+    /// A build-check receipt reports its source and the known pre-build queue
+    /// gap; the value stays admission-to-terminal wall clock.
+    #[tokio::test]
+    async fn build_check_reports_source_and_gap() {
+        let h = Harness::new().await;
+        let app = h.seed_app("usage-build-gap").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let base = minutes_ago(20);
+        let at = |secs: i64| {
+            (base + chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%S.000Z")
+                .to_string()
+        };
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
+              created_at, updated_at, started_at, finished_at) \
+             VALUES (?, ?, 'refs/drafts/d1', 'def', '', 'success', '', 0, ?, ?, ?, ?)",
+        )
+        .bind(new_id())
+        .bind(&app.id)
+        .bind(at(0))
+        .bind(at(120))
+        .bind(at(30))
+        .bind(at(90))
+        .execute(&h.state.pool)
+        .await
+        .expect("seed build");
+        let (status, page) = http(
+            &h,
+            &format!("/v2/usage?project={}&kind=build_ms", app.id),
+            Some(&service),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let record = &page["records"][0];
+        assert_eq!(record["source"], "build");
+        assert_eq!(record["value"], 120_000, "admission to terminal");
+        assert_eq!(record["gapMs"], 30_000, "pre-build queue");
+        assert!(record["recordId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("build_ms:build:")));
+        h.finish().await;
+    }
+
+    /// The tick clamps the number of projects it measures; credentials stay in
+    /// the child environment (never argv) and never reach the stored sample
+    /// or the wire, even if a command echoes them on stdout.
+    #[tokio::test]
+    async fn d1_tick_is_bounded_and_never_exposes_credentials() {
+        let (dir, bin) = fake_cello("bounded");
+        const SECRET: &str = "d1-usage-super-secret-value";
+        let h = Harness::with_config(|cfg| {
+            cfg.cello_bin = bin;
+            cfg.aws_secret_access_key = SECRET.into();
+            cfg.credentials = crate::host::credentials::Credentials::Root {
+                reason: "test".into(),
+            };
+        })
+        .await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let mut first = None;
+        for i in 0..12 {
+            let app = serving_app(&h, &format!("d1-cap-{i}"), &["main"]).await;
+            first.get_or_insert(app);
+        }
+        std::fs::write(dir.path().join("leak-env"), "1").unwrap();
+        let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!(report.considered, 8, "tick cap");
+        assert_eq!(report.sampled, 8);
+        let argv = std::fs::read_to_string(dir.path().join("argv.log")).expect("argv log");
+        let invocations = argv.lines().filter(|line| line.contains("d1 size")).count();
+        assert_eq!(invocations, 8, "one size call per measured project");
+        assert!(
+            !argv.contains(SECRET),
+            "credentials travel via env, never argv"
+        );
+        let stored: String = sqlx::query_scalar("SELECT samples FROM d1_usage LIMIT 1")
+            .fetch_one(&h.state.pool)
+            .await
+            .expect("stored samples");
+        assert!(!stored.contains(SECRET));
+        let (_, page) = http(
+            &h,
+            &format!(
+                "/v2/usage?kind=d1_bytes&since=2026-12-01T00:00:00Z&project={}",
+                first.expect("app").id
+            ),
+            Some(&token),
+        )
+        .await;
+        assert!(!page.to_string().contains(SECRET));
+        h.finish().await;
+    }
+
+    /// `d1_bytes` requires `instance:usage`: no bearer is 401 and a
+    /// project-scoped grant is 403 (it learns nothing about any project).
+    #[tokio::test]
+    async fn d1_gauge_requires_instance_usage() {
+        let h = Harness::new().await;
+        let app = h.seed_app("d1-auth").await;
+        let (status, _) = http(
+            &h,
+            &format!("/v2/usage?kind=d1_bytes&project={}", app.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+        let principal = new_id();
+        crate::authority::create_principal(&h.state.pool, &principal, "operator", "test")
+            .await
+            .expect("principal");
+        let (_, bearer) = grants::create_grant(
+            &h.state.pool,
+            &NewGrant {
+                principal_id: principal,
+                label: "test".into(),
+                scopes: vec![Scope::ProjectDataRead],
+                resource: Resource::Project {
+                    project_id: app.id.clone(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint");
+        let (status, _) = http(
+            &h,
+            &format!("/v2/usage?kind=d1_bytes&project={}", app.id),
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
         h.finish().await;
     }
 }

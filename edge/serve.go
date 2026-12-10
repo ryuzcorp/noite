@@ -35,6 +35,11 @@ type cookieWriter struct {
 	status   int
 	sawWrite bool
 	buffer   bool
+	// streamed is set once an early flush committed the injected prefix with
+	// the app's Content-Length removed. Everything after that point passes
+	// straight through: re-buffering would drop it, and injecting again would
+	// duplicate the shim.
+	streamed bool
 	body     bytes.Buffer
 }
 
@@ -97,6 +102,10 @@ func (w *cookieWriter) WriteHeader(status int) {
 	// only the header rewrites above.
 	w.buffer = wrapCookies(h) && h.Get("Content-Encoding") == ""
 	if w.buffer {
+		// The shim changes the body length, so the app's Content-Length is
+		// never the served length. Drop it before any flush can commit it;
+		// finish() sets the injected length when it writes the whole page.
+		h.Del("Content-Length")
 		appendShimCSPHash(h, shimCSPHash(w.prefix))
 	}
 	if w.noindex {
@@ -111,7 +120,7 @@ func (w *cookieWriter) Write(p []byte) (int, error) {
 	if !w.sawWrite {
 		w.WriteHeader(http.StatusOK)
 	}
-	if !w.buffer {
+	if !w.buffer || w.streamed {
 		return w.ResponseWriter.Write(p)
 	}
 	return w.body.Write(p)
@@ -127,7 +136,7 @@ func (w *cookieWriter) Flush() {
 	if !w.sawWrite {
 		w.WriteHeader(http.StatusOK)
 	}
-	if !w.buffer {
+	if !w.buffer || w.streamed {
 		if f, ok := w.ResponseWriter.(http.Flusher); ok {
 			f.Flush()
 		}
@@ -138,6 +147,7 @@ func (w *cookieWriter) Flush() {
 		w.body.Reset()
 		w.ResponseWriter.WriteHeader(w.status)
 		w.status = 0
+		w.streamed = true
 		_, _ = w.ResponseWriter.Write(injectCookieShim(chunk, w.prefix))
 		if f, ok := w.ResponseWriter.(http.Flusher); ok {
 			f.Flush()
@@ -151,7 +161,7 @@ func (w *cookieWriter) finish() {
 	if !w.sawWrite {
 		return
 	}
-	if !w.buffer {
+	if !w.buffer || w.streamed {
 		return
 	}
 	if w.status == 0 {
