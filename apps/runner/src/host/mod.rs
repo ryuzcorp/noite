@@ -11,6 +11,7 @@ pub mod children;
 pub mod container_image;
 pub mod control;
 pub mod credentials;
+pub mod d1_usage;
 pub mod deploy;
 pub mod edge;
 pub mod edge_counts;

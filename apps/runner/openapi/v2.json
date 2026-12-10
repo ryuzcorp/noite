@@ -4622,10 +4622,16 @@
         "type": "object"
       },
       "UsagePage": {
-        "description": "Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's\n`cursor`, and is `None` when this page is the last one.",
+        "description": "Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's\n`cursor` and is `None` on the last page, while `resume_cursor` names the\nlast emitted record on every non-empty page (the final one included).",
         "properties": {
+          "feedVersion": {
+            "description": "Feed semantics version: 2 certifies stable `recordId` on every record,\n`resumeCursor` on every non-empty page, and revision-checked\n`d1_bytes` samples. Absent on pre-v2 feeds.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "nextCursor": {
-            "description": "Cursor for the next page, if more records remain.",
+            "description": "Cursor for the next page, only when more records remain.",
             "type": [
               "string",
               "null"
@@ -4637,9 +4643,17 @@
               "$ref": "#/components/schemas/UsageRecord"
             },
             "type": "array"
+          },
+          "resumeCursor": {
+            "description": "Cursor of the last emitted record, on every non-empty page (the final\npage included). Committing it as a checkpoint never re-reads a row.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
+          "feedVersion",
           "records"
         ],
         "type": "object"
@@ -4647,13 +4661,39 @@
       "UsageRecord": {
         "description": "One metering record.",
         "properties": {
+          "gapMs": {
+            "description": "`build_ms` only: milliseconds between admission and the recorded\nbuild start (pre-build queue), when the receipt has `started_at`.\nNever a claim about measured builder time.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "kind": {
-            "description": "`requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,\n`durable_bytes` or `r2_bytes`.",
+            "description": "`requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,\n`d1_bytes`, `durable_bytes` or `r2_bytes`.",
             "type": "string"
           },
           "project": {
             "description": "Project id (stable; Outer maps it through its labels).",
             "type": "string"
+          },
+          "recordId": {
+            "description": "Stable wire identity, never an index. `build_ms` records name their\npersisted receipt (`build_ms:deploy:<id>` / `build_ms:build:<id>`);\nevery other kind is `<kind>:<project>:<window>`.",
+            "type": "string"
+          },
+          "sampledAt": {
+            "description": "Exact sample time (`d1_bytes` only); absent for live-measured kinds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "`build_ms` only: which persisted receipt the wall-clock value came\nfrom (`deploy` or `build`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "value": {
             "description": "Count, milliseconds, or bytes (never negative).",
@@ -4669,7 +4709,8 @@
           "project",
           "kind",
           "window",
-          "value"
+          "value",
+          "recordId"
         ],
         "type": "object"
       },

@@ -36,9 +36,13 @@ pub fn is_plain_identifier(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
+
+use crate::config::Config;
 
 /// One D1 binding's migration source: the `database_name` cello's positional
 /// names, the declared `migrations_dir` (default `migrations`), and the
@@ -48,6 +52,137 @@ pub struct TenantD1Binding {
     pub database_name: String,
     pub migrations_dir: String,
     pub migrations_table: String,
+}
+
+/// The sampler's bound on distinct D1 identities per project
+/// (`host::d1_usage::MAX_DATABASES_PER_PROJECT`). Hosted deploys refuse a
+/// config above it, so a tenant cannot stay unmetered by declaring more
+/// databases than the meter reads.
+pub const MAX_D1_IDENTITIES: usize = 16;
+
+/// One distinct D1 database as Cello identifies it: the `database_name` the
+/// CLI addresses and the stable cell (`database_id` when declared, else the
+/// name). This is the one canonical parser shared by the deploy admission
+/// cap and the usage sampler; a second parser would let the two disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct D1Identity {
+    /// The name Cello's CLI places on argv (lexicographically first alias).
+    pub database: String,
+    /// The stable cell identity the scope is derived from.
+    pub identity: String,
+}
+
+/// Why a config's D1 identities cannot be used for admission or metering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum D1IdentityError {
+    /// The `d1_databases` shape is not something Cello can act on.
+    Malformed(String),
+    /// More distinct identities than the meter reads. Hosted admission
+    /// refuses this; metering would otherwise be permanently unknown.
+    TooMany { count: usize, max: usize },
+}
+
+impl fmt::Display for D1IdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(detail) => write!(f, "invalid `d1_databases`: {detail}"),
+            Self::TooMany { count, max } => write!(
+                f,
+                "hosted projects allow at most {max} distinct D1 databases; this config declares {count}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for D1IdentityError {}
+
+/// Canonical distinct D1 identities from a parsed Wrangler config, sorted by
+/// identity. Aliases of one `database_id` are one database (measuring both
+/// would double count the same cell); the lexicographically first name is
+/// the argv name. Any malformed entry makes the whole inventory unusable —
+/// a total with an unknown member is not a total.
+pub fn canonical_d1_identities(
+    config: &serde_json::Value,
+) -> Result<Vec<D1Identity>, D1IdentityError> {
+    let Some(entries) = config.get("d1_databases") else {
+        return Ok(Vec::new());
+    };
+    let entries = entries
+        .as_array()
+        .ok_or_else(|| D1IdentityError::Malformed("`d1_databases` must be an array".into()))?;
+    let mut by_identity: BTreeMap<String, D1Identity> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let map = entry.as_object().ok_or_else(|| {
+            D1IdentityError::Malformed(format!("`d1_databases[{index}]` is not an object"))
+        })?;
+        let name = map
+            .get("database_name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                D1IdentityError::Malformed(format!(
+                    "`d1_databases[{index}].database_name` is missing or not a string"
+                ))
+            })?;
+        if name.is_empty() || name.starts_with('-') {
+            return Err(D1IdentityError::Malformed(format!(
+                "`d1_databases[{index}].database_name` {name:?} is not a valid database name"
+            )));
+        }
+        let identity = match map.get("database_id") {
+            None => name.to_string(),
+            Some(serde_json::Value::String(id)) if !id.is_empty() => id.clone(),
+            Some(_) => {
+                return Err(D1IdentityError::Malformed(format!(
+                    "`d1_databases[{index}].database_id` is invalid"
+                )))
+            }
+        };
+        by_identity
+            .entry(identity.clone())
+            .and_modify(|held| {
+                if name < held.database.as_str() {
+                    held.database = name.to_string();
+                }
+            })
+            .or_insert_with(|| D1Identity {
+                database: name.to_string(),
+                identity,
+            });
+    }
+    if by_identity.len() > MAX_D1_IDENTITIES {
+        return Err(D1IdentityError::TooMany {
+            count: by_identity.len(),
+            max: MAX_D1_IDENTITIES,
+        });
+    }
+    Ok(by_identity.into_values().collect())
+}
+
+/// Hosted deploy admission: refuse a config above the sampler's bound.
+/// Standalone/personal installs keep their existing behaviour (no cap), and
+/// a malformed inventory is left to Cello's own refusal rather than guessed.
+pub fn enforce_hosted_d1_identity_cap(cfg: &Config, deploy_root: &Path) -> anyhow::Result<()> {
+    if !cfg.tenancy.is_hosted() {
+        return Ok(());
+    }
+    for name in ["wrangler.jsonc", "wrangler.json"] {
+        let Ok(text) = std::fs::read_to_string(deploy_root.join(name)) else {
+            continue;
+        };
+        let Ok(value) = crate::host::storage::parse_wrangler(&text) else {
+            continue;
+        };
+        match canonical_d1_identities(&value) {
+            Ok(_) => {}
+            Err(err @ D1IdentityError::TooMany { .. }) => {
+                return Err(anyhow::anyhow!(err.to_string()))
+            }
+            // Cello rejects a malformed inventory itself; admission does not
+            // become a second, differently-worded validator for it.
+            Err(D1IdentityError::Malformed(_)) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Read the deploy root's `d1_databases` (the config `cello deploy` uploads).
@@ -383,5 +518,73 @@ mod tests {
         .expect("migrations dir resolves");
         let err = collect_migration_files(&resolved).unwrap_err().to_string();
         assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    fn config_with(entries: &[(&str, Option<&str>)]) -> serde_json::Value {
+        let dbs: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(name, id)| match id {
+                Some(id) => serde_json::json!({"database_name": name, "database_id": id}),
+                None => serde_json::json!({"database_name": name}),
+            })
+            .collect();
+        serde_json::json!({"name": "m", "d1_databases": dbs})
+    }
+
+    #[test]
+    fn canonical_identities_alias_one_id_and_cap_at_sixteen() {
+        const NAMES: [&str; 16] = [
+            "db0", "db1", "db2", "db3", "db4", "db5", "db6", "db7", "db8", "db9", "db10", "db11",
+            "db12", "db13", "db14", "db15",
+        ];
+        let sixteen: Vec<(&str, Option<&str>)> = NAMES.iter().map(|name| (*name, None)).collect();
+        assert_eq!(
+            canonical_d1_identities(&config_with(&sixteen))
+                .expect("sixteen identities")
+                .len(),
+            16
+        );
+        // A seventeenth distinct identity is refused with a typed error.
+        let mut seventeen = sixteen.clone();
+        seventeen.push(("db16", None));
+        assert_eq!(
+            canonical_d1_identities(&config_with(&seventeen)),
+            Err(D1IdentityError::TooMany {
+                count: 17,
+                max: MAX_D1_IDENTITIES
+            })
+        );
+        // An alias of one identity is one database: 17 bindings can still be
+        // 16 databases. With a database_id the identity is the id, and the
+        // lexicographically first name addresses the cell.
+        let mut aliased = sixteen.clone();
+        aliased.push(("db0-alias", Some("db0")));
+        let found = canonical_d1_identities(&config_with(&aliased)).expect("aliases dedupe");
+        assert_eq!(found.len(), 16);
+        assert_eq!(
+            found
+                .iter()
+                .find(|id| id.identity == "db0")
+                .map(|id| id.database.as_str()),
+            Some("db0"),
+            "the lexicographically first alias wins"
+        );
+    }
+
+    #[test]
+    fn hosted_admission_caps_identities_and_standalone_does_not() {
+        let mut entries = Vec::new();
+        for i in 0..17 {
+            entries.push(format!(r#"{{"database_name":"db{i}"}}"#));
+        }
+        let config = format!(r#"{{"name":"m","d1_databases":[{}]}}"#, entries.join(","));
+        let dir = write_root(&[("wrangler.json", &config)]);
+        let mut hosted = crate::config::config_for_tests();
+        hosted.tenancy = crate::config::Tenancy::Hosted;
+        let err = enforce_hosted_d1_identity_cap(&hosted, dir.path()).unwrap_err();
+        assert!(err.to_string().contains("at most 16"), "{err}");
+        let mut single = crate::config::config_for_tests();
+        single.tenancy = crate::config::Tenancy::Single;
+        enforce_hosted_d1_identity_cap(&single, dir.path()).expect("standalone keeps the config");
     }
 }
