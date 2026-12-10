@@ -39,10 +39,8 @@ use serde_json::json;
 use crate::{
     authority::{Access, Scope},
     db,
-    host::edge::{parse_edge_slug, parse_env_host},
-    host::preview_auth::{
-        flat_host_shadowed, normalize_preview_host, unique_flat_hosts, FlatHostEnv,
-    },
+    host::edge::{normalize_edge_host, parse_edge_slug, parse_env_host},
+    host::preview_auth::{flat_host_shadowed, unique_flat_hosts, FlatHostEnv},
     AppState,
 };
 
@@ -120,22 +118,22 @@ fn parse_request_line(
         .pointer("/request/host")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    // One normalization for every shape, as the edge applies before it
+    // One normalization for every shape, as the Go edge applies before it
     // matches a Host: a dotted tenant host must not miss its route and be
-    // read as another app's (or a flat preview's) line.
-    let host = normalize_preview_host(host);
-    if host.is_empty() {
-        return None;
-    }
+    // read as another app's (or a flat preview's) line, while a malformed
+    // authority (leading dot, repeated terminal dots, extra colon,
+    // whitespace) names no served route and is skipped.
+    let host = normalize_edge_host(host)?;
+    let host = host.as_str();
     // This app's tenant host, one of its legacy environment hosts
     // (`<label>.<slug>.<base>`), or one of the canonical flat preview hosts
     // computed from its own environment rows; anything else belongs to
     // another app and is skipped. A flat host is a single label, so the slug
     // parser already claims its shape: the exact set decides, never a prefix.
-    let ours = flat_hosts.contains(&host)
-        || match parse_edge_slug(&host, tenant_bases) {
+    let ours = flat_hosts.contains(host)
+        || match parse_edge_slug(host, tenant_bases) {
             Some(slug) => slug == app_slug,
-            None => match parse_env_host(&host, tenant_bases) {
+            None => match parse_env_host(host, tenant_bases) {
                 Some((slug, _)) => slug == app_slug,
                 None => false,
             },
@@ -236,7 +234,9 @@ async fn owned_flat_hosts(state: &AppState, app_id: &str, bases: &[String]) -> H
         {
             continue;
         }
-        owned.insert(normalize_preview_host(&host));
+        // `unique_flat_hosts` renders the canonical lowercase hostname, so
+        // it is already the key `parse_request_line` normalizes to.
+        owned.insert(host);
     }
     owned
 }
@@ -401,6 +401,29 @@ mod tests {
                 "the dotted tenant host attributes: {host}"
             );
         }
+        // Malformed authorities name no served route: a leading dot,
+        // repeated terminal dots, an extra colon or whitespace never gets
+        // trimmed into this app's tenant host.
+        for host in [
+            ".my-app.localhost",
+            "my-app.localhost..",
+            "my-app.localhost:80:90",
+            " my-app.localhost",
+            "my-app.localhost ",
+        ] {
+            assert!(
+                parse_request_line(
+                    &line(host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &HashSet::new(),
+                    0,
+                    &no_filter(),
+                )
+                .is_none(),
+                "malformed authority never attributes: {host:?}"
+            );
+        }
         // Another app's host never attributes.
         assert!(parse_request_line(
             &line("other.localhost", 502, 1_800_000_000.0),
@@ -462,7 +485,7 @@ mod tests {
             "refs/heads/nope",
             base,
         );
-        let own_set = HashSet::from([normalize_preview_host(&own)]);
+        let own_set = HashSet::from([own.clone()]);
         // The exact canonical host is this app's, with or without a port.
         for host in [own.clone(), format!("{own}:9443")] {
             assert!(
@@ -493,7 +516,7 @@ mod tests {
             );
         }
         // A sibling project's read never sees this app's host either.
-        let sibling_set = HashSet::from([normalize_preview_host(&sibling)]);
+        let sibling_set = HashSet::from([sibling.clone()]);
         assert!(parse_request_line(
             &line(&own, 200, 1_800_000_000.0),
             "other",

@@ -33,6 +33,36 @@ pub fn retired_pod_label(label: &str) -> bool {
         })
 }
 
+/// Normalize a request host the way the Go edge's `table.go::normalizeHost`
+/// does before route lookup: strip exactly one `host:port` colon, lowercase,
+/// and remove exactly one trailing dot. Returns `None` for authorities that
+/// can never name a served DNS host — empty, a leading dot, whitespace, more
+/// than one colon, or more than one terminal dot — so a malformed log alias
+/// fails closed instead of being collapsed onto a real route. This is the
+/// logging/feed helper; [`super::preview_auth`]'s more forgiving auth
+/// normalization stays for the preview sign-in flow.
+pub(crate) fn normalize_edge_host(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('.') || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    // Go's splitHostPort strips only a single colon; anything with more than
+    // one colon is not a host:port authority and never matches a route.
+    if raw.matches(':').count() > 1 {
+        return None;
+    }
+    let host = match raw.split_once(':') {
+        Some((host, port)) if !port.contains(']') => host,
+        Some(_) => return None,
+        None => raw,
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return None;
+    }
+    Some(host.to_string())
+}
+
 /// Tenant slug from a Host header, if it addresses `{slug}.{base}` under any
 /// tenant base (configured domain plus LAN/extra DNS names) and is not one
 /// of the platform hosts (bare bases, api, git).

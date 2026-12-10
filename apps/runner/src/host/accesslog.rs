@@ -38,10 +38,9 @@ use sqlx::SqlitePool;
 
 use crate::config::Config;
 use crate::db;
-use crate::host::edge::{parse_edge_slug, parse_env_host};
+use crate::host::edge::{normalize_edge_host, parse_edge_slug, parse_env_host};
 use crate::host::errors::{RequestCtx, RequestIndex};
 use crate::host::metrics::hourly;
-use crate::host::preview_auth::normalize_preview_host;
 /// Log lines are tiny; past this the file is truncated after consuming.
 const TRUNCATE_BYTES: u64 = 2 * 1024 * 1024;
 /// Burst guard: past this, scan the skipped bytes for their fleets and jump
@@ -416,13 +415,15 @@ fn attribute_host(
     domain_id: &HashMap<String, String>,
     flat_hosts: &HashMap<String, (String, String)>,
 ) -> Option<(String, String)> {
-    // One normalization for every route: the edge strips the port and a
-    // trailing dot before it matches a Host, so the same normalized hostname
-    // must drive tenant, legacy environment, verified custom and flat
-    // resolution. Resolving each shape from the raw request host would let a
-    // dotted tenant or custom host miss its higher-precedence route and hand
-    // the traffic to a preview's flat host.
-    let host = normalize_preview_host(raw_host);
+    // One normalization for every route: the Go edge strips one host:port
+    // colon and one trailing dot before it matches, so the same normalized
+    // hostname must drive tenant, legacy environment, verified custom and
+    // flat resolution. Resolving each shape from the raw request host would
+    // let a dotted tenant or custom host miss its higher-precedence route and
+    // hand the traffic to a preview's flat host. A malformed authority
+    // (leading dot, repeated terminal dots, extra colon, whitespace) names no
+    // served route and is dropped.
+    let host = normalize_edge_host(raw_host)?;
     let host = host.as_str();
     let bases = cfg.tenant_bases();
     // A tenant host resolves to production, and keeps the host on the edge
@@ -1620,6 +1621,54 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed authority can never name a served DNS host: a leading
+    /// dot, repeated terminal dots, an extra colon or embedded whitespace
+    /// must fail closed instead of being trimmed/collapsed onto a real
+    /// tenant, custom or flat route.
+    #[test]
+    fn malformed_logged_hosts_never_attribute() {
+        let cfg = crate::config::config_for_tests();
+        let slug_id = HashMap::from([("blog".to_string(), "app-blog".to_string())]);
+        let domains = HashMap::from([("example.com".to_string(), "app-blog".to_string())]);
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-blog",
+            "refs/heads/feature",
+            "localhost",
+        );
+        let flat_hosts =
+            HashMap::from([(flat.clone(), ("app-blog".to_string(), "env-1".to_string()))]);
+        let attribute = |host: &str| {
+            super::attribute_host(host, &cfg, &slug_id, &HashMap::new(), &domains, &flat_hosts)
+        };
+        // The valid single trailing dot still resolves (with port, case).
+        assert_eq!(
+            attribute("BLOG.LocalHost.:9443"),
+            Some(("app-blog".to_string(), String::new()))
+        );
+        for bad in [
+            ".blog.localhost".to_string(),
+            "blog.localhost..".to_string(),
+            "blog.localhost:80:90".to_string(),
+            " blog.localhost".to_string(),
+            "blog.localhost ".to_string(),
+            "blog .localhost".to_string(),
+            "\tblog.localhost".to_string(),
+            ".example.com".to_string(),
+            "example.com..".to_string(),
+            "example.com:80:90".to_string(),
+            format!(".{flat}"),
+            format!("{flat}.."),
+            format!("{flat}:80:90"),
+        ] {
+            assert_eq!(
+                attribute(&bad),
+                None,
+                "malformed authority never attributes: {bad:?}"
+            );
+        }
     }
 
     /// On a host collision the edge's owner keeps the traffic: a tenant slug
