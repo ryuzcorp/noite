@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use super::TargetStore;
 use crate::config::Config;
+use crate::db::intent;
 use crate::host::{exec, s3};
 use crate::models::App;
 use sqlx::SqlitePool;
@@ -164,6 +165,18 @@ async fn run_cello(
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let env_owned = s3::cello_cli_env_scoped(pool, cfg, store).await?;
+    run_cello_with_env(cfg, &env_owned, args, timeout).await
+}
+
+/// Run one `cello` subcommand with credentials already resolved: the write
+/// path resolves them *before* arming its durable intent, so a credential
+/// failure is a provable no-send that never reaches the arm.
+async fn run_cello_with_env(
+    cfg: &Config,
+    env_owned: &[(&'static str, String)],
+    args: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<String> {
     let env: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
@@ -701,8 +714,29 @@ pub async fn r2_put(
         options.push(value);
     }
     let args = r2_argv("put", bucket, &[key], &options, &fleet)?;
-    run_cello(cfg, pool, store, &args, CELD_UPLOAD_TIMEOUT).await?;
-    Ok(())
+    // Everything local (key, bucket, content type, credentials) is validated
+    // before the durable arm. The arm re-reads the project and the fence under
+    // one immediate transaction, so a hold committed while this request
+    // spooled refuses here without launching the child.
+    let env = s3::cello_cli_env_scoped(pool, cfg, store).await?;
+    let armed = intent::arm(pool, &store.app.id, intent::Operation::Put).await?;
+    match run_cello_with_env(cfg, &env, &args, CELD_UPLOAD_TIMEOUT).await {
+        Ok(_) => {
+            clear_acked_intent(pool, &armed).await;
+            Ok(())
+        }
+        Err(error) => {
+            if provably_not_sent(&error) {
+                clear_acked_intent(pool, &armed).await;
+            } else {
+                tracing::warn!(
+                    app_id = armed.app_id(),
+                    "R2 put result is unsettled; its durable intent stays armed"
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Delete 1..=100 objects in one `cello r2 delete` call.
@@ -719,8 +753,54 @@ pub async fn r2_delete_many(
     let fleet = fleet_args(store, cfg);
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let args = r2_argv("delete", bucket, &key_refs, &[], &fleet)?;
-    run_cello(cfg, pool, store, &args, CELD_TIMEOUT).await?;
-    Ok(keys.len())
+    // Same durable arm as the put: local validation and credentials first,
+    // then one immediate transaction re-reading the project and fence, then
+    // the child. A retained row from an earlier call never blocks a new one.
+    let env = s3::cello_cli_env_scoped(pool, cfg, store).await?;
+    let armed = intent::arm(pool, &store.app.id, intent::Operation::Delete).await?;
+    match run_cello_with_env(cfg, &env, &args, CELD_TIMEOUT).await {
+        Ok(_) => {
+            clear_acked_intent(pool, &armed).await;
+            Ok(keys.len())
+        }
+        Err(error) => {
+            if provably_not_sent(&error) {
+                clear_acked_intent(pool, &armed).await;
+            } else {
+                tracing::warn!(
+                    app_id = armed.app_id(),
+                    "R2 delete result is unsettled; its durable intent stays armed"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Clear an intent only after the backend definitively acknowledged the
+/// write. A failed delete leaves the row armed: the write may already have
+/// landed, and a later quiesce must keep reporting it rather than silently
+/// certify. The error is logged without the object key or body.
+async fn clear_acked_intent(pool: &SqlitePool, armed: &intent::Intent) {
+    if let Err(error) = intent::clear(pool, armed).await {
+        tracing::warn!(
+            app_id = armed.app_id(),
+            error = %error,
+            "R2 mutation acknowledged but its durable intent could not be cleared; it stays armed"
+        );
+    }
+}
+
+/// The one backend failure that proves nothing was sent: [`exec`] wraps
+/// exactly `Command::spawn` with the `spawn {program}` context, and a spawn
+/// error means no child existed to write. A timeout, a signal, a non-zero
+/// exit, a cancellation, a lost response or a restart all stay ambiguous and
+/// keep the intent armed.
+fn provably_not_sent(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with("spawn ")
+        && error
+            .chain()
+            .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
 }
 
 #[cfg(test)]
@@ -1389,6 +1469,236 @@ mod tests {
         assert!(!r2_bucket_ok("a b"));
         assert!(!r2_bucket_ok(&"x".repeat(65)));
         assert!(r2_bucket_ok(&"x".repeat(64)));
+    }
+
+    /// Insert the app row `test_app()`/`test_pool()` assume, plus an
+    /// arbitrary second project for cross-project intent tests.
+    async fn seed_app(pool: &SqlitePool, id: &str, slug: &str) {
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 't', 't')",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(slug)
+        .bind(format!("{slug}.localhost"))
+        .bind(format!("git/{slug}"))
+        .bind(format!("s3://noite/fleets/{slug}"))
+        .execute(pool)
+        .await
+        .expect("app row");
+    }
+
+    /// A definitive positive acknowledgement clears exactly that intent:
+    /// an ordinary successful put leaves no success history behind.
+    #[tokio::test]
+    async fn acknowledged_put_clears_its_durable_intent() {
+        let fake = FakeCello::spawn();
+        let pool = test_pool().await;
+        fake.write("body.bin", b"payload");
+        let source = fake.dir.join("body.bin");
+        r2_put(
+            &fake.cfg(),
+            &pool,
+            test_store(&test_app()),
+            "uploads",
+            "a.bin",
+            Some("text/plain"),
+            &source,
+        )
+        .await
+        .expect("put");
+        assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
+        let calls = fake.invocations();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
+        let completed =
+            std::fs::read_to_string(fake.dir.join("completed.log")).expect("the fake ran the verb");
+        assert!(completed.contains("put ok"), "{completed}");
+        pool.close().await;
+    }
+
+    /// The delete path shares the arm/clear seam: a positive acknowledgement
+    /// leaves no row behind.
+    #[tokio::test]
+    async fn acknowledged_delete_clears_its_durable_intent() {
+        let fake = FakeCello::spawn();
+        let pool = test_pool().await;
+        let keys = vec!["a.bin".to_string()];
+        let deleted = r2_delete_many(
+            &fake.cfg(),
+            &pool,
+            test_store(&test_app()),
+            "uploads",
+            &keys,
+        )
+        .await
+        .expect("delete");
+        assert_eq!(deleted, 1);
+        assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
+        let calls = fake.invocations();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("r2 delete "), "{calls:?}");
+        let completed =
+            std::fs::read_to_string(fake.dir.join("completed.log")).expect("the fake ran the verb");
+        assert!(completed.contains("delete ok"), "{completed}");
+        pool.close().await;
+    }
+
+    /// A child that did not definitively succeed keeps its row across a
+    /// process/pool boundary: nothing about returning an error settles what
+    /// the store may already have accepted.
+    #[tokio::test]
+    async fn uncertain_child_keeps_its_intent_across_pool_reopen() {
+        let fake = FakeCello::spawn();
+        let dir = crate::testutil::TempDir::new("noite-intent-reopen");
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            dir.path().join("noite.sqlite").display()
+        );
+        let pool = crate::db::connect(&url).await.expect("file pool");
+        seed_app(&pool, "app-r2", "r2app").await;
+        fake.write("body.bin", b"payload");
+        let source = fake.dir.join("body.bin");
+        fake.fail_next("backend exploded");
+        let error = r2_put(
+            &fake.cfg(),
+            &pool,
+            test_store(&test_app()),
+            "uploads",
+            "a.bin",
+            None,
+            &source,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("backend exploded"),
+            "{error:#}"
+        );
+        assert_eq!(
+            intent::unsettled(&pool, "app-r2").await.expect("count"),
+            1,
+            "an uncertain child leaves its intent armed"
+        );
+        pool.close().await;
+
+        let reopened = crate::db::connect(&url).await.expect("reopen");
+        assert_eq!(
+            intent::unsettled(&reopened, "app-r2")
+                .await
+                .expect("reopened count"),
+            1,
+            "the intent survives the pool/process boundary"
+        );
+        reopened.close().await;
+    }
+
+    /// A hold committed after admission but before the arm refuses at the
+    /// seam: the child is never spawned and no intent is armed.
+    #[tokio::test]
+    async fn late_arm_after_a_committed_hold_refuses_before_spawn() {
+        let fake = FakeCello::spawn();
+        let pool = test_pool().await;
+        crate::db::fence::begin(&pool, "app-r2", "f1", "key", "principal")
+            .await
+            .expect("fence row");
+        fake.write("body.bin", b"payload");
+        let source = fake.dir.join("body.bin");
+        let error = r2_put(
+            &fake.cfg(),
+            &pool,
+            test_store(&test_app()),
+            "uploads",
+            "a.bin",
+            None,
+            &source,
+        )
+        .await
+        .unwrap_err();
+        let refusal = error
+            .downcast_ref::<intent::ArmError>()
+            .expect("a typed arm refusal");
+        assert!(matches!(refusal, intent::ArmError::Quiesced), "{refusal:?}");
+        assert!(
+            fake.invocations().is_empty(),
+            "a fenced arm must not spawn cello"
+        );
+        assert_eq!(intent::unsettled(&pool, "app-r2").await.expect("count"), 0);
+        pool.close().await;
+    }
+
+    /// A retained row for project A never blocks a new mutation for project
+    /// B, and B's own acknowledgement clears only B's row.
+    #[tokio::test]
+    async fn retained_intent_for_one_project_does_not_block_another() {
+        let fake = FakeCello::spawn();
+        let pool = test_pool().await;
+        seed_app(&pool, "app-other", "other").await;
+        let retained = intent::arm(&pool, "app-other", intent::Operation::Delete)
+            .await
+            .expect("retain A");
+        fake.write("body.bin", b"payload");
+        let source = fake.dir.join("body.bin");
+        r2_put(
+            &fake.cfg(),
+            &pool,
+            test_store(&test_app()),
+            "uploads",
+            "a.bin",
+            None,
+            &source,
+        )
+        .await
+        .expect("B succeeds despite A's intent");
+        assert_eq!(
+            intent::unsettled(&pool, "app-r2").await.expect("B count"),
+            0
+        );
+        assert_eq!(
+            intent::unsettled(&pool, "app-other")
+                .await
+                .expect("A count"),
+            1,
+            "B's acknowledgement does not clear A's row"
+        );
+        assert_eq!(fake.invocations().len(), 1);
+        drop(retained);
+        pool.close().await;
+    }
+
+    /// A spawn failure is a provable no-send: no child existed to write, so
+    /// the intent is cleared rather than left blocking a future cutover.
+    #[tokio::test]
+    async fn unspawnable_child_is_a_provable_no_send_and_clears_its_intent() {
+        let fake = FakeCello::spawn();
+        let pool = test_pool().await;
+        let mut cfg = fake.cfg();
+        cfg.cello_bin = fake
+            .dir
+            .join("missing-cello")
+            .to_string_lossy()
+            .into_owned();
+        fake.write("body.bin", b"payload");
+        let source = fake.dir.join("body.bin");
+        let error = r2_put(
+            &cfg,
+            &pool,
+            test_store(&test_app()),
+            "uploads",
+            "a.bin",
+            None,
+            &source,
+        )
+        .await
+        .unwrap_err();
+        assert!(provably_not_sent(&error), "{error:#}");
+        assert_eq!(
+            intent::unsettled(&pool, "app-r2").await.expect("count"),
+            0,
+            "a child that never spawned cannot have written"
+        );
+        pool.close().await;
     }
 
     /// The argv builder keeps the bucket third (Cello reads it as the arg

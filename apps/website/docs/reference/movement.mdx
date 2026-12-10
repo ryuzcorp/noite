@@ -88,12 +88,30 @@ and `process: "blocked"`, and the retry certifies once it has drained. The
 guard is owned by the completing mutation task, so dropping the caller does
 not release certification while the backend call is still live.
 
+The guard is an in-process barrier, so it cannot survive a restart. Each R2
+put and batch delete also arms a create-only `project_data_intent` row after
+its local validation and credentials resolve, in one `BEGIN IMMEDIATE`
+transaction that re-reads the project and the fence and commits immediately
+before the child launches. A hold committed first makes that arm refuse
+without spawning the child; an arm committed first is visible to
+certification. The row carries no key, bucket, body or credential.
+
+The row is cleared only on a definitive positive acknowledgement. A timeout,
+a signal, a non-zero exit, a cancelled caller, a runner restart, credential
+expiry or a failed clear leaves it armed on purpose. Quiesce checks the count
+before it touches the fleet, and its final transition to `quiesced` is one
+`BEGIN IMMEDIATE` transaction guarded on zero unsettled rows. While a row
+remains it answers `202` with code `fence_pending`, `process: "blocked"` and
+an operator-safe count; resume restores service but never clears the row, and
+there is no force-clear route. A new normal mutation is not blocked by a
+retained row and clears only its own intent.
+
 :::caution[Local drain, not remote settlement]
-The guarantee covers the runner's own R2 mutation: it finished, or failed,
-before certification. It cannot prove what the store did with a request whose
-response was lost — a `cello r2` timeout, a killed child, or a runner restart
-mid-call leaves the remote write ambiguous. Such a write is a hard cutover
-block until its remote outcome is conclusively resolved against the certified
+The local barrier proves the runner's own R2 mutation finished, or failed,
+before certification. The durable intent makes an uncertain outcome block
+certification across a restart, but it still cannot prove what the store did
+with a request whose response was lost. Such a write is a hard cutover block
+until its remote outcome is conclusively resolved against the certified
 snapshot; re-reading the source once after certification is not resolution,
 and a certified fence is not proof that no remote write landed.
 :::

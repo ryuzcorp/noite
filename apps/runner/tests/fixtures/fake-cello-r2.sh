@@ -14,13 +14,16 @@ case "$2" in
   list) cat "$dir/list.json";;
   head) cat "$dir/head.json";;
   # A `hold` fifo makes one put/delete wait inside the backend verb: the fake
-  # writes `held`, then blocks until the test writes a release byte. Absent
-  # the fifo (every other seam test) the verb succeeds immediately.
+  # writes `held`, then blocks until the test writes a release line. A failed
+  # read (EOF without the newline) fails the verb instead of silently
+  # succeeding. Absent the fifo (every other seam test) the verb succeeds
+  # immediately. `completed.log` marks the verb's success point.
   put|delete)
     if [ -p "$dir/hold" ]; then
       printf 'held\n' > "$dir/hold"
-      read -r _ < "$dir/hold"
+      read -r _ < "$dir/hold" || exit 1
     fi
+    printf '%s ok\n' "$2" >> "$dir/completed.log"
     ;;
   # A `slow-get` file holds the number of seconds to stall mid-body: the
   # first 1500 bytes arrive at once (past the 1 KiB verdict window), then

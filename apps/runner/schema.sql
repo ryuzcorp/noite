@@ -1030,6 +1030,20 @@ CREATE TABLE IF NOT EXISTS project_fence (
   resumed_at TEXT
 );
 
+-- Durable R2 mutation intents (stack spec §7 phase 4): one create-only row per
+-- backend put/delete from just before the child launches until a definitive
+-- acknowledgement deletes it. A row stores no key, bucket, body or credential;
+-- it only tells quiesce that a remote outcome is still unsettled. An uncertain
+-- child leaves its row behind on purpose.
+CREATE TABLE IF NOT EXISTS project_data_intent (
+  intent_id TEXT PRIMARY KEY NOT NULL,
+  app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  operation TEXT NOT NULL CHECK (operation IN ('put','delete')),
+  armed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_data_intent_app ON project_data_intent(app_id);
+
 -- Per-project edge policy (stack spec §4.5): indexing plus the caps the
 -- limits API sets. No row means all defaults (`index`, no monthly cap).
 -- `month_used` counts this `month_window` (`YYYY-MM`) against

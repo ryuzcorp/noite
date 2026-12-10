@@ -26,6 +26,7 @@ mod events;
 pub mod fence;
 mod ingest_keys;
 mod instance_setting;
+pub mod intent;
 pub mod labels;
 mod metrics;
 mod void_cohost;

@@ -331,6 +331,7 @@ pub async fn begin(
 /// certifies: a resume that moved the row to `resuming`/`resumed` between the
 /// drain observation and this write makes it return `None`, and the caller
 /// must not answer with a certified receipt for a state it did not own.
+#[cfg(test)]
 pub async fn mark_quiesced(
     pool: &SqlitePool,
     app_id: &str,
@@ -351,6 +352,65 @@ pub async fn mark_quiesced(
     .bind(fence_id)
     .fetch_optional(pool)
     .await
+}
+
+/// What a guarded certification found when it looked for unsettled backend
+/// writes.
+#[derive(Debug)]
+pub enum CertifyOutcome {
+    /// No durable intent was armed for the project: the row moved to
+    /// `quiesced` in the same transaction.
+    Certified(Box<FenceRow>),
+    /// At least one backend write still has an unsettled remote outcome; the
+    /// row stayed `quiescing`. The count is operator-safe (no key or body).
+    Unsettled(i64),
+    /// A resume moved the row between the drain observation and this write.
+    Lost,
+}
+
+/// The certified transition guarded atomically on no unsettled data intent.
+///
+/// The count and the state update share one `BEGIN IMMEDIATE` transaction, so
+/// a concurrent process arming an intent either commits before this check
+/// (which sees the row) or waits until after the transition (where the fence
+/// row it reads is no longer quiescing and its arm refuses). The guarded
+/// `state = 'quiescing'` predicate still protects against a concurrent resume.
+pub async fn mark_quiesced_if_data_clear(
+    pool: &SqlitePool,
+    app_id: &str,
+    fence_id: &str,
+    detail: &str,
+) -> sqlx::Result<CertifyOutcome> {
+    let mut tx = crate::authority::begin_immediate(pool).await?;
+    let unsettled: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_data_intent WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if unsettled > 0 {
+        tx.rollback().await?;
+        return Ok(CertifyOutcome::Unsettled(unsettled));
+    }
+    let now = now_iso();
+    let row = sqlx::query_as::<_, FenceRow>(
+        "UPDATE project_fence SET state = 'quiesced', detail = ?, quiesced_at = ?, updated_at = ? \
+         WHERE app_id = ? AND fence_id = ? AND state = 'quiescing' \
+         RETURNING app_id, fence_id, idem_key, principal_id, state, prior_state, prior_desired, \
+         hold_state, detail, started_at, updated_at, quiesced_at, resumed_at",
+    )
+    .bind(detail)
+    .bind(&now)
+    .bind(&now)
+    .bind(app_id)
+    .bind(fence_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(CertifyOutcome::Lost);
+    };
+    tx.commit().await?;
+    Ok(CertifyOutcome::Certified(Box::new(row)))
 }
 
 /// Record the pending stop detail without leaving `quiescing` (a retry
@@ -509,6 +569,48 @@ mod tests {
             DesiredState::Stopped
         );
         assert!(active(&pool, &app.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn guarded_certification_waits_for_every_data_intent() {
+        let (pool, _guard) = pool().await;
+        let app = seed(&pool, "move").await;
+        // An intent the request armed before the hold committed: the arm
+        // itself would refuse once the fence row is live, so create it first.
+        let armed = crate::db::intent::arm(&pool, &app.id, crate::db::intent::Operation::Put)
+            .await
+            .expect("armed intent");
+        let _ = begin(&pool, &app.id, "f1", "k1", "svc")
+            .await
+            .expect("begin");
+        match mark_quiesced_if_data_clear(&pool, &app.id, "f1", "stopped")
+            .await
+            .expect("guarded certification")
+        {
+            CertifyOutcome::Unsettled(count) => assert_eq!(count, 1),
+            other => panic!("an armed intent must block certification: {other:?}"),
+        }
+        let row = get(&pool, &app.id).await.unwrap().expect("row");
+        assert_eq!(row.fence_state(), Some(FenceState::Quiescing));
+
+        crate::db::intent::clear(&pool, &armed)
+            .await
+            .expect("clear intent");
+        match mark_quiesced_if_data_clear(&pool, &app.id, "f1", "stopped")
+            .await
+            .expect("guarded certification")
+        {
+            CertifyOutcome::Certified(row) => {
+                assert_eq!(row.fence_state(), Some(FenceState::Quiesced))
+            }
+            other => panic!("a clear project must certify: {other:?}"),
+        }
+        assert!(matches!(
+            mark_quiesced_if_data_clear(&pool, &app.id, "f1", "again")
+                .await
+                .expect("replay"),
+            CertifyOutcome::Lost
+        ));
     }
 
     #[tokio::test]
