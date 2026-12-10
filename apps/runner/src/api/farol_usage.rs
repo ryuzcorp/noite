@@ -1087,6 +1087,14 @@ mod tests {
     use crate::models::{new_id, now_iso};
     use tower::ServiceExt;
 
+    /// `minutes` before now, truncated to the minute. Fixtures seeded from it
+    /// stay inside the default 24 h `since` no matter when the suite runs.
+    fn minutes_ago(minutes: i64) -> chrono::DateTime<chrono::Utc> {
+        let then = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        chrono::DateTime::from_timestamp(then.timestamp() - then.timestamp().rem_euclid(60), 0)
+            .expect("a valid UTC instant")
+    }
+
     /// A real instance grant minted in runner SQLite, authenticated back to
     /// an [`Access`] for the service calls (plus its bearer for HTTP).
     async fn instance_grant(pool: &sqlx::SqlitePool, scopes: &[Scope]) -> (Access, String) {
@@ -1248,10 +1256,11 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("usage-req").await;
         let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
-        for (window, requests) in [
-            ("2026-12-09T07:41:00Z", 11_i64),
-            ("2026-12-09T07:42:00Z", 17_i64),
-        ] {
+        let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:00Z").to_string();
+        let first = minutes_ago(10);
+        let first_window = fmt(first);
+        let window = fmt(first + chrono::Duration::minutes(1));
+        for (window, requests) in [(first_window.clone(), 11_i64), (window.clone(), 17_i64)] {
             sqlx::query("INSERT INTO edge_minute (app_id, minute_ts, requests) VALUES (?, ?, ?)")
                 .bind(&app.id)
                 .bind(window)
@@ -1260,7 +1269,6 @@ mod tests {
                 .await
                 .expect("seed minute");
         }
-        let window = "2026-12-09T07:42:00Z";
         let (status, page) = http(
             &h,
             &format!("/v2/usage?project={}&kind=requests&limit=1", app.id),
@@ -1275,7 +1283,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].get("window").and_then(|v| v.as_str()),
-            Some("2026-12-09T07:41:00Z")
+            Some(first_window.as_str())
         );
         assert_eq!(records[0].get("value").and_then(|v| v.as_i64()), Some(11));
         assert_eq!(
@@ -1300,7 +1308,7 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(
             second[0].get("window").and_then(|v| v.as_str()),
-            Some(window)
+            Some(window.as_str())
         );
         assert_eq!(second[0].get("value").and_then(|v| v.as_i64()), Some(17));
         assert!(
@@ -1387,6 +1395,12 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("usage-build-check").await;
         let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let base = minutes_ago(30);
+        let at = |secs: i64| {
+            (base + chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%S.000Z")
+                .to_string()
+        };
         sqlx::query(
             "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -1394,8 +1408,8 @@ mod tests {
         .bind(&app.id)
         .bind("abc")
         .bind("success")
-        .bind("2026-12-09T07:40:00.000Z")
-        .bind("2026-12-09T07:40:11.000Z")
+        .bind(at(0))
+        .bind(at(11))
         .execute(&h.state.pool)
         .await
         .expect("seed deploy");
@@ -1406,9 +1420,9 @@ mod tests {
         )
         .bind(new_id())
         .bind(&app.id)
-        .bind("2026-12-09T07:40:01.000Z")
-        .bind("2026-12-09T07:40:31.000Z")
-        .bind("2026-12-09T07:40:31.000Z")
+        .bind(at(1))
+        .bind(at(31))
+        .bind(at(31))
         .execute(&h.state.pool)
         .await
         .expect("seed build check");
@@ -2033,6 +2047,12 @@ mod tests {
         let h = Harness::new().await;
         let app = h.seed_app("usage-build-gap").await;
         let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let base = minutes_ago(20);
+        let at = |secs: i64| {
+            (base + chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%S.000Z")
+                .to_string()
+        };
         sqlx::query(
             "INSERT INTO project_build \
              (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
@@ -2041,10 +2061,10 @@ mod tests {
         )
         .bind(new_id())
         .bind(&app.id)
-        .bind("2026-12-09T07:40:00.000Z")
-        .bind("2026-12-09T07:42:00.000Z")
-        .bind("2026-12-09T07:40:30.000Z")
-        .bind("2026-12-09T07:41:30.000Z")
+        .bind(at(0))
+        .bind(at(120))
+        .bind(at(30))
+        .bind(at(90))
         .execute(&h.state.pool)
         .await
         .expect("seed build");
