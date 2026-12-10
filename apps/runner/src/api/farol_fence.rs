@@ -863,7 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn resume_between_drain_and_certification_conflicts() {
-        let h = Harness::with_config(|cfg| cfg.fleet_drain_proof = true).await;
+        let h = Harness::new().await;
         let app = h.seed_app("fence-interleave").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
         crate::host::supervisor::test_insert_child(
@@ -927,7 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_delete_refuses_certification() {
-        let h = Harness::with_config(|cfg| cfg.fleet_drain_proof = true).await;
+        let h = Harness::new().await;
         let app = h.seed_app("fence-queued-delete").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
         crate::host::supervisor::test_insert_child(
@@ -972,7 +972,7 @@ mod tests {
 
     #[tokio::test]
     async fn trusted_drain_zero_certifies_and_exit_four_fails_closed() {
-        let h = Harness::with_config(|cfg| cfg.fleet_drain_proof = true).await;
+        let h = Harness::new().await;
         let app = h.seed_app("fence-drain-ok").await;
         let bad = h.seed_app("fence-drain-cut").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;

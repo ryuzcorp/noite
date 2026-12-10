@@ -1060,6 +1060,11 @@ pub fn cached_operator_token(scope_key: &str) -> Option<String> {
         .and_then(|tokens| tokens.get(scope_key).cloned())
 }
 
+#[cfg(test)]
+pub(crate) fn cache_operator_token_for_test(scope_key: &str, token: &str) {
+    cache_operator_token(scope_key, token);
+}
+
 fn cache_operator_token(scope_key: &str, token: &str) {
     if let Ok(mut tokens) = OPERATOR_TOKENS.write() {
         tokens.insert(scope_key.to_string(), token.to_string());

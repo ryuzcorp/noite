@@ -1025,12 +1025,95 @@ pub enum StopOutcome {
     Killed,
 }
 
+/// A running node's operator surface, for a migration quiesce.
+///
+/// A strict `--require-drain-proof` child only exits 0 after a **Preserve**
+/// stop; Cello's SIGTERM/SIGINT path is a **Handoff** and exits 4 under the
+/// flag. The stop therefore posts `/shutdown?handoff=preserve` to the node's
+/// loopback operator API before any signal.
+#[derive(Debug, Clone)]
+pub struct PreserveShutdown {
+    pub port: i64,
+    /// The fleet's credential scope, whose cached operator token signs the
+    /// call (`credentials::cached_operator_token`).
+    pub scope_key: String,
+}
+
+/// Ask one fleet to shut down in Cello's Preserve mode through its operator
+/// API. False when no operator token is cached or the call fails; the caller
+/// then falls back to SIGTERM, which a strict node answers with exit 4 rather
+/// than a certificate.
+async fn request_preserve_shutdown(target: &PreserveShutdown) -> bool {
+    let Some(token) = credentials::cached_operator_token(&target.scope_key) else {
+        tracing::warn!(
+            port = target.port,
+            "no cached operator token; cannot request a Preserve shutdown"
+        );
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{}/shutdown?handoff=preserve", target.port);
+    // Loopback is never proxied, whatever the runner's environment says.
+    let request = match reqwest::Client::builder().no_proxy().build() {
+        Ok(client) => client.post(&url).bearer_auth(token),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot build the Preserve shutdown client");
+            return false;
+        }
+    };
+    // The node answers before it starts shutting down, so a short bound is
+    // enough; a slow answer means the listener is gone and SIGTERM is next.
+    match tokio::time::timeout(Duration::from_secs(2), request.send()).await {
+        Ok(Ok(response)) if response.status().is_success() => {
+            tracing::info!(port = target.port, "requested Preserve shutdown");
+            true
+        }
+        Ok(Ok(response)) => {
+            tracing::warn!(
+                port = target.port,
+                status = %response.status(),
+                "Preserve shutdown request refused"
+            );
+            false
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(port = target.port, error = %e, "Preserve shutdown request failed");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(port = target.port, "Preserve shutdown request timed out");
+            false
+        }
+    }
+}
+
 /// Stop one tenant fleet. The docs are explicit: Cello shuts down gracefully
 /// on SIGTERM/SIGINT (cancel work, prove durability, release leases, seal
 /// the node log). SIGKILL only as a bounded fallback — delivered to the whole
 /// process group, so an orphaned worker can never keep the fleet's port into
 /// the next spawn.
 pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) -> StopOutcome {
+    stop_fleet_with(procs, slug, grace, None).await
+}
+
+/// Stop one tenant fleet for a migration quiesce: request a Preserve stop on
+/// the node's operator API first, then wait. Only an exit 0 from a child
+/// spawned with `--require-drain-proof` certifies; a failed request falls
+/// back to SIGTERM, whose Handoff exits 4 under the flag.
+pub async fn stop_fleet_preserve(
+    procs: &ProcMap,
+    slug: &str,
+    grace: StopGrace,
+    shutdown: PreserveShutdown,
+) -> StopOutcome {
+    stop_fleet_with(procs, slug, grace, Some(shutdown)).await
+}
+
+async fn stop_fleet_with(
+    procs: &ProcMap,
+    slug: &str,
+    grace: StopGrace,
+    shutdown: Option<PreserveShutdown>,
+) -> StopOutcome {
     // A deliberate stop (or delete) starts the fleet with a clean chain if
     // it is started again: the entry — and with it the crash/OOM chain — goes
     // away, and the resting state is `Absent`.
@@ -1068,7 +1151,7 @@ pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) -> StopOu
         cleanup_scaffolding(procs, slug, epoch, SideEffects::Stop).await;
         return StopOutcome::Absent;
     };
-    let outcome = stop_child(procs, slug, child, grace, epoch, drain_proof).await;
+    let outcome = stop_child(procs, slug, child, grace, epoch, drain_proof, shutdown).await;
     outcome
 }
 
@@ -1103,7 +1186,8 @@ pub async fn park(procs: &ProcMap, key: &str) -> Option<(Child, u64)> {
     child.map(|child| (child, epoch))
 }
 
-/// Stop one child that is no longer supervised: SIGTERM, a bounded wait, then
+/// Stop one child that is no longer supervised: a Preserve request when one
+/// is given (a migration quiesce), otherwise SIGTERM, a bounded wait, then
 /// SIGKILL of its whole group, followed by the fleet's key-scoped cleanup.
 /// `stop_fleet` and `park` both end here, so a child can never be left running
 /// by either.
@@ -1114,6 +1198,7 @@ pub async fn stop_child(
     grace: StopGrace,
     epoch: u64,
     drain_proof: bool,
+    shutdown: Option<PreserveShutdown>,
 ) -> StopOutcome {
     // Read before the wait: `id()` goes `None` once the child is reaped, and
     // the fallback below needs the pid (the old code signaled `None` and
@@ -1138,7 +1223,16 @@ pub async fn stop_child(
         let _ = tokio::time::timeout(grace.kill, child.wait()).await;
         outcome = StopOutcome::Killed;
     } else if let Some(pid) = pid {
-        sigterm(pid);
+        // A quiesce asks the node itself for a Preserve stop; a success means
+        // it is already shutting down, so no signal races the mode. A failed
+        // request falls through to SIGTERM, whose Handoff cannot certify.
+        let preserve_requested = match shutdown {
+            Some(target) => request_preserve_shutdown(&target).await,
+            None => false,
+        };
+        if !preserve_requested {
+            sigterm(pid);
+        }
         match tokio::time::timeout(grace.term, child.wait()).await {
             Ok(Ok(status)) => {
                 // `None` when a signal ended it: not a self-completed exit.
@@ -2121,14 +2215,12 @@ async fn spawn_fleet_inner(
         "--advertise",
         advertise_addr.as_str(),
     ]);
-    // The opt-in trusted drain receipt (`RUNNER_CELLO_DRAIN_PROOF`): only a
-    // pinned runtime that supports the flag may receive it — an older node
-    // treats it as an unknown argument and refuses to boot. Exit 0 then means
-    // the required-mode drain, durability quiesce, bucket node-log seal and
-    // local shutdown all completed; exit 4 (or anything else) does not.
-    if cfg.fleet_drain_proof {
-        cmd.arg("--require-drain-proof");
-    }
+    // Every fleet node runs the strict drain contract: exit 0 only after a
+    // required-mode drain, durability quiesce, bucket node-log seal and local
+    // shutdown, exit 4 otherwise. Cello's `--require-drain-proof` is pinned
+    // (0.3.9); boot refuses `/ready` unless the binary advertises it, and an
+    // older node would refuse this spawn rather than run without the proof.
+    cmd.arg("--require-drain-proof");
     // Per-fleet containment (SPEC, Tenant isolation): while cgroups are
     // active the fleet gets its own group with the effective memory cap; the
     // kernel OOM-kills overgrowth inside that group (contained, and the
@@ -2347,7 +2439,7 @@ async fn spawn_fleet_inner(
             // was taken over): this child is not wanted, and the key-scoped
             // cleanup below cannot step on a concurrent spawn of the same
             // fleet.
-            Some(entry) => entry.adopt(&mut child, epoch, cfg.fleet_drain_proof),
+            Some(entry) => entry.adopt(&mut child, epoch, true),
         }
     };
     if !adopted {
@@ -3611,7 +3703,16 @@ mod tests {
         }
         drop(late);
         assert!(epoch > 0, "the park starts a new generation");
-        stop_child(&procs, key, child, StopGrace::FOR_DELETE, epoch, false).await;
+        stop_child(
+            &procs,
+            key,
+            child,
+            StopGrace::FOR_DELETE,
+            epoch,
+            false,
+            None,
+        )
+        .await;
     }
 
     fn spawn_sleeper() -> Child {
@@ -3690,6 +3791,94 @@ mod tests {
         assert_eq!(
             stop_fleet(&procs, "quiesce-absent", StopGrace::NORMAL).await,
             StopOutcome::Absent
+        );
+    }
+
+    /// The quiesce stop asks for Cello's Preserve mode on the loopback
+    /// operator API: a child spawned with `--require-drain-proof` then exits 0
+    /// and certifies. The SIGTERM path is a Handoff and never certifies.
+    #[tokio::test]
+    async fn preserve_shutdown_requests_preserve_and_certifies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port() as i64;
+        let scope = "app:preserve-test";
+        let token = "test-operator-token";
+        credentials::cache_operator_token_for_test(scope, token);
+        let procs = new_procs();
+        let key = "preserve";
+        let child = ready_child(&[
+            "-c",
+            "trap 'exit 0' USR1; echo ready; while :; do sleep 0.05; done",
+        ])
+        .await;
+        let pid = child.id().expect("pid");
+        let server_token = token.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).to_lowercase();
+            assert!(
+                request.starts_with("post /shutdown?handoff=preserve "),
+                "{request}"
+            );
+            assert!(
+                request.contains(&format!("authorization: bearer {server_token}")),
+                "{request}"
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .expect("write");
+            // The node answers the request before it starts shutting down.
+            // SAFETY: the pid is a live child of this test.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGUSR1);
+            }
+        });
+        {
+            let mut map = procs.lock().await;
+            map.insert(key.into(), FleetEntry::test_entry_with_proof(child, true));
+        }
+        let outcome = stop_fleet_preserve(
+            &procs,
+            key,
+            StopGrace::NORMAL,
+            PreserveShutdown {
+                port,
+                scope_key: scope.into(),
+            },
+        )
+        .await;
+        server.await.expect("server");
+        assert_eq!(
+            outcome,
+            StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: true
+            }
+        );
+        assert!(crate::service::fence::drain_certified(outcome).is_ok());
+        assert!(
+            crate::service::fence::drain_certified(StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: false
+            })
+            .is_err(),
+            "a child started without the strict flag never certifies"
         );
     }
 

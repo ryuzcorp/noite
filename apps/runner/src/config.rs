@@ -1827,12 +1827,6 @@ pub struct Config {
     /// Graceful-stop budget in ms (SPEC, Shutdown). Fleets get
     /// budget - 3000 as CELLO_SHUTDOWN_TOTAL_MS.
     pub stop_budget_ms: u64,
-    /// Pass Cello's opt-in `--require-drain-proof` to every fleet node and
-    /// trust its exit status as the quiesce receipt (`RUNNER_CELLO_DRAIN_PROOF`,
-    /// default off). Enable only for a pinned Cello build that supports the
-    /// flag: an older node would refuse to start with an unknown argument.
-    /// Until then a migration quiesce stops and fences but never certifies.
-    pub fleet_drain_proof: bool,
     /// Max worktree bytes before a build is refused (RUNNER_BUILD_MAX_MB).
     pub build_max_mb: u64,
     /// Cap per app on the persistent bun cache (RUNNER_BUILD_CACHE_MB).
@@ -2511,7 +2505,6 @@ impl Config {
                 "a non-negative integer",
                 &mut env_problems,
             ),
-            fleet_drain_proof: env_flag("RUNNER_CELLO_DRAIN_PROOF", &mut env_problems),
             build_max_mb: env_num(
                 "RUNNER_BUILD_MAX_MB",
                 2048,
@@ -3284,7 +3277,6 @@ pub(crate) fn config_for_tests() -> Config {
         tenancy: Tenancy::Single,
         credentials: Credentials::Detect,
         stop_budget_ms: 25000,
-        fleet_drain_proof: false,
         build_max_mb: 2048,
         build_cache_mb: 512,
         build_timeout_s: 1800,
