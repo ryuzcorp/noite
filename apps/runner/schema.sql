@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS project_build (
   -- no builder step ran (rejected/pre-build/no-build), the process crashed or
   -- its future was cut mid-stage, or the row was already terminal. A
   -- measured sub-millisecond stage is `0`; an unknown one is never `0`.
-  -- Schema version 302 added it (ALTER, preserving existing rows).
+  -- Schema version 303 added it (ALTER, preserving existing rows).
   build_stage_ms INTEGER
 );
 
@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS deploy (
   -- delay. NULL is unknown: no builder step ran (rejected/pre-build/
   -- no-build), the process crashed or its future was cut mid-stage, or the
   -- row was already terminal. A measured sub-millisecond stage is `0`; an
-  -- unknown one is never `0`. Schema version 302 added it (ALTER, preserving
+  -- unknown one is never `0`. Schema version 303 added it (ALTER, preserving
   -- existing rows).
   build_stage_ms INTEGER
 );
