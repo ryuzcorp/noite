@@ -274,16 +274,6 @@ struct Line {
     trace: Option<(String, RequestCtx)>,
 }
 
-/// A host without port, case or padding: the shape every attribution map is
-/// keyed on.
-fn bare_host(host: &str) -> String {
-    host.split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host)
-        .trim()
-        .to_lowercase()
-}
-
 /// Whether the line's response came from the fleet's own `reverse_proxy`.
 ///
 /// The static edge config appends three fields to every serving-site line
@@ -419,13 +409,21 @@ fn first_header<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
 /// host keeps the resolution it always had. The burst scan and the consuming
 /// tail share this function, so both touch exactly the same fleets.
 fn attribute_host(
-    host: &str,
+    raw_host: &str,
     cfg: &Config,
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
     flat_hosts: &HashMap<String, (String, String)>,
 ) -> Option<(String, String)> {
+    // One normalization for every route: the edge strips the port and a
+    // trailing dot before it matches a Host, so the same normalized hostname
+    // must drive tenant, legacy environment, verified custom and flat
+    // resolution. Resolving each shape from the raw request host would let a
+    // dotted tenant or custom host miss its higher-precedence route and hand
+    // the traffic to a preview's flat host.
+    let host = normalize_preview_host(raw_host);
+    let host = host.as_str();
     let bases = cfg.tenant_bases();
     // A tenant host resolves to production, and keeps the host on the edge
     // when a preview's flat label happens to spell it.
@@ -449,13 +447,13 @@ fn attribute_host(
     // would see nothing for an app on its own hostname. A custom claim on a
     // preview's flat host keeps the traffic, as the edge table gives custom
     // routes priority over environment routes.
-    if let Some(id) = domain_id.get(&bare_host(host)) {
+    if let Some(id) = domain_id.get(host) {
         return Some((id.clone(), String::new()));
     }
     // The canonical flat preview host: attributed only when the exact
     // hostname is in the index built from real environment rows. An unknown
     // hash, another base, or another project's host is no fleet's traffic.
-    flat_hosts.get(&normalize_preview_host(host)).cloned()
+    flat_hosts.get(host).cloned()
 }
 
 /// The line's request host, found with a byte search for Caddy's JSON
@@ -1361,6 +1359,27 @@ mod tests {
             Some(("app-blog".to_string(), "env-1".to_string())),
             "the canonical flat host attributes to its own environment"
         );
+        // The edge normalizes a trailing dot before matching; the same
+        // normalized host must take the tenant, environment and custom
+        // routes, not the flat fallback.
+        for host in [
+            "blog.localhost.".to_string(),
+            "blog.localhost.:9443".to_string(),
+        ] {
+            assert_eq!(
+                attribute(&host),
+                Some(("app-blog".to_string(), String::new())),
+                "the dotted tenant host is production: {host}"
+            );
+        }
+        assert_eq!(
+            attribute("feature.blog.localhost."),
+            Some(("app-blog".to_string(), "env-1".to_string()))
+        );
+        assert_eq!(
+            attribute("example.com."),
+            Some(("app-blog".to_string(), String::new()))
+        );
         // No control plane is served: the bare base is no fleet's traffic.
         assert_eq!(attribute("localhost"), None);
         assert_eq!(attribute("unknown.localhost"), None);
@@ -1624,37 +1643,48 @@ mod tests {
             flat.clone(),
             ("app-victim".to_string(), "env-victim".to_string()),
         )]);
-        let attribute = |slug_id: &HashMap<String, String>, domains: &HashMap<String, String>| {
-            super::attribute_host(&flat, &cfg, slug_id, &slug_env, domains, &flat_hosts)
-        };
+        let attribute =
+            |host: &str, slug_id: &HashMap<String, String>, domains: &HashMap<String, String>| {
+                super::attribute_host(host, &cfg, slug_id, &slug_env, domains, &flat_hosts)
+            };
         // No collision: the preview owns its host.
         assert_eq!(
             attribute(
+                &flat,
                 &HashMap::from([("victim".to_string(), "app-victim".to_string())]),
                 &HashMap::new()
             ),
             Some(("app-victim".to_string(), "env-victim".to_string()))
         );
         // A tenant slug spelling the flat label keeps the host, as the edge
-        // table gives tenant routes priority.
-        assert_eq!(
-            attribute(
-                &HashMap::from([
-                    ("victim".to_string(), "app-victim".to_string()),
-                    (label.to_string(), "app-hijack".to_string()),
-                ]),
-                &HashMap::new()
-            ),
-            Some(("app-hijack".to_string(), String::new()))
-        );
-        // A verified custom domain on the same host wins the same way.
-        assert_eq!(
-            attribute(
-                &HashMap::from([("victim".to_string(), "app-victim".to_string())]),
-                &HashMap::from([(flat.clone(), "app-custom".to_string())])
-            ),
-            Some(("app-custom".to_string(), String::new()))
-        );
+        // table gives tenant routes priority. The edge normalizes a trailing
+        // dot before matching, so the dotted request must take the same route
+        // instead of falling through to the preview.
+        let hijack = HashMap::from([
+            ("victim".to_string(), "app-victim".to_string()),
+            (label.to_string(), "app-hijack".to_string()),
+        ]);
+        for host in [flat.clone(), format!("{flat}."), format!("{flat}.:9443")] {
+            assert_eq!(
+                attribute(&host, &hijack, &HashMap::new()),
+                Some(("app-hijack".to_string(), String::new())),
+                "the tenant keeps a dotted request host: {host}"
+            );
+        }
+        // A verified custom domain on the same host wins the same way,
+        // trailing dot included.
+        let domains = HashMap::from([(flat.clone(), "app-custom".to_string())]);
+        for host in [flat.clone(), format!("{flat}."), format!("{flat}.:9443")] {
+            assert_eq!(
+                attribute(
+                    &host,
+                    &HashMap::from([("victim".to_string(), "app-victim".to_string())]),
+                    &domains
+                ),
+                Some(("app-custom".to_string(), String::new())),
+                "the custom owner keeps a dotted request host: {host}"
+            );
+        }
     }
 
     /// The burst scan attributes exactly the fleets the consuming tail would

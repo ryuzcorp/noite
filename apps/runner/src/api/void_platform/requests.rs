@@ -120,6 +120,10 @@ fn parse_request_line(
         .pointer("/request/host")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    // One normalization for every shape, as the edge applies before it
+    // matches a Host: a dotted tenant host must not miss its route and be
+    // read as another app's (or a flat preview's) line.
+    let host = normalize_preview_host(host);
     if host.is_empty() {
         return None;
     }
@@ -128,10 +132,10 @@ fn parse_request_line(
     // computed from its own environment rows; anything else belongs to
     // another app and is skipped. A flat host is a single label, so the slug
     // parser already claims its shape: the exact set decides, never a prefix.
-    let ours = flat_hosts.contains(&normalize_preview_host(host))
-        || match parse_edge_slug(host, tenant_bases) {
+    let ours = flat_hosts.contains(&host)
+        || match parse_edge_slug(&host, tenant_bases) {
             Some(slug) => slug == app_slug,
-            None => match parse_env_host(host, tenant_bases) {
+            None => match parse_env_host(&host, tenant_bases) {
                 Some((slug, _)) => slug == app_slug,
                 None => false,
             },
@@ -381,6 +385,22 @@ mod tests {
         assert_eq!(entry["method"], "GET");
         assert_eq!(entry["status"], "502");
         assert_eq!(entry["type"], "request");
+        // The edge normalizes a trailing dot before matching, so the same
+        // dotted tenant host belongs to this app (and a port changes nothing).
+        for host in ["my-app.localhost.", "my-app.localhost.:9443"] {
+            assert!(
+                parse_request_line(
+                    &line(host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &HashSet::new(),
+                    0,
+                    &no_filter(),
+                )
+                .is_some(),
+                "the dotted tenant host attributes: {host}"
+            );
+        }
         // Another app's host never attributes.
         assert!(parse_request_line(
             &line("other.localhost", 502, 1_800_000_000.0),

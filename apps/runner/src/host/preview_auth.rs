@@ -301,10 +301,13 @@ pub async fn resolve_environment_route(
     None
 }
 
-/// Normalize a preview host the way the edge does: strip any port, trim
-/// dots, lowercase. The gate and the exchange compare normalized hosts, so
-/// a code minted for `host` never validates on `other-host` (or on `host`
-/// with a smuggled port/path).
+/// Normalize a request host the way the edge does before matching: strip any
+/// port, trim dots, lowercase. Attribution uses the same normalized hostname
+/// for tenant, legacy environment, verified custom and flat resolution — a
+/// dotted tenant or custom host must not miss its higher-precedence route and
+/// be credited to a preview. The gate and the exchange compare normalized
+/// hosts too, so a code minted for `host` never validates on `other-host`
+/// (or on `host` with a smuggled port/path).
 pub(crate) fn normalize_preview_host(host: &str) -> String {
     host.split_once(':')
         .map(|(h, _)| h)
