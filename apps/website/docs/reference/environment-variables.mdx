@@ -27,7 +27,7 @@ These are install-level variables (Compose, the image environment). Per-app valu
 | `GIT_PUBLIC_BASE` | `http://git.noite.localhost:9080` / `https://git.<domain>` | Public Git remote base | runner-owned |
 | `CADDYFILE_PATH` | `/data/caddy/Caddyfile` | Generated Caddyfile location | runner-owned |
 | `CADDY_ACCESS_LOG` | `/data/caddy/access.log` | JSON access log tailed for device/path/ref stats | runner-owned |
-| `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin endpoint for `/load` writes | runner-owned |
+| `CADDY_ADMIN_URL` | `http://127.0.0.1:2019` | Caddy admin endpoint for `/load` writes; must be a loopback `http://` URL because the pushed route table can carry the external-hook secret | runner-owned |
 | `RUNNER_BIND` | `0.0.0.0:8080` | Runner listen address | runner-owned |
 | `RUNNER_WORK_DIR` | `/data/runner` | Fleet working dirs, mirrors, builds | runner-owned |
 | `RUNNER_POLL_MS` | `5000` | Reconcile tick interval | runner-owned |

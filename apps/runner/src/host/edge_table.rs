@@ -908,6 +908,28 @@ impl Drop for RouteHold {
     }
 }
 
+/// Write the table through a same-directory temp file created owner-only
+/// from the first byte, then rename atomically. The table carries the hook
+/// secret, so there is no world-readable write→chmod window for a co-tenant
+/// to race; `harden_routes_file` still tightens a pre-existing file.
+async fn write_routes_file_atomic(path: &Path, next: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).await?;
+    {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(next.as_bytes()).await?;
+        file.sync_all().await?;
+    }
+    drop(file);
+    tokio::fs::rename(&tmp, path).await
+}
+
 /// Fold a fresh build onto the previous file state: keep the old generation
 /// when nothing changed (and skip the write), else bump it.
 /// The table can carry the hook secret, so the Caddy module's file is
@@ -1077,10 +1099,7 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             tokio::fs::create_dir_all(parent).await?;
         }
         let next = serde_json::to_string_pretty(&table)?;
-        let tmp = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &next).await?;
-        harden_routes_file(&tmp).await;
-        tokio::fs::rename(&tmp, path).await?;
+        write_routes_file_atomic(path, &next).await?;
         tracing::info!(path = %cfg.routes_path, n = table.exact.len(), "edge routes updated");
     } else if !full_push_due(cfg) && served_generation(cfg).await == Some(table.generation) {
         // The file can predate the hook (or an older image) and still hold
@@ -2143,6 +2162,31 @@ mod tests {
         );
 
         assert!(envs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_table_temp_file_is_owner_only_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "noite-routes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("routes.json");
+        write_routes_file_atomic(&path, "{}").await.unwrap();
+        let mode = tokio::fs::metadata(&path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "routes file is owner-only");
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[test]

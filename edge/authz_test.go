@@ -667,6 +667,9 @@ func TestAuthzStateAndLookOrdering(t *testing.T) {
 	if h.calls.Load() != 0 || called.Load() || rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("held page = %d hook=%d next=%v", rec.Code, h.calls.Load(), called.Load())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("held page cache-control = %q", got)
+	}
 
 	// Look token: state page bypassed, hook still consulted, no credential.
 	r := authzRequest(http.MethodGet, "myapp.example", "/show?noite_look=look1&a=1")
@@ -1014,6 +1017,25 @@ func TestAuthzSignatureGolden(t *testing.T) {
 	header.Add("Set-Cookie", "tampered=1")
 	if verifyAuthzResponse("secret", "rid", status, header, answer) {
 		t.Fatal("tampered headers accepted")
+	}
+}
+
+// TestAuthzOversizedIdentityFailsClosed pins the request cap: a path or
+// query past the authority's 32 KiB body limit never reaches the hook, so it
+// cannot turn into an unsigned 413 and a generic 503 at the edge.
+func TestAuthzOversizedIdentityFailsClosed(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
+	handler := authzTable(t, h, KindTenant, "proj-1", nil)
+	next, called := servingNext("app")
+	rec := httptest.NewRecorder()
+	r := authzRequest(http.MethodGet, "myapp.example", "/?"+strings.Repeat("x", maxAuthzRequest))
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if called.Load() || h.calls.Load() != 0 || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("oversized identity code=%d hook=%d next=%v", rec.Code, h.calls.Load(), called.Load())
 	}
 }
 

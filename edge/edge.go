@@ -566,6 +566,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 				w.Header().Set("Retry-After", "30")
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "private, no-store")
 			w.Header().Set("X-Robots-Tag", noindexValue)
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(body))

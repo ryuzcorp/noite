@@ -51,6 +51,9 @@ const (
 	maxAuthzResponse = 8 * 1024
 	// maxAuthzForm bounds a challenge form the edge forwards.
 	maxAuthzForm = 8 * 1024
+	// maxAuthzRequest matches the authority's 32 KiB request cap: a larger
+	// identity fails closed here instead of becoming an unsigned 413.
+	maxAuthzRequest = 32 * 1024
 	// authzHeaderVersion identifies the wire contract.
 	authzHeaderVersion = "2"
 	// authzResource is the one HTTP resource on the Unix socket.
@@ -75,7 +78,7 @@ type Authz struct {
 	OwnerUID uint32 `json:"owner_uid,omitempty"`
 }
 
-// authzPayload is the signed request body. Field order is the pinned v1
+// authzPayload is the signed request body. Field order is the pinned v2
 // contract; JSON object order is not semantically meaningful, but tests
 // pin the wire fields so Outer cannot silently drift.
 type authzPayload struct {
@@ -360,6 +363,9 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return authzOutcome{}, err
+	}
+	if len(body) > maxAuthzRequest {
+		return authzOutcome{}, errors.New("edge: authz request too large")
 	}
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
 	sig := signAuthz(a.secret, timestamp, body)

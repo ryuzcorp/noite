@@ -108,7 +108,7 @@ Requests are HMAC-SHA256-signed over `<timestamp>.<body>`. The hook must
 sign every response with the same secret over
 `response\n<request_id>\n<status>\n<Location>\n<Set-Cookie values>\n<body>`;
 a missing or invalid signature fails closed with `503`. A `204` allows. A
-`302/303/307/308/401/403/404/429/451` is passed back with a bounded
+`301/302/303/307/308/401/403/404/429/451` is passed back with a bounded
 `text/plain`/`text/html` body and only a rooted relative `Location`, a
 reserved `Set-Cookie` (forced `Path=/; Secure; HttpOnly`) and a text
 content type. Anything else, a timeout or a transport failure fails

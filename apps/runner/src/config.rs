@@ -2144,8 +2144,14 @@ impl Config {
                 .unwrap_or(false);
         // Reserved state-page prefix (stack spec §4.5): must name a real
         // path, never the whole site — `/` would swallow every app route.
-        let state_path_prefix =
+        let mut state_path_prefix =
             env::var("NOITE_STATE_PATH_PREFIX").unwrap_or_else(|_| "/.noite".into());
+        // `reserved()` matches on the literal prefix: a trailing slash would
+        // reserve `/.outer/` but miss `/.outer`, so normalize before the
+        // edge and the hook both read it.
+        while state_path_prefix.len() > 1 && state_path_prefix.ends_with('/') {
+            state_path_prefix.pop();
+        }
         if !state_path_prefix.starts_with('/') || state_path_prefix.len() < 2 {
             env_problems.push(format!(
                 "NOITE_STATE_PATH_PREFIX={state_path_prefix:?} must start with `/` and name a path (e.g. `/.noite`)"
@@ -2740,6 +2746,22 @@ impl Config {
                 self.base_domain
             ));
         }
+        // The admin API can install a route table carrying the hook secret.
+        // A remote URL would send that secret over the network, and the
+        // no_proxy client cannot protect it from a deliberate host change.
+        match reqwest::Url::parse(&self.caddy_admin_url) {
+            Ok(url)
+                if url.scheme() == "http"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url
+                        .host_str()
+                        .is_some_and(is_loopback_host) => {}
+            _ => problems.push(format!(
+                "CADDY_ADMIN_URL must be an http loopback URL (for example http://127.0.0.1:2019), got {:?}",
+                self.caddy_admin_url
+            )),
+        }
         // An extra host may not spell an api/git route: the collision would
         // be resolved first-wins by `build_table`, but the operator's intent
         // and the api/git host are contradictory.
@@ -2854,6 +2876,32 @@ impl Config {
                         "RUNNER_APP_UID_BASE range {base}..{end} covers the fleet uid {fleet}"
                     ));
                 }
+            }
+        }
+        // The hook's trusted socket parent owner is an authority uid, not a
+        // tenant: a pin inside any policed range would let that tenant
+        // replace the socket and answer its own authorization requests.
+        if let Some(owner) = self.edge_auth.as_ref().and_then(|a| a.owner_uid) {
+            if let Some(base) = self.build_uid_base {
+                let end = base.saturating_add(self.build_uid_range);
+                if owner >= base && owner < end {
+                    problems.push(format!(
+                        "NOITE_EDGE_AUTH_OWNER {owner} is inside the build uid range {base}..{end}"
+                    ));
+                }
+            }
+            if let Some(base) = self.app_uid_base {
+                let end = base.saturating_add(self.app_uid_range);
+                if owner >= base && owner < end {
+                    problems.push(format!(
+                        "NOITE_EDGE_AUTH_OWNER {owner} is inside the app uid range {base}..{end}"
+                    ));
+                }
+            }
+            if self.fleet_uid == Some(owner) {
+                problems.push(format!(
+                    "NOITE_EDGE_AUTH_OWNER {owner} is the shared fleet uid"
+                ));
             }
         }
         if std::env::var("RAILWAY_DEPLOYMENT_ID").is_ok() {
@@ -3356,6 +3404,33 @@ mod tests {
     }
 
     #[test]
+    fn edge_auth_owner_cannot_name_a_tenant_uid() {
+        let auth = |owner: u32| EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "s".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            owner_uid: Some(owner),
+        };
+        let mut cfg = config_for_tests();
+        cfg.build_uid_base = Some(10030);
+        cfg.build_uid_range = 1024;
+        cfg.fleet_uid = Some(10020);
+        assert!(cfg.validate().is_ok(), "baseline");
+        cfg.edge_auth = Some(auth(10030));
+        assert!(cfg.validate().is_err(), "owner inside the build range");
+        cfg.edge_auth = Some(auth(10020));
+        assert!(cfg.validate().is_err(), "owner is the fleet uid");
+        cfg.tenancy = Tenancy::Hosted;
+        cfg.app_uid_base = Some(APP_UID_BASE);
+        cfg.edge_auth = Some(auth(APP_UID_BASE + 1));
+        assert!(cfg.validate().is_err(), "owner inside the app range");
+        cfg.edge_auth = Some(auth(20000));
+        assert!(cfg.validate().is_ok(), "owner outside every tenant range");
+    }
+
+    #[test]
     fn edge_auth_reserves_host_locked_cookies_and_a_bounded_challenge() {
         with_env(
             &[
@@ -3514,6 +3589,35 @@ mod tests {
         // Zero range refuses in every mode.
         cfg.app_uid_range = 0;
         assert!(cfg.validate().is_err(), "empty app range");
+    }
+
+    #[test]
+    fn state_prefix_trailing_slash_is_normalized() {
+        with_env(&[("NOITE_STATE_PATH_PREFIX", "/.outer/")], || {
+            let cfg = Config::from_env().expect("state prefix");
+            assert_eq!(cfg.state_path_prefix, "/.outer");
+        });
+        with_env(&[("NOITE_STATE_PATH_PREFIX", "/")], || {
+            assert!(Config::from_env().is_err(), "the whole site is reserved");
+        });
+    }
+
+    #[test]
+    fn caddy_admin_url_must_stay_loopback() {
+        let mut cfg = config_for_tests();
+        assert!(cfg.validate().is_ok(), "default loopback admin URL");
+        for bad in [
+            "http://caddy.example:2019",
+            "https://127.0.0.1:2019",
+            "http://user:pass@127.0.0.1:2019",
+            "unix//run/caddy/admin.sock",
+            "not a url",
+        ] {
+            cfg.caddy_admin_url = bad.into();
+            assert!(cfg.validate().is_err(), "accepted {bad:?}");
+        }
+        cfg.caddy_admin_url = "http://[::1]:2019".into();
+        assert!(cfg.validate().is_ok(), "IPv6 loopback admin URL");
     }
 
     #[test]
@@ -3687,6 +3791,7 @@ mod tests {
                 "NOITE_R2_CREDENTIAL_TTL_S",
                 "NOITE_R2_PARENT_ACCESS_KEY_ID",
                 "NOITE_COOKIE_ISOLATION",
+                "NOITE_STATE_PATH_PREFIX",
                 "NOITE_EDGE_AUTH_SOCKET",
                 "NOITE_EDGE_AUTH_SECRET",
                 "NOITE_EDGE_AUTH_TIMEOUT_MS",

@@ -508,7 +508,8 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [check, rust, dashboard, image, changes, e2e, upgrade, voidcompat]
+    needs:
+      [check, rust, dashboard, edge, image, changes, e2e, upgrade, voidcompat]
     runs-on: ubuntu-latest
     # ~3x the 0.1 min p95 (49 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
@@ -518,6 +519,7 @@ jobs:
           check_result="${{ needs.check.result }}"
           rust_result="${{ needs.rust.result }}"
           dashboard_result="${{ needs.dashboard.result }}"
+          edge_result="${{ needs.edge.result }}"
           image_result="${{ needs.image.result }}"
           changes_result="${{ needs.changes.result }}"
           e2e_result="${{ needs.e2e.result }}"
@@ -533,6 +535,7 @@ jobs:
           require_success check "$check_result"
           require_success rust "$rust_result"
           require_success dashboard "$dashboard_result"
+          require_success edge "$edge_result"
           require_success image "$image_result"
           # The paths-filter job runs on pull_request and push; elsewhere it is
           # legitimately skipped.
@@ -577,6 +580,7 @@ jobs:
             echo "| check | ${check_result} |"
             echo "| rust | ${rust_result} |"
             echo "| dashboard | ${dashboard_result} |"
+            echo "| edge | ${edge_result} |"
             echo "| image | ${image_result} |"
             echo "| changes | ${changes_result} |"
             echo "| e2e | ${e2e_result} |"
