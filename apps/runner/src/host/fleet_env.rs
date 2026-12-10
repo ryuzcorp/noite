@@ -207,6 +207,16 @@ pub fn tenant_fleet_env(input: &TenantFleetEnv<'_>) -> Vec<(String, String)> {
     let mut put = |key: &str, value: String| env.push((key.to_string(), value));
     put("CELLO_WATCH", input.state_dir.to_string());
     put("CELLO_DURABILITY", "bucket".to_string());
+    // Every app is a one-node fleet: there is no fleet capacity to wait for.
+    // Cello's default first-readiness gate (120 s) withholds the health 200
+    // until this node's own published capacity shows memory headroom, which
+    // for a tight per-fleet cap it never does: the gate measures RSS against
+    // the low watermark of 95% of `memory.max` (80% of that), and a booted
+    // node's RSS (mostly mapped isolate/allocator pages, not the cgroup
+    // charge) already sits above it for a 256 MiB cap. The deploy then times
+    // out at its 120 s health gate while the fleet actually serves. Outer
+    // disables the same gate for the same one-node-per-app shape.
+    put("CELLO_READY_FLEET_GATE_MS", "0".to_string());
     // Inside the runner's stop budget, so Cello seals its node log before
     // the runner's own SIGKILL fallback (SPEC, Shutdown).
     put(
@@ -354,6 +364,7 @@ mod tests {
             "S3_ENDPOINT",
             "CELLO_WATCH",
             "CELLO_DURABILITY",
+            "CELLO_READY_FLEET_GATE_MS",
             "CELLO_SHUTDOWN_TOTAL_MS",
             "RUST_LOG",
             "CELLO_IDLE_EVICT_S",
@@ -579,6 +590,10 @@ mod tests {
         assert_eq!(flat["AWS_ACCESS_KEY_ID"], "scoped-access");
         assert_eq!(flat["AWS_SECRET_ACCESS_KEY"], "scoped-secret");
         assert_eq!(flat["CELLO_OPERATOR_TOKEN"], "op-token");
+        assert_eq!(
+            flat["CELLO_READY_FLEET_GATE_MS"], "0",
+            "a one-node fleet never waits on fleet capacity"
+        );
         assert_eq!(flat["NOITE_FLEET_INSTALL"], "a1b2c3d4");
         assert_eq!(flat["DATABASE_URL"], "postgres://app/db");
         assert_eq!(flat["HTTPS_PROXY"], "http://proxy.op:3128/HTTPS_PROXY");
@@ -649,6 +664,10 @@ mod tests {
         assert_eq!(flat["CELLO_MEMORY_SCOPE"], "self");
         assert_eq!(flat["CELLO_CACHE_SCOPE"], "deployment");
         assert_eq!(flat["CELLO_MAX_RSS_MB"], "512");
+        assert_eq!(
+            flat["CELLO_READY_FLEET_GATE_MS"], "0",
+            "one node per app: no fleet capacity to wait for"
+        );
         assert_eq!(flat["CELLO_OPERATOR_TOKEN"], "op-token");
         assert_eq!(
             flat["NOITE_FLEET_INSTALL"], "a1b2c3d4",
