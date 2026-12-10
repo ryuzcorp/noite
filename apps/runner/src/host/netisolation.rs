@@ -727,14 +727,10 @@ mod tests {
             "live /ready proof must parse the applied chain: {detail}"
         );
         let probe = |uid: u32| {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "host::netisolation::tests::ingress_connect_probe",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("INGRESS_PROBE_PORT", port.to_string())
+            std::process::Command::new("/bin/bash")
+                .arg("-c")
+                .arg(format!("exec 3<>/dev/tcp/127.0.0.1/{port}"))
+                .current_dir("/")
                 .uid(uid)
                 .status()
                 .expect("spawn ingress probe")
@@ -773,22 +769,6 @@ mod tests {
             std::thread::park_timeout(std::time::Duration::from_millis(5));
         }
         None
-    }
-
-    /// Child side of [`hostile_ingress_owner_allowlist_enforced`]: the parent
-    /// re-execs this test as the tenant/trusted uid. Exit 0 means the connect
-    /// succeeded; the harness turns exit 1 into a failed probe.
-    #[test]
-    #[ignore = "child probe for hostile_ingress_owner_allowlist_enforced"]
-    fn ingress_connect_probe() {
-        let Ok(port) = std::env::var("INGRESS_PROBE_PORT") else {
-            return;
-        };
-        let port: u16 = port.parse().unwrap();
-        std::process::exit(match std::net::TcpStream::connect(("127.0.0.1", port)) {
-            Ok(_) => 0,
-            Err(_) => 1,
-        });
     }
 
     #[test]
