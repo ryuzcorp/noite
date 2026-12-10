@@ -21,9 +21,9 @@ use utoipa::{
 use crate::{authority, AppState};
 
 use super::{
-    farol_audit, farol_builds, farol_commits, farol_data, farol_fence, farol_grants, farol_hosted, farol_mcp,
-    farol_ops, farol_pairing, farol_previews, farol_projects, farol_replay, farol_sandbox,
-    farol_snapshots, farol_streams, farol_usage, farol_workflows,
+    farol_audit, farol_builds, farol_commits, farol_data, farol_fence, farol_grants, farol_hosted,
+    farol_mcp, farol_ops, farol_pairing, farol_previews, farol_projects, farol_replay,
+    farol_sandbox, farol_snapshots, farol_streams, farol_usage, farol_workflows,
 };
 
 #[derive(Serialize, ToSchema)]
