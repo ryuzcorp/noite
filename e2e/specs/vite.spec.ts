@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantToken,
@@ -47,13 +47,14 @@ test("vite build output is what deploys", async ({ request }) => {
     "config: dist/wrangler.json (from dist/vite_sample/wrangler.json"
   );
 
-  const base = `http://localhost:${await appListenPort(request, appId)}`;
-  // A first deploy spawns the fleet; its port resets connections until
-  // cello listens.
+  // A first deploy spawns the fleet; the edge holds/reports until cello
+  // listens.
   await expect
     .poll(
       async () => {
-        const res = await request.get(`${base}/api/greeting`).catch(() => null);
+        const res = await appGet(request, VITE_SLUG, "/api/greeting").catch(
+          () => null
+        );
 
         return res?.ok() ? await res.json() : null;
       },
@@ -61,12 +62,12 @@ test("vite build output is what deploys", async ({ request }) => {
     )
     .toEqual({ greeting: "hello from vite" });
 
-  const home = await request.get(`${base}/`);
+  const home = await appGet(request, VITE_SLUG, "/");
   expect(home.ok()).toBe(true);
   expect(await home.text()).toContain("Vite on Noite");
 
   // Cloudflare's SPA fallback answers navigations with index.html.
-  const deep = await request.get(`${base}/some/client/route`, {
+  const deep = await appGet(request, VITE_SLUG, "/some/client/route", {
     headers: { accept: "text/html", "sec-fetch-mode": "navigate" },
   });
 

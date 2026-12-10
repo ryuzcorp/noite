@@ -5,7 +5,13 @@ import nodePath from "node:path";
 import { expect, test } from "@playwright/test";
 import * as Schema from "effect/Schema";
 
-import { appListenPort, pushAppDir, runnerCall } from "../specs/helpers";
+import {
+  appGet,
+  appHeaders,
+  appUrl,
+  pushAppDir,
+  runnerCall,
+} from "../specs/helpers";
 import {
   OWNER,
   acceptInvitation,
@@ -42,8 +48,6 @@ const STATE_PATH =
 const KEY_PATH =
   process.env.UPGRADE_KEY ??
   nodePath.join(nodePath.dirname(STATE_PATH), "upgrade-api-key");
-
-const tenant = (port: number): string => `http://localhost:${port}`;
 
 // The lane runs this file twice (seed against the old image, verify against
 // the new one); it only seeds in its own phase.
@@ -94,25 +98,24 @@ test("seed the previous release with app, env, deploy, domain and people", async
 
     await waitForDeploySuccess(request, appId, sha);
 
-    const port = await appListenPort(request, appId);
-
     // Tenant state through the worker itself: an R2 object plus the D1
     // `visits` row every request writes (the row's URL carries the marker).
-    const put = await request.put(`${tenant(port)}/files/upgrade-marker.txt`, {
+    const put = await request.put(appUrl(SLUG, "/files/upgrade-marker.txt"), {
       data: FILE_BODY,
+      headers: appHeaders(SLUG),
     });
 
     expect(put.ok()).toBe(true);
 
-    const hit = await request.get(`${tenant(port)}/?marker=${MARKER}`);
+    const hit = await appGet(request, SLUG, `/?marker=${MARKER}`);
     expect(hit.ok()).toBe(true);
 
-    const back = await request.get(`${tenant(port)}/files/upgrade-marker.txt`);
+    const back = await appGet(request, SLUG, "/files/upgrade-marker.txt");
 
     expect(back.ok()).toBe(true);
     expect(await back.text()).toBe(FILE_BODY);
 
-    const probe = await request.get(`${tenant(port)}/?read=1`);
+    const probe = await appGet(request, SLUG, "/?read=1");
     expect(probe.ok()).toBe(true);
 
     // A custom domain claim (born verified on the single-tenancy lane).

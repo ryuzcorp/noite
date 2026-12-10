@@ -653,8 +653,11 @@ impl SideProvisioner for CelloSideProvisioner {
         }
         let mut cmd = tokio::process::Command::new(&self.config.cello_bin);
         cmd.arg0(crate::host::fleet_orphans::fleet_argv0(&install_tag));
-        let listen_addr = format!("0.0.0.0:{listen_port}");
-        let internal_addr = format!("127.0.0.1:{internal_port}");
+        let (listen_addr, internal_addr, advertise_addr) =
+            crate::host::supervisor::fleet_listen_addrs(
+                i64::from(listen_port),
+                i64::from(internal_port),
+            );
         cmd.args([
             "--bucket",
             side_bucket.as_str(),
@@ -667,7 +670,7 @@ impl SideProvisioner for CelloSideProvisioner {
             "--internal-listen",
             internal_addr.as_str(),
             "--advertise",
-            internal_addr.as_str(),
+            advertise_addr.as_str(),
         ]);
         #[cfg(unix)]
         {

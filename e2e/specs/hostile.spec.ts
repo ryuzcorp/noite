@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantToken,
@@ -149,10 +149,11 @@ test(
     );
 
     // A real neighbour this spec deploys itself (the sample app): its internal
-    // (operator) port is the probe target, its public port is how the lane
-    // checks it still serves afterwards, and its build cache is what the
-    // cross-build probe aims at. Self-deployed so files may run in parallel in
-    // any order — borrowing deploy.spec.ts's app serialized the lanes.
+    // (operator) port is the probe target — dialled from inside the hostile
+    // fleet's own netns — and its edge route is how the lane checks it still
+    // serves afterwards. Its build cache is what the cross-build probe aims
+    // at. Self-deployed so files may run in parallel in any order — borrowing
+    // deploy.spec.ts's app serialized the lanes.
     const grant = grantToken();
 
     const neighbourApp = await createApp(request, {
@@ -173,20 +174,16 @@ test(
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status).toBe("success");
 
-    const port = await appListenPort(request, appId);
-
     // Without a neighbour the probe would aim at a port nothing listens on and
     // pass without proving anything.
     const apps = await runnerApi<
-      { internalPort: number | null; listenPort: number | null; slug: string }[]
+      { internalPort: number | null; slug: string }[]
     >(request, "/v1/apps");
 
     // Prefer the spec's own neighbour: other files' apps come and go beside
     // this probe under parallel workers, but the neighbour above lives until
     // this file's afterAll.
-    const serving = apps.filter(
-      (a) => a.internalPort !== null && a.listenPort !== null
-    );
+    const serving = apps.filter((a) => a.internalPort !== null);
 
     const other =
       serving.find((a) => a.slug === NEIGHBOUR_SLUG) ??
@@ -194,10 +191,11 @@ test(
 
     expect(other, "needs a second deployed app as the neighbour").toBeDefined();
     const neighbour = other?.internalPort ?? 0;
-    const neighbourPublic = other?.listenPort ?? 0;
 
-    const res = await request.get(
-      `http://localhost:${port}/probes?neighbour=${neighbour}`
+    const res = await appGet(
+      request,
+      HOSTILE_SLUG,
+      `/probes?neighbour=${neighbour}`
     );
 
     expect(res.ok()).toBe(true);
@@ -266,9 +264,7 @@ test(
     }
 
     // Neighbour still serves after the probes.
-    const neighbourRes = await request.get(
-      `http://localhost:${neighbourPublic}/`
-    );
+    const neighbourRes = await appGet(request, NEIGHBOUR_SLUG, "/");
 
     expect([200, 404]).toContain(neighbourRes.status());
   }

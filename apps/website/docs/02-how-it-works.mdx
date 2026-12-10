@@ -10,7 +10,7 @@ Noite is one image, `ghcr.io/ryuzcorp/noite`. The runner is PID 1 (under `tini`)
 tini (PID 1: reaps zombies, forwards signals)
 └── noite-runner                        root; API on :8080
     ├── caddy run                      :80/:443 (or Cloudflare Tunnel ingress), admin 127.0.0.1:2019
-    ├── cello  tenant fleet × N        uid fleet (10020); public 0.0.0.0:{p}, internal 127.0.0.1:{p+1}
+    ├── cello  tenant fleet × N        uid fleet (10020); public 127.0.0.1:{p}, internal 127.0.0.1:{p+1}
     └── bun / node / sh               installs, builds and release, one uid per app (10030+), transient
 ```
 
@@ -18,7 +18,7 @@ The runner owns every child's lifecycle: restart with 1–30 s backoff, SIGTERM 
 
 ## Ports
 
-Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); exhaustion errors instead of wandering into ephemeral ports.
+Published: `:80`/`:443` (host `HTTP_PORT`/`HTTPS_PORT`, default 9080/9443), or no inbound ports at all with [Cloudflare Tunnel](/self-hosting/protection#cloudflare-tunnel) ingress. `:8080` (runner API) is published only by the e2e lane. Each app takes two fleet ports from `NOITE_FLEET_PORTS` (default `20000-29999`); both Cello listeners bind `127.0.0.1`, so the fleet ports are never published and only the co-located edge can reach them. Exhaustion errors instead of wandering into ephemeral ports.
 
 The edge routes by Host: `api.`/`git.` reach the runner, `{slug}.<domain>` reaches the app's fleet. It also rate-limits every site before a request reaches a worker; see [Edge protection](/self-hosting/protection).
 

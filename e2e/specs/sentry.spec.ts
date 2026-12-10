@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantToken,
@@ -125,14 +125,13 @@ test(
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status, deploy.log).toBe("success");
 
-    const base = `http://localhost:${await appListenPort(request, appId)}`;
     // A first deploy's fleet needs this warm-up before the error arrives.
     await expect
       .poll(
         async () => {
-          const res = await request
-            .get(`${base}/api/greeting`)
-            .catch(() => null);
+          const res = await appGet(request, SENTRY_SLUG, "/api/greeting").catch(
+            () => null
+          );
 
           return res?.ok() ? await res.json() : null;
         },
