@@ -204,6 +204,7 @@ jobs:
           project_build
           project_create_idempotency
           project_create_pending
+          project_data_intent
           project_edge
           project_fence
           project_label

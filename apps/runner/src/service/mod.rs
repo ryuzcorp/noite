@@ -20,6 +20,7 @@ pub mod git;
 pub mod github_sync;
 pub mod limits;
 pub mod look_tokens;
+pub mod mutation_gate;
 pub mod observe;
 pub(crate) mod project_lock;
 pub mod source;

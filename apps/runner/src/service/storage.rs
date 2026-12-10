@@ -26,6 +26,22 @@ use crate::AppState;
 /// (the v2 handler refuses it the same way before calling down); anything
 /// else is internal.
 pub fn error(e: anyhow::Error) -> ApiError {
+    // A refused durable intent is a typed answer, not a backend failure: the
+    // fence may have been published after admission, or the project vanished
+    // between the caller's lookup and the arm. Both refuse before the child
+    // launches.
+    if let Some(refusal) = e.downcast_ref::<crate::db::intent::ArmError>() {
+        return match refusal {
+            crate::db::intent::ArmError::ProjectGone => ApiError::not_found("project not found"),
+            crate::db::intent::ArmError::Quiesced => {
+                ApiError::conflict_code(crate::service::fence::CODE_QUIESCED, refusal.to_string())
+            }
+            crate::db::intent::ArmError::Unavailable(error) => {
+                tracing::warn!(%error, "project data intent write failed");
+                ApiError::internal("project data intent state is unavailable")
+            }
+        };
+    }
     let msg = format!("{e:#}");
     if msg.contains("not found")
         || msg.contains("no deployed source")
@@ -265,9 +281,15 @@ pub async fn r2_delete_many(
 ) -> Result<usize, ApiError> {
     let app = app_or_404(state, id).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
+    // Admission is not the barrier: take the project's mutation gate and
+    // re-read the fence row at the backend boundary, so a delete admitted
+    // before the fence cannot land after certification. The owned guard is
+    // released only when the backend call returns (or fails) inside this
+    // task, including when the caller already dropped its wait.
+    let _mutation = crate::service::mutation_gate::acquire(&state.pool, &app.id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    // R2 takes no slug lock, so the environment lock alone orders this
-    // against teardown (which takes slug first, then this lock exclusive).
+    // Mutation gate first, environment lock second; teardown takes no gate,
+    // so the two orders cannot deadlock.
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::r2_delete_many(&state.config, &state.pool, store, bucket, keys)
         .await
@@ -306,4 +328,26 @@ pub async fn r2_raw_stream(
     storage::r2_get_stream(&state.config, &state.pool, store, bucket, key, cap)
         .await
         .map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The durable arm's refusals keep their exact HTTP meaning: a fence
+    /// published after admission is the same typed `409 project_quiesced`
+    /// the in-memory gate returns, and a vanished project is a 404.
+    #[test]
+    fn arm_refusals_map_to_typed_answers() {
+        match error(anyhow::Error::new(crate::db::intent::ArmError::Quiesced)) {
+            ApiError::ConflictCode { code, .. } => {
+                assert_eq!(code, crate::service::fence::CODE_QUIESCED)
+            }
+            other => panic!("a fenced arm must be a typed conflict: {other:?}"),
+        }
+        match error(anyhow::Error::new(crate::db::intent::ArmError::ProjectGone)) {
+            ApiError::NotFound(_) => {}
+            other => panic!("a vanished project must be not-found: {other:?}"),
+        }
+    }
 }

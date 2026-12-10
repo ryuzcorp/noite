@@ -227,23 +227,57 @@ pub async fn app_r2_put(
         let _ = tokio::fs::remove_file(&dest).await;
         return error.into_response();
     }
-    let result = storage::r2_put(
-        &state.config,
-        &state.pool,
-        storage::TargetStore {
-            app: &app,
-            env: None,
-        },
-        &bucket,
-        &q.key,
-        content_type.as_deref(),
-        &dest,
-    )
+    // The backend call runs in its own task: a dropped client (or an aborted
+    // handler) must not drop the mutation guard while `cello r2 put` is still
+    // live, or quiesce could certify behind a write this request admitted
+    // before the fence. The gate re-reads the fence at the boundary, so a
+    // request that spooled past the fence and reaches here after the
+    // certification is refused without touching the store.
+    let task_state = state.clone();
+    let task_app = app;
+    let task_bucket = bucket;
+    let task_key = q.key;
+    let task_dest = dest;
+    let result = tokio::spawn(async move {
+        let _spool = SpoolFile {
+            path: task_dest.clone(),
+        };
+        let _mutation = crate::service::mutation_gate::acquire(&task_state.pool, &task_app.id)
+            .await
+            .map_err(|e| e.into_response())?;
+        storage::r2_put(
+            &task_state.config,
+            &task_state.pool,
+            storage::TargetStore {
+                app: &task_app,
+                env: None,
+            },
+            &task_bucket,
+            &task_key,
+            content_type.as_deref(),
+            &task_dest,
+        )
+        .await
+        .map_err(|e| service::storage::error(e).into_response())
+    })
     .await;
-    let _ = tokio::fs::remove_file(&dest).await;
     match result {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => service::storage::error(e).into_response(),
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(response)) => response,
+        Err(_) => ApiError::internal("upload task failed").into_response(),
+    }
+}
+
+/// Removes a spooled upload on every task exit path, including a panic or a
+/// dropped client, so a refused mutation never strands bytes under the work
+/// volume.
+struct SpoolFile {
+    path: std::path::PathBuf,
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -290,9 +324,28 @@ pub async fn app_r2_delete(
     Path((id, bucket)): Path<(String, String)>,
     Query(q): Query<R2ObjectQuery>,
 ) -> impl IntoResponse {
-    service::storage::r2_delete_many(&state, &id, None, &bucket, std::slice::from_ref(&q.key))
+    detached_delete(state, id, bucket, vec![q.key])
         .await
         .map(|deleted| Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+/// Run one backend delete in its own task. The service takes the project's
+/// mutation guard at the backend boundary; a dropped client must not drop that
+/// guard while the delete is still live, or quiesce could certify behind it.
+async fn detached_delete(
+    state: AppState,
+    id: String,
+    bucket: String,
+    keys: Vec<String>,
+) -> Result<usize, ApiError> {
+    match tokio::spawn(async move {
+        service::storage::r2_delete_many(&state, &id, None, &bucket, &keys).await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::internal("delete task failed")),
+    }
 }
 
 /// Up to 100 keys in one atomic request (the browser's multi-select delete;
@@ -307,7 +360,7 @@ pub async fn app_r2_delete_many(
     Path((id, bucket)): Path<(String, String)>,
     Json(body): Json<R2DeleteBody>,
 ) -> impl IntoResponse {
-    service::storage::r2_delete_many(&state, &id, None, &bucket, &body.keys)
+    detached_delete(state, id, bucket, body.keys)
         .await
         .map(|deleted| Json(json!({ "ok": true, "deleted": deleted })))
 }

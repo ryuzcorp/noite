@@ -258,6 +258,14 @@ fn receipt(
     }
 }
 
+/// The precise pending reason for retained backend writes. Only a count is
+/// reported: keys, buckets, bodies and credentials never enter the receipt.
+fn unsettled_detail(count: i64) -> String {
+    format!(
+        "{count} R2 mutation intent(s) from an earlier backend call are unsettled; their remote outcome must be resolved before certification (resume restores service but does not clear them)"
+    )
+}
+
 fn state_is_quiesced(row: &fence_db::FenceRow) -> bool {
     row.fence_state() == Some(fence_db::FenceState::Quiesced)
 }
@@ -377,6 +385,53 @@ async fn quiesce_inner(
         .map_err(|_| ApiError::internal("edge push failed"))?;
     crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
 
+    // The durable row already refuses new admission, but a request it
+    // admitted before the row can still spool and only reach an R2 backend
+    // later. Take the exclusive side of the per-project mutation gate before
+    // the deploy claim and the fleet stop: a mutation already inside its
+    // backend call holds the shared side, so this answers the nonblocking
+    // pending receipt before anything is stopped and the retry certifies
+    // after it drains. Held across the deploy claim, the stop and the
+    // certification transition, so no admitted mutation can write between
+    // the two; a request that reaches the gate afterwards blocks until this
+    // returns and then re-reads the row, refusing without writing.
+    let Some(_certifying) = crate::service::mutation_gate::try_certify(&app.id) else {
+        let detail =
+            "an admitted storage mutation is still completing; retry to certify after it drains";
+        let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
+        return Ok(QuiesceOutcome::Pending(receipt(
+            &reload(state, &app.id, &row.fence_id).await?,
+            "blocked",
+            "unverified",
+            true,
+        )));
+    };
+
+    // Restart-durable half of the same barrier: an intent row left by an R2
+    // child whose result was never definitively known may still settle at the
+    // store after certification. Such a row is never cleared by time,
+    // process death, a re-read or resume, so check before touching the fleet
+    // and report a retryable pending receipt with only an operator-safe count.
+    let unsettled = match crate::db::intent::unsettled(&state.pool, &app.id).await {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::warn!(app_id = %app.id, error = %e, "data intent read failed");
+            return Err(ApiError::internal(
+                "project data intent state is unavailable",
+            ));
+        }
+    };
+    if unsettled > 0 {
+        let detail = unsettled_detail(unsettled);
+        let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, &detail).await;
+        return Ok(QuiesceOutcome::Pending(receipt(
+            &reload(state, &app.id, &row.fence_id).await?,
+            "blocked",
+            "unverified",
+            true,
+        )));
+    }
+
     // One deploy at a time. A running deploy owns the app claim; do not wait
     // on a build inside this call, and do not hold the claim across one.
     let Some(_claim) = crate::host::deploy::claim_owned(&state.deploying, &app.id).await else {
@@ -442,22 +497,38 @@ async fn quiesce_inner(
             // The certified receipt comes from the guarded transition itself:
             // a resume that moved the row after the stop makes this `None`,
             // and a state we did not transition cannot be reported certified.
-            let Some(certified) =
-                fence_db::mark_quiesced(&state.pool, &app.id, &row.fence_id, detail)
-                    .await
-                    .map_err(|_| ApiError::internal("project fence write failed"))?
-            else {
-                return Err(ApiError::conflict_code(
+            // Defense in depth for a concurrent process: the count and the
+            // state transition are one immediate transaction, so no intent
+            // armed by another process can slip between the drain observation
+            // and the certified receipt.
+            match fence_db::mark_quiesced_if_data_clear(
+                &state.pool,
+                &app.id,
+                &row.fence_id,
+                detail,
+            )
+            .await
+            .map_err(|_| ApiError::internal("project fence write failed"))?
+            {
+                fence_db::CertifyOutcome::Certified(certified) => Ok(QuiesceOutcome::Quiesced(
+                    receipt(&certified, "exited", "certified", false),
+                )),
+                fence_db::CertifyOutcome::Unsettled(count) => {
+                    let detail = unsettled_detail(count);
+                    let _ =
+                        fence_db::note_pending(&state.pool, &app.id, &row.fence_id, &detail).await;
+                    Ok(QuiesceOutcome::Pending(receipt(
+                        &reload(state, &app.id, &row.fence_id).await?,
+                        "blocked",
+                        "unverified",
+                        true,
+                    )))
+                }
+                fence_db::CertifyOutcome::Lost => Err(ApiError::conflict_code(
                     CODE_CONFLICT,
                     "a resume started while the stop was draining; the fence was not certified — resume it or start a new quiesce",
-                ));
-            };
-            Ok(QuiesceOutcome::Quiesced(receipt(
-                &certified,
-                "exited",
-                "certified",
-                false,
-            )))
+                )),
+            }
         }
         Err(reason) => {
             let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, &reason).await;

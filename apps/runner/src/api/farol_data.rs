@@ -2169,10 +2169,19 @@ async fn upload_inner(
                     Ok(Err(error)) => return Err(error.into_response()),
                     Err(_) => return Err(SpoolError::Stalled.into_response()),
                 };
-            // The guard is taken only around the backend put: holding
-            // it shared across the whole spool would stall a queued teardown
-            // for the client-wait budget. R2 takes no slug lock, so the
-            // environment lock alone orders the put against the wipe.
+            // The guards are taken only around the backend put: holding them
+            // across the whole spool would stall a queued teardown for the
+            // client-wait budget. The mutation gate re-reads the fence at this
+            // boundary, so an upload the fence admitted before the row but
+            // that reached here after certification refuses without writing.
+            // It is an owned guard inside this spawned task: a dropped caller
+            // no longer releases certification while the put is still live.
+            let _mutation = crate::service::mutation_gate::acquire(&state.pool, &app.id)
+                .await
+                .map_err(|e| e.into_response())?;
+            // R2 takes no slug lock, so the environment lock alone orders the
+            // put against the wipe. Mutation gate first, environment lock
+            // second; teardown takes no gate, so the orders cannot deadlock.
             let _live = svc::live_env_guard(&state.procs, &state.pool, &app.id, env.as_ref())
                 .await
                 .map_err(|e| e.into_response())?;
@@ -2864,10 +2873,12 @@ mod tests {
     use super::*;
     use crate::api::tests::Harness;
     use crate::authority::grants::{self, NewGrant};
+    use crate::service::mutation_gate::test_gate::{self, Stage};
 
-    /// Serializes the tests that exhaust a concurrency lane: the lanes are
-    /// process-global, so two lane tests overlapping would shed each
-    /// other's rows.
+    /// Serializes every test that holds a process-global concurrency lane
+    /// (transfer or mutation) across a pause or a detached completion. The
+    /// shedding tests and the migration-gate tests share this lock, so a
+    /// detached upload from one test cannot exhaust another test's global cap.
     static LANE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     /// A real grant minted in runner SQLite, authenticated back to an
     /// [`Access`] exactly as the bearer middleware resolves it.
@@ -3042,6 +3053,696 @@ mod tests {
         let leftovers = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftovers, 0, "no spool staged for a torn-down target");
         harness.finish().await;
+    }
+
+    /// A process that exits 0 on SIGTERM while advertising the strict drain
+    /// proof, so quiesce's Preserve-request fallback certifies the stop.
+    async fn drain_child() -> tokio::process::Child {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap 'exit 0' TERM; echo ready; while :; do sleep 0.1; done",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("drain child");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        assert_eq!(
+            lines.next_line().await.expect("ready read").as_deref(),
+            Some("ready")
+        );
+        child
+    }
+
+    /// The committed `cello` seam fixture, linked into its own dir so each
+    /// invocation is recorded. With a `hold` fifo armed, a put/delete writes
+    /// `held` and blocks inside the verb until the test releases it.
+    struct FakeBackend {
+        dir: std::path::PathBuf,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("noite-fake-r2-{}", crate::models::new_id()));
+            std::fs::create_dir_all(&dir).expect("fake backend dir");
+            let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/fake-cello-r2.sh");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fixture, dir.join("cello")).expect("cello link");
+            #[cfg(not(unix))]
+            std::fs::copy(fixture, dir.join("cello")).expect("cello copy");
+            Self { dir }
+        }
+
+        fn bin(&self) -> String {
+            self.dir.join("cello").to_string_lossy().into_owned()
+        }
+
+        /// Make the next invocation fail with `message` on stderr and exit 1:
+        /// the child ran, so its remote outcome is not a positive
+        /// acknowledgement and the durable intent must stay armed.
+        fn fail_next(&self, message: &str) {
+            std::fs::write(self.dir.join("fail-next"), message).expect("fail-next fixture");
+        }
+
+        /// Arm the in-call barrier for the next fake put/delete.
+        fn hold(&self) {
+            let path = self.dir.join("hold");
+            let raw = std::ffi::CString::new(path.to_str().expect("utf8")).expect("fifo path");
+            // SAFETY: `raw` is a NUL-terminated path in an existing dir.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        }
+
+        /// The fake entered a held put/delete: it wrote `held` and closed.
+        async fn wait_held(&self) {
+            let path = self.dir.join("hold");
+            tokio::task::spawn_blocking(move || std::fs::read_to_string(path).expect("held line"))
+                .await
+                .expect("held read task");
+        }
+
+        /// Let the held fake finish the verb.
+        async fn release(&self) {
+            let path = self.dir.join("hold");
+            tokio::task::spawn_blocking(move || {
+                std::fs::write(path, b"x\n").expect("release line")
+            })
+            .await
+            .expect("release task");
+        }
+
+        /// Verbs the fake completed successfully (`<verb> ok` lines).
+        fn completed(&self) -> String {
+            std::fs::read_to_string(self.dir.join("completed.log")).unwrap_or_default()
+        }
+
+        fn invocations(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("invocations.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn harness_with_fake(fake: &FakeBackend) -> Harness {
+        Harness::with_config(|cfg| {
+            cfg.cello_bin = fake.bin();
+            cfg.credentials = crate::host::credentials::Credentials::Root {
+                reason: "the fake cello owns the backend".into(),
+            };
+        })
+        .await
+    }
+
+    async fn seed_owned_app(pool: &sqlx::SqlitePool, slug: &str, owner: &str, listen: i64) -> App {
+        let cfg = crate::config::config_for_tests();
+        crate::db::create_app(
+            pool,
+            &cfg,
+            crate::db::NewApp {
+                name: slug,
+                slug,
+                user_id: owner,
+                subdomain: &format!("{slug}.localhost"),
+                listen,
+                internal: listen + 1,
+            },
+        )
+        .await
+        .expect("seed app")
+    }
+
+    async fn quiesce_or_panic(
+        h: &Harness,
+        admin: &Access,
+        project: &str,
+        key: &str,
+    ) -> crate::service::fence::QuiesceOutcome {
+        crate::service::fence::quiesce(&h.state, admin, project, key)
+            .await
+            .expect("quiesce call")
+    }
+
+    #[tokio::test]
+    async fn admitted_upload_keeps_certification_pending_until_it_drains() {
+        let _serial = LANE_SERIAL.lock().await;
+        let fake = FakeBackend::new();
+        fake.hold();
+        let h = harness_with_fake(&fake).await;
+        let app = seed_owned_app(&h.state.pool, "drain-upload", "drain-upload-owner", 31100).await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child().await,
+            true,
+        )
+        .await;
+        let access = grant_access(
+            &h.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let admin = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceState],
+            authority::Resource::Instance,
+        )
+        .await;
+        let watch = test_gate::arm(&app.id, Stage::Watch).await;
+
+        let state = h.state.clone();
+        let task_access = access.clone();
+        let task_app = app.clone();
+        let uploader = tokio::spawn(async move {
+            let slot = take_transfer_slot("drain-upload-owner").expect("transfer slot");
+            upload_inner(
+                &state,
+                &task_access,
+                task_app,
+                None,
+                None,
+                "files".to_string(),
+                "object.bin".to_string(),
+                None,
+                Body::from("payload"),
+                Duration::from_secs(5),
+                slot,
+            )
+            .await
+        });
+        // The real child is blocked inside `cello r2 put`; dropping the
+        // caller's wait must not release the guard that spans it.
+        fake.wait_held().await;
+        uploader.abort();
+        assert!(uploader.await.expect_err("caller cancelled").is_cancelled());
+
+        match quiesce_or_panic(&h, &admin, &app.id, "drain-upload").await {
+            crate::service::fence::QuiesceOutcome::Pending(receipt) => {
+                assert_eq!(receipt.code.as_deref(), Some("fence_pending"));
+                assert_eq!(receipt.process, "blocked", "{}", receipt.detail);
+                assert_eq!(receipt.durability, "unverified");
+            }
+            _ => panic!("an admitted upload must keep certification pending"),
+        }
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(row.state, "quiescing", "nothing was certified early");
+
+        fake.release().await;
+        watch.finished.notified().await;
+        let calls = fake.invocations();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
+        let completed = fake.completed();
+        assert!(completed.contains("put ok"), "{completed}");
+
+        match quiesce_or_panic(&h, &admin, &app.id, "drain-upload").await {
+            crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
+                assert_eq!(receipt.state, "quiesced");
+                assert_eq!(receipt.durability, "certified");
+            }
+            _ => panic!("the retry must certify after the mutation drained"),
+        }
+        test_gate::clear(&app.id).await;
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn admitted_dashboard_upload_drains_after_caller_cancel() {
+        let _serial = LANE_SERIAL.lock().await;
+        let fake = FakeBackend::new();
+        fake.hold();
+        let h = harness_with_fake(&fake).await;
+        let app = seed_owned_app(&h.state.pool, "drain-legacy", "drain-legacy-owner", 31140).await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child().await,
+            true,
+        )
+        .await;
+        let admin = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceState],
+            authority::Resource::Instance,
+        )
+        .await;
+        let watch = test_gate::arm(&app.id, Stage::Watch).await;
+
+        let router = h.router.clone();
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "/v1/apps/{}/storage/r2/assets/object?key=object.bin",
+                app.id
+            ))
+            .header(
+                "authorization",
+                format!("Bearer {}", crate::api::tests::TOKEN),
+            )
+            .header("content-type", "application/octet-stream")
+            .body(Body::from("payload"))
+            .expect("request");
+        let putter = tokio::spawn(async move {
+            use tower::ServiceExt;
+            router.oneshot(request).await
+        });
+        fake.wait_held().await;
+        putter.abort();
+        assert!(putter.await.expect_err("caller cancelled").is_cancelled());
+
+        match quiesce_or_panic(&h, &admin, &app.id, "drain-legacy").await {
+            crate::service::fence::QuiesceOutcome::Pending(receipt) => {
+                assert_eq!(receipt.code.as_deref(), Some("fence_pending"));
+                assert_eq!(receipt.process, "blocked", "{}", receipt.detail);
+            }
+            _ => panic!("an admitted dashboard upload must keep certification pending"),
+        }
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(row.state, "quiescing");
+
+        fake.release().await;
+        watch.finished.notified().await;
+        let calls = fake.invocations();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
+        let completed = fake.completed();
+        assert!(completed.contains("put ok"), "{completed}");
+        match quiesce_or_panic(&h, &admin, &app.id, "drain-legacy").await {
+            crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
+                assert_eq!(receipt.durability, "certified");
+            }
+            _ => panic!("the retry must certify after the upload drained"),
+        }
+        test_gate::clear(&app.id).await;
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn admitted_delete_keeps_certification_pending_until_it_drains() {
+        let _serial = LANE_SERIAL.lock().await;
+        let fake = FakeBackend::new();
+        fake.hold();
+        let h = harness_with_fake(&fake).await;
+        let app = seed_owned_app(&h.state.pool, "drain-delete", "drain-delete-owner", 31110).await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child().await,
+            true,
+        )
+        .await;
+        let access = grant_access(
+            &h.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let admin = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceState],
+            authority::Resource::Instance,
+        )
+        .await;
+        let watch = test_gate::arm(&app.id, Stage::Watch).await;
+
+        let state = h.state.clone();
+        let task_access = access.clone();
+        let project = app.id.clone();
+        let deleter = tokio::spawn(async move {
+            r2_delete(&state, &task_access, &project, None, "files", "object.bin").await
+        });
+        fake.wait_held().await;
+        deleter.abort();
+        assert!(deleter.await.expect_err("caller cancelled").is_cancelled());
+
+        match quiesce_or_panic(&h, &admin, &app.id, "drain-delete").await {
+            crate::service::fence::QuiesceOutcome::Pending(receipt) => {
+                assert_eq!(receipt.code.as_deref(), Some("fence_pending"));
+                assert_eq!(receipt.process, "blocked", "{}", receipt.detail);
+            }
+            _ => panic!("an admitted delete must keep certification pending"),
+        }
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(row.state, "quiescing");
+
+        fake.release().await;
+        watch.finished.notified().await;
+        let calls = fake.invocations();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("r2 delete "), "{calls:?}");
+        let completed = fake.completed();
+        assert!(completed.contains("delete ok"), "{completed}");
+
+        match quiesce_or_panic(&h, &admin, &app.id, "drain-delete").await {
+            crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
+                assert_eq!(receipt.durability, "certified");
+            }
+            _ => panic!("the retry must certify after the delete drained"),
+        }
+        test_gate::clear(&app.id).await;
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn spooled_request_is_refused_at_the_post_fence_boundary() {
+        let _serial = LANE_SERIAL.lock().await;
+        let fake = FakeBackend::new();
+        let h = harness_with_fake(&fake).await;
+        let app = seed_owned_app(&h.state.pool, "post-fence", "post-fence-owner", 31120).await;
+        let other =
+            seed_owned_app(&h.state.pool, "post-fence-other", "post-fence-other", 31130).await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child().await,
+            true,
+        )
+        .await;
+        let access = grant_access(
+            &h.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let admin = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceState],
+            authority::Resource::Instance,
+        )
+        .await;
+        // Paused after its admission check (which passed), before the gate.
+        let gate = test_gate::arm(&app.id, Stage::BeforeRead).await;
+
+        let state = h.state.clone();
+        let task_access = access.clone();
+        let task_app = app.clone();
+        let uploader = tokio::spawn(async move {
+            let slot = take_transfer_slot("post-fence-owner").expect("transfer slot");
+            upload_inner(
+                &state,
+                &task_access,
+                task_app,
+                None,
+                None,
+                "files".to_string(),
+                "object.bin".to_string(),
+                None,
+                Body::from("payload"),
+                Duration::from_secs(5),
+                slot,
+            )
+            .await
+        });
+        gate.entered.notified().await;
+
+        let fence_id = match quiesce_or_panic(&h, &admin, &app.id, "post-fence").await {
+            crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
+                assert_eq!(receipt.state, "quiesced");
+                receipt.fence_id
+            }
+            _ => panic!("no mutation held the gate; certification must win"),
+        };
+        // A different project is untouched by this project's fence and gate.
+        let other_guard = crate::service::mutation_gate::acquire(&h.state.pool, &other.id)
+            .await
+            .expect("another project is unaffected");
+        drop(other_guard);
+
+        gate.release.notify_one();
+        let response = uploader.await.expect("upload task");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let error: serde_json::Value = serde_json::from_slice(&body).expect("json error");
+        assert_eq!(error["code"], "project_quiesced");
+        let outcomes: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM audit_log WHERE action = 'data.r2.put' ORDER BY rowid",
+        )
+        .fetch_all(&h.state.pool)
+        .await
+        .expect("audit rows");
+        assert_eq!(
+            outcomes,
+            vec!["attempted".to_string(), "failed".to_string()]
+        );
+        let calls = fake.invocations();
+        assert!(
+            calls.is_empty(),
+            "a post-fence request must not reach cello: {calls:?}"
+        );
+
+        test_gate::clear(&app.id).await;
+        crate::service::fence::resume(&h.state, &admin, &app.id, &fence_id)
+            .await
+            .expect("resume");
+        let after = crate::service::mutation_gate::acquire(&h.state.pool, &app.id).await;
+        assert!(after.is_ok(), "a mutation after resume must be admitted");
+        drop(after);
+        h.finish().await;
+    }
+
+    /// A definitive child success clears the durable intent and lets the
+    /// next quiesce certify (the restart-durable half adds no false block).
+    #[tokio::test]
+    async fn acknowledged_upload_clears_its_intent_and_allows_certification() {
+        let _serial = LANE_SERIAL.lock().await;
+        let fake = FakeBackend::new();
+        let h = harness_with_fake(&fake).await;
+        let app = seed_owned_app(
+            &h.state.pool,
+            "intent-success",
+            "intent-success-owner",
+            31220,
+        )
+        .await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child().await,
+            true,
+        )
+        .await;
+        let access = grant_access(
+            &h.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let admin = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceState],
+            authority::Resource::Instance,
+        )
+        .await;
+
+        let state = h.state.clone();
+        let task_access = access.clone();
+        let task_app = app.clone();
+        let uploader = tokio::spawn(async move {
+            let slot = take_transfer_slot("intent-success-owner").expect("transfer slot");
+            upload_inner(
+                &state,
+                &task_access,
+                task_app,
+                None,
+                None,
+                "files".to_string(),
+                "object.bin".to_string(),
+                None,
+                Body::from("payload"),
+                Duration::from_secs(5),
+                slot,
+            )
+            .await
+        });
+        let response = uploader.await.expect("upload task");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            crate::db::intent::unsettled(&h.state.pool, &app.id)
+                .await
+                .expect("count"),
+            0,
+            "a positive acknowledgement clears its intent"
+        );
+        let calls = fake.invocations();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("r2 put "), "{calls:?}");
+
+        match quiesce_or_panic(&h, &admin, &app.id, "intent-success").await {
+            crate::service::fence::QuiesceOutcome::Quiesced(receipt) => {
+                assert_eq!(receipt.durability, "certified");
+            }
+            _ => panic!("an acknowledged upload must allow certification"),
+        }
+        h.finish().await;
+    }
+
+    /// An intent whose remote outcome was never definitively acknowledged
+    /// keeps the fence pending with an operator-safe count, survives resume,
+    /// and still blocks a later quiesce. A new normal mutation is independent
+    /// and clears only its own row.
+    #[tokio::test]
+    async fn unsettled_intent_keeps_certification_pending_and_resume_preserves_it() {
+        let _serial = LANE_SERIAL.lock().await;
+        let fake = FakeBackend::new();
+        let h = harness_with_fake(&fake).await;
+        let app = seed_owned_app(
+            &h.state.pool,
+            "intent-pending",
+            "intent-pending-owner",
+            31240,
+        )
+        .await;
+        let access = grant_access(
+            &h.state.pool,
+            &[Scope::ProjectDataWrite],
+            authority::Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let admin = grant_access(
+            &h.state.pool,
+            &[Scope::InstanceState],
+            authority::Resource::Instance,
+        )
+        .await;
+        // A real child boundary whose result is not a definitive success:
+        // the fake reports a backend failure, so the row must remain armed.
+        fake.fail_next("backend exploded");
+        let slot = take_transfer_slot("intent-pending-owner").expect("transfer slot");
+        let response = upload_inner(
+            &h.state,
+            &access,
+            app.clone(),
+            None,
+            None,
+            "files".to_string(),
+            "uncertain.bin".to_string(),
+            None,
+            Body::from("payload"),
+            Duration::from_secs(5),
+            slot,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            crate::db::intent::unsettled(&h.state.pool, &app.id)
+                .await
+                .expect("count"),
+            1,
+            "an uncertain child leaves its intent armed"
+        );
+
+        let fence_id = match quiesce_or_panic(&h, &admin, &app.id, "intent-pending-1").await {
+            crate::service::fence::QuiesceOutcome::Pending(receipt) => {
+                assert_eq!(receipt.code.as_deref(), Some("fence_pending"));
+                assert_eq!(receipt.process, "blocked", "{}", receipt.detail);
+                assert_eq!(receipt.durability, "unverified");
+                assert!(receipt.retryable);
+                assert!(
+                    receipt.detail.contains("1 R2 mutation intent"),
+                    "{}",
+                    receipt.detail
+                );
+                receipt.fence_id
+            }
+            _ => panic!("an unsettled intent must keep certification pending"),
+        };
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(row.state, "quiescing");
+
+        crate::service::fence::resume(&h.state, &admin, &app.id, &fence_id)
+            .await
+            .expect("resume restores service");
+        assert_eq!(
+            crate::db::intent::unsettled(&h.state.pool, &app.id)
+                .await
+                .expect("count"),
+            1,
+            "resume never clears uncertain work"
+        );
+
+        let state = h.state.clone();
+        let task_access = access.clone();
+        let task_app = app.clone();
+        let uploader = tokio::spawn(async move {
+            let slot = take_transfer_slot("intent-pending-owner").expect("transfer slot");
+            upload_inner(
+                &state,
+                &task_access,
+                task_app,
+                None,
+                None,
+                "files".to_string(),
+                "after-resume.bin".to_string(),
+                None,
+                Body::from("payload"),
+                Duration::from_secs(5),
+                slot,
+            )
+            .await
+        });
+        let response = uploader.await.expect("upload task");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a new mutation is admitted after resume"
+        );
+        assert_eq!(
+            crate::db::intent::unsettled(&h.state.pool, &app.id)
+                .await
+                .expect("count"),
+            1,
+            "the new success clears only its own intent"
+        );
+
+        match quiesce_or_panic(&h, &admin, &app.id, "intent-pending-2").await {
+            crate::service::fence::QuiesceOutcome::Pending(receipt) => {
+                assert_eq!(receipt.code.as_deref(), Some("fence_pending"));
+                assert!(
+                    receipt.detail.contains("1 R2 mutation intent"),
+                    "{}",
+                    receipt.detail
+                );
+            }
+            _ => panic!("the retained intent must still block a later quiesce"),
+        }
+        h.finish().await;
     }
 
     async fn seed_preview_env(
