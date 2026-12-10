@@ -175,6 +175,7 @@ jobs:
           commit_idempotency
           d1_snapshot
           d1_usage
+          d1_usage_attempt
           deploy
           deployment_idempotency
           domain_cf

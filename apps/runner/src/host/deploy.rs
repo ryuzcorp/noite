@@ -2597,6 +2597,11 @@ async fn deploy_inner_stages(
         generated_config::write(&src_dir, &app.slug, plan)?;
     }
     let deploy_root = contained_deploy_root(&src_dir, &deploy_root)?;
+    // Hosted deploy admission: refuse more distinct D1 identities than the
+    // usage sampler reads (same canonical parser), so a tenant cannot stay
+    // unmetered by declaring 17 databases. Standalone/personal installs keep
+    // their existing behaviour.
+    tenant_d1::enforce_hosted_d1_identity_cap(cfg, &deploy_root)?;
     // `release` and `build` are keys the runner consumes: cello deploy
     // refuses any config key it does not know, so drop them once they ran.
     // Cloudflare-only keys Cello refuses are translated away too, and named

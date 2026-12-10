@@ -16,27 +16,33 @@
 //!   must not wake it), a refused command, a timeout, a malformed answer, a
 //!   partial inventory, or a byte overflow omits the whole new sample. The
 //!   previous complete sample stays until a newer complete one lands.
-//! - **A sample belongs to one serving revision.** The plan hashes the
-//!   project's bucket plus its configured database identities and config
-//!   bytes. If the serving config changes while the subprocesses run (a
-//!   deploy, a rollback, a binding edit), the new sample is dropped: the feed
-//!   only serves a stored sample whose revision still equals the app's
-//!   current one.
+//! - **A sample belongs to one serving activation.** The plan names the
+//!   production target's `serving_generation` and `serving_deployment_id`
+//!   and hashes the bucket, configured database identities and config bytes.
+//!   A deploy or rollback that activates a different deployment invalidates
+//!   the sample even when the new config bytes are identical; a config or
+//!   binding edit changes the revision. If either changes while the
+//!   subprocesses run, the new sample is dropped. The feed serves a stored
+//!   sample only while both its activation identity and revision still match
+//!   the app's current production target; no production target means
+//!   unknown.
 //! - **No locks across I/O.** Credentials are issued once per project and
 //!   reused for its databases; the SQLite write is one short upsert after all
 //!   measurements finish. No transaction or fleet lock spans a subprocess.
-//! - **Bounded.** At most [`MAX_PROJECTS_PER_TICK`] least-recently-sampled
+//! - **Bounded.** At most [`MAX_PROJECTS_PER_TICK`] least-recently-attempted
 //!   projects, [`MAX_DATABASES_PER_PROJECT`] distinct databases, and a
 //!   [`TICK_BUDGET`] wall-clock budget per tick; each Cello call has
-//!   [`SIZE_TIMEOUT`]. A project cut off mid-inventory is omitted, never
-//!   published partially.
+//!   [`SIZE_TIMEOUT`]. Each project gets a share of the remaining tick budget
+//!   and its attempt advances a durable round-robin key even on failure, so
+//!   one slow or failing inventory cannot pin the head of the queue. A
+//!   project cut off mid-inventory is omitted, never published partially.
 //!
 //! Sampling uses the same scoped store credentials as the deploy/data plane
 //! ([`crate::host::s3::cello_cli_env_scoped`]); they travel only in the
 //! child's environment, never argv, and no part of the environment, stderr or
 //! stdout is stored or logged. The durable row carries only numbers and the
 //! tenant's own database names.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -49,6 +55,7 @@ use sqlx::SqlitePool;
 
 use crate::config::Config;
 use crate::db;
+use crate::host::tenant_d1::{self, D1Identity};
 use crate::host::{exec, s3, storage};
 use crate::models::{new_id, now_iso, App, AppStatus, DesiredState};
 
@@ -56,28 +63,38 @@ use crate::models::{new_id, now_iso, App, AppStatus, DesiredState};
 pub const D1_SIZE_VERSION: u8 = 1;
 /// First sample after boot (fleets are still starting before this).
 const FIRST_SAMPLE_DELAY: Duration = Duration::from_secs(120);
-/// Steady-state cadence.
+/// Steady-state cadence between the end of one tick and the start of the
+/// next.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(600);
+/// A project whose attempt failed is retried after twice the cadence, so a
+/// permanently failing project rotates behind every project that can still
+/// be measured.
+const FAILED_ATTEMPT_BACKOFF: Duration = Duration::from_secs(1200);
 /// Projects measured per tick (least recently sampled first).
 const MAX_PROJECTS_PER_TICK: usize = 8;
 /// Distinct configured databases measured for one project. Past this the
 /// project is omitted (a partial inventory must not read as a total).
-const MAX_DATABASES_PER_PROJECT: usize = 16;
-/// Wall-clock budget for one tick; a project that would start past it is
-/// deferred to the next tick.
-const TICK_BUDGET: Duration = Duration::from_secs(5 * 60);
+const MAX_DATABASES_PER_PROJECT: usize = tenant_d1::MAX_D1_IDENTITIES;
+/// Wall-clock budget for one tick. Each candidate receives an equal share of
+/// what remains, so a slow inventory cannot consume the whole tick.
+const TICK_BUDGET: Duration = Duration::from_secs(10 * 60);
 /// One Cello call. Cello bounds `d1 size` at 60 s end to end, including a
 /// cold-owner restore; this leaves the kill margin above it.
 const SIZE_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// One distinct configured database, deduplicated by Cello's identity
-/// (`database_id` when the config names one, else the database name).
+/// (`database_id` when the config names one, else the database name). The
+/// canonical parser lives in `host::tenant_d1`, shared with hosted deploy
+/// admission so the sampler bound and the admission cap never disagree.
+pub type DatabaseRef = D1Identity;
+
+/// The production target activation a sample belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DatabaseRef {
-    /// The name Cello's CLI places on argv.
-    pub database: String,
-    /// The stable cell identity the scope is derived from.
-    pub identity: String,
+pub struct ServingId {
+    /// `target_deployment.generation` of the row that produced `serving_sha`.
+    pub generation: i64,
+    /// `deployment_target.serving_deployment_id`.
+    pub deployment_id: String,
 }
 
 /// What one tick will measure for one app. Pure metadata: built from the
@@ -90,6 +107,9 @@ pub struct SamplePlan {
     pub bucket: String,
     /// Hash of (bucket, configured identities, deployed config bytes).
     pub revision: String,
+    /// The production activation this plan will measure.
+    pub serving_generation: i64,
+    pub serving_deployment_id: String,
     /// Config bytes materialized for Cello, with a `name` stamped in.
     pub config: String,
     pub databases: Vec<DatabaseRef>,
@@ -109,6 +129,8 @@ pub struct DbSample {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSample {
     pub revision: String,
+    pub serving_generation: i64,
+    pub serving_deployment_id: String,
     pub bytes: i64,
     pub samples: Vec<DbSample>,
     pub sampled_at: String,
@@ -120,6 +142,8 @@ pub struct ProjectSample {
 pub struct StoredGauge {
     pub app_id: String,
     pub revision: String,
+    pub serving_generation: i64,
+    pub serving_deployment_id: String,
     pub bytes: i64,
     pub window: String,
     pub sampled_at: String,
@@ -152,43 +176,11 @@ pub fn serves(app: &App) -> bool {
         && app.deployed_config.is_some()
 }
 
-/// Parse `d1_databases` from the app's deployed config into distinct
-/// identities, sorted for a stable plan/revision. Malformed entries (a
-/// non-string name or id, an option-shaped name) make the whole config
-/// unusable: an inventory with an unknown member is not a total.
+/// The shared canonical parser, mapped to "unknown" for metering. Admission
+/// uses the same parser and its typed error; a second parser here would let
+/// the sampler bound and the hosted cap disagree.
 fn databases_of(config: &Value) -> Option<Vec<DatabaseRef>> {
-    let Some(entries) = config.get("d1_databases") else {
-        return Some(Vec::new());
-    };
-    let entries = entries.as_array()?;
-    let mut by_identity: BTreeMap<String, DatabaseRef> = BTreeMap::new();
-    for entry in entries {
-        let map = entry.as_object()?;
-        let name = map.get("database_name")?.as_str()?;
-        if name.is_empty() || name.starts_with('-') {
-            return None;
-        }
-        let identity = match map.get("database_id") {
-            None => name.to_string(),
-            Some(Value::String(id)) if !id.is_empty() => id.clone(),
-            Some(_) => return None,
-        };
-        // Aliases of one identity are one database: measuring both would
-        // double-count the same cell. Keep the lexicographically first name
-        // so the argv is deterministic.
-        by_identity
-            .entry(identity.clone())
-            .and_modify(|held| {
-                if name < held.database.as_str() {
-                    held.database = name.to_string();
-                }
-            })
-            .or_insert_with(|| DatabaseRef {
-                database: name.to_string(),
-                identity,
-            });
-    }
-    Some(by_identity.into_values().collect())
+    tenant_d1::canonical_d1_identities(config).ok()
 }
 
 /// Stamp the app's slug as the top-level `name` when the recorded config
@@ -228,14 +220,10 @@ fn revision(bucket: &str, databases: &[DatabaseRef], config: &str) -> String {
         .collect()
 }
 
-fn sorted(mut databases: Vec<DatabaseRef>) -> Vec<DatabaseRef> {
-    databases.sort_by(|a, b| (&a.identity, &a.database).cmp(&(&b.identity, &b.database)));
-    databases
-}
-
 /// Build the measurement plan for one app, or `None` when the app is not a
-/// serving D1 project (asleep/stopped/config-less/empty/over the cap).
-pub fn plan_for(app: &App) -> Option<SamplePlan> {
+/// serving D1 project (asleep/stopped/config-less/empty/over the cap) or has
+/// no production serving activation.
+pub fn plan_for(app: &App, serving: &ServingId) -> Option<SamplePlan> {
     if !serves(app) {
         return None;
     }
@@ -245,7 +233,6 @@ pub fn plan_for(app: &App) -> Option<SamplePlan> {
     if databases.is_empty() || databases.len() > MAX_DATABASES_PER_PROJECT {
         return None;
     }
-    let databases = sorted(databases);
     let config = stamped_config(config_text, &app.slug)?;
     let revision = revision(&app.fleet_bucket, &databases, &config);
     Some(SamplePlan {
@@ -253,6 +240,8 @@ pub fn plan_for(app: &App) -> Option<SamplePlan> {
         slug: app.slug.clone(),
         bucket: app.fleet_bucket.clone(),
         revision,
+        serving_generation: serving.generation,
+        serving_deployment_id: serving.deployment_id.clone(),
         config,
         databases,
     })
@@ -260,8 +249,9 @@ pub fn plan_for(app: &App) -> Option<SamplePlan> {
 
 /// The revision the feed compares a stored sample against: the current
 /// serving config's plan revision, independent of whether the app is awake
-/// (a sleeping project's bytes still count, and its last complete sample is
-/// still valid while its config is unchanged).
+/// (a sleeping project's bytes still count while its activation and config
+/// are unchanged; the feed's requested window still bounds how old a served
+/// sample may be).
 pub fn current_revision(app: &App) -> Option<String> {
     let config_text = app.deployed_config.as_deref()?;
     let config = storage::parse_wrangler(config_text).ok()?;
@@ -269,9 +259,74 @@ pub fn current_revision(app: &App) -> Option<String> {
     if databases.is_empty() {
         return None;
     }
-    let databases = sorted(databases);
     let config = stamped_config(config_text, &app.slug)?;
     Some(revision(&app.fleet_bucket, &databases, &config))
+}
+
+/// One row of the production target's committed serving pointer, joined to
+/// the generation that produced it. Only `kind='production'` /
+/// `source_ref='production'` counts; a preview's serving pointer never
+/// certifies production bytes. No row (or a never-routed target) means the
+/// sample is unknown.
+#[derive(Debug, sqlx::FromRow)]
+struct ServingRow {
+    app_id: String,
+    generation: i64,
+    deployment_id: String,
+}
+
+const SERVING_SQL: &str =
+    "SELECT t.app_id, d.generation, t.serving_deployment_id AS deployment_id \
+     FROM deployment_target t JOIN target_deployment d \
+     ON d.id = t.serving_deployment_id \
+     WHERE t.kind = 'production' AND t.source_ref = 'production'";
+
+/// Every app's current production serving activation. A failed read yields
+/// no identities (unknown, never a guessed sample).
+pub async fn serving_ids(pool: &SqlitePool) -> HashMap<String, ServingId> {
+    match sqlx::query_as::<_, ServingRow>(SERVING_SQL)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.app_id,
+                    ServingId {
+                        generation: row.generation,
+                        deployment_id: row.deployment_id,
+                    },
+                )
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "d1 usage serving-target read failed");
+            HashMap::new()
+        }
+    }
+}
+
+/// One app's current production serving activation (`None` = no routable
+/// production target, so D1 bytes are unknown).
+pub async fn serving_id(pool: &SqlitePool, app_id: &str) -> Option<ServingId> {
+    match sqlx::query_as::<_, ServingRow>(sqlx::AssertSqlSafe(format!(
+        "{SERVING_SQL} AND t.app_id = ?"
+    )))
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(row)) => Some(ServingId {
+            generation: row.generation,
+            deployment_id: row.deployment_id,
+        }),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(app = %app_id, error = %format!("{error:#}"), "d1 usage serving-target read failed");
+            None
+        }
+    }
 }
 
 /// The one answer shape `cello d1 size --json` prints.
@@ -347,9 +402,14 @@ async fn measure_in_dir(
     let mut samples = Vec::with_capacity(plan.databases.len());
     let mut total: i64 = 0;
     for database in &plan.databases {
-        if Instant::now() >= deadline {
-            bail!("tick budget exhausted");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("project budget exhausted");
         }
+        // A single Cello call may not outrun this project's slice; the call
+        // is killed and the project omitted rather than eating a neighbour's
+        // share.
+        let timeout = SIZE_TIMEOUT.min(remaining).max(Duration::from_secs(1));
         let args = [
             "d1",
             "size",
@@ -358,8 +418,7 @@ async fn measure_in_dir(
             "--bucket",
             plan.bucket.as_str(),
         ];
-        let output =
-            exec::run_cmd_output(&cfg.cello_bin, &args, Some(dir), &env, SIZE_TIMEOUT).await?;
+        let output = exec::run_cmd_output(&cfg.cello_bin, &args, Some(dir), &env, timeout).await?;
         if !output.status.success() {
             // No stderr/stdout in the error or the log: a hostile fake or a
             // future CLI must not be able to write a credential into them.
@@ -385,6 +444,8 @@ async fn measure_in_dir(
     }
     Ok(ProjectSample {
         revision: plan.revision.clone(),
+        serving_generation: plan.serving_generation,
+        serving_deployment_id: plan.serving_deployment_id.clone(),
         bytes: total,
         samples,
         sampled_at: now_iso(),
@@ -400,14 +461,23 @@ async fn sample_one(
     pool: &SqlitePool,
     app: &App,
     plan: &SamplePlan,
-    deadline: Instant,
+    project_deadline: Instant,
 ) -> anyhow::Result<Option<ProjectSample>> {
-    let sample = measure(cfg, pool, app, plan, deadline).await?;
+    let sample = measure(cfg, pool, app, plan, project_deadline).await?;
     let Some(current) = db::get_app(pool, &app.id).await? else {
         return Ok(None);
     };
-    match plan_for(&current) {
-        Some(current) if current.revision == plan.revision => Ok(Some(sample)),
+    let Some(serving) = serving_id(pool, &app.id).await else {
+        return Ok(None);
+    };
+    match plan_for(&current, &serving) {
+        Some(current)
+            if current.revision == plan.revision
+                && current.serving_generation == plan.serving_generation
+                && current.serving_deployment_id == plan.serving_deployment_id =>
+        {
+            Ok(Some(sample))
+        }
         _ => Ok(None),
     }
 }
@@ -418,15 +488,21 @@ async fn store(pool: &SqlitePool, sample: &ProjectSample, app_id: &str) -> anyho
     let samples = serde_json::to_string(&sample.samples)?;
     sqlx::query(
         "INSERT INTO d1_usage \
-         (app_id, revision, bytes, databases, samples, window, sampled_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?) \
+         (app_id, revision, serving_generation, serving_deployment_id, \
+          bytes, databases, samples, window, sampled_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(app_id) DO UPDATE SET \
-         revision = excluded.revision, bytes = excluded.bytes, \
-         databases = excluded.databases, samples = excluded.samples, \
-         window = excluded.window, sampled_at = excluded.sampled_at",
+         revision = excluded.revision, \
+         serving_generation = excluded.serving_generation, \
+         serving_deployment_id = excluded.serving_deployment_id, \
+         bytes = excluded.bytes, databases = excluded.databases, \
+         samples = excluded.samples, window = excluded.window, \
+         sampled_at = excluded.sampled_at",
     )
     .bind(app_id)
     .bind(&sample.revision)
+    .bind(sample.serving_generation)
+    .bind(&sample.serving_deployment_id)
     .bind(sample.bytes)
     .bind(sample.samples.len() as i64)
     .bind(samples)
@@ -437,21 +513,65 @@ async fn store(pool: &SqlitePool, sample: &ProjectSample, app_id: &str) -> anyho
     Ok(())
 }
 
-async fn last_sampled(pool: &SqlitePool) -> HashMap<String, String> {
-    match sqlx::query_as::<_, (String, String)>("SELECT app_id, sampled_at FROM d1_usage")
-        .fetch_all(pool)
-        .await
+/// The durable round-robin key per project: when its next attempt is due.
+/// Written for every attempt, success or failure, so a project that never
+/// completes still moves behind the others.
+async fn attempt_keys(pool: &SqlitePool) -> HashMap<String, String> {
+    match sqlx::query_as::<_, (String, String)>(
+        "SELECT app_id, next_attempt_at FROM d1_usage_attempt",
+    )
+    .fetch_all(pool)
+    .await
     {
         Ok(rows) => rows.into_iter().collect(),
         Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "d1 usage sampled-at read failed");
+            tracing::warn!(error = %format!("{error:#}"), "d1 usage attempt-key read failed");
             HashMap::new()
         }
     }
 }
 
-/// One bounded measurement pass. Least-recently-sampled serving projects go
-/// first, so a fleet larger than [`MAX_PROJECTS_PER_TICK`] still rotates.
+async fn note_attempt(pool: &SqlitePool, app_id: &str, success: bool) {
+    let delay = if success {
+        SAMPLE_INTERVAL
+    } else {
+        FAILED_ATTEMPT_BACKOFF
+    };
+    let next = (chrono::Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default())
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if let Err(error) = sqlx::query(
+        "INSERT INTO d1_usage_attempt (app_id, next_attempt_at) VALUES (?, ?) \
+         ON CONFLICT(app_id) DO UPDATE SET next_attempt_at = excluded.next_attempt_at",
+    )
+    .bind(app_id)
+    .bind(next)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(app = %app_id, error = %format!("{error:#}"), "d1 usage attempt-key write failed");
+    }
+}
+
+/// This project's share of what remains: an equal slice of the tick budget.
+/// Pure so the fairness arithmetic is deterministic under test.
+fn project_slice(deadline: Instant, projects_left: usize) -> Instant {
+    project_slice_at(Instant::now(), deadline, projects_left)
+}
+
+/// [`project_slice`] with the clock supplied, so the arithmetic is exactly
+/// testable.
+fn project_slice_at(now: Instant, deadline: Instant, projects_left: usize) -> Instant {
+    if projects_left == 0 {
+        return now;
+    }
+    now + deadline.saturating_duration_since(now) / projects_left as u32
+}
+
+/// One bounded measurement pass. Least-recently-attempted serving projects
+/// go first, so a fleet larger than [`MAX_PROJECTS_PER_TICK`] still rotates;
+/// each project gets an equal slice of the remaining budget, and an attempt
+/// key advances even on failure so a slow or failing inventory never pins
+/// the head of the queue.
 pub async fn sample_tick(pool: &SqlitePool, cfg: &Config) -> TickReport {
     let deadline = Instant::now() + TICK_BUDGET;
     let apps = match db::list_apps(pool).await {
@@ -461,43 +581,54 @@ pub async fn sample_tick(pool: &SqlitePool, cfg: &Config) -> TickReport {
             return TickReport::default();
         }
     };
-    let last = last_sampled(pool).await;
-    let mut candidates: Vec<App> = apps
+    let serving = serving_ids(pool).await;
+    let mut candidates: Vec<(App, SamplePlan)> = apps
         .into_iter()
-        .filter(|app| plan_for(app).is_some())
+        .filter_map(|app| {
+            let serving = serving.get(&app.id)?;
+            let plan = plan_for(&app, serving)?;
+            Some((app, plan))
+        })
         .collect();
-    candidates.sort_by(|a, b| {
-        (last.get(&a.id).map(String::as_str).unwrap_or(""), &a.id)
-            .cmp(&(last.get(&b.id).map(String::as_str).unwrap_or(""), &b.id))
+    let attempts = attempt_keys(pool).await;
+    candidates.sort_by(|(a, _), (b, _)| {
+        (attempts.get(&a.id).map(String::as_str).unwrap_or(""), &a.id)
+            .cmp(&(attempts.get(&b.id).map(String::as_str).unwrap_or(""), &b.id))
     });
+    let selected: Vec<(App, SamplePlan)> =
+        candidates.into_iter().take(MAX_PROJECTS_PER_TICK).collect();
     let mut report = TickReport::default();
-    for app in candidates.into_iter().take(MAX_PROJECTS_PER_TICK) {
+    let projects = selected.len();
+    for (index, (app, plan)) in selected.into_iter().enumerate() {
         if Instant::now() >= deadline {
             break;
         }
-        let Some(plan) = plan_for(&app) else {
-            continue;
-        };
+        let slice = project_slice(deadline, projects - index).min(deadline);
         report.considered += 1;
-        match sample_one(cfg, pool, &app, &plan, deadline).await {
+        let success = match sample_one(cfg, pool, &app, &plan, slice).await {
             Ok(Some(sample)) => match store(pool, &sample, &app.id).await {
                 Ok(()) => {
                     report.sampled += 1;
                     report.databases += sample.samples.len();
+                    true
                 }
                 Err(error) => {
                     tracing::warn!(project = %app.slug, error = %format!("{error:#}"), "d1 usage store failed");
                     report.omitted += 1;
+                    false
                 }
             },
             Ok(None) => {
                 report.omitted += 1;
+                false
             }
             Err(error) => {
                 tracing::warn!(project = %app.slug, error = %format!("{error:#}"), "d1 usage sample failed; keeping the previous row");
                 report.omitted += 1;
+                false
             }
-        }
+        };
+        note_attempt(pool, &app.id, success).await;
     }
     report
 }
@@ -505,22 +636,25 @@ pub async fn sample_tick(pool: &SqlitePool, cfg: &Config) -> TickReport {
 /// The stored gauge for one project, or every project. Feed-only read; a
 /// failed read serves no `d1_bytes` records (unknown), never zero.
 pub async fn stored_gauges(pool: &SqlitePool, app_id: Option<&str>) -> Vec<StoredGauge> {
-    let result =
-        match app_id {
-            Some(id) => sqlx::query_as::<_, StoredGauge>(
-                "SELECT app_id, revision, bytes, window, sampled_at FROM d1_usage WHERE app_id = ?",
+    let result = match app_id {
+        Some(id) => {
+            sqlx::query_as::<_, StoredGauge>(
+                "SELECT app_id, revision, serving_generation, serving_deployment_id, \
+                 bytes, window, sampled_at FROM d1_usage WHERE app_id = ?",
             )
             .bind(id)
             .fetch_all(pool)
-            .await,
-            None => {
-                sqlx::query_as::<_, StoredGauge>(
-                    "SELECT app_id, revision, bytes, window, sampled_at FROM d1_usage",
-                )
-                .fetch_all(pool)
-                .await
-            }
-        };
+            .await
+        }
+        None => {
+            sqlx::query_as::<_, StoredGauge>(
+                "SELECT app_id, revision, serving_generation, serving_deployment_id, \
+                     bytes, window, sampled_at FROM d1_usage",
+            )
+            .fetch_all(pool)
+            .await
+        }
+    };
     match result {
         Ok(rows) => rows,
         Err(error) => {
@@ -553,6 +687,13 @@ pub async fn run_scheduler(pool: SqlitePool, cfg: std::sync::Arc<Config>) {
 mod tests {
     use super::*;
     use crate::models::new_id;
+
+    fn serving() -> ServingId {
+        ServingId {
+            generation: 1,
+            deployment_id: "dep-1".into(),
+        }
+    }
 
     fn app_with(config: &str, bucket: &str) -> App {
         App {
@@ -645,19 +786,59 @@ mod tests {
     }
 
     #[test]
+    fn plan_is_bound_to_the_production_activation() {
+        let config = r#"{"name":"m","d1_databases":[{"database_name":"d"}]}"#;
+        let app = app_with(config, "s3://noite/fleets/metered");
+        let first = plan_for(&app, &serving()).expect("plan");
+        assert_eq!(first.serving_generation, 1);
+        assert_eq!(first.serving_deployment_id, "dep-1");
+        // An identical-config deploy/rollback activates a new deployment:
+        // the revision is unchanged but the activation identity differs.
+        let activated = ServingId {
+            generation: 2,
+            deployment_id: "dep-2".into(),
+        };
+        let next = plan_for(&app, &activated).expect("plan");
+        assert_eq!(first.revision, next.revision);
+        assert_ne!(
+            (
+                first.serving_generation,
+                first.serving_deployment_id.as_str()
+            ),
+            (next.serving_generation, next.serving_deployment_id.as_str())
+        );
+    }
+
+    #[test]
+    fn each_project_gets_an_equal_slice_of_the_remaining_budget() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(80);
+        assert_eq!(
+            project_slice_at(now, deadline, 4).duration_since(now),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            project_slice_at(now, deadline, 3).duration_since(now),
+            Duration::from_secs(80) / 3
+        );
+        // No candidates left: the slice collapses to now, never panics.
+        assert_eq!(project_slice_at(now, deadline, 0), now);
+    }
+
+    #[test]
     fn revision_changes_with_config_and_identity_set() {
         let config = r#"{"name":"m","d1_databases":[{"database_name":"d"}]}"#;
         let app = app_with(config, "s3://noite/fleets/metered");
-        let base = plan_for(&app).expect("plan");
+        let base = plan_for(&app, &serving()).expect("plan");
         let mut moved = app.clone();
         moved.fleet_bucket = "s3://noite/fleets/other".into();
-        let relocated = plan_for(&moved).expect("plan");
+        let relocated = plan_for(&moved, &serving()).expect("plan");
         assert_ne!(base.revision, relocated.revision);
         let mut grown = app.clone();
         grown.deployed_config = Some(
             r#"{"name":"m","d1_databases":[{"database_name":"d"},{"database_name":"e"}]}"#.into(),
         );
-        let wider = plan_for(&grown).expect("plan");
+        let wider = plan_for(&grown, &serving()).expect("plan");
         assert_ne!(base.revision, wider.revision);
     }
 
@@ -667,17 +848,17 @@ mod tests {
         let mut app = app_with(config, "s3://noite/fleets/metered");
         app.asleep_since = Some(now_iso());
         app.status = AppStatus::Sleeping;
-        assert!(plan_for(&app).is_none());
+        assert!(plan_for(&app, &serving()).is_none());
         assert!(
             current_revision(&app).is_some(),
             "a sleeping app keeps its revision"
         );
         let mut stopped = app_with(config, "s3://noite/fleets/metered");
         stopped.desired_state = DesiredState::Stopped;
-        assert!(plan_for(&stopped).is_none());
+        assert!(plan_for(&stopped, &serving()).is_none());
         let mut busy = app_with(config, "s3://noite/fleets/metered");
         busy.status = AppStatus::Deploying;
-        assert!(plan_for(&busy).is_none());
+        assert!(plan_for(&busy, &serving()).is_none());
     }
 
     #[test]
@@ -688,6 +869,6 @@ mod tests {
         }
         let config = format!(r#"{{"name":"m","d1_databases":[{}]}}"#, entries.join(","));
         let app = app_with(&config, "s3://noite/fleets/metered");
-        assert!(plan_for(&app).is_none());
+        assert!(plan_for(&app, &serving()).is_none());
     }
 }

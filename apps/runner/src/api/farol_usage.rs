@@ -858,10 +858,15 @@ fn hour_of_ts(ts_us: i64) -> String {
 }
 
 /// Authoritative `d1_bytes` gauges from the durable sampler rows. Only a
-/// sample whose revision still equals the app's current serving config is
-/// served: a deploy/rollback/binding change invalidates the old sample until
-/// the next complete one lands. A missing row or a revision mismatch omits
-/// the kind (unknown), never zero. Nothing is measured here.
+/// sample whose production activation (`serving_generation` +
+/// `serving_deployment_id`) and config revision still equal the app's
+/// current production target is served: any activation (a deploy or
+/// rollback, even with identical config bytes) or a binding/config change
+/// invalidates the old sample until the next complete one lands. A missing
+/// row, no routable production target, or either mismatch omits the kind
+/// (unknown), never zero. The requested window still bounds how old a
+/// served sample may be; its exact age is in `sampledAt`. Nothing is
+/// measured here.
 async fn d1_gauges(
     state: &AppState,
     project: Option<&str>,
@@ -872,6 +877,18 @@ async fn d1_gauges(
     if gauges.is_empty() {
         return Vec::new();
     }
+    let serving: std::collections::HashMap<String, crate::host::d1_usage::ServingId> = match project
+    {
+        Some(id) => match crate::host::d1_usage::serving_id(&state.pool, id).await {
+            Some(found) => {
+                let mut map = std::collections::HashMap::new();
+                map.insert(id.to_string(), found);
+                map
+            }
+            None => std::collections::HashMap::new(),
+        },
+        None => crate::host::d1_usage::serving_ids(&state.pool).await,
+    };
     let apps: Vec<crate::models::App> = match project {
         Some(id) => match crate::db::get_app(&state.pool, id).await {
             Ok(Some(app)) => vec![app],
@@ -889,6 +906,14 @@ async fn d1_gauges(
         let Some(app) = by_id.remove(gauge.app_id.as_str()) else {
             continue;
         };
+        let Some(current_serving) = serving.get(&gauge.app_id) else {
+            continue;
+        };
+        if gauge.serving_generation != current_serving.generation
+            || gauge.serving_deployment_id != current_serving.deployment_id
+        {
+            continue;
+        }
         let current = crate::host::d1_usage::current_revision(app);
         if current.as_deref() != Some(gauge.revision.as_str()) {
             continue;
@@ -1596,10 +1621,62 @@ mod tests {
             .execute(&h.state.pool)
             .await
             .expect("running");
+        activate_serving(h, &app.id, 1).await;
         crate::db::get_app(&h.state.pool, &app.id)
             .await
             .expect("db")
             .expect("app")
+    }
+
+    /// Commit a production serving activation (generation + deployment) for
+    /// an app. The config bytes are untouched, so a second activation is the
+    /// identical-config deploy/rollback the feed must treat as unknown.
+    async fn activate_serving(h: &Harness, app_id: &str, generation: i64) -> String {
+        let now = now_iso();
+        let deployment = new_id();
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, current_generation, serving_sha, \
+              serving_deployment_id, created_at, updated_at) \
+             VALUES (?, ?, 'production', 'production', ?, ?, ?, ?, ?) \
+             ON CONFLICT(app_id, source_ref) DO UPDATE SET \
+             current_generation = excluded.current_generation, \
+             serving_sha = excluded.serving_sha, \
+             serving_deployment_id = excluded.serving_deployment_id, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(new_id())
+        .bind(app_id)
+        .bind(generation)
+        .bind(format!("sha-{generation}"))
+        .bind(&deployment)
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .expect("target");
+        let target: String = sqlx::query_scalar(
+            "SELECT id FROM deployment_target WHERE app_id = ? AND source_ref = 'production'",
+        )
+        .bind(app_id)
+        .fetch_one(&h.state.pool)
+        .await
+        .expect("target id");
+        sqlx::query(
+            "INSERT INTO target_deployment \
+             (id, target_id, generation, sha, intent, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'deploy', 'serving', ?, ?)",
+        )
+        .bind(&deployment)
+        .bind(&target)
+        .bind(generation)
+        .bind(format!("sha-{generation}"))
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .expect("activation");
+        target
     }
 
     async fn d1_records(h: &Harness, token: &str, app_id: &str) -> serde_json::Value {
@@ -1733,6 +1810,95 @@ mod tests {
             .expect("body");
         let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(page["records"][0]["value"], 4096);
+        h.finish().await;
+    }
+
+    /// An identical-config deploy/rollback activates a new production
+    /// generation: the stored sample no longer certifies until it is
+    /// remeasured, and removing the only production target makes it unknown.
+    #[tokio::test]
+    async fn d1_gauge_activation_change_is_unknown_until_remeasured() {
+        let (h, _fx) = harness_with_fake("activation").await;
+        let app = serving_app(&h, "d1-activation", &["main"]).await;
+        let (_, token) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"][0]["value"], 4096);
+
+        // Same config bytes, new activation (a code-only deploy or a
+        // rollback): the previous sample must not certify the new generation.
+        activate_serving(&h, &app.id, 2).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(
+            page["records"].as_array().map(Vec::len),
+            Some(0),
+            "identical-config activation invalidates the old sample"
+        );
+
+        // A fresh complete sample under the new activation serves again.
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(page["records"].as_array().map(Vec::len), Some(1));
+
+        // No production target at all: unknown, even with a stored row.
+        sqlx::query("DELETE FROM deployment_target WHERE app_id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .expect("delete target");
+        let page = d1_records(&h, &token, &app.id).await;
+        assert_eq!(
+            page["records"].as_array().map(Vec::len),
+            Some(0),
+            "no production target is unknown"
+        );
+        h.finish().await;
+    }
+
+    /// A failing project's attempt key moves behind a successful project's,
+    /// so the next tick starts with the healthy one: one slow/failing
+    /// inventory cannot pin the head of the queue.
+    #[tokio::test]
+    async fn d1_tick_advances_failed_attempts_behind_healthy_projects() {
+        let (h, fx) = harness_with_fake("fair").await;
+        let a = serving_app(&h, "d1-fair-a", &["a"]).await;
+        let b = serving_app(&h, "d1-fair-b", &["b"]).await;
+        std::fs::write(fx.path().join("size-a.fail"), "boom").unwrap();
+        let _ = std::fs::write(
+            fx.path().join("size-b.json"),
+            r#"{"version":1,"bytes":4096,"materialized":true}"#,
+        );
+        let first = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        assert_eq!((first.sampled, first.omitted), (1, 1));
+        let next = |id: String| {
+            let pool = h.state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT next_attempt_at FROM d1_usage_attempt WHERE app_id = ?",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("attempt key")
+            }
+        };
+        let (a_next, b_next) = tokio::join!(next(a.id.clone()), next(b.id.clone()));
+        assert!(
+            a_next > b_next,
+            "a failed attempt backs off past the healthy project"
+        );
+
+        // Clear the fake's argv log; the next tick must attempt the healthy
+        // project first despite the first tick's ordering.
+        let log = fx.path().join("argv.log");
+        std::fs::write(&log, "").unwrap();
+        crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
+        let argv = std::fs::read_to_string(&log).unwrap();
+        let first_line = argv.lines().next().expect("one size call");
+        assert!(
+            first_line.contains("d1 size b"),
+            "healthy project samples first: {argv}"
+        );
         h.finish().await;
     }
 
