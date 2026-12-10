@@ -171,6 +171,7 @@ jobs:
           audit_log
           auth_session
           auth_token
+          build_idempotency
           commit_idempotency
           d1_snapshot
           deploy
@@ -198,6 +199,7 @@ jobs:
           preview_auth_code
           preview_session
           principal
+          project_build
           project_create_idempotency
           project_create_pending
           project_edge
