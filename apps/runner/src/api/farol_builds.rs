@@ -826,18 +826,15 @@ mod tests {
     /// pinned sha — never a live ref's newer bytes.
     async fn pinned_bundle_heads(h: &Harness, slug: &str, app: &crate::models::App) -> Vec<String> {
         let key = format!("build-checks/{slug}/");
-        let objects: Vec<(String, String)> = h
-            .s3_objects
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(stored, bytes)| (stored.clone(), bytes.clone()))
-            .collect();
+        let objects: Vec<String> = h.s3_objects.lock().unwrap().keys().cloned().collect();
         let mut found = Vec::new();
-        for (stored, bytes) in objects {
+        for stored in objects {
             if !stored.ends_with(".bundle") || !stored.starts_with(&key) {
                 continue;
             }
+            let Some(bytes) = crate::testutil::stub_object_bytes(&h.s3_objects, &stored) else {
+                continue;
+            };
             let path = h
                 .dir
                 .join(format!("pinned-{}.bundle", stored.replace('/', "-")));

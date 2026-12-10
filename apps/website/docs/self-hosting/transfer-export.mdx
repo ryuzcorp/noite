@@ -78,3 +78,5 @@ The certified fence stops the project's Cello fleet and blocks new writer admiss
 Preview lifecycle writers (`service::environments::create`/`update`, plus the status, asleep, deployed-config and bucket writers) are not admission-checked, because previews are not exported: their rows are not in `project.json` and their prefixes (`envs/{slug}/{label}/`) are excluded from the copy. A preview created or changed during an export is outside the snapshot by construction and does not affect export integrity.
 
 The object plane is fence-bound, not atomic. The only presigned URLs the runner mints are read-only GET downloads, but a request admitted before the fence — a spooled R2 upload, an in-progress Git receive, or a cell write already in flight — can still land after some destination objects were read. Treat the exported bytes as fence-bound object reads, not an atomic snapshot of the source at the certified stop, and re-verify the destination before cutover.
+
+The destination half is [Transfer import](./transfer-import.mdx): it consumes this receipt, installs the verified artifact into a held, empty project, and leaves it held for activation.

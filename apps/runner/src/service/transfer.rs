@@ -607,7 +607,7 @@ async fn audit(pool: &sqlx::SqlitePool, access: &Access, project_id: &str, outco
     }
 }
 
-fn idem_key(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn idem_key(raw: &str) -> Result<String, ApiError> {
     let key = raw.trim();
     if key.is_empty() {
         return Err(ApiError::bad("operationKey is required"));

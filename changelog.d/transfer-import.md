@@ -1,0 +1,13 @@
+### Added
+
+- **Operator transfer import** (`POST /v2/projects/{id}/transfer/import`, stack spec §7): a `project:deploy` caller installs the artifact a transfer export produced into a destination project that already exists, is `held`, and is proven empty. The request carries the trusted export receipt plus the artifact store endpoint/bucket/prefix and credentials; nothing is inferred from the runner's own store, an overlapping source is refused, and a userinfo endpoint is `400`.
+
+- **A single resumable import operation per destination and `operationKey`** (`transfer_import`, an additive `schema.sql` table applied on boot; no schema stamp change). The claim and the held/empty proof share one `BEGIN IMMEDIATE` transaction, so concurrent imports cannot both see an empty destination. Replays return the stored import receipt, a different body is `409 idempotency_key_mismatch`, a live import is `transfer_in_progress`, a failed one is `transfer_import_failed`, and a stale `running` row is reclaimed and its partial fleet/git state cleared before reinstalling.
+
+- **Verification before installation**: the manifest is checked against the receipt's exact key/length/SHA-256 before parsing; every cell, owner record, R2 object and KV blob is spooled and checked for size, SHA-256 and its exact preserved header set; each spool is re-checked immediately before its PUT; every installed object is read back and verified; and the destination fleet prefix must then hold exactly the planned object set. D1 declarations are re-derived from their identity cell mapping, and declared-but-absent D1 stays accepted. A redirected key, substituted body, secret mismatch, git ref/HEAD mismatch, D1 alias confusion, wake object or extra artifact object is a typed 409.
+
+- **Git and metadata install**: the verified `git bundle` is checked (`bundle verify`, exact refs, HEAD) and imported through the runner's Git WAL; limits, edge policy, retention, operator env values, and secret **names** are installed in one transaction after the objects. Secret values never travel: each name is a name-only sealed row that lists masked and makes a deploy fail closed until the owner re-sets it. Runner-provisioned env rows are not copied.
+
+- **No partial serving state**: the project stays `held`, no route/domain/activation row is written, and any failure clears the destination fleet prefix and git state and closes the claim `failed`. The import response records the source project/fence, manifest digest, installed cells/D1/git, env names and required secret names for the cutover journal.
+
+- Docs: a Transfer import self-hosting page, with the Movement contract updated.

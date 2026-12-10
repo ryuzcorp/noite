@@ -1,0 +1,74 @@
+---
+title: Transfer import
+description: Install a verified transfer artifact into a held, empty destination project without ever serving partial state.
+---
+
+`POST /v2/projects/{id}/transfer/import` installs one project's portable state from an artifact produced by [Transfer export](./transfer-export.mdx). The `{id}` is the **destination** project and the caller needs `project:deploy` there (an instance-scoped grant carrying that scope also works). The artifact store credentials are supplied in the request; they are never inferred from the runner's own environment or bucket.
+
+```bash
+curl -X POST "$API/v2/projects/$DEST_PROJECT_ID/transfer/import" \
+  -H "authorization: Bearer $DEST_DEPLOY_GRANT" \
+  -H "content-type: application/json" \
+  -d '{
+    "operationKey": "move-shop-2026-12-10",
+    "receipt": '"$EXPORT_RECEIPT_JSON"',
+    "source": {
+      "endpoint": "https://artifact.example.com",
+      "bucket": "migration",
+      "prefix": "exports/shop",
+      "accessKeyId": "...",
+      "secretAccessKey": "..."
+    }
+  }'
+```
+
+`receipt` is the exact JSON the export returned. `source` names the artifact store and root; the endpoint must be a bare origin (userinfo, a path, query or fragment is refused) and must equal the receipt's destination endpoint. The receipt's manifest key, length and SHA-256 are checked before the manifest is parsed.
+
+## Preconditions: held and empty
+
+The destination must already exist, be `held` (the instance-branded edge page), and be empty:
+
+- no deployments, builds or preview environments;
+- no plaintext env, sealed env, domains, look tokens or D1 snapshot/usage rows;
+- no tenant events, ingest keys, user properties, insights or Void rows;
+- no in-flight create/delete, no armed data intents, and no live migration fence;
+- no objects under the destination fleet or git prefix.
+
+The database check and the import claim are one `BEGIN IMMEDIATE` transaction, so two concurrent imports cannot both observe an empty destination. A dirty destination answers `409 transfer_destination_not_empty`; a non-held one answers `transfer_destination_not_held`. Limits, labels and the edge policy are not part of the emptiness proof: the import overwrites the limits it carries.
+
+An artifact source that overlaps this runner's own destination store (same endpoint and bucket, with a fleet/git-overlapping root) is refused with `400`: the importer must read an immutable artifact, never its own live writes.
+
+## What an import does
+
+1. Verifies the receipt-bound manifest, then spools **every** artifact object to the runner's work volume and checks its size, SHA-256 and exact preserved header set.
+2. Re-checks each spool immediately before install, so a local change cannot slip between verification and PUT.
+3. Writes cells (including the `__D1Database:*` cell bytes), R2 objects and both KV large-value namespaces with their headers, then reads every object back and verifies it. No wake data is installed; the destination re-seeds it from cells.
+4. Imports the git bundle through the runner's Git WAL: the bundle's ref set and HEAD are checked against the manifest before and after the import.
+5. Installs the project metadata in one transaction: limits, edge policy, retention, operator env values, and secret **names only**.
+6. Verifies that the destination fleet prefix holds exactly the installed object set, then marks the operation completed.
+
+D1 bytes are installed exactly as exported; integrity verification of a restored copy (`cello d1 export` and `PRAGMA integrity_check`) remains a cutover step on a detached copy, because it needs a reachable Cello fleet.
+
+## Secrets are names only
+
+Sealed secret values never leave the source. The destination records each secret name as a name-only sealed row: `GET …/env` shows it masked, and a deploy **fails closed** with `secret <NAME> was imported without a value; set it before deploying` until the owner re-sets it. Runner-provisioned env rows are not copied; the destination mints its own on the first deploy.
+
+## Idempotency, resume and failure
+
+`operationKey` is the import receipt key for the destination. Replaying the same key and body returns the stored import receipt; a different body is `409 idempotency_key_mismatch`. A live import answers `transfer_in_progress`; a failed one answers `transfer_import_failed` and needs a new key.
+
+A `running` row older than the lease is treated as a crashed import. Retrying that key reclaims it, clears the previous run's partial fleet/git state, and installs again. A completed row is never re-run.
+
+The install runs in its own task: dropping the caller's request does not abort between the object PUTs and the metadata commit.
+
+Any verification or install failure clears the destination fleet prefix and git state, closes the claim `failed`, and returns a typed 409 (or a 5xx for an artifact-store outage). The project stays `held` with no deployment, route or serving state; the owner can clean up and retry with a fresh key.
+
+## After the import
+
+The project is still `held`. Re-set every name in `secretsRequired`, deploy the imported git history, verify the app and its D1/R2 reads, and only then activate the project. The import response records the source project id, fence id, manifest digest, installed cells/D1 declarations, git refs, env names and required secret names for the cutover journal.
+
+## Limits
+
+- The request body (the receipt plus the source grant) is capped at 16 MiB; the artifact itself is never in the body.
+- One artifact object is capped at 5 GiB by the exporter's single-PUT path.
+- The artifact must describe this destination's slug: the fleet prefix the export carries is derived from the shared project slug.

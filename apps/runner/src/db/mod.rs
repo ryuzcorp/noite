@@ -73,6 +73,7 @@ pub use domain_cf::{
 #[cfg(test)]
 pub use env::delete_sealed_env;
 pub(crate) use env::env_reserved;
+pub(crate) use env::insert_secret_name;
 pub use env::{
     delete_env, delete_sealed_for_owner, get_env, insert_provisioned, list_env, list_sealed_env,
     set_env, set_provisioned, set_sealed_env, tenant_env, worker_settings, SealedEnv, SecretOwner,

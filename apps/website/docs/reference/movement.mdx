@@ -184,15 +184,24 @@ is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
 7. **Operator-only copy path:** the copy requires a certified fence for the
    source and is audited; never add a bypass to the tenant writers.
 
-The operator copy path now exists: `POST /v2/projects/{id}/transfer/export`
-requires the exact certified `fenceId`, preserves metadata, writes blank
-`own.json` records at the source epoch, copies the two portable KV blob
-namespaces, copies no wake data, and records each deployed D1 declaration's
-binding, display name, canonical identity and `__D1Database` cell with
-verification required at import. It is a fence-bound
-copy, not an atomic snapshot: an R2 write admitted before the fence cannot
-reach the backend after it (the mutation guard plus the durable intent), but a
-write whose acknowledgement was lost stays ambiguous as above, so re-verify
-the destination before cutover. The import lock,
-proven-empty check, pinned snapshot, and cutover transaction are the next
-slice. See [Transfer export](../self-hosting/transfer-export.mdx).
+Both operator copy paths exist:
+
+- `POST /v2/projects/{id}/transfer/export` requires the exact certified
+  `fenceId`, preserves metadata, writes blank `own.json` records at the source
+  epoch, copies the two portable KV blob namespaces, copies no wake data, and
+  records each deployed D1 declaration's binding, display name, canonical
+  identity and `__D1Database` cell with verification required at import. It is
+  a fence-bound copy, not an atomic snapshot: an R2 write admitted before the
+  fence cannot reach the backend after it (the mutation guard plus the durable
+  intent), but a write whose acknowledgement was lost stays ambiguous as
+  above, so re-verify the destination before cutover.
+- `POST /v2/projects/{id}/transfer/import` is the destination half. It claims
+  the operation after proving the database held and empty, spools and verifies
+  every artifact object, installs it with preserved headers and read-back
+  verification, imports the git bundle, installs secret **names** without
+  values, and leaves the project `held` for the owner to activate. A failed or
+  crashed import clears its partial state; a stale claim resumes.
+
+The pinned migration snapshot and the cross-service cutover journal remain
+separate steps. See [Transfer export](../self-hosting/transfer-export.mdx) and
+[Transfer import](../self-hosting/transfer-import.mdx).
