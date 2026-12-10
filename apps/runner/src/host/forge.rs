@@ -448,6 +448,15 @@ pub async fn publish_refname(
     // for it would create the *next* app's history (the tip sweep would
     // deploy it). Checked under the lock so create/rename cannot interleave.
     ensure_app_row(state, app).await?;
+    // A migration fence makes every ref read-only: pushes are gated at
+    // `receive_pack`, and this is the chokepoint for every server-side ref
+    // move (web commits, branch create/delete, import, GitHub sync).
+    if crate::db::fence::active(&state.pool, &app.id)
+        .await?
+        .is_some()
+    {
+        anyhow::bail!("project is quiesced for migration; refs are read-only");
+    }
     // Sync the mirror inside the guard before the CAS: a cold mirror has no
     // refs for the expected-old precondition, and the locked variants would
     // self-deadlock if they re-took the lock.

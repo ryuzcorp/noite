@@ -1352,6 +1352,94 @@
         ],
         "type": "object"
       },
+      "FenceReceipt": {
+        "description": "One fence as the API serves it. `detail` is the precise stop/certification\nstory; `durability` is `certified` only after a supported drain receipt.",
+        "properties": {
+          "code": {
+            "description": "A machine code for a non-200 answer (`fence_incomplete`,\n`fence_pending`); absent on a certified receipt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "The precise reason the fence is not certified, or the stop story.",
+            "type": "string"
+          },
+          "durability": {
+            "description": "`certified | unverified`.",
+            "type": "string"
+          },
+          "fenceId": {
+            "type": "string"
+          },
+          "holdState": {
+            "description": "The edge state the fence holds (`held`).",
+            "type": "string"
+          },
+          "principalId": {
+            "description": "The principal that started this fence.",
+            "type": "string"
+          },
+          "priorDesired": {
+            "description": "The desired intent the fence captured and resume restores.",
+            "type": "string"
+          },
+          "priorState": {
+            "description": "The edge state the fence captured and resume restores.",
+            "type": "string"
+          },
+          "process": {
+            "description": "What the stop observed: `running | exited | killed | absent | blocked`.",
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "quiescedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resumedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "description": "Whether a retry with the same idempotency key can change the answer.",
+            "type": "boolean"
+          },
+          "startedAt": {
+            "type": "string"
+          },
+          "state": {
+            "description": "`quiescing | quiesced | resuming | resumed`.",
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "fenceId",
+          "state",
+          "priorState",
+          "priorDesired",
+          "holdState",
+          "startedAt",
+          "updatedAt",
+          "process",
+          "durability",
+          "retryable",
+          "detail",
+          "principalId"
+        ],
+        "type": "object"
+      },
       "GitCommitDetail": {
         "description": "One commit: metadata, body, files and the patch against its first parent\n(or the empty tree for a root commit). The nested `commit.body` is the\nnormalized `%b` summary; the top-level `body` keeps its legacy shape\n(`%B` minus its first line) for existing callers.",
         "properties": {
@@ -2553,6 +2641,19 @@
         ],
         "type": "object"
       },
+      "QuiesceBody": {
+        "description": "`POST …/quiesce` body. The key is the mover's stable operation identity:\nretries with the same key reconcile one fence.",
+        "properties": {
+          "idempotencyKey": {
+            "description": "Stable idempotency key (1..=200 chars). A different key while a fence\nis active is a 409.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotencyKey"
+        ],
+        "type": "object"
+      },
       "R2Buckets": {
         "description": "R2 bucket names bound in the deployed config.",
         "properties": {
@@ -2929,6 +3030,56 @@
         "required": [
           "restored",
           "preRestore"
+        ],
+        "type": "object"
+      },
+      "ResumeBody": {
+        "description": "`POST …/resume` body. Only the exact active fence id releases the hold.",
+        "properties": {
+          "fenceId": {
+            "description": "The `fenceId` the quiesce returned.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fenceId"
+        ],
+        "type": "object"
+      },
+      "ResumeReceipt": {
+        "description": "A resume as the API serves it.",
+        "properties": {
+          "fenceId": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "replay": {
+            "description": "True when this call found the row already resumed (a replay).",
+            "type": "boolean"
+          },
+          "restoredDesired": {
+            "type": "string"
+          },
+          "restoredState": {
+            "type": "string"
+          },
+          "resumedAt": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "fenceId",
+          "state",
+          "restoredState",
+          "restoredDesired",
+          "resumedAt",
+          "replay"
         ],
         "type": "object"
       },
@@ -9044,6 +9195,117 @@
               }
             },
             "description": "The promotion outcome"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/quiesce": {
+      "post": {
+        "operationId": "quiesce_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuiesceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FenceReceipt"
+                }
+              }
+            },
+            "description": "Source fenced and the stop certified"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FenceReceipt"
+                }
+              }
+            },
+            "description": "Fence applied; a deploy or process is still converging"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FenceReceipt"
+                }
+              }
+            },
+            "description": "Fence applied but not certifiable, or a conflicting fence is active"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/resume": {
+      "post": {
+        "operationId": "resume_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeReceipt"
+                }
+              }
+            },
+            "description": "Fence released; the prior edge state and desired intent restored"
+          },
+          "409": {
+            "description": "No active fence, or the fence id does not match"
           }
         },
         "security": [

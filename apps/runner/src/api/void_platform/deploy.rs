@@ -964,6 +964,9 @@ pub async fn deploy_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
+    if let Err(e) = crate::service::fence::require_writable(&state.pool, &app.id).await {
+        return e.into_response();
+    }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
         return err(

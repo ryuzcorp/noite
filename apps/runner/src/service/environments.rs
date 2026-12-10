@@ -294,6 +294,7 @@ pub async fn deploy(
 ) -> Result<(String, String), ApiError> {
     require(role, "push")?;
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let env = env_or_404(state, &app.id, env_id).await?;
     let bare = forge::read_mirror(state, &app.slug)
         .await

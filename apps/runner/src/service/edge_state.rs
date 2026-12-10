@@ -75,9 +75,19 @@ pub async fn set(
     require(role, "admin")?;
     validate_state(next)?;
     let app = app_or_404(state, id.trim()).await?;
-    db::set_project_state(&state.pool, &app.id, next, updated_by)
+    // A live migration fence owns the lifecycle: its hold is the agreed
+    // state and resume restores it, so a public flip while fenced is a 409
+    // (the same statement decides it, so a racing quiesce cannot be
+    // overwritten after its transaction commits).
+    let applied = db::set_project_state_guarded(&state.pool, &app.id, next, updated_by)
         .await
         .map_err(|_| ApiError::internal("state write failed"))?;
+    if !applied {
+        return Err(ApiError::conflict_code(
+            crate::service::fence::CODE_QUIESCED,
+            "project is quiesced for migration; resume it before changing its state",
+        ));
+    }
     // The edge enforces from the pushed table: rebuild it now so the state
     // lands within one push, and never report success on a refused push.
     crate::host::edge_table::push_routes(&state.pool, &state.config)
@@ -100,7 +110,7 @@ pub async fn set(
 /// Every host that can serve one project: its tenant host under each DNS
 /// base plus its verified custom claims. A purge names exactly these, so
 /// one project's state flip never clears another project's cache.
-async fn state_hosts(state: &AppState, app: &crate::models::App) -> Vec<String> {
+pub(crate) async fn state_hosts(state: &AppState, app: &crate::models::App) -> Vec<String> {
     let mut hosts: Vec<String> = state
         .config
         .tenant_bases()

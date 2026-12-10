@@ -1084,7 +1084,15 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
     let now_iso = crate::models::now_iso();
     let mut tokens: std::collections::HashMap<String, Vec<EdgeLookToken>> =
         std::collections::HashMap::new();
+    // A live migration fence never admits a look token: the hold page is the
+    // whole answer, and a token minted before the fence must not become a
+    // one-request bypass of it.
+    let fenced: std::collections::HashSet<String> =
+        db::fence::blocked_ids(pool).await?.into_iter().collect();
     for app in &apps {
+        if fenced.contains(&app.id) {
+            continue;
+        }
         let live = db::list_active_look_tokens(pool, &app.id, &now_iso).await?;
         if !live.is_empty() {
             tokens.insert(

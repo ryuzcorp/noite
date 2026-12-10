@@ -282,6 +282,57 @@ pub async fn set_project_state(
     Ok(())
 }
 
+/// The edge-state writer for the public route: refused while a migration
+/// fence is live, decided in the same statement as the write so a concurrent
+/// quiesce and a state patch cannot interleave (the fence would otherwise be
+/// overwritten after its own transaction committed). Returns whether the
+/// write applied.
+pub async fn set_project_state_guarded(
+    pool: &SqlitePool,
+    app_id: &str,
+    state: &str,
+    updated_by: &str,
+) -> sqlx::Result<bool> {
+    if state == "active" {
+        let done = sqlx::query(
+            "DELETE FROM project_state WHERE app_id = ? AND NOT EXISTS \
+             (SELECT 1 FROM project_fence WHERE project_fence.app_id = ? AND state <> 'resumed')",
+        )
+        .bind(app_id)
+        .bind(app_id)
+        .execute(pool)
+        .await?;
+        // `active` may already be the state (no row): releasing nothing is a
+        // successful no-op, but a live fence refuses.
+        return Ok(done.rows_affected() > 0 || fence_inactive(pool, app_id).await?);
+    }
+    let done = sqlx::query(
+        "INSERT INTO project_state (app_id, state, updated_at, updated_by) \
+         SELECT ?, ?, ?, ? WHERE NOT EXISTS \
+         (SELECT 1 FROM project_fence WHERE project_fence.app_id = ? AND state <> 'resumed') \
+         ON CONFLICT(app_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+    )
+    .bind(app_id)
+    .bind(state)
+    .bind(now_iso())
+    .bind(updated_by)
+    .bind(app_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Whether the project has no live migration fence (released rows count as
+/// none).
+async fn fence_inactive(pool: &SqlitePool, app_id: &str) -> sqlx::Result<bool> {
+    let live: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM project_fence WHERE app_id = ? AND state <> 'resumed'")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(live.is_none())
+}
+
 /// Every project's edge policy (the table writer reads these once per
 /// reconcile, next to the rate limits).
 pub async fn list_project_edges(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectEdge>> {
@@ -725,6 +776,38 @@ pub async fn patch_app_desired(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// The operator's desired-state writer: a start is refused while a migration
+/// fence is live, decided in the same statement as the update (a competing
+/// quiesce cannot be overwritten after its transaction commits). Stops are
+/// always allowed — a fence itself stops the intent, and an operator stop is
+/// strictly safer. Returns whether the write applied.
+pub async fn patch_app_desired_guarded(
+    pool: &SqlitePool,
+    id: &str,
+    desired: DesiredState,
+) -> sqlx::Result<bool> {
+    let now = now_iso();
+    let mut sql = String::from(
+        "UPDATE app SET desired_state = ?, asleep_since = NULL, \
+         woke_at = CASE WHEN ? = 'running' THEN ? ELSE woke_at END, updated_at = ? WHERE id = ?",
+    );
+    if desired == DesiredState::Running {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM project_fence \
+             WHERE project_fence.app_id = app.id AND state <> 'resumed')",
+        );
+    }
+    let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(desired.as_str())
+        .bind(desired.as_str())
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// Park an app (scale to zero): flag it asleep and show `sleeping`, in one

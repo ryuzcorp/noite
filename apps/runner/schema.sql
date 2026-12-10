@@ -967,6 +967,29 @@ CREATE TABLE IF NOT EXISTS project_state (
   updated_by TEXT NOT NULL DEFAULT ''
 );
 
+-- Migration fence (stack spec §7): one durable row per project that makes its
+-- source unavailable for writes while a mover quiesces it. `held` on the edge
+-- alone is not a fence — it only changes what visitors see; this row is the
+-- gate every writer checks. `prior_state`/`prior_desired` are the snapshot
+-- resume restores. A released row stays as `resumed` so a resume replay is
+-- still answered; a new quiesce overwrites it with a fresh fence id and key,
+-- so an old fence id can never unlock the new hold.
+CREATE TABLE IF NOT EXISTS project_fence (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  fence_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('quiescing','quiesced','resuming','resumed')),
+  prior_state TEXT NOT NULL DEFAULT 'active',
+  prior_desired TEXT NOT NULL DEFAULT 'running',
+  hold_state TEXT NOT NULL DEFAULT 'held',
+  detail TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  quiesced_at TEXT,
+  resumed_at TEXT
+);
+
 -- Per-project edge policy (stack spec §4.5): indexing plus the caps the
 -- limits API sets. No row means all defaults (`index`, no monthly cap).
 -- `month_used` counts this `month_window` (`YYYY-MM`) against

@@ -11,6 +11,13 @@ the edge publishes at all.
 
 ## Project state
 
+:::note[State is not a fence]
+A state changes what the edge serves; it never stops a deploy, a data write or
+a git push. Moving a project's source needs the durable [movement
+fence](/reference/movement), which holds the state as a consequence and
+refuses every writer.
+:::
+
 Every project has a state — `active`, `sleeping`, `held`, `suspended` or
 `expired` — stored in the `project_state` table (absent means `active`).
 Only a state change rebuilds the edge table, so enforcement lags one push,

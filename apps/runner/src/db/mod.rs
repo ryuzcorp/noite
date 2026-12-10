@@ -23,6 +23,7 @@ mod env;
 pub mod environments;
 mod errors;
 mod events;
+pub mod fence;
 mod ingest_keys;
 mod instance_setting;
 pub mod labels;
@@ -38,10 +39,11 @@ pub use apps::{
     get_create_pending, get_project_edge, get_project_state, insert_look_token, last_edge_minute,
     last_edge_minutes, list_active_look_tokens, list_all_apps, list_app_domains, list_app_limits,
     list_apps, list_domains_for, list_project_edges, list_project_states, mark_look_tokens_used,
-    patch_app_desired, pending_purges, purge_app_ids, rebind_local_subdomains, record_edge_minutes,
-    remove_domain, rename_app, rename_app_name, rename_app_slug, set_app_asleep, set_app_awake,
-    set_app_import_source, set_app_limit, set_deployed_config, set_last_sync_sha, set_project_edge,
-    set_project_state, verified_domain_owner, verify_domain, write_app_status, NewApp,
+    patch_app_desired, patch_app_desired_guarded, pending_purges, purge_app_ids,
+    rebind_local_subdomains, record_edge_minutes, remove_domain, rename_app, rename_app_name,
+    rename_app_slug, set_app_asleep, set_app_awake, set_app_import_source, set_app_limit,
+    set_deployed_config, set_last_sync_sha, set_project_edge, set_project_state,
+    set_project_state_guarded, verified_domain_owner, verify_domain, write_app_status, NewApp,
     NewCreatePending, VerifyOutcome, PROJECT_STATES,
 };
 pub use compaction::{

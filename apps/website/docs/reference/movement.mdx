@@ -1,0 +1,123 @@
+---
+title: Movement
+description: Quiesce and resume a project's source for migration, what the fence blocks, and the transfer contract.
+---
+
+A migration needs a moment when nothing can write a project: not its fleet,
+not a preview, not a deploy, not a dashboard data edit, and not a push. Edge
+state and a stopped intent do not provide that — `held` only changes what
+visitors see, `desired_state=stopped` only stops the reconcile loop from
+spawning. The migration fence is a durable row per project that every writer
+checks, and the edge hold plus the stop are consequences applied with it.
+
+## Quiesce
+
+`POST /v2/projects/{id}/quiesce` (`instance:state` on an **instance** grant)
+with a stable key:
+
+```json
+{ "idempotencyKey": "move:42:source" }
+```
+
+The call is idempotent per key. The same key retries one fence; another key
+while a fence is active is `409` with code `fence_conflict`; a released
+(resumed) fence needs a new key. On the first call the project's edge state is
+held (`held`, the instance-branded 503 page) and its desired intent is set to
+`stopped` in one transaction with the row.
+
+A `200` means the source is fenced **and** the stop was certified. A `202`
+means the fence is applied but a deploy or a process is still converging;
+retry with the same key. A `409` with code `fence_incomplete` means the source
+is stopped and fenced but **not certified** — the project stays unavailable
+and every writer stays refused; retrying reconciles the stop and returns the
+same precise reason.
+
+:::warning[Certification is fail-closed by default]
+The bundled Cello runtime can exit `0` even when its shutdown deadline cuts its
+internal drain, and its only other report is process log text. A quiesce
+therefore never certifies on an exit code or a log line. Certification needs
+the opt-in trusted drain status: with `RUNNER_CELLO_DRAIN_PROOF` on **and** a
+pinned Cello that supports `--require-drain-proof`, the fleet exits `0` only
+after its required-mode drain, durability quiesce, bucket node-log seal and
+local shutdown completed; any other status (including exit `4`) is a `409
+fence_incomplete` with the reason. Without that pin and flag a quiesce stops
+and fences but answers `409 fence_incomplete` even after a clean-looking exit.
+Process absence is also not evidence: local dirty data may not be portable, so
+a project with no running child is refused the same way. A zero exit code, a
+SIGKILL, a log line, or an empty process table is never turned into a receipt.
+:::
+
+While a fence is `quiescing`, `quiesced`, or `resuming`, these return `409`
+with code `project_quiesced`: project state changes, desired-state starts,
+deploys (including queued attempts and previews), commits/promotions, git
+pushes and ref moves, imports and GitHub syncs, D1 writes / raw queries /
+restores, R2 puts and deletes, and look-token mints. The edge omits look
+tokens for a fenced project, so a previously minted token cannot admit a
+request past the hold page, and wake requests answer the hold page instead of
+spawning a fleet.
+
+Reads stay available: project reads, logs, metrics, D1/R2/DO reads, and
+taking a D1 snapshot (the copy the mover needs). A snapshot restore is a
+write and is refused.
+
+## Resume
+
+`POST /v2/projects/{id}/resume` with the exact `fenceId` the quiesce
+returned:
+
+```json
+{ "fenceId": "…" }
+```
+
+Resume restores the edge state and desired intent captured by the quiesce and
+releases the row. A replay with the same fence id returns the stored receipt
+and writes nothing. Any other id — an older run, another project's fence, or
+a race — is `409` with `fence_mismatch`; a project with no fence is `409`
+`no_fence`.
+
+The fence is durable across restarts. A restart loses only the in-process
+spawn mark; the row, the held state, the stopped intent and every writer's
+check remain, and only the exact fence id releases them.
+
+## Transfer contract
+
+A fresh destination is **not** a quiesced destination. Quiesce only certifies a
+non-empty source going away (rollback/roll-forward); it deliberately refuses a
+project with no running child, so it can never be the "prove this destination
+is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
+
+1. **Fresh destination:** an import lock plus a **proven-empty** precondition
+   (no refs, no fleet prefix objects, no wake data, no D1/R2 rows). The fence is
+   not an import lock; do not create the destination and quiesce it.
+   **Non-empty destination / rollback:** quiesce the source with a stable key;
+   record `fenceId`, `priorState`, `priorDesired`. Never copy on `202` or on
+   `409 fence_incomplete`.
+2. **Copy without lossy helpers:** preserve `Content-Type` and every
+   `x-amz-meta-*` header. The rename helper (`host::s3::s3_copy_key`) is a
+   download/re-upload that drops both and must not be used for a migration
+   copy. Copy the fleet prefix, R2 objects, a pinned D1 export and a git
+   bundle; verify object counts and SHA-256, and run SQLite
+   `PRAGMA integrity_check` on the exported D1 — never trust a single database
+   file.
+3. **Cello ownership records:** write `cells/<cell>/own.json` as a blank owner
+   record `{node:"",epoch:E}` at the **source epoch E**; preserve epochs so the
+   destination's first writer takes `E+1`. A missing `own.json` beside existing
+   LTX files makes the destination refuse to start.
+4. **Wake data is all-or-nothing:** copy none of `wake/` and let the
+   destination re-seed from its cells, or copy the whole set with
+   `wake/format.json`. Never copy `wake/entries/*` without
+   `wake/format.json` — the node refuses to boot on that combination.
+5. **Cutover:** set the platform `noite_project_id` and the destination's
+   active state in one transaction. The source stays quiesced; `resume` is only
+   the rollback path. The source `app_domain` row stays active until the
+   destination is verified serving.
+6. **Snapshot retention:** a migration snapshot is pinned outside the tenant
+   `backups_keep` sweep (the current sweep prunes the oldest dumps per
+   database), so it cannot vanish mid-move.
+7. **Operator-only copy path:** the copy requires a certified fence for the
+   source and is audited; never add a bypass to the tenant writers.
+
+The current slice ships the fence and the writer gates only. The import lock,
+proven-empty check, blank `own.json`, wake rule, metadata-preserving copy,
+D1 integrity verification, pinned snapshot, and cutover transaction are the
+next slice.

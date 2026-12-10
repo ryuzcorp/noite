@@ -1,0 +1,674 @@
+//! Migration quiesce/resume (stack spec §7 phase 4): the durable fence a
+//! mover uses to stop every writer, prove the source is at rest, and restore
+//! the agreed lifecycle on rollback.
+//!
+//! The fence row ([`crate::db::fence`]) is the authority. The edge hold and
+//! `desired_state='stopped'` are consequences applied in the same transaction,
+//! and every writer checks the row (directly or through
+//! [`require_writable`]). A spawn additionally checks the in-memory mark set
+//! after the row commits, atomically with its claim, so a wake that raced the
+//! row cannot start a fleet behind the fence.
+//!
+//! ## Certification is deliberately fail-closed
+//!
+//! Cello's graceful-shutdown path (`quiesce_and_seal_within`,
+//! `shutdown_local_within`) reports internally, but the current process exits
+//! 0 even when its shutdown deadline cuts the drain, and the only other
+//! evidence is app-controlled log text. Neither is a receipt. Until a
+//! supported drain receipt (an opt-in strict exit status verified by a trusted
+//! `waitpid`, or an explicit reconcile-and-seal path) is pinned, a quiesce
+//! **stops and fences but never certifies**: it returns `409 fence_incomplete`
+//! with a precise reason and keeps the project unavailable. A retry reconciles
+//! the stop and returns the same answer. This is intentional; do not turn a
+//! zero exit code, a killed process, or process absence into a clean receipt.
+//!
+//! `resume` is always available for the exact active fence id: it restores the
+//! pre-fence edge state and desired intent and releases the row. It is the
+//! safe abort, not a certification.
+
+use serde::Serialize;
+
+use crate::api_error::ApiError;
+use crate::authority::{self, Access, Resource, Scope};
+use crate::db::{self, fence as fence_db};
+use crate::host::supervisor::{self, StopOutcome};
+use crate::models::{AppStatus, DesiredState, WriteGuard};
+use crate::AppState;
+
+use super::apps::app_or_404;
+use super::edge_state::state_hosts;
+
+/// The stable machine codes the fence routes answer with.
+pub const CODE_CONFLICT: &str = "fence_conflict";
+pub const CODE_MISMATCH: &str = "fence_mismatch";
+pub const CODE_NO_FENCE: &str = "no_fence";
+pub const CODE_INCOMPLETE: &str = "fence_incomplete";
+pub const CODE_QUIESCED: &str = "project_quiesced";
+pub const CODE_PENDING: &str = "fence_pending";
+
+/// One fence as the API serves it. `detail` is the precise stop/certification
+/// story; `durability` is `certified` only after a supported drain receipt.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FenceReceipt {
+    pub project_id: String,
+    pub fence_id: String,
+    /// `quiescing | quiesced | resuming | resumed`.
+    pub state: String,
+    /// The edge state the fence captured and resume restores.
+    pub prior_state: String,
+    /// The desired intent the fence captured and resume restores.
+    pub prior_desired: String,
+    /// The edge state the fence holds (`held`).
+    pub hold_state: String,
+    pub started_at: String,
+    pub updated_at: String,
+    pub quiesced_at: Option<String>,
+    pub resumed_at: Option<String>,
+    /// What the stop observed: `running | exited | killed | absent | blocked`.
+    pub process: String,
+    /// `certified | unverified`.
+    pub durability: String,
+    /// A machine code for a non-200 answer (`fence_incomplete`,
+    /// `fence_pending`); absent on a certified receipt.
+    pub code: Option<String>,
+    /// Whether a retry with the same idempotency key can change the answer.
+    pub retryable: bool,
+    /// The precise reason the fence is not certified, or the stop story.
+    pub detail: String,
+    /// The principal that started this fence.
+    pub principal_id: String,
+}
+
+/// A resume as the API serves it.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeReceipt {
+    pub project_id: String,
+    pub fence_id: String,
+    pub state: String,
+    pub restored_state: String,
+    pub restored_desired: String,
+    pub resumed_at: String,
+    /// True when this call found the row already resumed (a replay).
+    pub replay: bool,
+}
+
+/// The quiesce answer: 200 certified, 409 stopped-but-uncertified, 202 still
+/// converging.
+pub enum QuiesceOutcome {
+    Quiesced(FenceReceipt),
+    Incomplete(FenceReceipt),
+    Pending(FenceReceipt),
+}
+
+/// The one admission check every writer shares: a live migration fence
+/// refuses the write. The build-only worker (when it lands) must call this
+/// before claiming a build, so a stale queued item is refused at admission
+/// rather than after a build has written the source.
+pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
+    match fence_db::active(pool, app_id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(row)) => Err(ApiError::conflict_code(
+            CODE_QUIESCED,
+            format!(
+                "project is quiesced for migration (fence {} is {}); resume it before writing",
+                row.fence_id, row.state
+            ),
+        )),
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "fence admission read failed");
+            Err(ApiError::internal("project fence state is unavailable"))
+        }
+    }
+}
+
+/// The instance-state gate: `instance:state` on an instance-scoped grant.
+/// A project-scoped grant carrying the scope authorizes nothing, and a
+/// denied attempt audits without minting rows for arbitrary project strings.
+async fn require_instance_state(
+    state: &AppState,
+    access: &Access,
+    action: &str,
+    project: &str,
+) -> Result<String, ApiError> {
+    let project = project.trim();
+    let allowed = matches!(access.resource, Resource::Instance)
+        && access.allows(Scope::InstanceState, Some(project), None);
+    if !allowed {
+        let own = match &access.resource {
+            Resource::Instance => true,
+            Resource::Project { project_id } => project_id == project,
+            Resource::Target { project_id, .. } => project_id == project,
+        };
+        if own && crate::api::auditable_id(project) {
+            audit(state, access, action, project, "denied").await;
+        }
+        return Err(ApiError::forbidden(
+            "managing project lifecycle state requires an instance grant with instance:state",
+        ));
+    }
+    Ok(project.to_string())
+}
+
+async fn audit(state: &AppState, access: &Access, action: &str, project: &str, outcome: &str) {
+    let entry = authority::audit::AuditEntry {
+        actor_id: access.principal_id.clone(),
+        grant_id: access.grant_id.clone(),
+        action: action.to_string(),
+        project_id: Some(project.to_string()),
+        target_id: None,
+        sha: None,
+        scopes: access.scopes.clone(),
+        outcome: outcome.to_string(),
+    };
+    if let Err(e) = authority::audit::write_audit(&state.pool, &entry).await {
+        tracing::warn!(%e, action, "fence audit write failed");
+    }
+}
+
+fn receipt(
+    row: &fence_db::FenceRow,
+    process: &str,
+    durability: &str,
+    retryable: bool,
+) -> FenceReceipt {
+    FenceReceipt {
+        project_id: row.app_id.clone(),
+        fence_id: row.fence_id.clone(),
+        state: row.state.clone(),
+        prior_state: row.prior_state.clone(),
+        prior_desired: row.prior_desired.clone(),
+        hold_state: row.hold_state.clone(),
+        started_at: row.started_at.clone(),
+        updated_at: row.updated_at.clone(),
+        quiesced_at: row.quiesced_at.clone(),
+        resumed_at: row.resumed_at.clone(),
+        process: process.to_string(),
+        durability: durability.to_string(),
+        code: if state_is_quiesced(row) {
+            None
+        } else if process == "blocked" || process == "running" {
+            Some(CODE_PENDING.to_string())
+        } else {
+            Some(CODE_INCOMPLETE.to_string())
+        },
+        retryable,
+        detail: row.detail.clone(),
+        principal_id: row.principal_id.clone(),
+    }
+}
+
+fn state_is_quiesced(row: &fence_db::FenceRow) -> bool {
+    row.fence_state() == Some(fence_db::FenceState::Quiesced)
+}
+
+/// `POST …/quiesce`: start or reconcile one migration fence.
+///
+/// Exactly one durable row exists per project. The same idempotency key
+/// reconciles it; another key conflicts; a released (resumed) row needs a new
+/// key. The stop is non-blocking on a deploy: a busy app answers `202` and a
+/// retry finishes the stop. Certification is fail-closed (see the module
+/// docs); today the stop converges to `409 fence_incomplete` with a precise
+/// reason and the project stays unavailable.
+pub async fn quiesce(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    idempotency_key: &str,
+) -> Result<QuiesceOutcome, ApiError> {
+    let project = require_instance_state(state, access, "fence.quiesce", project).await?;
+    let key = idempotency_key.trim();
+    if key.is_empty() || key.len() > 200 {
+        return Err(ApiError::bad("idempotencyKey must be 1..=200 chars"));
+    }
+    let app = app_or_404(state, &project).await?;
+    if crate::service::apps::deleting(&app.id) {
+        return Err(ApiError::conflict(
+            "the project is being deleted; a fence cannot own its source",
+        ));
+    }
+    let outcome = quiesce_inner(state, access, &app, key).await;
+    let word = match &outcome {
+        Ok(QuiesceOutcome::Quiesced(_)) => "ok",
+        Ok(QuiesceOutcome::Incomplete(_)) | Ok(QuiesceOutcome::Pending(_)) => "pending",
+        Err(_) => "failed",
+    };
+    audit(state, access, "fence.quiesce", &app.id, word).await;
+    outcome
+}
+
+async fn quiesce_inner(
+    state: &AppState,
+    access: &Access,
+    app: &crate::models::App,
+    key: &str,
+) -> Result<QuiesceOutcome, ApiError> {
+    let fresh = new_fence_id();
+    let begun = fence_db::begin(&state.pool, &app.id, &fresh, key, &access.principal_id)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::RowNotFound => ApiError::not_found("project not found"),
+            other => {
+                tracing::warn!(app_id = %app.id, error = %other, "fence begin failed");
+                ApiError::internal("project fence write failed")
+            }
+        })?;
+    let row = match begun {
+        fence_db::BeginFence::Started(row) => row,
+        fence_db::BeginFence::Existing(row) => {
+            if row.idem_key != key {
+                return Err(ApiError::conflict_code(
+                    CODE_CONFLICT,
+                    format!(
+                        "another quiesce (fence {}) is active for this project; retry with its idempotency key or resume it",
+                        row.fence_id
+                    ),
+                ));
+            }
+            match row.fence_state() {
+                Some(fence_db::FenceState::Quiesced) => {
+                    return Ok(QuiesceOutcome::Quiesced(receipt(
+                        &row,
+                        "exited",
+                        "certified",
+                        false,
+                    )));
+                }
+                Some(fence_db::FenceState::Resumed) => {
+                    return Err(ApiError::conflict_code(
+                        CODE_CONFLICT,
+                        "this quiesce was already resumed; start a new quiesce with a new idempotency key",
+                    ));
+                }
+                Some(fence_db::FenceState::Resuming) => {
+                    return Ok(QuiesceOutcome::Pending(receipt(
+                        &row,
+                        "blocked",
+                        "unverified",
+                        true,
+                    )));
+                }
+                // `Quiescing` reconciles below; an unparsable state fails
+                // closed like a live row.
+                Some(fence_db::FenceState::Quiescing) | None => row,
+            }
+        }
+    };
+
+    // The row committed with the hold and the stop. Re-assert both on every
+    // reconcile: the guarded public writers refuse while fenced, but an
+    // out-of-band edit must not be able to drift the agreed lifecycle.
+    db::set_project_state(
+        &state.pool,
+        &app.id,
+        fence_db::HOLD_STATE,
+        &access.principal_id,
+    )
+    .await
+    .map_err(|_| ApiError::internal("state write failed"))?;
+    db::patch_app_desired(&state.pool, &app.id, DesiredState::Stopped)
+        .await
+        .map_err(|_| ApiError::internal("desired-state write failed"))?;
+    supervisor::mark_app_fenced(&state.procs, &app.id).await;
+    // The hold is what makes the edge serve the state page; rebuild now and
+    // never report a push-refused hold as applied.
+    crate::host::edge_table::push_routes(&state.pool, &state.config)
+        .await
+        .map_err(|_| ApiError::internal("edge push failed"))?;
+    crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
+
+    // One deploy at a time. A running deploy owns the app claim; do not wait
+    // on a build inside this call, and do not hold the claim across one.
+    let Some(_claim) = crate::host::deploy::claim_owned(&state.deploying, &app.id).await else {
+        let detail = "a deploy is in flight; the fence refuses it and a retry stops the fleet";
+        let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
+        return Ok(QuiesceOutcome::Pending(receipt(
+            &reload(state, &app.id, &row.fence_id).await?,
+            "blocked",
+            "unverified",
+            true,
+        )));
+    };
+
+    let observation = stop_project_fleets(state, app).await;
+    if observation.running {
+        let detail = "a fleet process is still running under the fence; retry after it exits";
+        let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
+        return Ok(QuiesceOutcome::Pending(receipt(
+            &reload(state, &app.id, &row.fence_id).await?,
+            "running",
+            "unverified",
+            true,
+        )));
+    }
+
+    // Best-effort truthful status for the UI; the reconcile tick would write
+    // the same word once it observes the stopped intent.
+    let _ = db::write_app_status(
+        &state.pool,
+        &app.id,
+        AppStatus::Stopped,
+        None,
+        None,
+        WriteGuard::Table,
+    )
+    .await;
+    match drain_certified(observation.app, state.config.fleet_drain_proof) {
+        Ok(()) => {
+            let detail = "trusted drain proof: exit 0 after required-mode drain, durability quiesce, bucket node-log seal and local shutdown";
+            fence_db::mark_quiesced(&state.pool, &app.id, &row.fence_id, detail)
+                .await
+                .map_err(|_| ApiError::internal("project fence write failed"))?;
+            Ok(QuiesceOutcome::Quiesced(receipt(
+                &reload(state, &app.id, &row.fence_id).await?,
+                "exited",
+                "certified",
+                false,
+            )))
+        }
+        Err(reason) => {
+            let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, &reason).await;
+            Ok(QuiesceOutcome::Incomplete(receipt(
+                &reload(state, &app.id, &row.fence_id).await?,
+                process_word(observation.app),
+                "unverified",
+                true,
+            )))
+        }
+    }
+}
+
+async fn reload(
+    state: &AppState,
+    app_id: &str,
+    fence_id: &str,
+) -> Result<fence_db::FenceRow, ApiError> {
+    match fence_db::get(&state.pool, app_id).await {
+        Ok(Some(row)) if row.fence_id == fence_id => {
+            if row.fence_state() == Some(fence_db::FenceState::Resumed) {
+                // A concurrent resume released the fence while this stop was
+                // still converging: do not answer with a stale quiescing
+                // receipt for a project that is already running again.
+                Err(ApiError::conflict_code(
+                    CODE_CONFLICT,
+                    "the fence was resumed while quiescing; start a new quiesce with a new idempotency key",
+                ))
+            } else {
+                Ok(row)
+            }
+        }
+        Ok(_) => Err(ApiError::internal("project fence vanished")),
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "fence read failed");
+            Err(ApiError::internal("project fence read failed"))
+        }
+    }
+}
+
+/// Whether one stop is a trustworthy quiesce receipt.
+///
+/// The only accepted signal is the opt-in trusted exit status from a runtime
+/// that supports `--require-drain-proof`: `waitpid` exits 0 only after the
+/// required-mode drain, durability quiesce, bucket node-log seal/no-record and
+/// local shutdown all completed. Exit 4 (or any other status), a signal, a
+/// SIGKILL, or an absent child is never a receipt — process absence does not
+/// prove local dirty data is portable, so it needs a previously certified
+/// quiesce for the same generation or an explicit reconcile-and-seal path,
+/// neither of which this slice invents.
+pub fn drain_certified(outcome: StopOutcome, trusted_required: bool) -> Result<(), String> {
+    match outcome {
+        StopOutcome::Absent => Err(
+            "no running child was found; process absence does not prove local dirty data is portable — a prior certified quiesce for the same generation or an explicit reconcile-and-seal is required"
+                .to_string(),
+        ),
+        StopOutcome::Killed => Err(
+            "the fleet was SIGKILLed after its stop budget; the runtime did not complete a trusted drain"
+                .to_string(),
+        ),
+        StopOutcome::Exited { code: None } => {
+            Err("the runtime was terminated by a signal; durability is unproven".to_string())
+        }
+        StopOutcome::Exited { code: Some(0) } if trusted_required => Ok(()),
+        StopOutcome::Exited { code: Some(0) } => Err(
+            "the runtime exited 0, but RUNNER_CELLO_DRAIN_PROOF (--require-drain-proof) is not enabled, so an exit code alone cannot certify a clean seal"
+                .to_string(),
+        ),
+        StopOutcome::Exited { code: Some(4) } => Err(
+            "the runtime reported an incomplete drain (exit 4); durability is unproven"
+                .to_string(),
+        ),
+        StopOutcome::Exited { code: Some(code) } => {
+            Err(format!("the runtime exited with code {code}; durability is unproven"))
+        }
+    }
+}
+
+fn process_word(outcome: StopOutcome) -> &'static str {
+    match outcome {
+        StopOutcome::Absent => "absent",
+        StopOutcome::Exited { .. } => "exited",
+        StopOutcome::Killed => "killed",
+    }
+}
+
+/// What one `stop_project_fleets` pass observed.
+struct StopObservation {
+    app: StopOutcome,
+    /// A live child (or a spawn claim that resolved to one) still serves the
+    /// slug after the stop and the in-flight wait.
+    running: bool,
+}
+
+/// Stop the production fleet and every preview fleet of one app, wait for
+/// spawn claims taken before the fence mark to finish, and verify no live
+/// child remains. Holds no mutex across the drain; the caller's app claim is
+/// what keeps a deploy out.
+async fn stop_project_fleets(state: &AppState, app: &crate::models::App) -> StopObservation {
+    let grace = supervisor::StopGrace::for_quiesce(state.config.stop_budget_ms);
+    let envs = db::list_environments(&state.pool, &app.id)
+        .await
+        .unwrap_or_default();
+    let env_keys: Vec<String> = envs
+        .iter()
+        .map(|env| supervisor::env_fleet_key(&app.slug, &env.label))
+        .collect();
+    let app_outcome = supervisor::stop_fleet(&state.procs, &app.slug, grace).await;
+    for key in &env_keys {
+        let _ = supervisor::stop_fleet(&state.procs, key, grace).await;
+    }
+    // A spawn claimed before the fence mark can have its child outside the
+    // map when the stop ran; wait for every such claim to adopt-and-die or be
+    // refused, exactly like delete does before freeing ports.
+    supervisor::wait_for_inflight_spawns(&app.slug).await;
+    for key in &env_keys {
+        supervisor::wait_for_inflight_spawns(key).await;
+    }
+    let live = supervisor::live_keys(&state.procs).await;
+    let running = live.iter().any(|key| {
+        key == &app.slug
+            || key
+                .split_once('.')
+                .is_some_and(|(owner, _)| owner == app.slug)
+    });
+    StopObservation {
+        app: app_outcome,
+        running,
+    }
+}
+
+/// `POST …/resume`: release the exact active fence and restore the snapshot.
+///
+/// A replay with the same fence id returns the stored receipt and writes
+/// nothing. Another fence id (an older run, or one for another project) is a
+/// conflict. The in-memory mark is cleared only after the row says `resumed`;
+/// a crash between the two leaves the row authoritative (fail-closed).
+pub async fn resume(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    fence_id: &str,
+) -> Result<ResumeReceipt, ApiError> {
+    let project = require_instance_state(state, access, "fence.resume", project).await?;
+    let fence_id = fence_id.trim();
+    if fence_id.is_empty() || fence_id.len() > 64 {
+        return Err(ApiError::bad("fenceId is required"));
+    }
+    let app = app_or_404(state, &project).await?;
+    let outcome = resume_inner(state, &app, fence_id).await;
+    let word = if outcome.is_ok() { "ok" } else { "failed" };
+    audit(state, access, "fence.resume", &app.id, word).await;
+    outcome
+}
+
+async fn resume_inner(
+    state: &AppState,
+    app: &crate::models::App,
+    fence_id: &str,
+) -> Result<ResumeReceipt, ApiError> {
+    let Some(row) = fence_db::get(&state.pool, &app.id)
+        .await
+        .map_err(|_| ApiError::internal("project fence read failed"))?
+    else {
+        return Err(ApiError::conflict_code(
+            CODE_NO_FENCE,
+            "this project has no migration fence",
+        ));
+    };
+    if row.fence_id != fence_id {
+        return Err(ApiError::conflict_code(
+            CODE_MISMATCH,
+            "fenceId does not match the active fence for this project",
+        ));
+    }
+    if row.fence_state() == Some(fence_db::FenceState::Resumed) {
+        return Ok(resume_receipt(&row, true));
+    }
+    // Enter `resuming`; a concurrent resume that already moved the row is
+    // reconciled by reading it back rather than by a second write.
+    let moved = fence_db::begin_resume(&state.pool, &app.id, fence_id)
+        .await
+        .map_err(|_| ApiError::internal("project fence write failed"))?;
+    let current = fence_db::get(&state.pool, &app.id)
+        .await
+        .map_err(|_| ApiError::internal("project fence read failed"))?
+        .ok_or_else(|| ApiError::internal("project fence vanished"))?;
+    if current.fence_state() == Some(fence_db::FenceState::Resumed) {
+        supervisor::clear_app_fenced(&state.procs, &app.id).await;
+        return Ok(resume_receipt(&current, true));
+    }
+    if !moved && current.fence_state() != Some(fence_db::FenceState::Resuming) {
+        return Err(ApiError::conflict_code(
+            CODE_MISMATCH,
+            "the fence moved while resuming; retry with its current fenceId",
+        ));
+    }
+    let restored = fence_db::finish_resume(
+        &state.pool,
+        &app.id,
+        fence_id,
+        &current.prior_state,
+        &current.prior_desired,
+    )
+    .await
+    .map_err(|_| ApiError::internal("project resume write failed"))?;
+    let row = if restored {
+        fence_db::get(&state.pool, &app.id)
+            .await
+            .map_err(|_| ApiError::internal("project fence read failed"))?
+            .ok_or_else(|| ApiError::internal("project fence vanished"))?
+    } else {
+        current
+    };
+    if row.fence_state() == Some(fence_db::FenceState::Resumed) {
+        // Restore the edge route and purge before releasing the in-memory
+        // mark: a request that raced the release must still see the fence.
+        crate::host::edge_table::push_routes(&state.pool, &state.config)
+            .await
+            .map_err(|_| ApiError::internal("edge push failed"))?;
+        crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await)
+            .await;
+        supervisor::clear_app_fenced(&state.procs, &app.id).await;
+        return Ok(resume_receipt(&row, false));
+    }
+    Err(ApiError::conflict_code(
+        CODE_MISMATCH,
+        "the fence moved while resuming; retry with its current fenceId",
+    ))
+}
+
+fn resume_receipt(row: &fence_db::FenceRow, replay: bool) -> ResumeReceipt {
+    ResumeReceipt {
+        project_id: row.app_id.clone(),
+        fence_id: row.fence_id.clone(),
+        state: row.state.clone(),
+        restored_state: row.prior_state.clone(),
+        restored_desired: row.prior_desired.clone(),
+        resumed_at: row.resumed_at.clone().unwrap_or_default(),
+        replay,
+    }
+}
+
+fn new_fence_id() -> String {
+    crate::models::new_id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_trusted_zero_exit_certifies() {
+        assert!(drain_certified(StopOutcome::Exited { code: Some(0) }, true).is_ok());
+        let disabled = drain_certified(StopOutcome::Exited { code: Some(0) }, false)
+            .expect_err("exit 0 without the flag is not a receipt");
+        assert!(disabled.contains("RUNNER_CELLO_DRAIN_PROOF"));
+        let incomplete = drain_certified(StopOutcome::Exited { code: Some(4) }, true)
+            .expect_err("exit 4 is not a receipt");
+        assert!(incomplete.contains("exit 4"));
+        assert!(drain_certified(StopOutcome::Exited { code: Some(1) }, true).is_err());
+        assert!(drain_certified(StopOutcome::Exited { code: None }, true).is_err());
+        assert!(drain_certified(StopOutcome::Killed, true).is_err());
+        let absent = drain_certified(StopOutcome::Absent, true).expect_err("absent is not proof");
+        assert!(absent.contains("prior certified quiesce"));
+    }
+
+    #[test]
+    fn process_words_are_distinct_and_truthful() {
+        assert_eq!(process_word(StopOutcome::Absent), "absent");
+        assert_eq!(
+            process_word(StopOutcome::Exited { code: Some(0) }),
+            "exited"
+        );
+        assert_eq!(process_word(StopOutcome::Killed), "killed");
+    }
+
+    #[tokio::test]
+    async fn admission_refuses_a_live_fence_and_releases_a_resumed_one() {
+        let guard = crate::testutil::TempDir::new("noite-fence-admission");
+        let url = format!("sqlite:{}/noite.sqlite?mode=rwc", guard.path().display());
+        let pool = crate::db::connect(&url).await.expect("connect");
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('a', 'a', 'a', 'a.localhost', 'git/a', 's3://noite/fleets/a', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed");
+        let _ = fence_db::begin(&pool, "a", "f1", "k1", "svc")
+            .await
+            .expect("begin");
+        let refused = require_writable(&pool, "a").await.expect_err("fenced");
+        assert_eq!(
+            format!("{refused}"),
+            "project is quiesced for migration (fence f1 is quiescing); resume it before writing"
+        );
+        assert!(fence_db::begin_resume(&pool, "a", "f1").await.unwrap());
+        assert!(
+            fence_db::finish_resume(&pool, "a", "f1", "active", "running")
+                .await
+                .unwrap()
+        );
+        assert!(require_writable(&pool, "a").await.is_ok());
+    }
+}

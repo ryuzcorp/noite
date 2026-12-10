@@ -83,6 +83,12 @@ pub struct ProcState {
     fleets: HashMap<String, FleetEntry>,
     teardown_envs: HashSet<String>,
     teardown_apps: HashSet<String>,
+    /// Projects under a live migration fence (stack spec §7). A quiesce
+    /// inserts its durable fence row first, then this mark, so a spawn that
+    /// already passed its database check is still refused atomically with
+    /// the claim below. Cleared only by a completed resume; a restart drops
+    /// the mark and the durable row's own checks take over.
+    fenced_apps: HashSet<String>,
     /// One mutation lock per preview environment. Lock order is slug lock
     /// first, environment lock second, everywhere: mutations hold the
     /// per-slug `wal` mutex across the liveness check and the backend (the
@@ -114,6 +120,16 @@ impl std::ops::DerefMut for ProcState {
 
 pub fn new_procs() -> ProcMap {
     Arc::new(Mutex::new(ProcState::default()))
+}
+
+/// Test-only: register a scripted child under a fleet key, so the stop and
+/// quiesce paths can be exercised without spawning a real Cello.
+#[cfg(test)]
+pub async fn test_insert_child(procs: &ProcMap, key: &str, child: Child) {
+    procs
+        .lock()
+        .await
+        .insert(key.to_string(), FleetEntry::test_entry(child));
 }
 
 /// Mark one environment's fleet unrestorable: teardown's first step, under the
@@ -170,6 +186,29 @@ pub async fn mark_app_teardown(procs: &ProcMap, app_id: &str) {
 /// these, same contract as [`env_teardown_began`].
 pub async fn app_teardown_began(procs: &ProcMap, app_id: &str) -> bool {
     procs.lock().await.teardown_apps.contains(app_id)
+}
+
+/// Mark one project fenced: a quiesce's in-memory half, written after the
+/// durable `project_fence` row. The decisive check runs inside
+/// [`ensure_spawned`]'s locked critical section, atomically with the spawn
+/// claim, so a start that passed its database check before the row landed
+/// cannot claim after this mark. `clear_app_fenced` is the only release and
+/// runs after the row itself says `resumed`.
+pub async fn mark_app_fenced(procs: &ProcMap, app_id: &str) {
+    procs.lock().await.fenced_apps.insert(app_id.to_string());
+}
+
+/// Release one project's in-memory fence mark: a completed resume's last
+/// step (the durable row was moved to `resumed` first, so a crash between the
+/// two leaves the row authoritative — fail-closed, never a silent unlock).
+pub async fn clear_app_fenced(procs: &ProcMap, app_id: &str) {
+    procs.lock().await.fenced_apps.remove(app_id);
+}
+
+/// Whether the project is fenced in this process. Fail-fast only; callers
+/// must also gate on the durable row (a restart starts with no marks).
+pub async fn app_fenced(procs: &ProcMap, app_id: &str) -> bool {
+    procs.lock().await.fenced_apps.contains(app_id)
 }
 
 /// Spawn claims in flight, by fleet key: claimed but not yet finished
@@ -925,6 +964,38 @@ impl StopGrace {
         term: Duration::from_secs(5),
         kill_first: false,
     };
+
+    /// A migration quiesce's stop: wait for Cello's *own* complete shutdown
+    /// budget (`RUNNER_STOP_BUDGET_MS - 3 s`, exported as
+    /// `CELLO_SHUTDOWN_TOTAL_MS`) plus a margin before the runner's SIGKILL
+    /// fallback. A shorter wait would SIGKILL a node that is still sealing,
+    /// and the quiesce must be able to tell a self-completed shutdown from a
+    /// chop. `NORMAL`'s 15 s is deliberately shorter than the default 22 s
+    /// Cello budget.
+    pub fn for_quiesce(stop_budget_ms: u64) -> Self {
+        let total = Duration::from_millis(stop_budget_ms.max(5_000));
+        Self {
+            kill: Duration::from_secs(5),
+            term: total + Duration::from_secs(5),
+            kill_first: false,
+        }
+    }
+}
+
+/// What one fleet stop observed about the process, for a caller that must
+/// report whether writes can still happen. A deliberate stop of a fleet with
+/// no process is [`Self::Absent`]; every other stop reports how the child
+/// ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// No process was supervised for the key (nothing to stop).
+    Absent,
+    /// The child exited on its own before the SIGKILL fallback. `code` is the
+    /// exit code, `None` when a signal ended it.
+    Exited { code: Option<i32> },
+    /// The graceful wait expired: the group was SIGKILLed (or SIGKILLed
+    /// first, on the delete path). Durability work may not have completed.
+    Killed,
 }
 
 /// Stop one tenant fleet. The docs are explicit: Cello shuts down gracefully
@@ -932,7 +1003,7 @@ impl StopGrace {
 /// the node log). SIGKILL only as a bounded fallback — delivered to the whole
 /// process group, so an orphaned worker can never keep the fleet's port into
 /// the next spawn.
-pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) {
+pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) -> StopOutcome {
     // A deliberate stop (or delete) starts the fleet with a clean chain if
     // it is started again: the entry — and with it the crash/OOM chain — goes
     // away, and the resting state is `Absent`.
@@ -968,9 +1039,10 @@ pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) {
         // (and, once its pid is recycled, its baseline) behind. The entry is
         // gone (or was stopped), so `cleanup_scaffolding` owns the key.
         cleanup_scaffolding(procs, slug, epoch, SideEffects::Stop).await;
-        return;
+        return StopOutcome::Absent;
     };
-    stop_child(procs, slug, child, grace, epoch).await;
+    let outcome = stop_child(procs, slug, child, grace, epoch).await;
+    outcome
 }
 
 /// Park `key`: under the map lock, move the fleet to `Asleep` and hand back
@@ -1014,11 +1086,12 @@ pub async fn stop_child(
     mut child: Child,
     grace: StopGrace,
     epoch: u64,
-) {
+) -> StopOutcome {
     // Read before the wait: `id()` goes `None` once the child is reaped, and
     // the fallback below needs the pid (the old code signaled `None` and
     // fell back to a `kill()` on an already-waited child — a no-op).
     let pid = child.id();
+    let mut outcome = StopOutcome::Exited { code: None };
     if grace.kill_first {
         // Delete path: no SIGTERM, no graceful wait. The purge wipes the
         // fleet's data right after the stop, so durability work is pure
@@ -1032,15 +1105,26 @@ pub async fn stop_child(
             }
         }
         let _ = tokio::time::timeout(grace.kill, child.wait()).await;
+        outcome = StopOutcome::Killed;
     } else if let Some(pid) = pid {
         sigterm(pid);
-        if tokio::time::timeout(grace.term, child.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(slug, "cello did not stop in time; killing");
-            sigkill_tree(pid);
-            let _ = tokio::time::timeout(grace.kill, child.wait()).await;
+        match tokio::time::timeout(grace.term, child.wait()).await {
+            Ok(Ok(status)) => {
+                // `None` when a signal ended it: not a self-completed exit.
+                outcome = StopOutcome::Exited {
+                    code: status.code(),
+                };
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(slug, error = %e, "waiting for cello failed");
+                outcome = StopOutcome::Exited { code: None };
+            }
+            Err(_) => {
+                tracing::warn!(slug, "cello did not stop in time; killing");
+                sigkill_tree(pid);
+                let _ = tokio::time::timeout(grace.kill, child.wait()).await;
+                outcome = StopOutcome::Killed;
+            }
         }
     }
     // Whatever survived — a worker that ignored SIGTERM — must not outlive
@@ -1053,6 +1137,7 @@ pub async fn stop_child(
     // baseline and proxy.
     cleanup_scaffolding(procs, slug, epoch, SideEffects::Stop).await;
     tracing::info!(slug, "stopped cello");
+    outcome
 }
 
 /// Why the key-scoped scaffolding is being released: a deliberate stop or
@@ -1367,6 +1452,14 @@ pub async fn ensure_fleet(
     logs: &LogState,
     app: &App,
 ) -> anyhow::Result<()> {
+    // A migration quiesce owns this project: no fleet may start while its
+    // durable fence row is live. Fail-fast only: the decisive check runs
+    // atomically with the claim in `ensure_spawned` below, against the
+    // in-memory mark a quiesce sets after the row commits.
+    if crate::db::fence::active(pool, &app.id).await?.is_some() || app_fenced(procs, &app.id).await
+    {
+        anyhow::bail!("project {} is quiescing; not starting its fleet", app.id);
+    }
     // A delete in flight owns this fleet: it marked the app before its first
     // stop, and a spawn after the mark would hand the allocator's next owner
     // of these ports a live squatter (or serve one tenant's traffic on a
@@ -1410,6 +1503,16 @@ pub async fn ensure_environment_fleet(
     logs: &LogState,
     env: &crate::models::Environment,
 ) -> anyhow::Result<()> {
+    // Same migration-fence rule as the app fleet: preview traffic is part of
+    // what a quiesce stops, and its fleet writes the preview's own data.
+    if crate::db::fence::active(pool, &env.app_id).await?.is_some()
+        || app_fenced(procs, &env.app_id).await
+    {
+        anyhow::bail!(
+            "project {} is quiescing; not starting its environment fleet",
+            env.app_id
+        );
+    }
     // Teardown in flight owns this fleet: it marked the environment (and an
     // app delete marks the app) before its first stop, and a spawn after the
     // mark would come back to life on ports the row delete is about to hand
@@ -1714,6 +1817,11 @@ async fn ensure_spawned(
                 "app {} is being deleted; not starting its fleet",
                 spec.app_id
             ))
+        } else if map.fenced_apps.contains(&spec.app_id) {
+            Some(format!(
+                "project {} is quiescing; not starting its fleet",
+                spec.app_id
+            ))
         } else {
             None
         };
@@ -1978,6 +2086,14 @@ async fn spawn_fleet_inner(
         "--advertise",
         advertise_addr.as_str(),
     ]);
+    // The opt-in trusted drain receipt (`RUNNER_CELLO_DRAIN_PROOF`): only a
+    // pinned runtime that supports the flag may receive it — an older node
+    // treats it as an unknown argument and refuses to boot. Exit 0 then means
+    // the required-mode drain, durability quiesce, bucket node-log seal and
+    // local shutdown all completed; exit 4 (or anything else) does not.
+    if cfg.fleet_drain_proof {
+        cmd.arg("--require-drain-proof");
+    }
     // Per-fleet containment (SPEC, Tenant isolation): while cgroups are
     // active the fleet gets its own group with the effective memory cap; the
     // kernel OOM-kills overgrowth inside that group (contained, and the
@@ -3463,6 +3579,68 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn sleep")
+    }
+
+    /// A quiesce must be able to tell a self-completed exit from a chop: the
+    /// stop now reports the observed fate instead of discarding it.
+    #[tokio::test]
+    async fn stop_outcome_reports_graceful_exit_versus_kill() {
+        let procs = new_procs();
+
+        let graceful = "quiesce-graceful";
+        {
+            let mut map = procs.lock().await;
+            map.insert(
+                graceful.into(),
+                FleetEntry::test_entry(
+                    Command::new("sh")
+                        .args(["-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"])
+                        .kill_on_drop(true)
+                        .spawn()
+                        .expect("spawn exit"),
+                ),
+            );
+        }
+        // Let the shell install its trap: a SIGTERM before it does is the
+        // default (signal) disposition, which is a different, unproven fate.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            stop_fleet(&procs, graceful, StopGrace::NORMAL).await,
+            StopOutcome::Exited { code: Some(0) }
+        );
+
+        let stubborn = "quiesce-stubborn";
+        {
+            let mut map = procs.lock().await;
+            map.insert(
+                stubborn.into(),
+                FleetEntry::test_entry(
+                    Command::new("sh")
+                        .args(["-c", "trap '' TERM; while :; do sleep 60; done"])
+                        .kill_on_drop(true)
+                        .spawn()
+                        .expect("spawn stubborn"),
+                ),
+            );
+        }
+        // Same trap-install race as above: a SIGTERM before `trap ''` runs
+        // is the default disposition, not the ignore this case tests.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let grace = StopGrace {
+            kill: Duration::from_millis(200),
+            term: Duration::from_millis(300),
+            kill_first: false,
+        };
+        assert_eq!(
+            stop_fleet(&procs, stubborn, grace).await,
+            StopOutcome::Killed
+        );
+
+        // A key with no process is reported as absent, never as a clean exit.
+        assert_eq!(
+            stop_fleet(&procs, "quiesce-absent", StopGrace::NORMAL).await,
+            StopOutcome::Absent
+        );
     }
 
     /// A fleet whose app row is gone (a delete raced by a reconcile respawn)

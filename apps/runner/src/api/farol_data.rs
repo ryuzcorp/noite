@@ -1066,6 +1066,7 @@ pub async fn d1_write_op(
         "data.d1.write",
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let database = segment(database, "database")?.to_string();
     let table = segment(&body.table, "table")?.to_string();
     let op = body.op.as_str().to_string();
@@ -1121,6 +1122,7 @@ pub async fn d1_delete_rows(
         "data.d1.delete_rows",
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let database = segment(database, "database")?.to_string();
     let table = segment(&body.table, "table")?.to_string();
     let task_state = state.clone();
@@ -1267,6 +1269,11 @@ async fn d1_raw_inner(
         gate.action,
     )
     .await?;
+    // A write-scope raw query is a source writer; the migration status reads
+    // that share this engine run on a read scope and stay available.
+    if gate.scope == Scope::ProjectDataWrite {
+        crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
+    }
     let database = segment(database, "database")?.to_string();
     let sql = sql.to_string();
     let limit = max_rows
@@ -1429,6 +1436,7 @@ pub async fn d1_batch(
         gate.action,
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let database = segment(database, "database")?.to_string();
     let task_state = state.clone();
     let task_app = resolved.app.clone();
@@ -1490,6 +1498,7 @@ pub async fn d1_exec(
         gate.action,
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let database = segment(database, "database")?.to_string();
     let sql = sql.to_string();
     let task_state = state.clone();
@@ -1555,6 +1564,7 @@ pub async fn d1_exec_dump_file(
         gate.action,
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let database = segment(database, "database")?.to_string();
     let dump = dump.to_path_buf();
     let task_state = state.clone();
@@ -2114,6 +2124,9 @@ async fn upload_inner(
     spool_timeout: Duration,
     guard: LaneGuard,
 ) -> Response {
+    if let Err(e) = crate::service::fence::require_writable(&state.pool, &app.id).await {
+        return e.into_response();
+    }
     let cap = state.config.farol_r2_upload_cap;
     let pool = state.pool.clone();
     let access = access.clone();
@@ -2235,6 +2248,7 @@ pub async fn r2_delete(
         "data.r2.delete",
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let bucket = segment(bucket, "bucket")?.to_string();
     let key = segment(key, "key")?.to_string();
     if !r2_host::r2_bucket_ok(&bucket) {
@@ -2292,6 +2306,7 @@ pub async fn r2_delete_many(
         "data.r2.delete",
     )
     .await?;
+    crate::service::fence::require_writable(&state.pool, &resolved.app.id).await?;
     let bucket = segment(bucket, "bucket")?.to_string();
     if !r2_host::r2_bucket_ok(&bucket) {
         return Err(ApiError::bad("invalid bucket"));

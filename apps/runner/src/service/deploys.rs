@@ -213,6 +213,7 @@ pub async fn prepare_rollback(
         return Err(ApiError::bad("sha must be 7-40 hex chars"));
     }
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let environment = match environment_id {
         Some(env_id) => Some(super::environments::env_or_404(state, &app.id, env_id).await?),
         None => None,
@@ -356,6 +357,7 @@ pub async fn prepare_branch_deploy(
     // carries the same push gate.
     super::environments::require_push(role)?;
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     // Native branch rules are deleted (SPEC-V2 §2: GitHub owns pull requests
     // and review policy). A branch deploy outside that flow needs an admin:
     // default-deny, never the old permissive default.

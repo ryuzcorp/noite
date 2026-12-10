@@ -375,6 +375,7 @@ pub(crate) async fn sync_with(
         return Err(ApiError::conflict("the app is being deleted"));
     }
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let source = stored_source(&app)?;
     if import::is_running(&app.id) {
         return Err(ApiError::conflict("an import is already running"));

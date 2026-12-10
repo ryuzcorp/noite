@@ -202,6 +202,9 @@ pub async fn app_r2_put(
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };
+    if let Err(e) = service::fence::require_writable(&state.pool, &app.id).await {
+        return e.into_response();
+    }
     if !storage::r2::r2_key_ok(&q.key) {
         return ApiError::bad("invalid key").into_response();
     }

@@ -427,6 +427,7 @@ async fn create_inner(
 pub async fn retry_import(state: &AppState, id: &str) -> Result<App, ApiError> {
     ensure_not_deleting(id)?;
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let Some(stored) = app.import_source.clone() else {
         return Err(ApiError::bad("this app was not created from an import"));
     };
@@ -474,9 +475,15 @@ pub async fn patch(state: &AppState, id: &str, desired: Option<&str>) -> Result<
         let Some(ds) = DesiredState::parse(desired) else {
             return Err(ApiError::bad("desiredState must be running|stopped"));
         };
-        db::patch_app_desired(&state.pool, id, ds)
+        let applied = db::patch_app_desired_guarded(&state.pool, id, ds)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
+        if !applied {
+            return Err(ApiError::conflict_code(
+                crate::service::fence::CODE_QUIESCED,
+                "project is quiesced for migration; resume it before starting it",
+            ));
+        }
         // A stop parks the route (and a start restores it): push now.
         if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
             tracing::warn!(app_id = %id, error = %format!("{e:#}"), "edge push after desired-state patch");
@@ -523,6 +530,10 @@ async fn rename_inner(
     name: Option<&str>,
     slug: Option<&str>,
 ) -> Result<App, ApiError> {
+    // A migration fence owns the source layout: renaming moves git/,
+    // fleets/ and envs/ prefixes, which a mover's copy may be reading.
+    let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     // R-03: two apps renaming onto one slug must not both move prefixes. The
     // slug's `push_guard` is what serializes them now (`rename_app` takes both
     // slugs' guards and re-checks the target under them), so no process-wide
@@ -737,6 +748,9 @@ pub async fn delete(state: &AppState, id: &str) -> Result<Deletion, ApiError> {
     let app = app_or_404(state, id)
         .await
         .map_err(|e| delete_read_error(id, e))?;
+    // A delete purges the very prefixes a mover copies: a fenced project
+    // must be resumed (or the fence abandoned) before it can be destroyed.
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     if !DELETIONS.begin(&app.id) {
         return Ok(Deletion::InProgress);
     }
