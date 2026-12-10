@@ -23,6 +23,19 @@ Every project has a state — `active`, `sleeping`, `held`, `suspended` or
 Only a state change rebuilds the edge table, so enforcement lags one push,
 never one reconcile tick.
 
+Creating a project with an initial `held`, `suspended` or `expired` state
+also persists `desired_state=stopped` in the same transaction as the app
+row; `active` and `sleeping` persist `running`. A later state write
+(`PUT /v2/projects/{id}/state`) with `active` changes only the edge state and
+does not start an explicitly stopped project. Restore `desiredState: running`
+through `PATCH /v2/projects/{id}/settings` when it should run again.
+
+A project created before this behavior — including an old pending create
+replayed after an upgrade — may truthfully report `active`/`running` even
+when its create body asked for `held`. Read the response and the current
+state; do not treat the requested state as an atomic held proof or adopt
+such a project into a migration embargo claim.
+
 Non-active states are served as instance-branded pages under the reserved
 prefix (`NOITE_STATE_PATH_PREFIX`, default `/.noite`): the edge answers
 there before the fleet, wake/gate hops and limits, and an app can never
