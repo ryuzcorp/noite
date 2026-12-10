@@ -1172,10 +1172,15 @@ mod tests {
             gate,
         );
         tokio::pin!(pass);
-        tokio::select! {
-            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-            result = &mut pass => panic!("a pass without a heavy permit finished: {result:?}"),
-        }
+        // `timeout` (not a raw sleep) is the repo's allowed wall-clock bound:
+        // if the pass completed without a permit it would return inside the
+        // window, so this assertion is what proves the gate blocked it.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut pass)
+                .await
+                .is_err(),
+            "a pass without a heavy permit must not claim work"
+        );
         let status: String = sqlx::query_scalar("SELECT status FROM project_build WHERE id = ?")
             .bind(&id)
             .fetch_one(&h.state.pool)
