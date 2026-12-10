@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::db;
 use crate::host::accesslog;
 use crate::host::cgroups;
+use crate::host::preview_auth;
 use crate::host::supervisor::{self, ProcMap};
 use crate::models::{App, AppStatus, Environment};
 
@@ -63,6 +64,35 @@ pub async fn tick(
         envs: slug_env,
         shas: fleet_sha,
     };
+    // Canonical flat preview host -> its own environment, for every fleet
+    // that produces telemetry. Ownership is decided over the *whole* routed
+    // inventory (parked rows included): a hostname another row renders is
+    // ambiguous and dropped, so one project never counts another's (or a
+    // rival preview's) traffic. Only telemetry fleets enter the map after
+    // that, so a parked owner's fallback traffic still touches no idle clock
+    // — the same set the legacy environment hosts resolve through.
+    let flat_rows: Vec<preview_auth::FlatHostEnv<'_>> = envs
+        .iter()
+        .map(|env| preview_auth::FlatHostEnv {
+            slug: &env.app_slug,
+            app_id: &env.app_id,
+            environment_id: &env.id,
+            git_ref: &env.git_ref,
+        })
+        .collect();
+    let telemetry_envs: HashSet<&str> = envs
+        .iter()
+        .filter(|env| {
+            keys.envs
+                .contains_key(&supervisor::env_fleet_key(&env.app_slug, &env.label))
+        })
+        .map(|env| env.id.as_str())
+        .collect();
+    let flat_hosts: HashMap<String, (String, String)> =
+        preview_auth::unique_flat_hosts(&flat_rows, &cfg.tenant_bases())
+            .into_iter()
+            .filter(|(_, (_, env_id))| telemetry_envs.contains(env_id.as_str()))
+            .collect();
     // T1.3: aggregation only covers fleets with a live process. A stopped
     // app's sealed Parquet needs no re-scan every 10 s; its status mirrors
     // the supervisor (ensure_fleet marks Running, stop marks Stopped), and a
@@ -78,7 +108,16 @@ pub async fn tick(
     // The tail runs before the ingest so a line already on disk joins its
     // span in the same tick; a line that lands later backfills the stored
     // occurrence when the next tail sees it (host/errors.rs `RequestIndex`).
-    accesslog_step(pool, cfg, &keys.ids, &keys.envs, &domain_id, state).await;
+    accesslog_step(
+        pool,
+        cfg,
+        &keys.ids,
+        &keys.envs,
+        &domain_id,
+        &flat_hosts,
+        state,
+    )
+    .await;
     let (mut touched, new_logs) = ingest_step(pool, cfg, state, &keys, &live_slugs).await;
     compact_step(pool, cfg, state, &keys.ids).await;
     persist_step(pool, &mut touched, new_logs, log_tx).await?;
@@ -342,16 +381,26 @@ async fn ingest_step(
 /// error ingest joins on. Runs before the ingest so a line already on disk
 /// joins its span in the same tick; a line that lands later backfills the
 /// stored occurrence when the tail sees it. Never fails the tick:
+#[allow(clippy::too_many_arguments)]
 async fn accesslog_step(
     pool: &SqlitePool,
     cfg: &Config,
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
     state: &mut MetricsState,
 ) {
-    if let Err(e) =
-        accesslog::tick(pool, cfg, slug_id, slug_env, domain_id, &mut state.requests).await
+    if let Err(e) = accesslog::tick(
+        pool,
+        cfg,
+        slug_id,
+        slug_env,
+        domain_id,
+        flat_hosts,
+        &mut state.requests,
+    )
+    .await
     {
         tracing::warn!(error = %e, "access_log");
     }

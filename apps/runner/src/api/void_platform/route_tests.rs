@@ -845,6 +845,306 @@ async fn requests_and_logs_validation() {
     assert_eq!(body["data"], serde_json::json!([]));
 }
 
+/// The requests feed attributes a flat preview host to the environment whose
+/// canonical hostname it is, and only to that app: an unknown hash or a
+/// sibling project's flat host never appears in this project's records.
+#[tokio::test]
+async fn requests_feed_attributes_own_flat_preview_host() {
+    let (mut state, _, _) = two_apps().await;
+    let bases = state.config.tenant_bases();
+    let base = bases.first().cloned().expect("tenant base");
+    seed_env(&state, "env-own", "feat", "refs/heads/feat").await;
+    sqlx::query(
+        "INSERT INTO environment \
+         (id, app_id, label, kind, git_ref, fleet_bucket, created_at, updated_at) \
+         VALUES ('env-sibling', 'app_2', 'feat', 'branch', 'refs/heads/feat', 'b', ?, ?)",
+    )
+    .bind(now_iso())
+    .bind(now_iso())
+    .execute(&state.pool)
+    .await
+    .expect("sibling env row");
+    let own = crate::host::preview_auth::flat_preview_hostname(
+        "void-test",
+        "app_1",
+        "refs/heads/feat",
+        &base,
+    );
+    let sibling = crate::host::preview_auth::flat_preview_hostname(
+        "void-other",
+        "app_2",
+        "refs/heads/feat",
+        &base,
+    );
+    let unknown = crate::host::preview_auth::flat_preview_hostname(
+        "void-test",
+        "app_1",
+        "refs/heads/nope",
+        &base,
+    );
+    let log = std::env::temp_dir().join(format!(
+        "void-requests-flat-{}.log",
+        crate::models::new_id()
+    ));
+    let now = chrono::Utc::now().timestamp() as f64;
+    let line = |host: &str| {
+        serde_json::json!({
+            "ts": now,
+            "status": 200,
+            "duration": 0.012,
+            "size": 512,
+            "request": {"host": host, "method": "GET", "uri": "/x"},
+        })
+        .to_string()
+            + "\n"
+    };
+    std::fs::write(&log, [line(&own), line(&sibling), line(&unknown)].concat())
+        .expect("access log");
+    let mut cfg = (*state.config).clone();
+    cfg.caddy_access_log = log.display().to_string();
+    state.config = std::sync::Arc::new(cfg);
+
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_1/requests".to_string(), Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(data.len(), 1, "only this project's own flat host: {body}");
+    assert_eq!(data[0]["status"], "200");
+
+    // The sibling project's feed sees its own flat host, never ours.
+    let (_, other_bearer) = mint(
+        &state,
+        "p2",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_2".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_2/requests".to_string(), Some(&other_bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(data.len(), 1, "the sibling's own host: {body}");
+    let _ = std::fs::remove_file(&log);
+}
+
+/// Two environment rows of one project for the same ref (a teardown
+/// duplicate; the edge routes the name to one winner) render one flat
+/// hostname, so no feed may select those log lines. A sibling project's feed
+/// never sees them, and each project still sees its own unambiguous host
+/// (including a port in the logged host). Ownership is decided over the whole
+/// routed inventory, parked rows included.
+#[tokio::test]
+async fn requests_feed_drops_a_flat_host_two_environment_rows_render() {
+    let (mut state, _, _) = two_apps().await;
+    insert_app(&state, "app_dup", "dup-a").await;
+    insert_app(&state, "app_sibling", "dup-b").await;
+    for (id, app, label, git_ref) in [
+        ("env-dup-live", "app_dup", "feat-1", "refs/heads/feat"),
+        ("env-dup-parked", "app_dup", "feat-2", "refs/heads/feat"),
+        ("env-dup-solo", "app_dup", "solo", "refs/heads/solo"),
+        ("env-sibling", "app_sibling", "feat", "refs/heads/feat"),
+    ] {
+        sqlx::query(
+            "INSERT INTO environment \
+             (id, app_id, label, kind, git_ref, fleet_bucket, created_at, updated_at) \
+             VALUES (?, ?, ?, 'branch', ?, 'b', ?, ?)",
+        )
+        .bind(id)
+        .bind(app)
+        .bind(label)
+        .bind(git_ref)
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("env row");
+    }
+    let base = state
+        .config
+        .tenant_bases()
+        .first()
+        .cloned()
+        .expect("tenant base");
+    let ambiguous = crate::host::preview_auth::flat_preview_hostname(
+        "dup-a",
+        "app_dup",
+        "refs/heads/feat",
+        &base,
+    );
+    let solo = crate::host::preview_auth::flat_preview_hostname(
+        "dup-a",
+        "app_dup",
+        "refs/heads/solo",
+        &base,
+    );
+    let sibling = crate::host::preview_auth::flat_preview_hostname(
+        "dup-b",
+        "app_sibling",
+        "refs/heads/feat",
+        &base,
+    );
+    assert_ne!(solo, ambiguous);
+    assert_ne!(sibling, ambiguous);
+    let log = std::env::temp_dir().join(format!(
+        "void-requests-duplicate-flat-{}.log",
+        crate::models::new_id()
+    ));
+    let now = chrono::Utc::now().timestamp() as f64;
+    let line = |host: &str| {
+        serde_json::json!({
+            "ts": now,
+            "status": 200,
+            "duration": 0.012,
+            "size": 512,
+            "request": {"host": host, "method": "GET", "uri": "/x"},
+        })
+        .to_string()
+            + "\n"
+    };
+    std::fs::write(
+        &log,
+        [
+            line(&format!("{ambiguous}:9443")),
+            line(&format!("{solo}:9443")),
+            line(&format!("{sibling}:9443")),
+        ]
+        .concat(),
+    )
+    .expect("access log");
+    let mut cfg = (*state.config).clone();
+    cfg.caddy_access_log = log.display().to_string();
+    state.config = std::sync::Arc::new(cfg);
+
+    let (_, dup) = mint(
+        &state,
+        "p-dup",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_dup".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_dup/requests".to_string(), Some(&dup)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(
+        data.len(),
+        1,
+        "the duplicated host is ambiguous; only the solo host counts: {body}"
+    );
+    let (_, sibling_bearer) = mint(
+        &state,
+        "p-sibling",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_sibling".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_sibling/requests".to_string(),
+            Some(&sibling_bearer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"].as_array().map(Vec::len),
+        Some(1),
+        "the sibling sees its own host only, never the duplicated one: {body}"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
+/// A tenant slug that spells a preview's flat label owns the host on the
+/// edge, so the preview's feed must not claim the requests; the tenant's own
+/// feed does.
+#[tokio::test]
+async fn requests_feed_excludes_a_flat_host_a_tenant_owns() {
+    let (mut state, _, _) = two_apps().await;
+    let base = state
+        .config
+        .tenant_bases()
+        .first()
+        .cloned()
+        .expect("tenant base");
+    seed_env(&state, "env-own", "feat", "refs/heads/feat").await;
+    let flat = crate::host::preview_auth::flat_preview_hostname(
+        "void-test",
+        "app_1",
+        "refs/heads/feat",
+        &base,
+    );
+    let label = flat
+        .strip_suffix(&format!(".{base}"))
+        .expect("flat host under the base")
+        .to_string();
+    // A second tenant whose slug is the flat label: the edge serves it there.
+    insert_app(&state, "app_hijack", &label).await;
+    let log = std::env::temp_dir().join(format!(
+        "void-requests-shadowed-{}.log",
+        crate::models::new_id()
+    ));
+    let line = serde_json::json!({
+        "ts": chrono::Utc::now().timestamp() as f64,
+        "status": 200,
+        "duration": 0.012,
+        "size": 512,
+        "request": {"host": flat, "method": "GET", "uri": "/x"},
+    })
+    .to_string()
+        + "\n";
+    std::fs::write(&log, line).expect("access log");
+    let mut cfg = (*state.config).clone();
+    cfg.caddy_access_log = log.display().to_string();
+    state.config = std::sync::Arc::new(cfg);
+
+    let (_, bearer) = mint(
+        &state,
+        "p1",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_1".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get("/projects/app_1/requests".to_string(), Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"],
+        serde_json::json!([]),
+        "the preview never claims a tenant-owned host: {body}"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
 async fn seed_target(
     state: &AppState,
     target_id: &str,

@@ -8,17 +8,24 @@
 //!
 //! The source is the runner's own Caddy access log — the same file the
 //! metrics ingest tails — read per request and attributed by Host to this
-//! app's tenant and environment hosts. Edge-generated responses count:
+//! app's tenant, legacy environment, and canonical flat preview hosts.
+//! Edge-generated responses count:
 //! unlike the metrics counters (which only fold lines the fleet's
 //! `reverse_proxy` answered), this feed includes gate refusals, edge 429s
 //! and error pages, which is exactly the CLI's contract (edge-generated 5xx
-//! included). Custom domains are not attributed yet: traffic on a verified
-//! custom hostname reads as no requests rather than another app's.
+//! included). A flat host is attributed only when it is exactly the hostname
+//! computed from this app's own environment rows and no tenant slug or
+//! verified custom domain owns it (the edge serves that owner there), so a
+//! sibling project's host never leaks in. Custom domains are not attributed
+//! yet: traffic on a verified custom hostname reads as no requests rather
+//! than another app's.
 //!
 //! Bounded: the read takes the file's last megabyte, skips unparseable
 //! lines, caps scanned lines, and clamps `limit` into `1..=1000`. A missing
 //! or unreadable access log reads as no requests, never a 500 — the edge
 //! may legitimately have no log in some installs.
+
+use std::collections::HashSet;
 
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -31,7 +38,9 @@ use serde_json::json;
 
 use crate::{
     authority::{Access, Scope},
-    host::edge::{parse_edge_slug, parse_env_host},
+    db,
+    host::edge::{normalize_edge_host, parse_edge_slug, parse_env_host},
+    host::preview_auth::{flat_host_shadowed, unique_flat_hosts, FlatHostEnv},
     AppState,
 };
 
@@ -100,6 +109,7 @@ fn parse_request_line(
     line: &str,
     app_slug: &str,
     tenant_bases: &[String],
+    flat_hosts: &HashSet<String>,
     cutoff_ms: i64,
     filter: &StatusFilter,
 ) -> Option<serde_json::Value> {
@@ -108,19 +118,26 @@ fn parse_request_line(
         .pointer("/request/host")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if host.is_empty() {
-        return None;
-    }
-    // This app's tenant host, or one of its environment hosts
-    // (`<label>.<slug>.<base>`); anything else belongs to another app
-    // and is skipped.
-    let ours = match parse_edge_slug(host, tenant_bases) {
-        Some(slug) => slug == app_slug,
-        None => match parse_env_host(host, tenant_bases) {
-            Some((slug, _)) => slug == app_slug,
-            None => false,
-        },
-    };
+    // One normalization for every shape, as the Go edge applies before it
+    // matches a Host: a dotted tenant host must not miss its route and be
+    // read as another app's (or a flat preview's) line, while a malformed
+    // authority (leading dot, repeated terminal dots, extra colon,
+    // whitespace) names no served route and is skipped.
+    let host = normalize_edge_host(host)?;
+    let host = host.as_str();
+    // This app's tenant host, one of its legacy environment hosts
+    // (`<label>.<slug>.<base>`), or one of the canonical flat preview hosts
+    // computed from its own environment rows; anything else belongs to
+    // another app and is skipped. A flat host is a single label, so the slug
+    // parser already claims its shape: the exact set decides, never a prefix.
+    let ours = flat_hosts.contains(host)
+        || match parse_edge_slug(host, tenant_bases) {
+            Some(slug) => slug == app_slug,
+            None => match parse_env_host(host, tenant_bases) {
+                Some((slug, _)) => slug == app_slug,
+                None => false,
+            },
+        };
     if !ours {
         return None;
     }
@@ -181,6 +198,49 @@ fn parse_request_line(
     }))
 }
 
+/// The selected app's own canonical flat preview hosts, normalized. Ownership
+/// comes from the whole routed inventory (every environment row, parked ones
+/// included): a hostname another row renders — a same-ref duplicate, or two
+/// projects whose slug prefix and 32-bit hash coincide — is ambiguous and
+/// excluded, so neither project can select the same log lines. A host a
+/// tenant slug or verified custom domain owns is excluded the same way the
+/// edge gives it precedence (`flat_host_shadowed`); a generated flat host can
+/// never spell a platform host because it always carries the `-p-<hash8>`
+/// seam. One environment-route read plus one shadow check per owned host per
+/// read; the log lines are filtered against this set in a single pass.
+async fn owned_flat_hosts(state: &AppState, app_id: &str, bases: &[String]) -> HashSet<String> {
+    let Ok(envs) = db::list_environment_routes(&state.pool).await else {
+        return HashSet::new();
+    };
+    let rows: Vec<FlatHostEnv<'_>> = envs
+        .iter()
+        .map(|env| FlatHostEnv {
+            slug: &env.app_slug,
+            app_id: &env.app_id,
+            environment_id: &env.id,
+            git_ref: &env.git_ref,
+        })
+        .collect();
+    let mut owned = HashSet::new();
+    for (host, (owner, _environment)) in unique_flat_hosts(&rows, bases) {
+        if owner != app_id {
+            continue;
+        }
+        // A read failure fails closed: an unattributed flat host reads as no
+        // requests, never as another owner's traffic.
+        if flat_host_shadowed(&state.pool, bases, &host)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        // `unique_flat_hosts` renders the canonical lowercase hostname, so
+        // it is already the key `parse_request_line` normalizes to.
+        owned.insert(host);
+    }
+    owned
+}
+
 pub async fn requests_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -191,6 +251,8 @@ pub async fn requests_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
+    let tenant_bases = state.config.tenant_bases();
+    let flat_hosts = owned_flat_hosts(&state, &app.id, &tenant_bases).await;
     let Some(range_ms) = parse_range_ms(query.since.as_deref().unwrap_or("1h")) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -243,7 +305,6 @@ pub async fn requests_handler(
         return (StatusCode::OK, Json(json!({"data": []}))).into_response();
     }
     let text = String::from_utf8_lossy(&bytes);
-    let tenant_bases = state.config.tenant_bases();
     let mut entries = Vec::new();
     // Chronological file, oldest first: skip a leading partial line (the
     // tail cut lands mid-line), then filter in one pass.
@@ -252,8 +313,14 @@ pub async fn requests_handler(
         lines.next();
     }
     for line in lines.take(MAX_SCANNED_LINES) {
-        if let Some(entry) = parse_request_line(line, &app.slug, &tenant_bases, cutoff_ms, &filter)
-        {
+        if let Some(entry) = parse_request_line(
+            line,
+            &app.slug,
+            &tenant_bases,
+            &flat_hosts,
+            cutoff_ms,
+            &filter,
+        ) {
             entries.push(entry);
         }
     }
@@ -307,6 +374,7 @@ mod tests {
             &line("my-app.localhost", 502, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &StatusFilter {
                 class: Some('5'),
@@ -317,11 +385,51 @@ mod tests {
         assert_eq!(entry["method"], "GET");
         assert_eq!(entry["status"], "502");
         assert_eq!(entry["type"], "request");
+        // The edge normalizes a trailing dot before matching, so the same
+        // dotted tenant host belongs to this app (and a port changes nothing).
+        for host in ["my-app.localhost.", "my-app.localhost.:9443"] {
+            assert!(
+                parse_request_line(
+                    &line(host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &HashSet::new(),
+                    0,
+                    &no_filter(),
+                )
+                .is_some(),
+                "the dotted tenant host attributes: {host}"
+            );
+        }
+        // Malformed authorities name no served route: a leading dot,
+        // repeated terminal dots, an extra colon or whitespace never gets
+        // trimmed into this app's tenant host.
+        for host in [
+            ".my-app.localhost",
+            "my-app.localhost..",
+            "my-app.localhost:80:90",
+            " my-app.localhost",
+            "my-app.localhost ",
+        ] {
+            assert!(
+                parse_request_line(
+                    &line(host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &HashSet::new(),
+                    0,
+                    &no_filter(),
+                )
+                .is_none(),
+                "malformed authority never attributes: {host:?}"
+            );
+        }
         // Another app's host never attributes.
         assert!(parse_request_line(
             &line("other.localhost", 502, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &no_filter(),
         )
@@ -331,6 +439,7 @@ mod tests {
             &line("my-app.localhost", 200, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &StatusFilter {
                 class: Some('5'),
@@ -347,9 +456,99 @@ mod tests {
             &line("preview.my-app.localhost", 200, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &no_filter(),
         )
         .is_some());
+    }
+
+    #[test]
+    fn flat_host_attributes_only_when_it_is_this_apps_own() {
+        let bases = vec!["localhost".to_string()];
+        let base = bases.first().expect("base");
+        let own = crate::host::preview_auth::flat_preview_hostname(
+            "my-app",
+            "app-1",
+            "refs/heads/feat-x",
+            base,
+        );
+        let sibling = crate::host::preview_auth::flat_preview_hostname(
+            "other",
+            "app-2",
+            "refs/heads/feat-x",
+            base,
+        );
+        let unknown = crate::host::preview_auth::flat_preview_hostname(
+            "my-app",
+            "app-1",
+            "refs/heads/nope",
+            base,
+        );
+        let own_set = HashSet::from([own.clone()]);
+        // The exact canonical host is this app's, with or without a port.
+        for host in [own.clone(), format!("{own}:9443")] {
+            assert!(
+                parse_request_line(
+                    &line(&host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &own_set,
+                    0,
+                    &no_filter(),
+                )
+                .is_some(),
+                "own flat host attributes: {host}"
+            );
+        }
+        for host in [&sibling, &unknown] {
+            assert!(
+                parse_request_line(
+                    &line(host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &own_set,
+                    0,
+                    &no_filter(),
+                )
+                .is_none(),
+                "a sibling or unknown flat host never attributes: {host}"
+            );
+        }
+        // A sibling project's read never sees this app's host either.
+        let sibling_set = HashSet::from([sibling.clone()]);
+        assert!(parse_request_line(
+            &line(&own, 200, 1_800_000_000.0),
+            "other",
+            &bases,
+            &sibling_set,
+            0,
+            &no_filter(),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_shadowed_flat_host_is_not_this_apps() {
+        // The set `owned_flat_hosts` builds leaves out a host a tenant slug
+        // or verified custom domain owns; the parser must then skip it even
+        // though it is the canonical hostname for our own environment row.
+        let bases = vec!["localhost".to_string()];
+        let base = bases.first().expect("base");
+        let shadowed = crate::host::preview_auth::flat_preview_hostname(
+            "my-app",
+            "app-1",
+            "refs/heads/feat-x",
+            base,
+        );
+        assert!(parse_request_line(
+            &line(&shadowed, 200, 1_800_000_000.0),
+            "my-app",
+            &bases,
+            &HashSet::new(),
+            0,
+            &no_filter(),
+        )
+        .is_none());
     }
 }

@@ -713,6 +713,7 @@ async fn a_late_access_line_backfills_the_stored_occurrence() {
         &slug_id(),
         &slug_env(),
         &HashMap::new(),
+        &HashMap::new(),
         &mut state.requests,
     )
     .await
@@ -795,6 +796,7 @@ async fn the_backfill_never_touches_sdk_or_foreign_occurrences() {
         &slug_id(),
         &slug_env(),
         &HashMap::new(),
+        &HashMap::new(),
         &mut state.requests,
     )
     .await
@@ -847,6 +849,7 @@ async fn a_tailed_line_joins_at_ingest() {
         &cfg,
         &slug_id(),
         &slug_env(),
+        &HashMap::new(),
         &HashMap::new(),
         &mut state.requests,
     )

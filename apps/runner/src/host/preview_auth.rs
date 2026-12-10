@@ -39,6 +39,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 use crate::api::farol_auth::{self, AuthLimits};
 use crate::authority::{self, Access, Scope};
@@ -114,6 +115,69 @@ pub fn flat_preview_hostname(slug: &str, project_id: &str, source_ref: &str, bas
         preview_hash8(project_id, source_ref)
     )
     .to_lowercase()
+}
+
+/// One environment's identity as flat-host ownership needs it. Both the
+/// telemetry tick (full `Environment` rows) and the requests feed
+/// (`EnvironmentRoute` rows) project into this shape, so both build the
+/// ownership map from the same fields.
+#[derive(Clone, Copy)]
+pub struct FlatHostEnv<'a> {
+    pub slug: &'a str,
+    pub app_id: &'a str,
+    pub environment_id: &'a str,
+    pub git_ref: &'a str,
+}
+
+/// Canonical flat hosts rendered by exactly one environment across the whole
+/// routed inventory, mapped to that `(app id, environment id)`. `envs` must
+/// be every environment row the edge may publish (parked ones included), not
+/// just live fleets: a parked rival can still render a hostname.
+///
+/// A hostname two rows render is ambiguous — a same-ref teardown duplicate,
+/// or two projects that render the same label. The edge table publishes one
+/// arbitrary winner, so neither project may claim the name's traffic: that
+/// would disclose the other's request metadata to both feeds. Ambiguous
+/// hostnames are omitted (their traffic stays unattributed, fail closed)
+/// rather than attributed to a guessed owner.
+///
+/// Built once per tick / once per requests read (never per log line).
+/// Tenant, legacy environment and verified custom precedence stays with the
+/// caller's lookups; a generated flat hostname can never spell a platform
+/// host (`api`/`git`) because it always carries the `-p-<hash8>` seam.
+pub fn unique_flat_hosts(
+    envs: &[FlatHostEnv<'_>],
+    bases: &[String],
+) -> HashMap<String, (String, String)> {
+    unique_flat_owners(envs.iter().flat_map(|env| {
+        bases.iter().map(move |base| {
+            (
+                flat_preview_hostname(env.slug, env.app_id, env.git_ref, base),
+                env.app_id.to_string(),
+                env.environment_id.to_string(),
+            )
+        })
+    }))
+}
+
+/// The ownership collapse behind [`unique_flat_hosts`], over already-rendered
+/// `(host, app id, environment id)` rows: exactly one row owns a host, two or
+/// more make it ambiguous. Split out so tests can inject duplicate rendered
+/// keys directly instead of constructing two inputs that really collide.
+fn unique_flat_owners(
+    rows: impl Iterator<Item = (String, String, String)>,
+) -> HashMap<String, (String, String)> {
+    let mut owners: HashMap<String, Option<(String, String)>> = HashMap::new();
+    for (host, app_id, environment_id) in rows {
+        owners
+            .entry(host)
+            .and_modify(|owner| *owner = None)
+            .or_insert_with(|| Some((app_id, environment_id)));
+    }
+    owners
+        .into_iter()
+        .filter_map(|(host, owner)| owner.map(|owner| (host, owner)))
+        .collect()
 }
 
 /// Exact-hostname lookup of a preview environment by its flat host: `host`
@@ -237,10 +301,13 @@ pub async fn resolve_environment_route(
     None
 }
 
-/// Normalize a preview host the way the edge does: strip any port, trim
-/// dots, lowercase. The gate and the exchange compare normalized hosts, so
-/// a code minted for `host` never validates on `other-host` (or on `host`
-/// with a smuggled port/path).
+/// Normalize a request host the way the edge does before matching: strip any
+/// port, trim dots, lowercase. Attribution uses the same normalized hostname
+/// for tenant, legacy environment, verified custom and flat resolution — a
+/// dotted tenant or custom host must not miss its higher-precedence route and
+/// be credited to a preview. The gate and the exchange compare normalized
+/// hosts too, so a code minted for `host` never validates on `other-host`
+/// (or on `host` with a smuggled port/path).
 pub(crate) fn normalize_preview_host(host: &str) -> String {
     host.split_once(':')
         .map(|(h, _)| h)
@@ -932,6 +999,87 @@ mod tests {
         assert_ne!(
             host,
             flat_preview_hostname("my-app", "app-1", "refs/heads/main", "example.com")
+        );
+    }
+
+    /// A flat hostname two environment rows render is ambiguous: the edge
+    /// publishes one winner, so neither project may claim the name's traffic.
+    /// Two rows for one project and ref (a teardown duplicate) render one
+    /// hostname naturally; the map omits it while a lone row keeps its host.
+    #[test]
+    fn duplicate_flat_hosts_are_ambiguous_and_owned_by_nobody() {
+        let bases = vec!["localhost".to_string()];
+        let live = FlatHostEnv {
+            slug: "blog",
+            app_id: "app-blog",
+            environment_id: "env-live",
+            git_ref: "refs/heads/feature",
+        };
+        let parked = FlatHostEnv {
+            environment_id: "env-parked",
+            ..live
+        };
+        let host = flat_preview_hostname(live.slug, live.app_id, live.git_ref, "localhost");
+        assert_eq!(
+            host,
+            flat_preview_hostname(parked.slug, parked.app_id, parked.git_ref, "localhost"),
+            "the duplicate rows render one hostname"
+        );
+        assert!(
+            unique_flat_hosts(&[live, parked], &bases).is_empty(),
+            "an ambiguous hostname has no owner, so no feed selects it"
+        );
+
+        let solo = FlatHostEnv {
+            slug: "solo",
+            app_id: "app-solo",
+            environment_id: "env-solo",
+            git_ref: "refs/heads/main",
+        };
+        let owners = unique_flat_hosts(&[solo], &bases);
+        assert_eq!(
+            owners.get(&flat_preview_hostname(
+                "solo",
+                "app-solo",
+                "refs/heads/main",
+                "localhost"
+            )),
+            Some(&("app-solo".to_string(), "env-solo".to_string())),
+            "a hostname exactly one row renders keeps its owner"
+        );
+    }
+
+    /// The ownership collapse is tested directly with already-rendered keys:
+    /// two projects supplying the same hoststring have no owner, so neither
+    /// consumer can select it. The keys are injected, never discovered by
+    /// constructing inputs that really collide.
+    #[test]
+    fn synthetic_duplicate_rendered_keys_have_no_owner() {
+        let shared = "shared-p-01234567.localhost".to_string();
+        let solo = "solo-p-89abcdef.localhost".to_string();
+        let owners = unique_flat_owners(
+            [
+                (
+                    shared.clone(),
+                    "app-alpha".to_string(),
+                    "env-alpha".to_string(),
+                ),
+                (
+                    shared.clone(),
+                    "app-beta".to_string(),
+                    "env-beta".to_string(),
+                ),
+                (solo.clone(), "app-solo".to_string(), "env-solo".to_string()),
+            ]
+            .into_iter(),
+        );
+        assert!(
+            !owners.contains_key(&shared),
+            "two rows rendering one key leave it with no owner"
+        );
+        assert_eq!(
+            owners.get(&solo),
+            Some(&("app-solo".to_string(), "env-solo".to_string()))
         );
     }
 
