@@ -55,7 +55,7 @@ the same way. A zero exit code, a SIGKILL, a log line, or an empty process
 table is never turned into a receipt.
 :::
 
-Ordinary stops (sleep, delete, rename, runner shutdown) still signal SIGTERM,
+Ordinary stops (sleep, rename, reconcile/sweep, runner shutdown) still signal SIGTERM,
 which Cello treats as a **Handoff**: with `--require-drain-proof` those nodes
 log their drain details and exit `4` even though the handoff succeeded. That
 is expected and tolerated — no platform caller reads those exit codes as a
