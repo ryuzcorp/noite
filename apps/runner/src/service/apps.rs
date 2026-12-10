@@ -385,19 +385,33 @@ async fn create_inner(
             subdomain: &subdomain,
             user_id: owner,
         };
-        let pending = identity.map(|identity| db::NewCreatePending {
-            idem_key: &identity.idem_key,
-            principal_id: &identity.principal_id,
-            body_hash: &identity.body_hash,
-        });
-        let stored = db::create_app_with_pending_and_state(
-            &state.pool,
-            &state.config,
-            new,
-            pending.as_ref(),
-            initial_state,
-        )
-        .await;
+        let stored = match (identity, initial_state) {
+            // Preserve the legacy/default paths byte for byte.
+            (None, None) => db::create_app(&state.pool, &state.config, new).await,
+            (Some(identity), None) => {
+                let pending = db::NewCreatePending {
+                    idem_key: &identity.idem_key,
+                    principal_id: &identity.principal_id,
+                    body_hash: &identity.body_hash,
+                };
+                db::create_app_with_pending(&state.pool, &state.config, new, Some(&pending)).await
+            }
+            _ => {
+                let pending = identity.map(|identity| db::NewCreatePending {
+                    idem_key: &identity.idem_key,
+                    principal_id: &identity.principal_id,
+                    body_hash: &identity.body_hash,
+                });
+                db::create_app_with_pending_and_state(
+                    &state.pool,
+                    &state.config,
+                    new,
+                    pending.as_ref(),
+                    initial_state,
+                )
+                .await
+            }
+        };
         stored.map_err(|e| {
             let step = step_failure("could not store the app", &e.to_string());
             ApiError::internal(format!("create {slug}: {step}"))
