@@ -886,21 +886,19 @@ mod tests {
         caller.abort();
         let _ = caller.await;
         gate.release.notify_one();
-
-        let mut status = String::new();
-        for _ in 0..200 {
-            status = sqlx::query_scalar(
-                "SELECT status FROM transfer_export WHERE project_id = ? AND operation_key = 'op-cancel'",
-            )
-            .bind(&app.id)
-            .fetch_one(&h.state.pool)
-            .await
-            .unwrap();
-            if status == "completed" {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            gate.completed.notified(),
+        )
+        .await
+        .expect("the cancelled export must finish");
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM transfer_export WHERE project_id = ? AND operation_key = 'op-cancel'",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
         assert_eq!(status, "completed", "the cancelled export must finish");
         crate::service::transfer::test_gate::clear(&app.id).await;
 

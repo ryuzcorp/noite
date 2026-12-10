@@ -83,6 +83,10 @@ pub(crate) mod test_gate {
     pub(crate) struct Gate {
         pub(crate) entered: Notify,
         pub(crate) release: Notify,
+        /// Fired after the completed receipt is stored, so a test that
+        /// dropped the caller can observe the detached task finishing
+        /// without a wall-clock poll.
+        pub(crate) completed: Notify,
     }
 
     static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
@@ -92,6 +96,7 @@ pub(crate) mod test_gate {
         let gate = Arc::new(Gate {
             entered: Notify::new(),
             release: Notify::new(),
+            completed: Notify::new(),
         });
         GATES.lock().await.insert(app_id.to_string(), gate.clone());
         gate
@@ -103,6 +108,13 @@ pub(crate) mod test_gate {
 
     pub(crate) async fn fire(app_id: &str) -> Option<Arc<Gate>> {
         GATES.lock().await.get(app_id).cloned()
+    }
+
+    /// Signal a stored completed receipt to the armed gate, if any.
+    pub(crate) async fn finished(app_id: &str) {
+        if let Some(gate) = fire(app_id).await {
+            gate.completed.notify_one();
+        }
     }
 }
 const MANIFEST_FORMAT: &str = "noite-transfer-manifest-v1";
@@ -903,6 +915,8 @@ async fn export_inner(
                 audit(&state.pool, access, &app.id, "failed").await;
                 return Err(error);
             }
+            #[cfg(test)]
+            test_gate::finished(&app.id).await;
             audit(&state.pool, access, &app.id, "ok").await;
             Ok(receipt)
         }
