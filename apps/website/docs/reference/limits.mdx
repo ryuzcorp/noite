@@ -89,7 +89,7 @@ Each fleet leaf carries `memory.max`, `cpu.max` and `pids.max`; a project can lo
 | CPU (`cpuMaxPercent`) | `1`–ceiling | install `RUNNER_FLEET_CPU_MAX` | `cpu.max` quota as percent of one core (`100` = one core, `250` = 2.5 cores), rendered on the install's period. The ceiling is the install quota (`50000 100000` → `50`). A project can only lower it; `null` restores the install value |
 | pids (`pidsMax`) | `64`–`4096` | `4096` (`FLEET_PIDS_MAX`) | `pids.max` processes and threads. The ceiling is the install cap; a project can only lower it |
 
-`GET …/limits` reports the project's own values beside `defaults`: `memoryMb`, `cpuMaxPercent`/`cpuMaxPercentMax`, `pidsMax`/`pidsMaxMax`. `/ready` reports the same install ceilings under `fleet_limits` (`memory_mb`, `cpu_max`, `cpu_max_percent`, `cpu_max_percent_max`, `pids_max`) for `make doctor`. New values apply on the next fleet spawn.
+`GET …/limits` reports the project's own values; the v1 `/v1/apps/{id}/limits` view adds `defaults` with `memoryMb`, `cpuMaxPercent`/`cpuMaxPercentMax` and `pidsMax`/`pidsMaxMax`. `/ready` reports the same install ceilings under `fleet_limits` (`memory_mb`, `cpu_max`, `cpu_max_percent`, `cpu_max_percent_max`, `pids_max`) for `make doctor`. New values apply on the next fleet spawn.
 
 ## Data retention
 
