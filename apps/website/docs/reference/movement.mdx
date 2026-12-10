@@ -27,7 +27,10 @@ held (`held`, the instance-branded 503 page) and its desired intent is set to
 
 A `200` means the source is fenced **and** the stop was certified. A `202`
 means the fence is applied but a deploy or a process is still converging;
-retry with the same key. A `409` with code `fence_incomplete` means the source
+retry with the same key. A `409` with code `fence_conflict` also covers a resume that ran while the
+stop was draining: the row stays `resuming`/`resumed`, nothing is certified,
+and the retry either resumes or starts a new quiesce.
+A `409` with code `fence_incomplete` means the source
 is stopped and fenced but **not certified** — the project stays unavailable
 and every writer stays refused; retrying reconciles the stop and returns the
 same precise reason.

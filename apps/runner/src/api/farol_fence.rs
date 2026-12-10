@@ -892,22 +892,14 @@ mod tests {
             .expect("fence read")
             .expect("fence row");
         assert_eq!(row.state, "quiescing");
-        // The exact race: a full resume commits between the drain observation
-        // and the guarded certification transition.
+        // The exact race: only `begin_resume` runs, so the row is `resuming`
+        // at the certification attempt. The parent code certified this state
+        // (200, durability certified); the guarded transition must refuse it.
         assert!(
             crate::db::fence::begin_resume(&h.state.pool, &app.id, &row.fence_id)
                 .await
                 .expect("begin resume")
         );
-        assert!(crate::db::fence::finish_resume(
-            &h.state.pool,
-            &app.id,
-            &row.fence_id,
-            &row.prior_state,
-            &row.prior_desired,
-        )
-        .await
-        .expect("finish resume"));
         gate.release.notify_one();
         let (status, body) = task.await.expect("quiesce task");
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -916,8 +908,20 @@ mod tests {
             .await
             .expect("fence read")
             .expect("fence row");
-        assert_eq!(after.state, "resumed");
-        assert!(!after.blocks_writers());
+        assert_eq!(
+            after.state, "resuming",
+            "never quiesced under an interleaved resume"
+        );
+        // Cleanup so the harness ends in a released state.
+        assert!(crate::db::fence::finish_resume(
+            &h.state.pool,
+            &app.id,
+            &row.fence_id,
+            &after.prior_state,
+            &after.prior_desired,
+        )
+        .await
+        .expect("finish resume"));
         crate::service::fence::test_gate::clear(&app.id).await;
     }
 

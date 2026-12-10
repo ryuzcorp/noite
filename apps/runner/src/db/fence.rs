@@ -239,13 +239,6 @@ pub async fn begin(
     }))
 }
 
-/// The quiesce reached a proven stop. Guarded by fence id and the only legal
-/// predecessor: a stale or competing writer can leave the row untouched.
-///
-/// Currently reached only by tests and the future certification path: the
-/// service deliberately fails closed until a supported drain receipt exists,
-/// so no live request marks a row `quiesced` today.
-#[allow(dead_code)]
 /// The certified transition, guarded in the same statement as the state it
 /// certifies: a resume that moved the row to `resuming`/`resumed` between the
 /// drain observation and this write makes it return `None`, and the caller

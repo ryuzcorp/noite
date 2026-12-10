@@ -572,7 +572,12 @@ async fn rename_inner(
         // so the routes cannot drift on it.
         Err(e) => {
             let msg = format!("{e:#}");
-            if msg.contains("deploy in flight") {
+            if msg.contains(crate::host::rename::FENCE_BLOCKED) {
+                Err(ApiError::conflict_code(
+                    crate::service::fence::CODE_QUIESCED,
+                    "the project is fenced for migration; resume it before renaming",
+                ))
+            } else if msg.contains("deploy in flight") {
                 Err(ApiError::conflict(msg))
             } else if msg.contains("reserved by an unfinished rename")
                 || msg.contains("has an unfinished rename")
@@ -1321,6 +1326,90 @@ mod tests {
             source_maps: Default::default(),
         };
         (state, guard)
+    }
+
+    /// The delete's only fence check after the pre-claim gate is the one that
+    /// runs once it owns the claim. A fence inserted while it waits must
+    /// refuse the purge even though the claim was granted.
+    #[tokio::test]
+    async fn delete_inside_a_live_fence_refuses_after_the_claim() {
+        let (state, dir) = test_state(1).await;
+        let app = create(&state, "Fenced", "fenced-delete", Some("u1"), None)
+            .await
+            .expect("create");
+        let held = deploy::claim_owned(&state.deploying, &app.id)
+            .await
+            .expect("hold the claim");
+        let _fence = crate::db::fence::begin(&state.pool, &app.id, "f-del", "k-del", "p")
+            .await
+            .expect("fence");
+        let st = state.clone();
+        let id = app.id.clone();
+        let task = tokio::spawn(async move { delete_inner(&st, &id).await });
+        tokio::task::yield_now().await;
+        drop(held);
+        let err = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("delete finishes")
+            .expect("task")
+            .expect_err("a certified source must not be purged");
+        assert!(format!("{err:?}").contains("quiesced"), "{err:?}");
+        assert!(
+            crate::db::get_app(&state.pool, &app.id)
+                .await
+                .expect("get")
+                .is_some(),
+            "the row must survive a refused delete"
+        );
+        assert!(
+            crate::db::fence::active(&state.pool, &app.id)
+                .await
+                .expect("fence")
+                .is_some(),
+            "the fence must still be live"
+        );
+        drop(dir);
+    }
+
+    /// A rename queued behind the claim is refused after the claim with the
+    /// same 409 `project_quiesced` as the pre-claim gate, and moves nothing.
+    #[tokio::test]
+    async fn rename_queued_behind_the_claim_refuses_as_project_quiesced() {
+        let (state, dir) = test_state(1).await;
+        let app = create(&state, "Fenced", "fenced-rename", Some("u1"), None)
+            .await
+            .expect("create");
+        let held = deploy::claim_owned(&state.deploying, &app.id)
+            .await
+            .expect("hold the claim");
+        let st = state.clone();
+        let id = app.id.clone();
+        let task = tokio::spawn(async move {
+            rename(&st, &id, Some("Moved"), Some("fenced-rename-moved")).await
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let _fence = crate::db::fence::begin(&state.pool, &app.id, "f-ren", "k-ren", "p")
+            .await
+            .expect("fence");
+        drop(held);
+        let err = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("rename finishes")
+            .expect("task")
+            .expect_err("a fenced rename must not move prefixes");
+        assert!(format!("{err:?}").contains("project_quiesced"), "{err:?}");
+        let row = crate::db::get_app(&state.pool, &app.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.slug, "fenced-rename");
+        assert!(crate::db::fence::active(&state.pool, &app.id)
+            .await
+            .expect("fence")
+            .is_some());
+        drop(dir);
     }
 
     /// NOITE-APPS-001: the count→insert window and the destructive purge run

@@ -762,6 +762,10 @@ pub(crate) async fn forget_target_marker(cfg: &Config, target: &str) {
     clear_rename_marker(cfg, target).await;
 }
 
+/// The post-claim fence refusal marker: `service::apps` maps it to the same
+/// 409 `project_quiesced` the pre-claim gate returns, instead of a 500.
+pub(crate) const FENCE_BLOCKED: &str = "a migration fence is active";
+
 // Nine params thread the rename through every subsystem (db, fleets, git,
 // caddy, logs) in one call — a params struct would just rename the problem.
 #[allow(clippy::too_many_arguments)]
@@ -867,7 +871,7 @@ async fn rename_app_inner(
         .await
         .is_err()
     {
-        anyhow::bail!("a migration fence is active; resume it before renaming");
+        anyhow::bail!("{FENCE_BLOCKED}; resume it before renaming");
     }
     // The row above was read *before* the claim. A delete claims the app too,
     // so it can have committed while we waited: moving the prefixes of a row
@@ -1102,7 +1106,7 @@ async fn cancel_pending_rename(
         .await
         .is_err()
     {
-        anyhow::bail!("a migration fence is active; resume it before cancelling a rename");
+        anyhow::bail!("{FENCE_BLOCKED}; resume it before cancelling a rename");
     }
     // The row was read before the claim: a delete can have committed while we
     // waited, and cancelling a move for a row that no longer exists would

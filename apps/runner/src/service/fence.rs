@@ -588,12 +588,6 @@ async fn stop_project_fleets(state: &AppState, app: &crate::models::App) -> Stop
     }
 }
 
-/// `POST …/resume`: release the exact active fence and restore the snapshot.
-///
-/// A replay with the same fence id returns the stored receipt and writes
-/// nothing. Another fence id (an older run, or one for another project) is a
-/// conflict. The in-memory mark is cleared only after the row says `resumed`;
-/// a crash between the two leaves the row authoritative (fail-closed).
 /// Restore the edge route and purge before releasing the in-memory mark: a
 /// request that raced the release must still see the fence. Idempotent, so a
 /// replay after a failed push runs it again.
@@ -606,6 +600,13 @@ async fn restore_released(state: &AppState, app: &crate::models::App) -> Result<
     Ok(())
 }
 
+/// `POST …/resume`: release the exact active fence and restore the snapshot.
+///
+/// A replay with the same fence id returns the stored receipt and re-runs the
+/// release side effects (idempotent). Another fence id (an older run, or one
+/// for another project) is a conflict. The in-memory mark is cleared only
+/// after the row says `resumed`; a crash between the two leaves the row
+/// authoritative (fail-closed).
 pub async fn resume(
     state: &AppState,
     access: &Access,
