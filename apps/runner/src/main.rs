@@ -68,6 +68,7 @@ pub enum ReadyFailure {
     Ingress(String),
     Cgroups(String),
     Caddy(String),
+    DrainProof(String),
 }
 
 impl ReadyFailure {
@@ -79,6 +80,7 @@ impl ReadyFailure {
             Self::Ingress(detail) => format!("ingress: {detail}"),
             Self::Cgroups(detail) => format!("cgroups: {detail}"),
             Self::Caddy(detail) => format!("caddy: {detail}"),
+            Self::DrainProof(detail) => format!("cello drain proof: {detail}"),
         }
     }
 }
@@ -391,6 +393,12 @@ async fn main() -> anyhow::Result<()> {
                 sha256 = %report.sha256,
                 "engine manifest verified"
             );
+            if !report.drain_proof {
+                tracing::error!(
+                    detail = %report.drain_proof_detail,
+                    "cello does not advertise --require-drain-proof; /ready will refuse and migration quiesce cannot certify"
+                );
+            }
             host::sandbox::engine::manifest::boot::record(report);
         }
         Err(host::sandbox::engine::manifest::boot::BootError::Rejected(detail)) => {
@@ -408,7 +416,9 @@ async fn main() -> anyhow::Result<()> {
                             host::sandbox::engine::manifest::VENDORED.as_bytes(),
                         ),
                         verified: false,
-                        detail,
+                        detail: detail.clone(),
+                        drain_proof: false,
+                        drain_proof_detail: detail,
                     },
                 );
             } else {

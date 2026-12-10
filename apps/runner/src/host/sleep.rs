@@ -325,6 +325,7 @@ pub async fn sleep_app(
             supervisor::StopGrace::NORMAL,
             epoch,
             false,
+            None,
         )
         .await;
     }
@@ -800,6 +801,7 @@ pub async fn sleep_environment(
             supervisor::StopGrace::NORMAL,
             epoch,
             false,
+            None,
         )
         .await;
     }
@@ -982,6 +984,7 @@ async fn park_after_failed_wake(
                     supervisor::StopGrace::FAILED_WAKE,
                     epoch,
                     false,
+                    None,
                 )
                 .await;
             }

@@ -134,6 +134,18 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
             failures.push(ReadyFailure::Caddy(detail));
         }
     }
+    // Fleet nodes are spawned with `--require-drain-proof`, the strict exit
+    // status a migration quiesce trusts. The engine-manifest pin cannot prove
+    // a CLI flag, so boot probes the binary's `--help`; an unproven flag
+    // refuses readiness instead of serving fleets whose every quiesce would be
+    // a 409. No recorded report is not a failure here: the boot gate records
+    // one before the server starts, and test harnesses that never run `main`
+    // keep their readiness surface.
+    if let Some(report) = crate::host::sandbox::engine::manifest::boot::report() {
+        if !report.drain_proof {
+            failures.push(ReadyFailure::DrainProof(report.drain_proof_detail.clone()));
+        }
+    }
     let readiness = Readiness::resolve(reconciled, failures);
     let failing = readiness.failing();
     let credentials = state.isolation.read().await.credentials.clone();
@@ -475,5 +487,17 @@ mod tests {
             crate::Readiness::resolve(true, vec![crate::ReadyFailure::Reconcile]),
             crate::Readiness::Degraded { .. }
         ));
+        // An unproven drain contract degrades readiness with the reason.
+        let unproven = crate::Readiness::resolve(
+            true,
+            vec![crate::ReadyFailure::DrainProof(
+                "cello --help does not list --require-drain-proof".into(),
+            )],
+        );
+        assert!(!unproven.ok());
+        assert_eq!(
+            unproven.failing(),
+            vec!["cello drain proof: cello --help does not list --require-drain-proof".to_string()]
+        );
     }
 }

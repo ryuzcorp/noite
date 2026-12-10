@@ -824,6 +824,12 @@ pub mod boot {
         pub sha256: String,
         pub verified: bool,
         pub detail: String,
+        /// The pinned binary advertises `--require-drain-proof`: the strict
+        /// stop contract every fleet spawn passes. Command support is not in
+        /// the engine manifest, so boot probes `--help` for it.
+        pub drain_proof: bool,
+        /// Why the drain-proof probe refused, or `ok`.
+        pub drain_proof_detail: String,
     }
 
     static REPORT: std::sync::OnceLock<BootReport> = std::sync::OnceLock::new();
@@ -870,6 +876,48 @@ pub mod boot {
         Ok((cello_version, sha))
     }
 
+    /// Prove a `--help` transcript advertises the strict drain contract.
+    /// Pure, so readiness tests drive refusal without a binary.
+    pub fn verify_drain_proof_help(help: &str) -> Result<(), String> {
+        if help.contains("--require-drain-proof") {
+            Ok(())
+        } else {
+            Err(
+                "cello --help does not list --require-drain-proof; fleet nodes cannot certify a migration quiesce"
+                    .to_string(),
+            )
+        }
+    }
+
+    /// Probe the binary's `--help` for `--require-drain-proof`. A missing
+    /// binary, a failed probe, or a transcript without the flag is false so
+    /// `/ready` refuses; the manifest pin alone does not prove the flag.
+    fn probe_drain_proof(cello_bin: &str) -> (bool, String) {
+        match std::process::Command::new(cello_bin).arg("--help").output() {
+            Ok(output) => {
+                let mut help = String::from_utf8_lossy(&output.stdout).into_owned();
+                help.push_str(&String::from_utf8_lossy(&output.stderr));
+                if !output.status.success() {
+                    return (
+                        false,
+                        format!(
+                            "{cello_bin} --help exited {}; cannot prove --require-drain-proof is supported",
+                            output.status
+                        ),
+                    );
+                }
+                match verify_drain_proof_help(&help) {
+                    Ok(()) => (true, "ok".to_string()),
+                    Err(detail) => (false, detail),
+                }
+            }
+            Err(e) => (
+                false,
+                format!("cannot run {cello_bin} --help to prove --require-drain-proof: {e}"),
+            ),
+        }
+    }
+
     /// Run `{cello_bin} engine-manifest` and verify its output.
     pub fn run_boot_check(cello_bin: &str) -> Result<BootReport, BootError> {
         let output = std::process::Command::new(cello_bin)
@@ -888,12 +936,33 @@ pub mod boot {
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| BootError::Rejected(format!("cello engine-manifest is no UTF-8: {e}")))?;
         let (cello_version, sha) = verify_output(&stdout)?;
+        let (drain_proof, drain_proof_detail) = probe_drain_proof(cello_bin);
         Ok(BootReport {
             cello_version,
             manifest_version: MANIFEST_VERSION.to_string(),
             sha256: sha,
             verified: true,
             detail: "ok".to_string(),
+            drain_proof,
+            drain_proof_detail,
         })
+    }
+}
+
+#[cfg(test)]
+mod drain_proof_probe_tests {
+    use super::boot::verify_drain_proof_help;
+
+    #[test]
+    fn help_with_the_flag_is_supported() {
+        let help = "  --require-drain-proof\n                         Exit 0 only when ...\n";
+        assert!(verify_drain_proof_help(help).is_ok());
+    }
+
+    #[test]
+    fn help_without_the_flag_is_refused() {
+        let help = "  --listen IP:PORT       Public Worker listener\n";
+        let detail = verify_drain_proof_help(help).expect_err("an older binary is not supported");
+        assert!(detail.contains("--require-drain-proof"), "{detail}");
     }
 }

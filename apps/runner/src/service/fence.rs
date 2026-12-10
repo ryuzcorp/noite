@@ -11,16 +11,16 @@
 //!
 //! ## Certification is deliberately fail-closed
 //!
-//! Cello's graceful-shutdown path (`quiesce_and_seal_within`,
-//! `shutdown_local_within`) reports internally, but the current process exits
-//! 0 even when its shutdown deadline cuts the drain, and the only other
-//! evidence is app-controlled log text. Neither is a receipt. Until a
-//! supported drain receipt (an opt-in strict exit status verified by a trusted
-//! `waitpid`, or an explicit reconcile-and-seal path) is pinned, a quiesce
-//! **stops and fences but never certifies**: it returns `409 fence_incomplete`
-//! with a precise reason and keeps the project unavailable. A retry reconciles
-//! the stop and returns the same answer. This is intentional; do not turn a
-//! zero exit code, a killed process, or process absence into a clean receipt.
+//! Cello's plain graceful shutdown exits 0 even when its deadline cuts the
+//! drain, and app-controlled log text is not evidence. The pinned runtime
+//! instead runs every fleet node with `--require-drain-proof`: it refuses a
+//! Handoff stop and exits 0 only after a same-node Preserve drain, durability
+//! quiesce, bucket node-log seal and local shutdown, defaulting to exit 4
+//! otherwise. Quiesce posts `/shutdown?handoff=preserve` to that node's
+//! operator API and trusts only the strict exit 0; a failed request falls back
+//! to SIGTERM (a Handoff, exit 4) and never certifies. A `409 fence_incomplete`
+//! keeps the project unavailable and a retry reconciles the stop. Do not turn
+//! a plain exit code, a killed process, or process absence into a receipt.
 //!
 //! `resume` is always available for the exact active fence id: it restores the
 //! pre-fence edge state and desired intent and releases the row. It is the
@@ -31,6 +31,7 @@ use serde::Serialize;
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Resource, Scope};
 use crate::db::{self, fence as fence_db};
+use crate::host::credentials;
 use crate::host::supervisor::{self, StopOutcome};
 use crate::models::{AppStatus, DesiredState, WriteGuard};
 use crate::AppState;
@@ -250,8 +251,8 @@ fn state_is_quiesced(row: &fence_db::FenceRow) -> bool {
 /// reconciles it; another key conflicts; a released (resumed) row needs a new
 /// key. The stop is non-blocking on a deploy: a busy app answers `202` and a
 /// retry finishes the stop. Certification is fail-closed (see the module
-/// docs); today the stop converges to `409 fence_incomplete` with a precise
-/// reason and the project stays unavailable.
+/// docs): only a Preserve stop that exits 0 under `--require-drain-proof`
+/// certifies; anything else is `409 fence_incomplete` with a precise reason.
 pub async fn quiesce(
     state: &AppState,
     access: &Access,
@@ -395,7 +396,7 @@ async fn quiesce_inner(
         WriteGuard::Table,
     )
     .await;
-    match drain_certified(observation.app, state.config.fleet_drain_proof) {
+    match drain_certified(observation.app) {
         Ok(()) => {
             // Test barrier: pause after the drain observation and before the
             // certification transition, so a test can interleave a resume or
@@ -482,15 +483,15 @@ async fn reload(
 
 /// Whether one stop is a trustworthy quiesce receipt.
 ///
-/// The only accepted signal is the opt-in trusted exit status from a runtime
-/// that supports `--require-drain-proof`: `waitpid` exits 0 only after the
-/// required-mode drain, durability quiesce, bucket node-log seal/no-record and
-/// local shutdown all completed. Exit 4 (or any other status), a signal, a
-/// SIGKILL, or an absent child is never a receipt — process absence does not
-/// prove local dirty data is portable, so it needs a previously certified
-/// quiesce for the same generation or an explicit reconcile-and-seal path,
-/// neither of which this slice invents.
-pub fn drain_certified(outcome: StopOutcome, trusted_required: bool) -> Result<(), String> {
+/// The only accepted signal is the strict exit status of a runtime spawned
+/// with `--require-drain-proof` (every fleet node now is): `waitpid` exits 0
+/// only after the required-mode drain, durability quiesce, bucket node-log
+/// seal/no-record and local shutdown all completed. Exit 4 (or any other
+/// status), a signal, a SIGKILL, or an absent child is never a receipt —
+/// process absence does not prove local dirty data is portable, so it needs a
+/// previously certified quiesce for the same generation or an explicit
+/// reconcile-and-seal path, neither of which this slice invents.
+pub fn drain_certified(outcome: StopOutcome) -> Result<(), String> {
     match outcome {
         StopOutcome::Absent => Err(
             "no running child was found; process absence does not prove local dirty data is portable — a prior certified quiesce for the same generation or an explicit reconcile-and-seal is required"
@@ -504,25 +505,18 @@ pub fn drain_certified(outcome: StopOutcome, trusted_required: bool) -> Result<(
             Err("the runtime was terminated by a signal; durability is unproven".to_string())
         }
         // A same-node Preserve stop of a child spawned with the flag is the
-        // only certificate. The runtime refuses Handoff under the flag, and
-        // a child adopted without it (an older config, or a fleet started
-        // before the flag was enabled) cannot certify even an exit 0.
+        // only certificate. The runtime refuses Handoff under the flag, and a
+        // child adopted without it (a fleet started before the flag became
+        // the default) cannot certify even an exit 0.
         StopOutcome::Exited {
             code: Some(0),
             drain_proof: true,
-        } if trusted_required => Ok(()),
+        } => Ok(()),
         StopOutcome::Exited {
             code: Some(0),
             drain_proof: false,
         } => Err(
-            "the runtime exited 0, but the fleet was not spawned with --require-drain-proof (RUNNER_CELLO_DRAIN_PROOF), so a Handoff or unproven stop cannot certify source quiescence; restart the fleet with the flag and a runtime that refuses Handoff"
-                .to_string(),
-        ),
-        StopOutcome::Exited {
-            code: Some(0),
-            drain_proof: true,
-        } => Err(
-            "the runtime exited 0, but RUNNER_CELLO_DRAIN_PROOF (--require-drain-proof) is not enabled, so an exit code alone cannot certify a clean seal"
+            "the runtime exited 0, but the fleet was not spawned with --require-drain-proof, so a Handoff or unproven stop cannot certify source quiescence; restart the fleet so it runs the strict drain contract"
                 .to_string(),
         ),
         StopOutcome::Exited { code: Some(4), .. } => Err(
@@ -560,13 +554,41 @@ async fn stop_project_fleets(state: &AppState, app: &crate::models::App) -> Stop
     let envs = db::list_environments(&state.pool, &app.id)
         .await
         .unwrap_or_default();
-    let env_keys: Vec<String> = envs
+    let env_fleets: Vec<(String, Option<supervisor::PreserveShutdown>)> = envs
         .iter()
-        .map(|env| supervisor::env_fleet_key(&app.slug, &env.label))
+        .map(|env| {
+            (
+                supervisor::env_fleet_key(&app.slug, &env.label),
+                env.internal_port.map(|port| supervisor::PreserveShutdown {
+                    port,
+                    scope_key: credentials::Scope::environment(env).key(),
+                }),
+            )
+        })
         .collect();
-    let app_outcome = supervisor::stop_fleet(&state.procs, &app.slug, grace).await;
-    for key in &env_keys {
-        let _ = supervisor::stop_fleet(&state.procs, key, grace).await;
+    let env_keys: Vec<String> = env_fleets.iter().map(|(key, _)| key.clone()).collect();
+    // A quiesce needs Cello's Preserve stop; SIGTERM is a Handoff and a
+    // strict node exits 4 there, so the request goes first and only a node
+    // that answers it can certify.
+    let app_shutdown = app.internal_port.map(|port| supervisor::PreserveShutdown {
+        port,
+        scope_key: credentials::Scope::app(app).key(),
+    });
+    let app_outcome = match app_shutdown {
+        Some(shutdown) => {
+            supervisor::stop_fleet_preserve(&state.procs, &app.slug, grace, shutdown).await
+        }
+        None => supervisor::stop_fleet(&state.procs, &app.slug, grace).await,
+    };
+    for (key, shutdown) in env_fleets {
+        match shutdown {
+            Some(shutdown) => {
+                let _ = supervisor::stop_fleet_preserve(&state.procs, &key, grace, shutdown).await;
+            }
+            None => {
+                let _ = supervisor::stop_fleet(&state.procs, &key, grace).await;
+            }
+        }
     }
     // A spawn claimed before the fence mark can have its child outside the
     // map when the stop ran; wait for every such claim to adopt-and-die or be
@@ -719,59 +741,35 @@ mod tests {
 
     #[test]
     fn only_a_trusted_zero_exit_certifies() {
-        assert!(drain_certified(
-            StopOutcome::Exited {
-                code: Some(0),
-                drain_proof: true
-            },
-            true
-        )
+        assert!(drain_certified(StopOutcome::Exited {
+            code: Some(0),
+            drain_proof: true
+        })
         .is_ok());
-        let handoff = drain_certified(
-            StopOutcome::Exited {
-                code: Some(0),
-                drain_proof: false,
-            },
-            true,
-        )
+        let handoff = drain_certified(StopOutcome::Exited {
+            code: Some(0),
+            drain_proof: false,
+        })
         .expect_err("a child not spawned with the proof cannot certify, even on exit 0");
         assert!(handoff.contains("not spawned with --require-drain-proof"));
-        let disabled = drain_certified(
-            StopOutcome::Exited {
-                code: Some(0),
-                drain_proof: true,
-            },
-            false,
-        )
-        .expect_err("exit 0 without the flag is not a receipt");
-        assert!(disabled.contains("RUNNER_CELLO_DRAIN_PROOF"));
-        let incomplete = drain_certified(
-            StopOutcome::Exited {
-                code: Some(4),
-                drain_proof: true,
-            },
-            true,
-        )
+        let incomplete = drain_certified(StopOutcome::Exited {
+            code: Some(4),
+            drain_proof: true,
+        })
         .expect_err("exit 4 is not a receipt");
         assert!(incomplete.contains("exit 4"));
-        assert!(drain_certified(
-            StopOutcome::Exited {
-                code: Some(1),
-                drain_proof: true
-            },
-            true
-        )
+        assert!(drain_certified(StopOutcome::Exited {
+            code: Some(1),
+            drain_proof: true
+        })
         .is_err());
-        assert!(drain_certified(
-            StopOutcome::Exited {
-                code: None,
-                drain_proof: true
-            },
-            true
-        )
+        assert!(drain_certified(StopOutcome::Exited {
+            code: None,
+            drain_proof: true
+        })
         .is_err());
-        assert!(drain_certified(StopOutcome::Killed, true).is_err());
-        let absent = drain_certified(StopOutcome::Absent, true).expect_err("absent is not proof");
+        assert!(drain_certified(StopOutcome::Killed).is_err());
+        let absent = drain_certified(StopOutcome::Absent).expect_err("absent is not proof");
         assert!(absent.contains("prior certified quiesce"));
     }
 
