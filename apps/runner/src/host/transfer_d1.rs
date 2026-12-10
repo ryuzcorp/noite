@@ -401,6 +401,9 @@ pub(crate) async fn reap_obligation(
             "an empty artifact prefix cannot share a bucket with the scratch store".into(),
         ));
     }
+    // F10 before any list/delete contact: a scratch endpoint carrying
+    // userinfo is not a credential shape this operation accepts.
+    bucket_for(&scratch.store, &scratch.keys)?;
     let scratch_prefix = format!("{scratch_base}/d1-verify/{operation_id}");
     let work = work_root.join("d1-verify").join(operation_id);
     let obligation_path = work.join("obligation.json");
@@ -434,8 +437,10 @@ pub(crate) async fn reap_obligation(
     } else {
         None
     };
-    kill_stray_scratch_nodes(&scratch_prefix).await;
     let Some(obligation) = obligation else {
+        // No obligation: there is no persisted token/pid to stop gracefully,
+        // so the stray sweep runs before the empty-prefix probe.
+        kill_stray_scratch_nodes(&scratch_prefix).await;
         // No obligation means no scratch write happened (the base obligation
         // is written before `copy_cells`). A surviving object is stale or
         // foreign state this operation must not inherit; refuse rather than
@@ -454,9 +459,9 @@ pub(crate) async fn reap_obligation(
         return Ok(());
     };
 
-    // Prefer the persisted pid/port/token: an authenticated Preserve stop is
-    // possible while the process still answers. A pid-less crash is covered
-    // by the cmdline scan below.
+    // Graceful first: a persisted pid/token may still answer an authenticated
+    // Preserve stop. The cmdline sweep runs only after that attempt (and still
+    // before any delete) so a group member cannot write during cleanup.
     if let Some(pid) = obligation.pid {
         if pid_is_scratch_node(pid, &scratch_prefix) {
             let client = reqwest::Client::builder()
@@ -475,6 +480,7 @@ pub(crate) async fn reap_obligation(
             wait_or_kill(pid, obligation.term_budget()).await;
         }
     }
+    kill_stray_scratch_nodes(&scratch_prefix).await;
     delete_scratch_prefix(&scratch.store, &scratch.keys, &scratch_prefix).await?;
     remove_work_dir(work_root, &work, operation_id)?;
     Ok(())
@@ -635,7 +641,7 @@ fn ensure_no_overlap(artifact: &str, scratch: &str) -> Result<(), D1VerifyError>
 #[derive(Debug)]
 enum CellPlan {
     NeverMaterialized(Vec<DeclaredD1>),
-    Verify(PlannedCell),
+    Verify(Box<PlannedCell>),
 }
 
 /// One physical cell verified once, with every declaration that maps to it
@@ -819,7 +825,7 @@ fn plan_cells(
                         cell: group.cell.clone(),
                     });
                 };
-                plans.push(CellPlan::Verify(PlannedCell {
+                plans.push(CellPlan::Verify(Box::new(PlannedCell {
                     cell: group.cell,
                     identity: group.identity,
                     declarations: group.declarations,
@@ -828,7 +834,7 @@ fn plan_cells(
                     ltx,
                     scratch_binding: format!("DB_{index}"),
                     scratch_database: format!("d1verify_{index}"),
-                }));
+                })));
             }
         }
     }
@@ -1059,7 +1065,7 @@ async fn copy_cells(
             )
             .await?;
         }
-        out.push(plan);
+        out.push(*plan);
     }
     Ok(out)
 }
@@ -1520,15 +1526,14 @@ impl ScratchNode {
                 "http://127.0.0.1:{}/shutdown?handoff=preserve",
                 self.internal_port
             );
-            match client
-                .post(url)
-                .bearer_auth(&self.operator_token)
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => true,
-                _ => false,
-            }
+            matches!(
+                client
+                    .post(url)
+                    .bearer_auth(&self.operator_token)
+                    .send()
+                    .await,
+                Ok(response) if response.status().is_success()
+            )
         } else {
             false
         };
@@ -1763,7 +1768,6 @@ fn replay_dump_inner(
     let stop = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let stop = stop.clone();
-        let deadline = deadline;
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if Instant::now() >= deadline {
@@ -1884,12 +1888,11 @@ fn table_and_row_counts(conn: &rusqlite::Connection) -> Result<(u64, u64), Repla
         }
         let quoted = format!("\"{}\"", name.replace('"', "\"\""));
         let sql = format!("SELECT count(*) FROM {quoted}");
-        match conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
-            Ok(count) => rows = rows.saturating_add(count.max(0) as u64),
-            // A virtual table whose module is absent or whose scan refuses
-            // does not make the logical dump invalid; the row count is a
-            // report field, not a consistency proof.
-            Err(_) => {}
+        // A virtual table whose module is absent or whose scan refuses does
+        // not make the logical dump invalid; the row count is a report field,
+        // not a consistency proof.
+        if let Ok(count) = conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
+            rows = rows.saturating_add(count.max(0) as u64);
         }
     }
     Ok((tables, rows))
@@ -2409,7 +2412,7 @@ mod tests {
         let runtime = ScratchRuntime::with_budget("/bin/true", &root_dir, 25_000);
         let layout = Layout::new("op", &artifact, &scratch, &runtime).unwrap();
         std::fs::create_dir_all(&layout.project).unwrap();
-        write_inert_project(&layout, std::slice::from_ref(plan)).unwrap();
+        write_inert_project(&layout, std::slice::from_ref(plan.as_ref())).unwrap();
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(layout.project.join("wrangler.json")).unwrap())
                 .unwrap();
@@ -2924,6 +2927,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn obligated_reap_stops_the_persisted_pid_before_sweeping_strays() {
+        use std::sync::Mutex;
+        use tokio::io::AsyncWriteExt as _;
+
+        let (endpoint, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let store = transfer::Store::new(endpoint, "noite", "us-east-1");
+        let keys = transfer::Keys {
+            access_key_id: "key".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        let artifact = ArtifactGrant {
+            store: store.clone(),
+            keys: keys.clone(),
+            prefix: "artifacts".into(),
+            fleet_prefix: String::new(),
+            objects: Vec::new(),
+        };
+        let scratch = ScratchGrant {
+            store: store.clone(),
+            keys: keys.clone(),
+            prefix: "scratch".into(),
+        };
+        let root = std::env::temp_dir().join(format!("d1-order-{}", crate::models::new_id()));
+        let runtime = ScratchRuntime::with_budget("/bin/true", &root, 25_000);
+        let layout = Layout::new("op", &artifact, &scratch, &runtime).unwrap();
+        std::fs::create_dir_all(&layout.work).unwrap();
+        let prefix = "scratch/d1-verify/op";
+
+        // A fake operator API proves the graceful attempt happened. It kills
+        // the persisted pid so wait_or_kill returns promptly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal = listener.local_addr().unwrap().port();
+        let graceful_at: std::sync::Arc<Mutex<Option<Instant>>> = Default::default();
+        let pid_slot: std::sync::Arc<Mutex<Option<u32>>> = Default::default();
+        let server = {
+            let graceful_at = graceful_at.clone();
+            let pid_slot = pid_slot.clone();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                if let Some(pid) = *pid_slot.lock().unwrap() {
+                    sigterm(pid);
+                }
+                *graceful_at.lock().unwrap() = Some(Instant::now());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            })
+        };
+
+        let mut persisted = Command::new("tail");
+        persisted.arg("-f").arg("/dev/null");
+        persisted.arg0(format!("d1verify-{prefix}"));
+        persisted.kill_on_drop(true);
+        let persisted_child = persisted.spawn().unwrap();
+        let persisted_pid = persisted_child.id().unwrap();
+        *pid_slot.lock().unwrap() = Some(persisted_pid);
+        tokio::spawn(async move {
+            let mut child = persisted_child;
+            let _ = child.wait().await;
+        });
+
+        let mut stray = Command::new("tail");
+        stray.arg("-f").arg("/dev/null");
+        stray.arg0(format!("d1verify-{prefix}"));
+        stray.kill_on_drop(true);
+        let stray_child = stray.spawn().unwrap();
+        let (stray_tx, stray_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut child = stray_child;
+            let _ = child.wait().await;
+            let _ = stray_tx.send(Instant::now());
+        });
+
+        write_obligation(
+            &layout,
+            &Obligation {
+                operation_id: "op".into(),
+                scratch_prefix: prefix.into(),
+                artifact_prefix: "artifacts".into(),
+                endpoint: store.endpoint.clone(),
+                bucket: store.bucket.clone(),
+                work_dir: layout.work.to_string_lossy().into_owned(),
+                ingress: 0,
+                internal,
+                operator_token: "token".into(),
+                pid: Some(persisted_pid),
+                stop_budget_ms: 25_000,
+            },
+        )
+        .unwrap();
+        reap_obligation("op", &artifact, &scratch, &root)
+            .await
+            .expect("obligated reap");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("graceful attempt")
+            .expect("server");
+        let gone = tokio::time::timeout(Duration::from_secs(5), stray_rx)
+            .await
+            .expect("stray sweep")
+            .expect("stray reaped");
+        let graceful = graceful_at.lock().unwrap().expect("preserve requested");
+        assert!(
+            graceful <= gone,
+            "graceful Preserve must be attempted before the stray sweep"
+        );
+        assert!(objects.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_refuses_a_symlinked_operation_directory() {
@@ -2940,8 +3057,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn endpoint_userinfo_and_root_artifacts_are_refused() {
+    #[tokio::test]
+    async fn endpoint_userinfo_and_root_artifacts_are_refused() {
         let bad = transfer::Store::new("http://user:pass@127.0.0.1:1", "b", "r");
         let keys = transfer::Keys {
             access_key_id: "a".into(),
@@ -2959,6 +3076,19 @@ mod tests {
         };
         let runtime = ScratchRuntime::with_budget("/bin/true", std::env::temp_dir(), 25_000);
         assert!(Layout::new("op", &artifact, &scratch, &runtime).is_err());
+
+        // reap_obligation must reject userinfo before any list/network call.
+        let bad_scratch = ScratchGrant {
+            store: bad.clone(),
+            keys: keys.clone(),
+            prefix: "scratch".into(),
+        };
+        let good_artifact = grant(vec![]);
+        let root = std::env::temp_dir().join(format!("d1-userinfo-{}", crate::models::new_id()));
+        let error = reap_obligation("op", &good_artifact, &bad_scratch, &root)
+            .await
+            .expect_err("userinfo rejected before network");
+        assert!(matches!(error, D1VerifyError::Internal(_)));
     }
 
     #[test]
