@@ -1489,8 +1489,10 @@ async fn fleet_caps(pool: &SqlitePool, cfg: &Config, app_id: &str) -> FleetCaps 
 
 /// Stored CPU percent → the install's `"quota period"` string. An absent or
 /// out-of-range row (only a ceiling change since it was written) falls back
-/// to the install value; an enforcing tenancy also clamps a row above the
-/// current ceiling, exactly like memory.
+/// to the install value; a stored value above the current ceiling clamps to
+/// it in every tenancy (the install quota is the hard ceiling). A ceiling
+/// under one percent has no representable override, so the install value
+/// stays rather than raising the project above it.
 fn clamp_cpu_max(cfg: &Config, stored_percent: Option<i64>) -> String {
     use crate::service::limits::{MAX_FLEET_CPU_PERCENT, MIN_FLEET_CPU_PERCENT};
     let Some(percent) = stored_percent
@@ -1499,9 +1501,12 @@ fn clamp_cpu_max(cfg: &Config, stored_percent: Option<i64>) -> String {
     else {
         return cfg.fleet_cpu_max.clone();
     };
-    let ceiling = u32::try_from(MAX_FLEET_CPU_PERCENT).unwrap_or(u32::MAX);
-    let ceiling = cfg.fleet_cpu_percent().unwrap_or(ceiling).min(ceiling);
-    cfg.fleet_cpu_max_for_percent(percent.min(ceiling).max(1))
+    let absolute = u32::try_from(MAX_FLEET_CPU_PERCENT).unwrap_or(u32::MAX);
+    let ceiling = cfg.fleet_cpu_percent().unwrap_or(absolute).min(absolute);
+    if i64::from(ceiling) < MIN_FLEET_CPU_PERCENT {
+        return cfg.fleet_cpu_max.clone();
+    }
+    cfg.fleet_cpu_max_for_percent(percent.min(ceiling))
 }
 
 /// Stored `pids.max` → the leaf cap. Absent or out-of-range falls back to
@@ -4134,6 +4139,27 @@ mod tests {
             "the spawn baseline exists"
         );
         live.kill().await.expect("stop sleeper");
+    }
+
+    #[test]
+    fn cpu_caps_render_valid_quotas_and_never_exceed_the_install_ceiling() {
+        let mut cfg = crate::config::config_for_tests();
+        // Default install 50%: absent keeps the exact install string.
+        assert_eq!(clamp_cpu_max(&cfg, None), "50000 100000");
+        assert_eq!(clamp_cpu_max(&cfg, Some(20)), "20000 100000");
+        // A row above the current ceiling clamps down in every tenancy.
+        assert_eq!(clamp_cpu_max(&cfg, Some(500)), "50000 100000");
+        // A shortened period floors the quota at the kernel's 1000 us.
+        cfg.fleet_cpu_max = "25000 50000".into();
+        assert_eq!(clamp_cpu_max(&cfg, Some(1)), "1000 50000");
+        assert_eq!(clamp_cpu_max(&cfg, Some(50)), "25000 50000");
+        // A ceiling under one percent has no representable override: keep
+        // the install value instead of raising the project above it.
+        cfg.fleet_cpu_max = "1000 1000000".into();
+        assert_eq!(clamp_cpu_max(&cfg, Some(1)), "1000 1000000");
+        // An uncapped install accepts the project percent on its period.
+        cfg.fleet_cpu_max = "max 100000".into();
+        assert_eq!(clamp_cpu_max(&cfg, Some(200)), "200000 100000");
     }
 
     #[test]

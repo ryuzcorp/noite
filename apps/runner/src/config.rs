@@ -3091,14 +3091,22 @@ impl Config {
     }
 
     /// Render a project's CPU percent into a cgroup v2 `"quota period"`
-    /// string on the install's period. A percent below the kernel's 1000 us
-    /// minimum quota floors at 1000 so the write is accepted (validation
-    /// refuses values that would round there anyway).
+    /// string on the install's period. The quota floors at the kernel's
+    /// 1000 us minimum and never exceeds the install quota: a floor that
+    /// would cross the install ceiling falls back to the install string.
     pub fn fleet_cpu_max_for_percent(&self, percent: u32) -> String {
         let period = self.fleet_cpu_quota().map(|(_, p)| p).unwrap_or(100_000);
-        let quota = (u128::from(percent) * u128::from(period) / 100)
-            .max(1)
+        let mut quota = (u128::from(percent) * u128::from(period) / 100)
+            .max(1_000)
             .min(u128::from(u64::MAX));
+        if let Some((Some(install_quota), install_period)) = self.fleet_cpu_quota() {
+            if install_period == period {
+                if u128::from(install_quota) < 1_000 {
+                    return self.fleet_cpu_max.clone();
+                }
+                quota = quota.min(u128::from(install_quota));
+            }
+        }
         format!("{quota} {period}")
     }
 

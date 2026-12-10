@@ -81,7 +81,7 @@ Concurrent requests share one wake (per-app lock), and at most `RUNNER_WAKE_CONC
 
 ## Per-project fleet caps
 
-Each fleet leaf carries `memory.max`, `cpu.max` and `pids.max`; a project can lower any of them through **Settings → Limits** (`PUT …/limits`, `PATCH …/settings`, or the initial `limits` object on `POST /v2/projects`). Omitted or `null` keeps the install value. Swap is always `0` and cannot be raised through limits.
+Each fleet leaf carries `memory.max`, `cpu.max` and `pids.max`; a project can lower any of them through **Settings → Limits** (`PUT …/limits`, `PATCH …/settings`, or the initial `limits` object on `POST /v2/projects`). On `PUT …/limits` and in the create object, an omitted field and an explicit `null` both clear to the install value; `PATCH …/settings` leaves an omitted field unchanged and resets on `null`. Swap is always `0` and cannot be raised through limits.
 
 | Field | Range | Default | Effect |
 | --- | --- | --- | --- |

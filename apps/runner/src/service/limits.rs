@@ -263,7 +263,7 @@ fn check_cpu_override(cfg: &Config, cpu_max_percent: Option<i64>) -> Result<(), 
         .min(MAX_FLEET_CPU_PERCENT);
     if !(MIN_FLEET_CPU_PERCENT..=ceiling).contains(&v) {
         return Err(ApiError::bad(format!(
-            "cpuMax must be between {MIN_FLEET_CPU_PERCENT} and {ceiling} percent of one core (ceiling from RUNNER_FLEET_CPU_MAX)"
+            "cpuMaxPercent must be between {MIN_FLEET_CPU_PERCENT} and {ceiling} percent of one core (ceiling from RUNNER_FLEET_CPU_MAX)"
         )));
     }
     // The kernel refuses a quota under 1000 us; on an install with a period
@@ -273,7 +273,7 @@ fn check_cpu_override(cfg: &Config, cpu_max_percent: Option<i64>) -> Result<(), 
     let quota = u128::from(v as u64) * u128::from(period) / 100;
     if quota < 1_000 {
         return Err(ApiError::bad(format!(
-            "cpuMax {v} percent is below the kernel's 1000 us minimum quota on this install's {period} us period"
+            "cpuMaxPercent {v} percent is below the kernel's 1000 us minimum quota on this install's {period} us period"
         )));
     }
     Ok(())
