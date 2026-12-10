@@ -27,6 +27,11 @@ use sqlx::SqlitePool;
 /// file would break the in-flight guarantee.
 static MUTATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A cleanup marker is a lease, not a permanent lock. The owned network reap
+/// is capped at 120 s and the marker is released in the same request; a
+/// marker older than this belongs to a process that died mid-cleanup.
+pub(crate) const TRANSFER_CLEANUP_LEASE_SECS: i64 = 600;
+
 /// Hold the mint fence (see [`MUTATE`]): the guard is what proves the caller
 /// may change a scope's credentials or delete the app that owns them.
 pub(crate) async fn mutate_fence() -> tokio::sync::MutexGuard<'static, ()> {
@@ -234,6 +239,65 @@ pub async fn mark_transfer_revoking_if_stale(
     .execute(pool)
     .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// Claim the single cleanup owner for one transfer scope. `true` means this
+/// caller owns the bounded network reap; `false` means another sweep/request
+/// already owns it or it was recently settled.
+pub async fn claim_transfer_cleanup(pool: &SqlitePool, scope: &str) -> sqlx::Result<bool> {
+    // A cleanup attempt is bounded (120 s network reap + release), so an
+    // older marker belongs to a process that died. Take it over instead of
+    // blocking the operation forever; a marker that is still fresh is owned.
+    let cutoff = format!("-{TRANSFER_CLEANUP_LEASE_SECS} seconds");
+    let result = sqlx::query(
+        "INSERT INTO main.transfer_scratch_cleanup (scope, claimed_at) \
+         VALUES (?, datetime('now')) \
+         ON CONFLICT(scope) DO UPDATE SET claimed_at = datetime('now') \
+         WHERE transfer_scratch_cleanup.claimed_at < datetime('now', ?)",
+    )
+    .bind(scope)
+    .bind(&cutoff)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Drop markers whose owner can no longer be running. Called from the
+/// mutation-fenced part of the credential sweep so crashed cleanups do not
+/// accumulate rows.
+pub async fn reap_stale_transfer_cleanups(pool: &SqlitePool) -> sqlx::Result<u64> {
+    let cutoff = format!("-{TRANSFER_CLEANUP_LEASE_SECS} seconds");
+    let result = sqlx::query(
+        "DELETE FROM main.transfer_scratch_cleanup WHERE claimed_at < datetime('now', ?)",
+    )
+    .bind(&cutoff)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Release the cleanup owner, whether the attempt succeeded or must retry.
+pub async fn release_transfer_cleanup(pool: &SqlitePool, scope: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM main.transfer_scratch_cleanup WHERE scope = ?")
+        .bind(scope)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether a cleanup owner currently exists for `scope`. Reuse refuses while
+/// this is true so a retry cannot race an operator reap of the same prefix.
+pub async fn transfer_cleanup_claimed(pool: &SqlitePool, scope: &str) -> sqlx::Result<bool> {
+    let cutoff = format!("-{TRANSFER_CLEANUP_LEASE_SECS} seconds");
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM main.transfer_scratch_cleanup \
+         WHERE scope = ? AND claimed_at >= datetime('now', ?) LIMIT 1",
+    )
+    .bind(scope)
+    .bind(&cutoff)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
 }
 
 /// Every key still awaiting its store delete.

@@ -699,6 +699,60 @@ async fn transfer_scratch_key_is_exact_reused_and_released() {
 }
 
 #[tokio::test]
+async fn expired_transfer_cleanup_markers_are_reclaimed_not_permanent() {
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-abc";
+
+    assert!(
+        db::claim_transfer_cleanup(&pool, scope).await.unwrap(),
+        "the first cleanup owns the marker"
+    );
+    assert!(
+        !db::claim_transfer_cleanup(&pool, scope).await.unwrap(),
+        "a fresh marker is not stolen"
+    );
+    assert!(db::transfer_cleanup_claimed(&pool, scope).await.unwrap());
+
+    // A crash leaves the marker behind. Age it past the cleanup lease: it no
+    // longer owns reuse and the next sweep/attempt takes it over.
+    sqlx::query(
+        "UPDATE transfer_scratch_cleanup SET claimed_at = datetime('now', '-2 hours') \
+         WHERE scope = ?",
+    )
+    .bind(scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !db::transfer_cleanup_claimed(&pool, scope).await.unwrap(),
+        "an expired marker no longer blocks a retry"
+    );
+    assert!(
+        db::claim_transfer_cleanup(&pool, scope).await.unwrap(),
+        "an expired marker is taken over"
+    );
+    assert!(db::transfer_cleanup_claimed(&pool, scope).await.unwrap());
+    db::release_transfer_cleanup(&pool, scope).await.unwrap();
+
+    // The sweep also drops expired residue whose credential row is already
+    // gone, so markers cannot accumulate.
+    sqlx::query(
+        "INSERT INTO transfer_scratch_cleanup (scope, claimed_at) \
+         VALUES ('transfer:app-1:d1-dead', datetime('now', '-2 hours'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(db::reap_stale_transfer_cleanups(&pool).await.unwrap(), 1);
+    assert!(
+        !db::transfer_cleanup_claimed(&pool, "transfer:app-1:d1-dead")
+            .await
+            .unwrap()
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn stale_transfer_scratch_rows_refresh_on_reuse() {
     let (cfg, provider) = test_config(FakeProvider::new());
     let pool = memory_db().await;
@@ -753,6 +807,40 @@ async fn stale_transfer_scratch_rows_refresh_on_reuse() {
             .is_some(),
         "a younger live operation keeps its key"
     );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_revocation_routes_by_scratch_store_and_keeps_a_mismatch() {
+    let (mut cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-revoke";
+    let prefix = "d1/d1-verify/d1-revoke/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint");
+    db::mark_scoped_credential_revoking(&pool, "user-1")
+        .await
+        .expect("mark revoking");
+
+    // A configured scratch store that no longer matches the durable row is
+    // preserved (and retried), never dropped as a foreign tenant key.
+    cfg.transfer_scratch.as_mut().unwrap().bucket = "other".into();
+    assert_eq!(sweep(&pool, &cfg).await, 1);
+    assert!(provider.revoked().is_empty());
+    assert_eq!(
+        db::revoking_scoped_credentials(&pool).await.unwrap().len(),
+        1,
+        "the cleanup grant row is kept"
+    );
+
+    cfg.transfer_scratch.as_mut().unwrap().bucket = "scratch".into();
+    assert_eq!(sweep(&pool, &cfg).await, 0);
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(db::revoking_scoped_credentials(&pool)
+        .await
+        .unwrap()
+        .is_empty());
     pool.close().await;
 }
 

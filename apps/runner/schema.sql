@@ -520,6 +520,14 @@ CREATE TABLE IF NOT EXISTS scoped_credential (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scoped_credential_app ON scoped_credential(app_id);
+-- One serialized operator cleanup owner for an abandoned transfer scratch
+-- operation. The row is a short-lived lease: a sweep claims it before doing
+-- bounded network cleanup, reuse refuses while it exists, and a failed
+-- cleanup releases it for a later retry while keeping the credential row.
+CREATE TABLE IF NOT EXISTS transfer_scratch_cleanup (
+  scope TEXT PRIMARY KEY NOT NULL,
+  claimed_at TEXT NOT NULL
+);
 
 -- Per-fleet cello operator tokens (SPEC, Tenant isolation): one row per
 -- fleet (`app:<app_id>`, `env:<env_id>`, `control` for the reserved control

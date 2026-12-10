@@ -533,15 +533,15 @@ pub async fn require_unversioned(store: &Store, keys: &Keys) -> Result<(), Trans
     match parse_bucket_versioning(&text) {
         BucketVersioning::Never => Ok(()),
         BucketVersioning::Enabled => Err(TransferError::Versioned {
-            detail: "the scratch bucket has versioning Enabled; deleted keys would remain as                      versions behind delete markers"
+            detail: "the scratch bucket has versioning Enabled; deleted keys would remain as versions behind delete markers"
                 .into(),
         }),
         BucketVersioning::Suspended => Err(TransferError::Versioned {
-            detail: "the scratch bucket has versioning Suspended; earlier versions would survive                      the prefix deletion"
+            detail: "the scratch bucket has versioning Suspended; earlier versions would survive the prefix deletion"
                 .into(),
         }),
         BucketVersioning::Unknown => Err(TransferError::Versioned {
-            detail: "the store did not answer a VersioningConfiguration document; refusing to                      assume the bucket has no history"
+            detail: "the store did not answer a VersioningConfiguration document; refusing to assume the bucket has no history"
                 .into(),
         }),
     }
