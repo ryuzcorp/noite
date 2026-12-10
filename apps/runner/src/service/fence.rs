@@ -128,6 +128,41 @@ pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(
     }
 }
 
+/// Admission for a full project delete. A fence still owns the source (the
+/// same rule as [`require_writable`]); an embargo allows only the phases where
+/// no staged copy can be lost: `quarantine` (never imported), `aborted`
+/// (cleanup finished), `aborting` (cleanup was authorized and may be retried by
+/// the purge), and `released` (ordinary project). `staging`/`staged`/
+/// `preparing` require the explicit abandon/abort path first.
+pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
+    match fence_db::active(pool, app_id).await {
+        Ok(Some(row)) => return Err(quiesced_error(&row)),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "fence admission read failed");
+            return Err(ApiError::internal("project fence state is unavailable"));
+        }
+    }
+    match crate::db::embargo::get(pool, app_id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(row))
+            if matches!(
+                row.phase.as_str(),
+                "quarantine" | "aborted" | "aborting" | "released"
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(Some(row)) => Err(embargoed_error(&row)),
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "embargo admission read failed");
+            Err(ApiError::internal(
+                "project write embargo state is unavailable",
+            ))
+        }
+    }
+}
+
 /// The typed `409 project_quiesced` the fence routes and the guarded settings
 /// writers share.
 fn quiesced_error(row: &fence_db::FenceRow) -> ApiError {
@@ -316,6 +351,28 @@ pub async fn quiesce(
         return Err(ApiError::conflict(
             "the project is being deleted; a fence cannot own its source",
         ));
+    }
+    // A destination that is still scratch (quarantine/staging/staged/aborting)
+    // is not a consistent reverse source. Only a prepared or released
+    // destination may request the certified source quiesce; `held` or a
+    // missing scratch phase is never that proof.
+    match crate::db::embargo::reverse_ineligible(&state.pool, &app.id).await {
+        Ok(None) => {}
+        Ok(Some(phase)) => {
+            audit(state, access, "fence.quiesce", &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "project_embargo_not_reverse_eligible",
+                format!(
+                    "project embargo is {phase}; only a prepared or released destination may request a source quiesce for reverse"
+                ),
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(app_id = %app.id, error = %e, "embargo eligibility read failed");
+            return Err(ApiError::internal(
+                "project write embargo state is unavailable",
+            ));
+        }
     }
     let outcome = quiesce_inner(state, access, &app, key).await;
     let word = match &outcome {

@@ -136,7 +136,7 @@ async fn export_handler(
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not project:deploy for this destination"),
         (status = 404, description = "No such destination project"),
-        (status = 409, description = "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_d1_verification_invalid, transfer_d1_missing_owner, transfer_d1_missing_state, transfer_d1_object_mismatch, transfer_d1_verification_failed, transfer_d1_undeclared_cell, transfer_d1_scratch_not_configured, transfer_d1_scratch_unavailable, transfer_d1_cleanup_pending, transfer_d1_cleanup_settled, transfer_resume_unproven, transfer_scratch_versioned, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, transfer_import_spool_full, transfer_import_timeout, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"),
+        (status = 409, description = "The destination has no matching write embargo or is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_embargo_missing, transfer_destination_embargoed, transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_d1_verification_invalid, transfer_d1_missing_owner, transfer_d1_missing_state, transfer_d1_object_mismatch, transfer_d1_verification_failed, transfer_d1_undeclared_cell, transfer_d1_scratch_not_configured, transfer_d1_scratch_unavailable, transfer_d1_cleanup_pending, transfer_d1_cleanup_settled, transfer_resume_unproven, transfer_scratch_versioned, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, transfer_import_spool_full, transfer_import_timeout, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"),
         (status = 500, description = "Artifact object store, Git WAL, datastore or local spool failure")
     ),
     security(("grant" = []))
@@ -158,12 +158,12 @@ async fn import_handler(
     params(("project_id" = String, Path, description = "Destination project id")),
     request_body = AbandonBody,
     responses(
-        (status = 200, description = "The stuck claim is closed failed and the destination's partial state is cleared; a fresh operationKey starts the next import", body = AbandonReceipt),
+        (status = 200, description = "The stuck claim is closed failed, the staged copy is cleared, and the embargo is aborted; guarded delete is the exit", body = AbandonReceipt),
         (status = 400, description = "Malformed operation key"),
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not project:deploy for this destination"),
         (status = 404, description = "No such destination project"),
-        (status = 409, description = "No claim for this key, the claim is not running, or it was reclaimed concurrently (typed codes: transfer_claim_missing, transfer_claim_not_running, transfer_claim_lost)"),
+        (status = 409, description = "No matching embargo, no claim for this key, the claim is not running, an unsettled staging effect, or a concurrent reclaim (typed codes: transfer_destination_embargo_missing, transfer_destination_embargoed, transfer_claim_missing, transfer_claim_not_running, transfer_claim_unsettled, transfer_claim_lost)"),
         (status = 500, description = "The claim closed but the destination cleanup failed, or a datastore failure")
     ),
     security(("grant" = []))

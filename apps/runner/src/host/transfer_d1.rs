@@ -3908,6 +3908,15 @@ mod tests {
         crate::db::set_project_state(&h.state.pool, &dest.id, "held", "test")
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO project_write_embargo \
+             (app_id, kind, generation, operation_key, phase, created_at, updated_at) \
+             VALUES (?, 'transfer_destination', 'gen-import-1', 'import-1', 'quarantine', 't', 't')",
+        )
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .expect("seed destination embargo");
 
         let secrets = SecretsView {
             exported: false,

@@ -195,8 +195,9 @@ Both operator copy paths exist:
   fence cannot reach the backend after it (the mutation guard plus the durable
   intent), but a write whose acknowledgement was lost stays ambiguous as
   above, so re-verify the destination before cutover.
-- `POST /v2/projects/{id}/transfer/import` is the destination half. It claims
-  the operation after proving the database held and empty, spools and verifies
+- `POST /v2/projects/{id}/transfer/import` is the destination half. It requires
+  the create's `writeEmbargo` for this exact `operationKey`, then claims the
+  operation after proving the database held and empty, spools and verifies
   every artifact object, installs it with preserved headers and read-back
   verification, imports the git bundle, installs secret **names** without
   values, and leaves the project `held` for the owner to activate. A failed or

@@ -7,7 +7,10 @@
 //! never default to this runner's own store.
 //!
 //! The destination contract:
-//! - the project already exists, its edge state is `held`, and it is **empty**:
+//! - the project already exists with a live `project_write_embargo` in
+//!   `quarantine`/`staging` for this exact `operationKey`; `held` and an empty
+//!   table count are never proof that no writer ran;
+//! - its edge state is `held`, and it is **empty**:
 //!   no deployments, previews, env/sealed rows, domains, look tokens, D1
 //!   snapshots/usage, tenant events, Void rows, or armed data intents, and no
 //!   objects under the fleet or git prefixes;
@@ -167,9 +170,10 @@ pub struct AbandonBody {
     pub operation_key: String,
 }
 
-/// Result of abandoning a stuck claim. The destination stays `held`; the
-/// operation key is closed `failed` and cannot be retried, so a fresh key
-/// starts the next import.
+/// Result of abandoning a stuck claim. The operation key is closed `failed`
+/// and its embargo becomes `aborted`: the project stays `held` and must be
+/// deleted through the guarded delete exit before reuse. A fresh key cannot
+/// import into an aborted destination.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AbandonReceipt {
@@ -286,6 +290,13 @@ enum ClaimError {
     NotHeld(String),
     Dirty(&'static str),
     Fenced,
+    /// The destination was not created with a transfer write embargo; a held
+    /// project alone is not proof that no writer ran.
+    EmbargoMissing,
+    /// The embargo belongs to another operation or a phase that cannot import.
+    EmbargoRefused(String),
+    /// The staging claim token/generation no longer owns the embargo.
+    ClaimLost,
     /// A stale running row cannot prove its destination is still held and
     /// clean. Keep every byte; an operator decides, never a blanket delete.
     ResumeUnproven(String),
@@ -510,6 +521,27 @@ async fn import_inner(
                 "the destination project has a live migration fence; an import lock is not a fence",
             ));
         }
+        Err(ClaimError::EmbargoMissing) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_destination_embargo_missing",
+                "the destination has no transfer write embargo; create it with writeEmbargo before importing",
+            ));
+        }
+        Err(ClaimError::EmbargoRefused(detail)) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_destination_embargoed",
+                format!("the destination write embargo refuses this import: {detail}"),
+            ));
+        }
+        Err(ClaimError::ClaimLost) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_claim_lost",
+                "the staging claim no longer owns this destination; nothing was imported",
+            ));
+        }
         Err(ClaimError::ResumeUnproven(detail)) => {
             audit(state, access, &app.id, "denied").await;
             return Err(ApiError::conflict_code("transfer_resume_unproven", detail));
@@ -648,11 +680,25 @@ async fn import_inner(
             let cleanup = clear_destination(state, &app).await;
             mark_failed(&state.pool, &app.id, &key, &token).await;
             audit(state, access, &app.id, "failed").await;
-            if let Err(cleanup) = cleanup {
-                tracing::warn!(
-                    error = %format!("{cleanup:#}"),
-                    "transfer import cleanup failed; the destination may hold partial objects"
-                );
+            match cleanup {
+                Ok(()) => {
+                    // The staged copy is verifiably gone and no unsettled
+                    // effect remains: close the destination so an operator can
+                    // delete it instead of leaving a permanent staging dead end.
+                    let _ = crate::db::embargo::mark_aborted_after_cleanup(
+                        &state.pool,
+                        &app.id,
+                        &key,
+                        &token,
+                    )
+                    .await;
+                }
+                Err(cleanup) => {
+                    tracing::warn!(
+                        error = %format!("{cleanup:#}"),
+                        "transfer import cleanup failed; the destination may hold partial objects"
+                    );
+                }
             }
             Err(error.into_api())
         }
@@ -1800,11 +1846,14 @@ async fn head_sha(bare: &Path) -> Result<Option<String>, Failure> {
 /// Abandon one stuck import claim (`POST …/transfer/import/abandon`). An
 /// operator uses this when the import process is known to be dead and the
 /// one-hour stale lease is too long to wait: the running claim is closed
-/// `failed` (fenced on its own `started_at` token, so a concurrent stale
-/// reclaim can never be closed by mistake) and the destination's partial
-/// fleet/git state is cleared. A live import must not be abandoned: it will
-/// keep writing until its next claim check, so only use this for a process
-/// that is gone.
+/// `failed` (fenced on its own `started_at` token and the exact staging claim
+/// token, so a concurrent stale reclaim can never be closed by mistake) and
+/// the destination's partial fleet/git state is cleared. The intent count is
+/// checked in the same transaction as the phase CAS: an unsettled remote write
+/// refuses the abort before any delete. On success the embargo becomes
+/// `aborted`; guarded delete is the exit. A live import must not be abandoned:
+/// it will keep writing until its next claim check, so only use this for a
+/// process that is gone.
 pub async fn abandon(
     state: &AppState,
     access: &Access,
@@ -1830,16 +1879,13 @@ pub async fn abandon(
     // claim then answers `not running`/`missing` instead of being closed.
     let _lifecycle = project_lock::acquire(&app.id).await;
 
-    let mut tx = authority::begin_immediate(&state.pool)
-        .await
-        .map_err(db_internal)?;
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT status, started_at FROM transfer_import \
          WHERE project_id = ? AND operation_key = ?",
     )
     .bind(&app.id)
     .bind(&key)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&state.pool)
     .await
     .map_err(db_internal)?;
     let Some((status, token)) = row else {
@@ -1856,6 +1902,70 @@ pub async fn abandon(
             format!("the import claim is already {status}"),
         ));
     }
+    // Abandon is a transfer-destination operation: the exact staging claim
+    // (not age, not held) authorizes closing it. The intent count is checked
+    // in the same transaction as the phase CAS, so an uncertain remote write
+    // never lets this path delete the staged copy.
+    let embargo = crate::db::embargo::get(&state.pool, &app.id)
+        .await
+        .map_err(db_internal)?
+        .ok_or_else(|| {
+            ApiError::conflict_code(
+                "transfer_destination_embargo_missing",
+                "the destination has no transfer write embargo",
+            )
+        })?;
+    if embargo.operation_key != key {
+        audit(state, access, &app.id, "denied").await;
+        return Err(ApiError::conflict_code(
+            "transfer_destination_embargoed",
+            "the write embargo belongs to another operationKey",
+        ));
+    }
+    if embargo.phase != "staging" {
+        audit(state, access, &app.id, "denied").await;
+        return Err(ApiError::conflict_code(
+            "transfer_destination_embargoed",
+            format!(
+                "the write embargo is {:?}; only staging can be abandoned",
+                embargo.phase
+            ),
+        ));
+    }
+    let abort_token = crate::models::new_id();
+    match crate::db::embargo::begin_abort(
+        &state.pool,
+        &app.id,
+        &embargo.generation,
+        &token,
+        &abort_token,
+    )
+    .await
+    .map_err(db_internal)?
+    {
+        crate::db::embargo::AbortOutcome::Aborting(_) => {}
+        crate::db::embargo::AbortOutcome::Unsettled(count) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_claim_unsettled",
+                format!("{count} staging effects are unsettled; the staged copy cannot be deleted"),
+            ));
+        }
+        crate::db::embargo::AbortOutcome::Missing => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_destination_embargo_missing",
+                "the write embargo disappeared; no cleanup is authorized",
+            ));
+        }
+        crate::db::embargo::AbortOutcome::Refused => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_claim_lost",
+                "the staging claim no longer owns the write embargo; nothing was abandoned",
+            ));
+        }
+    }
     let closed = sqlx::query(
         "UPDATE transfer_import SET status = 'failed', finished_at = ? \
          WHERE project_id = ? AND operation_key = ? AND status = 'running' \
@@ -1865,7 +1975,7 @@ pub async fn abandon(
     .bind(&app.id)
     .bind(&key)
     .bind(&token)
-    .execute(&mut *tx)
+    .execute(&state.pool)
     .await
     .map_err(db_internal)?;
     if closed.rows_affected() != 1 {
@@ -1875,7 +1985,6 @@ pub async fn abandon(
             "another caller closed or reclaimed this import claim; nothing was abandoned",
         ));
     }
-    tx.commit().await.map_err(db_internal)?;
 
     if let Err(error) = clear_destination(state, &app).await {
         audit(state, access, &app.id, "failed").await;
@@ -1885,6 +1994,15 @@ pub async fn abandon(
         );
         return Err(ApiError::internal_fixed(
             "runner closed the claim but could not clear the destination",
+        ));
+    }
+    let finished =
+        crate::db::embargo::finish_abort(&state.pool, &app.id, &embargo.generation, &abort_token)
+            .await
+            .map_err(db_internal)?;
+    if finished.is_none() {
+        return Err(ApiError::internal_fixed(
+            "runner cleared the destination but could not close its write embargo",
         ));
     }
     audit(state, access, &app.id, "abandoned").await;
@@ -1972,6 +2090,28 @@ async fn claim(
     let mut tx = authority::begin_immediate(pool)
         .await
         .map_err(ClaimError::Sql)?;
+    // The destination's positive proof is its embargo row, read in this same
+    // write transaction. A held app with no row is not evidence; a row owned
+    // by another operation or a later phase cannot be imported into.
+    let embargo: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT phase, operation_key, claim_token, generation \
+         FROM project_write_embargo WHERE app_id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    let Some((embargo_phase, embargo_key, embargo_claim, embargo_generation)) = embargo else {
+        return Err(ClaimError::EmbargoMissing);
+    };
+    if !matches!(
+        embargo_phase.as_str(),
+        "quarantine" | "staging" | "staged" | "aborted"
+    ) {
+        return Err(ClaimError::EmbargoRefused(format!(
+            "the embargo is in phase {embargo_phase:?}"
+        )));
+    }
     let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT body_hash, status, receipt, started_at FROM transfer_import \
          WHERE project_id = ? AND operation_key = ?",
@@ -1984,23 +2124,59 @@ async fn claim(
 
     if let Some((stored_hash, status, receipt, started_at)) = row {
         if stored_hash != hash {
+            if embargo_key != key {
+                return Err(ClaimError::EmbargoRefused(format!(
+                    "the embargo belongs to operation {embargo_key:?}"
+                )));
+            }
             return Ok(Claim::Mismatch);
         }
         return match status.as_str() {
-            "completed" => match receipt {
-                Some(json) => match serde_json::from_str::<ImportReceipt>(&json) {
-                    Ok(receipt) => Ok(Claim::Replay(Box::new(receipt))),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "stored import receipt is unreadable");
-                        Err(ClaimError::Corrupt(
-                            "stored import receipt is unreadable".into(),
-                        ))
-                    }
-                },
-                None => Err(ClaimError::Corrupt("stored import receipt is empty".into())),
-            },
-            "cleanup" => Ok(Claim::Cleanup),
+            "completed" => {
+                if embargo_key != key {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "the embargo belongs to operation {embargo_key:?}"
+                    )));
+                }
+                if embargo_phase != "staged" {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "a completed import requires a staged embargo, found {embargo_phase:?}"
+                    )));
+                }
+                match receipt {
+                    Some(json) => match serde_json::from_str::<ImportReceipt>(&json) {
+                        Ok(receipt) => Ok(Claim::Replay(Box::new(receipt))),
+                        Err(error) => {
+                            tracing::warn!(error = %error, "stored import receipt is unreadable");
+                            Err(ClaimError::Corrupt(
+                                "stored import receipt is unreadable".into(),
+                            ))
+                        }
+                    },
+                    None => Err(ClaimError::Corrupt("stored import receipt is empty".into())),
+                }
+            }
+            "cleanup" => {
+                // A cleanup claim only settles old scratch; it never writes the
+                // destination, so it may outlive a newer operation binding.
+                if !matches!(embargo_phase.as_str(), "staging" | "staged") {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "a cleanup claim requires a staging or staged embargo, found {embargo_phase:?}"
+                    )));
+                }
+                Ok(Claim::Cleanup)
+            }
             "running" => {
+                if embargo_key != key {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "the embargo belongs to operation {embargo_key:?}"
+                    )));
+                }
+                if embargo_phase != "staging" {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "a running import requires a staging embargo, found {embargo_phase:?}"
+                    )));
+                }
                 let stale = crate::models::parse_time(&started_at)
                     .map(|started| {
                         chrono::Utc::now()
@@ -2012,12 +2188,34 @@ async fn claim(
                 if !stale {
                     return Ok(Claim::InProgress);
                 }
+                // The stale reclaim is authorized by the exact claim token
+                // still stored on the embargo, not by age alone.
+                if embargo_claim.as_deref() != Some(started_at.as_str()) {
+                    return Err(ClaimError::ClaimLost);
+                }
                 // A stale row proves only that its writer stopped. Reclaim
                 // it only while the destination is still held, empty,
                 // unfenced and has no newer claim; otherwise keep every byte
                 // and let the operator decide.
                 prove_resumable(&mut tx, project_id, key).await?;
                 let token = crate::models::now_iso();
+                let bound = sqlx::query(
+                    "UPDATE project_write_embargo SET claim_token = ?, updated_at = ? \
+                     WHERE app_id = ? AND generation = ? AND operation_key = ? \
+                     AND phase = 'staging' AND claim_token = ?",
+                )
+                .bind(&token)
+                .bind(&token)
+                .bind(project_id)
+                .bind(&embargo_generation)
+                .bind(key)
+                .bind(&started_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(ClaimError::Sql)?;
+                if bound.rows_affected() != 1 {
+                    return Err(ClaimError::ClaimLost);
+                }
                 let reset = sqlx::query(
                     "UPDATE transfer_import SET status = 'running', started_at = ?, \
                      finished_at = NULL, receipt = NULL \
@@ -2037,6 +2235,19 @@ async fn claim(
                 } else {
                     Ok(Claim::InProgress)
                 }
+            }
+            "failed" => {
+                if embargo_key != key {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "the embargo belongs to operation {embargo_key:?}"
+                    )));
+                }
+                if !matches!(embargo_phase.as_str(), "staging" | "staged" | "aborted") {
+                    return Err(ClaimError::EmbargoRefused(format!(
+                        "a failed import requires a staging, staged or aborted embargo, found {embargo_phase:?}"
+                    )));
+                }
+                Ok(Claim::Failed)
             }
             _ => Ok(Claim::Failed),
         };
@@ -2099,7 +2310,37 @@ async fn claim(
             return Err(ClaimError::Dirty(reason));
         }
     }
+    if cleanup.is_some() || cleanup_owner.is_some() {
+        return Ok(Claim::CleanupPending);
+    }
+    if embargo_key != key {
+        return Err(ClaimError::EmbargoRefused(format!(
+            "the embargo belongs to operation {embargo_key:?}"
+        )));
+    }
+    if embargo_phase != "quarantine" {
+        return Err(ClaimError::EmbargoRefused(format!(
+            "a fresh import requires a quarantine embargo, found {embargo_phase:?}"
+        )));
+    }
     let token = crate::models::now_iso();
+    let bound = sqlx::query(
+        "UPDATE project_write_embargo SET phase = 'staging', claim_token = ?, updated_at = ? \
+         WHERE app_id = ? AND generation = ? AND operation_key = ? AND phase = 'quarantine'",
+    )
+    .bind(&token)
+    .bind(&token)
+    .bind(project_id)
+    .bind(&embargo_generation)
+    .bind(key)
+    .execute(&mut *tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    if bound.rows_affected() != 1 {
+        return Err(ClaimError::EmbargoRefused(
+            "the quarantine row changed before staging could begin".into(),
+        ));
+    }
     sqlx::query(
         "INSERT INTO transfer_import \
          (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
@@ -2287,6 +2528,23 @@ async fn complete(
         Some((status, started_at)) if status == "running" && started_at == token => {}
         _ => return Err(Failure::ClaimLost),
     }
+    // The embargo must still be staging under this exact claim. This is the
+    // positive proof that the completion is the importer that staged the
+    // bytes; a stale claim or an abort rolls the metadata commit back.
+    let embargo: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT phase, operation_key, claim_token, generation \
+         FROM project_write_embargo WHERE app_id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| Failure::Internal(error.into()))?;
+    let Some((phase, operation_key, claim_token, generation)) = embargo else {
+        return Err(Failure::ClaimLost);
+    };
+    if phase != "staging" || operation_key != key || claim_token.as_deref() != Some(token) {
+        return Err(Failure::ClaimLost);
+    }
     // The destination must still be held, and the full emptiness predicate
     // must still hold: a deploy, domain, preview, D1, event or other row that
     // appeared while the objects were installed must fail the import instead
@@ -2403,6 +2661,23 @@ async fn complete(
     }
 
     let json = serde_json::to_string(receipt).map_err(|error| Failure::Internal(error.into()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(json.as_bytes());
+    let receipt_sha256 = crate::replay_scenario::hex_digest(hasher.finalize().as_slice());
+    let staged = crate::db::embargo::mark_staged_tx(
+        &mut tx,
+        project_id,
+        &generation,
+        key,
+        token,
+        &receipt.manifest_sha256,
+        &receipt_sha256,
+    )
+    .await
+    .map_err(|error| Failure::Internal(error.into()))?;
+    if !staged {
+        return Err(Failure::ClaimLost);
+    }
     let done = sqlx::query(
         "UPDATE transfer_import SET status = 'completed', receipt = ?, finished_at = ? \
          WHERE project_id = ? AND operation_key = ? AND status = 'running' \
@@ -3052,6 +3327,50 @@ mod tests {
         sha
     }
 
+    async fn stage_embargo(h: &Harness, dest: &App, operation_key: &str, claim_token: &str) {
+        sqlx::query(
+            "UPDATE project_write_embargo SET phase = 'staging', operation_key = ?, \
+             claim_token = ?, updated_at = ? WHERE app_id = ?",
+        )
+        .bind(operation_key)
+        .bind(claim_token)
+        .bind(crate::models::now_iso())
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .expect("stage embargo");
+    }
+
+    async fn reset_quarantine(h: &Harness, dest: &App, operation_key: &str) {
+        sqlx::query(
+            "UPDATE project_write_embargo SET phase = 'quarantine', operation_key = ?, \
+             claim_token = NULL, staged_sha = NULL, staged_receipt_sha256 = NULL, \
+             abort_token = NULL, updated_at = ? WHERE app_id = ?",
+        )
+        .bind(operation_key)
+        .bind(crate::models::now_iso())
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .expect("reset embargo");
+    }
+
+    async fn quarantine(h: &Harness, dest: &App, operation_key: &str) {
+        sqlx::query(
+            "INSERT INTO project_write_embargo \
+             (app_id, kind, generation, operation_key, phase, created_at, updated_at) \
+             VALUES (?, 'transfer_destination', ?, ?, 'quarantine', ?, ?)",
+        )
+        .bind(&dest.id)
+        .bind(format!("gen-{}", crate::models::new_id()))
+        .bind(operation_key)
+        .bind(crate::models::now_iso())
+        .bind(crate::models::now_iso())
+        .execute(&h.state.pool)
+        .await
+        .expect("seed quarantine embargo");
+    }
+
     async fn certified_fence(h: &Harness, app: &App, fence_id: &str) {
         let begun = crate::db::fence::begin(&h.state.pool, &app.id, fence_id, fence_id, "svc")
             .await
@@ -3208,6 +3527,7 @@ mod tests {
         crate::db::set_project_state(&h.state.pool, &dest.id, "held", "test")
             .await
             .unwrap();
+        quarantine(h, &dest, "import-1").await;
         (receipt, dest, sha)
     }
 
@@ -3232,6 +3552,19 @@ mod tests {
     }
 
     async fn call_import(h: &Harness, token: &str, dest: &App, body: Value) -> (StatusCode, Value) {
+        if let Some(key) = body.get("operationKey").and_then(Value::as_str) {
+            // Tests may choose a different first-import key; a real caller
+            // would have supplied it to create's writeEmbargo. A destination
+            // already past quarantine keeps its original operation binding.
+            let _ = sqlx::query(
+                "UPDATE project_write_embargo SET operation_key = ? \
+                 WHERE app_id = ? AND phase = 'quarantine'",
+            )
+            .bind(key)
+            .bind(&dest.id)
+            .execute(&h.state.pool)
+            .await;
+        }
         post(
             h,
             &format!("/v2/projects/{}/transfer/import", dest.id),
@@ -3507,7 +3840,12 @@ mod tests {
     async fn refuses_a_dirty_destination_atomically() {
         let (h, endpoint, artifacts) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
-        crate::db::set_env(&h.state.pool, &dest.id, "EXISTING", "1")
+        // Raw row: the guarded writer correctly refuses an embargoed
+        // destination, so this test seeds the dirty state below that gate.
+        sqlx::query("INSERT INTO app_env (app_id, name, value, updated_at, source) VALUES (?, 'EXISTING', '1', ?, '')")
+            .bind(&dest.id)
+            .bind(crate::models::now_iso())
+            .execute(&h.state.pool)
             .await
             .unwrap();
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
@@ -3524,6 +3862,89 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn an_import_without_an_embargo_is_refused_before_any_effect() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        sqlx::query("DELETE FROM project_write_embargo WHERE app_id = ?")
+            .bind(&dest.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, error) = post(
+            &h,
+            &format!("/v2/projects/{}/transfer/import", dest.id),
+            Some(&token),
+            import_body(&endpoint, &receipt),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(
+            error["code"], "transfer_destination_embargo_missing",
+            "{error}"
+        );
+        assert!(fleet_keys(&h).is_empty(), "no destination write ran");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM transfer_import WHERE project_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "the refused claim left no row");
+    }
+
+    #[tokio::test]
+    async fn an_import_for_another_operation_is_refused_before_any_effect() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let mut body = import_body(&endpoint, &receipt);
+        body["operationKey"] = json!("someone-else");
+        let (status, error) = post(
+            &h,
+            &format!("/v2/projects/{}/transfer/import", dest.id),
+            Some(&token),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_destination_embargoed", "{error}");
+        assert!(fleet_keys(&h).is_empty(), "no destination write ran");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM transfer_import WHERE project_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "the refused claim left no row");
+    }
+
+    #[tokio::test]
+    async fn a_quarantine_destination_has_a_guarded_delete_exit() {
+        let (h, endpoint, _artifacts) = artifact_harness().await;
+        let objects = h.s3_objects.clone();
+        let (_, dest, _) = export_fixture(&h, &endpoint, &objects).await;
+        let token = grant(&h, &["instance:projects"], "instance", None).await;
+        let request = Request::delete(format!("/v2/projects/{}", dest.id))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "a quarantine destination must not dead-end: {}",
+            response.status()
+        );
+        assert!(
+            crate::db::get_app(&h.state.pool, &dest.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the guarded delete removed the never-imported destination"
+        );
     }
 
     #[tokio::test]
@@ -3549,6 +3970,7 @@ mod tests {
         );
         let mut tampered = import_body(&endpoint, &receipt);
         tampered["operationKey"] = json!("import-tampered");
+        reset_quarantine(&h, &dest, "import-tampered").await;
         let (status, error) = call_import(&h, &token, &dest, tampered).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "transfer_object_mismatch");
@@ -3862,6 +4284,7 @@ mod tests {
         });
         let mut secrets_body = import_body(&endpoint, &secrets);
         secrets_body["operationKey"] = json!("import-secrets");
+        reset_quarantine(&h, &dest, "import-secrets").await;
         let (status, error) = call_import(&h, &token, &dest, secrets_body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "transfer_manifest_invalid");
@@ -3874,6 +4297,7 @@ mod tests {
         d1["d1"] = manifest["d1"].clone();
         let mut d1_body = import_body(&endpoint, &d1);
         d1_body["operationKey"] = json!("import-d1");
+        reset_quarantine(&h, &dest, "import-d1").await;
         let (status, error) = call_import(&h, &token, &dest, d1_body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "transfer_manifest_invalid");
@@ -3948,6 +4372,7 @@ mod tests {
         );
         let mut retry = import_body(&endpoint, &receipt);
         retry["operationKey"] = json!("import-2");
+        reset_quarantine(&h, &dest, "import-2").await;
         let (status, imported) = call_import(&h, &token, &dest, retry).await;
         assert_eq!(status, StatusCode::OK, "{imported}");
         assert_eq!(
@@ -3973,6 +4398,7 @@ mod tests {
         .execute(&h.state.pool)
         .await
         .unwrap();
+        stage_embargo(&h, &dest, "import-1", "2000-01-01T00:00:00.000Z").await;
         // A previous run wrote one object and initialized git before dying.
         seed(
             &h.s3_objects,
@@ -4019,6 +4445,7 @@ mod tests {
         .execute(&h.state.pool)
         .await
         .unwrap();
+        stage_embargo(&h, &dest, "import-1", "2000-01-01T00:00:00.000Z").await;
 
         let (status, imported) = call_import(&h, &token, &dest, body).await;
         assert_eq!(status, StatusCode::OK, "{imported}");
@@ -4059,6 +4486,7 @@ mod tests {
         .execute(&h.state.pool)
         .await
         .unwrap();
+        stage_embargo(&h, &dest, "import-1", "2000-01-01T00:00:00.000Z").await;
 
         let (status, error) = call_import(&h, &token, &dest, body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
@@ -4138,6 +4566,7 @@ mod tests {
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
         let hash = import_hash(&h, &dest, &body).await;
+        let live_token = crate::models::now_iso();
         sqlx::query(
             "INSERT INTO transfer_import \
              (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
@@ -4145,10 +4574,11 @@ mod tests {
         )
         .bind(&dest.id)
         .bind(&hash)
-        .bind(crate::models::now_iso())
+        .bind(&live_token)
         .execute(&h.state.pool)
         .await
         .unwrap();
+        stage_embargo(&h, &dest, "import-live", &live_token).await;
         let mut live = body.clone();
         live["operationKey"] = json!("import-live");
         let (status, error) = call_import(&h, &token, &dest, live).await;
@@ -4163,6 +4593,14 @@ mod tests {
         .bind(&dest.id)
         .bind(crate::models::now_iso())
         .bind(crate::models::now_iso())
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE project_write_embargo SET phase = 'staged', operation_key = 'import-mismatch' \
+             WHERE app_id = ?",
+        )
+        .bind(&dest.id)
         .execute(&h.state.pool)
         .await
         .unwrap();
@@ -4241,6 +4679,8 @@ mod tests {
         .execute(&h.state.pool)
         .await
         .unwrap();
+        quarantine(&h, &app, "import-1").await;
+        stage_embargo(&h, &app, "import-1", "token-1").await;
         // A domain appeared while the objects were being installed: the
         // completion transaction must refuse instead of overwriting it.
         sqlx::query(
@@ -4454,6 +4894,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandon_requires_the_matching_embargo_operation() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'stuck', 'test', ?, 'running', NULL, '2026-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        stage_embargo(&h, &dest, "another-operation", "2026-01-01T00:00:00.000Z").await;
+
+        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_destination_embargoed", "{error}");
+        let claim: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'stuck'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim.0, "running", "the claim stays open");
+        assert!(fleet_keys(&h).is_empty(), "no cleanup delete ran");
+    }
+
+    #[tokio::test]
+    async fn abandon_refuses_an_unsettled_staging_effect_before_any_delete() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'stuck', 'test', ?, 'running', NULL, '2026-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        stage_embargo(&h, &dest, "stuck", "2026-01-01T00:00:00.000Z").await;
+        sqlx::query(
+            "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
+             VALUES ('intent-1', ?, 'put', 't')",
+        )
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_claim_unsettled", "{error}");
+        let claim: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'stuck'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim.0, "running", "the claim stays open");
+        let phase: (String,) =
+            sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "staging", "the embargo did not move");
+        assert!(fleet_keys(&h).is_empty(), "no cleanup delete ran");
+    }
+
+    #[tokio::test]
     async fn an_operator_can_abandon_a_stuck_claim_before_the_stale_lease() {
         let (h, endpoint, artifacts) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
@@ -4470,6 +4993,7 @@ mod tests {
         .execute(&h.state.pool)
         .await
         .unwrap();
+        stage_embargo(&h, &dest, "stuck", "2026-01-01T00:00:00.000Z").await;
         // The dead run left one object and initialized the mirror.
         seed(
             &h.s3_objects,

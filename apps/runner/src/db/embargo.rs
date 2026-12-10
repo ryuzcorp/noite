@@ -10,12 +10,33 @@
 //! A malformed phase fails closed. The row is created in the same transaction
 //! as the app row by the create slice, so no observer can see a default-active
 //! destination before its guard.
+//!
+//! No expiry, timeout, missing row or stale token authorizes cleanup or a
+//! native restore. A stage effect is settled only by a definitive
+//! acknowledgement; a lost response or restart leaves its
+//! `project_data_intent` row in place, and an abort refuses to delete while any
+//! such effect is unsettled.
+//!
+//! ## Release is not a direct CAS
+//!
+//! There is deliberately no `preparing -> released` transition here. A future
+//! release must consume, inside one already-open transaction, the exact
+//! projection tuple (project id, operation id, guard generation, staged
+//! receipt digest, target id, serving attempt id, generation, serving sha,
+//! structural manifestSha256, expected domain/zone proof), require the
+//! projection's `Verified`/`VerifiedNoConfig` association with no issues and
+//! exact expected bindings, and pair it with runner-owned Cello
+//! activation/publish evidence bound to the same serving attempt. A
+//! structural projection alone never proves live runtime, and no expiry path
+//! may authorize restore. General writers stay embargoed until the guarded
+//! adoption receipt/replay; the source stays fenced.
 
 use sqlx::{Sqlite, SqlitePool};
 
 /// One project's durable embargo row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Row {
+    pub kind: String,
     pub operation_key: String,
     pub generation: String,
     pub phase: String,
@@ -29,7 +50,7 @@ impl Row {
     }
 }
 
-const SELECT: &str = "SELECT operation_key, generation, phase \
+const SELECT: &str = "SELECT kind, operation_key, generation, phase \
      FROM project_write_embargo WHERE app_id = ?";
 
 /// Load one row through any executor (a pool, or the transaction a guarded
@@ -50,7 +71,17 @@ pub(crate) async fn active(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Opti
     blocking(pool, app_id).await
 }
 
-const RETURNING: &str = "RETURNING operation_key, generation, phase";
+/// The row in any phase, including `released`. Callers must not treat a
+/// missing row as a claim that a create was plain; a pending identity with no
+/// row is exactly what the create adoption check refuses.
+pub(crate) async fn get(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Option<Row>> {
+    sqlx::query_as::<_, Row>(SELECT)
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await
+}
+
+const RETURNING: &str = "RETURNING kind, operation_key, generation, phase";
 
 /// Enter `staging` for one exact operation. `None` means the row is gone,
 /// belongs to another generation/operation, or is in a phase that cannot
@@ -134,21 +165,56 @@ pub(crate) async fn begin_prepare(
     .await
 }
 
-/// L1-only forward abort CAS. Do not wire a route to this function: it has no
-/// `project_data_intent` count and no claim-token settlement, so it cannot
-/// prove that admitted staging effects drained. L2 replaces this function with
-/// the intent-counting `AbortOutcome` version before any abort is exposed.
+/// What a begin-abort found. `Unsettled` and `Missing` are deliberate
+/// refusals, not cleanup permissions: an abort may delete only after the
+/// caller has durably excluded every admitted staging effect.
+#[allow(dead_code)] // wired by the inbound abort slice
+#[derive(Debug)]
+pub(crate) enum AbortOutcome {
+    Aborting(Row),
+    /// Stage PUT/git effects still have an unknown remote outcome.
+    Unsettled(i64),
+    /// No embargo row exists; a deleted/missing row is never proof.
+    Missing,
+    /// The exact generation or phase did not match.
+    Refused,
+}
+
+/// Take the destination for abort. One immediate transaction closes
+/// admissions (the phase CAS) and checks the durable staging effects; if any
+/// `project_data_intent` remains, nothing changes and the caller must not
+/// delete. A lost response or restart leaves that row in place by design.
 #[allow(dead_code)] // wired by the inbound abort slice
 pub(crate) async fn begin_abort(
     pool: &SqlitePool,
     app_id: &str,
     generation: &str,
+    claim_token: &str,
     abort_token: &str,
-) -> sqlx::Result<Option<Row>> {
+) -> sqlx::Result<AbortOutcome> {
+    let mut tx = crate::authority::begin_immediate(pool).await?;
+    let exists: Option<(String,)> =
+        sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((phase,)) = exists else {
+        tx.rollback().await?;
+        return Ok(AbortOutcome::Missing);
+    };
+    let unsettled: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_data_intent WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if unsettled > 0 {
+        tx.rollback().await?;
+        return Ok(AbortOutcome::Unsettled(unsettled));
+    }
     let now = crate::models::now_iso();
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+    let row = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "UPDATE project_write_embargo SET phase = 'aborting', abort_token = ?, updated_at = ? \
-         WHERE app_id = ? AND generation = ? AND phase IN ('staging','staged') \
+         WHERE app_id = ? AND generation = ? AND phase = ? AND claim_token = ? \
          AND prepared_at IS NULL AND released_at IS NULL \
          {RETURNING}"
     )))
@@ -156,8 +222,100 @@ pub(crate) async fn begin_abort(
     .bind(&now)
     .bind(app_id)
     .bind(generation)
-    .fetch_optional(pool)
-    .await
+    .bind(&phase)
+    .bind(claim_token)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match row {
+        Some(row) => {
+            tx.commit().await?;
+            Ok(AbortOutcome::Aborting(row))
+        }
+        None => {
+            tx.rollback().await?;
+            Ok(AbortOutcome::Refused)
+        }
+    }
+}
+
+/// Whether a certified source quiesce may be requested for reverse. A
+/// destination that is still `quarantine`/`staging`/`staged`/`aborting` is
+/// scratch, not a consistent source; `preparing` and `released` are eligible.
+/// No row means an ordinary project with no embargo.
+#[allow(dead_code)] // wired by the inbound fence/reverse slice
+pub(crate) async fn reverse_ineligible(
+    pool: &SqlitePool,
+    app_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    match row {
+        None => Ok(None),
+        Some((phase,)) if phase == "preparing" || phase == "released" => Ok(None),
+        Some((phase,)) => Ok(Some(phase)),
+    }
+}
+
+/// Close a successful import inside the completion transaction. The exact
+/// operation/claim are the CAS; if either is stale the metadata commit rolls
+/// back with it.
+pub(crate) async fn mark_staged_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    app_id: &str,
+    generation: &str,
+    operation_key: &str,
+    claim_token: &str,
+    staged_sha: &str,
+    receipt_sha256: &str,
+) -> sqlx::Result<bool> {
+    let now = crate::models::now_iso();
+    let done = sqlx::query(
+        "UPDATE project_write_embargo SET phase = 'staged', staged_at = ?, \
+         staged_sha = ?, staged_receipt_sha256 = ?, updated_at = ? \
+         WHERE app_id = ? AND generation = ? AND operation_key = ? \
+         AND phase = 'staging' AND claim_token = ?",
+    )
+    .bind(&now)
+    .bind(staged_sha)
+    .bind(receipt_sha256)
+    .bind(&now)
+    .bind(app_id)
+    .bind(generation)
+    .bind(operation_key)
+    .bind(claim_token)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Close a destination after the importer cleared every staged object and no
+/// unsettled staging effect remains. This is the failed-import exit; the
+/// operator's abandon path uses [`begin_abort`]/[`finish_abort`] instead.
+pub(crate) async fn mark_aborted_after_cleanup(
+    pool: &SqlitePool,
+    app_id: &str,
+    operation_key: &str,
+    claim_token: &str,
+) -> sqlx::Result<bool> {
+    let now = crate::models::now_iso();
+    let done = sqlx::query(
+        "UPDATE project_write_embargo SET phase = 'aborted', aborted_at = ?, updated_at = ? \
+         WHERE app_id = ? AND operation_key = ? AND claim_token = ? \
+         AND phase IN ('staging','staged') \
+         AND NOT EXISTS (SELECT 1 FROM project_data_intent WHERE project_data_intent.app_id = ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(app_id)
+    .bind(operation_key)
+    .bind(claim_token)
+    .bind(app_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 /// Finish the deletion only after the caller proved the staged copy empty.
@@ -262,6 +420,7 @@ mod tests {
         // The table CHECK prevents this shape in production; the read helper
         // must still treat any non-`released` value as a live hold.
         let row = Row {
+            kind: "transfer_destination".into(),
             operation_key: "op-1".into(),
             generation: "gen-1".into(),
             phase: "bogus".into(),
@@ -425,19 +584,23 @@ mod tests {
             .expect("mark")
             .expect("staged");
         assert_eq!(staged.phase, "staged");
-        assert!(begin_abort(&pool, "destination", "gen-wrong", "abort-1")
-            .await
-            .expect("abort")
-            .is_none());
+        assert!(matches!(
+            begin_abort(&pool, "destination", "gen-wrong", "claim-1", "abort-1")
+                .await
+                .expect("abort"),
+            AbortOutcome::Refused
+        ));
         let prepared = begin_prepare(&pool, "destination", "gen-1", "sha")
             .await
             .expect("prepare")
             .expect("preparing");
         assert_eq!(prepared.phase, "preparing");
-        assert!(begin_abort(&pool, "destination", "gen-1", "abort-1")
-            .await
-            .expect("abort")
-            .is_none());
+        assert!(matches!(
+            begin_abort(&pool, "destination", "gen-1", "claim-1", "abort-1")
+                .await
+                .expect("abort"),
+            AbortOutcome::Refused
+        ));
     }
 
     #[tokio::test]
@@ -445,10 +608,18 @@ mod tests {
         let (pool, _guard) = pool().await;
         seed_app(&pool, "destination").await;
         seed_embargo(&pool, "destination", "staged").await;
-        let aborting = begin_abort(&pool, "destination", "gen-1", "abort-1")
+        sqlx::query("UPDATE project_write_embargo SET claim_token = 'claim-1' WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
             .await
-            .expect("abort")
-            .expect("aborting");
+            .expect("claim token");
+        let AbortOutcome::Aborting(aborting) =
+            begin_abort(&pool, "destination", "gen-1", "claim-1", "abort-1")
+                .await
+                .expect("abort")
+        else {
+            panic!("a settled staged destination can abort");
+        };
         assert_eq!(aborting.phase, "aborting");
         let aborted = finish_abort(&pool, "destination", "gen-1", "abort-1")
             .await
@@ -461,7 +632,7 @@ mod tests {
             .is_none());
     }
     #[tokio::test]
-    async fn certified_reverse_can_fence_a_prepared_or_released_destination() {
+    async fn reverse_eligible_can_fence_a_prepared_or_released_destination() {
         let (pool, _guard) = pool().await;
         seed_app(&pool, "destination").await;
         for (phase, fence_id) in [
@@ -480,13 +651,20 @@ mod tests {
                 .expect("reset embargo");
             seed_embargo(&pool, "destination", phase).await;
             assert!(
+                reverse_ineligible(&pool, "destination")
+                    .await
+                    .expect("eligibility")
+                    .is_none(),
+                "a {phase} destination may request a source quiesce for reverse"
+            );
+            assert!(
                 matches!(
                     crate::db::fence::begin(&pool, "destination", fence_id, fence_id, "test")
                         .await
                         .expect("begin fence"),
                     crate::db::fence::BeginFence::Started(_)
                 ),
-                "a {phase} destination must remain certifiable as a reverse source"
+                "a {phase} destination may start a fence; this is not a Preserve receipt"
             );
             assert!(
                 crate::service::fence::require_writable(&pool, "destination")
@@ -496,6 +674,158 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn abort_refuses_while_a_staging_effect_is_unsettled() {
+        let (pool, _guard) = pool().await;
+        seed_app(&pool, "destination").await;
+        seed_embargo(&pool, "destination", "staged").await;
+        sqlx::query("UPDATE project_write_embargo SET claim_token = 'claim-1' WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
+            .await
+            .expect("claim token");
+        sqlx::query(
+            "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
+             VALUES ('intent-1', 'destination', 'put', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("armed effect");
+        assert!(matches!(
+            begin_abort(&pool, "destination", "gen-1", "claim-1", "abort-1")
+                .await
+                .expect("abort"),
+            AbortOutcome::Unsettled(1)
+        ));
+        assert_eq!(
+            active(&pool, "destination")
+                .await
+                .expect("read")
+                .expect("still staged")
+                .phase,
+            "staged",
+            "an unsettled effect must not move the phase"
+        );
+        sqlx::query("DELETE FROM project_data_intent WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
+            .await
+            .expect("settle");
+        assert!(matches!(
+            begin_abort(&pool, "destination", "gen-1", "claim-1", "abort-1")
+                .await
+                .expect("abort"),
+            AbortOutcome::Aborting(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_prepared_or_released_destinations_are_reverse_eligible() {
+        let (pool, _guard) = pool().await;
+        seed_app(&pool, "destination").await;
+        for phase in ["quarantine", "staging", "staged", "aborting", "aborted"] {
+            sqlx::query("DELETE FROM project_write_embargo WHERE app_id = ?")
+                .bind("destination")
+                .execute(&pool)
+                .await
+                .expect("reset");
+            seed_embargo(&pool, "destination", phase).await;
+            assert_eq!(
+                reverse_ineligible(&pool, "destination")
+                    .await
+                    .expect("eligibility"),
+                Some(phase.to_string()),
+                "{phase} is scratch, not a reverse source"
+            );
+        }
+        for phase in ["preparing", "released"] {
+            sqlx::query("DELETE FROM project_write_embargo WHERE app_id = ?")
+                .bind("destination")
+                .execute(&pool)
+                .await
+                .expect("reset");
+            seed_embargo(&pool, "destination", phase).await;
+            assert_eq!(
+                reverse_ineligible(&pool, "destination")
+                    .await
+                    .expect("eligibility"),
+                None,
+                "{phase} may request a certified source quiesce"
+            );
+        }
+        sqlx::query("DELETE FROM project_write_embargo WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        assert_eq!(
+            reverse_ineligible(&pool, "destination")
+                .await
+                .expect("eligibility"),
+            None,
+            "an ordinary project has no embargo eligibility gate"
+        );
+    }
+    #[tokio::test]
+    async fn staging_effects_require_the_exact_claim_and_never_clear_on_retry() {
+        let (pool, _guard) = pool().await;
+        seed_app(&pool, "destination").await;
+        seed_embargo(&pool, "destination", "staging").await;
+        sqlx::query("UPDATE project_write_embargo SET claim_token = 'claim-1' WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
+            .await
+            .expect("claim token");
+
+        assert!(matches!(
+            crate::db::intent::arm_staging(
+                &pool,
+                "destination",
+                "gen-1",
+                "wrong-claim",
+                crate::db::intent::Operation::Put,
+            )
+            .await,
+            Err(crate::db::intent::ArmError::ClaimLost)
+        ));
+        let intent = crate::db::intent::arm_staging(
+            &pool,
+            "destination",
+            "gen-1",
+            "claim-1",
+            crate::db::intent::Operation::Put,
+        )
+        .await
+        .expect("exact claim arms");
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM project_data_intent WHERE app_id = ?")
+                .bind("destination")
+                .fetch_one(&pool)
+                .await
+                .expect("intent count");
+        assert_eq!(count, 1);
+        crate::db::intent::clear(&pool, &intent)
+            .await
+            .expect("settle");
+        // A newer install/abort no longer matches: the next effect refuses.
+        sqlx::query("UPDATE project_write_embargo SET phase = 'aborting' WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
+            .await
+            .expect("abort wins");
+        assert!(matches!(
+            crate::db::intent::arm_staging(
+                &pool,
+                "destination",
+                "gen-1",
+                "claim-1",
+                crate::db::intent::Operation::Put,
+            )
+            .await,
+            Err(crate::db::intent::ArmError::ClaimLost)
+        ));
+    }
+
     #[tokio::test]
     async fn a_live_fence_wins_over_an_embargo_for_writers() {
         let (pool, _guard) = pool().await;
