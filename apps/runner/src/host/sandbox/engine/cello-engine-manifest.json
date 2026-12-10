@@ -1,5 +1,5 @@
 {
-  "cello_version": "0.3.8",
+  "cello_version": "0.3.9",
   "engine_detection": {
     "request": {
       "method": "GET",
