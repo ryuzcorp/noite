@@ -63,6 +63,11 @@ parquet = { version = "59.2.0", default-features = false, features = [
   "lz4",
 ] }
 rusty-s3 = "0.11.0"
+# Detached D1 verification replays Cello's logical dump into a throwaway
+# SQLite file under the same authorizer discipline Cello uses. These features
+# unify with sqlx's already-bundled libsqlite3-sys (0.37), so no second
+# SQLite is linked.
+rusqlite = { version = "0.39", features = ["bundled", "hooks"] }
 instant-xml = "0.7.7"
 # Per-deploy source maps for error symbolication (host/sourcemaps.rs):
 # getsentry's parser/composer (BSD-3-Clause, like the repo's other permissive
