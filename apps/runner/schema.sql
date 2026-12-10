@@ -64,9 +64,9 @@ CREATE TABLE IF NOT EXISTS commit_idempotency (
 -- per-build bundle under `build-checks/<slug>/`), so a later ref move or
 -- draft delete can never change what a queued build reads. `log` keeps the
 -- bounded tail (`log_truncated` records that older bytes were dropped).
--- Terminal rows are receipts: their build_ms reads from `created_at` to
--- `updated_at`, and `finished_at` anchors the documented 24 h read horizon.
--- CREATE-only like every table here.
+-- Terminal rows are receipts: their `build_ms` feed record reads from
+-- `created_at` to `updated_at`, and `finished_at` anchors the documented 24 h
+-- read horizon. CREATE-only like every table here.
 CREATE TABLE IF NOT EXISTS project_build (
   id TEXT PRIMARY KEY NOT NULL,
   project_id TEXT NOT NULL,
@@ -80,7 +80,17 @@ CREATE TABLE IF NOT EXISTS project_build (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   started_at TEXT,
-  finished_at TEXT
+  finished_at TEXT,
+  -- Measured tenant builder stage only: monotonic milliseconds of the shared
+  -- deploy build stage (`deploy::run_build_stage`) from its first tenant step
+  -- (CI workflow, install, or a build command) to that stage finishing or
+  -- failing in this process. Never queue wait, source fetch, sandbox setup,
+  -- deploy-root validation, activation or operator delay. NULL is unknown:
+  -- no builder step ran (rejected/pre-build/no-build), the process crashed or
+  -- its future was cut mid-stage, or the row was already terminal. A
+  -- measured sub-millisecond stage is `0`; an unknown one is never `0`.
+  -- Schema version 302 added it (ALTER, preserving existing rows).
+  build_stage_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_project_build_queue ON project_build(status, created_at);
@@ -178,10 +188,22 @@ CREATE TABLE IF NOT EXISTS deploy (
   -- from the row's own `ERROR:` line. The deploy history shows it in the
   -- row; a successful or in-flight row has none. Schema version 105 added
   -- it. A terminal row is never written again, so `created_at` to
-  -- `updated_at` is how long the deploy took.
+  -- `updated_at` is how long the deploy took (admission to terminal, queue,
+  -- staging and activation included) — that span is not builder time.
   error TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- Measured tenant builder stage only: monotonic milliseconds of
+  -- `deploy::run_build_stage` from its first tenant step (CI workflow,
+  -- install, or a build command) to that stage finishing or failing in this
+  -- process. Never queue/scheduler wait, source fetch, sandbox setup,
+  -- deploy-root validation, migrations, release, activation or operator
+  -- delay. NULL is unknown: no builder step ran (rejected/pre-build/
+  -- no-build), the process crashed or its future was cut mid-stage, or the
+  -- row was already terminal. A measured sub-millisecond stage is `0`; an
+  -- unknown one is never `0`. Schema version 302 added it (ALTER, preserving
+  -- existing rows).
+  build_stage_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_deploy_app ON deploy(app_id);
