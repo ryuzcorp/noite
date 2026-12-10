@@ -317,6 +317,28 @@ pub async fn quiesce(
             "the project is being deleted; a fence cannot own its source",
         ));
     }
+    // A destination that is still scratch (quarantine/staging/staged/aborting)
+    // is not a consistent reverse source. Only a prepared or released
+    // destination may request the certified source quiesce; `held` or a
+    // missing scratch phase is never that proof.
+    match crate::db::embargo::reverse_ineligible(&state.pool, &app.id).await {
+        Ok(None) => {}
+        Ok(Some(phase)) => {
+            audit(state, access, "fence.quiesce", &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "project_embargo_not_reverse_eligible",
+                format!(
+                    "project embargo is {phase}; only a prepared or released destination may request a source quiesce for reverse"
+                ),
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(app_id = %app.id, error = %e, "embargo eligibility read failed");
+            return Err(ApiError::internal(
+                "project write embargo state is unavailable",
+            ));
+        }
+    }
     let outcome = quiesce_inner(state, access, &app, key).await;
     let word = match &outcome {
         Ok(QuiesceOutcome::Quiesced(_)) => "ok",

@@ -54,6 +54,9 @@ pub enum ArmError {
     /// A transfer destination embargo holds the project; the child is never
     /// spawned.
     Embargoed,
+    /// The staging claim token/generation no longer owns this destination;
+    /// a newer install or an abort owns it now.
+    ClaimLost,
     /// The intent row could not be written; fail closed rather than launch an
     /// unrecorded mutation.
     Unavailable(sqlx::Error),
@@ -69,6 +72,7 @@ impl fmt::Display for ArmError {
             Self::Embargoed => {
                 f.write_str("project is a transfer destination; release it before writing")
             }
+            Self::ClaimLost => f.write_str("the staging claim no longer owns this destination"),
             Self::Unavailable(_) => f.write_str("project data intent state is unavailable"),
         }
     }
@@ -78,7 +82,7 @@ impl std::error::Error for ArmError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unavailable(error) => Some(error),
-            Self::ProjectGone | Self::Quiesced | Self::Embargoed => None,
+            Self::ProjectGone | Self::Quiesced | Self::Embargoed | Self::ClaimLost => None,
         }
     }
 }
@@ -140,6 +144,81 @@ pub async fn arm(
     {
         tx.rollback().await.map_err(ArmError::Unavailable)?;
         return Err(ArmError::Embargoed);
+    }
+    let intent_id = crate::models::new_id();
+    let armed_at = now_iso();
+    sqlx::query(
+        "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(&intent_id)
+    .bind(app_id)
+    .bind(operation.as_str())
+    .bind(&armed_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(ArmError::Unavailable)?;
+    tx.commit().await.map_err(ArmError::Unavailable)?;
+    Ok(Intent {
+        app_id: app_id.to_string(),
+        intent_id,
+    })
+}
+
+/// Arm one backend effect owned by an exact staging claim.
+///
+/// Same `BEGIN IMMEDIATE` protocol as [`arm`], but the authority is the
+/// embargo row itself: the project must still be `staging` at the caller's
+/// generation and claim token, and no live fence may hold it. A newer install
+/// or an abort therefore refuses the next effect before it launches. The
+/// returned intent stays armed until a definitive acknowledgement; a lost
+/// response, timeout, restart or expiry must never clear it.
+#[allow(dead_code)] // wired by the inbound import slice
+pub(crate) async fn arm_staging(
+    pool: &SqlitePool,
+    app_id: &str,
+    generation: &str,
+    claim_token: &str,
+    operation: Operation,
+) -> Result<Intent, ArmError> {
+    let mut tx = crate::authority::begin_immediate(pool)
+        .await
+        .map_err(ArmError::Unavailable)?;
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM app WHERE id = ?")
+        .bind(app_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ArmError::Unavailable)?;
+    if exists.is_none() {
+        tx.rollback().await.map_err(ArmError::Unavailable)?;
+        return Err(ArmError::ProjectGone);
+    }
+    let fence: Option<(String,)> =
+        sqlx::query_as("SELECT state FROM project_fence WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ArmError::Unavailable)?;
+    if let Some((state,)) = fence {
+        if state != "resumed" {
+            tx.rollback().await.map_err(ArmError::Unavailable)?;
+            return Err(ArmError::Quiesced);
+        }
+    }
+    let owner: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT phase, generation, claim_token FROM project_write_embargo WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ArmError::Unavailable)?;
+    match owner {
+        Some((phase, row_generation, Some(row_claim)))
+            if phase == "staging" && row_generation == generation && row_claim == claim_token => {}
+        _ => {
+            tx.rollback().await.map_err(ArmError::Unavailable)?;
+            return Err(ArmError::ClaimLost);
+        }
     }
     let intent_id = crate::models::new_id();
     let armed_at = now_iso();

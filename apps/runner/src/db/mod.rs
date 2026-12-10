@@ -49,7 +49,6 @@ pub use apps::{
     write_app_status, NewApp, NewCreatePending, VerifyOutcome, PROJECT_STATES,
 };
 
-#[cfg(test)]
 pub use apps::NewWriteEmbargo;
 
 pub use compaction::{

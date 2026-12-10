@@ -127,6 +127,16 @@ pub struct CreateIdentity {
     pub body_hash: String,
 }
 
+/// The destination embargo a create may ask for. The generation is
+/// server-generated once per committed create and stays in the guard row; a
+/// replay returns that project, never a new generation.
+#[derive(Debug, Clone)]
+pub struct CreateEmbargo {
+    pub kind: String,
+    pub operation_key: String,
+    pub generation: String,
+}
+
 pub async fn create(
     state: &AppState,
     name: &str,
@@ -134,11 +144,12 @@ pub async fn create(
     user_id: Option<&str>,
     source: Option<&AppSource>,
 ) -> Result<App, ApiError> {
-    create_with_identity(state, name, slug, user_id, source, None, None).await
+    create_with_identity(state, name, slug, user_id, source, None, None, None).await
 }
 
 /// [`create`] with the service-plane create identity stored atomically with
 /// the app row, for a retry to reconcile against after a crash.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_with_identity(
     state: &AppState,
     name: &str,
@@ -147,6 +158,7 @@ pub async fn create_with_identity(
     source: Option<&AppSource>,
     identity: Option<CreateIdentity>,
     initial_state: Option<&str>,
+    embargo: Option<CreateEmbargo>,
 ) -> Result<App, ApiError> {
     let name = name.trim().to_string();
     let slug = slug.trim().to_lowercase();
@@ -179,6 +191,7 @@ pub async fn create_with_identity(
             source.as_ref(),
             identity.as_ref(),
             initial_state.as_deref(),
+            embargo.as_ref(),
         )
         .await;
         if let Err(e) = &out {
@@ -189,6 +202,7 @@ pub async fn create_with_identity(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_inner(
     state: &AppState,
     name: &str,
@@ -197,6 +211,7 @@ async fn create_inner(
     source: Option<&AppSource>,
     identity: Option<&CreateIdentity>,
     initial_state: Option<&str>,
+    embargo: Option<&CreateEmbargo>,
 ) -> Result<App, ApiError> {
     // A2/A3: refuse a bad import URL before anything is created — the async
     // task only ever runs a source this validated.
@@ -385,10 +400,10 @@ async fn create_inner(
             subdomain: &subdomain,
             user_id: owner,
         };
-        let stored = match (identity, initial_state) {
+        let stored = match (identity, initial_state, embargo) {
             // Preserve the legacy/default paths byte for byte.
-            (None, None) => db::create_app(&state.pool, &state.config, new).await,
-            (Some(identity), None) => {
+            (None, None, None) => db::create_app(&state.pool, &state.config, new).await,
+            (Some(identity), None, None) => {
                 let pending = db::NewCreatePending {
                     idem_key: &identity.idem_key,
                     principal_id: &identity.principal_id,
@@ -402,13 +417,18 @@ async fn create_inner(
                     principal_id: &identity.principal_id,
                     body_hash: &identity.body_hash,
                 });
+                let new_embargo = embargo.map(|embargo| db::NewWriteEmbargo {
+                    kind: &embargo.kind,
+                    operation_key: &embargo.operation_key,
+                    generation: &embargo.generation,
+                });
                 db::create_app_with_pending_and_state(
                     &state.pool,
                     &state.config,
                     new,
                     pending.as_ref(),
                     initial_state,
-                    None,
+                    new_embargo.as_ref(),
                 )
                 .await
             }
@@ -3089,12 +3109,14 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         let mut other = Box::pin(create_inner(
             &state,
             "Other",
             "other-slug",
             Some("u2"),
+            None,
             None,
             None,
             None,
