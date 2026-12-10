@@ -720,6 +720,12 @@ mod tests {
             rt.block_on(super::ensure(&policy, &Storage::default())),
             "nft policy must install"
         );
+        let bind = format!("127.0.0.1:{port}");
+        let (ok, detail) = rt.block_on(super::ingress_status(trusted, &bind));
+        assert!(
+            ok,
+            "live /ready proof must parse the applied chain: {detail}"
+        );
         let probe = |uid: u32| {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
