@@ -40,7 +40,9 @@ use crate::{
     authority::{Access, Scope},
     db,
     host::edge::{parse_edge_slug, parse_env_host},
-    host::preview_auth::{flat_host_index, flat_host_shadowed, normalize_preview_host},
+    host::preview_auth::{
+        flat_host_shadowed, normalize_preview_host, unique_flat_hosts, FlatHostEnv,
+    },
     AppState,
 };
 
@@ -194,18 +196,34 @@ fn parse_request_line(
     }))
 }
 
-/// The selected app's own canonical flat preview hosts, normalized. Each is
-/// computed from one of its environment rows with the same generator the
-/// edge table publishes; a host a tenant slug or verified custom domain owns
-/// is left out, matching the edge's precedence (and `flat_host_shadowed`).
-/// One environment read and one shadow check per environment — the files
-/// themselves are filtered against this set in a single pass.
+/// The selected app's own canonical flat preview hosts, normalized. Ownership
+/// comes from the whole routed inventory (every environment row, parked ones
+/// included): a hostname another row renders — a same-ref duplicate, or two
+/// projects whose slug prefix and 32-bit hash coincide — is ambiguous and
+/// excluded, so neither project can select the same log lines. A host a
+/// tenant slug or verified custom domain owns is excluded the same way the
+/// edge gives it precedence (`flat_host_shadowed`); a generated flat host can
+/// never spell a platform host because it always carries the `-p-<hash8>`
+/// seam. One environment-route read plus one shadow check per owned host per
+/// read; the log lines are filtered against this set in a single pass.
 async fn owned_flat_hosts(state: &AppState, app_id: &str, bases: &[String]) -> HashSet<String> {
-    let Ok(envs) = db::list_environments(&state.pool, app_id).await else {
+    let Ok(envs) = db::list_environment_routes(&state.pool).await else {
         return HashSet::new();
     };
+    let rows: Vec<FlatHostEnv<'_>> = envs
+        .iter()
+        .map(|env| FlatHostEnv {
+            slug: &env.app_slug,
+            app_id: &env.app_id,
+            environment_id: &env.id,
+            git_ref: &env.git_ref,
+        })
+        .collect();
     let mut owned = HashSet::new();
-    for host in flat_host_index(envs.iter(), bases).into_keys() {
+    for (host, (owner, _environment)) in unique_flat_hosts(&rows, bases) {
+        if owner != app_id {
+            continue;
+        }
         // A read failure fails closed: an unattributed flat host reads as no
         // requests, never as another owner's traffic.
         if flat_host_shadowed(&state.pool, bases, &host)

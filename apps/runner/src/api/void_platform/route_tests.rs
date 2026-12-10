@@ -944,6 +944,159 @@ async fn requests_feed_attributes_own_flat_preview_host() {
     let _ = std::fs::remove_file(&log);
 }
 
+/// Two projects whose slug prefixes coincide and whose 32-bit preview hashes
+/// collide render the same flat hostname; the edge routes it to one winner,
+/// so neither project's feed may select those log lines (fail closed). The
+/// fixture is a real collision pair, and each project still sees its own
+/// unambiguous flat host (including a port in the logged host).
+#[tokio::test]
+async fn requests_feed_drops_a_flat_host_two_projects_render() {
+    let (mut state, _, _) = two_apps().await;
+    insert_app(&state, "app_collision_alpha", "collision-a").await;
+    insert_app(&state, "app_collision_beta", "collision--a").await;
+    for (id, app, label, git_ref) in [
+        (
+            "env-col-a",
+            "app_collision_alpha",
+            "feat-a",
+            "refs/heads/alpha-202788",
+        ),
+        (
+            "env-col-b",
+            "app_collision_beta",
+            "feat-b",
+            "refs/heads/beta-55738",
+        ),
+        (
+            "env-solo-a",
+            "app_collision_alpha",
+            "solo-a",
+            "refs/heads/solo-a",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO environment \
+             (id, app_id, label, kind, git_ref, fleet_bucket, created_at, updated_at) \
+             VALUES (?, ?, ?, 'branch', ?, 'b', ?, ?)",
+        )
+        .bind(id)
+        .bind(app)
+        .bind(label)
+        .bind(git_ref)
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("env row");
+    }
+    let base = state
+        .config
+        .tenant_bases()
+        .first()
+        .cloned()
+        .expect("tenant base");
+    let collided = crate::host::preview_auth::flat_preview_hostname(
+        "collision-a",
+        "app_collision_alpha",
+        "refs/heads/alpha-202788",
+        &base,
+    );
+    assert_eq!(
+        collided,
+        crate::host::preview_auth::flat_preview_hostname(
+            "collision--a",
+            "app_collision_beta",
+            "refs/heads/beta-55738",
+            &base,
+        ),
+        "fixture must render one hostname"
+    );
+    let solo = crate::host::preview_auth::flat_preview_hostname(
+        "collision-a",
+        "app_collision_alpha",
+        "refs/heads/solo-a",
+        &base,
+    );
+    assert_ne!(solo, collided);
+    let log = std::env::temp_dir().join(format!(
+        "void-requests-duplicate-flat-{}.log",
+        crate::models::new_id()
+    ));
+    let now = chrono::Utc::now().timestamp() as f64;
+    let line = |host: &str| {
+        serde_json::json!({
+            "ts": now,
+            "status": 200,
+            "duration": 0.012,
+            "size": 512,
+            "request": {"host": host, "method": "GET", "uri": "/x"},
+        })
+        .to_string()
+            + "\n"
+    };
+    std::fs::write(
+        &log,
+        [
+            line(&format!("{collided}:9443")),
+            line(&format!("{solo}:9443")),
+        ]
+        .concat(),
+    )
+    .expect("access log");
+    let mut cfg = (*state.config).clone();
+    cfg.caddy_access_log = log.display().to_string();
+    state.config = std::sync::Arc::new(cfg);
+
+    let (_, alpha) = mint(
+        &state,
+        "p-alpha",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_collision_alpha".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_collision_alpha/requests".to_string(),
+            Some(&alpha),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(
+        data.len(),
+        1,
+        "the collided host is ambiguous; only the solo host counts: {body}"
+    );
+    let (_, beta) = mint(
+        &state,
+        "p-beta",
+        all_scopes(),
+        Resource::Project {
+            project_id: "app_collision_beta".to_string(),
+        },
+    )
+    .await;
+    let (status, body) = roundtrip(
+        router_app(&state),
+        get(
+            "/projects/app_collision_beta/requests".to_string(),
+            Some(&beta),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"],
+        serde_json::json!([]),
+        "the rival project never sees the ambiguous host: {body}"
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
 /// A tenant slug that spells a preview's flat label owns the host on the
 /// edge, so the preview's feed must not claim the requests; the tenant's own
 /// feed does.

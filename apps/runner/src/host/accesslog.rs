@@ -1516,6 +1516,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two environment rows rendering one flat hostname (a parked rival is
+    /// enough, since ownership is decided over the whole routed inventory)
+    /// make it ambiguous: the edge publishes one winner, so no project's
+    /// counters may claim it. An active-only index would have attributed the
+    /// served line to the live row, double-reading the logged request.
+    #[tokio::test]
+    async fn an_ambiguous_flat_host_never_counts() {
+        let cfg = crate::config::config_for_tests();
+        let live = crate::host::preview_auth::FlatHostEnv {
+            slug: "collision-a",
+            app_id: "app_collision_alpha",
+            environment_id: "env-alpha",
+            git_ref: "refs/heads/alpha-202788",
+        };
+        let parked = crate::host::preview_auth::FlatHostEnv {
+            slug: "collision--a",
+            app_id: "app_collision_beta",
+            environment_id: "env-beta",
+            git_ref: "refs/heads/beta-55738",
+        };
+        let host = crate::host::preview_auth::flat_preview_hostname(
+            live.slug,
+            live.app_id,
+            live.git_ref,
+            "localhost",
+        );
+        assert_eq!(
+            host,
+            crate::host::preview_auth::flat_preview_hostname(
+                parked.slug,
+                parked.app_id,
+                parked.git_ref,
+                "localhost"
+            ),
+            "fixture must render one hostname"
+        );
+        let flat_hosts =
+            crate::host::preview_auth::unique_flat_hosts(&[live, parked], &cfg.tenant_bases());
+        assert!(
+            flat_hosts.is_empty(),
+            "the collision has no owner, telemetry fleet or not"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "noite-accesslog-ambiguous-{}",
+            crate::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("access.log");
+        let ts = 1_800_000_000.0f64;
+        let fleet = "127.0.0.1:20021";
+        std::fs::write(
+            &log,
+            served_line(&host, 200, ts, Some(fleet), Some(fleet), false),
+        )
+        .expect("write log");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.caddy_access_log = log.display().to_string();
+        let pool = crate::db::connect(&format!(
+            "sqlite:{}?mode=rwc",
+            dir.join("noite.sqlite").display()
+        ))
+        .await
+        .expect("file db");
+        let slug_id = HashMap::from([
+            (live.app_id.to_string(), live.app_id.to_string()),
+            (parked.app_id.to_string(), parked.app_id.to_string()),
+        ]);
+        let slug_env = HashMap::from([(
+            format!("{}.feat-a", live.slug),
+            live.environment_id.to_string(),
+        )]);
+        let mut requests = RequestIndex::default();
+        super::tick(
+            &pool,
+            &cfg,
+            &slug_id,
+            &slug_env,
+            &HashMap::new(),
+            &flat_hosts,
+            &mut requests,
+        )
+        .await
+        .expect("tick consumes the log");
+        let mut conn = pool.acquire().await.expect("connection");
+        for (app, env) in [
+            (live.app_id, live.environment_id),
+            (parked.app_id, parked.environment_id),
+        ] {
+            assert!(
+                crate::db::get_app_hour(&mut conn, app, env, &super::hour_bucket(ts as i64))
+                    .await
+                    .expect("read hour")
+                    .is_none(),
+                "an ambiguous flat host counts for nobody ({app}/{env})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// On a host collision the edge's owner keeps the traffic: a tenant slug
     /// or a verified custom domain that spells a preview's flat host
     /// attributes to that owner, never to the environment behind the flat

@@ -64,19 +64,35 @@ pub async fn tick(
         envs: slug_env,
         shas: fleet_sha,
     };
-    // The canonical flat preview host of every fleet with telemetry, keyed
-    // by exact hostname: the access-log tail attributes a flat host to its
-    // own environment through this map (built once, never scanned per line).
-    // Only fleets that produce telemetry enter, so a never-deployed preview's
-    // parked host never touches an idle clock — the same set the legacy
-    // environment hosts resolve through.
-    let flat_hosts = preview_auth::flat_host_index(
-        envs.iter().filter(|env| {
+    // Canonical flat preview host -> its own environment, for every fleet
+    // that produces telemetry. Ownership is decided over the *whole* routed
+    // inventory (parked rows included): a hostname another row renders is
+    // ambiguous and dropped, so one project never counts another's (or a
+    // rival preview's) traffic. Only telemetry fleets enter the map after
+    // that, so a parked owner's fallback traffic still touches no idle clock
+    // — the same set the legacy environment hosts resolve through.
+    let flat_rows: Vec<preview_auth::FlatHostEnv<'_>> = envs
+        .iter()
+        .map(|env| preview_auth::FlatHostEnv {
+            slug: &env.app_slug,
+            app_id: &env.app_id,
+            environment_id: &env.id,
+            git_ref: &env.git_ref,
+        })
+        .collect();
+    let telemetry_envs: HashSet<&str> = envs
+        .iter()
+        .filter(|env| {
             keys.envs
                 .contains_key(&supervisor::env_fleet_key(&env.app_slug, &env.label))
-        }),
-        &cfg.tenant_bases(),
-    );
+        })
+        .map(|env| env.id.as_str())
+        .collect();
+    let flat_hosts: HashMap<String, (String, String)> =
+        preview_auth::unique_flat_hosts(&flat_rows, &cfg.tenant_bases())
+            .into_iter()
+            .filter(|(_, (_, env_id))| telemetry_envs.contains(env_id.as_str()))
+            .collect();
     // T1.3: aggregation only covers fleets with a live process. A stopped
     // app's sealed Parquet needs no re-scan every 10 s; its status mirrors
     // the supervisor (ensure_fleet marks Running, stop marks Stopped), and a

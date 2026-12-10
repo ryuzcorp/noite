@@ -44,7 +44,7 @@ use std::collections::HashMap;
 use crate::api::farol_auth::{self, AuthLimits};
 use crate::authority::{self, Access, Scope};
 use crate::config::is_localhost_domain;
-use crate::models::{new_id, now_iso, Environment};
+use crate::models::{new_id, now_iso};
 use crate::{db, AppState};
 
 use super::edge::page;
@@ -117,29 +117,53 @@ pub fn flat_preview_hostname(slug: &str, project_id: &str, source_ref: &str, bas
     .to_lowercase()
 }
 
-/// In-memory index of every environment's canonical flat host under every
-/// tenant base, mapping the exact hostname to its `(app id, environment id)`.
-/// Built once per telemetry tick (never per log line) and once per requests
-/// read, so the access-log tail and the `void project requests` feed
-/// attribute a flat preview host by exact equality — the same rule the edge
-/// table routes it with. Callers still resolve tenant hosts, the legacy
-/// two-level environment host, and verified custom hosts first: the edge
-/// gives those precedence over an environment host that happens to spell
-/// one.
-pub fn flat_host_index<'a>(
-    envs: impl IntoIterator<Item = &'a Environment>,
+/// One environment's identity as flat-host ownership needs it. Both the
+/// telemetry tick (full `Environment` rows) and the requests feed
+/// (`EnvironmentRoute` rows) project into this shape, so both build the
+/// ownership map from the same fields.
+#[derive(Clone, Copy)]
+pub struct FlatHostEnv<'a> {
+    pub slug: &'a str,
+    pub app_id: &'a str,
+    pub environment_id: &'a str,
+    pub git_ref: &'a str,
+}
+
+/// Canonical flat hosts rendered by exactly one environment across the whole
+/// routed inventory, mapped to that `(app id, environment id)`. `envs` must
+/// be every environment row the edge may publish (parked ones included), not
+/// just live fleets: a parked rival can still render a hostname.
+///
+/// A hostname two rows render is ambiguous — a same-ref teardown duplicate,
+/// or two projects whose slug prefix and 32-bit hash coincide (the prefix
+/// normalizes `--` to `-`, and the hash is brute-forceable). The edge table
+/// publishes one arbitrary winner, so neither project may claim the name's
+/// traffic: that would disclose the other's request metadata to both feeds.
+/// Ambiguous hostnames are omitted (their traffic stays unattributed, fail
+/// closed) rather than attributed to a guessed owner.
+///
+/// Built once per tick / once per requests read (never per log line).
+/// Tenant, legacy environment and verified custom precedence stays with the
+/// caller's lookups; a generated flat hostname can never spell a platform
+/// host (`api`/`git`) because it always carries the `-p-<hash8>` seam.
+pub fn unique_flat_hosts(
+    envs: &[FlatHostEnv<'_>],
     bases: &[String],
 ) -> HashMap<String, (String, String)> {
-    let mut out = HashMap::new();
+    let mut owners: HashMap<String, Option<(String, String)>> = HashMap::new();
     for env in envs {
         for base in bases {
-            out.insert(
-                flat_preview_hostname(&env.app_slug, &env.app_id, &env.git_ref, base),
-                (env.app_id.clone(), env.id.clone()),
-            );
+            let host = flat_preview_hostname(env.slug, env.app_id, env.git_ref, base);
+            owners
+                .entry(host)
+                .and_modify(|owner| *owner = None)
+                .or_insert_with(|| Some((env.app_id.to_string(), env.environment_id.to_string())));
         }
     }
-    out
+    owners
+        .into_iter()
+        .filter_map(|(host, owner)| owner.map(|owner| (host, owner)))
+        .collect()
 }
 
 /// Exact-hostname lookup of a preview environment by its flat host: `host`
@@ -958,6 +982,70 @@ mod tests {
         assert_ne!(
             host,
             flat_preview_hostname("my-app", "app-1", "refs/heads/main", "example.com")
+        );
+    }
+
+    /// A flat hostname two environment rows render is ambiguous: the edge
+    /// publishes one winner, so neither project may claim the name's traffic.
+    /// This fixture is a real cross-project pair whose slug prefixes coincide
+    /// (`collision-a` normalizes `collision--a` to the same label) and whose
+    /// 32-bit hashes collide, so both rows render one hostname. The map must
+    /// omit it — a parked rival included — while a lone row keeps its host.
+    #[test]
+    fn duplicate_flat_hosts_are_ambiguous_and_owned_by_nobody() {
+        let bases = vec!["localhost".to_string()];
+        let a = FlatHostEnv {
+            slug: "collision-a",
+            app_id: "app_collision_alpha",
+            environment_id: "env-alpha",
+            git_ref: "refs/heads/alpha-202788",
+        };
+        let b = FlatHostEnv {
+            slug: "collision--a",
+            app_id: "app_collision_beta",
+            environment_id: "env-beta",
+            git_ref: "refs/heads/beta-55738",
+        };
+        let host_a = flat_preview_hostname(a.slug, a.app_id, a.git_ref, "localhost");
+        let host_b = flat_preview_hostname(b.slug, b.app_id, b.git_ref, "localhost");
+        assert_eq!(host_a, host_b, "fixture must render one hostname");
+        assert!(
+            unique_flat_hosts(&[a, b], &bases).is_empty(),
+            "an ambiguous hostname has no owner, so no feed selects it"
+        );
+
+        let solo = FlatHostEnv {
+            slug: "solo",
+            app_id: "app-solo",
+            environment_id: "env-solo",
+            git_ref: "refs/heads/main",
+        };
+        let owners = unique_flat_hosts(&[solo], &bases);
+        assert_eq!(
+            owners.get(&flat_preview_hostname(
+                "solo",
+                "app-solo",
+                "refs/heads/main",
+                "localhost"
+            )),
+            Some(&("app-solo".to_string(), "env-solo".to_string())),
+            "a hostname exactly one row renders keeps its owner"
+        );
+
+        // Same-ref teardown duplicate (two env ids, one project) is ambiguous
+        // for the same reason: neither row can claim which one the edge sent
+        // the request to.
+        let dup_a = FlatHostEnv {
+            environment_id: "env-old",
+            ..solo
+        };
+        let dup_b = FlatHostEnv {
+            environment_id: "env-new",
+            ..solo
+        };
+        assert!(
+            unique_flat_hosts(&[dup_a, dup_b], &bases).is_empty(),
+            "a duplicate row makes the hostname ambiguous"
         );
     }
 
