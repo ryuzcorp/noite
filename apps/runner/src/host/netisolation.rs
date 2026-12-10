@@ -597,7 +597,7 @@ pub fn check_ingress_rules(chain: &str, edge: &IngressEdge) -> Result<(), String
     }
     let second = rules.get(1).copied().unwrap_or("");
     let second = second.split_whitespace().collect::<Vec<_>>().join(" ");
-    if second != expected_reject {
+    if second != expected_reject && !second.starts_with(&format!("{expected_reject} with ")) {
         return Err(format!(
             "ingress allowlist does not follow the trusted accept with the global reject on {family} daddr {} tcp dport {}",
             edge.host, edge.port
@@ -728,6 +728,12 @@ mod tests {
         };
         let good = "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n ct state established,related accept\n meta skuid 20000 ip daddr { 10.0.0.7 } tcp dport 9000 accept\n}\n";
         assert!(super::check_ingress_rules(good, &edge).is_ok());
+        // nft renders the default reject as `reject with icmp port-unreachable`.
+        assert!(super::check_ingress_rules(
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject with icmp port-unreachable\n}\n",
+            &edge
+        )
+        .is_ok());
         for bad in [
             // missing either proof rule
             "chain output {\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
