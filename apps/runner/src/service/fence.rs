@@ -426,19 +426,36 @@ pub fn drain_certified(outcome: StopOutcome, trusted_required: bool) -> Result<(
             "the fleet was SIGKILLed after its stop budget; the runtime did not complete a trusted drain"
                 .to_string(),
         ),
-        StopOutcome::Exited { code: None } => {
+        StopOutcome::Exited { code: None, .. } => {
             Err("the runtime was terminated by a signal; durability is unproven".to_string())
         }
-        StopOutcome::Exited { code: Some(0) } if trusted_required => Ok(()),
-        StopOutcome::Exited { code: Some(0) } => Err(
+        // A same-node Preserve stop of a child spawned with the flag is the
+        // only certificate. The runtime refuses Handoff under the flag, and
+        // a child adopted without it (an older config, or a fleet started
+        // before the flag was enabled) cannot certify even an exit 0.
+        StopOutcome::Exited {
+            code: Some(0),
+            drain_proof: true,
+        } if trusted_required => Ok(()),
+        StopOutcome::Exited {
+            code: Some(0),
+            drain_proof: false,
+        } => Err(
+            "the runtime exited 0, but the fleet was not spawned with --require-drain-proof (RUNNER_CELLO_DRAIN_PROOF), so a Handoff or unproven stop cannot certify source quiescence; restart the fleet with the flag and a runtime that refuses Handoff"
+                .to_string(),
+        ),
+        StopOutcome::Exited {
+            code: Some(0),
+            drain_proof: true,
+        } => Err(
             "the runtime exited 0, but RUNNER_CELLO_DRAIN_PROOF (--require-drain-proof) is not enabled, so an exit code alone cannot certify a clean seal"
                 .to_string(),
         ),
-        StopOutcome::Exited { code: Some(4) } => Err(
+        StopOutcome::Exited { code: Some(4), .. } => Err(
             "the runtime reported an incomplete drain (exit 4); durability is unproven"
                 .to_string(),
         ),
-        StopOutcome::Exited { code: Some(code) } => {
+        StopOutcome::Exited { code: Some(code), .. } => {
             Err(format!("the runtime exited with code {code}; durability is unproven"))
         }
     }
@@ -619,15 +636,57 @@ mod tests {
 
     #[test]
     fn only_a_trusted_zero_exit_certifies() {
-        assert!(drain_certified(StopOutcome::Exited { code: Some(0) }, true).is_ok());
-        let disabled = drain_certified(StopOutcome::Exited { code: Some(0) }, false)
-            .expect_err("exit 0 without the flag is not a receipt");
+        assert!(drain_certified(
+            StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: true
+            },
+            true
+        )
+        .is_ok());
+        let handoff = drain_certified(
+            StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: false,
+            },
+            true,
+        )
+        .expect_err("a child not spawned with the proof cannot certify, even on exit 0");
+        assert!(handoff.contains("not spawned with --require-drain-proof"));
+        let disabled = drain_certified(
+            StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: true,
+            },
+            false,
+        )
+        .expect_err("exit 0 without the flag is not a receipt");
         assert!(disabled.contains("RUNNER_CELLO_DRAIN_PROOF"));
-        let incomplete = drain_certified(StopOutcome::Exited { code: Some(4) }, true)
-            .expect_err("exit 4 is not a receipt");
+        let incomplete = drain_certified(
+            StopOutcome::Exited {
+                code: Some(4),
+                drain_proof: true,
+            },
+            true,
+        )
+        .expect_err("exit 4 is not a receipt");
         assert!(incomplete.contains("exit 4"));
-        assert!(drain_certified(StopOutcome::Exited { code: Some(1) }, true).is_err());
-        assert!(drain_certified(StopOutcome::Exited { code: None }, true).is_err());
+        assert!(drain_certified(
+            StopOutcome::Exited {
+                code: Some(1),
+                drain_proof: true
+            },
+            true
+        )
+        .is_err());
+        assert!(drain_certified(
+            StopOutcome::Exited {
+                code: None,
+                drain_proof: true
+            },
+            true
+        )
+        .is_err());
         assert!(drain_certified(StopOutcome::Killed, true).is_err());
         let absent = drain_certified(StopOutcome::Absent, true).expect_err("absent is not proof");
         assert!(absent.contains("prior certified quiesce"));
@@ -637,7 +696,10 @@ mod tests {
     fn process_words_are_distinct_and_truthful() {
         assert_eq!(process_word(StopOutcome::Absent), "absent");
         assert_eq!(
-            process_word(StopOutcome::Exited { code: Some(0) }),
+            process_word(StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: true
+            }),
             "exited"
         );
         assert_eq!(process_word(StopOutcome::Killed), "killed");

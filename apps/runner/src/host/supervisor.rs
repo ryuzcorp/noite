@@ -125,11 +125,11 @@ pub fn new_procs() -> ProcMap {
 /// Test-only: register a scripted child under a fleet key, so the stop and
 /// quiesce paths can be exercised without spawning a real Cello.
 #[cfg(test)]
-pub async fn test_insert_child(procs: &ProcMap, key: &str, child: Child) {
-    procs
-        .lock()
-        .await
-        .insert(key.to_string(), FleetEntry::test_entry(child));
+pub async fn test_insert_child(procs: &ProcMap, key: &str, child: Child, drain_proof: bool) {
+    procs.lock().await.insert(
+        key.to_string(),
+        FleetEntry::test_entry_with_proof(child, drain_proof),
+    );
 }
 
 /// Mark one environment's fleet unrestorable: teardown's first step, under the
@@ -694,6 +694,12 @@ pub struct FleetEntry {
     child: Option<Child>,
     state: FleetState,
     epoch: u64,
+    /// Whether this child was spawned with `--require-drain-proof`. Only such
+    /// a child may certify a migration quiesce, and only by exiting 0: the
+    /// runtime refuses a Handoff shutdown under the flag, so exit 0 is a
+    /// same-node Preserve stop. A child adopted without it (an older config,
+    /// or a fleet started before the flag was turned on) never certifies.
+    drain_proof: bool,
 }
 
 impl FleetEntry {
@@ -702,6 +708,7 @@ impl FleetEntry {
             child,
             state,
             epoch: 0,
+            drain_proof: false,
         }
     }
 
@@ -715,7 +722,7 @@ impl FleetEntry {
     /// `Asleep`/`Stopped` with a live child is the state a stop-while-spawning
     /// race creates, and it must not be representable. Every write to `child`
     /// goes through here, which is what makes that true by construction.
-    fn adopt(&mut self, child: &mut Option<Child>, epoch: u64) -> bool {
+    fn adopt(&mut self, child: &mut Option<Child>, epoch: u64, drain_proof: bool) -> bool {
         if self.epoch != epoch
             || self.child.is_some()
             || matches!(self.state, FleetState::Asleep { .. } | FleetState::Stopped)
@@ -723,6 +730,7 @@ impl FleetEntry {
             return false;
         }
         self.child = child.take();
+        self.drain_proof = drain_proof;
         true
     }
 
@@ -735,13 +743,27 @@ impl FleetEntry {
     /// real process in the map (the map has no other legal way in).
     #[cfg(test)]
     pub fn test_entry(child: Child) -> Self {
-        Self::new(
+        Self::test_entry_with_proof(child, false)
+    }
+
+    #[cfg(test)]
+    pub fn test_entry_with_proof(child: Child, drain_proof: bool) -> Self {
+        let mut entry = Self::new(
             Some(child),
             FleetState::Spawning {
                 since: Instant::now(),
                 crashes: 0,
             },
-        )
+        );
+        entry.drain_proof = drain_proof;
+        entry
+    }
+
+    /// Test-only: mark the adopted child as having been spawned with
+    /// `--require-drain-proof`, for the stop/certification tests.
+    #[cfg(test)]
+    pub fn set_drain_proof(&mut self, drain_proof: bool) {
+        self.drain_proof = drain_proof;
     }
 }
 
@@ -992,7 +1014,12 @@ pub enum StopOutcome {
     Absent,
     /// The child exited on its own before the SIGKILL fallback. `code` is the
     /// exit code, `None` when a signal ended it.
-    Exited { code: Option<i32> },
+    Exited {
+        code: Option<i32>,
+        /// This child was spawned with `--require-drain-proof`; only an exit 0
+        /// from it is a same-node Preserve certificate.
+        drain_proof: bool,
+    },
     /// The graceful wait expired: the group was SIGKILLed (or SIGKILLed
     /// first, on the delete path). Durability work may not have completed.
     Killed,
@@ -1007,19 +1034,19 @@ pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) -> StopOu
     // A deliberate stop (or delete) starts the fleet with a clean chain if
     // it is started again: the entry — and with it the crash/OOM chain — goes
     // away, and the resting state is `Absent`.
-    let (child, epoch) = {
+    let (child, epoch, drain_proof) = {
         let mut map = procs.lock().await;
         match map.remove(slug) {
             Some(mut entry) => {
                 entry.state = entry.state.on(FleetEvent::Stopped);
                 debug_assert_eq!(entry.state, FleetState::Stopped);
-                (entry.child.take(), entry.epoch)
+                (entry.child.take(), entry.epoch, entry.drain_proof)
             }
             // No entry: no claim ever owned this key, so the cleanup below
             // runs on nobody's behalf (an epoch-0 park/wake ghost can match,
             // and it holds no child or scaffolding of its own, so cleaning is
             // what the stop wants).
-            None => (None, 0),
+            None => (None, 0, false),
         }
     };
     // Test barrier only: park the stop once it owns the key but before the
@@ -1041,7 +1068,7 @@ pub async fn stop_fleet(procs: &ProcMap, slug: &str, grace: StopGrace) -> StopOu
         cleanup_scaffolding(procs, slug, epoch, SideEffects::Stop).await;
         return StopOutcome::Absent;
     };
-    let outcome = stop_child(procs, slug, child, grace, epoch).await;
+    let outcome = stop_child(procs, slug, child, grace, epoch, drain_proof).await;
     outcome
 }
 
@@ -1086,12 +1113,16 @@ pub async fn stop_child(
     mut child: Child,
     grace: StopGrace,
     epoch: u64,
+    drain_proof: bool,
 ) -> StopOutcome {
     // Read before the wait: `id()` goes `None` once the child is reaped, and
     // the fallback below needs the pid (the old code signaled `None` and
     // fell back to a `kill()` on an already-waited child — a no-op).
     let pid = child.id();
-    let mut outcome = StopOutcome::Exited { code: None };
+    let mut outcome = StopOutcome::Exited {
+        code: None,
+        drain_proof,
+    };
     if grace.kill_first {
         // Delete path: no SIGTERM, no graceful wait. The purge wipes the
         // fleet's data right after the stop, so durability work is pure
@@ -1113,11 +1144,15 @@ pub async fn stop_child(
                 // `None` when a signal ended it: not a self-completed exit.
                 outcome = StopOutcome::Exited {
                     code: status.code(),
+                    drain_proof,
                 };
             }
             Ok(Err(e)) => {
                 tracing::warn!(slug, error = %e, "waiting for cello failed");
-                outcome = StopOutcome::Exited { code: None };
+                outcome = StopOutcome::Exited {
+                    code: None,
+                    drain_proof,
+                };
             }
             Err(_) => {
                 tracing::warn!(slug, "cello did not stop in time; killing");
@@ -2312,7 +2347,7 @@ async fn spawn_fleet_inner(
             // was taken over): this child is not wanted, and the key-scoped
             // cleanup below cannot step on a concurrent spawn of the same
             // fleet.
-            Some(entry) => entry.adopt(&mut child, epoch),
+            Some(entry) => entry.adopt(&mut child, epoch, cfg.fleet_drain_proof),
         }
     };
     if !adopted {
@@ -2865,21 +2900,27 @@ mod tests {
         for state in [FleetState::Asleep { until: None }, FleetState::Stopped] {
             let mut entry = FleetEntry::new(None, state);
             let mut child = Some(spawn_sleeper());
-            assert!(!entry.adopt(&mut child, 0), "{state:?} refuses a child");
+            assert!(
+                !entry.adopt(&mut child, 0, false),
+                "{state:?} refuses a child"
+            );
             assert!(child.is_some(), "the refused child is handed back");
             assert!(entry.child().is_none(), "{state:?} holds no child");
         }
         // A fleet that is still wanted takes it.
         let mut entry = FleetEntry::new(None, FleetState::Absent);
         let mut child = Some(spawn_sleeper());
-        assert!(entry.adopt(&mut child, 0));
+        assert!(entry.adopt(&mut child, 0, false));
         assert!(entry.child().is_some());
         assert!(child.is_none(), "the child moved into the entry");
         // A child from a spawn that lost its claim (a stale epoch) is refused
         // even by a fleet that is still wanted.
         let mut stale = Some(spawn_sleeper());
         let mut entry = FleetEntry::new(None, FleetState::Absent);
-        assert!(!entry.adopt(&mut stale, 7), "a stale epoch is refused");
+        assert!(
+            !entry.adopt(&mut stale, 7, false),
+            "a stale epoch is refused"
+        );
         assert!(entry.child().is_none());
     }
 
@@ -3168,7 +3209,7 @@ mod tests {
         {
             let mut map = procs.lock().await;
             let entry = map.get_mut(key).expect("entry");
-            assert!(!entry.adopt(&mut child, epoch + 1), "stale epoch");
+            assert!(!entry.adopt(&mut child, epoch + 1, false), "stale epoch");
         }
         drop(child);
         // And it cannot record an exit either: the entry keeps its state.
@@ -3564,13 +3605,13 @@ mod tests {
         {
             let mut map = procs.lock().await;
             assert!(
-                !map.get_mut(key).expect("entry").adopt(&mut late, 0),
+                !map.get_mut(key).expect("entry").adopt(&mut late, 0, false),
                 "a parked fleet refuses a child"
             );
         }
         drop(late);
         assert!(epoch > 0, "the park starts a new generation");
-        stop_child(&procs, key, child, StopGrace::FOR_DELETE, epoch).await;
+        stop_child(&procs, key, child, StopGrace::FOR_DELETE, epoch, false).await;
     }
 
     fn spawn_sleeper() -> Child {
@@ -3622,7 +3663,10 @@ mod tests {
         }
         assert_eq!(
             stop_fleet(&procs, graceful, StopGrace::NORMAL).await,
-            StopOutcome::Exited { code: Some(0) }
+            StopOutcome::Exited {
+                code: Some(0),
+                drain_proof: false
+            }
         );
 
         let stubborn = "quiesce-stubborn";

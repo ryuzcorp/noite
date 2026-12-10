@@ -32,19 +32,23 @@ is stopped and fenced but **not certified** — the project stays unavailable
 and every writer stays refused; retrying reconciles the stop and returns the
 same precise reason.
 
-:::warning[Certification is fail-closed by default]
+:::warning[Certification is fail-closed and same-node only]
 The bundled Cello runtime can exit `0` even when its shutdown deadline cuts its
-internal drain, and its only other report is process log text. A quiesce
-therefore never certifies on an exit code or a log line. Certification needs
-the opt-in trusted drain status: with `RUNNER_CELLO_DRAIN_PROOF` on **and** a
-pinned Cello that supports `--require-drain-proof`, the fleet exits `0` only
-after its required-mode drain, durability quiesce, bucket node-log seal and
-local shutdown completed; any other status (including exit `4`) is a `409
-fence_incomplete` with the reason. Without that pin and flag a quiesce stops
-and fences but answers `409 fence_incomplete` even after a clean-looking exit.
-Process absence is also not evidence: local dirty data may not be portable, so
-a project with no running child is refused the same way. A zero exit code, a
-SIGKILL, a log line, or an empty process table is never turned into a receipt.
+internal drain, and a graceful **Handoff** stop is not an app-wide quiescence
+certificate: successor nodes may keep writing. Migration therefore only accepts
+a **same-node Preserve** stop. A quiesce never certifies on an exit code or a
+log line. Certification needs the opt-in trusted drain status: with
+`RUNNER_CELLO_DRAIN_PROOF` on **and** a pinned Cello that supports
+`--require-drain-proof`, the runtime refuses a Handoff shutdown and the fleet
+exits `0` only after its required-mode drain, durability quiesce, bucket
+node-log seal and local shutdown completed; any other status (including exit
+`4`) is a `409 fence_incomplete` with the reason. The runner records the proof
+per fleet at spawn: a child started without the flag never certifies, even on
+exit `0`. Without that pin and flag a quiesce stops and fences but answers
+`409 fence_incomplete` even after a clean-looking exit. Process absence is also
+not evidence: local dirty data may not be portable, so a project with no
+running child is refused the same way. A zero exit code, a SIGKILL, a log
+line, or an empty process table is never turned into a receipt.
 :::
 
 While a fence is `quiescing`, `quiesced`, or `resuming`, these return `409`

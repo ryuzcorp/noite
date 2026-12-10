@@ -324,6 +324,7 @@ pub async fn sleep_app(
             child,
             supervisor::StopGrace::NORMAL,
             epoch,
+            false,
         )
         .await;
     }
@@ -792,7 +793,15 @@ pub async fn sleep_environment(
     edge_table::push_routes(pool, cfg).await?;
     let fleet = supervisor::env_fleet_key(&env.app_slug, &env.label);
     if let Some((child, epoch)) = supervisor::park(procs, &fleet).await {
-        supervisor::stop_child(procs, &fleet, child, supervisor::StopGrace::NORMAL, epoch).await;
+        supervisor::stop_child(
+            procs,
+            &fleet,
+            child,
+            supervisor::StopGrace::NORMAL,
+            epoch,
+            false,
+        )
+        .await;
     }
     crate::host::stats::record_sleep();
     tracing::info!(
@@ -972,6 +981,7 @@ async fn park_after_failed_wake(
                     child,
                     supervisor::StopGrace::FAILED_WAKE,
                     epoch,
+                    false,
                 )
                 .await;
             }

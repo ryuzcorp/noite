@@ -860,8 +860,13 @@ mod tests {
         let bad = h.seed_app("fence-drain-cut").await;
         let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
 
-        crate::host::supervisor::test_insert_child(&h.state.procs, &app.slug, drain_child(0).await)
-            .await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child(0).await,
+            true,
+        )
+        .await;
         let (status, body) = http(
             &h,
             "POST",
@@ -875,8 +880,13 @@ mod tests {
         assert_eq!(body["durability"], "certified");
         assert_eq!(body["code"], Value::Null);
 
-        crate::host::supervisor::test_insert_child(&h.state.procs, &bad.slug, drain_child(4).await)
-            .await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &bad.slug,
+            drain_child(4).await,
+            true,
+        )
+        .await;
         let (status, body) = http(
             &h,
             "POST",
