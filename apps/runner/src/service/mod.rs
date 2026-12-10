@@ -31,6 +31,7 @@ pub mod transfer;
 /// a verified artifact into a held, empty destination (stack spec §7).
 pub(crate) mod transfer_artifact;
 pub(crate) mod transfer_import;
+pub(crate) mod transfer_verification;
 pub mod update_check;
 
 #[cfg(test)]

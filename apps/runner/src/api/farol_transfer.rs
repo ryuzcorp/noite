@@ -8,21 +8,31 @@
 //!   destination. The artifact source credentials ride in the request, so the
 //!   request body has its own (larger) limit and no credential is ever
 //!   derived from this runner's environment.
+//! - `GET /v2/projects/{id}/transfer/verification` is a read-only
+//!   project-level (`project:read`) projection of the durable serving
+//!   target, attempt, recorded manifest and domain claims. It never writes,
+//!   wakes or calls a store.
 
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
-    routing::post,
+    routing::{get, post},
     Extension, Json, Router,
 };
 
 use crate::api_error::ApiError;
-use crate::authority::Access;
+use crate::authority::{Access, Scope};
 use crate::service::transfer::{
     self, CellView, D1View, DestinationView, ExportBody, ExportDestination, ExportReceipt, GitView,
     SecretsView,
 };
 use crate::service::transfer_import::{
     self, AbandonBody, AbandonReceipt, ImportBody, ImportReceipt, ImportSource,
+};
+use crate::service::transfer_verification::{
+    self as verification, D1Binding, DurableObjectBinding, KvBinding, QueueBinding, R2Binding,
+    TransferBindings, TransferVerification, VerificationAttempt, VerificationDomain,
+    VerificationDomainSeal, VerificationIssue, VerificationManifest, VerificationTarget,
+    WorkflowBinding,
 };
 use crate::AppState;
 
@@ -43,6 +53,10 @@ pub fn router() -> Router<AppState> {
             "/v2/projects/{project_id}/transfer/import/abandon",
             post(abandon_handler),
         )
+        .route(
+            "/v2/projects/{project_id}/transfer/verification",
+            get(verification_handler),
+        )
 }
 
 /// OpenAPI surface: both paths plus their request/response schemas. No schema
@@ -51,8 +65,22 @@ pub fn router() -> Router<AppState> {
 /// and never logged or stored.
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(export_handler, import_handler, abandon_handler),
+    paths(export_handler, import_handler, abandon_handler, verification_handler),
     components(schemas(
+        TransferVerification,
+        VerificationIssue,
+        VerificationTarget,
+        VerificationAttempt,
+        VerificationManifest,
+        TransferBindings,
+        D1Binding,
+        KvBinding,
+        R2Binding,
+        DurableObjectBinding,
+        QueueBinding,
+        WorkflowBinding,
+        VerificationDomain,
+        VerificationDomainSeal,
         ExportBody,
         ExportDestination,
         ExportReceipt,
@@ -151,6 +179,43 @@ async fn abandon_handler(
         .map(Json)
 }
 
+/// Read-only projection of the durable transfer state. Authorization is
+/// checked before the existence lookup, so a grant that cannot see the
+/// project gets 403 whether or not the row exists.
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/transfer/verification",
+    params(("project_id" = String, Path, description = "Project id")),
+    responses(
+        (status = 200, description = "One read-only snapshot of the production target, serving attempt, recorded structural manifest, domain claims, and project state", body = TransferVerification),
+        (status = 401, description = "No valid runner grant"),
+        (status = 403, description = "Grant is not project:read for this project"),
+        (status = 404, description = "No such project"),
+        (status = 500, description = "A datastore read failed")
+    ),
+    security(("grant" = []))
+)]
+async fn verification_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+) -> Result<Json<TransferVerification>, ApiError> {
+    require_project_read(&access, &project_id)?;
+    verification::project_verification(&state.pool, state.config.cf_zone_id.as_deref(), &project_id)
+        .await
+        .map_err(ApiError::from_anyhow)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("no such project"))
+}
+
+fn require_project_read(access: &Access, project_id: &str) -> Result<(), ApiError> {
+    if access.allows(Scope::ProjectRead, Some(project_id), None) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("project not visible to this grant"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::api::tests::Harness;
@@ -193,6 +258,29 @@ mod tests {
         .await
         .unwrap();
         token
+    }
+
+    async fn verification_call(
+        h: &Harness,
+        token: Option<&str>,
+        project_id: &str,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::get(format!("/v2/projects/{project_id}/transfer/verification"));
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = h
+            .router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
     }
 
     async fn call(
@@ -268,6 +356,102 @@ mod tests {
         })
         .await;
         (h, dest_objects, dest)
+    }
+
+    async fn seed_verification_target(
+        h: &Harness,
+        app: &crate::models::App,
+        desired_sha: Option<&str>,
+        serving_sha: Option<&str>,
+        current_generation: i64,
+        attempt: Option<(&str, i64, &str, &str)>,
+    ) -> (String, Option<String>) {
+        let target_id = format!("target-{}", crate::models::new_id());
+        let now = crate::models::now_iso();
+        let serving_deployment_id = attempt.map(|_| format!("attempt-{}", crate::models::new_id()));
+        sqlx::query(
+            "INSERT INTO deployment_target \
+             (id, app_id, kind, source_ref, desired_sha, current_generation, serving_sha, \
+              serving_deployment_id, pinned_sha, pinned_reason, created_at, updated_at) \
+             VALUES (?, ?, 'production', 'production', ?, ?, ?, ?, NULL, NULL, ?, ?)",
+        )
+        .bind(&target_id)
+        .bind(&app.id)
+        .bind(desired_sha)
+        .bind(current_generation)
+        .bind(serving_sha)
+        .bind(serving_deployment_id.as_deref())
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        if let (Some((sha, generation, status, intent)), Some(deployment_id)) =
+            (attempt, serving_deployment_id.as_deref())
+        {
+            sqlx::query(
+                "INSERT INTO target_deployment \
+                 (id, target_id, generation, sha, intent, status, error, deploy_id, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+            )
+            .bind(deployment_id)
+            .bind(&target_id)
+            .bind(generation)
+            .bind(sha)
+            .bind(intent)
+            .bind(status)
+            .bind(&now)
+            .bind(&now)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        }
+        (target_id, serving_deployment_id)
+    }
+
+    async fn set_deployed_config(h: &Harness, app: &crate::models::App, config: Option<&str>) {
+        sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
+            .bind(config)
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_domain(
+        h: &Harness,
+        app: &crate::models::App,
+        hostname: &str,
+        status: &str,
+        cf_status: Option<&str>,
+    ) {
+        let now = crate::models::now_iso();
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, status, token, verified_at, created_at) \
+             VALUES (?, ?, ?, '', ?, ?)",
+        )
+        .bind(hostname)
+        .bind(&app.id)
+        .bind(status)
+        .bind((status == "verified").then_some(now.as_str()))
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        if let Some(cf_status) = cf_status {
+            sqlx::query(
+                "INSERT INTO domain_cf (hostname, app_id, cf_id, cf_status, updated_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(hostname)
+            .bind(&app.id)
+            .bind(format!("cf-{hostname}"))
+            .bind(cf_status)
+            .bind(&now)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1454,5 +1638,241 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key("exports/shop/manifest.json"));
+    }
+
+    #[tokio::test]
+    async fn verification_projects_the_exact_serving_snapshot() {
+        let h = Harness::with_config(|cfg| cfg.cf_zone_id = Some("zone-test".into())).await;
+        let app = h.seed_app("shop").await;
+        set_deployed_config(
+            &h,
+            &app,
+            Some(
+                &json!({
+                    "name": "shop",
+                    "vars": {"SECRET": "must-not-leak"},
+                    "d1_databases": [
+                        {"binding": "B", "database_name": "b", "database_id": "db-b"},
+                        {"binding": "A", "database_name": "a"}
+                    ],
+                    "r2_buckets": [{"binding": "FILES", "bucket_name": "files"}],
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        let (target_id, attempt_id) = seed_verification_target(
+            &h,
+            &app,
+            Some("sha-serving"),
+            Some("sha-serving"),
+            7,
+            Some(("sha-serving", 7, "serving", "deploy")),
+        )
+        .await;
+        let attempt_id = attempt_id.expect("attempt");
+        sqlx::query("UPDATE app SET last_deploy_sha = 'sha-serving' WHERE id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        seed_domain(&h, &app, "verified.example", "verified", Some("active")).await;
+        seed_domain(&h, &app, "pending.example", "pending", Some("pending")).await;
+        sqlx::query(
+            "INSERT INTO project_state (app_id, state, updated_at, updated_by) VALUES (?, 'held', ?, 'test')",
+        )
+        .bind(&app.id)
+        .bind(crate::models::now_iso())
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["target"]["id"], target_id);
+        assert_eq!(body["target"]["currentGeneration"], 7);
+        assert_eq!(body["target"]["servingDeploymentId"], attempt_id);
+        assert_eq!(body["attempt"]["id"], attempt_id);
+        assert_eq!(body["attempt"]["generation"], 7);
+        assert_eq!(body["attempt"]["status"], "serving");
+        assert_eq!(body["manifest"]["source"], "app.deployed_config");
+        assert_eq!(body["manifest"]["algorithm"], "sha256");
+        assert_eq!(body["manifest"]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(body["manifest"]["bindings"]["d1"][0]["binding"], "A");
+        assert_eq!(body["manifest"]["bindings"]["d1"][1]["binding"], "B");
+        assert_eq!(body["manifest"]["bindings"]["r2"][0]["binding"], "FILES");
+        assert_eq!(body["projectState"], "held");
+        assert_eq!(body["domains"].as_array().unwrap().len(), 2);
+        assert_eq!(body["domains"][0]["hostname"], "pending.example");
+        assert_eq!(body["domains"][0]["claimStatus"], "pending");
+        assert_eq!(body["domains"][0]["observedCfStatus"], "pending");
+        assert_eq!(
+            body["domainSeal"]["zoneProvenance"],
+            "configured-not-recorded"
+        );
+        assert_eq!(body["domainSeal"]["verifiedDomains"], 1);
+        assert_eq!(body["domainSeal"]["zoneDigest"].as_str().unwrap().len(), 64);
+        let serialized = body.to_string();
+        assert!(!serialized.contains("must-not-leak"));
+
+        // The grant is project-scoped: another project is a 403 even when it
+        // exists, and an instance-scoped project:read grant reaches an
+        // unknown project's 404.
+        let other = h.seed_app("other").await;
+        let (forbidden, _) = verification_call(&h, Some(&token), &other.id).await;
+        assert_eq!(forbidden, StatusCode::FORBIDDEN);
+        let instance = grant(&h, &["project:read"], "instance", None).await;
+        let (missing, body) = verification_call(&h, Some(&instance), "no-such-project").await;
+        assert_eq!(missing, StatusCode::NOT_FOUND, "{body}");
+        let (unauthorized, _) = verification_call(&h, None, &app.id).await;
+        assert_eq!(unauthorized, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn verification_reports_missing_and_mismatched_associations() {
+        let h = Harness::new().await;
+        let app = h.seed_app("shop").await;
+        let (target_id, attempt_id) = seed_verification_target(
+            &h,
+            &app,
+            Some("sha-desired"),
+            Some("sha-serving"),
+            5,
+            Some(("sha-other", 4, "superseded", "deploy")),
+        )
+        .await;
+        let attempt_id = attempt_id.expect("attempt");
+        // An attempt row that claims another real target is drift, not a
+        // second source of truth.
+        let other_app = h.seed_app("other").await;
+        let (other_target, _) = seed_verification_target(&h, &other_app, None, None, 0, None).await;
+        sqlx::query("UPDATE target_deployment SET target_id = ? WHERE id = ?")
+            .bind(&other_target)
+            .bind(&attempt_id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app SET last_deploy_sha = 'sha-legacy' WHERE id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        set_deployed_config(&h, &app, Some(r#"{"d1_databases":[{"binding":"DB"}]}"#)).await;
+        seed_domain(&h, &app, "pending.example", "pending", Some("active")).await;
+
+        let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "drift");
+        assert_eq!(body["target"]["id"], target_id);
+        assert!(body["manifest"].is_null());
+        let codes: Vec<&str> = body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["code"].as_str().unwrap())
+            .collect();
+        for code in [
+            "serving_attempt_target_mismatch",
+            "serving_attempt_sha_mismatch",
+            "serving_attempt_not_serving",
+            "generation_drift",
+            "desired_sha_ahead",
+            "legacy_serving_mismatch",
+            "unidentified_binding_declaration",
+        ] {
+            assert!(codes.contains(&code), "{codes:?}");
+        }
+        // A pending claim is never promoted by an observed active CF object;
+        // there is no verified domain, so no seal.
+        assert_eq!(body["domains"][0]["claimStatus"], "pending");
+        assert_eq!(body["domains"][0]["observedCfStatus"], "active");
+        assert!(body["domainSeal"].is_null());
+    }
+
+    #[tokio::test]
+    async fn verification_reports_no_target_and_no_serving_deployment() {
+        let h = Harness::new().await;
+        let app = h.seed_app("shop").await;
+        let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
+
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "no_target");
+        assert_eq!(body["projectState"], "active");
+        assert!(body["target"].is_null());
+        assert!(body["attempt"].is_null());
+        assert!(body["manifest"].is_null());
+        assert!(body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "no_production_target"));
+
+        seed_verification_target(&h, &app, None, None, 0, None).await;
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "no_serving_deployment");
+        assert!(body["attempt"].is_null());
+        assert!(body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "no_serving_deployment"));
+    }
+
+    #[tokio::test]
+    async fn verification_is_read_only_and_does_not_touch_the_store() {
+        let h = Harness::new().await;
+        let app = h.seed_app("shop").await;
+        set_deployed_config(
+            &h,
+            &app,
+            Some(r#"{"r2_buckets":[{"binding":"FILES","bucket_name":"files"}]}"#),
+        )
+        .await;
+        seed_verification_target(
+            &h,
+            &app,
+            Some("sha"),
+            Some("sha"),
+            1,
+            Some(("sha", 1, "serving", "deploy")),
+        )
+        .await;
+        seed_domain(&h, &app, "example.com", "verified", Some("active")).await;
+
+        let count = |table: &'static str| {
+            let pool = h.state.pool.clone();
+            async move {
+                let sql = format!("SELECT COUNT(*) FROM {table}");
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let before_targets = count("deployment_target").await;
+        let before_attempts = count("target_deployment").await;
+        let before_domains = count("app_domain").await;
+        let before_cf = count("domain_cf").await;
+        let before_states = count("project_state").await;
+        let before_audit = count("audit_log").await;
+        let before_events = count("app_event").await;
+
+        let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        assert_eq!(count("deployment_target").await, before_targets);
+        assert_eq!(count("target_deployment").await, before_attempts);
+        assert_eq!(count("app_domain").await, before_domains);
+        assert_eq!(count("domain_cf").await, before_cf);
+        assert_eq!(count("project_state").await, before_states);
+        assert_eq!(count("audit_log").await, before_audit);
+        assert_eq!(count("app_event").await, before_events);
+        assert!(h.s3_objects.lock().unwrap().is_empty());
     }
 }
