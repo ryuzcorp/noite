@@ -1,0 +1,8 @@
+### Added
+
+- Authoritative D1 byte meter for the usage feed (stack spec §4.4/§4.7): a bounded background sampler (`host/d1_usage`) measures every distinct configured D1 database of an awake serving project through Cello 0.3.9's signed `cello d1 size DATABASE --json --bucket …` and stores one complete project sample in `d1_usage`. `GET /v2/usage` serves it as the new `d1_bytes` kind (with `sampledAt`); nothing is measured on the request path. Cello's `materialized:false` is the only zero; a measured database must be positive, every failure/partial inventory/byte overflow is unknown, and a config/state change during the run drops the new sample. The feed only serves a stored sample whose serving-config revision still matches, so a deploy/rollback/binding edit reads as absent (unknown) until the next complete measurement — never as zero and never as `durable_bytes`. Sampling uses the same scoped store credentials as the data plane, in the child environment only, is capped per tick (8 least-recently-sampled projects, 16 databases each, 5 min), and skips sleeping/stopped apps instead of waking them.
+- `/v2/usage` reports `feedVersion: 2`, a stable `recordId` on every record (`build_ms:deploy:<id>` / `build_ms:build:<id>` for build attempts, `<kind>:<project>:<window>` otherwise), and `resumeCursor` on every non-empty page including the final one. `nextCursor` keeps its has-more-only meaning, so a consumer can commit `resumeCursor` as its checkpoint and never re-read a row.
+
+### Changed
+
+- `build_ms` records now report `source` (`deploy` or `build`) and, when the receipt records `started_at`, `gapMs` — the pre-build queue time included in the admission-to-terminal wall clock. `value` remains wall clock; no estimated builder-time field is reported.

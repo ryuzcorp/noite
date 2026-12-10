@@ -1050,6 +1050,27 @@ CREATE TABLE IF NOT EXISTS d1_snapshot (
 );
 CREATE INDEX IF NOT EXISTS idx_d1_snapshot_app_db ON d1_snapshot(app_id, database, created_at DESC);
 
+-- Authoritative D1 byte meter (stack spec §4.4/§4.7), written by the bounded
+-- background sampler (`host/d1_usage`) and served as the `d1_bytes` usage
+-- gauge. One row per project holds the latest COMPLETE sample: the sum of
+-- Cello's measured live bytes for every distinct configured production D1
+-- database, the exact `sampledAt`, and the serving-config `revision` the
+-- sample belongs to. The feed only serves a row whose revision still matches
+-- the app's current deployed config; a partial, failed, overflowed or
+-- superseded sample never lands. `bytes` may be 0 only when every configured
+-- database is proven never materialized (`samples[*].materialized = false`).
+-- `samples` is a JSON array of {database, identity, bytes, materialized};
+-- no credential, environment or stderr bytes ever enter this row.
+CREATE TABLE IF NOT EXISTS d1_usage (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  revision TEXT NOT NULL,
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  databases INTEGER NOT NULL,
+  samples TEXT NOT NULL DEFAULT '[]',
+  window TEXT NOT NULL,
+  sampled_at TEXT NOT NULL
+);
+
 -- Per-project data policies set through PUT …/limits (stack spec §4.7):
 -- log retention in days and D1 snapshots kept per database. Absent means
 -- the platform defaults (24 h of logs, 7 snapshots per database). A table
