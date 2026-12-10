@@ -757,9 +757,11 @@ fn idempotency_mismatch() -> ApiError {
 
 /// MCP/HTTP shared mutation: create a project with slug, name, labels, and
 /// an optional initial limits/state policy. The policy is validated before
-/// the app row lands, applied through the same services as the separate
-/// `PUT .../limits` and `PUT .../state` mutations, and never widens the
-/// create scope: an explicit limits or state needs its own instance scope.
+/// the app row lands; the requested edge state and its consistent desire
+/// commit in the same transaction as the app row, while initial limits use
+/// the same service as the separate `PUT .../limits` mutation. Neither
+/// widens the create scope: an explicit limits or state needs its own
+/// instance scope.
 /// Returns the project and whether this call created it (a repeated
 /// idempotency key returns the first call's project, uncreated).
 pub async fn create_project(
@@ -1086,7 +1088,6 @@ async fn create_project_inner(
                 &project_id,
                 labels,
                 limits,
-                initial_state,
                 idem_key,
                 body_hash,
                 false,
@@ -1110,6 +1111,7 @@ async fn create_project_inner(
         None,
         None,
         Some(identity),
+        initial_state,
     )
     .await
     {
@@ -1140,7 +1142,6 @@ async fn create_project_inner(
                         &project_id,
                         labels,
                         limits,
-                        initial_state,
                         idem_key,
                         body_hash,
                         false,
@@ -1161,22 +1162,17 @@ async fn create_project_inner(
         }
     };
     finalize_create(
-        state,
-        access,
-        &app.id,
-        labels,
-        limits,
-        initial_state,
-        idem_key,
-        body_hash,
-        true,
+        state, access, &app.id, labels, limits, idem_key, body_hash, true,
     )
     .await
 }
 
-/// Apply the labels and initial policy to the project this key owns, then
-/// record the receipt and drop the in-flight identity. Shared by a fresh
-/// create and by a retry resuming a project a crash left half-initialized.
+/// Apply the labels and limits to the project this key owns, then record the
+/// receipt and drop the in-flight identity. Shared by a fresh create and by a
+/// retry resuming a project a crash left half-initialized. The requested
+/// initial edge state and its desire were committed with the app row, so this
+/// path never re-writes lifecycle and cannot reopen a concurrently held or
+/// quiesced project.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_create(
     state: &AppState,
@@ -1184,7 +1180,6 @@ async fn finalize_create(
     app_id: &str,
     labels: &BTreeMap<String, String>,
     limits: Option<&PutLimitsBody>,
-    initial_state: Option<&str>,
     idem_key: &str,
     body_hash: &str,
     created: bool,
@@ -1235,28 +1230,6 @@ async fn finalize_create(
                 idem_key,
                 body_hash,
                 "initial limits",
-                &e.to_string(),
-            )
-            .await;
-        }
-    }
-    if let Some(next) = initial_state {
-        let applied = crate::service::edge_state::set(
-            state,
-            app_id,
-            next,
-            Some("admin"),
-            &access.principal_id,
-        )
-        .await;
-        if let Err(e) = applied {
-            return compensate_failed_finalize(
-                state,
-                access,
-                app_id,
-                idem_key,
-                body_hash,
-                "initial state",
                 &e.to_string(),
             )
             .await;
@@ -5346,8 +5319,8 @@ mod tests {
         };
         let policy = normalize_initial_policy(Some("held"), Some(&limits));
         let body_hash = create_body_hash("policy-orphan", "Policy Orphan", &labels, &policy);
-        // The state a crash between `create_app` and the receipt leaves.
-        let app = db::create_app_with_pending(
+        // The state a crash after the atomic app/state/pending commit leaves.
+        let app = db::create_app_with_pending_and_state(
             pool,
             &harness.state.config,
             db::NewApp {
@@ -5363,6 +5336,7 @@ mod tests {
                 principal_id: &access.principal_id,
                 body_hash: &body_hash,
             }),
+            Some("held"),
         )
         .await
         .expect("seed crashed create");
@@ -5381,8 +5355,8 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{other}");
         assert_eq!(
             db::get_project_state(pool, &app.id).await.expect("state"),
-            "active",
-            "a refused key applies no policy"
+            "held",
+            "a refused key applies no policy and leaves the committed state alone"
         );
         // The same principal, key, and body resume the exact project.
         let (status, resumed_id, resumed) = created_project(
@@ -5438,6 +5412,370 @@ mod tests {
             .await
             .expect("app count");
         assert_eq!(apps.0, 1, "one live project");
+        harness.finish().await;
+    }
+    /// The requested non-active state and its consistent desire are visible
+    /// as soon as the app row exists, before finalize's side effects run.
+    #[tokio::test]
+    async fn initial_held_is_visible_while_finalize_is_blocked() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let key = "held-before-finalize-1";
+        let attempts = test_hooks::attempt_started(key);
+        let gate = test_hooks::install_finalize_gate(key);
+        let body = serde_json::json!({
+            "slug": "held-before-finalize",
+            "name": "Held Before Finalize",
+            "labels": {"outer.owner": "user-visible"},
+            "state": "held",
+            "idempotencyKey": key,
+        });
+        let first = post_project(&harness, bearer.clone(), body);
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("create started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("finalize paused");
+        let app = db::get_app_by_slug(pool, "held-before-finalize")
+            .await
+            .expect("lookup")
+            .expect("app row committed before finalize");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held",
+            "the requested state must commit with the app row"
+        );
+        assert_eq!(
+            app.desired_state,
+            DesiredState::Stopped,
+            "held project must not run"
+        );
+        let (status, state) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}/state", app.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert_eq!(state["state"], "held", "{state}");
+        gate.release.notify_one();
+        let (status, created) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("create finished")
+            .expect("create task");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["id"], app.id, "{created}");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held"
+        );
+        harness.finish().await;
+    }
+
+    /// A lifecycle decision that lands while finalize is paused must survive
+    /// finalize and an idempotent replay; the create never reopens it.
+    #[tokio::test]
+    async fn finalize_and_replay_do_not_overwrite_a_concurrent_state() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let key = "held-concurrent-state-1";
+        let attempts = test_hooks::attempt_started(key);
+        let gate = test_hooks::install_finalize_gate(key);
+        let body = serde_json::json!({
+            "slug": "held-concurrent-state",
+            "name": "Held Concurrent State",
+            "labels": {},
+            "state": "held",
+            "idempotencyKey": key,
+        });
+        let first = post_project(&harness, bearer.clone(), body.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("create started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("finalize paused");
+        let app = db::get_app_by_slug(pool, "held-concurrent-state")
+            .await
+            .expect("lookup")
+            .expect("app row");
+        let (status, suspended) = http(
+            &harness,
+            "PUT",
+            &format!("/v2/projects/{}/state", app.id),
+            Some(&bearer),
+            Some(serde_json::json!({"state": "suspended"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{suspended}");
+        gate.release.notify_one();
+        let (status, created) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("create finished")
+            .expect("create task");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "suspended",
+            "finalize must not restore the create body's held state"
+        );
+        let (status, replayed) =
+            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed["id"], app.id, "{replayed}");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "suspended",
+            "an idempotent replay must preserve the lifecycle decision"
+        );
+        harness.finish().await;
+    }
+
+    /// Every supported requested state commits with the matching desire.
+    #[tokio::test]
+    async fn every_initial_state_commits_with_consistent_desire() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        for (index, (state, desired)) in [
+            ("active", DesiredState::Running),
+            ("sleeping", DesiredState::Running),
+            ("held", DesiredState::Stopped),
+            ("suspended", DesiredState::Stopped),
+            ("expired", DesiredState::Stopped),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slug = format!("initial-state-{state}");
+            let app = db::create_app_with_pending_and_state(
+                pool,
+                &harness.state.config,
+                db::NewApp {
+                    name: &slug,
+                    slug: &slug,
+                    user_id: "local",
+                    subdomain: &format!("{slug}.localhost"),
+                    listen: 39_100 + index as i64,
+                    internal: 39_200 + index as i64,
+                },
+                None,
+                Some(state),
+            )
+            .await
+            .expect("create with state");
+            assert_eq!(app.desired_state, desired, "{state}");
+            assert_eq!(
+                db::get_project_state(pool, &app.id).await.expect("state"),
+                state
+            );
+        }
+        harness.finish().await;
+    }
+
+    /// A failed state insert rolls back the app row and the pending identity
+    /// with it; no default-active project is left behind.
+    #[tokio::test]
+    async fn atomic_create_rolls_back_when_the_initial_state_cannot_commit() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let result = db::create_app_with_pending_and_state(
+            pool,
+            &harness.state.config,
+            db::NewApp {
+                name: "Bad State",
+                slug: "bad-initial-state",
+                user_id: "local",
+                subdomain: "bad-initial-state.localhost",
+                listen: 39_300,
+                internal: 39_301,
+            },
+            Some(&db::NewCreatePending {
+                idem_key: "bad-initial-state-key",
+                principal_id: "test",
+                body_hash: "hash",
+            }),
+            Some("bogus"),
+        )
+        .await;
+        assert!(result.is_err(), "the CHECK must reject the state row");
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM app WHERE slug = ?",
+                "bad-initial-state"
+            )
+            .await,
+            0,
+            "the app row must roll back with the failed state insert"
+        );
+        assert_eq!(
+            count_where(
+                pool,
+                "SELECT count(*) FROM project_create_pending WHERE idem_key = ?",
+                "bad-initial-state-key"
+            )
+            .await,
+            0,
+            "the pending identity must roll back too"
+        );
+        harness.finish().await;
+    }
+    /// An explicit hold that lands while finalize is paused must survive
+    /// finalize and a replay, even when the create body asked for `active`.
+    #[tokio::test]
+    async fn finalize_does_not_reopen_a_concurrent_held_state() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let key = "active-concurrent-held-1";
+        let attempts = test_hooks::attempt_started(key);
+        let gate = test_hooks::install_finalize_gate(key);
+        let body = serde_json::json!({
+            "slug": "active-concurrent-held",
+            "name": "Active Concurrent Held",
+            "labels": {},
+            "state": "active",
+            "idempotencyKey": key,
+        });
+        let first = post_project(&harness, bearer.clone(), body.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("create started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("finalize paused");
+        let app = db::get_app_by_slug(pool, "active-concurrent-held")
+            .await
+            .expect("lookup")
+            .expect("app row");
+        let (status, held) = http(
+            &harness,
+            "PUT",
+            &format!("/v2/projects/{}/state", app.id),
+            Some(&bearer),
+            Some(serde_json::json!({"state": "held"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{held}");
+        gate.release.notify_one();
+        let (status, created) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("create finished")
+            .expect("create task");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held",
+            "finalize must not restore the create body's active state"
+        );
+        let (status, replayed) =
+            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held",
+            "a replay must preserve the concurrent hold"
+        );
+        harness.finish().await;
+    }
+
+    /// A migration fence published while finalize is paused owns the
+    /// lifecycle: finalize must neither overwrite its hold nor delete the
+    /// project.
+    #[tokio::test]
+    async fn finalize_does_not_reopen_a_concurrent_fence() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let key = "active-concurrent-fence-1";
+        let attempts = test_hooks::attempt_started(key);
+        let gate = test_hooks::install_finalize_gate(key);
+        let body = serde_json::json!({
+            "slug": "active-concurrent-fence",
+            "name": "Active Concurrent Fence",
+            "labels": {},
+            "state": "active",
+            "idempotencyKey": key,
+        });
+        let first = post_project(&harness, bearer.clone(), body);
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempts.notified())
+            .await
+            .expect("create started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("finalize paused");
+        let app = db::get_app_by_slug(pool, "active-concurrent-fence")
+            .await
+            .expect("lookup")
+            .expect("app row");
+        let begun = db::fence::begin(pool, &app.id, "fence-create", "idem-create", "test")
+            .await
+            .expect("fence begins");
+        assert!(matches!(begun, db::fence::BeginFence::Started(_)));
+        gate.release.notify_one();
+        let (status, created) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("create finished")
+            .expect("create task");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert!(
+            db::fence::active(pool, &app.id)
+                .await
+                .expect("fence read")
+                .is_some(),
+            "the create must not release the fence"
+        );
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held",
+            "the fence's hold must survive finalize"
+        );
+        assert_eq!(
+            db::get_app(pool, &app.id)
+                .await
+                .expect("app read")
+                .expect("app")
+                .desired_state,
+            DesiredState::Stopped,
+            "the fence's stopped desire must survive finalize"
+        );
         harness.finish().await;
     }
 }

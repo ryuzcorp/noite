@@ -134,7 +134,7 @@ pub async fn create(
     user_id: Option<&str>,
     source: Option<&AppSource>,
 ) -> Result<App, ApiError> {
-    create_with_identity(state, name, slug, user_id, source, None).await
+    create_with_identity(state, name, slug, user_id, source, None, None).await
 }
 
 /// [`create`] with the service-plane create identity stored atomically with
@@ -146,11 +146,20 @@ pub async fn create_with_identity(
     user_id: Option<&str>,
     source: Option<&AppSource>,
     identity: Option<CreateIdentity>,
+    initial_state: Option<&str>,
 ) -> Result<App, ApiError> {
     let name = name.trim().to_string();
     let slug = slug.trim().to_lowercase();
     if name.is_empty() || !slug_ok(&state.config, &slug) {
         return Err(ApiError::bad("invalid name/slug"));
+    }
+    if let Some(state) = initial_state {
+        if !db::PROJECT_STATES.contains(&state) {
+            return Err(ApiError::bad(format!(
+                "unknown state {state:?}: expected one of {}",
+                db::PROJECT_STATES.join(", ")
+            )));
+        }
     }
     // The purge of a reused slug can outlast the control plane's lifecycle
     // bound (a deleted app with a large D1/telemetry history), and a caller
@@ -160,6 +169,7 @@ pub async fn create_with_identity(
     let state = state.clone();
     let user_id = user_id.map(str::to_string);
     let source = source.cloned();
+    let initial_state = initial_state.map(str::to_string);
     super::detached::run(format!("create:{slug}"), async move {
         let out = create_inner(
             &state,
@@ -168,6 +178,7 @@ pub async fn create_with_identity(
             user_id.as_deref(),
             source.as_ref(),
             identity.as_ref(),
+            initial_state.as_deref(),
         )
         .await;
         if let Err(e) = &out {
@@ -185,6 +196,7 @@ async fn create_inner(
     user_id: Option<&str>,
     source: Option<&AppSource>,
     identity: Option<&CreateIdentity>,
+    initial_state: Option<&str>,
 ) -> Result<App, ApiError> {
     // A2/A3: refuse a bad import URL before anything is created — the async
     // task only ever runs a source this validated.
@@ -373,8 +385,10 @@ async fn create_inner(
             subdomain: &subdomain,
             user_id: owner,
         };
-        let stored = match identity {
-            Some(identity) => {
+        let stored = match (identity, initial_state) {
+            // Preserve the legacy/default paths byte for byte.
+            (None, None) => db::create_app(&state.pool, &state.config, new).await,
+            (Some(identity), None) => {
                 let pending = db::NewCreatePending {
                     idem_key: &identity.idem_key,
                     principal_id: &identity.principal_id,
@@ -382,7 +396,21 @@ async fn create_inner(
                 };
                 db::create_app_with_pending(&state.pool, &state.config, new, Some(&pending)).await
             }
-            None => db::create_app(&state.pool, &state.config, new).await,
+            _ => {
+                let pending = identity.map(|identity| db::NewCreatePending {
+                    idem_key: &identity.idem_key,
+                    principal_id: &identity.principal_id,
+                    body_hash: &identity.body_hash,
+                });
+                db::create_app_with_pending_and_state(
+                    &state.pool,
+                    &state.config,
+                    new,
+                    pending.as_ref(),
+                    initial_state,
+                )
+                .await
+            }
         };
         stored.map_err(|e| {
             let step = step_failure("could not store the app", &e.to_string());
@@ -390,6 +418,19 @@ async fn create_inner(
         })?
     };
     drop(ports);
+    // The state row committed with the app row, so the edge table can be
+    // rebuilt before the response. Best-effort: the reconcile tick pushes the
+    // same table, and a failed push must not turn a committed create into an
+    // error (the row and its state are already authoritative).
+    if initial_state.is_some_and(|state| state != "active") {
+        if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+            tracing::warn!(
+                slug = %app.slug,
+                error = %format!("{e:#}"),
+                "edge push after creating a non-active project"
+            );
+        }
+    }
     let Some(git) = git_source else {
         return Ok(with_hold(state, app).await);
     };
@@ -3046,12 +3087,14 @@ mod tests {
             Some("u1"),
             None,
             None,
+            None,
         ));
         let mut other = Box::pin(create_inner(
             &state,
             "Other",
             "other-slug",
             Some("u2"),
+            None,
             None,
             None,
         ));
