@@ -57,7 +57,7 @@ pub(super) struct TransferApi;
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not instance:state/admin or not scoped to this project"),
         (status = 404, description = "No such project"),
-        (status = 409, description = "Idempotency conflict, export in progress/failed, or a copy failed verification"),
+        (status = 409, description = "Idempotency conflict, source not held, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_source_not_held, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_integrity_failed)"),
         (status = 500, description = "Object store, git, D1 or local spool failure")
     ),
     security(("grant" = []))
@@ -437,5 +437,127 @@ mod tests {
         let (mismatch, error) = call(&h, Some(&token), &app.id, different).await;
         assert_eq!(mismatch, StatusCode::CONFLICT);
         assert_eq!(error["code"], "idempotency_key_mismatch");
+    }
+
+    #[tokio::test]
+    async fn active_source_is_refused_without_writes() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-active"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_source_not_held");
+        assert!(dest_objects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn destination_equal_to_source_is_refused() {
+        let h = Harness::with_config(|cfg| {
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: cfg.s3_endpoint.clone(),
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+        })
+        .await;
+        let app = h.seed_app("shop").await;
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
+        let endpoint = h.state.config.s3_endpoint.clone();
+        let bucket = h.state.config.s3_bucket.clone();
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let body = json!({
+            "operationKey": "op-source",
+            "destination": {
+                "endpoint": endpoint,
+                "bucket": bucket,
+                "prefix": "source-prefix"
+            }
+        });
+        let (status, error) = call(&h, Some(&token), &app.id, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+
+    #[tokio::test]
+    async fn non_empty_destination_prefix_is_refused() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
+        seed_s3_object(
+            &dest_objects,
+            "exports/shop/already-here.txt",
+            "old",
+            Some("text/plain"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-nonempty"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_destination_not_empty");
+        assert!(!dest_objects
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.ends_with("manifest.json")));
+    }
+
+    #[tokio::test]
+    async fn stale_running_claim_is_reclaimed_and_replays() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let body = export_body(&endpoint, "op-stale");
+        let (status, first) = call(&h, Some(&token), &app.id, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        dest_objects.lock().unwrap().clear();
+        sqlx::query(
+            "UPDATE transfer_export SET status = 'running', started_at = '2000-01-01T00:00:00.000Z', \
+             finished_at = NULL, receipt = NULL WHERE project_id = ? AND operation_key = 'op-stale'",
+        )
+        .bind(&app.id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        let (status, retried) = call(&h, Some(&token), &app.id, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        assert_ne!(retried["manifestKey"], Value::Null);
+        let (status, replayed) = call(&h, Some(&token), &app.id, body).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed, retried);
+        let _ = first;
     }
 }

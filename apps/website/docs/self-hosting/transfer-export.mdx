@@ -29,7 +29,14 @@ curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
 
 ## Before exporting
 
-Hold the project first (`POST /v2/projects/{id}/quiesce`). Export refuses a project whose state is not `held`: hashes describe copied bytes, not a live app.
+Hold the project first. `POST /v2/projects/{id}/quiesce` takes an `idempotencyKey` and returns the fence; export refuses a project whose state is not `held`: hashes describe copied bytes, not a live app.
+
+```bash
+curl -X POST "$API/v2/projects/$PROJECT_ID/quiesce" \
+  -H "authorization: Bearer $INSTANCE_STATE_GRANT" \
+  -H "content-type: application/json" \
+  -d '{"idempotencyKey":"move-shop-2026-12-10"}'
+```
 
 ## What is copied
 
@@ -49,4 +56,4 @@ Every destination object is read back and checked for size, SHA-256 and metadata
 
 ## Limits
 
-Endpoint-to-object copy is single-request PUT; objects over 5 GiB need multipart and are not supported by this slice. Preview environments (`envs/{slug}/{label}/`) are not exported.
+Endpoint-to-object copy is single-request PUT; objects over 5 GiB are refused with `409 transfer_object_too_large` (multipart is not implemented in this slice). Preview environments (`envs/{slug}/{label}/`) are not exported.

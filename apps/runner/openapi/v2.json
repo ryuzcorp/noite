@@ -10693,7 +10693,7 @@
             "description": "No such project"
           },
           "409": {
-            "description": "Idempotency conflict, export in progress/failed, or a copy failed verification"
+            "description": "Idempotency conflict, source not held, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_source_not_held, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_integrity_failed)"
           },
           "500": {
             "description": "Object store, git, D1 or local spool failure"

@@ -44,6 +44,10 @@ const SIGN_TTL: Duration = Duration::from_secs(3600);
 /// One listing page's body cap: 1000 S3 keys fit comfortably; anything past
 /// this is a broken store, not a page.
 const MAX_LIST_BODY: usize = 16 * 1024 * 1024;
+/// One presigned PUT carries at most 5 GiB; larger objects need multipart,
+/// which this slice does not implement. Refuse them as a typed failure
+/// instead of letting the store answer a 500.
+const MAX_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// One S3 endpoint + bucket + region.
 #[derive(Debug, Clone)]
@@ -138,6 +142,8 @@ pub enum TransferError {
     MetadataMismatch { key: String, detail: String },
     #[error("object {key} metadata cannot be represented: {detail}")]
     MetadataInvalid { key: String, detail: String },
+    #[error("object {key} is {size} bytes; the transfer export supports at most 5 GiB per object")]
+    TooLarge { key: String, size: u64 },
     #[error("listing {prefix} failed: {detail}")]
     Listing { prefix: String, detail: String },
     #[error("local transfer spool failed: {detail}")]
@@ -156,6 +162,7 @@ impl TransferError {
             Self::MetadataMismatch { .. } | Self::MetadataInvalid { .. } => {
                 "transfer_metadata_mismatch"
             }
+            Self::TooLarge { .. } => "transfer_object_too_large",
             Self::MissingSource { .. } => "transfer_source_object_missing",
             Self::Store { .. } | Self::Transport { .. } | Self::Spool { .. } => {
                 "transfer_store_failed"
@@ -186,6 +193,9 @@ impl TransferError {
             Self::MetadataInvalid { key, detail } => {
                 format!("object {key} metadata cannot be represented: {detail}")
             }
+            Self::TooLarge { key, size } => format!(
+                "object {key} is {size} bytes; the transfer export supports at most 5 GiB per object"
+            ),
             Self::Listing { prefix, detail } => format!("listing {prefix} failed: {detail}"),
             Self::Spool { detail } => format!("local transfer spool failed: {detail}"),
         }
@@ -438,6 +448,12 @@ pub async fn put_file(
     size: u64,
     headers: &[(String, String)],
 ) -> Result<(), TransferError> {
+    if size > MAX_PUT_BYTES {
+        return Err(TransferError::TooLarge {
+            key: key.to_string(),
+            size,
+        });
+    }
     let (bucket, creds) = handle(store, keys)?;
     let mut action = bucket.put_object(Some(&creds), key);
     for (name, value) in headers {

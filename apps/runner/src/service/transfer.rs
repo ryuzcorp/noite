@@ -536,8 +536,26 @@ async fn claim(
                 })
                 .unwrap_or(false);
             if stale {
-                mark_failed(pool, project_id, key).await;
-                return Ok(Claim::Run);
+                // Reset atomically and only claim when this caller won the
+                // compare-and-swap; a concurrent retry sees InProgress.
+                let reset = sqlx::query(
+                    "UPDATE transfer_export SET status = 'running', started_at = ?, \
+                     finished_at = NULL, receipt = NULL \
+                     WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+                     AND started_at = ?",
+                )
+                .bind(crate::models::now_iso())
+                .bind(project_id)
+                .bind(key)
+                .bind(&started_at)
+                .execute(pool)
+                .await
+                .map_err(internal)?;
+                return Ok(if reset.rows_affected() == 1 {
+                    Claim::Run
+                } else {
+                    Claim::InProgress
+                });
             }
             Ok(Claim::InProgress)
         }
@@ -635,9 +653,14 @@ pub async fn export(
         .await?
     {
         Claim::Run => {
-            let state_name = db::get_project_state(&state.pool, &app.id)
-                .await
-                .map_err(internal)?;
+            let state_name = match db::get_project_state(&state.pool, &app.id).await {
+                Ok(state_name) => state_name,
+                Err(error) => {
+                    mark_failed(&state.pool, &app.id, &key).await;
+                    audit(&state.pool, access, &app.id, "failed").await;
+                    return Err(internal(error));
+                }
+            };
             if state_name != "held" {
                 mark_failed(&state.pool, &app.id, &key).await;
                 audit(&state.pool, access, &app.id, "denied").await;
@@ -666,9 +689,14 @@ pub async fn export(
             } else {
                 format!("{}/", destination.prefix)
             };
-            let existing = transfer::list(&dest_store, &dest_keys, &list_prefix)
-                .await
-                .map_err(|error| Failure::Transfer(error).into_api())?;
+            let existing = match transfer::list(&dest_store, &dest_keys, &list_prefix).await {
+                Ok(existing) => existing,
+                Err(error) => {
+                    mark_failed(&state.pool, &app.id, &key).await;
+                    audit(&state.pool, access, &app.id, "failed").await;
+                    return Err(Failure::Transfer(error).into_api());
+                }
+            };
             if !existing.is_empty() {
                 mark_failed(&state.pool, &app.id, &key).await;
                 audit(&state.pool, access, &app.id, "denied").await;
