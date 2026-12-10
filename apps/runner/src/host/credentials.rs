@@ -646,6 +646,18 @@ fn store_id(cfg: &Config, provider: &dyn CredentialProvider) -> String {
     )
 }
 
+/// Store identity for a one-operation transfer credential. Unlike tenant
+/// keys, the scratch bucket is part of the identity, so two scratch buckets
+/// on one endpoint never share a cleanup/revocation row.
+fn scratch_store_id(cfg: &Config, provider: &dyn CredentialProvider, bucket: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        provider.name(),
+        cfg.s3_endpoint_as_configured.trim_end_matches('/'),
+        bucket
+    )
+}
+
 fn root_keys(cfg: &Config) -> AppCredentials {
     AppCredentials {
         access_key: cfg.aws_access_key_id.clone(),
@@ -696,6 +708,176 @@ pub async fn tenant_process_credentials(
         Credentials::Root { .. } => Ok(None),
         Credentials::Detect => Err(unresolved()),
     }
+}
+
+/// A one-operation scratch key for detached D1 verification. Unlike a
+/// tenant scope, this is not an app/environment prefix: the caller names a
+/// dedicated scratch bucket and the exact `.../d1-verify/<operation-id>/`
+/// prefix, and the child Cello process receives only that key. The runner's
+/// control credentials are used to mint and to sign the versioning probe;
+/// they never reach the child.
+///
+/// The row is recorded before the credentials are returned, so a crash can
+/// leave no key the orphan sweep would consider foreign; a retry with the same
+/// scope reuses the live row only when app, store and exact prefix all match.
+pub async fn transfer_scratch_credentials(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    app_id: &str,
+    scope_key: &str,
+    bucket: &str,
+    prefix: &str,
+) -> anyhow::Result<AppCredentials> {
+    if !scope_key.starts_with("transfer:") {
+        anyhow::bail!("a transfer scratch scope must start with `transfer:`");
+    }
+    if bucket.is_empty() || !prefix.ends_with('/') || prefix.trim_end_matches('/').is_empty() {
+        anyhow::bail!("a transfer scratch grant needs a bucket and an exact operation prefix");
+    }
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        anyhow::bail!(
+            "detached D1 verification needs a scoped credential provider; {}",
+            cfg.credentials.summary()
+        );
+    };
+    if provider.name() == "r2" {
+        // R2 temporary credentials are minted for the configured bucket and
+        // cannot be revoked individually; they cannot safely scope a
+        // dedicated scratch bucket.
+        anyhow::bail!(
+            "R2 temporary credentials cannot target a dedicated D1 scratch bucket; use a MinIO/RustFS/AWS scoped provider for the scratch store"
+        );
+    }
+    let store = scratch_store_id(cfg, provider.as_ref(), bucket);
+    let _guard = db::mutate_fence().await;
+    if db::transfer_cleanup_claimed(pool, scope_key).await? {
+        anyhow::bail!("an operator cleanup owns {prefix}; retry after it settles");
+    }
+
+    if let Some(row) = db::live_scoped_credential(pool, scope_key).await? {
+        if row.app_id == app_id && row.prefix == prefix && row.store == store {
+            // A retry of the same operation: reuse only when the live row
+            // still names exactly this prefix and store.
+            let master = cfg.require_master_key()?;
+            match decrypt(master, SCOPED_CTX, scope_key, &row.nonce, &row.ciphertext)
+                .and_then(|json| Ok(serde_json::from_str::<StoredKey>(&json)?))
+            {
+                Ok(key) => {
+                    // The durable owner check doubles as the lease refresh:
+                    // a retry adopting an old row is no longer stale.
+                    db::touch_scoped_credential(pool, scope_key).await?;
+                    return Ok(AppCredentials {
+                        access_key: key.access_key,
+                        secret_key: key.secret_key,
+                        session_token: key.session_token,
+                    });
+                }
+                Err(_) => {
+                    return Err(CredentialError::NeedsReissue {
+                        scope: scope_key.to_string(),
+                    }
+                    .into())
+                }
+            }
+        }
+        db::mark_scoped_credential_revoking(pool, &row.handle).await?;
+    }
+
+    // No key may still reach this exact prefix. A revoking row is a teardown
+    // this runner already owns: finish it before minting. A live row under a
+    // different scope is another attempt's work; refuse rather than revoke it
+    // out from under a running verifier.
+    for row in db::scoped_credentials_for_prefix(pool, prefix).await? {
+        if row.store != store {
+            continue;
+        }
+        if row.state == db::ScopedCredentialState::Live {
+            anyhow::bail!(
+                "a live scoped key already reaches {prefix}; refusing to mint a second one"
+            );
+        }
+        revoke_row(pool, provider.as_ref(), &row).await?;
+    }
+
+    let minted = provider
+        .mint(bucket, prefix)
+        .await
+        .map_err(|e| anyhow::anyhow!("mint transfer scratch key for {prefix}: {e:#}"))?;
+    if minted.access_key == cfg.aws_access_key_id {
+        let _ = provider.revoke(&minted.handle).await;
+        anyhow::bail!(
+            "{} returned the root access key for {prefix}",
+            provider.name()
+        );
+    }
+    let json = serde_json::to_string(&StoredKey {
+        access_key: minted.access_key.clone(),
+        secret_key: minted.secret_key.clone(),
+        session_token: minted.session_token.clone(),
+    })?;
+    let (nonce, ciphertext) = encrypt(cfg.require_master_key()?, SCOPED_CTX, scope_key, &json)?;
+    let row = db::NewScopedCredential {
+        app_id,
+        ciphertext: &ciphertext,
+        handle: &minted.handle,
+        nonce: &nonce,
+        prefix,
+        scope: scope_key,
+        store: &store,
+    };
+    if let Err(error) = db::insert_scoped_credential(pool, &row).await {
+        // Unrecorded, the key could never be revoked: delete it now.
+        if let Err(revoke) = provider.revoke(&minted.handle).await {
+            tracing::error!(
+                handle = %minted.handle,
+                prefix = %prefix,
+                error = %format!("{revoke:#}"),
+                "minted a transfer scratch key that could not be stored or revoked; delete it at the store"
+            );
+        }
+        return Err(error.into());
+    }
+    tracing::info!(scope = %scope_key, prefix = %prefix, provider = provider.name(), "minted transfer scratch key");
+    Ok(AppCredentials {
+        access_key: minted.access_key,
+        secret_key: minted.secret_key,
+        session_token: minted.session_token,
+    })
+}
+
+/// Revoke a transfer scratch key after verification or cleanup. Marks the
+/// row first so the existing sweep retries a store failure; returns the
+/// store error for the caller's log when the immediate delete failed.
+pub async fn release_transfer_scratch(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    scope_key: &str,
+) -> anyhow::Result<()> {
+    let Some(row) = db::live_scoped_credential(pool, scope_key).await? else {
+        return Ok(());
+    };
+    let _guard = db::mutate_fence().await;
+    db::mark_scoped_credential_revoking(pool, &row.handle).await?;
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        anyhow::bail!(
+            "transfer scratch key {} is marked for revocation but no scoped provider is configured",
+            row.handle
+        );
+    };
+    let Some(scratch) = cfg.transfer_scratch.as_ref() else {
+        anyhow::bail!(
+            "transfer scratch key {} is marked for revocation but the scratch store is unconfigured",
+            row.handle
+        );
+    };
+    let store = scratch_store_id(cfg, provider.as_ref(), &scratch.bucket);
+    if row.store != store {
+        anyhow::bail!(
+            "transfer scratch key {} was minted in another store; delete it there by hand",
+            row.handle
+        );
+    }
+    revoke_row(pool, provider.as_ref(), &row).await
 }
 
 /// The prefix the scope names *today*, read from the current app row (and,
@@ -756,6 +938,9 @@ async fn ensure(
                 .and_then(|json| Ok(serde_json::from_str::<StoredKey>(&json)?))
             {
                 Ok(key) => {
+                    // The durable owner check doubles as the lease refresh:
+                    // a retry adopting an old row is no longer stale.
+                    db::touch_scoped_credential(pool, &scope_key).await?;
                     return Ok(AppCredentials {
                         access_key: key.access_key,
                         secret_key: key.secret_key,
@@ -1226,9 +1411,143 @@ pub async fn reissue_undecryptable(
     Ok(report)
 }
 
+/// A live transfer scratch key older than this has no running import: the
+/// import deadline is capped at 55 minutes and the stale-claim lease at one
+/// hour. Marking it here lets the same sweep delete it after a crash.
+const TRANSFER_SCRATCH_LEASE_SECS: i64 = 3600;
+
+/// Claim stale transfer scopes and run their bounded operator cleanup outside
+/// the global mutation fence. The durable cleanup row is the ownership token:
+/// reuse refuses while it exists, so an operator reap cannot race a retry.
+async fn claim_stale_transfer_cleanups(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+) -> Vec<db::ScopedCredential> {
+    // Expired markers are residue from a crash; drop them while the mutation
+    // fence is held. A live cleanup is bounded well inside the lease.
+    if let Err(error) = db::reap_stale_transfer_cleanups(pool).await {
+        tracing::warn!(error = %error, "reap expired transfer cleanup markers");
+    }
+    let Some(scratch_cfg) = cfg.transfer_scratch.as_ref() else {
+        return Vec::new();
+    };
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        return Vec::new();
+    };
+    let expected_store = scratch_store_id(cfg, provider.as_ref(), &scratch_cfg.bucket);
+    let rows = match db::stale_live_transfer_credentials(pool, TRANSFER_SCRATCH_LEASE_SECS).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(error = %error, "list stale transfer scratch keys");
+            return Vec::new();
+        }
+    };
+    let mut claimed = Vec::new();
+    for row in rows {
+        if row.store != expected_store {
+            continue;
+        }
+        match db::claim_transfer_cleanup(pool, &row.scope).await {
+            Ok(true) => claimed.push(row),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, scope = %row.scope, "claim transfer cleanup")
+            }
+        }
+    }
+    claimed
+}
+
+/// Run one bounded cleanup and only revoke after the exact owned scratch
+/// prefix/work dir is confirmed empty. Failure releases the ownership token so
+/// a later sweep retries, and keeps the live credential row.
+async fn settle_transfer_cleanup(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    row: &db::ScopedCredential,
+) {
+    let Some(scratch_cfg) = cfg.transfer_scratch.as_ref() else {
+        return;
+    };
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        return;
+    };
+    let Some((_app, operation_id)) = row
+        .scope
+        .strip_prefix("transfer:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        let _ = db::release_transfer_cleanup(pool, &row.scope).await;
+        return;
+    };
+    let scratch = crate::host::transfer_d1::ScratchGrant {
+        store: crate::host::transfer::Store::new(
+            scratch_cfg.endpoint.clone(),
+            scratch_cfg.bucket.clone(),
+            scratch_cfg.region.clone(),
+        ),
+        keys: crate::host::transfer::Keys::runner(cfg),
+        prefix: scratch_cfg.prefix.clone(),
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        crate::host::transfer_d1::reap_persisted_obligation(
+            operation_id,
+            &scratch,
+            &crate::host::exec::work_root(cfg),
+        ),
+    )
+    .await;
+    let cleaned = matches!(result, Ok(Ok(())));
+    if cleaned {
+        let marked =
+            db::mark_transfer_revoking_if_stale(pool, &row.scope, TRANSFER_SCRATCH_LEASE_SECS)
+                .await
+                .unwrap_or(false);
+        if marked {
+            if let Err(error) = revoke_row(pool, provider.as_ref(), row).await {
+                tracing::warn!(
+                    scope = %row.scope,
+                    error = %format!("{error:#}"),
+                    "revoked cleaned transfer scratch key failed; retrying"
+                );
+            }
+        } else {
+            tracing::warn!(
+                scope = %row.scope,
+                "cleaned transfer scratch row was no longer stale; keeping it"
+            );
+        }
+    } else {
+        match result {
+            Ok(Err(error)) => tracing::warn!(
+                error = %error,
+                scope = %row.scope,
+                "transfer scratch cleanup not confirmed; keeping the live key"
+            ),
+            Err(_) => tracing::warn!(
+                scope = %row.scope,
+                "transfer scratch cleanup timed out; keeping the live key"
+            ),
+            Ok(Ok(())) => {}
+        }
+    }
+    let _ = db::release_transfer_cleanup(pool, &row.scope).await;
+}
+
 /// Delete every key marked `revoking` at the store. A failure stays marked
 /// and is retried on the next pass. Returns how many are still pending.
 pub async fn sweep(pool: &sqlx::SqlitePool, cfg: &Config) -> usize {
+    // The mutation fence only protects the short durable ownership claim;
+    // bounded network cleanup runs after it is released so an unrelated mint
+    // or revoke is never blocked by a scratch store.
+    let claimed = {
+        let _guard = db::mutate_fence().await;
+        claim_stale_transfer_cleanups(pool, cfg).await
+    };
+    for row in claimed {
+        settle_transfer_cleanup(pool, cfg, &row).await;
+    }
     let pending = match db::revoking_scoped_credentials(pool).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -1247,13 +1566,40 @@ pub async fn sweep(pool: &sqlx::SqlitePool, cfg: &Config) -> usize {
         );
         return pending.len();
     };
-    let store = store_id(cfg, provider.as_ref());
-    let _guard = db::mutate_fence().await;
+    let tenant_store = store_id(cfg, provider.as_ref());
+    let scratch_store = cfg
+        .transfer_scratch
+        .as_ref()
+        .map(|scratch| scratch_store_id(cfg, provider.as_ref(), &scratch.bucket));
     let mut left = 0;
     for row in pending {
-        if row.store != store {
-            // Minted in a store this runner no longer administers: nothing
-            // here can delete it, and keeping the row would retry forever.
+        if row.scope.starts_with("transfer:") {
+            // A one-operation scratch key is routed by its durable scratch
+            // identity, never the fleet identity. If the configured scratch
+            // store no longer matches, keep the row/obligation: dropping it
+            // would strand the tenant's copied D1 bytes without a key.
+            let Some(expected) = scratch_store.as_deref() else {
+                left += 1;
+                tracing::warn!(
+                    handle = %row.handle,
+                    store = %row.store,
+                    "transfer scratch key is revoking but the scratch store is unconfigured; keeping the row"
+                );
+                continue;
+            };
+            if row.store != expected {
+                left += 1;
+                tracing::warn!(
+                    handle = %row.handle,
+                    store = %row.store,
+                    "transfer scratch key was minted in another configured scratch store; keeping the row"
+                );
+                continue;
+            }
+        } else if row.store != tenant_store {
+            // Minted in a store this runner no longer administers for tenant
+            // keys: nothing here can delete it, and keeping the row would
+            // retry forever.
             tracing::warn!(
                 handle = %row.handle,
                 store = %row.store,

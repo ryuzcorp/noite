@@ -12,11 +12,12 @@ use futures::future::BoxFuture;
 use super::{
     cached_operator_token, decrypt, delete_app_operator_tokens, delete_environment,
     delete_operator_token, encrypt, ensure, ensure_operator_token_row, fleet_credentials,
-    mint_operator_token, operator_token, orphan_sweep, orphan_sweep_due, prefix_policy, revoke_app,
-    sweep, tenant_process_credentials, AppCredentials, CredentialProvider, Credentials, MintedKey,
+    mint_operator_token, operator_token, orphan_sweep, orphan_sweep_due, prefix_policy,
+    release_transfer_scratch, revoke_app, sweep, tenant_process_credentials,
+    transfer_scratch_credentials, AppCredentials, CredentialProvider, Credentials, MintedKey,
     ProviderSetting, Scope, StoreAccess,
 };
-use crate::config::{config_for_tests, Config, Tenancy};
+use crate::config::{config_for_tests, Config, Tenancy, TransferScratch};
 use crate::db;
 use crate::host::master_key::MasterKey;
 
@@ -50,6 +51,10 @@ impl FakeProvider {
 
     fn mint_count(&self) -> usize {
         self.state.lock().expect("fake lock").minted.len()
+    }
+
+    fn minted(&self) -> Vec<(String, String)> {
+        self.state.lock().expect("fake lock").minted.clone()
     }
 
     fn revoked(&self) -> Vec<String> {
@@ -141,6 +146,12 @@ impl CredentialProvider for FakeProvider {
 fn test_config(provider: FakeProvider) -> (Config, FakeProvider) {
     let mut cfg = config_for_tests();
     cfg.credentials = Credentials::Scoped(Arc::new(provider.clone()));
+    cfg.transfer_scratch = Some(TransferScratch {
+        endpoint: cfg.s3_endpoint.clone(),
+        bucket: "scratch".into(),
+        prefix: "d1".into(),
+        region: "us-east-1".into(),
+    });
     (cfg, provider)
 }
 
@@ -636,6 +647,233 @@ async fn listing_failure_revokes_nothing() {
     assert!(report.error.is_some(), "the list failure must surface");
     assert_eq!(report.revoked, 0);
     assert!(provider.revoked().is_empty());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_scratch_key_is_exact_reused_and_released() {
+    let (cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-abc";
+    let prefix = "d1/d1-verify/d1-abc/";
+
+    let key = transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint transfer key");
+    assert_eq!(key.access_key, "AK-1-d1/d1-verify/d1-abc/");
+    assert_eq!(
+        provider.minted(),
+        vec![("scratch".to_string(), prefix.to_string())],
+        "the child key is minted for the dedicated bucket and exact operation prefix"
+    );
+    let row = db::live_scoped_credential(&pool, scope)
+        .await
+        .unwrap()
+        .expect("recorded before use");
+    assert_eq!(row.app_id, "app-1");
+    assert_eq!(row.prefix, prefix);
+
+    // A retry reuses the recorded key instead of minting another.
+    let again = transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("reuse transfer key");
+    assert_eq!(again.access_key, key.access_key);
+    assert_eq!(provider.mint_count(), 1);
+
+    // A live operation key is not revoked by a sweep.
+    assert_eq!(sweep(&pool, &cfg).await, 0);
+    assert!(provider.revoked().is_empty());
+
+    release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect("release transfer key");
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(
+        db::live_scoped_credential(&pool, scope)
+            .await
+            .unwrap()
+            .is_none(),
+        "the row is gone after the store delete"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn expired_transfer_cleanup_markers_are_reclaimed_not_permanent() {
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-abc";
+
+    assert!(
+        db::claim_transfer_cleanup(&pool, scope).await.unwrap(),
+        "the first cleanup owns the marker"
+    );
+    assert!(
+        !db::claim_transfer_cleanup(&pool, scope).await.unwrap(),
+        "a fresh marker is not stolen"
+    );
+    assert!(db::transfer_cleanup_claimed(&pool, scope).await.unwrap());
+
+    // A crash leaves the marker behind. Age it past the cleanup lease: it no
+    // longer owns reuse and the next sweep/attempt takes it over.
+    sqlx::query(
+        "UPDATE transfer_scratch_cleanup SET claimed_at = datetime('now', '-2 hours') \
+         WHERE scope = ?",
+    )
+    .bind(scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !db::transfer_cleanup_claimed(&pool, scope).await.unwrap(),
+        "an expired marker no longer blocks a retry"
+    );
+    assert!(
+        db::claim_transfer_cleanup(&pool, scope).await.unwrap(),
+        "an expired marker is taken over"
+    );
+    assert!(db::transfer_cleanup_claimed(&pool, scope).await.unwrap());
+    db::release_transfer_cleanup(&pool, scope).await.unwrap();
+
+    // The sweep also drops expired residue whose credential row is already
+    // gone, so markers cannot accumulate.
+    sqlx::query(
+        "INSERT INTO transfer_scratch_cleanup (scope, claimed_at) \
+         VALUES ('transfer:app-1:d1-dead', datetime('now', '-2 hours'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(db::reap_stale_transfer_cleanups(&pool).await.unwrap(), 1);
+    assert!(
+        !db::transfer_cleanup_claimed(&pool, "transfer:app-1:d1-dead")
+            .await
+            .unwrap()
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn stale_transfer_scratch_rows_refresh_on_reuse() {
+    let (cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let old_scope = "transfer:app-1:d1-old";
+    let live_scope = "transfer:app-1:d1-live";
+    let old_prefix = "d1/d1-verify/d1-old/";
+    let live_prefix = "d1/d1-verify/d1-live/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", old_scope, "scratch", old_prefix)
+        .await
+        .expect("old key");
+    transfer_scratch_credentials(&pool, &cfg, "app-1", live_scope, "scratch", live_prefix)
+        .await
+        .expect("live key");
+    sqlx::query(
+        "UPDATE scoped_credential SET updated_at = datetime('now', '-2 hours') WHERE scope = ?",
+    )
+    .bind(old_scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stale = db::stale_live_transfer_credentials(&pool, 3600)
+        .await
+        .unwrap();
+    assert_eq!(stale.len(), 1, "only the aged transfer row is stale");
+    assert_eq!(stale[0].scope, old_scope);
+
+    // A retry adopts the old row at the durable owner check and refreshes its
+    // lease before any sweep can revoke it.
+    transfer_scratch_credentials(&pool, &cfg, "app-1", old_scope, "scratch", old_prefix)
+        .await
+        .expect("reused old key");
+    assert_eq!(provider.mint_count(), 2);
+    assert!(
+        db::stale_live_transfer_credentials(&pool, 3600)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the reused lease is no longer stale"
+    );
+    assert!(
+        !db::mark_transfer_revoking_if_stale(&pool, old_scope, 3600)
+            .await
+            .unwrap(),
+        "a sweep arriving after reuse cannot mark it revoking"
+    );
+    assert!(provider.revoked().is_empty());
+    assert!(
+        db::live_scoped_credential(&pool, live_scope)
+            .await
+            .unwrap()
+            .is_some(),
+        "a younger live operation keeps its key"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_revocation_routes_by_scratch_store_and_keeps_a_mismatch() {
+    let (mut cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-revoke";
+    let prefix = "d1/d1-verify/d1-revoke/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint");
+    db::mark_scoped_credential_revoking(&pool, "user-1")
+        .await
+        .expect("mark revoking");
+
+    // A configured scratch store that no longer matches the durable row is
+    // preserved (and retried), never dropped as a foreign tenant key.
+    cfg.transfer_scratch.as_mut().unwrap().bucket = "other".into();
+    assert_eq!(sweep(&pool, &cfg).await, 1);
+    assert!(provider.revoked().is_empty());
+    assert_eq!(
+        db::revoking_scoped_credentials(&pool).await.unwrap().len(),
+        1,
+        "the cleanup grant row is kept"
+    );
+
+    cfg.transfer_scratch.as_mut().unwrap().bucket = "scratch".into();
+    assert_eq!(sweep(&pool, &cfg).await, 0);
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(db::revoking_scoped_credentials(&pool)
+        .await
+        .unwrap()
+        .is_empty());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_scratch_refuses_a_live_key_on_the_same_prefix() {
+    let (cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let prefix = "d1/d1-verify/d1-shared/";
+    transfer_scratch_credentials(
+        &pool,
+        &cfg,
+        "app-1",
+        "transfer:app-1:d1-shared",
+        "scratch",
+        prefix,
+    )
+    .await
+    .expect("first key");
+    let error = transfer_scratch_credentials(
+        &pool,
+        &cfg,
+        "app-1",
+        "transfer:app-1:d1-other",
+        "scratch",
+        prefix,
+    )
+    .await
+    .expect_err("a live key on the prefix is not revoked under a running operation");
+    assert!(
+        format!("{error:#}").contains("live scoped key already reaches"),
+        "{error:#}"
+    );
+    assert_eq!(provider.mint_count(), 1);
     pool.close().await;
 }
 

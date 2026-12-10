@@ -1547,6 +1547,74 @@ fn parse_transfer_destination(problems: &mut Vec<String>) -> Option<TransferDest
     }
 }
 
+/// Dedicated D1 verification scratch store (`NOITE_TRANSFER_SCRATCH_*`).
+/// Endpoint, bucket, prefix and both key halves must be set together; a
+/// partial set refuses the boot. The credential must not be the runner's
+/// fleet root key, and the store must be a dedicated bucket when it shares
+/// the fleet endpoint (the verifier deletes its own prefix and must never
+/// share the fleet bucket).
+fn parse_transfer_scratch(problems: &mut Vec<String>) -> Option<TransferScratch> {
+    let present = |key: &str| env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let endpoint = present("NOITE_TRANSFER_SCRATCH_ENDPOINT");
+    let bucket = present("NOITE_TRANSFER_SCRATCH_BUCKET");
+    let prefix = present("NOITE_TRANSFER_SCRATCH_PREFIX");
+    let any = endpoint.is_some() || bucket.is_some() || prefix.is_some();
+    if !any {
+        return None;
+    }
+    let (Some(endpoint), Some(bucket), Some(prefix)) = (endpoint, bucket, prefix) else {
+        problems.push(
+            "NOITE_TRANSFER_SCRATCH_ENDPOINT, _BUCKET and _PREFIX must all be set or all be empty"
+                .into(),
+        );
+        return None;
+    };
+    let endpoint = match canonical_transfer_endpoint(&endpoint) {
+        Ok(endpoint) => endpoint,
+        Err(detail) => {
+            problems.push(format!("NOITE_TRANSFER_SCRATCH_ENDPOINT {detail}"));
+            return None;
+        }
+    };
+    let bucket = bucket.trim().to_string();
+    if bucket.is_empty()
+        || bucket.len() > 255
+        || bucket.contains('/')
+        || bucket.chars().any(char::is_control)
+    {
+        problems.push(
+            "NOITE_TRANSFER_SCRATCH_BUCKET must be a bounded bucket name (no `/` or controls)"
+                .into(),
+        );
+        return None;
+    }
+    let prefix = prefix.trim().trim_end_matches('/').to_string();
+    let prefix_ok = !prefix.is_empty()
+        && prefix.len() <= 512
+        && !prefix.starts_with('/')
+        && !prefix.contains("//")
+        && !prefix
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '?' || c == '#')
+        && prefix
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    if !prefix_ok {
+        problems
+            .push("NOITE_TRANSFER_SCRATCH_PREFIX must be a non-empty, path-safe key prefix".into());
+        return None;
+    }
+    let region = present("NOITE_TRANSFER_SCRATCH_REGION")
+        .or_else(|| env::var("AWS_REGION").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "us-east-1".into());
+    Some(TransferScratch {
+        endpoint,
+        bucket,
+        prefix,
+        region,
+    })
+}
+
 /// Parse one `NOITE_TRANSFER_SOURCE_HOSTS` entry (`host` or `host:port`).
 /// A URL, userinfo, path, query or fragment is refused: this list names a
 /// destination, not a request spelling.
@@ -1914,6 +1982,36 @@ impl std::fmt::Debug for TransferDestination {
     }
 }
 
+/// Dedicated object-store grant for detached D1 verification during an
+/// operator import (`NOITE_TRANSFER_SCRATCH_*`). Kept wholly out of the
+/// import request and manifest: the operator names the bucket, base prefix
+/// and a prefix-scoped credential, and the runner proves the bucket has no
+/// version history before writing anything. `None` means an import of a
+/// materialized D1 database refuses; a declared-but-never-materialized
+/// database needs no scratch store at all.
+#[derive(Clone)]
+pub struct TransferScratch {
+    /// Normalized endpoint origin (no userinfo, no trailing slash). Must be
+    /// the configured scoped provider's endpoint; the runner's control keys
+    /// sign the versioning probe and mint the child key there.
+    pub endpoint: String,
+    pub bucket: String,
+    /// Base prefix the verifier appends `d1-verify/<operation-id>` to.
+    pub prefix: String,
+    pub region: String,
+}
+
+impl std::fmt::Debug for TransferScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferScratch")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
 /// One operator-supplied import source host (`NOITE_TRANSFER_SOURCE_HOSTS`):
 /// a bare `host` (any port) or `host:port`. The runner's own configured store
 /// endpoints are always allowed; this list adds more, e.g. the source
@@ -1984,6 +2082,10 @@ pub struct Config {
     /// means the transfer export API refuses with a configuration error;
     /// nothing falls back to the source store.
     pub transfer_destination: Option<TransferDestination>,
+    /// Dedicated D1 verification scratch store (`NOITE_TRANSFER_SCRATCH_*`).
+    /// `None` refuses an import whose artifact has a materialized D1
+    /// database; a never-materialized declaration needs no scratch store.
+    pub transfer_scratch: Option<TransferScratch>,
     /// Extra hosts an operator transfer import may read its artifact from
     /// (`NOITE_TRANSFER_SOURCE_HOSTS`). The runner's own configured store
     /// endpoints are always allowed; an empty list adds no others.
@@ -2636,6 +2738,7 @@ impl Config {
             }
         };
         let transfer_destination = parse_transfer_destination(&mut env_problems);
+        let transfer_scratch = parse_transfer_scratch(&mut env_problems);
         let transfer_source_hosts = parse_transfer_source_hosts(&mut env_problems);
         let transfer_import = parse_transfer_import_limits(&mut env_problems);
         let cfg = Self {
@@ -2655,6 +2758,7 @@ impl Config {
                 .unwrap_or_else(|_| "http://127.0.0.1:9000".into()),
             s3_bucket: env_or(&["NOITE_S3_BUCKET"], "noite"),
             transfer_destination,
+            transfer_scratch,
             transfer_source_hosts,
             transfer_import,
             aws_region: env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into()),
@@ -3080,6 +3184,39 @@ impl Config {
         }
         if self.snapshot_max_bytes < 1024 * 1024 {
             problems.push("NOITE_SNAPSHOT_MAX_BYTES must be >= 1048576".into());
+        }
+        if let Some(scratch) = &self.transfer_scratch {
+            // The child verifier receives a key minted for exactly its
+            // operation prefix, on the same store the scoped provider
+            // administers. The fleet bucket and root-key topologies are
+            // refused: the runner's control credentials mint and sign the
+            // probe but never reach the child.
+            if scratch.endpoint.trim_end_matches('/') != self.s3_endpoint.trim_end_matches('/') {
+                problems.push(
+                    "NOITE_TRANSFER_SCRATCH_ENDPOINT must be the configured scoped credential \
+                     provider's endpoint (S3_ENDPOINT)"
+                        .into(),
+                );
+            }
+            if scratch.bucket == self.s3_bucket {
+                problems.push(
+                    "NOITE_TRANSFER_SCRATCH_BUCKET must be a dedicated bucket, not the fleet \
+                     bucket; the D1 verifier deletes its own prefix"
+                        .into(),
+                );
+            }
+            match &self.credentials {
+                Credentials::Root { reason } => problems.push(format!(
+                    "NOITE_TRANSFER_SCRATCH_* needs a scoped credential provider to mint the \
+                     one-operation key, but the runner is on root keys ({reason})"
+                )),
+                Credentials::Scoped(provider) if provider.name() == "r2" => problems.push(
+                    "NOITE_TRANSFER_SCRATCH_* cannot use R2 temporary credentials: they are \
+                     minted for the configured fleet bucket and cannot be revoked individually"
+                        .into(),
+                ),
+                _ => {}
+            }
         }
         // Cello's own default is the floor: shorter only self-fences fleets
         // sooner on a slow store, and 0 would stop every Cello node from booting.
@@ -3618,6 +3755,7 @@ pub(crate) fn config_for_tests() -> Config {
         s3_public_endpoint: "http://rustfs:9000".into(),
         s3_bucket: "noite".into(),
         transfer_destination: None,
+        transfer_scratch: None,
         transfer_source_hosts: Vec::new(),
         transfer_import: TransferImportLimits::default(),
         aws_region: "us-east-1".into(),
@@ -4239,6 +4377,91 @@ mod tests {
     }
 
     #[test]
+    fn transfer_scratch_is_blank_or_a_complete_dedicated_grant() {
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("blank scratch boots");
+            assert!(cfg.transfer_scratch.is_none());
+        });
+        with_env(
+            &[
+                ("NOITE_TRANSFER_SCRATCH_ENDPOINT", "HTTP://RUSTFS:9000/"),
+                ("NOITE_TRANSFER_SCRATCH_BUCKET", "scratch"),
+                ("NOITE_TRANSFER_SCRATCH_PREFIX", "d1/"),
+                ("NOITE_TRANSFER_SCRATCH_REGION", "eu-west-1"),
+            ],
+            || {
+                let cfg = Config::from_env().expect("complete scratch boots");
+                let scratch = cfg.transfer_scratch.expect("configured");
+                assert_eq!(scratch.endpoint, "http://rustfs:9000");
+                assert_eq!(scratch.bucket, "scratch");
+                assert_eq!(scratch.prefix, "d1");
+                assert_eq!(scratch.region, "eu-west-1");
+            },
+        );
+        with_env(
+            &[("NOITE_TRANSFER_SCRATCH_ENDPOINT", "https://s3.example.com")],
+            || {
+                let error = Config::from_env().expect_err("a partial set fails closed");
+                assert!(
+                    format!("{error:#}").contains("NOITE_TRANSFER_SCRATCH_ENDPOINT"),
+                    "{error:#}"
+                );
+            },
+        );
+        for prefix in ["/absolute", "a//b", "a/../b", "a b", "d1\\"] {
+            with_env(
+                &[
+                    ("NOITE_TRANSFER_SCRATCH_ENDPOINT", "https://s3.example.com"),
+                    ("NOITE_TRANSFER_SCRATCH_BUCKET", "scratch"),
+                    ("NOITE_TRANSFER_SCRATCH_PREFIX", prefix),
+                ],
+                || {
+                    let error = Config::from_env().expect_err("not a path-safe prefix");
+                    assert!(
+                        format!("{error:#}").contains("NOITE_TRANSFER_SCRATCH_PREFIX"),
+                        "{prefix:?}: {error:#}"
+                    );
+                },
+            );
+        }
+        // The runner's fleet bucket and root-key topology are refused: a
+        // one-operation child key must be minted by a scoped provider.
+        let mut cfg = config_for_tests();
+        cfg.transfer_scratch = Some(TransferScratch {
+            endpoint: cfg.s3_endpoint.clone(),
+            bucket: cfg.s3_bucket.clone(),
+            prefix: "d1".into(),
+            region: "us-east-1".into(),
+        });
+        cfg.credentials = Credentials::Root {
+            reason: "test".into(),
+        };
+        let error = cfg
+            .validate()
+            .expect_err("root keys and the fleet bucket are refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("dedicated bucket") && message.contains("scoped credential provider"),
+            "{message}"
+        );
+
+        let mut cfg = config_for_tests();
+        cfg.transfer_scratch = Some(TransferScratch {
+            endpoint: "https://elsewhere.example".into(),
+            bucket: "scratch".into(),
+            prefix: "d1".into(),
+            region: "us-east-1".into(),
+        });
+        let error = cfg
+            .validate()
+            .expect_err("a different store endpoint is refused");
+        assert!(
+            format!("{error:#}").contains("provider's endpoint"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn transfer_source_hosts_parse_and_default_to_configured_endpoints() {
         with_env(&[], || {
             let cfg = Config::from_env().expect("defaults boot");
@@ -4567,6 +4790,10 @@ mod tests {
                 "NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY",
                 "NOITE_TRANSFER_DEST_REGION",
                 "NOITE_TRANSFER_DEST_SESSION_TOKEN",
+                "NOITE_TRANSFER_SCRATCH_ENDPOINT",
+                "NOITE_TRANSFER_SCRATCH_BUCKET",
+                "NOITE_TRANSFER_SCRATCH_PREFIX",
+                "NOITE_TRANSFER_SCRATCH_REGION",
                 "NOITE_TRANSFER_SOURCE_HOSTS",
                 "NOITE_TRANSFER_IMPORT_MAX_OBJECTS",
                 "NOITE_TRANSFER_IMPORT_MAX_BYTES",

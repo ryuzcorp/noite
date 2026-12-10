@@ -16,7 +16,7 @@ mod apps;
 mod compaction;
 mod credentials;
 
-pub(crate) use credentials::mutate_fence;
+pub(crate) use credentials::{mutate_fence, TRANSFER_CLEANUP_LEASE_SECS};
 mod deploys;
 mod domain_cf;
 mod env;
@@ -52,13 +52,15 @@ pub use compaction::{
     get_metric_version, mark_hour_compacted, prune_compactions,
 };
 pub use credentials::{
-    all_operator_tokens, all_scoped_credential_handles, delete_scoped_credential,
-    get_operator_token, insert_operator_token, insert_scoped_credential, live_scoped_credential,
-    live_scoped_credentials, mark_app_scoped_credentials_revoking, mark_scoped_credential_revoking,
+    all_operator_tokens, all_scoped_credential_handles, claim_transfer_cleanup,
+    delete_scoped_credential, get_operator_token, insert_operator_token, insert_scoped_credential,
+    live_scoped_credential, live_scoped_credentials, mark_app_scoped_credentials_revoking,
+    mark_scoped_credential_revoking, mark_transfer_revoking_if_stale,
     operator_token_scopes_for_app, orphan_operator_token_scopes, orphan_scoped_credentials,
-    remove_app_operator_token_rows, remove_operator_token_row, revoking_scoped_credentials,
-    scoped_credential_handle_exists, scoped_credentials_for_prefix, NewScopedCredential,
-    ScopedCredential, ScopedCredentialState,
+    reap_stale_transfer_cleanups, release_transfer_cleanup, remove_app_operator_token_rows,
+    remove_operator_token_row, revoking_scoped_credentials, scoped_credential_handle_exists,
+    scoped_credentials_for_prefix, stale_live_transfer_credentials, touch_scoped_credential,
+    transfer_cleanup_claimed, NewScopedCredential, ScopedCredential, ScopedCredentialState,
 };
 pub use deploys::{
     auto_deploy_rows, fail_stuck_deploys, get_deploy, get_deploy_log, get_success_branch_deploy,

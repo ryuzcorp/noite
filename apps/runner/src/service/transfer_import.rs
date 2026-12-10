@@ -44,6 +44,10 @@ use crate::config::{
 };
 use crate::db;
 use crate::host::transfer::{self as storage, Fetched, Keys, Store};
+use crate::host::transfer_d1::{
+    self, ArtifactGrant, D1CellState, D1Inventory, D1VerificationSet, D1VerifyError, DeclaredD1,
+    ScratchGrant, ScratchRuntime, VerifiedObject,
+};
 use crate::host::{exec, s3};
 use crate::models::{App, AppLimit, ProjectEdge};
 use crate::service::env::name_valid;
@@ -260,9 +264,16 @@ const EMPTY_SQL: &[(&str, &str)] = &[
 enum Claim {
     /// This caller owns a fresh claim token (`started_at`).
     Run(String),
-    /// A stale `running` row was reclaimed: the caller owns the token and
-    /// must clear the previous run's partial destination state first.
+    /// A stale `running` row was reclaimed. The claim transaction proved the
+    /// destination is held, empty, unfenced and has no newer claim, so the
+    /// caller resumes without a blanket prefix clear.
     Resume(String),
+    /// A durable scratch-cleanup settlement is pending for this key. This
+    /// path only reaps owned scratch state; it never installs or deletes
+    /// destination state.
+    Cleanup,
+    /// Another cleanup owns the destination; no new key may bypass it.
+    CleanupPending,
     Replay(Box<ImportReceipt>),
     InProgress,
     Failed,
@@ -275,6 +286,9 @@ enum ClaimError {
     NotHeld(String),
     Dirty(&'static str),
     Fenced,
+    /// A stale running row cannot prove its destination is still held and
+    /// clean. Keep every byte; an operator decides, never a blanket delete.
+    ResumeUnproven(String),
     Corrupt(String),
     Sql(sqlx::Error),
 }
@@ -295,6 +309,12 @@ enum Failure {
     /// up: the winner owns the destination now.
     #[error("the import claim was reclaimed by another caller")]
     ClaimLost,
+    /// Detached D1 bytes (or their scratch process) could not be confirmed
+    /// removed. The operation is not closed: the one-operation key stays live
+    /// and the claim becomes `cleanup`, so a retry or the sweep finishes the
+    /// owned cleanup before anything is revoked.
+    #[error("{message}")]
+    CleanupPending { code: &'static str, message: String },
     #[error("{0}")]
     Internal(anyhow::Error),
 }
@@ -315,6 +335,7 @@ impl Failure {
                 "transfer_claim_lost",
                 "the import finished after another caller reclaimed its claim; retry with a fresh operationKey",
             ),
+            Self::CleanupPending { code, message } => ApiError::conflict_code(code, message),
             Self::Artifact(error) => {
                 if error.is_store_failure() {
                     tracing::warn!(code = error.code(), error = %error, "import artifact store failure");
@@ -431,6 +452,16 @@ async fn import_inner(
     let (token, resume) = match claim {
         Ok(Claim::Run(token)) => (token, false),
         Ok(Claim::Resume(token)) => (token, true),
+        Ok(Claim::Cleanup) => {
+            return settle_cleanup_claim(state, access, &app, &key).await;
+        }
+        Ok(Claim::CleanupPending) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_pending",
+                "an earlier detached D1 scratch cleanup still owns this destination; settle it before starting a new import",
+            ));
+        }
         Ok(Claim::Replay(receipt)) => {
             audit(state, access, &app.id, "ok").await;
             return Ok(*receipt);
@@ -479,6 +510,10 @@ async fn import_inner(
                 "the destination project has a live migration fence; an import lock is not a fence",
             ));
         }
+        Err(ClaimError::ResumeUnproven(detail)) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code("transfer_resume_unproven", detail));
+        }
         Err(ClaimError::Corrupt(detail)) => {
             return Err(ApiError::internal(detail));
         }
@@ -487,17 +522,26 @@ async fn import_inner(
         }
     };
 
-    // A fresh claim proved the database empty inside its transaction; the
-    // object store is checked separately. A resume owns whatever the previous
-    // run left and clears it before installing.
+    // The claim transaction proved the destination is held, empty, unfenced
+    // and has no newer claim. A fresh claim also needs the object store to be
+    // clean; a resume checks it without deleting anything. If it is not
+    // clean, keep every byte and fail closed rather than blanket-clearing a
+    // prefix that a newer writer may own.
     if resume {
-        if let Err(error) = clear_destination(state, &app).await {
-            mark_failed(&state.pool, &app.id, &key, &token).await;
-            audit(state, access, &app.id, "failed").await;
-            tracing::warn!(error = %format!("{error:#}"), "transfer import resume cleanup failed");
-            return Err(ApiError::internal_fixed(
-                "runner could not clear the previous import's partial state",
-            ));
+        match destination_storage_dirty(state, &app).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                mark_failed(&state.pool, &app.id, &key, &token).await;
+                audit(state, access, &app.id, "failed").await;
+                return Err(ApiError::conflict_code(
+                    "transfer_resume_unproven",
+                    "a stale running claim cannot prove the destination prefix belongs to it; keeping the destination bytes",
+                ));
+            }
+            Err(error) => {
+                mark_failed(&state.pool, &app.id, &key, &token).await;
+                return Err(error.into_api());
+            }
         }
     } else {
         match destination_storage_dirty(state, &app).await {
@@ -544,23 +588,39 @@ async fn import_inner(
     let deadline = Duration::from_secs(state.config.transfer_import.deadline_secs);
     let result = match tokio::time::timeout(
         deadline,
-        install(state, &app, &source, &expected, &key, &token, &spool),
+        install(state, &app, &source, &expected, &key, &spool),
     )
     .await
     {
-        Ok(result) => result,
+        // Completion is not cancellable: once the objects are installed, the
+        // metadata commit runs outside the deadline so a late timeout can
+        // never clear a receipt that committed.
+        Ok(Ok(installed)) => finish_import(state, &app, &key, &token, installed).await,
+        Ok(Err(error)) => Err(error),
         Err(_) => {
             tracing::warn!(
                 deadline_secs = state.config.transfer_import.deadline_secs,
                 "transfer import exceeded its deadline"
             );
-            Err(Failure::Conflict {
-                code: "transfer_import_timeout",
-                message: format!(
-                    "the import exceeded its {} s deadline; the destination was cleared and stays held",
-                    state.config.transfer_import.deadline_secs
-                ),
-            })
+            // The dropped install may have left a scratch node, prefix or
+            // obligation; a cancellation cannot certify a drain, so this only
+            // reaps resources — the import still fails and never settles.
+            if reap_cancelled_d1(state, &app.id, &key, &source).await {
+                Err(Failure::CleanupPending {
+                    code: "transfer_d1_cleanup_pending",
+                    message: "the import deadline left detached D1 scratch state; cleanup is \
+                              pending and the one-operation key stays live"
+                        .into(),
+                })
+            } else {
+                Err(Failure::Conflict {
+                    code: "transfer_import_timeout",
+                    message: format!(
+                        "the import exceeded its {} s deadline; the destination was cleared and stays held",
+                        state.config.transfer_import.deadline_secs
+                    ),
+                })
+            }
         }
     };
     let _ = tokio::fs::remove_dir_all(&spool).await;
@@ -575,6 +635,14 @@ async fn import_inner(
             // Cleaning here would delete its install, so only close ours.
             audit(state, access, &app.id, "failed").await;
             Err(Failure::ClaimLost.into_api())
+        }
+        Err(error @ Failure::CleanupPending { .. }) => {
+            // Nothing was installed: the D1 gate runs before the first
+            // destination write. Keep the claim resumable and the minted key
+            // live so the same operation can finish the owned cleanup.
+            mark_cleanup(&state.pool, &app.id, &key, &token).await;
+            audit(state, access, &app.id, "failed").await;
+            Err(error.into_api())
         }
         Err(error) => {
             let cleanup = clear_destination(state, &app).await;
@@ -599,9 +667,8 @@ async fn install(
     source: &ArtifactSource,
     expected: &ExpectedTransfer,
     key: &str,
-    token: &str,
     spool_dir: &Path,
-) -> Result<ImportReceipt, Failure> {
+) -> Result<Installed, Failure> {
     let verified = verify_transfer_artifact(source, expected).await?;
     validate_installable(state, &verified).await?;
     let (bucket, fleet_prefix) = split_fleet_bucket(&app.fleet_bucket)?;
@@ -651,6 +718,14 @@ async fn install(
     for item in &spooled {
         recheck_spool(&item.entry, &item.path).await?;
     }
+
+    // D1 is proven before any destination write: restore the exact exported
+    // cell bytes into the operator's dedicated scratch store, run Cello's
+    // export and PRAGMA integrity_check there, and only then install the
+    // original verified bytes below. A materialized database without that
+    // proof refuses; a declared-but-never-materialized one needs no scratch
+    // store and is created empty at the destination.
+    let _d1_proof = verify_d1_for_import(state, app, source, &verified, key).await?;
 
     // Objects: cells (including D1 cell bytes), R2 and both KV blob
     // namespaces. Each PUT is read back and checked for size, SHA-256 and the
@@ -727,6 +802,29 @@ async fn install(
             .map_err(|error| Failure::Internal(error.into()))?;
     }
 
+    let receipt = build_receipt(app, expected, &verified, key)?;
+    Ok(Installed {
+        receipt,
+        project: verified.project,
+    })
+}
+
+/// The installed objects and metadata, with the receipt not yet committed.
+struct Installed {
+    receipt: ImportReceipt,
+    project: ProjectDoc,
+}
+
+/// Commit the receipt and metadata after the cancellable install has returned.
+/// Nothing here runs under the deadline, so a completed receipt can never be
+/// mistaken for a timed-out partial install.
+async fn finish_import(
+    state: &AppState,
+    app: &App,
+    key: &str,
+    token: &str,
+    installed: Installed,
+) -> Result<ImportReceipt, Failure> {
     // The destination must still be held right before its metadata is
     // written; a concurrent activation is refused and the installed objects
     // are cleared by the caller.
@@ -739,18 +837,482 @@ async fn install(
             message: format!("the destination project became {state_name:?} during the import"),
         });
     }
-
-    let receipt = build_receipt(app, expected, &verified, key)?;
     complete(
         &state.pool,
         &app.id,
         key,
         token,
-        &verified.project,
-        &receipt,
+        &installed.project,
+        &installed.receipt,
     )
     .await?;
-    Ok(receipt)
+    Ok(installed.receipt)
+}
+
+/// Stable, path-safe D1 scratch operation id from the destination project
+/// and the import's operation key. The exporter's key is arbitrary bytes and
+/// is never used as a path; the hash is domain-separated so two different
+/// (project, key) pairs cannot collide by concatenation.
+fn d1_operation_id(project_id: &str, operation_key: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"noite-transfer-d1\0");
+    digest.update(project_id.as_bytes());
+    digest.update(b"\0");
+    digest.update(operation_key.as_bytes());
+    let hex: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("d1-{}", &hex[..32])
+}
+
+/// The manifest's D1 declarations and the durable cell states that carry
+/// them. A declaration absent from `cells` was never materialized at the
+/// source (declared but empty), which is not missing bytes.
+fn d1_inventory(verified: &VerifiedTransfer) -> Result<D1Inventory, Failure> {
+    let declared: BTreeSet<&str> = verified.d1.iter().map(|view| view.cell.as_str()).collect();
+    for cell in verified
+        .cells
+        .iter()
+        .filter(|cell| cell.cell.starts_with("__D1Database:"))
+    {
+        if !declared.contains(cell.cell.as_str()) {
+            return Err(Failure::Conflict {
+                code: "transfer_d1_undeclared_cell",
+                message: format!(
+                    "durable D1 cell {} has no verified declaration; refusing to install D1 state \
+                     the detached proof never covered (including a removed-binding export)",
+                    cell.cell
+                ),
+            });
+        }
+    }
+    Ok(D1Inventory {
+        declarations: verified
+            .d1
+            .iter()
+            .map(|view| DeclaredD1 {
+                binding: view.binding.clone(),
+                database: view.database.clone(),
+                identity: view.identity.clone(),
+                cell: view.cell.clone(),
+            })
+            .collect(),
+        cells: verified
+            .cells
+            .iter()
+            .filter(|cell| cell.cell.starts_with("__D1Database:"))
+            .map(|cell| D1CellState {
+                cell: cell.cell.clone(),
+                epoch: cell.epoch,
+            })
+            .collect(),
+    })
+}
+
+/// Whether any declared D1 database has a durable source cell. Only this
+/// shape needs the detached restore/export; an empty declaration is created
+/// at the destination without forcing scratch configuration.
+fn d1_has_materialized(inventory: &D1Inventory) -> bool {
+    inventory
+        .declarations
+        .iter()
+        .any(|decl| inventory.cells.iter().any(|cell| cell.cell == decl.cell))
+}
+
+/// The verifier's read grant for the already-verified artifact. Only
+/// cell/owner objects are passed: R2 and KV keys are tenant-controlled and
+/// irrelevant to D1, and the verifier's key grammar must not narrow them.
+fn d1_artifact_grant(source: &ArtifactSource, verified: &VerifiedTransfer) -> ArtifactGrant {
+    ArtifactGrant {
+        store: source.store.clone(),
+        keys: source.keys.clone(),
+        prefix: source.root.clone(),
+        fleet_prefix: verified.manifest.source.fleet_prefix.clone(),
+        objects: verified
+            .manifest
+            .objects
+            .iter()
+            .filter(|entry| matches!(entry.kind.as_str(), "owner" | "cell"))
+            .map(|entry| VerifiedObject {
+                kind: entry.kind.clone(),
+                key: entry.key.clone(),
+                size: entry.size,
+                sha256: entry.sha256.clone(),
+                headers: entry.headers.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// The stable DB scope for one operation's minted scratch key. It is a
+/// runner-owned one-shot scope, not an app/environment tenant scope.
+fn d1_scratch_scope(project_id: &str, operation_id: &str) -> String {
+    format!("transfer:{project_id}:{operation_id}")
+}
+
+/// The exact prefix the child key may reach: the configured base plus the
+/// verifier's derived operation directory. The trailing slash is required by
+/// the provider's prefix policy.
+fn d1_scratch_prefix(config: &Config, operation_id: &str) -> Option<String> {
+    let scratch = config.transfer_scratch.as_ref()?;
+    Some(format!(
+        "{}/d1-verify/{operation_id}/",
+        scratch.prefix.trim_end_matches('/')
+    ))
+}
+
+fn d1_scratch_store(config: &Config) -> Option<Store> {
+    config.transfer_scratch.as_ref().map(|scratch| {
+        Store::new(
+            scratch.endpoint.clone(),
+            scratch.bucket.clone(),
+            scratch.region.clone(),
+        )
+    })
+}
+
+fn d1_runtime(config: &Config) -> ScratchRuntime {
+    ScratchRuntime::with_budget(
+        config.cello_bin.clone(),
+        exec::work_root(config),
+        config.stop_budget_ms,
+    )
+}
+
+/// Import-side D1 gate: materialized state must be verified in the scratch
+/// store before the destination is touched; everything else is a no-op.
+async fn verify_d1_for_import(
+    state: &AppState,
+    app: &App,
+    source: &ArtifactSource,
+    verified: &VerifiedTransfer,
+    key: &str,
+) -> Result<Option<D1VerificationSet>, Failure> {
+    let inventory = d1_inventory(verified)?;
+    if !d1_has_materialized(&inventory) {
+        return Ok(None);
+    }
+    let Some(scratch_cfg) = state.config.transfer_scratch.as_ref() else {
+        return Err(Failure::Conflict {
+            code: "transfer_d1_scratch_not_configured",
+            message: "the artifact has a materialized D1 database and needs a dedicated scratch \
+                      store; set NOITE_TRANSFER_SCRATCH_ENDPOINT/_BUCKET/_PREFIX"
+                .into(),
+        });
+    };
+    if scratch_cfg.endpoint.trim_end_matches('/') != state.config.s3_endpoint.trim_end_matches('/')
+    {
+        return Err(Failure::Conflict {
+            code: "transfer_d1_scratch_not_configured",
+            message: "NOITE_TRANSFER_SCRATCH_ENDPOINT must be the configured scoped credential \
+                      provider's endpoint (S3_ENDPOINT)"
+                .into(),
+        });
+    }
+    if scratch_cfg.bucket == state.config.s3_bucket {
+        return Err(Failure::Conflict {
+            code: "transfer_d1_scratch_not_configured",
+            message: "NOITE_TRANSFER_SCRATCH_BUCKET must be a dedicated bucket, not the fleet \
+                      bucket"
+                .into(),
+        });
+    }
+    let operation_id = d1_operation_id(&app.id, key);
+    let scope = d1_scratch_scope(&app.id, &operation_id);
+    let prefix = d1_scratch_prefix(&state.config, &operation_id).expect("scratch configured");
+    let store = d1_scratch_store(&state.config).expect("scratch configured");
+    let operator_keys = Keys::runner(&state.config);
+
+    // Prove the bucket has no history with the runner's control credentials
+    // before minting a child key for it. The verifier repeats this check with
+    // the same keys immediately before the first scratch write.
+    storage::require_unversioned(&store, &operator_keys)
+        .await
+        .map_err(Failure::Storage)?;
+
+    let minted = crate::host::credentials::transfer_scratch_credentials(
+        &state.pool,
+        &state.config,
+        &app.id,
+        &scope,
+        &scratch_cfg.bucket,
+        &prefix,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), operation_id, "D1 scratch key mint failed");
+        Failure::Conflict {
+            code: "transfer_d1_scratch_unavailable",
+            message: "the runner could not mint a key for the D1 verification scratch store".into(),
+        }
+    })?;
+    let scratch = ScratchGrant {
+        store,
+        keys: Keys {
+            access_key_id: minted.access_key,
+            secret_access_key: minted.secret_key,
+            session_token: minted.session_token,
+        },
+        prefix: scratch_cfg.prefix.clone(),
+    };
+    let artifact = d1_artifact_grant(source, verified);
+    let runtime = d1_runtime(&state.config);
+    let result = verify_materialized_d1(
+        operation_id,
+        artifact,
+        scratch,
+        operator_keys,
+        runtime,
+        inventory,
+    )
+    .await;
+    // Only release once cleanup is confirmed. A pending cleanup keeps the
+    // minted key live so a retry or the sweep can own the scratch paths;
+    // revoking the only cleanup grant would strand tenant D1 bytes.
+    if !matches!(result, Err(D1VerifyError::CleanupPending(_))) {
+        if let Err(error) =
+            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
+                .await
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                scope = %scope,
+                "D1 scratch key release failed; the sweep retries"
+            );
+        }
+    }
+    result.map_err(d1_failure)
+}
+
+/// The production gate, independent of `AppState` so an integration test can
+/// drive it against a real store and a pinned Cello binary. Proves the
+/// scratch bucket has no version history, runs the detached restore/export/
+/// replay, reaps on failure, and returns the per-declaration proof.
+pub(crate) async fn verify_materialized_d1(
+    operation_id: String,
+    artifact: ArtifactGrant,
+    scratch: ScratchGrant,
+    operator_keys: Keys,
+    runtime: ScratchRuntime,
+    inventory: D1Inventory,
+) -> Result<Option<D1VerificationSet>, D1VerifyError> {
+    if !d1_has_materialized(&inventory) {
+        return Ok(None);
+    }
+    // Version history is not reaped by deleting current keys, so prove the
+    // bucket never enabled it before the first scratch write. The operator
+    // control keys sign this check; the child grant covers only its prefix
+    // and may not hold bucket-level permissions.
+    storage::require_unversioned(&scratch.store, &operator_keys)
+        .await
+        .map_err(D1VerifyError::Transfer)?;
+    match transfer_d1::verify_detached(transfer_d1::VerifyD1Request {
+        operation_id: operation_id.clone(),
+        artifact: artifact.clone(),
+        scratch: scratch.clone(),
+        runtime: runtime.clone(),
+        inventory,
+    })
+    .await
+    {
+        Ok(set) => Ok(Some(set)),
+        Err(error) => {
+            // The verifier reaps its own path; this retry covers a failed or
+            // partial cleanup and never settles the import.
+            if let Err(child_reap) =
+                transfer_d1::reap_obligation(&operation_id, &artifact, &scratch, &runtime.work_root)
+                    .await
+            {
+                // The child grant may be unable to finish (store permission,
+                // drain proof, a lost process). Retry the same persisted
+                // obligation with runner-side control keys, constrained to
+                // the exact derived scratch prefix and work dir. No root key
+                // ever reaches the child.
+                let operator_scratch = ScratchGrant {
+                    store: scratch.store.clone(),
+                    keys: operator_keys.clone(),
+                    prefix: scratch.prefix.clone(),
+                };
+                if let Err(operator_reap) = transfer_d1::reap_persisted_obligation(
+                    &operation_id,
+                    &operator_scratch,
+                    &runtime.work_root,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %child_reap,
+                        operator_error = %operator_reap,
+                        operation_id,
+                        "D1 verification cleanup still pending; keeping the one-operation key live"
+                    );
+                    return Err(D1VerifyError::CleanupPending(format!(
+                        "scratch cleanup is not confirmed: {child_reap}; operator cleanup: {operator_reap}"
+                    )));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Map a typed D1 refusal. Data mismatches are 409s; store/subprocess/
+/// cleanup failures are 500s. No message carries credentials or dump text.
+fn d1_failure(error: D1VerifyError) -> Failure {
+    use D1VerifyError as E;
+    match error {
+        E::Invalid(detail) => Failure::Conflict {
+            code: "transfer_d1_verification_invalid",
+            message: detail,
+        },
+        E::MissingOwner { cell } => Failure::Conflict {
+            code: "transfer_d1_missing_owner",
+            message: format!("D1 cell {cell} has no ownership record but the manifest records it as materialized"),
+        },
+        E::MissingExpectedState { cell, detail } => Failure::Conflict {
+            code: "transfer_d1_missing_state",
+            message: format!("D1 cell {cell} is missing expected state: {detail}"),
+        },
+        E::UnexpectedObject { key, cell } => Failure::Conflict {
+            code: "transfer_d1_object_mismatch",
+            message: format!("unexpected object {key} under D1 cell {cell}"),
+        },
+        E::ObjectMismatch { key, detail } => Failure::Conflict {
+            code: "transfer_d1_object_mismatch",
+            message: format!("artifact object {key} failed D1 verification: {detail}"),
+        },
+        E::Transfer(error) => Failure::Storage(error),
+        E::CleanupPending(message) => Failure::CleanupPending {
+            code: "transfer_d1_cleanup_pending",
+            message,
+        },
+        other @ (E::DumpTooLarge { .. }
+        | E::DumpUnsupported { .. }
+        | E::DumpCorrupt { .. }
+        | E::IntegrityFailed { .. }) => Failure::Conflict {
+            code: "transfer_d1_verification_failed",
+            message: other.to_string(),
+        },
+        E::Deploy(_) | E::Node(_) | E::DrainUnproven(_) | E::Cleanup(_) | E::Io(_) | E::Internal(_) => {
+            Failure::Internal(anyhow::anyhow!("D1 verification failed: {error}"))
+        }
+    }
+}
+
+/// Best-effort reap after the import deadline cancelled `install` mid-flight.
+/// A cancelled native child cannot run async cleanup, so the persisted
+/// obligation is the only authority for what this operation wrote. The
+/// one-operation key row is the proof an attempt minted anything at all; a
+/// timeout before that point has nothing to reap.
+async fn reap_cancelled_d1(
+    state: &AppState,
+    app_id: &str,
+    key: &str,
+    source: &ArtifactSource,
+) -> bool {
+    let Some(scratch_cfg) = state.config.transfer_scratch.as_ref() else {
+        return false;
+    };
+    let operation_id = d1_operation_id(app_id, key);
+    let scope = d1_scratch_scope(app_id, &operation_id);
+    let Some(prefix) = d1_scratch_prefix(&state.config, &operation_id) else {
+        return false;
+    };
+    if crate::db::live_scoped_credential(&state.pool, &scope)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return false;
+    }
+    // Reuse the row this attempt recorded; never mint a second key just to
+    // clean up. A mismatched row means cleanup cannot be confirmed.
+    let Ok(minted) = crate::host::credentials::transfer_scratch_credentials(
+        &state.pool,
+        &state.config,
+        app_id,
+        &scope,
+        &scratch_cfg.bucket,
+        &prefix,
+    )
+    .await
+    else {
+        return true;
+    };
+    let Some(store) = d1_scratch_store(&state.config) else {
+        return true;
+    };
+    let scratch = ScratchGrant {
+        store,
+        keys: Keys {
+            access_key_id: minted.access_key,
+            secret_access_key: minted.secret_key,
+            session_token: minted.session_token,
+        },
+        prefix: scratch_cfg.prefix.clone(),
+    };
+    let artifact = ArtifactGrant {
+        store: source.store.clone(),
+        keys: source.keys.clone(),
+        prefix: source.root.clone(),
+        fleet_prefix: String::new(),
+        objects: Vec::new(),
+    };
+    let runtime = d1_runtime(&state.config);
+    let reaped = tokio::time::timeout(
+        Duration::from_secs(60),
+        transfer_d1::reap_obligation(&operation_id, &artifact, &scratch, &runtime.work_root),
+    )
+    .await;
+    let mut pending = match reaped {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                error = %error,
+                operation_id,
+                "cancelled D1 verification cleanup failed; trying operator cleanup"
+            );
+            true
+        }
+        Err(_) => {
+            tracing::warn!(
+                operation_id,
+                "cancelled D1 verification cleanup timed out; trying operator cleanup"
+            );
+            true
+        }
+    };
+    if pending {
+        let operator_scratch = ScratchGrant {
+            store: scratch.store.clone(),
+            keys: Keys::runner(&state.config),
+            prefix: scratch.prefix.clone(),
+        };
+        pending = transfer_d1::reap_persisted_obligation(
+            &operation_id,
+            &operator_scratch,
+            &runtime.work_root,
+        )
+        .await
+        .is_err();
+    }
+    if !pending {
+        if let Err(error) =
+            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
+                .await
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                scope = %scope,
+                "cancelled D1 scratch key release failed; the sweep retries"
+            );
+            pending = true;
+        }
+    }
+    pending
 }
 
 struct Planned {
@@ -1333,10 +1895,73 @@ pub async fn abandon(
     })
 }
 
+/// The stale-resume proof. It runs inside the claim's `BEGIN IMMEDIATE`
+/// transaction, so a concurrent activation, fence or newer claim is seen
+/// atomically with the token reset. Refusal keeps the destination bytes.
+async fn prove_resumable(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &str,
+    key: &str,
+) -> Result<(), ClaimError> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM project_state WHERE app_id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ClaimError::Sql)?;
+    if state.as_deref() != Some("held") {
+        return Err(ClaimError::ResumeUnproven(format!(
+            "the destination is {}; a stale running claim cannot resume onto a non-held project",
+            state.unwrap_or_else(|| "active".into())
+        )));
+    }
+    let fenced: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM project_fence WHERE app_id = ? AND state <> 'resumed' LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    if fenced.is_some() {
+        return Err(ClaimError::ResumeUnproven(
+            "the destination has a live migration fence; a stale running claim cannot resume through it"
+                .into(),
+        ));
+    }
+    let other: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_import WHERE project_id = ? AND operation_key <> ? LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    if other.is_some() {
+        return Err(ClaimError::ResumeUnproven(
+            "another import claim exists for this destination; a stale running claim cannot prove it owns the prefix"
+                .into(),
+        ));
+    }
+    for (reason, sql) in EMPTY_SQL {
+        let found: Option<i64> = sqlx::query_scalar(*sql)
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ClaimError::Sql)?;
+        if found.is_some() {
+            return Err(ClaimError::ResumeUnproven(format!(
+                "the destination has {reason}; a stale running claim cannot resume over them"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Claim `(destination, operationKey)` and prove the destination is held and
 /// empty in the same `BEGIN IMMEDIATE` transaction as the insert. A first
 /// request sees a dirty destination and inserts nothing; a replay of a
-/// completed key returns its receipt; a stale running key is reclaimed.
+/// completed key returns its receipt; a stale running key is reclaimed only
+/// through [`prove_resumable`].
 async fn claim(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -1374,6 +1999,7 @@ async fn claim(
                 },
                 None => Err(ClaimError::Corrupt("stored import receipt is empty".into())),
             },
+            "cleanup" => Ok(Claim::Cleanup),
             "running" => {
                 let stale = crate::models::parse_time(&started_at)
                     .map(|started| {
@@ -1386,6 +2012,11 @@ async fn claim(
                 if !stale {
                     return Ok(Claim::InProgress);
                 }
+                // A stale row proves only that its writer stopped. Reclaim
+                // it only while the destination is still held, empty,
+                // unfenced and has no newer claim; otherwise keep every byte
+                // and let the operator decide.
+                prove_resumable(&mut tx, project_id, key).await?;
                 let token = crate::models::now_iso();
                 let reset = sqlx::query(
                     "UPDATE transfer_import SET status = 'running', started_at = ?, \
@@ -1411,8 +2042,31 @@ async fn claim(
         };
     }
 
-    // Fresh claim: the destination must be held and empty, checked inside the
-    // same write transaction that inserts the claim.
+    // Fresh claim: a pending cleanup owns this destination's scratch
+    // ownership; no new key may bypass it.
+    let cleanup: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_import WHERE project_id = ? AND status = 'cleanup' LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    let cutoff = format!("-{} seconds", crate::db::TRANSFER_CLEANUP_LEASE_SECS);
+    let cleanup_owner: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_scratch_cleanup \
+         WHERE scope LIKE 'transfer:' || ? || ':%' \
+         AND claimed_at >= datetime('now', ?) LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(&cutoff)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    if cleanup.is_some() || cleanup_owner.is_some() {
+        return Ok(Claim::CleanupPending);
+    }
+    // The destination must be held and empty, checked inside the same write
+    // transaction that inserts the claim.
     let state_row: Option<(String,)> =
         sqlx::query_as("SELECT state FROM project_state WHERE app_id = ?")
             .bind(project_id)
@@ -1487,6 +2141,117 @@ async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token
          AND started_at = ?",
     )
     .bind(crate::models::now_iso())
+    .bind(project_id)
+    .bind(key)
+    .bind(token)
+    .execute(pool)
+    .await;
+}
+
+/// Settle a `cleanup` claim without installing anything. This path owns only
+/// the exact persisted scratch operation; it never enters `install`, never
+/// touches git/fleet/destination state, and never clears a newer install.
+async fn settle_cleanup_claim(
+    state: &AppState,
+    access: &Access,
+    app: &App,
+    key: &str,
+) -> Result<ImportReceipt, ApiError> {
+    let operation_id = d1_operation_id(&app.id, key);
+    let scope = d1_scratch_scope(&app.id, &operation_id);
+    let Some(scratch_cfg) = state.config.transfer_scratch.as_ref() else {
+        return Err(ApiError::conflict_code(
+            "transfer_d1_cleanup_pending",
+            "detached D1 scratch cleanup is pending but the scratch store is unconfigured; it stays owned",
+        ));
+    };
+    let Some(prefix) = d1_scratch_prefix(&state.config, &operation_id) else {
+        return Err(ApiError::conflict_code(
+            "transfer_d1_cleanup_pending",
+            "detached D1 scratch cleanup is pending but its prefix is unavailable",
+        ));
+    };
+    // One serialized owner for the bounded network reap.
+    if !crate::db::claim_transfer_cleanup(&state.pool, &scope)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(ApiError::conflict_code(
+            "transfer_d1_cleanup_pending",
+            "another cleanup owns this detached D1 scratch operation",
+        ));
+    }
+    let scratch = ScratchGrant {
+        store: Store::new(
+            scratch_cfg.endpoint.clone(),
+            scratch_cfg.bucket.clone(),
+            scratch_cfg.region.clone(),
+        ),
+        keys: Keys::runner(&state.config),
+        prefix: scratch_cfg.prefix.clone(),
+    };
+    let cleaned = tokio::time::timeout(
+        Duration::from_secs(120),
+        transfer_d1::reap_persisted_obligation(
+            &operation_id,
+            &scratch,
+            &exec::work_root(&state.config),
+        ),
+    )
+    .await
+    .map(|result| result.is_ok())
+    .unwrap_or(false);
+    let mut settled = cleaned;
+    if cleaned {
+        let _ =
+            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
+                .await;
+        // A row already marked revoking needs the normal sweep; run it now
+        // and require the exact operation prefix to be credential-free.
+        let rows = crate::db::scoped_credentials_for_prefix(&state.pool, &prefix)
+            .await
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            let _ = crate::host::credentials::sweep(&state.pool, &state.config).await;
+            settled = crate::db::scoped_credentials_for_prefix(&state.pool, &prefix)
+                .await
+                .unwrap_or_default()
+                .is_empty();
+        }
+    }
+    let _ = crate::db::release_transfer_cleanup(&state.pool, &scope).await;
+    if settled {
+        let _ = sqlx::query(
+            "UPDATE transfer_import SET status = 'failed', finished_at = ? \
+             WHERE project_id = ? AND operation_key = ? AND status = 'cleanup'",
+        )
+        .bind(crate::models::now_iso())
+        .bind(&app.id)
+        .bind(key)
+        .execute(&state.pool)
+        .await;
+        audit(state, access, &app.id, "failed").await;
+        return Err(ApiError::conflict_code(
+            "transfer_d1_cleanup_settled",
+            "detached D1 scratch cleanup is settled; start a new operationKey for the import",
+        ));
+    }
+    audit(state, access, &app.id, "failed").await;
+    Err(ApiError::conflict_code(
+        "transfer_d1_cleanup_pending",
+        "detached D1 scratch cleanup is still pending; retry this operationKey after it settles",
+    ))
+}
+
+/// Keep the operation resumable after a durable cleanup obligation: no
+/// receipt, no permanent failure, and a retry with the same key may finish
+/// the owned scratch cleanup. Token-fenced like [`mark_failed`].
+async fn mark_cleanup(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
+    let _ = sqlx::query(
+        "UPDATE transfer_import SET status = 'cleanup', finished_at = NULL \
+         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+         AND started_at = ?",
+    )
     .bind(project_id)
     .bind(key)
     .bind(token)
@@ -1660,11 +2425,25 @@ async fn complete(
     Ok(())
 }
 
+#[cfg(test)]
+static CLEARED_APP_IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn clear_was_called_for(app_id: &str) -> bool {
+    CLEARED_APP_IDS
+        .lock()
+        .map(|ids| ids.iter().any(|id| id == app_id))
+        .unwrap_or(false)
+}
+
 /// Clear the destination's portable state: its fleet prefix and its git
-/// repository (objects, manifest, local mirror). Used before a resumed
-/// install and after any failed one; the destination was proven empty or was
-/// ours, so this is the same all-or-nothing boundary as the delete path.
+/// repository (objects, manifest, local mirror). Used after a failed install
+/// and on abandon; a proven-clean stale resume never calls it.
 async fn clear_destination(state: &AppState, app: &App) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Ok(mut ids) = CLEARED_APP_IDS.lock() {
+        ids.push(app.id.clone());
+    }
     let (bucket, fleet_prefix) =
         split_fleet_bucket(&app.fleet_bucket).map_err(|failure| anyhow::anyhow!("{failure}"))?;
     let fleet_prefix = fleet_prefix.trim_matches('/');
@@ -2045,6 +2824,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
+    use futures::future::BoxFuture;
+
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
     use serde_json::{json, Value};
@@ -2052,7 +2833,8 @@ mod tests {
 
     use super::*;
     use crate::api::tests::Harness;
-    use crate::config::{TransferDestination, TransferSourceHost};
+    use crate::config::{TransferDestination, TransferScratch, TransferSourceHost};
+    use crate::host::credentials::{CredentialProvider, Credentials, MintedKey};
     use crate::models::{AppStatus, EnvSource};
     use crate::testutil::{
         s3_object_headers, seed_s3_object_bytes_with_headers, seed_s3_object_with_headers,
@@ -2060,6 +2842,73 @@ mod tests {
     };
 
     type Objects = Arc<Mutex<BTreeMap<String, String>>>;
+
+    #[derive(Default)]
+    struct TestProviderState {
+        minted: Vec<(String, String)>,
+        revoked: Vec<String>,
+        next: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct TestProvider {
+        state: Arc<Mutex<TestProviderState>>,
+    }
+
+    impl TestProvider {
+        fn minted(&self) -> Vec<(String, String)> {
+            self.state.lock().unwrap().minted.clone()
+        }
+
+        fn revoked(&self) -> Vec<String> {
+            self.state.lock().unwrap().revoked.clone()
+        }
+    }
+
+    impl CredentialProvider for TestProvider {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        fn install_tag(&self) -> &str {
+            "test-tag"
+        }
+
+        fn mint<'a>(
+            &'a self,
+            bucket: &'a str,
+            prefix: &'a str,
+        ) -> BoxFuture<'a, anyhow::Result<MintedKey>> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                state.next += 1;
+                let n = state.next;
+                state.minted.push((bucket.to_string(), prefix.to_string()));
+                Ok(MintedKey {
+                    handle: format!("scratch-{n}"),
+                    access_key: format!("AK-{n}"),
+                    secret_key: format!("SK-{n}"),
+                    session_token: None,
+                })
+            })
+        }
+
+        fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+            let handle = handle.to_string();
+            Box::pin(async move {
+                self.state.lock().unwrap().revoked.push(handle);
+                Ok(())
+            })
+        }
+
+        fn manages(&self, handle: &str) -> bool {
+            handle.starts_with("scratch-")
+        }
+
+        fn list_managed<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+    }
 
     const ARTIFACT_ROOT: &str = "exports/shop";
     const CELL_BODY: &str = "ltx-one";
@@ -2214,9 +3063,8 @@ mod tests {
             .expect("certified transition");
     }
 
-    async fn seed_source(h: &Harness) -> (App, String) {
+    async fn seed_source_on(h: &Harness, objects: &Objects) -> (App, String) {
         let app = h.seed_app("shop").await;
-        let d1_cell = crate::service::transfer::d1_cell_scope("shop-db");
         sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
             .bind(
                 json!({"d1_databases": [{"binding": "DB", "database_name": "shop-db"}]})
@@ -2229,38 +3077,21 @@ mod tests {
 
         let octet = [("content-type", "application/octet-stream")];
         seed(
-            &h.s3_objects,
+            objects,
             "fleets/shop/cells/cell-a/own.json",
             r#"{"node":"node-1","epoch":7}"#,
             &[("content-type", "application/json")],
         );
         seed(
-            &h.s3_objects,
+            objects,
             "fleets/shop/cells/cell-a/state/00000001.sst",
             CELL_BODY,
             &octet,
         );
+        seed(objects, "fleets/shop/r2/assets/logo.png", R2_BODY, &octet);
+        seed(objects, "fleets/shop/kv/blobs/ab12", KV_BODY, &octet);
         seed(
-            &h.s3_objects,
-            &format!("fleets/shop/cells/{d1_cell}/own.json"),
-            r#"{"node":"node-2","epoch":3}"#,
-            &[("content-type", "application/json")],
-        );
-        seed(
-            &h.s3_objects,
-            &format!("fleets/shop/cells/{d1_cell}/state/00000002.sst"),
-            D1_BODY,
-            &octet,
-        );
-        seed(
-            &h.s3_objects,
-            "fleets/shop/r2/assets/logo.png",
-            R2_BODY,
-            &octet,
-        );
-        seed(&h.s3_objects, "fleets/shop/kv/blobs/ab12", KV_BODY, &octet);
-        seed(
-            &h.s3_objects,
+            objects,
             "fleets/shop/kv/blobs-v2/e7/ab12",
             KV_V2_BODY,
             &octet,
@@ -2336,7 +3167,16 @@ mod tests {
         endpoint: &str,
         objects: &Objects,
     ) -> (Value, App, String) {
-        let (source, sha) = seed_source(h).await;
+        export_fixture_on(h, endpoint, objects, &h.s3_objects).await
+    }
+
+    async fn export_fixture_on(
+        h: &Harness,
+        endpoint: &str,
+        objects: &Objects,
+        source_objects: &Objects,
+    ) -> (Value, App, String) {
+        let (source, sha) = seed_source_on(h, source_objects).await;
         let instance = grant(h, &["instance:state"], "instance", None).await;
         let body = json!({
             "operationKey": "export-1",
@@ -2431,8 +3271,72 @@ mod tests {
         manifest
     }
 
+    /// Add a real (byte-valid) D1 cell to an exported fixture: the source
+    /// declaration was already in the manifest, this makes it materialized so
+    /// the import must run the detached verifier.
+    fn materialize_d1(artifacts: &Objects, receipt: &mut Value) -> String {
+        let cell = crate::service::transfer::d1_cell_scope("shop-db");
+        let owner = r#"{"node":"","epoch":3}"#;
+        let owner_key = format!("{ARTIFACT_ROOT}/fleets/shop/cells/{cell}/own.json");
+        let ltx_key = format!("{ARTIFACT_ROOT}/fleets/shop/cells/{cell}/ltx/00000002.sst");
+        seed(
+            artifacts,
+            &owner_key,
+            owner,
+            &[("content-type", "application/json")],
+        );
+        seed(
+            artifacts,
+            &ltx_key,
+            D1_BODY,
+            &[("content-type", "application/octet-stream")],
+        );
+        let owner_sha = storage::sha256_hex(owner.as_bytes());
+        let ltx_sha = storage::sha256_hex(D1_BODY.as_bytes());
+        let source_owner = format!("fleets/shop/cells/{cell}/own.json");
+        let source_ltx = format!("fleets/shop/cells/{cell}/ltx/00000002.sst");
+        let manifest = rewrite_manifest(artifacts, receipt, |manifest| {
+            let objects = manifest["objects"].as_array_mut().unwrap();
+            objects.push(json!({
+                "kind": "owner",
+                "sourceKey": source_owner,
+                "key": owner_key,
+                "size": owner.len(),
+                "sha256": owner_sha,
+                "headers": {"content-type": "application/json"},
+            }));
+            objects.push(json!({
+                "kind": "cell",
+                "sourceKey": source_ltx,
+                "key": ltx_key,
+                "size": D1_BODY.len(),
+                "sha256": ltx_sha,
+                "headers": {"content-type": "application/octet-stream"},
+            }));
+            let count = objects.len();
+            let bytes: u64 = objects
+                .iter()
+                .map(|entry| entry["size"].as_u64().unwrap())
+                .sum();
+            manifest["counts"]["objects"] = json!(count);
+            manifest["counts"]["bytes"] = json!(bytes);
+            manifest["cells"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"cell": cell, "node": "node-2", "epoch": 3}));
+        });
+        receipt["cells"] = manifest["cells"].clone();
+        receipt["objects"] = manifest["counts"]["objects"].clone();
+        receipt["bytes"] = manifest["counts"]["bytes"].clone();
+        cell
+    }
+
     fn fleet_keys(h: &Harness) -> Vec<String> {
-        let map = h.s3_objects.lock().unwrap();
+        fleet_keys_in(&h.s3_objects)
+    }
+
+    fn fleet_keys_in(objects: &Objects) -> Vec<String> {
+        let map = objects.lock().unwrap();
         let mut keys: Vec<String> = map
             .keys()
             .filter(|key| key.starts_with("fleets/shop/"))
@@ -2464,20 +3368,17 @@ mod tests {
             inst("cells/cell-a/state/00000001.sst").as_deref(),
             Some(CELL_BODY)
         );
+        // The fixture declares `shop-db` but never materialized it: an empty
+        // declaration is created at the destination without scratch config.
+        assert!(inst(&format!("cells/{d1_cell}/own.json")).is_none());
+        assert!(inst(&format!("cells/{d1_cell}/state/00000002.sst")).is_none());
         assert_eq!(inst("r2/assets/logo.png").as_deref(), Some(R2_BODY));
         assert_eq!(inst("kv/blobs/ab12").as_deref(), Some(KV_BODY));
         assert_eq!(inst("kv/blobs-v2/e7/ab12").as_deref(), Some(KV_V2_BODY));
-        assert_eq!(
-            inst(&format!("cells/{d1_cell}/state/00000002.sst")).as_deref(),
-            Some(D1_BODY)
-        );
         // Blank owner records at the source epoch: the destination claims its
         // own node, and the source owner record never round-trips.
         let owner: Value = serde_json::from_str(&inst("cells/cell-a/own.json").unwrap()).unwrap();
         assert_eq!(owner, json!({"node": "", "epoch": 7}));
-        let d1_owner: Value =
-            serde_json::from_str(&inst(&format!("cells/{d1_cell}/own.json")).unwrap()).unwrap();
-        assert_eq!(d1_owner, json!({"node": "", "epoch": 3}));
         assert!(fleet_keys(&h).iter().all(|key| !key.contains("/wake/")));
 
         // Metadata: limits/edge/retention, operator env, secret names only.
@@ -2655,6 +3556,278 @@ mod tests {
         assert!(h.state.wal.read_manifest("shop").await.unwrap().is_none());
     }
 
+    #[test]
+    fn d1_operation_id_is_stable_path_safe_and_project_scoped() {
+        let id = d1_operation_id("app-1", "Import Key/../x");
+        assert_eq!(id, d1_operation_id("app-1", "Import Key/../x"));
+        assert_ne!(id, d1_operation_id("app-2", "Import Key/../x"));
+        assert_ne!(id, d1_operation_id("app-1", "Import Key/../y"));
+        assert!(id.len() <= 64, "{id}");
+        assert!(id.starts_with("d1-"), "{id}");
+        assert!(
+            id[3..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{id}"
+        );
+    }
+
+    #[tokio::test]
+    async fn materialized_d1_refuses_without_scratch_before_destination_contact() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        assert!(
+            h.state.config.transfer_scratch.is_none(),
+            "the default test config has no scratch grant"
+        );
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, error) =
+            call_import(&h, &token, &dest, import_body(&endpoint, &receipt)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_scratch_not_configured");
+        assert!(
+            fleet_keys(&h).is_empty(),
+            "the destination was never contacted"
+        );
+        assert!(h.state.wal.read_manifest("shop").await.unwrap().is_none());
+        let claim: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim.0, "failed");
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_versioned_scratch_bucket_is_refused_before_destination_contact() {
+        let (endpoint, artifacts) = spawn_stateful_s3_stub().await;
+        let ep = endpoint.clone();
+        let provider = TestProvider::default();
+        let provider_cfg = provider.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.s3_endpoint = ep.clone();
+            cfg.s3_public_endpoint = ep.clone();
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: ep.clone(),
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+            cfg.credentials = Credentials::Scoped(Arc::new(provider_cfg));
+            cfg.transfer_scratch = Some(TransferScratch {
+                endpoint: ep,
+                bucket: "versioned-scratch".into(),
+                prefix: "d1".into(),
+                region: "us-east-1".into(),
+            });
+        })
+        .await;
+        let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, error) =
+            call_import(&h, &token, &dest, import_body(&endpoint, &receipt)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_scratch_versioned", "{error}");
+        assert!(
+            provider.minted().is_empty(),
+            "no child key is minted for a versioned bucket"
+        );
+        assert!(
+            fleet_keys_in(&artifacts).is_empty(),
+            "the destination was never contacted"
+        );
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_d1_verification_never_contacts_the_destination() {
+        let (endpoint, artifacts) = spawn_stateful_s3_stub().await;
+        let ep = endpoint.clone();
+        let provider = TestProvider::default();
+        let provider_cfg = provider.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.s3_endpoint = ep.clone();
+            cfg.s3_public_endpoint = ep.clone();
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: ep.clone(),
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+            cfg.credentials = Credentials::Scoped(Arc::new(provider_cfg));
+            cfg.transfer_scratch = Some(TransferScratch {
+                endpoint: ep,
+                bucket: "scratch".into(),
+                prefix: "d1".into(),
+                region: "us-east-1".into(),
+            });
+            // Reach past the artifact copy so a key-mapping error would be
+            // distinguishable from the expected deploy failure.
+            cfg.cello_bin = "/bin/false".into();
+        })
+        .await;
+        let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, error) =
+            call_import(&h, &token, &dest, import_body(&endpoint, &receipt)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_ne!(
+            error["code"], "transfer_d1_missing_owner",
+            "the verified artifact's D1 objects mapped to the wrong scratch keys: {error}"
+        );
+        assert!(
+            fleet_keys_in(&artifacts).is_empty(),
+            "the destination was never contacted"
+        );
+        assert!(h.state.wal.read_manifest("shop").await.unwrap().is_none());
+        let operation_id = d1_operation_id(&dest.id, "import-1");
+        let minted = provider.minted();
+        assert_eq!(minted.len(), 1, "one child key minted");
+        assert_eq!(minted[0].0, "scratch", "the dedicated scratch bucket");
+        assert_eq!(
+            minted[0].1,
+            format!("d1/d1-verify/{operation_id}/"),
+            "the child key is scoped to exactly this operation prefix"
+        );
+        assert_eq!(provider.revoked(), vec!["scratch-1".to_string()]);
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scoped_credential WHERE scope LIKE 'transfer:%'",
+        )
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "the one-operation key row is gone");
+    }
+
+    #[tokio::test]
+    async fn a_durable_d1_cell_without_a_declaration_is_refused_before_destination_contact() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        rewrite_manifest(&artifacts, &mut receipt, |manifest| {
+            manifest["d1"] = json!([]);
+        });
+        receipt["d1"] = json!([]);
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, error) =
+            call_import(&h, &token, &dest, import_body(&endpoint, &receipt)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_undeclared_cell", "{error}");
+        assert!(fleet_keys(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_scratch_reap_keeps_the_grant_and_a_retry_settles_it() {
+        let (endpoint, artifacts) = spawn_stateful_s3_stub().await;
+        let ep = endpoint.clone();
+        let provider = TestProvider::default();
+        let provider_cfg = provider.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.s3_endpoint = ep.clone();
+            cfg.s3_public_endpoint = ep.clone();
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: ep.clone(),
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+            cfg.credentials = Credentials::Scoped(Arc::new(provider_cfg));
+            cfg.transfer_scratch = Some(TransferScratch {
+                endpoint: ep,
+                bucket: "scratch".into(),
+                prefix: "d1".into(),
+                region: "us-east-1".into(),
+            });
+            cfg.cello_bin = "/bin/false".into();
+        })
+        .await;
+        let (mut receipt, dest, _) = export_fixture_on(&h, &endpoint, &artifacts, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+
+        artifacts
+            .lock()
+            .unwrap()
+            .insert("\u{0}fail-delete".into(), "1".into());
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending", "{error}");
+        assert!(
+            provider.revoked().is_empty(),
+            "the cleanup grant stays live"
+        );
+        let claim: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim.0, "cleanup", "the operation is resumable, not burned");
+        assert_eq!(
+            provider.minted().len(),
+            1,
+            "retry does not mint a second cleanup key"
+        );
+        assert!(fleet_keys_in(&artifacts).is_empty());
+        let mut bypass = body.clone();
+        bypass["operationKey"] = json!("import-bypass");
+        let (status, error) = call_import(&h, &token, &dest, bypass).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending", "{error}");
+        assert_eq!(provider.minted().len(), 1, "a new key mints nothing");
+
+        artifacts.lock().unwrap().remove("\u{0}fail-delete");
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_settled", "{error}");
+        assert_eq!(
+            claim_status(&h, &dest).await,
+            "failed",
+            "confirmed cleanup closes the operation; a new key starts the import"
+        );
+        assert_eq!(provider.revoked(), vec!["scratch-1".to_string()]);
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scoped_credential WHERE scope LIKE 'transfer:%'",
+        )
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        assert!(fleet_keys_in(&artifacts).is_empty());
+    }
+
+    async fn claim_status(h: &Harness, dest: &App) -> String {
+        let row: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        row.0
+    }
+
     #[tokio::test]
     async fn refuses_redirected_keys_secret_mismatches_and_d1_alias_confusion() {
         let (h, endpoint, artifacts) = artifact_harness().await;
@@ -2784,7 +3957,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_running_claim_clears_partial_state_and_resumes() {
+    async fn a_stale_running_claim_cannot_clear_unproven_destination_state() {
         let (h, endpoint, artifacts) = artifact_harness().await;
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
@@ -2809,19 +3982,153 @@ mod tests {
         );
         h.state.wal.init_repo("shop").await.unwrap();
 
-        let (status, imported) = call_import(&h, &token, &dest, body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{imported}");
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_resume_unproven", "{error}");
+        assert_eq!(
+            stub_object(&h.s3_objects, "fleets/shop/cells/cell-a/state/99999999.sst").as_deref(),
+            Some("partial"),
+            "destructive cleanup is refused before any delete"
+        );
         assert!(
-            stub_object(&h.s3_objects, "fleets/shop/cells/cell-a/state/99999999.sst").is_none(),
-            "the stale partial object was cleared"
+            stub_object(&h.s3_objects, "fleets/shop/cells/cell-a/state/00000001.sst").is_none(),
+            "the new install never ran"
         );
         assert_eq!(
-            stub_object(&h.s3_objects, "fleets/shop/cells/cell-a/state/00000001.sst").as_deref(),
-            Some(CELL_BODY)
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "held"
         );
-        let (status, replay) = call_import(&h, &token, &dest, body).await;
-        assert_eq!(status, StatusCode::OK, "{replay}");
-        assert_eq!(replay, imported);
+    }
+
+    #[tokio::test]
+    async fn a_clean_stale_held_claim_resumes_without_clearing() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'import-1', 'test', ?, 'running', NULL, '2000-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let (status, imported) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert!(
+            !clear_was_called_for(&dest.id),
+            "a clean held resume must not blanket-clear the destination"
+        );
+        assert_eq!(
+            stub_object(&h.s3_objects, "fleets/shop/r2/assets/logo.png").as_deref(),
+            Some(R2_BODY)
+        );
+        assert_eq!(claim_status(&h, &dest).await, "completed");
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_stale_claim_on_an_active_project_is_refused_without_clearing() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        crate::db::set_project_state(&h.state.pool, &dest.id, "active", "test")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'import-1', 'test', ?, 'running', NULL, '2000-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_resume_unproven", "{error}");
+        assert!(
+            !clear_was_called_for(&dest.id),
+            "an unproven stale claim keeps every destination byte"
+        );
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "active"
+        );
+        assert!(fleet_keys(&h).is_empty(), "no destination write ran");
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_claim_never_touches_a_newer_committed_install() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let (status, newer) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{newer}");
+        let newer: ImportReceipt = serde_json::from_value(newer).unwrap();
+        // The newer import is committed and activated before the old cleanup
+        // operation is retried.
+        crate::db::set_project_state(&h.state.pool, &dest.id, "active", "test")
+            .await
+            .unwrap();
+        let before = h.s3_objects.lock().unwrap().clone();
+        let hash = import_hash(&h, &dest, &body).await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'import-old', 'test', ?, 'cleanup', NULL, '2000-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let mut old = body;
+        old["operationKey"] = json!("import-old");
+        let (status, error) = call_import(&h, &token, &dest, old).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending", "{error}");
+        assert_eq!(
+            before,
+            *h.s3_objects.lock().unwrap(),
+            "cleanup performed zero destination PUT/DELETE"
+        );
+        let stored: (Option<String>,) = sqlx::query_as(
+            "SELECT receipt FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        let stored: ImportReceipt = serde_json::from_str(stored.0.as_deref().unwrap()).unwrap();
+        assert_eq!(stored, newer, "the newer receipt is unchanged");
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "active",
+            "the newer activation is unchanged"
+        );
     }
 
     #[tokio::test]
