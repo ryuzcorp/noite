@@ -2042,18 +2042,27 @@ async fn run_builder_steps<L: BuildLog + ?Sized>(
                     max_parallel: 1,
                     run_timeout: None,
                 };
-                clock.start();
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                // The engine's events begin only after it validated the run
+                // (settings, work dir, image allowlist) and started a job; the
+                // first `StepStarted` is the first real workflow step, so a
+                // pre-run rejection or a container that never starts stays
+                // unknown instead of measuring orchestration as build time.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
                 let running =
                     ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
+                        let step_started =
+                            matches!(&event, ryuz_workflow::Event::StepStarted { .. });
                         if let Some(line) = ryuz_workflow::format_event(&event) {
-                            let _ = tx.send(line);
+                            let _ = tx.send((line, step_started));
                         }
                     });
                 tokio::pin!(running);
                 let outcome = loop {
                     tokio::select! {
-                        Some(line) = rx.recv() => {
+                        Some((line, step_started)) = rx.recv() => {
+                            if step_started {
+                                clock.start();
+                            }
                             log
                                 .log(&format!("{line}\n"))
                                 .await?;
@@ -2061,7 +2070,10 @@ async fn run_builder_steps<L: BuildLog + ?Sized>(
                         result = &mut running => break result?,
                     }
                 };
-                while let Ok(line) = rx.try_recv() {
+                while let Ok((line, step_started)) = rx.try_recv() {
+                    if step_started {
+                        clock.start();
+                    }
                     log.log(&format!("{line}\n")).await?;
                 }
                 if !outcome.success() {
@@ -7084,6 +7096,88 @@ mod tests {
             clock.elapsed_ms(),
             None,
             "pre-build rejection is unknown, never 0"
+        );
+    }
+
+    /// The CI path starts the stopwatch on the engine's first validated
+    /// `StepStarted`, not before `run_with_events`: an allowed workflow whose
+    /// step runs and fails is measured, while an image the allowlist rejects
+    /// (a pre-run refusal that emits no event) stays unknown.
+    #[tokio::test]
+    async fn ci_measures_a_failed_step_but_not_a_rejected_run() {
+        let work = crate::testutil::TempDir::new("noite-ci-work");
+        let cache = crate::testutil::TempDir::new("noite-ci-cache");
+
+        let run = crate::testutil::TempDir::new("noite-ci-run");
+        let docker = run.path().join("docker");
+        std::fs::write(
+            &docker,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake-docker.sh"
+            )),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(run.path().join("step-exit"), "7").unwrap();
+        std::fs::write(
+            run.path().join("noite.ci.yaml"),
+            "jobs:\n  build:\n    image: oven/bun:1.4.4\n    steps:\n      - name: build\n        run: bun run build\n",
+        )
+        .unwrap();
+        let mut cfg = crate::config::config_for_tests();
+        cfg.ci_docker_bin = docker.to_string_lossy().into_owned();
+        let mut log = NullLog;
+        let mut clock = BuildStageClock::default();
+        run_builder_steps(
+            &cfg,
+            "ci-failed",
+            run.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect_err("the failing step fails the CI stage");
+        assert!(
+            clock.elapsed_ms().is_some(),
+            "an allowed step that ran and failed is measured"
+        );
+
+        // Image outside the allowlist: `run_with_events` refuses before it
+        // emits any event, so no step ran and the stage is unknown.
+        let rejected = crate::testutil::TempDir::new("noite-ci-rejected");
+        std::fs::write(
+            rejected.path().join("noite.ci.yaml"),
+            "jobs:\n  build:\n    image: evil:1\n    steps:\n      - name: build\n        run: true\n",
+        )
+        .unwrap();
+        let mut clock = BuildStageClock::default();
+        let mut log = NullLog;
+        run_builder_steps(
+            &cfg,
+            "ci-rejected",
+            rejected.path(),
+            work.path(),
+            &builder_sandbox(cache.path()),
+            None,
+            None,
+            &mut log,
+            &mut clock,
+        )
+        .await
+        .expect_err("a disallowed image is rejected");
+        assert_eq!(
+            clock.elapsed_ms(),
+            None,
+            "a pre-run image rejection is unknown, never 0"
         );
     }
 
