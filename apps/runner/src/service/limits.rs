@@ -1,7 +1,7 @@
 //! Per-app limits (the settings panel's source): edge rate
 //! limits and the fleet memory cap override.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::config::{Config, MAX_SLEEP_AFTER_S};
@@ -83,7 +83,7 @@ fn check_sleep_override(sleep_after_s: Option<i64>) -> Result<(), ApiError> {
 
 /// The platform defaults an app's limits fall back to, plus the per-app
 /// memory ceiling the Settings input enforces.
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitDefaults {
     pub client_rpm: u32,
@@ -110,7 +110,7 @@ pub struct LimitDefaults {
 /// (null = default) beside the platform defaults they fall back to.
 /// `perClient` is false behind a proxy the edge does not trust, where
 /// per-client limits cannot apply (`Config::edge_sees_clients`).
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitsView {
     pub client_rpm: Option<i64>,
