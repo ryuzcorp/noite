@@ -13,11 +13,16 @@ import {
 const OOM_SLUG = "oom-fleet";
 
 // Small per-app cap in MiB, set from the measured idle peak (D3): just above
-// it, so the fleet deploys healthy. Each burst holds eight 64 MiB
-// allocations in flight at once (512 MiB fleet-wide, 64 per isolate), so the
-// kernel's per-fleet `memory.max` trips while every isolate stays well under
-// its own 128 MiB heap cap — an isolate OOM aborts the process without a
-// cgroup `oom_kill`, which would restart the fleet but record no event.
+// it. Deploy health does not rest on the cap clearing that peak: one-node
+// fleets spawn with Cello's readiness gate disabled
+// (`CELLO_READY_FLEET_GATE_MS=0`, host/fleet_env.rs), because the gate
+// compares RSS with 76% of `memory.max` and otherwise withholds the health
+// 200 for its whole 120 s window under a cap this tight (#440). Each
+// burst holds eight 64 MiB allocations in flight at once (512 MiB
+// fleet-wide, 64 per isolate), so the kernel's per-fleet `memory.max` trips
+// while every isolate stays well under its own 128 MiB heap cap — an isolate
+// OOM aborts the process without a cgroup `oom_kill`, which would restart
+// the fleet but record no event.
 const OOM_CAP_MB = 256;
 const GROW_MB = 64;
 const BURST = 8;
