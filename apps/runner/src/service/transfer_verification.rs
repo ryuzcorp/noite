@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde::Serialize;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use utoipa::ToSchema;
 
 use crate::host::transfer::sha256_hex;
@@ -59,20 +59,17 @@ pub struct TransferVerification {
     /// Structural identities derived from the recorded deployed config.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<VerificationManifest>,
-    /// Whether the recorded manifest is durably linked to the exact serving
-    /// attempt: `no_serving_attempt` or `unproven`.
+    /// Whether the observed manifest is durably bound to the exact serving
+    /// attempt: `verified`, `verified_no_config`, `mismatch`, `unproven`, or
+    /// `no_serving_attempt`.
     ///
-    /// There is no such link today: `deployment_target` names the serving
-    /// `target_deployment` row, but neither table stores the config hash it
-    /// activated, and `app.deployed_config` is a single current row. Two
-    /// generations with the same SHA and different settings are
-    /// indistinguishable, so a serving target is always `unproven` here
-    /// until a narrowed association exists.
-    ///
-    /// Precedent for that association: `target_deployment.deploy_id` already
-    /// links an attempt to its driving `deploy` row, but `deploy` records no
-    /// config hash. A config hash owned by the activation row (not the
-    /// singleton app row) is the missing narrowed link.
+    /// `target_deployment.activated_config_fingerprint` is written in the
+    /// same generation-checked UPDATE as the serving flip. The projection
+    /// recomputes the fingerprint of the observed `app.deployed_config` and
+    /// compares it to that exact serving row. `verified_no_config` is the
+    /// positive match of the explicit no-config value; `unproven` is a
+    /// legacy row with no recorded fingerprint (or no matching attempt), and
+    /// `mismatch` is a different effective config with the same SHA.
     pub manifest_association: String,
     /// Every domain claim for the project, from `app_domain` rows.
     pub domains: Vec<VerificationDomain>,
@@ -276,6 +273,7 @@ struct AttemptRow {
     intent: String,
     status: String,
     deploy_id: Option<String>,
+    activated_config_fingerprint: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -293,24 +291,21 @@ struct CfRow {
     cf_status: String,
 }
 
-/// Read the projection for one project. `None` means no `app` row exists.
-///
-/// All reads happen in one deferred transaction, so the app row, target,
-/// attempt, domain rows and project state are one SQLite read snapshot.
-pub async fn project_verification(
-    pool: &SqlitePool,
+/// Read the projection in the caller's SQLite transaction. `None` means no
+/// `app` row exists. This entry point never begins or ends a transaction, so
+/// a write transaction can take the same snapshot the public read does; the
+/// caller owns commit/rollback.
+pub async fn project_verification_in(
+    conn: &mut SqliteConnection,
     cf_zone_id: Option<&str>,
     project_id: &str,
 ) -> Result<Option<TransferVerification>> {
-    let mut tx = pool.begin().await?;
-
     let app: Option<AppRow> =
         sqlx::query_as("SELECT deployed_config, last_deploy_sha FROM app WHERE id = ?")
             .bind(project_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
     let Some(app) = app else {
-        tx.rollback().await?;
         return Ok(None);
     };
 
@@ -320,7 +315,7 @@ pub async fn project_verification(
          FROM deployment_target WHERE app_id = ? AND source_ref = 'production'",
     )
     .bind(project_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
 
     let attempt: Option<AttemptRow> = match target
@@ -329,11 +324,12 @@ pub async fn project_verification(
     {
         Some(deployment_id) => {
             sqlx::query_as(
-                "SELECT id, target_id, generation, sha, intent, status, deploy_id, created_at, updated_at \
+                "SELECT id, target_id, generation, sha, intent, status, deploy_id, \
+                 activated_config_fingerprint, created_at, updated_at \
                  FROM target_deployment WHERE id = ?",
             )
             .bind(deployment_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?
         }
         None => None,
@@ -343,27 +339,33 @@ pub async fn project_verification(
         "SELECT hostname, status, verified_at FROM app_domain WHERE app_id = ? ORDER BY hostname",
     )
     .bind(project_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
 
     let cf_rows: Vec<CfRow> = sqlx::query_as(
         "SELECT hostname, cf_status FROM domain_cf WHERE app_id = ? ORDER BY hostname",
     )
     .bind(project_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
 
     let project_state: Option<String> =
         sqlx::query_scalar("SELECT state FROM project_state WHERE app_id = ?")
             .bind(project_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
-
-    tx.rollback().await?;
 
     let mut issues = Vec::new();
     let mut status = STATUS_OK.to_string();
     let mut manifest_association = "no_serving_attempt";
+    let observed_config_fingerprint =
+        crate::config_fingerprint::activated_config_fingerprint(app.deployed_config.as_deref());
+    let no_config_fingerprint = crate::config_fingerprint::no_config_fingerprint();
+    let observed_config_absent = app
+        .deployed_config
+        .as_deref()
+        .is_none_or(|config| config.trim().is_empty());
+    let mut no_config_expected = false;
 
     let target_view = target.as_ref().map(|row| VerificationTarget {
         id: row.id.clone(),
@@ -410,12 +412,6 @@ pub async fn project_verification(
                 "the production target names no serving deployment",
             );
         } else {
-            manifest_association = "unproven";
-            issue(
-                &mut issues,
-                "manifest_association_unproven",
-                "app.deployed_config has no durable link to the serving target_deployment row; same-SHA generations are indistinguishable",
-            );
             match attempt.as_ref() {
                 None => issue(
                     &mut issues,
@@ -453,6 +449,45 @@ pub async fn project_verification(
                     }
                 }
             }
+            let attempt_matches = attempt.as_ref().is_some_and(|attempt| {
+                attempt.target_id == target.id && Some(attempt.sha.as_str()) == serving_sha
+            });
+            if !attempt_matches {
+                manifest_association = "unproven";
+                issue(
+                    &mut issues,
+                    "manifest_association_unproven",
+                    "the serving pointer does not name a matching target_deployment row",
+                );
+            } else {
+                let attempt = attempt.as_ref().expect("matched serving attempt");
+                match attempt.activated_config_fingerprint.as_deref() {
+                    Some(recorded) if recorded == observed_config_fingerprint => {
+                        if recorded == no_config_fingerprint {
+                            manifest_association = "verified_no_config";
+                            no_config_expected = true;
+                        } else {
+                            manifest_association = "verified";
+                        }
+                    }
+                    Some(_) => {
+                        manifest_association = "mismatch";
+                        issue(
+                            &mut issues,
+                            "manifest_association_mismatch",
+                            "the serving attempt activated a different effective config than app.deployed_config records",
+                        );
+                    }
+                    None => {
+                        manifest_association = "unproven";
+                        issue(
+                            &mut issues,
+                            "manifest_association_unproven",
+                            "the serving attempt has no recorded activation fingerprint (legacy/unproven)",
+                        );
+                    }
+                }
+            }
             if target.desired_sha.as_deref() != serving_sha {
                 issue(
                     &mut issues,
@@ -470,7 +505,13 @@ pub async fn project_verification(
         }
     }
 
-    let (manifest, manifest_issues) = manifest_from_deployed_config(app.deployed_config.as_deref());
+    let (manifest, manifest_issues) = if no_config_expected && observed_config_absent {
+        // The activation explicitly expected no config and the observed row
+        // agrees; that is a positive match, not a missing manifest.
+        (None, Vec::new())
+    } else {
+        manifest_from_deployed_config(app.deployed_config.as_deref())
+    };
     issues.extend(manifest_issues);
 
     let zone_provenance = if cf_zone_id.is_some() {
@@ -517,6 +558,27 @@ pub async fn project_verification(
         domain_seal,
         project_state: project_state.unwrap_or_else(|| "active".to_string()),
     }))
+}
+
+/// Public read wrapper: one deferred transaction around the same projection
+/// a write transaction can call directly.
+pub async fn project_verification(
+    pool: &SqlitePool,
+    cf_zone_id: Option<&str>,
+    project_id: &str,
+) -> Result<Option<TransferVerification>> {
+    let mut tx = pool.begin().await?;
+    let result = project_verification_in(&mut tx, cf_zone_id, project_id).await;
+    match result {
+        Ok(value) => {
+            tx.rollback().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 fn issue(issues: &mut Vec<VerificationIssue>, code: &str, detail: &str) {
@@ -619,16 +681,18 @@ fn manifest_from_deployed_config(
     )
 }
 
+type BindingParser<T> = fn(
+    &serde_json::Map<String, serde_json::Value>,
+    &str,
+    usize,
+    &mut Vec<VerificationIssue>,
+) -> Option<T>;
+
 fn parse_array_section<T>(
     value: &serde_json::Value,
     section: &str,
     issues: &mut Vec<VerificationIssue>,
-    parse: fn(
-        &serde_json::Map<String, serde_json::Value>,
-        &str,
-        usize,
-        &mut Vec<VerificationIssue>,
-    ) -> Option<T>,
+    parse: BindingParser<T>,
 ) -> Vec<T> {
     let Some(raw) = value.get(section) else {
         return Vec::new();

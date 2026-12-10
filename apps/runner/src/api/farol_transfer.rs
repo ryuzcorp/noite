@@ -365,6 +365,7 @@ mod tests {
         serving_sha: Option<&str>,
         current_generation: i64,
         attempt: Option<(&str, i64, &str, &str)>,
+        activated_config_fingerprint: Option<&str>,
     ) -> (String, Option<String>) {
         let target_id = format!("target-{}", crate::models::new_id());
         let now = crate::models::now_iso();
@@ -391,8 +392,9 @@ mod tests {
         {
             sqlx::query(
                 "INSERT INTO target_deployment \
-                 (id, target_id, generation, sha, intent, status, error, deploy_id, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+                 (id, target_id, generation, sha, intent, status, error, deploy_id, \
+                  activated_config_fingerprint, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
             )
             .bind(deployment_id)
             .bind(&target_id)
@@ -400,6 +402,7 @@ mod tests {
             .bind(sha)
             .bind(intent)
             .bind(status)
+            .bind(activated_config_fingerprint)
             .bind(&now)
             .bind(&now)
             .execute(&h.state.pool)
@@ -1644,24 +1647,19 @@ mod tests {
     async fn verification_projects_the_exact_serving_snapshot() {
         let h = Harness::with_config(|cfg| cfg.cf_zone_id = Some("zone-test".into())).await;
         let app = h.seed_app("shop").await;
-        set_deployed_config(
-            &h,
-            &app,
-            Some(
-                &json!({
-                    "name": "shop",
-                    "vars": {"SECRET": "must-not-leak"},
-                    "d1_databases": [
-                        {"binding": "B", "database_name": "b", "database_id": "db-b"},
-                        {"binding": "A", "database_name": "a"}
-                    ],
-                    "r2_buckets": [{"binding": "FILES", "bucket_name": "files"}],
-                    "triggers": {"crons": ["*/5 * * * *"]},
-                })
-                .to_string(),
-            ),
-        )
-        .await;
+        let config = json!({
+            "name": "shop",
+            "vars": {"SECRET": "must-not-leak"},
+            "d1_databases": [
+                {"binding": "B", "database_name": "b", "database_id": "db-b"},
+                {"binding": "A", "database_name": "a"}
+            ],
+            "r2_buckets": [{"binding": "FILES", "bucket_name": "files"}],
+            "triggers": {"crons": ["*/5 * * * *"]},
+        })
+        .to_string();
+        set_deployed_config(&h, &app, Some(&config)).await;
+        let fingerprint = crate::config_fingerprint::activated_config_fingerprint(Some(&config));
         let (target_id, attempt_id) = seed_verification_target(
             &h,
             &app,
@@ -1669,6 +1667,7 @@ mod tests {
             Some("sha-serving"),
             7,
             Some(("sha-serving", 7, "serving", "deploy")),
+            Some(&fingerprint),
         )
         .await;
         let attempt_id = attempt_id.expect("attempt");
@@ -1691,9 +1690,9 @@ mod tests {
         let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
         let (status, body) = verification_call(&h, Some(&token), &app.id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "drift");
-        assert_eq!(body["manifestAssociation"], "unproven");
-        assert!(body["issues"]
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["manifestAssociation"], "verified");
+        assert!(!body["issues"]
             .as_array()
             .unwrap()
             .iter()
@@ -1742,6 +1741,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verification_accepts_an_explicit_no_config_match() {
+        let h = Harness::new().await;
+        let app = h.seed_app("static").await;
+        let no_config = crate::config_fingerprint::no_config_fingerprint();
+        seed_verification_target(
+            &h,
+            &app,
+            Some("sha"),
+            Some("sha"),
+            1,
+            Some(("sha", 1, "serving", "deploy")),
+            Some(&no_config),
+        )
+        .await;
+        sqlx::query("UPDATE app SET last_deploy_sha = 'sha' WHERE id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+
+        let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["manifestAssociation"], "verified_no_config");
+        assert!(body["manifest"].is_null());
+        assert!(!body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "missing_deployed_manifest"));
+    }
+
+    #[tokio::test]
     async fn verification_reports_missing_and_mismatched_associations() {
         let h = Harness::new().await;
         let app = h.seed_app("shop").await;
@@ -1752,13 +1785,15 @@ mod tests {
             Some("sha-serving"),
             5,
             Some(("sha-other", 4, "superseded", "deploy")),
+            None,
         )
         .await;
         let attempt_id = attempt_id.expect("attempt");
         // An attempt row that claims another real target is drift, not a
         // second source of truth.
         let other_app = h.seed_app("other").await;
-        let (other_target, _) = seed_verification_target(&h, &other_app, None, None, 0, None).await;
+        let (other_target, _) =
+            seed_verification_target(&h, &other_app, None, None, 0, None, None).await;
         sqlx::query("UPDATE target_deployment SET target_id = ? WHERE id = ?")
             .bind(&other_target)
             .bind(&attempt_id)
@@ -1807,7 +1842,11 @@ mod tests {
     async fn verification_does_not_treat_a_same_sha_as_manifest_proof() {
         let h = Harness::new().await;
         let app = h.seed_app("shop").await;
-        set_deployed_config(&h, &app, Some(r#"{"triggers":{"crons":["0 0 * * *"]}}"#)).await;
+        let observed_config = r#"{"triggers":{"crons":["0 0 * * *"]}}"#;
+        let activated_config = r#"{"triggers":{"crons":["30 1 * * *"]}}"#;
+        set_deployed_config(&h, &app, Some(observed_config)).await;
+        let activated_fingerprint =
+            crate::config_fingerprint::activated_config_fingerprint(Some(activated_config));
         let (target_id, attempt_id) = seed_verification_target(
             &h,
             &app,
@@ -1815,6 +1854,7 @@ mod tests {
             Some("same-sha"),
             2,
             Some(("same-sha", 2, "serving", "deploy")),
+            Some(&activated_fingerprint),
         )
         .await;
         let now = crate::models::now_iso();
@@ -1842,9 +1882,50 @@ mod tests {
         let (status, body) = verification_call(&h, Some(&token), &app.id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["attempt"]["id"], attempt_id.expect("attempt"));
-        assert_eq!(body["manifestAssociation"], "unproven");
+        assert_eq!(body["manifestAssociation"], "mismatch");
         assert_eq!(body["status"], "drift");
         assert_eq!(body["manifest"]["bindings"]["crons"], json!(["0 0 * * *"]));
+        assert!(body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "manifest_association_mismatch"));
+    }
+
+    #[tokio::test]
+    async fn verification_marks_legacy_activation_as_unproven() {
+        let h = Harness::new().await;
+        let app = h.seed_app("legacy").await;
+        set_deployed_config(
+            &h,
+            &app,
+            Some(r#"{"r2_buckets":[{"binding":"FILES","bucket_name":"files"}]}"#),
+        )
+        .await;
+        // A serving row that predates the fingerprint column has no proof;
+        // the observed config must not be promoted to a match.
+        seed_verification_target(
+            &h,
+            &app,
+            Some("sha"),
+            Some("sha"),
+            1,
+            Some(("sha", 1, "serving", "deploy")),
+            None,
+        )
+        .await;
+        sqlx::query("UPDATE app SET last_deploy_sha = 'sha' WHERE id = ?")
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+
+        let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
+        let (status, body) = verification_call(&h, Some(&token), &app.id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["manifestAssociation"], "unproven");
+        assert_eq!(body["status"], "drift");
+        assert!(body["manifest"].is_object());
         assert!(body["issues"]
             .as_array()
             .unwrap()
@@ -1872,7 +1953,7 @@ mod tests {
             .iter()
             .any(|issue| issue["code"] == "no_production_target"));
 
-        seed_verification_target(&h, &app, None, None, 0, None).await;
+        seed_verification_target(&h, &app, None, None, 0, None, None).await;
         let (status, body) = verification_call(&h, Some(&token), &app.id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "no_serving_deployment");
@@ -1901,6 +1982,7 @@ mod tests {
             Some("sha"),
             1,
             Some(("sha", 1, "serving", "deploy")),
+            None,
         )
         .await;
         seed_domain(&h, &app, "example.com", "verified", Some("active")).await;
@@ -1926,6 +2008,22 @@ mod tests {
         let token = grant(&h, &["project:read"], "project", Some(&app.id)).await;
         let (status, body) = verification_call(&h, Some(&token), &app.id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+
+        // The inner projection takes an existing transaction and never
+        // begins its own: a write transaction can read the same snapshot.
+        let mut tx = h.state.pool.begin().await.unwrap();
+        sqlx::query("UPDATE app SET name = name WHERE id = ?")
+            .bind(&app.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let inline =
+            crate::service::transfer_verification::project_verification_in(&mut tx, None, &app.id)
+                .await
+                .unwrap()
+                .expect("project");
+        tx.rollback().await.unwrap();
+        assert_eq!(inline.manifest_association, "unproven");
 
         assert_eq!(count("deployment_target").await, before_targets);
         assert_eq!(count("target_deployment").await, before_attempts);

@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS target_deployment (
   -- until the driver (or the legacy pipeline under an adopted fence) starts
   -- the run; first writer wins.
   deploy_id TEXT,
+  -- Opaque fingerprint of the exact effective config this attempt activated.
+  -- Written only by the generation-checked activation, in the same UPDATE
+  -- that flips the row to `serving`. NULL means the row never recorded one
+  -- (legacy/unproven); the explicit no-config value is a non-NULL digest.
+  activated_config_fingerprint TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (target_id, generation)

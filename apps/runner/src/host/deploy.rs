@@ -3599,6 +3599,10 @@ async fn deploy_inner_stages(
     let worker_map = crate::host::sourcemaps::read_cello_worker_map(&deploy_root, &worker_map_path)
         .await
         .map_err(|e| format!("{e:#}"));
+    // The exact config this attempt activates, captured from trusted deploy
+    // data below and carried to the generation-checked activation. Never
+    // re-read from the singleton app row as activation evidence.
+    let mut activated_config_fingerprint: Option<String> = None;
     let post_activate: anyhow::Result<()> = async {
         for line in stats.log_lines() {
             progress.log(DeployStatus::Deploying, &line).await?;
@@ -3620,6 +3624,8 @@ async fn deploy_inner_stages(
         // never bound the database. A deploy that drops the config file clears
         // the row instead of resurrecting stale bindings.
         let new_config = effective_config(&deploy_root).await;
+        activated_config_fingerprint =
+            Some(crate::config_fingerprint::activated_config_fingerprint(new_config.as_deref()));
         if !diverted {
             if environment.is_none() {
                 db::set_deployed_config(pool, &app.id, new_config.as_deref()).await?;
@@ -3902,7 +3908,13 @@ async fn deploy_inner_stages(
     // serving pointer, in the same transaction that supersedes the previous
     // serving row. A stale run (or one whose row closed) never reaches the
     // edge push below — the previous generation keeps serving.
-    if !super::target_fence::activate_for_route(pool, fence).await? {
+    if !super::target_fence::activate_for_route(
+        pool,
+        fence,
+        activated_config_fingerprint.as_deref(),
+    )
+    .await?
+    {
         anyhow::bail!("deploy superseded: a newer generation won the target; not routing");
     }
     // Generation enforced at push: re-read the committed serving state and
@@ -7518,6 +7530,123 @@ mod tests {
         );
     }
 
+    /// A real effective config read, the generation-checked activation
+    /// writer, and the public verification read line up: the seal records
+    /// exactly the config the deploy read, and the projection reports a
+    /// positive association rather than trusting a singleton row alone.
+    #[tokio::test]
+    async fn activation_seal_matches_the_effective_config_read() {
+        use crate::host::target_fence::{self, FenceEnter};
+
+        let dir =
+            std::env::temp_dir().join(format!("noite-activation-seal-{}", crate::models::new_id()));
+        let deploy_root = dir.join("deploy");
+        std::fs::create_dir_all(&deploy_root).expect("deploy root");
+        std::fs::write(
+            deploy_root.join("wrangler.json"),
+            r#"{
+                "name": "sealed",
+                "d1_databases": [{"binding": "DB", "database_name": "sealed-db"}],
+                "triggers": {"crons": ["0 0 * * *"]}
+            }"#,
+        )
+        .expect("write config");
+        let config = super::effective_config(&deploy_root)
+            .await
+            .expect("real effective config");
+        let fingerprint = crate::config_fingerprint::activated_config_fingerprint(Some(&config));
+
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        let cfg = crate::config::config_for_tests();
+        let app = crate::db::create_app(
+            &pool,
+            &cfg,
+            crate::db::NewApp {
+                name: "sealed",
+                slug: "sealed",
+                user_id: "local",
+                subdomain: "sealed.localhost",
+                listen: 30210,
+                internal: 30211,
+            },
+        )
+        .await
+        .expect("seed app");
+        // The deploy's own post-activate writer records the config it read;
+        // the seal below must bind that same value to the attempt.
+        crate::db::set_deployed_config(&pool, &app.id, Some(&config))
+            .await
+            .expect("record effective config");
+        let target = DeployTarget::Production;
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let entered = target_fence::enter(&pool, &app, &target, sha, DeployTrigger::Tip)
+            .await
+            .expect("enter");
+        let FenceEnter::Proceed(fence) = entered else {
+            panic!("a fresh sha must proceed");
+        };
+        for next in [
+            crate::deployment_target::TargetDeployStatus::Building,
+            crate::deployment_target::TargetDeployStatus::Checking,
+            crate::deployment_target::TargetDeployStatus::Staging,
+            crate::deployment_target::TargetDeployStatus::Migrating,
+            crate::deployment_target::TargetDeployStatus::Activating,
+        ] {
+            let outcome = crate::deployment_target::transition(
+                &pool,
+                &fence.target_id,
+                &fence.deployment_id,
+                fence.generation,
+                next,
+                None,
+            )
+            .await
+            .expect("step");
+            assert!(matches!(
+                outcome,
+                crate::deployment_target::TransitionOutcome::Applied
+            ));
+        }
+        assert!(
+            target_fence::activate_for_route(&pool, &fence, Some(&fingerprint))
+                .await
+                .expect("activation"),
+            "the winning generation activates"
+        );
+        let deployment = crate::deployment_target::get_deployment(&pool, &fence.deployment_id)
+            .await
+            .expect("read deployment")
+            .expect("deployment row");
+        assert_eq!(
+            deployment.activated_config_fingerprint.as_deref(),
+            Some(fingerprint.as_str()),
+            "the seal is the exact config the deploy read"
+        );
+        crate::db::mark_deploy_live(&pool, &app.id, None, sha)
+            .await
+            .expect("record serving sha");
+
+        let verification =
+            crate::service::transfer_verification::project_verification(&pool, None, &app.id)
+                .await
+                .expect("verification read")
+                .expect("project");
+        assert_eq!(verification.manifest_association, "verified");
+        assert_eq!(verification.status, "ok");
+        assert_eq!(
+            verification
+                .manifest
+                .as_ref()
+                .expect("manifest")
+                .bindings
+                .crons,
+            vec!["0 0 * * *"]
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     /// A client that waits for the serving pointer sends its first request
     /// the moment the target flips. The fenced publish routes exactly the
     /// committed serving state: the winning generation lands on the edge,
@@ -7586,7 +7715,7 @@ mod tests {
             );
         }
         assert!(
-            target_fence::activate_for_route(&pool, &fence)
+            target_fence::activate_for_route(&pool, &fence, None)
                 .await
                 .expect("activate"),
             "the winning generation activates"
@@ -7690,7 +7819,7 @@ mod tests {
             .expect("step");
         }
         assert!(
-            target_fence::activate_for_route(&pool, &fence)
+            target_fence::activate_for_route(&pool, &fence, None)
                 .await
                 .expect("activate"),
             "the generation activates"
@@ -7842,7 +7971,7 @@ mod tests {
                 );
             }
             assert!(
-                target_fence::activate_for_route(pool, &fence)
+                target_fence::activate_for_route(pool, &fence, None)
                     .await
                     .expect("activate"),
                 "the winning generation activates"
@@ -10236,7 +10365,8 @@ mod tests {
                         pool,
                         &fence.target_id,
                         &fence.deployment_id,
-                        fence.generation
+                        fence.generation,
+                        None
                     )
                     .await?
                     .is_applied(),

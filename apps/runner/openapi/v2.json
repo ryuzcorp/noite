@@ -5043,7 +5043,7 @@
             ]
           },
           "manifestAssociation": {
-            "description": "Whether the recorded manifest is durably linked to the exact serving\nattempt: `no_serving_attempt` or `unproven`.\n\nThere is no such link today: `deployment_target` names the serving\n`target_deployment` row, but neither table stores the config hash it\nactivated, and `app.deployed_config` is a single current row. Two\ngenerations with the same SHA and different settings are\nindistinguishable, so a serving target is always `unproven` here\nuntil a narrowed association exists.\n\nPrecedent for that association: `target_deployment.deploy_id` already\nlinks an attempt to its driving `deploy` row, but `deploy` records no\nconfig hash. A config hash owned by the activation row (not the\nsingleton app row) is the missing narrowed link.",
+            "description": "Whether the observed manifest is durably bound to the exact serving\nattempt: `verified`, `verified_no_config`, `mismatch`, `unproven`, or\n`no_serving_attempt`.\n\n`target_deployment.activated_config_fingerprint` is written in the\nsame generation-checked UPDATE as the serving flip. The projection\nrecomputes the fingerprint of the observed `app.deployed_config` and\ncompares it to that exact serving row. `verified_no_config` is the\npositive match of the explicit no-config value; `unproven` is a\nlegacy row with no recorded fingerprint (or no matching attempt), and\n`mismatch` is a different effective config with the same SHA.",
             "type": "string"
           },
           "projectState": {

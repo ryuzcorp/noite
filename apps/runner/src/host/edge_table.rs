@@ -2123,7 +2123,7 @@ mod tests {
                 .await
                 .expect("step");
         }
-        assert!(try_activate(&pool, &target_id, &old.1, old.0)
+        assert!(try_activate(&pool, &target_id, &old.1, old.0, None)
             .await
             .expect("activate")
             .is_applied());
@@ -2211,10 +2211,12 @@ mod tests {
                 .await
                 .expect("step");
         }
-        assert!(try_activate(&pool, &target_id, &deployment_id, generation)
-            .await
-            .expect("activate")
-            .is_applied());
+        assert!(
+            try_activate(&pool, &target_id, &deployment_id, generation, None)
+                .await
+                .expect("activate")
+                .is_applied()
+        );
         assert_eq!(
             publish_committed_target(
                 &pool,
