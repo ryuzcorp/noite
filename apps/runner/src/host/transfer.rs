@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt as _;
 
 /// Most header/metadata bytes one object may carry through the copy. S3 caps
 /// user metadata at 2 KiB; this leaves room for the standard headers.
-const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
 /// Header names the copy carries. The Cello object record lives in
 /// `content-type` plus `x-amz-meta-*`; the rest are standard object metadata
 /// whose loss would change the object's meaning.
@@ -159,6 +159,11 @@ pub enum TransferError {
     MetadataInvalid { key: String, detail: String },
     #[error("object {key} is {size} bytes; the transfer export supports at most 5 GiB per object")]
     TooLarge { key: String, size: u64 },
+    /// A bounded read (manifest, project record, owner record) saw a body
+    /// larger than the caller allowed. Refused before the buffer grows past
+    /// the limit, and before an announced Content-Length is read at all.
+    #[error("object {key} exceeds the {limit}-byte read limit")]
+    ReadLimit { key: String, limit: u64 },
     #[error("listing {prefix} failed: {detail}")]
     Listing { prefix: String, detail: String },
     #[error("local transfer spool failed: {detail}")]
@@ -177,7 +182,7 @@ impl TransferError {
             Self::MetadataMismatch { .. } | Self::MetadataInvalid { .. } => {
                 "transfer_metadata_mismatch"
             }
-            Self::TooLarge { .. } => "transfer_object_too_large",
+            Self::TooLarge { .. } | Self::ReadLimit { .. } => "transfer_object_too_large",
             Self::MissingSource { .. } => "transfer_source_object_missing",
             Self::Store { .. } | Self::Transport { .. } | Self::Spool { .. } => {
                 "transfer_store_failed"
@@ -211,6 +216,9 @@ impl TransferError {
             Self::TooLarge { key, size } => format!(
                 "object {key} is {size} bytes; the transfer export supports at most 5 GiB per object"
             ),
+            Self::ReadLimit { key, limit } => {
+                format!("object {key} exceeds the {limit}-byte read limit")
+            }
             Self::Listing { prefix, detail } => format!("listing {prefix} failed: {detail}"),
             Self::Spool { detail } => format!("local transfer spool failed: {detail}"),
         }
@@ -431,14 +439,13 @@ pub async fn sha256_file(path: &Path) -> Result<String, TransferError> {
         .collect())
 }
 
-/// Stream one source object to `dest` while hashing it; returns the digest,
-/// size, and kept metadata headers.
-pub async fn fetch_to_file(
+/// A signed GET for one object, with the store's failure mapped before any
+/// body is consumed.
+async fn get_response(
     store: &Store,
     keys: &Keys,
     key: &str,
-    dest: &Path,
-) -> Result<Fetched, TransferError> {
+) -> Result<reqwest::Response, TransferError> {
     let (bucket, creds) = handle(store, keys)?;
     let url = bucket.get_object(Some(&creds), key).sign(SIGN_TTL);
     let resp = transfer_client()
@@ -456,12 +463,35 @@ pub async fn fetch_to_file(
     if !resp.status().is_success() {
         return Err(status_error("get", resp));
     }
+    Ok(resp)
+}
+
+/// Stream one source object to `dest` while hashing it; returns the digest,
+/// size, and kept metadata headers. `limit` bounds the number of bytes
+/// written, so a store that keeps sending past the caller's expected size is
+/// refused instead of filling the work volume.
+async fn fetch_to_file_inner(
+    store: &Store,
+    keys: &Keys,
+    key: &str,
+    dest: &Path,
+    limit: u64,
+) -> Result<Fetched, TransferError> {
+    let resp = get_response(store, keys, key).await?;
     let headers = kept_headers(key, resp.headers())?;
     let announced = resp
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
+    if let Some(announced) = announced {
+        if announced > limit {
+            return Err(TransferError::ReadLimit {
+                key: key.to_string(),
+                limit,
+            });
+        }
+    }
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|_| TransferError::Spool {
@@ -473,6 +503,12 @@ pub async fn fetch_to_file(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| transport("get", e))?;
         size = size.saturating_add(chunk.len() as u64);
+        if size > limit {
+            return Err(TransferError::ReadLimit {
+                key: key.to_string(),
+                limit,
+            });
+        }
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
@@ -501,6 +537,105 @@ pub async fn fetch_to_file(
             .collect(),
         headers,
     })
+}
+
+/// Stream one source object to `dest` while hashing it; returns the digest,
+/// size, and kept metadata headers.
+pub async fn fetch_to_file(
+    store: &Store,
+    keys: &Keys,
+    key: &str,
+    dest: &Path,
+) -> Result<Fetched, TransferError> {
+    fetch_to_file_inner(store, keys, key, dest, u64::MAX).await
+}
+
+/// Stream one source object to `dest`, refusing to write more than `limit`
+/// bytes. Used when the expected size is already known from a manifest: a
+/// store that streams past it cannot fill the work volume before the digest
+/// comparison runs. The phase-4 importer is its only consumer today, so the
+/// export-only binary target allows it to be unused until that slice lands.
+#[allow(dead_code)]
+pub(crate) async fn fetch_to_file_bounded(
+    store: &Store,
+    keys: &Keys,
+    key: &str,
+    dest: &Path,
+    limit: u64,
+) -> Result<Fetched, TransferError> {
+    fetch_to_file_inner(store, keys, key, dest, limit).await
+}
+
+/// Read one small object into memory with a hard byte cap, computing the
+/// digest and collecting the kept headers as it streams. The cap is raised to
+/// the caller before a buffer grows past it, and an announced Content-Length
+/// over the cap is refused without reading the body. Used for the manifest,
+/// project record and blank owner records: everything else is spooled.
+/// Allowed to be unused until the phase-4 importer consumes it.
+#[allow(dead_code)]
+pub async fn fetch_bounded(
+    store: &Store,
+    keys: &Keys,
+    key: &str,
+    limit: usize,
+) -> Result<(Vec<u8>, Fetched), TransferError> {
+    let resp = get_response(store, keys, key).await?;
+    let headers = kept_headers(key, resp.headers())?;
+    let announced = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if let Some(announced) = announced {
+        if announced > limit_u64 {
+            return Err(TransferError::ReadLimit {
+                key: key.to_string(),
+                limit: limit_u64,
+            });
+        }
+    }
+    let capacity = announced
+        .and_then(|announced| usize::try_from(announced).ok())
+        .unwrap_or(0)
+        .min(limit);
+    let mut body: Vec<u8> = Vec::with_capacity(capacity);
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| transport("get", e))?;
+        size = size.saturating_add(chunk.len() as u64);
+        if size > limit_u64 {
+            return Err(TransferError::ReadLimit {
+                key: key.to_string(),
+                limit: limit_u64,
+            });
+        }
+        hasher.update(&chunk);
+        body.extend_from_slice(&chunk);
+    }
+    if let Some(announced) = announced {
+        if announced != size {
+            return Err(TransferError::SizeMismatch {
+                key: key.to_string(),
+                expected: announced,
+                actual: size,
+            });
+        }
+    }
+    Ok((
+        body,
+        Fetched {
+            size,
+            sha256: hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            headers,
+        },
+    ))
 }
 
 /// Upload one spooled object with its metadata headers, signed together with

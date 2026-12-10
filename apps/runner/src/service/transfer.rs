@@ -77,11 +77,11 @@ pub const CODE_FENCE_MISMATCH: &str = "transfer_fence_mismatch";
 pub const CODE_FENCE_NOT_QUIESCED: &str = "transfer_fence_not_quiesced";
 pub const CODE_RECEIPT_UNBOUND: &str = "transfer_receipt_unbound";
 pub const CODE_KEY_TOO_LONG: &str = "transfer_key_too_long";
-const MAX_FENCE_ID_BYTES: usize = 64;
+pub(crate) const MAX_FENCE_ID_BYTES: usize = 64;
 /// S3 caps one object key at 1024 UTF-8 bytes (not characters).
-const MAX_OBJECT_KEY_BYTES: usize = 1024;
+pub(crate) const MAX_OBJECT_KEY_BYTES: usize = 1024;
 
-const MAX_OPERATION_KEY_BYTES: usize = 128;
+pub(crate) const MAX_OPERATION_KEY_BYTES: usize = 128;
 
 /// Test-only pause between fence validation and the first copy, so a router
 /// test can hold an export open and prove a competing resume waits for it.
@@ -129,8 +129,8 @@ pub(crate) mod test_gate {
         }
     }
 }
-const MANIFEST_FORMAT: &str = "noite-transfer-manifest-v1";
-const PROJECT_FORMAT: &str = "noite-transfer-project-v1";
+pub(crate) const MANIFEST_FORMAT: &str = "noite-transfer-manifest-v1";
+pub(crate) const PROJECT_FORMAT: &str = "noite-transfer-project-v1";
 /// The spool lives on the runner's work volume, never the OS temp dir: a
 /// D1 dump can be large and the container's `/tmp` is a small tmpfs.
 const SPOOL_DIR: &str = "transfer";
@@ -160,7 +160,7 @@ pub struct ExportBody {
     pub destination: ExportDestination,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DestinationView {
     pub endpoint: String,
@@ -168,7 +168,7 @@ pub struct DestinationView {
     pub prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellView {
     pub cell: String,
@@ -178,7 +178,7 @@ pub struct CellView {
     pub epoch: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct D1View {
     /// Configured binding name (`binding`), when the deployed config declares
@@ -202,7 +202,7 @@ pub struct D1View {
     pub verification: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitView {
     /// `exported` or `empty` (no mirror/refs to export).
@@ -219,7 +219,7 @@ pub struct GitView {
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretsView {
     /// Always false: sealed values never leave the instance.
@@ -249,89 +249,102 @@ pub struct ExportReceipt {
     pub secrets: SecretsView,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectHead {
-    id: String,
-    slug: String,
-    name: String,
-    subdomain: String,
-    state: String,
-    last_deploy_sha: Option<String>,
-    updated_at: String,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectHead {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+    pub(crate) name: String,
+    pub(crate) subdomain: String,
+    pub(crate) state: String,
+    pub(crate) last_deploy_sha: Option<String>,
+    pub(crate) updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvRecord {
-    name: String,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EnvRecord {
+    pub(crate) name: String,
     /// Empty for runner-provisioned rows: their value is a credential the
     /// destination must re-mint, never a plaintext export.
-    value: String,
-    updated_at: String,
+    pub(crate) value: String,
+    pub(crate) updated_at: String,
     /// `""` (operator), `auth-default`, `void-proxy-token`, or
     /// `void-sandbox-admission`.
-    source: String,
+    pub(crate) source: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectDoc {
-    format: &'static str,
-    exported_at: String,
-    project: ProjectHead,
-    limits: serde_json::Value,
-    env: Vec<EnvRecord>,
-    secrets: SecretsView,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectDoc {
+    pub(crate) format: String,
+    pub(crate) exported_at: String,
+    pub(crate) project: ProjectHead,
+    pub(crate) limits: service::limits::LimitsView,
+    pub(crate) env: Vec<EnvRecord>,
+    pub(crate) secrets: SecretsView,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SourceView {
-    endpoint: String,
-    bucket: String,
-    fleet_prefix: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SourceView {
+    pub(crate) endpoint: String,
+    pub(crate) bucket: String,
+    pub(crate) fleet_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ObjectEntry {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ObjectEntry {
     /// `cell`, `r2`, `owner`, `project`, `git`, `kv-blob`, `kv-blob-v2`.
-    kind: String,
+    pub(crate) kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_key: Option<String>,
-    key: String,
-    size: u64,
-    sha256: String,
+    pub(crate) source_key: Option<String>,
+    pub(crate) key: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
     /// Every preserved header, exactly as copied and verified: lower-case
     /// name to exact value (`content-type`, the standard content headers, and
     /// every `x-amz-meta-*`). This is `transfer::header_map` of the same
     /// `Fetched.headers` shape `verify` compares, not a second per-header
     /// field list that could drift from what was actually written.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    headers: BTreeMap<String, String>,
+    pub(crate) headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WakeView {
-    exported: bool,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WakeView {
+    pub(crate) exported: bool,
 }
 
 /// What point-in-time claim the manifest does and does not make. The fence
 /// blocks new writer admission, but it is a check, not a barrier: a write
 /// admitted before the fence can complete while the copy is reading objects.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SnapshotView {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SnapshotView {
     /// Always false: the object set is fence-bound reads, not one atomic
     /// instant, so it never claims a consistent point-in-time snapshot.
-    atomic: bool,
+    pub(crate) atomic: bool,
     /// What an importer must do about it.
-    detail: &'static str,
+    pub(crate) detail: String,
 }
 
-const SNAPSHOT_DETAIL: &str = "fence-bound object reads, not an atomic snapshot: a write admitted before the certified fence can land while the copy runs; re-verify the destination before cutover";
+pub(crate) const SNAPSHOT_DETAIL: &str = "fence-bound object reads, not an atomic snapshot: a write admitted before the certified fence can land while the copy runs; re-verify the destination before cutover";
+
+/// Every caveat a `noite-transfer-manifest-v1` artifact must state. The
+/// exporter writes this list; the importer refuses a manifest that drops one,
+/// so a hand-edited artifact cannot silently widen what was exported.
+pub(crate) const EXCLUDED: &[&str] = &[
+    "fleets/{slug}/wake/** (wake data is re-seeded from cells/)",
+    "fleets/{slug}/cells/{cell}/own.json (source owner record; a blank record is written instead)",
+    "fleets/{slug}/nodes/** (node leases are not tenant data)",
+    "fleets/{slug}/kv/** outside kv/blobs/ and kv/blobs-v2/ (only the portable KV large-value namespaces are exported)",
+    "deploy, runtime, telemetry and grant objects (never project data)",
+    "cello d1 export dumps (D1 bytes ride in the cells/__D1Database:* cell objects; a detached restored copy is verified at import, never by waking the fenced source)",
+    "sealed secret values (names are listed; the destination must re-set them)",
+];
 
 /// The fleet-wide D1 namespace key and reserved class name. Both are Cello
 /// addresses, written out in Cello 0.3.9 (`engine_api::D1_NAMESPACE_KEY`,
@@ -408,7 +421,7 @@ fn d1_declarations(config: &serde_json::Value) -> Result<Vec<D1Declaration>, Inv
 /// live at, derived from its canonical identity (never the binding name) by
 /// two HMAC-SHA256 rounds in the fleet-wide namespace. Pinned by goldens in
 /// this module's tests; a divergence here makes an import read an empty cell.
-fn d1_cell_scope(database_identity: &str) -> String {
+pub(crate) fn d1_cell_scope(database_identity: &str) -> String {
     use hmac::{Hmac, KeyInit, Mac};
 
     let key: [u8; 32] = Sha256::digest(D1_NAMESPACE_KEY.as_bytes()).into();
@@ -430,32 +443,32 @@ fn d1_cell_scope(database_identity: &str) -> String {
     format!("{D1_CLASS}:{hex}")
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Counts {
-    objects: u64,
-    bytes: u64,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Counts {
+    pub(crate) objects: u64,
+    pub(crate) bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    format: &'static str,
-    operation_key: String,
-    fence_id: String,
-    created_at: String,
-    source: SourceView,
-    destination: DestinationView,
-    project: ProjectHead,
-    objects: Vec<ObjectEntry>,
-    cells: Vec<CellView>,
-    d1: Vec<D1View>,
-    git: GitView,
-    wake: WakeView,
-    snapshot: SnapshotView,
-    secrets: SecretsView,
-    counts: Counts,
-    excluded: Vec<&'static str>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub(crate) format: String,
+    pub(crate) operation_key: String,
+    pub(crate) fence_id: String,
+    pub(crate) created_at: String,
+    pub(crate) source: SourceView,
+    pub(crate) destination: DestinationView,
+    pub(crate) project: ProjectHead,
+    pub(crate) objects: Vec<ObjectEntry>,
+    pub(crate) cells: Vec<CellView>,
+    pub(crate) d1: Vec<D1View>,
+    pub(crate) git: GitView,
+    pub(crate) wake: WakeView,
+    pub(crate) snapshot: SnapshotView,
+    pub(crate) secrets: SecretsView,
+    pub(crate) counts: Counts,
+    pub(crate) excluded: Vec<String>,
 }
 
 /// Typed failure inside the export body. Transport problems are `Internal`;
@@ -607,7 +620,7 @@ fn idem_key(raw: &str) -> Result<String, ApiError> {
     Ok(key.to_string())
 }
 
-fn normalize_prefix(raw: Option<&str>) -> Result<String, ApiError> {
+pub(crate) fn normalize_prefix(raw: Option<&str>) -> Result<String, ApiError> {
     let raw = raw.unwrap_or("").trim();
     if raw.is_empty() {
         return Ok(String::new());
@@ -632,7 +645,7 @@ fn normalize_prefix(raw: Option<&str>) -> Result<String, ApiError> {
     Ok(parts.join("/"))
 }
 
-fn destination_key(prefix: &str, relative: &str) -> String {
+pub(crate) fn destination_key(prefix: &str, relative: &str) -> String {
     if prefix.is_empty() {
         relative.to_string()
     } else {
@@ -1534,7 +1547,6 @@ async fn run_inner(
     let limits = service::limits::get(state, &app.id)
         .await
         .map_err(|error| Failure::Internal(anyhow::anyhow!("{error}")))?;
-    let limits = serde_json::to_value(&limits).map_err(|error| Failure::Internal(error.into()))?;
     let env_rows = db::list_env(&state.pool, &app.id)
         .await
         .map_err(|error| Failure::Internal(error.into()))?;
@@ -1557,7 +1569,7 @@ async fn run_inner(
         updated_at: app.updated_at.clone(),
     };
     let project_doc = ProjectDoc {
-        format: PROJECT_FORMAT,
+        format: PROJECT_FORMAT.to_string(),
         exported_at: crate::models::now_iso(),
         project: project_head.clone(),
         limits,
@@ -1601,7 +1613,7 @@ async fn run_inner(
     let objects_count = objects.len() as u64;
     let bytes_count = objects.iter().map(|object| object.size).sum();
     let manifest = Manifest {
-        format: MANIFEST_FORMAT,
+        format: MANIFEST_FORMAT.to_string(),
         operation_key: operation_key.to_string(),
         fence_id: fence_id.to_string(),
         created_at: crate::models::now_iso(),
@@ -1619,22 +1631,14 @@ async fn run_inner(
         wake: WakeView { exported: false },
         snapshot: SnapshotView {
             atomic: false,
-            detail: SNAPSHOT_DETAIL,
+            detail: SNAPSHOT_DETAIL.to_string(),
         },
         secrets: secrets.clone(),
         counts: Counts {
             objects: objects_count,
             bytes: bytes_count,
         },
-        excluded: vec![
-            "fleets/{slug}/wake/** (wake data is re-seeded from cells/)",
-            "fleets/{slug}/cells/{cell}/own.json (source owner record; a blank record is written instead)",
-            "fleets/{slug}/nodes/** (node leases are not tenant data)",
-            "fleets/{slug}/kv/** outside kv/blobs/ and kv/blobs-v2/ (only the portable KV large-value namespaces are exported)",
-            "deploy, runtime, telemetry and grant objects (never project data)",
-            "cello d1 export dumps (D1 bytes ride in the cells/__D1Database:* cell objects; a detached restored copy is verified at import, never by waking the fenced source)",
-            "sealed secret values (names are listed; the destination must re-set them)",
-        ],
+        excluded: EXCLUDED.iter().map(|caveat| caveat.to_string()).collect(),
     };
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).map_err(|error| Failure::Internal(error.into()))?;
