@@ -420,6 +420,10 @@ pub async fn set(
     let stored = db::get_project_edge(&mut *tx, &app.id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Test-only observation point: the read above has completed while this
+    // transaction holds the write lock. A test waits here to probe the lock.
+    #[cfg(test)]
+    test_gate::edge_read_inside_tx(&app.id).await;
     let index_policy = match index_policy.as_deref() {
         Some("index") => "index".to_string(),
         Some(_) => "noindex".to_string(),
@@ -475,6 +479,53 @@ pub async fn set(
         backups_keep,
     };
     Ok(limits_view(&state.config, &limit, &edge, retention))
+}
+
+/// Test-only handshake for the edge-policy merge: lets one test observe that
+/// the stored row was read while the writer holds SQLite's write lock, without
+/// sleeps, polls, or paused time.
+///
+/// Armed for one app id only, so the rest of the suite's `set` calls pass
+/// straight through even when they run in parallel.
+#[cfg(test)]
+pub(crate) mod test_gate {
+    use std::sync::{Mutex, OnceLock};
+
+    use tokio::sync::{Notify, Semaphore};
+
+    static READ: OnceLock<Notify> = OnceLock::new();
+    static RELEASE: OnceLock<Semaphore> = OnceLock::new();
+    static ARMED_APP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+    fn armed_app() -> &'static Mutex<Option<String>> {
+        ARMED_APP.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Arm the gate for one project and return the handles the test waits on.
+    pub fn arm(app_id: &str) -> (&'static Notify, &'static Semaphore) {
+        let read = READ.get_or_init(Notify::new);
+        let release = RELEASE.get_or_init(|| Semaphore::new(0));
+        *armed_app().lock().expect("gate lock") = Some(app_id.to_string());
+        (read, release)
+    }
+
+    /// The merge read finished inside the write transaction: wake the armed
+    /// test, then wait until it releases the writer.
+    pub async fn edge_read_inside_tx(app_id: &str) {
+        let hit = {
+            let mut slot = armed_app().lock().expect("gate lock");
+            let hit = slot.as_deref() == Some(app_id);
+            if hit {
+                *slot = None;
+            }
+            hit
+        };
+        if !hit {
+            return;
+        }
+        READ.get().expect("armed read gate").notify_one();
+        let _ = RELEASE.get().expect("armed release gate").acquire().await;
+    }
 }
 
 #[cfg(test)]
@@ -1060,6 +1111,9 @@ mod tests {
         )
         .await
         .expect("stage the policy");
+        // The gate fires right after the waiting writer's in-transaction read,
+        // so it is a real signal that the read happened, not a settle.
+        let (read, release) = super::test_gate::arm(&app.id);
         let waiter = {
             let state = state.clone();
             let id = app.id.clone();
@@ -1082,19 +1136,32 @@ mod tests {
                 .await
             })
         };
-        // The waiting writer holds its own pool connection while it blocks on
-        // the write lock. That is the deterministic cue that a pre-lock read
-        // (the bug) has already happened; the short settle lets it finish.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while state.pool.size() < 2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the waiting limits write never reached its connection"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The waiting writer blocks on the write lock; commit the competing
+        // policy under it. It must merge what it reads after taking the lock.
         held.commit().await.expect("the concurrent policy commits");
+        read.notified().await;
+        // At the gate the waiting writer owns SQLite's write lock. A second
+        // connection with no busy-wait must be refused: if the merge read had
+        // run before `begin_write`, the writer would pause here holding no
+        // transaction and this probe would take the lock.
+        let mut probe = state.pool.acquire().await.expect("probe connection");
+        sqlx::query("PRAGMA busy_timeout = 0;")
+            .execute(&mut *probe)
+            .await
+            .expect("probe busy timeout");
+        let probe_lock = sqlx::query("BEGIN IMMEDIATE").execute(&mut *probe).await;
+        assert!(
+            probe_lock
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("locked")),
+            "the merge read did not hold the write lock: {probe_lock:?}"
+        );
+        sqlx::query("PRAGMA busy_timeout = 5000;")
+            .execute(&mut *probe)
+            .await
+            .expect("restore probe busy timeout");
+        drop(probe);
+        release.add_permits(1);
 
         let view = waiter
             .await
