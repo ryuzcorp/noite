@@ -466,7 +466,8 @@ fn body_hash(destination: &DestinationView) -> String {
 }
 
 enum Claim {
-    Run,
+    /// This caller owns the row for the returned claim token (`started_at`).
+    Run(String),
     Replay(Box<ExportReceipt>),
     InProgress,
     Failed,
@@ -480,6 +481,7 @@ async fn claim(
     principal_id: &str,
     hash: &str,
 ) -> Result<Claim, ApiError> {
+    let token = crate::models::now_iso();
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO transfer_export \
          (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
@@ -489,12 +491,12 @@ async fn claim(
     .bind(key)
     .bind(principal_id)
     .bind(hash)
-    .bind(crate::models::now_iso())
+    .bind(&token)
     .execute(pool)
     .await
     .map_err(internal)?;
     if inserted.rows_affected() == 1 {
-        return Ok(Claim::Run);
+        return Ok(Claim::Run(token));
     }
     let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT body_hash, status, receipt, started_at FROM transfer_export \
@@ -538,13 +540,14 @@ async fn claim(
             if stale {
                 // Reset atomically and only claim when this caller won the
                 // compare-and-swap; a concurrent retry sees InProgress.
+                let token = crate::models::now_iso();
                 let reset = sqlx::query(
                     "UPDATE transfer_export SET status = 'running', started_at = ?, \
                      finished_at = NULL, receipt = NULL \
                      WHERE project_id = ? AND operation_key = ? AND status = 'running' \
                      AND started_at = ?",
                 )
-                .bind(crate::models::now_iso())
+                .bind(&token)
                 .bind(project_id)
                 .bind(key)
                 .bind(&started_at)
@@ -552,7 +555,7 @@ async fn claim(
                 .await
                 .map_err(internal)?;
                 return Ok(if reset.rows_affected() == 1 {
-                    Claim::Run
+                    Claim::Run(token)
                 } else {
                     Claim::InProgress
                 });
@@ -567,39 +570,47 @@ async fn complete(
     pool: &sqlx::SqlitePool,
     project_id: &str,
     key: &str,
+    token: &str,
     receipt: &ExportReceipt,
 ) -> Result<(), ApiError> {
     let json = serde_json::to_string(receipt)
         .map_err(|_| ApiError::internal("transfer receipt is not serializable"))?;
     let done = sqlx::query(
         "UPDATE transfer_export SET status = 'completed', receipt = ?, finished_at = ? \
-         WHERE project_id = ? AND operation_key = ? AND status = 'running'",
+         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+         AND started_at = ?",
     )
     .bind(json)
     .bind(crate::models::now_iso())
     .bind(project_id)
     .bind(key)
+    .bind(token)
     .execute(pool)
     .await
     .map_err(internal)?;
     if done.rows_affected() != 1 {
-        tracing::warn!(
-            project_id,
-            key,
-            "transfer receipt row was not running at completion"
-        );
+        // A success must always leave a replayable receipt. Losing the claim
+        // means another caller owns (or closed) the row; never answer 200.
+        return Err(ApiError::conflict_code(
+            "transfer_claim_lost",
+            "the export finished after another caller reclaimed its claim; the destination may be partial, use a fresh operationKey and prefix",
+        ));
     }
     Ok(())
 }
 
-async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str) {
+/// Close the claim this caller owns. Token-fenced: an old caller can never
+/// close a newer claim after a stale-lease reset.
+async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
     let _ = sqlx::query(
         "UPDATE transfer_export SET status = 'failed', finished_at = ? \
-         WHERE project_id = ? AND operation_key = ? AND status = 'running'",
+         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+         AND started_at = ?",
     )
     .bind(crate::models::now_iso())
     .bind(project_id)
     .bind(key)
+    .bind(token)
     .execute(pool)
     .await;
 }
@@ -649,20 +660,26 @@ pub async fn export(
             "destination must be a different store than the source; this export never writes to the source bucket",
         ));
     }
-    let _destination_guard = match claim(&state.pool, &app.id, &key, &access.principal_id, &hash)
-        .await?
+    let (claim_token, _destination_guard) = match claim(
+        &state.pool,
+        &app.id,
+        &key,
+        &access.principal_id,
+        &hash,
+    )
+    .await?
     {
-        Claim::Run => {
+        Claim::Run(token) => {
             let state_name = match db::get_project_state(&state.pool, &app.id).await {
                 Ok(state_name) => state_name,
                 Err(error) => {
-                    mark_failed(&state.pool, &app.id, &key).await;
+                    mark_failed(&state.pool, &app.id, &key, &token).await;
                     audit(&state.pool, access, &app.id, "failed").await;
                     return Err(internal(error));
                 }
             };
             if state_name != "held" {
-                mark_failed(&state.pool, &app.id, &key).await;
+                mark_failed(&state.pool, &app.id, &key, &token).await;
                 audit(&state.pool, access, &app.id, "denied").await;
                 return Err(ApiError::conflict_code(
                     "transfer_source_not_held",
@@ -692,20 +709,20 @@ pub async fn export(
             let existing = match transfer::list(&dest_store, &dest_keys, &list_prefix).await {
                 Ok(existing) => existing,
                 Err(error) => {
-                    mark_failed(&state.pool, &app.id, &key).await;
+                    mark_failed(&state.pool, &app.id, &key, &token).await;
                     audit(&state.pool, access, &app.id, "failed").await;
                     return Err(Failure::Transfer(error).into_api());
                 }
             };
             if !existing.is_empty() {
-                mark_failed(&state.pool, &app.id, &key).await;
+                mark_failed(&state.pool, &app.id, &key, &token).await;
                 audit(&state.pool, access, &app.id, "denied").await;
                 return Err(ApiError::conflict_code(
                     "transfer_destination_not_empty",
                     "the destination prefix already holds objects; use a fresh prefix",
                 ));
             }
-            Some(guard)
+            (token, Some(guard))
         }
         Claim::Replay(receipt) => {
             audit(&state.pool, access, &app.id, "ok").await;
@@ -735,10 +752,10 @@ pub async fn export(
     };
     match run(state, &app, configured, &destination, &key).await {
         Ok(receipt) => {
-            if let Err(error) = complete(&state.pool, &app.id, &key, &receipt).await {
+            if let Err(error) = complete(&state.pool, &app.id, &key, &claim_token, &receipt).await {
                 // Close the claim even when the receipt write failed: a
                 // "running" row with no usable receipt blocks the key.
-                mark_failed(&state.pool, &app.id, &key).await;
+                mark_failed(&state.pool, &app.id, &key, &claim_token).await;
                 audit(&state.pool, access, &app.id, "failed").await;
                 return Err(error);
             }
@@ -746,7 +763,7 @@ pub async fn export(
             Ok(receipt)
         }
         Err(failure) => {
-            mark_failed(&state.pool, &app.id, &key).await;
+            mark_failed(&state.pool, &app.id, &key, &claim_token).await;
             audit(&state.pool, access, &app.id, "failed").await;
             Err(failure.into_api())
         }
@@ -1532,5 +1549,96 @@ mod tests {
         assert_eq!(idem_key("  op-1 ").unwrap(), "op-1");
         assert!(idem_key("   ").is_err());
         assert!(idem_key(&"x".repeat(129)).is_err());
+    }
+
+    fn sample_receipt() -> ExportReceipt {
+        ExportReceipt {
+            operation_key: "k".into(),
+            project_id: "p".into(),
+            destination: DestinationView {
+                endpoint: "http://127.0.0.1:1".into(),
+                bucket: "b".into(),
+                prefix: "pre".into(),
+            },
+            manifest_key: "pre/manifest.json".into(),
+            manifest_sha256: "00".into(),
+            manifest_size: 0,
+            objects: 0,
+            bytes: 0,
+            cells: Vec::new(),
+            d1: Vec::new(),
+            git: GitView {
+                state: "empty".into(),
+                key: None,
+                head: None,
+                refs: BTreeMap::new(),
+                size: None,
+                sha256: None,
+            },
+            secrets: SecretsView {
+                exported: false,
+                reset_required: true,
+                names: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_requires_the_live_claim_and_stores_a_receipt() {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let Claim::Run(token) = claim(&pool, "p", "k", "principal", "hash").await.unwrap() else {
+            panic!("fresh claim");
+        };
+        complete(&pool, "p", "k", &token, &sample_receipt())
+            .await
+            .unwrap();
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM transfer_export WHERE project_id = 'p' AND operation_key = 'k'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "completed");
+        // A second completion (claim already spent) is a hard error, never a
+        // silent 200 with no receipt.
+        let error = complete(&pool, "p", "k", &token, &sample_receipt())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ApiError::ConflictCode { ref code, .. } if code == "transfer_claim_lost"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_old_token_cannot_close_a_newer_claim() {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let Claim::Run(old) = claim(&pool, "p", "k", "principal", "hash").await.unwrap() else {
+            panic!("fresh claim");
+        };
+        sqlx::query(
+            "UPDATE transfer_export SET started_at = '2000-01-01T00:00:00.000Z' \
+             WHERE project_id = 'p' AND operation_key = 'k'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let Claim::Run(new) = claim(&pool, "p", "k", "principal", "hash").await.unwrap() else {
+            panic!("stale claim is reclaimed");
+        };
+        assert_ne!(old, new);
+        mark_failed(&pool, "p", "k", &old).await;
+        let (status, started): (String, String) = sqlx::query_as(
+            "SELECT status, started_at FROM transfer_export \
+             WHERE project_id = 'p' AND operation_key = 'k'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "running", "old token must not close the new claim");
+        assert_eq!(started, new);
+        complete(&pool, "p", "k", &new, &sample_receipt())
+            .await
+            .unwrap();
     }
 }
