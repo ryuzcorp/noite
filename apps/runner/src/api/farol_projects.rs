@@ -2839,6 +2839,7 @@ mod tests {
                 status: crate::deployment_target::TargetDeployStatus::Building,
                 error: None,
                 deploy_id: None,
+                activated_config_fingerprint: None,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
@@ -3655,10 +3656,12 @@ mod tests {
                 .await
                 .expect("step");
         }
-        assert!(try_activate(pool, &target.id, &deployment_id, generation)
-            .await
-            .expect("activate")
-            .is_applied());
+        assert!(
+            try_activate(pool, &target.id, &deployment_id, generation, None)
+                .await
+                .expect("activate")
+                .is_applied()
+        );
         // Roll back to SHA_B: the serving tip pins, the restore queues.
         let rolled = rollback_target(
             &harness.state,

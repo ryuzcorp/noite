@@ -10,6 +10,7 @@ mod api_error;
 mod auth;
 mod authority;
 mod config;
+mod config_fingerprint;
 mod db;
 mod deployment_target;
 mod dns;

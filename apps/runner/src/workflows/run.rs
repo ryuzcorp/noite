@@ -996,7 +996,7 @@ mod tests {
             );
         }
         assert!(
-            crate::deployment_target::try_activate(&pool, &target.id, &dep_a, gen_a)
+            crate::deployment_target::try_activate(&pool, &target.id, &dep_a, gen_a, None)
                 .await
                 .expect("activate a")
                 .is_applied()

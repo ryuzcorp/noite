@@ -679,6 +679,29 @@
         },
         "type": "object"
       },
+      "D1Binding": {
+        "properties": {
+          "binding": {
+            "type": "string"
+          },
+          "databaseId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "databaseName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "binding"
+        ],
+        "type": "object"
+      },
       "D1Column": {
         "properties": {
           "defaultValue": {
@@ -1319,6 +1342,27 @@
         "required": [
           "id",
           "scope"
+        ],
+        "type": "object"
+      },
+      "DurableObjectBinding": {
+        "properties": {
+          "className": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scriptName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "className"
         ],
         "type": "object"
       },
@@ -2277,6 +2321,29 @@
         },
         "type": "object"
       },
+      "KvBinding": {
+        "properties": {
+          "binding": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previewId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "binding"
+        ],
+        "type": "object"
+      },
       "LookTokenMintView": {
         "description": "A minted one-time look token as `/v2` serves it. `token` is the raw\nbearer: it appears here once and is never stored — the database holds\nonly its SHA-256 hash.",
         "properties": {
@@ -3093,6 +3160,28 @@
         ],
         "type": "object"
       },
+      "QueueBinding": {
+        "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue": {
+            "type": "string"
+          },
+          "role": {
+            "description": "`producer | consumer`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "queue"
+        ],
+        "type": "object"
+      },
       "QueueRunBody": {
         "description": "`POST /v2/projects/{id}/ci/runs` body.",
         "properties": {
@@ -3138,6 +3227,21 @@
         },
         "required": [
           "idempotencyKey"
+        ],
+        "type": "object"
+      },
+      "R2Binding": {
+        "properties": {
+          "binding": {
+            "type": "string"
+          },
+          "bucketName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding",
+          "bucketName"
         ],
         "type": "object"
       },
@@ -4830,6 +4934,147 @@
         ],
         "type": "object"
       },
+      "TransferBindings": {
+        "description": "Structural binding identities, sorted by canonical JSON. Duplicate\ndeclarations are preserved.",
+        "properties": {
+          "crons": {
+            "description": "Exact `triggers.crons` schedules from the deployed config, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "d1": {
+            "items": {
+              "$ref": "#/components/schemas/D1Binding"
+            },
+            "type": "array"
+          },
+          "durableObjects": {
+            "items": {
+              "$ref": "#/components/schemas/DurableObjectBinding"
+            },
+            "type": "array"
+          },
+          "kv": {
+            "items": {
+              "$ref": "#/components/schemas/KvBinding"
+            },
+            "type": "array"
+          },
+          "queues": {
+            "items": {
+              "$ref": "#/components/schemas/QueueBinding"
+            },
+            "type": "array"
+          },
+          "r2": {
+            "items": {
+              "$ref": "#/components/schemas/R2Binding"
+            },
+            "type": "array"
+          },
+          "workflows": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowBinding"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "d1",
+          "kv",
+          "r2",
+          "durableObjects",
+          "queues",
+          "workflows",
+          "crons"
+        ],
+        "type": "object"
+      },
+      "TransferVerification": {
+        "description": "One independent, project-authorized read-only verification projection.",
+        "properties": {
+          "attempt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerificationAttempt",
+                "description": "The attempt named by `target.serving_deployment_id`, when found."
+              }
+            ]
+          },
+          "domainSeal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerificationDomainSeal",
+                "description": "Seal over verified claims plus the zone provenance word; absent when\nthere are no verified claims."
+              }
+            ]
+          },
+          "domains": {
+            "description": "Every domain claim for the project, from `app_domain` rows.",
+            "items": {
+              "$ref": "#/components/schemas/VerificationDomain"
+            },
+            "type": "array"
+          },
+          "issues": {
+            "description": "Every missing/mismatched association found in this snapshot, sorted.",
+            "items": {
+              "$ref": "#/components/schemas/VerificationIssue"
+            },
+            "type": "array"
+          },
+          "manifest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerificationManifest",
+                "description": "Structural identities derived from the recorded deployed config."
+              }
+            ]
+          },
+          "manifestAssociation": {
+            "description": "Whether the observed manifest is durably bound to the exact serving\nattempt: `verified`, `verified_no_config`, `mismatch`, `unproven`, or\n`no_serving_attempt`.\n\n`target_deployment.activated_config_fingerprint` is written in the\nsame generation-checked UPDATE as the serving flip. The projection\nrecomputes the fingerprint of the observed `app.deployed_config` and\ncompares it to that exact serving row. `verified_no_config` is the\npositive match of the explicit no-config value; `unproven` is a\nlegacy row with no recorded fingerprint (or no matching attempt), and\n`mismatch` is a different effective config with the same SHA.",
+            "type": "string"
+          },
+          "projectState": {
+            "description": "`project_state.state`, or `active` when no row exists.",
+            "type": "string"
+          },
+          "status": {
+            "description": "`ok | no_target | no_serving_deployment | drift`.",
+            "type": "string"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerificationTarget",
+                "description": "The production target row, when it exists."
+              }
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "issues",
+          "manifestAssociation",
+          "domains",
+          "projectState"
+        ],
+        "type": "object"
+      },
       "TreeEntry": {
         "properties": {
           "lines": {
@@ -5203,6 +5448,231 @@
         ],
         "type": "object"
       },
+      "VerificationAttempt": {
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "deployId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "generation": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "intent": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "targetId",
+          "generation",
+          "sha",
+          "intent",
+          "status",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "VerificationDomain": {
+        "properties": {
+          "claimStatus": {
+            "description": "`pending | verified`, exactly the `app_domain.status` value.",
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "observedCfStatus": {
+            "description": "The last `domain_cf.cf_status` seen for this claim, when any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "zoneProvenance": {
+            "description": "`configured-not-recorded` or `not-configured`. Never a claim of\nCloudflare zone provenance.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hostname",
+          "claimStatus",
+          "zoneProvenance"
+        ],
+        "type": "object"
+      },
+      "VerificationDomainSeal": {
+        "description": "Seal over verified claims and the configured zone identity word.",
+        "properties": {
+          "algorithm": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "verifiedDomains": {
+            "description": "Number of verified claims covered by `sha256`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "zoneDigest": {
+            "description": "Hash of the configured zone id, not the id itself. `None` when no zone\nis configured. This is an identity, not proof any claim was created in\nthat zone: the database records no zone per claim.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "zoneProvenance": {
+            "description": "`configured-not-recorded` or `not-configured`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "algorithm",
+          "sha256",
+          "zoneProvenance",
+          "verifiedDomains"
+        ],
+        "type": "object"
+      },
+      "VerificationIssue": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "VerificationManifest": {
+        "description": "Canonical structural manifest, excluding every raw/non-structural field.",
+        "properties": {
+          "algorithm": {
+            "type": "string"
+          },
+          "bindings": {
+            "$ref": "#/components/schemas/TransferBindings"
+          },
+          "canonicalVersion": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "algorithm",
+          "sha256",
+          "canonicalVersion",
+          "source",
+          "bindings"
+        ],
+        "type": "object"
+      },
+      "VerificationTarget": {
+        "properties": {
+          "appId": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "currentGeneration": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "desiredSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "pinnedReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinnedSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "servingDeploymentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "servingSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceRef": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "appId",
+          "kind",
+          "sourceRef",
+          "currentGeneration",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
       "VerifyDomainBody": {
         "description": "`POST .../domains/verify` body: which claim to prove.",
         "properties": {
@@ -5212,6 +5682,35 @@
         },
         "required": [
           "hostname"
+        ],
+        "type": "object"
+      },
+      "WorkflowBinding": {
+        "properties": {
+          "binding": {
+            "type": "string"
+          },
+          "className": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scriptName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "binding"
         ],
         "type": "object"
       },
@@ -11106,6 +11605,53 @@
             "grant": []
           }
         ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/transfer/verification": {
+      "get": {
+        "operationId": "verification_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferVerification"
+                }
+              }
+            },
+            "description": "One read-only snapshot of the production target, serving attempt, recorded structural manifest, domain claims, and project state"
+          },
+          "401": {
+            "description": "No valid runner grant"
+          },
+          "403": {
+            "description": "Grant is not project:read for this project"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "A datastore read failed"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "summary": "Read-only projection of the durable transfer state. Authorization is\nchecked before the existence lookup, so a grant that cannot see the\nproject gets 403 whether or not the row exists.",
         "tags": []
       }
     },

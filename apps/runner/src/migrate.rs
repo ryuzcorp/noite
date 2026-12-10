@@ -43,6 +43,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_302_to_303(conn).await?;
                 version = 303;
             }
+            303 => {
+                step_303_to_304_activated_config_fingerprint(conn).await?;
+                version = 304;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -297,6 +301,41 @@ pub(crate) async fn step_302_to_303(conn: &mut SqliteConnection) -> anyhow::Resu
         }
     }
     tracing::info!("migrated deploy/project_build to schema 303 (build_stage_ms)");
+    Ok(())
+}
+
+/// 303 → 304: add the exact activated-config fingerprint to
+/// `target_deployment`. The table is created by `schema.targets.sql`, which
+/// boot applies after this migration, so a table that does not exist yet is
+/// a no-op: the fresh CREATE already carries the column. Re-runnable because
+/// a crash between the ALTER commit and the stamp re-enters here.
+pub(crate) async fn step_303_to_304_activated_config_fingerprint(
+    conn: &mut SqliteConnection,
+) -> anyhow::Result<()> {
+    let table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'target_deployment'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe target_deployment for schema 304")?;
+    if table == 0 {
+        tracing::info!("schema 304: target_deployment absent; fresh schema carries the column");
+        return Ok(());
+    }
+    let column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('target_deployment') \
+         WHERE name = 'activated_config_fingerprint'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe target_deployment.activated_config_fingerprint")?;
+    if column == 0 {
+        sqlx::query("ALTER TABLE target_deployment ADD COLUMN activated_config_fingerprint TEXT")
+            .execute(&mut *conn)
+            .await
+            .context("add target_deployment.activated_config_fingerprint")?;
+    }
+    tracing::info!("migrated target_deployment to schema 304 (activated_config_fingerprint)");
     Ok(())
 }
 
@@ -561,11 +600,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrate_303_to_304_adds_target_fingerprint_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE target_deployment (id TEXT PRIMARY KEY NOT NULL); \
+             PRAGMA main.user_version = 303;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("seed 303 target table");
+        step_303_to_304_activated_config_fingerprint(&mut conn)
+            .await
+            .expect("first step");
+        step_303_to_304_activated_config_fingerprint(&mut conn)
+            .await
+            .expect("re-run after a crash before the stamp");
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('target_deployment') \
+             WHERE name = 'activated_config_fingerprint'",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("column");
+        assert_eq!(
+            columns,
+            vec!["activated_config_fingerprint".to_string()],
+            "the exact fingerprint column exists once"
+        );
+    }
+
+    #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 303, 304)
+        let err = run(&mut conn, 304, 305)
             .await
-            .expect_err("no 303->304 step");
+            .expect_err("no 304->305 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }

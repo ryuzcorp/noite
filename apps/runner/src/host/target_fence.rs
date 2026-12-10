@@ -219,7 +219,11 @@ pub async fn step(
 /// just migrated), then [`try_activate`]. True means the serving pointer now
 /// names this run's SHA and the caller may push the edge; false means a
 /// newer generation won (or the row closed) and the caller must NOT route.
-pub async fn activate_for_route(pool: &SqlitePool, fence: &TargetFence) -> sqlx::Result<bool> {
+pub async fn activate_for_route(
+    pool: &SqlitePool,
+    fence: &TargetFence,
+    activated_config_fingerprint: Option<&str>,
+) -> sqlx::Result<bool> {
     if !step(pool, fence, TargetDeployStatus::Activating).await? {
         return Ok(false);
     }
@@ -228,6 +232,7 @@ pub async fn activate_for_route(pool: &SqlitePool, fence: &TargetFence) -> sqlx:
         &fence.target_id,
         &fence.deployment_id,
         fence.generation,
+        activated_config_fingerprint,
     )
     .await?
     .is_applied())

@@ -146,6 +146,10 @@ pub struct TargetDeployment {
     /// The v1 `deploy` row this attempt drives, recorded when the run starts.
     /// `None` while queued (or on rows that predate the link).
     pub deploy_id: Option<String>,
+    /// Opaque fingerprint of the exact effective config this attempt
+    /// activated, written atomically with the serving flip. `None` is
+    /// legacy/unproven; the no-config value is a non-NULL fingerprint.
+    pub activated_config_fingerprint: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -153,8 +157,8 @@ pub struct TargetDeployment {
 const TARGET_COLS: &str = "id, app_id, kind, source_ref, desired_sha, current_generation, \
      serving_sha, serving_deployment_id, pinned_sha, pinned_reason, created_at, updated_at";
 
-const DEPLOYMENT_COLS: &str =
-    "id, target_id, generation, sha, intent, status, error, deploy_id, created_at, updated_at";
+const DEPLOYMENT_COLS: &str = "id, target_id, generation, sha, intent, status, error, deploy_id, \
+     activated_config_fingerprint, created_at, updated_at";
 
 /// Get-or-create the app's single production target
 /// (`source_ref = 'production'`). Concurrent callers converge on one row via
@@ -1254,6 +1258,10 @@ pub enum ActivationOutcome {
     RefusedState {
         current: TargetDeployStatus,
     },
+    /// The row is already serving, but the caller supplied a different
+    /// exact-config fingerprint than the one committed with the serving
+    /// flip. The committed binding is never rewritten by a replay.
+    RefusedConfigMismatch,
 }
 
 impl ActivationOutcome {
@@ -1266,15 +1274,27 @@ impl ActivationOutcome {
 /// row state are re-checked inside the transaction, and the previous serving
 /// row is superseded in the same commit, so two racing activations cannot
 /// both read "current".
+///
+/// `activated_config_fingerprint` is the fingerprint of the exact effective
+/// config this build activated, sourced from trusted deploy data. It is
+/// written in the same UPDATE that flips the row to `serving`; `None` is a
+/// legacy/unproven activation and never proves a manifest association.
 pub async fn try_activate(
     pool: &SqlitePool,
     target_id: &str,
     deployment_id: &str,
     expected_generation: i64,
+    activated_config_fingerprint: Option<&str>,
 ) -> sqlx::Result<ActivationOutcome> {
     let mut tx = ImmediateTx::begin(pool).await?;
-    let outcome =
-        try_activate_inner(tx.conn(), target_id, deployment_id, expected_generation).await;
+    let outcome = try_activate_inner(
+        tx.conn(),
+        target_id,
+        deployment_id,
+        expected_generation,
+        activated_config_fingerprint,
+    )
+    .await;
     finish(tx, outcome).await
 }
 
@@ -1290,6 +1310,7 @@ async fn try_activate_inner(
     target_id: &str,
     deployment_id: &str,
     expected_generation: i64,
+    activated_config_fingerprint: Option<&str>,
 ) -> sqlx::Result<ActivationOutcome> {
     let target: Option<DeploymentTarget> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TARGET_COLS} FROM deployment_target WHERE id = ?"
@@ -1320,6 +1341,11 @@ async fn try_activate_inner(
         && target.serving_deployment_id.as_deref() == Some(deployment_id)
     {
         // Retry after a publish crash: the pointer already names this row.
+        // A replay may only succeed with the same committed fingerprint; a
+        // different config can never overwrite the serving binding.
+        if deployment.activated_config_fingerprint.as_deref() != activated_config_fingerprint {
+            return Ok(ActivationOutcome::RefusedConfigMismatch);
+        }
         return Ok(ActivationOutcome::Applied {
             sha: deployment.sha,
         });
@@ -1340,9 +1366,10 @@ async fn try_activate_inner(
     .execute(&mut **conn)
     .await?;
     let flipped = sqlx::query(
-        "UPDATE target_deployment SET status = 'serving', updated_at = ? \
-         WHERE id = ? AND status = 'activating'",
+        "UPDATE target_deployment SET status = 'serving', activated_config_fingerprint = ?, \
+         updated_at = ? WHERE id = ? AND status = 'activating'",
     )
+    .bind(activated_config_fingerprint)
     .bind(&now)
     .bind(deployment_id)
     .execute(&mut **conn)
@@ -1679,7 +1706,7 @@ mod tests {
         assert_eq!(mid.desired_sha.as_deref(), Some("aaa"));
         assert_eq!(mid.serving_sha, None, "nothing serves before activation");
         drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
-        let outcome = try_activate(&pool, &target.id, &deployment_id, generation)
+        let outcome = try_activate(&pool, &target.id, &deployment_id, generation, None)
             .await
             .expect("activate");
         assert_eq!(
@@ -1767,7 +1794,7 @@ mod tests {
         );
         // The stale activation is refused and persists nothing: the
         // publisher's read still names no serving SHA at generation 2.
-        let outcome = try_activate(&pool, &target.id, &old_id, old_generation)
+        let outcome = try_activate(&pool, &target.id, &old_id, old_generation, None)
             .await
             .expect("stale activate");
         assert!(matches!(outcome, ActivationOutcome::RefusedStale { .. }));
@@ -1780,10 +1807,12 @@ mod tests {
         // The current generation activates, and the committed state — the
         // only thing the publisher reads — moves exactly once, to it.
         drive_to_activating(&pool, &target.id, &new_id, new_generation).await;
-        assert!(try_activate(&pool, &target.id, &new_id, new_generation)
-            .await
-            .expect("activate")
-            .is_applied());
+        assert!(
+            try_activate(&pool, &target.id, &new_id, new_generation, None)
+                .await
+                .expect("activate")
+                .is_applied()
+        );
         let after = routable_state(&pool, &target.id)
             .await
             .expect("read")
@@ -1793,6 +1822,180 @@ mod tests {
         assert_eq!(
             after.serving_deployment_id.as_deref(),
             Some(new_id.as_str())
+        );
+    }
+
+    /// The activation fingerprint is committed with the serving flip; a
+    /// replay may repeat it, a different config cannot overwrite it, and a
+    /// stale, cancelled or rollback attempt that never wins leaves the
+    /// serving binding untouched.
+    #[tokio::test]
+    async fn activation_fingerprint_is_atomic_and_never_rewritten() {
+        let pool = memory_pool().await;
+        seed_app(&pool, "fingerprint").await;
+        let target = ensure_production_target(&pool, "fingerprint")
+            .await
+            .expect("prod");
+        let AdvanceOutcome::Advanced {
+            generation,
+            deployment_id,
+        } = advance_desired(&pool, &target.id, "aaa", TargetIntent::Deploy)
+            .await
+            .expect("advance aaa")
+        else {
+            panic!("first advance must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
+        let fingerprint = crate::config_fingerprint::activated_config_fingerprint(Some(
+            r#"{"d1_databases":[{"binding":"DB","database_name":"aaa"}]}"#,
+        ));
+        assert!(try_activate(
+            &pool,
+            &target.id,
+            &deployment_id,
+            generation,
+            Some(&fingerprint)
+        )
+        .await
+        .expect("activate")
+        .is_applied());
+        let serving = get_deployment(&pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            serving.activated_config_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+
+        // A replay of the same activation is idempotent; a different exact
+        // config is refused and the committed fingerprint stays.
+        assert!(try_activate(
+            &pool,
+            &target.id,
+            &deployment_id,
+            generation,
+            Some(&fingerprint)
+        )
+        .await
+        .expect("replay")
+        .is_applied());
+        let other = crate::config_fingerprint::activated_config_fingerprint(Some(
+            r#"{"d1_databases":[{"binding":"DB","database_name":"other"}]}"#,
+        ));
+        assert_eq!(
+            try_activate(&pool, &target.id, &deployment_id, generation, Some(&other))
+                .await
+                .expect("mismatched replay"),
+            ActivationOutcome::RefusedConfigMismatch
+        );
+        let still = get_deployment(&pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            still.activated_config_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+
+        // A stale newer attempt: target moved on, this generation never
+        // flips the pointer or the fingerprint.
+        let AdvanceOutcome::Advanced {
+            deployment_id: stale_id,
+            ..
+        } = advance_desired(&pool, &target.id, "bbb", TargetIntent::Deploy)
+            .await
+            .expect("advance bbb")
+        else {
+            panic!("second advance must allocate");
+        };
+        let stale = try_activate(&pool, &target.id, &stale_id, generation, Some(&other))
+            .await
+            .expect("stale activation");
+        assert!(matches!(stale, ActivationOutcome::RefusedStale { .. }));
+
+        // A cancelled rollback attempt at the current generation is refused
+        // by state before it can touch the serving binding.
+        let AdvanceOutcome::Advanced {
+            generation: rollback_generation,
+            deployment_id: rollback_id,
+        } = advance_desired(&pool, &target.id, "rollback-sha", TargetIntent::Rollback)
+            .await
+            .expect("advance rollback")
+        else {
+            panic!("rollback advance must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &rollback_id, rollback_generation).await;
+        sqlx::query("UPDATE target_deployment SET status = 'cancelled' WHERE id = ?")
+            .bind(&rollback_id)
+            .execute(&pool)
+            .await
+            .expect("cancel rollback attempt");
+        let cancelled = try_activate(
+            &pool,
+            &target.id,
+            &rollback_id,
+            rollback_generation,
+            Some(&other),
+        )
+        .await
+        .expect("cancelled rollback activation");
+        assert!(matches!(
+            cancelled,
+            ActivationOutcome::RefusedState {
+                current: TargetDeployStatus::Cancelled
+            }
+        ));
+
+        // A rollback attempt that a newer generation superseded is stale:
+        // even an activating rollback cannot flip the serving binding.
+        let AdvanceOutcome::Advanced {
+            generation: rollback2_generation,
+            deployment_id: rollback2_id,
+        } = advance_desired(&pool, &target.id, "rollback-2", TargetIntent::Rollback)
+            .await
+            .expect("advance rollback 2")
+        else {
+            panic!("second rollback advance must allocate");
+        };
+        drive_to_activating(&pool, &target.id, &rollback2_id, rollback2_generation).await;
+        let AdvanceOutcome::Advanced { .. } =
+            advance_desired(&pool, &target.id, "newer", TargetIntent::Deploy)
+                .await
+                .expect("newer deploy")
+        else {
+            panic!("newer deploy must allocate");
+        };
+        let stale_rollback = try_activate(
+            &pool,
+            &target.id,
+            &rollback2_id,
+            rollback2_generation,
+            Some(&other),
+        )
+        .await
+        .expect("stale rollback activation");
+        assert!(matches!(
+            stale_rollback,
+            ActivationOutcome::RefusedStale { .. }
+        ));
+
+        let target_now = get_target(&pool, &target.id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(target_now.serving_sha.as_deref(), Some("aaa"));
+        assert_eq!(
+            target_now.serving_deployment_id.as_deref(),
+            Some(deployment_id.as_str())
+        );
+        let serving_still = get_deployment(&pool, &deployment_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            serving_still.activated_config_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
         );
     }
 
@@ -1926,7 +2129,7 @@ mod tests {
         };
         drive_to_activating(&pool, &target.id, &second_id, second_generation).await;
         assert!(
-            try_activate(&pool, &target.id, &second_id, second_generation)
+            try_activate(&pool, &target.id, &second_id, second_generation, None)
                 .await
                 .expect("activate bbb")
                 .is_applied()
@@ -1994,10 +2197,12 @@ mod tests {
             panic!("first advance must allocate");
         };
         drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
-        assert!(try_activate(&pool, &target.id, &deployment_id, generation)
-            .await
-            .expect("activate")
-            .is_applied());
+        assert!(
+            try_activate(&pool, &target.id, &deployment_id, generation, None)
+                .await
+                .expect("activate")
+                .is_applied()
+        );
         let pin = record_pin(&pool, &target.id, PinReason::Stop, "aaa")
             .await
             .expect("pin");
@@ -2056,10 +2261,12 @@ mod tests {
             "resume unblocks the queued attempt instead of forking a second one"
         );
         drive_to_activating(&pool, &target.id, &bbb_id, bbb_generation).await;
-        assert!(try_activate(&pool, &target.id, &bbb_id, bbb_generation)
-            .await
-            .expect("activate bbb")
-            .is_applied());
+        assert!(
+            try_activate(&pool, &target.id, &bbb_id, bbb_generation, None)
+                .await
+                .expect("activate bbb")
+                .is_applied()
+        );
     }
 
     /// A rollback advances to an older SHA while the rejected tip is still
@@ -2345,10 +2552,12 @@ mod tests {
             panic!("first advance must allocate");
         };
         drive_to_activating(&pool, &target.id, &deployment_id, generation).await;
-        assert!(try_activate(&pool, &target.id, &deployment_id, generation)
-            .await
-            .expect("activate")
-            .is_applied());
+        assert!(
+            try_activate(&pool, &target.id, &deployment_id, generation, None)
+                .await
+                .expect("activate")
+                .is_applied()
+        );
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let adv_pool = pool.clone();
         let adv_id = target.id.clone();
@@ -2422,10 +2631,12 @@ mod tests {
                 current: TargetDeployStatus::Activating
             }
         );
-        assert!(try_activate(&pool, &target.id, &deployment_id, generation)
-            .await
-            .expect("activate")
-            .is_applied());
+        assert!(
+            try_activate(&pool, &target.id, &deployment_id, generation, None)
+                .await
+                .expect("activate")
+                .is_applied()
+        );
         // A terminal row refuses every later write, including its own story.
         assert_eq!(
             transition(
@@ -2677,6 +2888,7 @@ mod tests {
             status,
             error: None,
             deploy_id: None,
+            activated_config_fingerprint: None,
             created_at: "2026-01-01T00:00:00.000Z".to_string(),
             updated_at,
         };
