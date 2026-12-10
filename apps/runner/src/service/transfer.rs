@@ -1403,12 +1403,9 @@ async fn run_inner(
         kv_inventories.push((kind, blobs));
     }
 
-    // A bundle key exists only when the mirror has a HEAD; without one the
-    // git step exports nothing and must not reserve or preflight a key.
-    let git_key = git_mirror(&state.config, app)
-        .join("HEAD")
-        .exists()
-        .then(|| destination_key(&destination.prefix, &format!("git/{}.bundle", app.slug)));
+    // Validate the bundle's destination even when the mirror has no HEAD
+    // yet: an admitted Git writer can finish before the later bundle step.
+    let git_key = destination_key(&destination.prefix, &format!("git/{}.bundle", app.slug));
 
     let project_key = destination_key(&destination.prefix, "project.json");
     let manifest_key = destination_key(&destination.prefix, "manifest.json");
@@ -1431,9 +1428,7 @@ async fn run_inner(
             ensure_destination_key(&destination_key(&destination.prefix, &object.key))?;
         }
     }
-    if let Some(key) = &git_key {
-        ensure_destination_key(key)?;
-    }
+    ensure_destination_key(&git_key)?;
 
     // D1: one manifest entry per deployed declaration, mapped by canonical
     // identity to the portable Cello cell its bytes live at. The bytes are
@@ -1520,7 +1515,7 @@ async fn run_inner(
 
     // Git: one bundle of every ref in the project's mirror.
     let (git, git_headers) =
-        export_git(state, app, &dest_store, &dest_keys, destination, spool_dir).await?;
+        export_git(state, app, &dest_store, &dest_keys, git_key, spool_dir).await?;
     if let (Some(key), Some(size), Some(sha256)) = (git.key.clone(), git.size, git.sha256.clone()) {
         objects.push(ObjectEntry {
             kind: "git".into(),
@@ -1678,7 +1673,7 @@ async fn export_git(
     app: &App,
     dest_store: &transfer::Store,
     dest_keys: &transfer::Keys,
-    destination: &DestinationView,
+    key: String,
     spool_dir: &std::path::Path,
 ) -> Result<(GitView, Vec<(String, String)>), Failure> {
     let bare = git_mirror(&state.config, app);
@@ -1739,8 +1734,6 @@ async fn export_git(
     };
     let size = transfer::file_size(&bundle).await?;
     let sha256 = transfer::sha256_file(&bundle).await?;
-    let relative = format!("git/{}.bundle", app.slug);
-    let key = destination_key(&destination.prefix, &relative);
     let mut extra = vec![
         ("x-amz-meta-noite-kind", "git-bundle"),
         ("x-amz-meta-noite-sha256", sha256.as_str()),

@@ -735,6 +735,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn potential_bundle_key_is_preflighted_without_a_local_mirror() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-bundle-key").await;
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let mut body = export_body(&endpoint, "op-bundle-key", "fence-bundle-key");
+        // The metadata keys fit, but the potential Git bundle key does not.
+        body["destination"]["prefix"] = json!("p".repeat(1024 - "/manifest.json".len()));
+
+        let (status, error) = call(&h, Some(&token), &app.id, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_key_too_long");
+        assert!(dest_objects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_running_claim_is_reclaimed_and_replays() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
