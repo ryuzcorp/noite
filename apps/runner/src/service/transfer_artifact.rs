@@ -744,7 +744,11 @@ fn validate_project_head(layout: &Layout, head: &ProjectHead) -> Result<(), Arti
         )));
     }
     if let Some(sha) = &head.last_deploy_sha {
-        if !valid_hex(sha, &[40, 64]) {
+        // `app.last_deploy_sha` stores the deploy's git ref as recorded; it
+        // may be an abbreviated object id (the runner's own fixtures use
+        // seven-character shas), so accept any bounded hex spelling rather
+        // than only a full 40/64-character id.
+        if sha.len() < 4 || sha.len() > 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(ArtifactError::Manifest(
                 "lastDeploySha is not a git object id".into(),
             ));
@@ -1205,7 +1209,7 @@ fn validate_object_envelope(entry: &ObjectEntry) -> Result<(), ArtifactError> {
                 detail: format!("header {name:?} is too large"),
             });
         }
-        if value.contains(char::is_control) {
+        if value.chars().any(|c| c.is_control() && c != '\t') {
             return Err(ArtifactError::Object {
                 key: entry.key.clone(),
                 detail: format!("header {name:?} contains a control character"),
@@ -1771,7 +1775,7 @@ mod tests {
             name: "Acme".into(),
             subdomain: "acme".into(),
             state: "held".into(),
-            last_deploy_sha: Some("a".repeat(40)),
+            last_deploy_sha: Some("abc1234".into()),
             updated_at: "2026-12-10T00:00:00.000Z".into(),
         }
     }
