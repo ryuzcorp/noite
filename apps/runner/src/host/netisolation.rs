@@ -322,6 +322,26 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
     // table that did not exist yet is created empty first so the delete
     // cannot fail.
     let mut rules = Vec::new();
+    // External ingress first, before every other allow (including the
+    // established/replies rule): the authority uid may reach the edge
+    // socket, every other local uid is rejected on that exact ip:port. A
+    // tenant never reaches the DNS/storage/own-port accepts for this
+    // socket, and an already-established tenant flow is cut too.
+    // External ingress: one local uid (the co-located authority) may dial
+    // the loopback edge; every other uid is rejected on that exact ip:port
+    // before any later loopback allowance can match. The accept must come
+    // first; a first-match chain means no other accept can widen it.
+    if let Some(ingress) = &policy.ingress {
+        let family = if ingress.host.is_ipv4() { "ip" } else { "ip6" };
+        rules.push(format!(
+            "    meta skuid {} {family} daddr {} tcp dport {} accept",
+            ingress.uid, ingress.host, ingress.port
+        ));
+        rules.push(format!(
+            "    {family} daddr {} tcp dport {} reject",
+            ingress.host, ingress.port
+        ));
+    }
     // Replies first: these rules only restrict connections a tenant *opens*.
     // A reject must never swallow a reply on a connection someone else
     // opened.
@@ -372,21 +392,6 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
                 storage.port
             ));
         }
-    }
-    // External ingress: one local uid (the co-located authority) may dial
-    // the loopback edge; every other uid is rejected on that exact ip:port
-    // before any later loopback allowance can match. The accept must come
-    // first; a first-match chain means no other accept can widen it.
-    if let Some(ingress) = &policy.ingress {
-        let family = if ingress.host.is_ipv4() { "ip" } else { "ip6" };
-        rules.push(format!(
-            "    meta skuid {} {family} daddr {} tcp dport {} accept",
-            ingress.uid, ingress.host, ingress.port
-        ));
-        rules.push(format!(
-            "    {family} daddr {} tcp dport {} reject",
-            ingress.host, ingress.port
-        ));
     }
     // A hosted fleet's own cello dials its own node on loopback (migrations
     // at deploy, the token-guarded internal API), so exactly its own ports
@@ -562,48 +567,96 @@ pub fn netns_inode() -> String {
 /// pins missing, widened and reordered rules without a live netns.
 pub fn check_ingress_rules(chain: &str, edge: &IngressEdge) -> Result<(), String> {
     let family = if edge.host.is_ipv4() { "ip" } else { "ip6" };
-    let target = format!("{family} daddr {}", edge.host);
-    let port = format!("tcp dport {}", edge.port);
-    let trusted = format!("meta skuid {}", edge.uid);
-    let mut accept_at: Option<usize> = None;
-    let mut reject_at: Option<usize> = None;
-    let mut accepts = 0usize;
+    let expected_accept = format!(
+        "meta skuid {} {family} daddr {} tcp dport {} accept",
+        edge.uid, edge.host, edge.port
+    );
+    let expected_reject = format!(
+        "{family} daddr {} tcp dport {} reject",
+        edge.host, edge.port
+    );
+    let rules: Vec<&str> = chain
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("table ")
+                && !line.starts_with("chain ")
+                && *line != "}"
+                && !line.starts_with("type filter")
+        })
+        .collect();
 
-    for (at, raw) in chain.lines().enumerate() {
-        let line = raw.trim();
-        if !(line.contains(&target) && line.contains(&port)) {
+    let first = rules.first().copied().unwrap_or("");
+    let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if first != expected_accept {
+        return Err(format!(
+            "ingress allowlist does not start with the trusted accept on {family} daddr {} tcp dport {}",
+            edge.host, edge.port
+        ));
+    }
+    let second = rules.get(1).copied().unwrap_or("");
+    let second = second.split_whitespace().collect::<Vec<_>>().join(" ");
+    if second != expected_reject {
+        return Err(format!(
+            "ingress allowlist does not follow the trusted accept with the global reject on {family} daddr {} tcp dport {}",
+            edge.host, edge.port
+        ));
+    }
+    for line in rules.iter().skip(2) {
+        if !line.ends_with(" accept") {
             continue;
         }
-        if line.ends_with(" accept") {
-            accepts += 1;
-            if !line.contains(&trusted) {
-                return Err(format!(
-                    "ingress allowlist accepts a uid other than {trusted} on {target} {port}"
-                ));
-            }
-            if accept_at.is_none() {
-                accept_at = Some(at);
-            }
-        } else if line.contains(" reject") && !line.contains("meta skuid") {
-            reject_at = Some(at);
+        // Established replies and the DNS allowance cannot match the edge
+        // socket. Every other later accept must be proven not to cover the
+        // edge port; a broad no-dport accept or a set/range containing it
+        // fails closed.
+        if line.contains("ct state") || line.contains("ct original proto-dst") {
+            continue;
+        }
+        if accept_covers_port(line, edge.port) {
+            return Err(format!(
+                "ingress allowlist has a later accept that can cover {family} daddr {} tcp dport {}: {line}",
+                edge.host, edge.port
+            ));
         }
     }
-
-    if accepts != 1 {
-        return Err(format!(
-            "ingress allowlist has {accepts} trusted accepts on {target} {port} (want exactly 1)"
-        ));
-    }
-    let accept_at = accept_at
-        .ok_or_else(|| format!("ingress allowlist has no trusted accept on {target} {port}"))?;
-    let reject_at = reject_at
-        .ok_or_else(|| format!("ingress allowlist has no global reject on {target} {port}"))?;
-    if reject_at < accept_at {
-        return Err(format!(
-            "ingress allowlist rejects {target} {port} before the trusted accept"
-        ));
-    }
     Ok(())
+}
+
+/// Whether an accept rule's `dport` expression admits `port` (or the rule is
+/// broad enough to admit every port). Used only for later accepts: the two
+/// proof rules themselves are compared token-for-token above.
+fn accept_covers_port(line: &str, port: u16) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let Some(at) = tokens.iter().position(|token| *token == "dport") else {
+        return true;
+    };
+    let spec = tokens[at + 1..tokens.len().saturating_sub(1)].join(" ");
+    let spec = spec.trim().trim_start_matches('{').trim_end_matches('}');
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((low, high)) = part.split_once('-') {
+            if let (Ok(low), Ok(high)) = (low.trim().parse::<u16>(), high.trim().parse::<u16>()) {
+                if low <= port && port <= high {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        } else if let Ok(value) = part.parse::<u16>() {
+            if value == port {
+                return true;
+            }
+        } else {
+            // A named service or unparsed set: fail closed, not proof.
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -673,23 +726,31 @@ mod tests {
             host: "127.0.0.1".parse().unwrap(),
             port: 8091,
         };
-        let good = "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n";
+        let good = "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n ct state established,related accept\n meta skuid 20000 ip daddr { 10.0.0.7 } tcp dport 9000 accept\n}\n";
         assert!(super::check_ingress_rules(good, &edge).is_ok());
-        assert!(super::check_ingress_rules(
+        for bad in [
+            // missing either proof rule
             "chain output {\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
-            &edge
-        )
-        .is_err());
-        assert!(super::check_ingress_rules(
-            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n meta skuid 10030 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
-            &edge
-        )
-        .is_err());
-        assert!(super::check_ingress_rules(
+            // range uid: contains the trusted uid as a substring, but admits tenants
+            "chain output {\n meta skuid 20000-201023 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // another uid and a port prefix
+            "chain output {\n meta skuid 200001 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 80910 accept\n ip daddr 127.0.0.1 tcp dport 80910 reject\n}\n",
+            // broad prefix before the proof rules
+            "chain output {\n ip daddr 127.0.0.0/8 tcp dport 8091 accept\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // reject before accept
             "chain output {\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n}\n",
-            &edge
-        )
-        .is_err());
+            // a later accept for the same port or a set containing it
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 ip daddr 127.0.0.1 tcp dport 8091 accept\n}\n",
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 ip daddr 127.0.0.1 tcp dport { 9000, 8091 } accept\n}\n",
+            // a broad no-dport accept after the proof rules
+            "chain output {\n meta skuid 20000 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 accept\n}\n",
+        ] {
+            assert!(
+                super::check_ingress_rules(bad, &edge).is_err(),
+                "accepted widened chain: {bad}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -753,6 +814,29 @@ mod tests {
             wait_accept(&listener, std::time::Duration::from_secs(2)).is_some(),
             "the trusted connection was not accepted"
         );
+        // A broad rule inserted before the proof must make /ready fail even
+        // though the exact trusted accept/reject are still present.
+        let port_s = port.to_string();
+        rt.block_on(super::nft_run(
+            &[
+                "insert",
+                "rule",
+                "inet",
+                "noite",
+                "output",
+                "ip",
+                "daddr",
+                "127.0.0.0/8",
+                "tcp",
+                "dport",
+                &port_s,
+                "accept",
+            ],
+            None,
+        ))
+        .expect("insert adversarial rule");
+        let (ok, detail) = rt.block_on(super::ingress_status(trusted, &bind));
+        assert!(!ok, "widened live chain must fail /ready: {detail}");
         let _ = rt.block_on(super::nft_run(&["delete", "table", "inet", "noite"], None));
     }
 
