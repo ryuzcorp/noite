@@ -140,6 +140,39 @@ jobs:
       - run: cargo test --locked
         env:
           NOITE_CADDY_BIN: /tmp/noite-caddy/caddy
+      # The D1 import gate runs a real Cello fleet: the pinned binary from
+      # the release image (the single pin in docker/Dockerfile) mints through
+      # the real RustFS provider and runs the detached verifier against the
+      # service above. The test refuses to skip under CI, the exact test name
+      # is checked, and pipefail keeps a failed cargo run red.
+      - name: real pinned-Cello D1 import gate
+        working-directory: .
+        env:
+          D1_VERIFY_CELLO_BIN: /tmp/cello-pinned/cello
+          D1_VERIFY_S3_ENDPOINT: http://localhost:9000
+          D1_VERIFY_S3_BUCKET: d1verify
+          D1_VERIFY_S3_ACCESS_KEY: noiteaccess
+          D1_VERIFY_S3_SECRET_KEY: noitesecretnoitesecretnoite12
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ARG CELLO_VERSION=//p' docker/Dockerfile | head -1)
+          digest=$(sed -n 's/^ARG CELLO_DIGEST=//p' docker/Dockerfile | head -1)
+          test -n "$version" -a -n "$digest"
+          image="ghcr.io/ryuzcorp/cello:${version}@${digest}"
+          docker pull -q "$image"
+          id=$(docker create "$image")
+          trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT
+          mkdir -p "$(dirname "$D1_VERIFY_CELLO_BIN")"
+          docker cp "$id:/usr/local/bin/cello" "$D1_VERIFY_CELLO_BIN"
+          docker rm "$id" >/dev/null
+          trap - EXIT
+          test "$("$D1_VERIFY_CELLO_BIN" --version)" = "cello ${version}"
+          cd apps/runner
+          cargo test --locked --bin noite-runner \
+            host::transfer_d1::tests::real_pinned_cello_scratch_round_trip \
+            -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee /tmp/d1-gate.log
+          grep -qF 'test host::transfer_d1::tests::real_pinned_cello_scratch_round_trip ... ok' /tmp/d1-gate.log
+          grep -q 'test result: ok. 1 passed; 0 failed' /tmp/d1-gate.log
       # The storage contract the runner depends on: Cello fences cells with
       # conditional writes and restores from listings and ranges, so the
       # pinned store is re-qualified here on every PR — a RustFS bump that

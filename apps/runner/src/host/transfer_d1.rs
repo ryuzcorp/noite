@@ -2271,6 +2271,12 @@ async fn delete_scratch_prefix(
 mod tests {
     use super::*;
 
+    use crate::config::config_for_tests;
+    use crate::host::credentials::{
+        release_transfer_scratch, transfer_scratch_credentials, Credentials, ProviderSetting,
+        StoreAccess,
+    };
+
     fn object(key: &str, bytes: &[u8]) -> VerifiedObject {
         VerifiedObject {
             kind: if key.ends_with("/own.json") {
@@ -2307,6 +2313,19 @@ mod tests {
             identity: identity.to_string(),
             cell: d1_cell_scope(identity),
         }
+    }
+
+    /// The production scoped-credential bookkeeping needs the runner's own
+    /// schema: minting records the key row before it is returned.
+    async fn mint_pool() -> sqlx::SqlitePool {
+        let pool = crate::db::connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::query(include_str!("../../schema.sql"))
+            .execute(&pool)
+            .await
+            .expect("test schema");
+        pool
     }
 
     #[test]
@@ -3140,18 +3159,45 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs a live S3 store and a pinned Cello binary"]
     async fn real_pinned_cello_scratch_round_trip() {
-        let Ok(cello_bin) = std::env::var("D1_VERIFY_CELLO_BIN") else {
-            return;
+        let cello_bin = match std::env::var("D1_VERIFY_CELLO_BIN") {
+            Ok(bin) => bin,
+            Err(_) => {
+                // CI provisions the pinned binary and store (the `rust` job),
+                // so a missing binary there is a red gate, not a skip.
+                if std::env::var("CI").is_ok() {
+                    panic!(
+                        "real pinned-Cello D1 gate needs the pinned binary and a live store: CI \
+                         provisions them through D1_VERIFY_CELLO_BIN and D1_VERIFY_S3_*; \
+                         refusing to skip the gate"
+                    );
+                }
+                eprintln!(
+                    "SKIP real pinned-Cello D1 gate: set D1_VERIFY_CELLO_BIN and D1_VERIFY_S3_*"
+                );
+                return;
+            }
         };
         let endpoint = std::env::var("D1_VERIFY_S3_ENDPOINT").expect("D1_VERIFY_S3_ENDPOINT");
-        let bucket_name = std::env::var("D1_VERIFY_S3_BUCKET").expect("D1_VERIFY_S3_BUCKET");
+        let bucket_base = std::env::var("D1_VERIFY_S3_BUCKET").expect("D1_VERIFY_S3_BUCKET");
         let access = std::env::var("D1_VERIFY_S3_ACCESS_KEY").expect("access key");
         let secret = std::env::var("D1_VERIFY_S3_SECRET_KEY").expect("secret key");
         let region = std::env::var("D1_VERIFY_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // One disposable bucket per run: the env value is only the base name,
+        // so a repeat or a parallel run can never inherit another run's
+        // objects, keys or half-deleted bucket.
+        let bucket_name = format!("{bucket_base}-{nonce}");
         let store = transfer::Store::new(&endpoint, &bucket_name, &region);
         let keys = transfer::Keys {
-            access_key_id: access,
-            secret_access_key: secret,
+            access_key_id: access.clone(),
+            secret_access_key: secret.clone(),
             session_token: None,
         };
 
@@ -3173,14 +3219,6 @@ mod tests {
             response.status()
         );
 
-        let nonce = format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
         let source_prefix = format!("it/{nonce}/source");
         let target_prefix = format!("it/{nonce}/run");
         let root = std::env::temp_dir().join(format!("d1-verify-it-{nonce}"));
@@ -3192,9 +3230,61 @@ mod tests {
             keys: keys.clone(),
             prefix: source_prefix.clone(),
         };
+
+        // The production one-operation grant, against the installed scoped
+        // provider (the real RustFS admin API, not a fake): the importer
+        // mints a child key for exactly the verifier's derived
+        // `<base>/d1-verify/<operation>/` prefix, records the row before
+        // use, and hands only that key to Cello.
+        let mut cfg = config_for_tests();
+        cfg.s3_endpoint = endpoint.clone();
+        cfg.s3_endpoint_as_configured = endpoint.clone();
+        cfg.s3_public_endpoint = endpoint.clone();
+        cfg.s3_bucket = bucket_name.clone();
+        cfg.aws_region = region.clone();
+        cfg.aws_access_key_id = access.clone();
+        cfg.aws_secret_access_key = secret.clone();
+        let store_access = StoreAccess {
+            endpoint: endpoint.clone(),
+            identity_endpoint: endpoint.clone(),
+            region: region.clone(),
+            access_key: access.clone(),
+            secret_key: secret.clone(),
+        };
+        cfg.credentials =
+            Credentials::configure(ProviderSetting::Rustfs, &store_access, &bucket_name);
+        assert_eq!(cfg.credentials.summary(), "scoped (rustfs)");
+        let pool = mint_pool().await;
+        let operation_scope = format!("transfer:seed-app:{nonce}");
+        let minted_prefix = format!("{target_prefix}/d1-verify/import-verify/");
+        let child = transfer_scratch_credentials(
+            &pool,
+            &cfg,
+            "seed-app",
+            &operation_scope,
+            &bucket_name,
+            &minted_prefix,
+        )
+        .await
+        .expect("mint the operation scratch key through the production path");
+        assert_ne!(
+            child.access_key, access,
+            "the child grant is not the runner's root key"
+        );
+        let child_keys = transfer::Keys {
+            access_key_id: child.access_key,
+            secret_access_key: child.secret_key,
+            session_token: child.session_token,
+        };
+        let row = crate::db::live_scoped_credential(&pool, &operation_scope)
+            .await
+            .expect("read the minted row")
+            .expect("the key is recorded before it is used");
+        assert_eq!(row.app_id, "seed-app");
+        assert_eq!(row.prefix, minted_prefix);
         let target_scratch = ScratchGrant {
             store: store.clone(),
-            keys: keys.clone(),
+            keys: child_keys.clone(),
             prefix: target_prefix.clone(),
         };
 
@@ -3378,7 +3468,7 @@ mod tests {
             }],
         };
         let result = verify_detached(VerifyD1Request {
-            operation_id: "verify".into(),
+            operation_id: "import-verify".into(),
             artifact: artifact.clone(),
             scratch: target_scratch.clone(),
             runtime: runtime.clone(),
@@ -3428,13 +3518,78 @@ mod tests {
             .unwrap();
         assert!(leftover.is_empty(), "scratch prefix was reaped");
         assert!(
-            !root.join("d1-verify/verify").exists(),
+            !root.join("d1-verify/import-verify").exists(),
             "work dir was reaped"
+        );
+
+        // #455 scope guarantee against the store: the child key Cello just
+        // ran with reaches only its own operation prefix. The parent of that
+        // directory and the source artifact prefix are both refused.
+        for prefix in [format!("{target_prefix}/"), format!("{source_prefix}/")] {
+            let refused = transfer::list(&store, &child_keys, &prefix)
+                .await
+                .expect_err("the child key cannot list a sibling prefix");
+            assert!(
+                matches!(refused, transfer::TransferError::Store { status: 403, .. }),
+                "list {prefix}: {refused:?}"
+            );
+        }
+        let sibling = format!("{source_prefix}/intruder.txt");
+        let spool = transfer::spool_path(&source_layout.spool, "intruder");
+        let refused = transfer::put_bytes(&store, &child_keys, &sibling, b"x", &[], &spool)
+            .await
+            .expect_err("the child key cannot write a sibling prefix");
+        assert!(
+            matches!(refused, transfer::TransferError::Store { status: 403, .. }),
+            "put {sibling}: {refused:?}"
+        );
+
+        // Success releases the operation key: the row is closed and the
+        // store itself no longer honours the credentials.
+        release_transfer_scratch(&pool, &cfg, &operation_scope)
+            .await
+            .expect("release the operation scratch key");
+        assert!(
+            crate::db::live_scoped_credential(&pool, &operation_scope)
+                .await
+                .expect("read the released row")
+                .is_none(),
+            "the recorded key is gone after release"
+        );
+        let spool = transfer::spool_path(&source_layout.spool, "revoked");
+        let refused = transfer::put_bytes(
+            &store,
+            &child_keys,
+            &format!("{minted_prefix}revoked.txt"),
+            b"x",
+            &[],
+            &spool,
+        )
+        .await
+        .expect_err("the revoked key no longer reaches its own prefix");
+        assert!(
+            matches!(refused, transfer::TransferError::Store { status: 403, .. }),
+            "{refused:?}"
         );
 
         delete_scratch_prefix(&store, &keys, &source_prefix)
             .await
             .unwrap();
+        // The bucket is per-run: deleting it proves the children, keys and
+        // objects left nothing behind (S3 refuses a non-empty bucket).
+        let (bucket, creds) = bucket_for(&store, &keys).unwrap();
+        let action = bucket.delete_bucket(&creds);
+        let url = action.sign(Duration::from_secs(60));
+        let response = crate::host::s3::http_client()
+            .delete(url)
+            .send()
+            .await
+            .expect("delete bucket");
+        assert!(
+            response.status().is_success(),
+            "delete bucket: {}",
+            response.status()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
