@@ -18,6 +18,7 @@ pub mod events;
 pub(crate) mod farol;
 pub(crate) mod farol_audit;
 pub(crate) mod farol_auth;
+pub(crate) mod farol_builds;
 pub(crate) mod farol_commits;
 mod farol_data;
 pub(crate) mod farol_grants;

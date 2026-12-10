@@ -958,6 +958,17 @@ pub async fn delete_app(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // Build-check receipts and their idempotency keys key on the project id
+    // with no FK: a deleted project must not leave them behind. Their pinned
+    // S3 inputs are removed by the slug wipe (`build-checks/<slug>/`).
+    sqlx::query("DELETE FROM main.project_build WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM main.build_idempotency WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM main.app WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)

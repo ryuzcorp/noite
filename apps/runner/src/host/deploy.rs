@@ -1841,6 +1841,431 @@ async fn run_entered(
     result
 }
 
+/// What the shared build stage produced: the exact inputs the deploy's
+/// release/activation stages need, and the deploy root a build-only check
+/// stops at. Split out of `deploy_inner_stages` verbatim so a build-only
+/// run (`host::builds`) executes the same tenant sandbox, uid, cgroup leaf,
+/// install/build/CI steps and deploy-root validation as a deploy — and so
+/// the two cannot drift apart.
+pub(crate) struct BuildStage {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub cache: std::path::PathBuf,
+    pub cgroup: Option<std::path::PathBuf>,
+    pub step_env: Vec<(String, String)>,
+    /// The logical deploy root (inside `src_dir`); the caller canonicalizes
+    /// and contains it before anything runner-owned reads it.
+    pub deploy_root: std::path::PathBuf,
+    pub generated: Option<generated_config::Plan>,
+    pub required_secrets: Vec<String>,
+    pub void_app: bool,
+}
+
+/// How a build run writes its progress. The deploy maps it onto its
+/// `Progress` row; the build-only worker onto `project_build`.
+#[async_trait::async_trait]
+pub(crate) trait BuildLog: Send {
+    async fn step(&mut self, step: &'static str, detail: &str) -> anyhow::Result<()>;
+    async fn log(&mut self, text: &str) -> anyhow::Result<()>;
+    async fn output(&mut self, out: &str) -> anyhow::Result<()>;
+}
+
+struct DeployBuildLog<'a, 'b>(&'a mut Progress<'b>);
+
+#[async_trait::async_trait]
+impl BuildLog for DeployBuildLog<'_, '_> {
+    async fn step(&mut self, step: &'static str, detail: &str) -> anyhow::Result<()> {
+        self.0.step(step, DeployStatus::Building, detail).await
+    }
+
+    async fn log(&mut self, text: &str) -> anyhow::Result<()> {
+        self.0.log(DeployStatus::Building, text).await
+    }
+
+    async fn output(&mut self, out: &str) -> anyhow::Result<()> {
+        self.0.output(out).await
+    }
+}
+
+/// Resolve, sandbox and build one worktree up to the deploy root. Runs the
+/// tenant env resolution, the tenancy/uid gate, the capped build cgroup,
+/// the persistent build cache, install/`build`/Noite CI/`cf` conversion and
+/// the build-output/config resolution — exactly the stages a deploy runs
+/// before its release command. Stops there: no release, no D1 migration,
+/// no `cello deploy`, no activation, no fleet.
+#[allow(clippy::too_many_arguments)] // the deploy's own context; a struct would only obscure it
+pub(crate) async fn run_build_stage<L: BuildLog + ?Sized>(
+    pool: &SqlitePool,
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    work: &Path,
+    src_dir: &Path,
+    log: &mut L,
+) -> anyhow::Result<BuildStage> {
+    let tenant = match target.environment() {
+        Some(env) => {
+            crate::service::env::environment_tenant_env_resolved(
+                pool,
+                cfg.master_key.as_ref(),
+                &env.id,
+            )
+            .await?
+        }
+        None => {
+            crate::service::env::tenant_env_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
+                .await?
+        }
+    };
+    let tenant_refs: Vec<(&str, &str)> = tenant
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    // Tenancy gate (SPEC, Tenancy mode): multi/hosted-tenant builds require the
+    // uid drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
+    // than running tenant scripts as itself with platform secrets in reach.
+    let enforcing = cfg.tenancy.enforces_isolation();
+    let hosted = cfg.tenancy.is_hosted();
+    if enforcing && !hosted && cfg.build_uid_base.is_none() {
+        anyhow::bail!(
+            "build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode"
+        );
+    }
+    if hosted && cfg.app_uid_base.is_none() {
+        anyhow::bail!(
+            "build sandbox unavailable (RUNNER_APP_UID_BASE=none); refusing build in hosted mode"
+        );
+    }
+    // One uid per app (multi: `db::ensure_app_build_uid`; hosted: the
+    // project's own `db::ensure_app_uid`, shared with its fleets): builds of
+    // two different apps never share an identity, so neither can read the
+    // other's worktree or cache. gid mirrors the uid (a group per app).
+    let build_uid = if hosted {
+        db::alloc::ensure_app_uid(pool, cfg.app_uid_base, cfg.app_uid_range, &app.id).await?
+    } else {
+        db::alloc::ensure_app_build_uid(pool, cfg.build_uid_base, cfg.build_uid_range, &app.id)
+            .await?
+    };
+    let sandbox_ok = match build_uid {
+        Some(u) => exec::can_drop_uid(u, u),
+        None => false,
+    };
+    if enforcing && build_uid.is_none() {
+        anyhow::bail!(
+            "build sandbox unavailable (no per-app build uid); refusing build in multi-tenant mode"
+        );
+    }
+    if enforcing && !sandbox_ok {
+        anyhow::bail!(
+            "build sandbox unavailable (no CAP_SETUID/SETGID for build uid); refusing build in multi-tenant mode"
+        );
+    }
+    let sandbox_id = build_uid.filter(|_| sandbox_ok);
+
+    // The package manager (package_manager.rs). An unpinned project's spec
+    // goes beside the tree, not in it, and is written before the handover
+    // below so the build uid can read it.
+    let package = read_package_json(src_dir).await?;
+    let manager = package
+        .as_ref()
+        .map(|p| package_manager::detect(src_dir, p));
+    let spec_path = work.join("package-manager.json");
+    let spec_env = match manager
+        .as_ref()
+        .and_then(package_manager::PackageManager::spec_file)
+    {
+        Some(spec) => {
+            tokio::fs::write(&spec_path, spec).await?;
+            Some(spec_path.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    let mut step_env = tenant_refs.clone();
+    if let Some(path) = &spec_env {
+        step_env.push(("JUP_SPEC_FILE", path.as_str()));
+    }
+
+    // Hand the worktree to the app's build uid before tenant scripts run;
+    // 0700 (the runner's umask) means no other app's uid can read into it.
+    if let Some(uid) = sandbox_id {
+        if !exec::lchown_tree(work, uid, uid) {
+            tracing::warn!(slug = %app.slug, "chown worktree to build uid failed; continuing (needs CAP_CHOWN)");
+        }
+    }
+    // T5.1: persistent per-app build cache (bun, jup's package managers, and
+    // HOME for npm/pnpm/Yarn; exec::base_env). Created root-owned (umask 077,
+    // so the fleet uid can never read it) and handed to the build uid exactly
+    // like the worktree. It outlives the per-deploy worktree wiped below.
+    let cache = exec::build_cache_dir(cfg, &app.slug);
+    tokio::fs::create_dir_all(&cache).await?;
+    // Bundled npm/pnpm (SPEC, Package managers): seed the app's JUP_HOME from
+    // the image's read-only store before the handover below, so the install
+    // step runs the bundled release with no registry request. A missing seed
+    // (dev, old image) only warns: jup then downloads the release. The copy
+    // is tens of MB of blocking file I/O, so it runs off the async workers.
+    if let Some((name, version)) = manager
+        .as_ref()
+        .and_then(package_manager::PackageManager::bundled)
+    {
+        let (seed_cache, seed_name, seed_version) =
+            (cache.clone(), name.to_string(), version.to_string());
+        let seeded = tokio::task::spawn_blocking(move || {
+            exec::seed_bundled_manager(
+                Path::new(exec::BUNDLED_SEED_DIR),
+                &seed_cache,
+                &seed_name,
+                &seed_version,
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if !seeded {
+            tracing::warn!(slug = %app.slug, name, version, "bundled manager seed missing; jup will download the release");
+        }
+    }
+    #[cfg(unix)]
+    if let Some(parent) = cache.parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Some(uid) = sandbox_id {
+        if !exec::lchown_tree(&cache, uid, uid) {
+            tracing::warn!(slug = %app.slug, "chown build cache to build uid failed; continuing (needs CAP_CHOWN)");
+        }
+    }
+    // One capped leaf per deploy key (production and each preview have
+    // their own): the install, build and release steps enter it before the
+    // build uid drops. `None` when the install has no cgroup containment, in
+    // which case the step runs uncapped, exactly as before.
+    let build_cgroup = crate::host::cgroups::build_leaf_for(
+        &fleet_label(app, target),
+        cfg.build_memory_mb,
+        cfg.build_swap_mb,
+    )
+    .with_context(|| "prepare the build cgroup")?;
+    let sb = Sandbox {
+        uid: sandbox_id,
+        gid: sandbox_id,
+        env: &step_env,
+        cache: Some(&cache),
+        cgroup: build_cgroup.as_deref(),
+    };
+
+    exec::check_work_quota(work, cfg.build_max_mb)?;
+    let step_timeout = Duration::from_secs(cfg.build_timeout_s);
+    // Noite CI (SPEC): a repo-root `noite.ci.yaml` runs the jobs in
+    // containers and replaces the built-in install/build; the workflow must
+    // leave a `dist/` for the deploy. A failure here runs no release or
+    // activate, so the live version is untouched. The engine is the shared
+    // `ryuz_workflow` crate (parsed here, integrated here); its events format
+    // into the same log lines the deploy progress records.
+    let mut ci_ran = false;
+    if cfg.ci_enabled {
+        match tokio::fs::read_to_string(src_dir.join(CI_CONFIG_NAME)).await {
+            Ok(contents) => {
+                let workflow = ryuz_workflow::parse(&contents)
+                    .with_context(|| format!("{CI_CONFIG_NAME} is invalid"))?;
+                log.step("ci", CI_CONFIG_NAME).await?;
+                let cores = crate::host::memory::cores().max(1) as u64;
+                // Effective budgets for this container: it is sized from
+                // these whether or not cgroup containment is active (without
+                // containment the cgroup globals stay unset, so the
+                // globals-based flags would silently vanish here).
+                let (ci_memory_mb, ci_cpu_cores) = ci_container_budgets(cfg.build_memory_mb, cores);
+                let mut ci_env: Vec<(String, String)> = step_env
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect();
+                // The runner's own V8 ceiling, like the built-in steps — but
+                // RAM-only: CI containers run with `--memory-swap` equal to
+                // `--memory`, so there is no swap allowance to extend into.
+                // CI config (workflow/job/step) env applies over this default
+                // downstream, so a step may still override it inside its own
+                // memory-capped container; tenant `NODE_OPTIONS` rows are
+                // dropped upstream, so this default is always the runner's.
+                if let Some(flag) = exec::node_heap_flag_for(ci_memory_mb, 0) {
+                    ci_env.push(("NODE_OPTIONS".to_string(), flag));
+                }
+                // The runner's own pnpm worker cap, like the heap ceiling
+                // above (a CI step may likewise override it; tenant
+                // `PNPM_MAX_WORKERS` rows are dropped upstream).
+                if let Some(workers) = exec::pnpm_workers_flag_for(ci_memory_mb, ci_cpu_cores) {
+                    ci_env.push(("PNPM_MAX_WORKERS".to_string(), workers));
+                }
+                let settings = ryuz_workflow::Settings {
+                    docker_bin: cfg.ci_docker_bin.clone(),
+                    default_image: cfg.ci_default_image.clone(),
+                    allowed_images: cfg.ci_allowed_images.clone(),
+                    network: cfg.ci_network.clone(),
+                    memory_mb: ci_memory_mb,
+                    cpus: ci_cpu_cores as f64,
+                    uid: sandbox_id.unwrap_or(0),
+                    gid: sandbox_id.unwrap_or(0),
+                    cache_volume: Some(ci_cache_volume(cfg, &app.id)),
+                    env: ci_env,
+                    container_prefix: "noite-ci".to_string(),
+                    artifact_dir: Some("dist".to_string()),
+                    platform: None,
+                    pull: ryuz_workflow::PullPolicy::Missing,
+                    max_parallel: 1,
+                    run_timeout: None,
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let running =
+                    ryuz_workflow::run_with_events(&settings, src_dir, &workflow, move |event| {
+                        if let Some(line) = ryuz_workflow::format_event(&event) {
+                            let _ = tx.send(line);
+                        }
+                    });
+                tokio::pin!(running);
+                let outcome = loop {
+                    tokio::select! {
+                        Some(line) = rx.recv() => {
+                            log
+                                .log(&format!("{line}\n"))
+                                .await?;
+                        }
+                        result = &mut running => break result?,
+                    }
+                };
+                while let Ok(line) = rx.try_recv() {
+                    log.log(&format!("{line}\n")).await?;
+                }
+                if !outcome.success() {
+                    let failed = outcome
+                        .jobs
+                        .iter()
+                        .filter(|job| !job.success())
+                        .map(|job| job.name.as_str())
+                        .collect::<Vec<_>>();
+                    anyhow::bail!("{CI_CONFIG_NAME} failed: {}", failed.join(", "));
+                }
+                if outcome.artifact_path.is_none() {
+                    anyhow::bail!("{CI_CONFIG_NAME} finished but produced no dist/ to deploy");
+                }
+                exec::check_work_quota(work, cfg.build_max_mb)?;
+                ci_ran = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("read noite.ci.yaml"),
+        }
+    }
+    // CI's `dist/` is the build output: let the build-output selection rank it
+    // above a root Wrangler config, exactly as a built-in build does.
+    let mut built = ci_ran;
+    if !ci_ran {
+        let wrangler_build = wrangler_build(src_dir).await?;
+        if let Some(pm) = &manager {
+            let (program, args) = pm.install();
+            log.step("install", &format!("{} install ({})", pm.name, pm.reason))
+                .await?;
+            let out = exec::run_sandboxed(program, &args, src_dir, &sb, step_timeout).await?;
+            log.output(&out).await?;
+            exec::check_work_quota(work, cfg.build_max_mb)?;
+        }
+        // Wrangler's own custom build (`build.command`, run from `build.cwd`)
+        // wins over the package `build` script, as it does for `wrangler deploy`.
+        if let Some(build) = &wrangler_build {
+            log.step("build", &build.command).await?;
+            let cwd = src_dir.join(&build.cwd);
+            let out =
+                exec::run_sandboxed("sh", &["-c", &build.command], &cwd, &sb, step_timeout).await?;
+            log.output(&out).await?;
+            built = true;
+        } else if let Some(pm) = manager
+            .as_ref()
+            .filter(|_| package.as_ref().is_some_and(has_build_script))
+        {
+            let (program, args) = pm.run("build");
+            log.step("build", &format!("{} run build", pm.name)).await?;
+            let out = exec::run_sandboxed(program, &args, src_dir, &sb, step_timeout).await?;
+            log.output(&out).await?;
+            built = true;
+        }
+        if built {
+            exec::check_work_quota(work, cfg.build_max_mb)?;
+        }
+    }
+
+    // `cf` CLI apps declare the Worker in cloudflare.config.ts; generate the
+    // wrangler.json Cello deploys, unless the tree or the build has one.
+    if tokio::fs::try_exists(src_dir.join(CF_CONFIG)).await?
+        && !has_wrangler_config(src_dir).await?
+    {
+        log.step("convert", &format!("{CF_CONFIG} → wrangler.json"))
+            .await?;
+        exec::run_sandboxed(
+            "node",
+            &["--input-type=module", "-e", CF_CONFIG_CONVERTER, CF_CONFIG],
+            src_dir,
+            &sb,
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", convert_failure_detail(&e.to_string())))?;
+    }
+
+    // What the build produced outranks the source config (build_output.rs).
+    let built_root = if built {
+        build_output::built_deploy_root(src_dir)?
+    } else {
+        None
+    };
+    // No config anywhere: generate one from what the build left
+    // (generated_config.rs). Decided now, so a tree with nothing to deploy
+    // fails before its release command; written only once the tree is the
+    // runner's again, below.
+    let mut generated = None;
+    // Void's required secrets, captured before the build-output rewrite
+    // dropped the key Cello refuses: checked against settings below.
+    let required_secrets = built_root
+        .as_ref()
+        .map(|built| built.required_secrets.clone())
+        .unwrap_or_default();
+    // The Void gate for the runner-owned injections below: only a root from
+    // Void's own build output gets identity vars, provisioned secrets and
+    // the `ISR_CACHE` namespace.
+    let void_app = void_deploy::is_void_build(built_root.as_ref());
+    let deploy_root = match built_root {
+        Some(built) => {
+            log.log(&format!("config: {}\n", built.note)).await?;
+            built.dir
+        }
+        None => match find_deploy_root(src_dir).await? {
+            Some(root) => root,
+            None => {
+                log.step("generate", "no Wrangler config: generating one")
+                    .await?;
+                let plan = generated_config::plan(src_dir, package.as_ref())?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "nothing to deploy: no Wrangler config, no index.html in dist/, build/ or \
+                         out/, and no package.json main exporting a fetch handler"
+                    )
+                })?;
+                log.log(&format!("config: {}\n", plan.note())).await?;
+                generated = Some(plan);
+                src_dir.to_path_buf()
+            }
+        },
+    };
+
+    Ok(BuildStage {
+        uid: sandbox_id,
+        gid: sandbox_id,
+        cache,
+        cgroup: build_cgroup,
+        step_env: step_env
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        deploy_root,
+        generated,
+        required_secrets,
+        void_app,
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // the deploy_app deps plus the trigger; same rationale as deploy_app
 async fn deploy_inner_stages(
     pool: &SqlitePool,
@@ -1997,386 +2422,39 @@ async fn deploy_inner_stages(
     // Sealed values unseal here (stack spec §4.8): the resolved path fails
     // the deploy on any unseal or list failure, never ships a missing or
     // empty secret.
-    let tenant = match target.environment() {
-        Some(env) => {
-            crate::service::env::environment_tenant_env_resolved(
-                pool,
-                cfg.master_key.as_ref(),
-                &env.id,
-            )
-            .await?
-        }
-        None => {
-            crate::service::env::tenant_env_resolved_parts(pool, cfg.master_key.as_ref(), &app.id)
-                .await?
-        }
-    };
-    let tenant_refs: Vec<(&str, &str)> = tenant
+    let staged = run_build_stage(
+        pool,
+        cfg,
+        app,
+        target,
+        work.as_path(),
+        src_dir.as_path(),
+        &mut DeployBuildLog(progress),
+    )
+    .await?;
+    let BuildStage {
+        uid: build_uid,
+        gid: build_gid,
+        cache,
+        cgroup,
+        step_env,
+        deploy_root,
+        generated,
+        required_secrets,
+        void_app,
+    } = staged;
+    // The sandbox view the release stage below borrows: the owned step env
+    // outlives this block exactly as the original `tenant_refs` did.
+    let step_env_refs: Vec<(&str, &str)> = step_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-
-    // Tenancy gate (SPEC, Tenancy mode): multi/hosted-tenant builds require the
-    // uid drop. Without CAP_SETUID/CAP_SETGID the runner refuses builds rather
-    // than running tenant scripts as itself with platform secrets in reach.
-    let enforcing = cfg.tenancy.enforces_isolation();
-    let hosted = cfg.tenancy.is_hosted();
-    if enforcing && !hosted && cfg.build_uid_base.is_none() {
-        anyhow::bail!(
-            "build sandbox unavailable (RUNNER_BUILD_UID_BASE=none); refusing build in multi-tenant mode"
-        );
-    }
-    if hosted && cfg.app_uid_base.is_none() {
-        anyhow::bail!(
-            "build sandbox unavailable (RUNNER_APP_UID_BASE=none); refusing build in hosted mode"
-        );
-    }
-    // One uid per app (multi: `db::ensure_app_build_uid`; hosted: the
-    // project's own `db::ensure_app_uid`, shared with its fleets): builds of
-    // two different apps never share an identity, so neither can read the
-    // other's worktree or cache. gid mirrors the uid (a group per app).
-    let build_uid = if hosted {
-        db::alloc::ensure_app_uid(pool, cfg.app_uid_base, cfg.app_uid_range, &app.id).await?
-    } else {
-        db::alloc::ensure_app_build_uid(pool, cfg.build_uid_base, cfg.build_uid_range, &app.id)
-            .await?
-    };
-    let sandbox_ok = match build_uid {
-        Some(u) => exec::can_drop_uid(u, u),
-        None => false,
-    };
-    if enforcing && build_uid.is_none() {
-        anyhow::bail!(
-            "build sandbox unavailable (no per-app build uid); refusing build in multi-tenant mode"
-        );
-    }
-    if enforcing && !sandbox_ok {
-        anyhow::bail!(
-            "build sandbox unavailable (no CAP_SETUID/SETGID for build uid); refusing build in multi-tenant mode"
-        );
-    }
-    let sandbox_id = build_uid.filter(|_| sandbox_ok);
-
-    // The package manager (package_manager.rs). An unpinned project's spec
-    // goes beside the tree, not in it, and is written before the handover
-    // below so the build uid can read it.
-    let package = read_package_json(&src_dir).await?;
-    let manager = package
-        .as_ref()
-        .map(|p| package_manager::detect(&src_dir, p));
-    let spec_path = work.join("package-manager.json");
-    let spec_env = match manager
-        .as_ref()
-        .and_then(package_manager::PackageManager::spec_file)
-    {
-        Some(spec) => {
-            tokio::fs::write(&spec_path, spec).await?;
-            Some(spec_path.to_string_lossy().into_owned())
-        }
-        None => None,
-    };
-    let mut step_env = tenant_refs.clone();
-    if let Some(path) = &spec_env {
-        step_env.push(("JUP_SPEC_FILE", path.as_str()));
-    }
-
-    // Hand the worktree to the app's build uid before tenant scripts run;
-    // 0700 (the runner's umask) means no other app's uid can read into it.
-    if let Some(uid) = sandbox_id {
-        if !exec::lchown_tree(&work, uid, uid) {
-            tracing::warn!(slug = %app.slug, "chown worktree to build uid failed; continuing (needs CAP_CHOWN)");
-        }
-    }
-    // T5.1: persistent per-app build cache (bun, jup's package managers, and
-    // HOME for npm/pnpm/Yarn; exec::base_env). Created root-owned (umask 077,
-    // so the fleet uid can never read it) and handed to the build uid exactly
-    // like the worktree. It outlives the per-deploy worktree wiped below.
-    let cache = exec::build_cache_dir(cfg, &app.slug);
-    tokio::fs::create_dir_all(&cache).await?;
-    // Bundled npm/pnpm (SPEC, Package managers): seed the app's JUP_HOME from
-    // the image's read-only store before the handover below, so the install
-    // step runs the bundled release with no registry request. A missing seed
-    // (dev, old image) only warns: jup then downloads the release. The copy
-    // is tens of MB of blocking file I/O, so it runs off the async workers.
-    if let Some((name, version)) = manager
-        .as_ref()
-        .and_then(package_manager::PackageManager::bundled)
-    {
-        let (seed_cache, seed_name, seed_version) =
-            (cache.clone(), name.to_string(), version.to_string());
-        let seeded = tokio::task::spawn_blocking(move || {
-            exec::seed_bundled_manager(
-                Path::new(exec::BUNDLED_SEED_DIR),
-                &seed_cache,
-                &seed_name,
-                &seed_version,
-            )
-        })
-        .await
-        .unwrap_or(false);
-        if !seeded {
-            tracing::warn!(slug = %app.slug, name, version, "bundled manager seed missing; jup will download the release");
-        }
-    }
-    #[cfg(unix)]
-    if let Some(parent) = cache.parent() {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
-    }
-    if let Some(uid) = sandbox_id {
-        if !exec::lchown_tree(&cache, uid, uid) {
-            tracing::warn!(slug = %app.slug, "chown build cache to build uid failed; continuing (needs CAP_CHOWN)");
-        }
-    }
-    // One capped leaf per deploy key (production and each preview have
-    // their own): the install, build and release steps enter it before the
-    // build uid drops. `None` when the install has no cgroup containment, in
-    // which case the step runs uncapped, exactly as before.
-    let build_cgroup = crate::host::cgroups::build_leaf_for(
-        &fleet_label(app, target),
-        cfg.build_memory_mb,
-        cfg.build_swap_mb,
-    )
-    .with_context(|| "prepare the build cgroup")?;
     let sb = Sandbox {
-        uid: sandbox_id,
-        gid: sandbox_id,
-        env: &step_env,
+        uid: build_uid,
+        gid: build_gid,
+        env: &step_env_refs,
         cache: Some(&cache),
-        cgroup: build_cgroup.as_deref(),
-    };
-
-    exec::check_work_quota(&work, cfg.build_max_mb)?;
-    let step_timeout = Duration::from_secs(cfg.build_timeout_s);
-    // Noite CI (SPEC): a repo-root `noite.ci.yaml` runs the jobs in
-    // containers and replaces the built-in install/build; the workflow must
-    // leave a `dist/` for the deploy. A failure here runs no release or
-    // activate, so the live version is untouched. The engine is the shared
-    // `ryuz_workflow` crate (parsed here, integrated here); its events format
-    // into the same log lines the deploy progress records.
-    let mut ci_ran = false;
-    if cfg.ci_enabled {
-        match tokio::fs::read_to_string(src_dir.join(CI_CONFIG_NAME)).await {
-            Ok(contents) => {
-                let workflow = ryuz_workflow::parse(&contents)
-                    .with_context(|| format!("{CI_CONFIG_NAME} is invalid"))?;
-                progress
-                    .step("ci", DeployStatus::Building, CI_CONFIG_NAME)
-                    .await?;
-                let cores = crate::host::memory::cores().max(1) as u64;
-                // Effective budgets for this container: it is sized from
-                // these whether or not cgroup containment is active (without
-                // containment the cgroup globals stay unset, so the
-                // globals-based flags would silently vanish here).
-                let (ci_memory_mb, ci_cpu_cores) = ci_container_budgets(cfg.build_memory_mb, cores);
-                let mut ci_env: Vec<(String, String)> = step_env
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                    .collect();
-                // The runner's own V8 ceiling, like the built-in steps — but
-                // RAM-only: CI containers run with `--memory-swap` equal to
-                // `--memory`, so there is no swap allowance to extend into.
-                // CI config (workflow/job/step) env applies over this default
-                // downstream, so a step may still override it inside its own
-                // memory-capped container; tenant `NODE_OPTIONS` rows are
-                // dropped upstream, so this default is always the runner's.
-                if let Some(flag) = exec::node_heap_flag_for(ci_memory_mb, 0) {
-                    ci_env.push(("NODE_OPTIONS".to_string(), flag));
-                }
-                // The runner's own pnpm worker cap, like the heap ceiling
-                // above (a CI step may likewise override it; tenant
-                // `PNPM_MAX_WORKERS` rows are dropped upstream).
-                if let Some(workers) = exec::pnpm_workers_flag_for(ci_memory_mb, ci_cpu_cores) {
-                    ci_env.push(("PNPM_MAX_WORKERS".to_string(), workers));
-                }
-                let settings = ryuz_workflow::Settings {
-                    docker_bin: cfg.ci_docker_bin.clone(),
-                    default_image: cfg.ci_default_image.clone(),
-                    allowed_images: cfg.ci_allowed_images.clone(),
-                    network: cfg.ci_network.clone(),
-                    memory_mb: ci_memory_mb,
-                    cpus: ci_cpu_cores as f64,
-                    uid: sandbox_id.unwrap_or(0),
-                    gid: sandbox_id.unwrap_or(0),
-                    cache_volume: Some(ci_cache_volume(cfg, &app.id)),
-                    env: ci_env,
-                    container_prefix: "noite-ci".to_string(),
-                    artifact_dir: Some("dist".to_string()),
-                    platform: None,
-                    pull: ryuz_workflow::PullPolicy::Missing,
-                    max_parallel: 1,
-                    run_timeout: None,
-                };
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let running =
-                    ryuz_workflow::run_with_events(&settings, &src_dir, &workflow, move |event| {
-                        if let Some(line) = ryuz_workflow::format_event(&event) {
-                            let _ = tx.send(line);
-                        }
-                    });
-                tokio::pin!(running);
-                let outcome = loop {
-                    tokio::select! {
-                        Some(line) = rx.recv() => {
-                            progress
-                                .log(DeployStatus::Building, &format!("{line}\n"))
-                                .await?;
-                        }
-                        result = &mut running => break result?,
-                    }
-                };
-                while let Ok(line) = rx.try_recv() {
-                    progress
-                        .log(DeployStatus::Building, &format!("{line}\n"))
-                        .await?;
-                }
-                if !outcome.success() {
-                    let failed = outcome
-                        .jobs
-                        .iter()
-                        .filter(|job| !job.success())
-                        .map(|job| job.name.as_str())
-                        .collect::<Vec<_>>();
-                    anyhow::bail!("{CI_CONFIG_NAME} failed: {}", failed.join(", "));
-                }
-                if outcome.artifact_path.is_none() {
-                    anyhow::bail!("{CI_CONFIG_NAME} finished but produced no dist/ to deploy");
-                }
-                exec::check_work_quota(&work, cfg.build_max_mb)?;
-                ci_ran = true;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("read noite.ci.yaml"),
-        }
-    }
-    // CI's `dist/` is the build output: let the build-output selection rank it
-    // above a root Wrangler config, exactly as a built-in build does.
-    let mut built = ci_ran;
-    if !ci_ran {
-        let wrangler_build = wrangler_build(&src_dir).await?;
-        if let Some(pm) = &manager {
-            let (program, args) = pm.install();
-            progress
-                .step(
-                    "install",
-                    DeployStatus::Building,
-                    &format!("{} install ({})", pm.name, pm.reason),
-                )
-                .await?;
-            let out = exec::run_sandboxed(program, &args, &src_dir, &sb, step_timeout).await?;
-            progress.output(&out).await?;
-            exec::check_work_quota(&work, cfg.build_max_mb)?;
-        }
-        // Wrangler's own custom build (`build.command`, run from `build.cwd`)
-        // wins over the package `build` script, as it does for `wrangler deploy`.
-        if let Some(build) = &wrangler_build {
-            progress
-                .step("build", DeployStatus::Building, &build.command)
-                .await?;
-            let cwd = src_dir.join(&build.cwd);
-            let out =
-                exec::run_sandboxed("sh", &["-c", &build.command], &cwd, &sb, step_timeout).await?;
-            progress.output(&out).await?;
-            built = true;
-        } else if let Some(pm) = manager
-            .as_ref()
-            .filter(|_| package.as_ref().is_some_and(has_build_script))
-        {
-            let (program, args) = pm.run("build");
-            progress
-                .step(
-                    "build",
-                    DeployStatus::Building,
-                    &format!("{} run build", pm.name),
-                )
-                .await?;
-            let out = exec::run_sandboxed(program, &args, &src_dir, &sb, step_timeout).await?;
-            progress.output(&out).await?;
-            built = true;
-        }
-        if built {
-            exec::check_work_quota(&work, cfg.build_max_mb)?;
-        }
-    }
-
-    // `cf` CLI apps declare the Worker in cloudflare.config.ts; generate the
-    // wrangler.json Cello deploys, unless the tree or the build has one.
-    if tokio::fs::try_exists(src_dir.join(CF_CONFIG)).await?
-        && !has_wrangler_config(&src_dir).await?
-    {
-        progress
-            .step(
-                "convert",
-                DeployStatus::Building,
-                &format!("{CF_CONFIG} → wrangler.json"),
-            )
-            .await?;
-        exec::run_sandboxed(
-            "node",
-            &["--input-type=module", "-e", CF_CONFIG_CONVERTER, CF_CONFIG],
-            &src_dir,
-            &sb,
-            Duration::from_secs(60),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", convert_failure_detail(&e.to_string())))?;
-    }
-
-    // What the build produced outranks the source config (build_output.rs).
-    let built_root = if built {
-        build_output::built_deploy_root(&src_dir)?
-    } else {
-        None
-    };
-    // No config anywhere: generate one from what the build left
-    // (generated_config.rs). Decided now, so a tree with nothing to deploy
-    // fails before its release command; written only once the tree is the
-    // runner's again, below.
-    let mut generated = None;
-    // Void's required secrets, captured before the build-output rewrite
-    // dropped the key Cello refuses: checked against settings below.
-    let required_secrets = built_root
-        .as_ref()
-        .map(|built| built.required_secrets.clone())
-        .unwrap_or_default();
-    // The Void gate for the runner-owned injections below: only a root from
-    // Void's own build output gets identity vars, provisioned secrets and
-    // the `ISR_CACHE` namespace.
-    let void_app = void_deploy::is_void_build(built_root.as_ref());
-    let deploy_root = match built_root {
-        Some(built) => {
-            progress
-                .log(DeployStatus::Building, &format!("config: {}\n", built.note))
-                .await?;
-            built.dir
-        }
-        None => match find_deploy_root(&src_dir).await? {
-            Some(root) => root,
-            None => {
-                progress
-                    .step(
-                        "generate",
-                        DeployStatus::Building,
-                        "no Wrangler config: generating one",
-                    )
-                    .await?;
-                let plan =
-                    generated_config::plan(&src_dir, package.as_ref())?.ok_or_else(|| {
-                        anyhow::anyhow!(
-                        "nothing to deploy: no Wrangler config, no index.html in dist/, build/ or \
-                         out/, and no package.json main exporting a fetch handler"
-                    )
-                    })?;
-                progress
-                    .log(
-                        DeployStatus::Building,
-                        &format!("config: {}\n", plan.note()),
-                    )
-                    .await?;
-                generated = Some(plan);
-                src_dir.clone()
-            }
-        },
+        cgroup: cgroup.as_deref(),
     };
 
     if db::get_app(pool, &app.id).await?.is_none() {
@@ -2435,7 +2513,7 @@ async fn deploy_inner_stages(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            cmd_env.extend(step_env.iter().copied());
+            cmd_env.extend(step_env_refs.iter().copied());
             let sb_release = Sandbox {
                 uid: sb.uid,
                 gid: sb.gid,
@@ -6344,7 +6422,7 @@ async fn release_cmd(src_dir: &Path) -> Option<String> {
 
 /// `root` resolved, proven to lie inside `src` (canonical), with no Wrangler
 /// config in it that is a symlink.
-fn contained_deploy_root(src: &Path, root: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn contained_deploy_root(src: &Path, root: &Path) -> anyhow::Result<PathBuf> {
     let resolved = root.canonicalize()?;
     if !resolved.starts_with(src) {
         anyhow::bail!(
@@ -6645,10 +6723,10 @@ async fn effective_config(deploy_root: &Path) -> Option<String> {
     None
 }
 
-async fn find_deploy_root(dir: &PathBuf) -> anyhow::Result<Option<PathBuf>> {
+async fn find_deploy_root(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     for name in ["wrangler.jsonc", "wrangler.json", "wrangler.toml"] {
         if tokio::fs::try_exists(dir.join(name)).await? {
-            return Ok(Some(dir.clone()));
+            return Ok(Some(dir.to_path_buf()));
         }
     }
     if tokio::fs::try_exists(dir.join("dist/wrangler.json")).await? {

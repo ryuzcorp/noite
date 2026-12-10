@@ -1,6 +1,7 @@
 pub mod accesslog;
 pub mod auto_deploy;
 pub mod build_output;
+pub mod builds;
 pub mod caddy;
 pub mod cancel;
 pub mod cf_hostnames;

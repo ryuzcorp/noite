@@ -284,6 +284,7 @@ fn call_error(error: ApiError) -> Value {
         ApiError::NotFound(_) => "Resource not found",
         ApiError::Conflict(_) => "Operation conflicts with current state",
         ApiError::ConflictCode { .. } => "Operation conflicts with current state",
+        ApiError::GoneCode { .. } => "Resource receipt expired",
         ApiError::Busy { .. } => "Runner is busy; retry shortly",
         ApiError::RateLimited { .. } => "Too many requests; slow down and retry",
         ApiError::Internal(_) => "Runner could not read the resource",

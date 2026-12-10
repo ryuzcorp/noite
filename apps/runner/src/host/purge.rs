@@ -627,10 +627,17 @@ pub async fn purge_slug(
     let mut s3_git_ms = 0;
     let mut s3_fleets_ms = 0;
     let mut s3_envs_ms = 0;
+    let mut s3_builds_ms = 0;
     for (index, prefix) in [
         format!("s3://{}/git/{slug}/", cfg.s3_bucket),
         format!("s3://{}/fleets/{slug}/", cfg.s3_bucket),
         format!("s3://{}/{}", cfg.s3_bucket, cfg.envs_prefix(slug)),
+        // Pinned inputs of non-serving build checks (per-build bundles).
+        format!(
+            "s3://{}/{}/{slug}/",
+            cfg.s3_bucket,
+            crate::host::builds::INPUT_PREFIX
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -643,7 +650,8 @@ pub async fn purge_slug(
         match index {
             0 => s3_git_ms = ms_done,
             1 => s3_fleets_ms = ms_done,
-            _ => s3_envs_ms = ms_done,
+            2 => s3_envs_ms = ms_done,
+            _ => s3_builds_ms = ms_done,
         }
         step = std::time::Instant::now();
     }
@@ -661,6 +669,7 @@ pub async fn purge_slug(
         s3_git_ms,
         s3_fleets_ms,
         s3_envs_ms,
+        s3_builds_ms,
         "purged local + S3 app data"
     );
     Ok(Purged::Done)

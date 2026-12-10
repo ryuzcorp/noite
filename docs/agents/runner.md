@@ -14,6 +14,10 @@ Read before changing Rust code or the runner↔UI boundary.
 
 The runner returns **raw JSON objects, never a `{ body }` envelope**. `GET /v1/apps/{id}` → `{"id":…,"slug":…}`; `git-remote`, `{tree,blob,diff}`, `metrics|spans` all follow the same direct shape. Do not unwrap `.body` — that yields `undefined`, and the calling action throws an unmapped error the client shows as the generic "Internal error" (a classic silent regression when refactoring for lint). `runnerFetch<T>` casts the parsed JSON straight to `T`.
 
+## Non-serving build checks
+
+`POST /v2/projects/{id}/builds` (`host::builds`, `api::farol_builds`) builds a named draft without deploying it. Two invariants: the accepted source is **pinned at admission** into `build-checks/<slug>/<build-id>.bundle` under the app's WAL lock (the worker never re-resolves the ref; a missing pin is a typed `stale`), and the worker runs only `deploy::run_build_stage` — never the release command, D1 migration, publish gate, `cello deploy` or activation. Every check holds a shared heavy-job permit (the same pool deploys/CI/Replay use) before it claims, so checks cannot exceed the real concurrency bound. Terminal receipts are bounded (64 KiB log, 24 h read horizon, `410 build_receipt_expired` on GETs and replays) and meter as `build_ms`. A missing/undownloadable pin is `stale`, never `failed`; rename marks queued checks stale and rewrites every remaining `input_key` to the moved prefix (running checks retry the committed key and finish). Keep normal deploys and previews identical: the shared stage is called from both paths, so a change to build semantics belongs in `run_build_stage`, never a fork in `builds`.
+
 ## Schema
 
 Its SQLite shape lives in two idempotent files — `apps/runner/schema.sql` (main DB) and `apps/runner/schema.metrics.sql` (the `ATTACH`ed metrics DB). `schema_version.rs` refuses pre-Farol databases; Noite 0.3.0 requires a fresh install. Do not reintroduce `apps/runner/migrations/` or `sqlx::migrate!`.
