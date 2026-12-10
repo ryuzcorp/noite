@@ -203,6 +203,7 @@ jobs:
           project_create_idempotency
           project_create_pending
           project_edge
+          project_fence
           project_label
           project_retention
           project_state

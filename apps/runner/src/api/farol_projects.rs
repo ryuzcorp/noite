@@ -1827,6 +1827,7 @@ pub async fn trigger_deployment(
     let project = project.trim();
     require_project_deploy(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let sha = body.sha.trim().to_lowercase();
     if !valid_trigger_sha(&sha) {
         return Err(ApiError::bad("sha must be a 40-char hex commit SHA"));
@@ -1974,6 +1975,7 @@ pub async fn rollback_target(
     let project = project.trim();
     require_project_deploy(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let sha = body.sha.trim().to_lowercase();
     if !valid_trigger_sha(&sha) {
         return Err(ApiError::bad("sha must be a 40-char hex commit SHA"));

@@ -813,6 +813,7 @@ pub async fn create_commit(
     }
     require_project_deploy(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
 
     // Target: `mode: "draft"` writes `refs/drafts/<draft>`; otherwise `ref`
     // (default `main`).
@@ -1072,6 +1073,7 @@ pub async fn promote_draft(
     let project = project.trim();
     require_project_deploy(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let draft = body.draft.trim();
     if !forge::valid_draft_id(draft) {
         return Err(ApiError::bad(format!("invalid draft id {draft:?}")));
@@ -1284,6 +1286,7 @@ pub async fn delete_draft(
     let project = project.trim();
     require_project_deploy(access, project)?;
     let app = project_lookup(&state.pool, project).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let draft = draft.trim();
     if !forge::valid_draft_id(draft) {
         return Err(ApiError::bad(format!("invalid draft id {draft:?}")));

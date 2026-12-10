@@ -137,7 +137,12 @@ pub struct SourceCommitBody {
 /// git/exec failure stays 500.
 pub(super) fn commit_error(e: anyhow::Error) -> ApiError {
     let msg = format!("{e:#}");
-    if msg.contains("tip moved") {
+    if msg.contains("quiesced for migration") {
+        ApiError::conflict_code(
+            crate::service::fence::CODE_QUIESCED,
+            "project is quiesced for migration; resume it before writing",
+        )
+    } else if msg.contains("tip moved") {
         ApiError::conflict(msg)
     } else if msg.contains("not found") {
         ApiError::not_found(msg)
@@ -164,6 +169,7 @@ pub async fn commit(
     body: &SourceCommitBody,
 ) -> Result<String, ApiError> {
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     // Native branch rules are deleted (SPEC-V2 §2: GitHub owns review
     // policy). A browser edit to `main` outside that flow needs an admin:
     // default-deny; anything else goes to a new branch (the UI offers that).

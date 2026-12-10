@@ -324,6 +324,7 @@ pub async fn sleep_app(
             child,
             supervisor::StopGrace::NORMAL,
             epoch,
+            false,
         )
         .await;
     }
@@ -623,6 +624,13 @@ pub async fn wake_app(
     let Some(app) = db::get_app(pool, app_id).await? else {
         anyhow::bail!("app not found");
     };
+    // A migration fence stops every writer, including a request that would
+    // wake the fleet: the edge already serves the hold page, and the mapper
+    // must never spawn a process behind the fence even if a request slips
+    // through.
+    if crate::db::fence::active(pool, app_id).await?.is_some() {
+        anyhow::bail!("project is quiescing");
+    }
     if app.is_stopped() {
         anyhow::bail!("app is stopped");
     }
@@ -785,7 +793,15 @@ pub async fn sleep_environment(
     edge_table::push_routes(pool, cfg).await?;
     let fleet = supervisor::env_fleet_key(&env.app_slug, &env.label);
     if let Some((child, epoch)) = supervisor::park(procs, &fleet).await {
-        supervisor::stop_child(procs, &fleet, child, supervisor::StopGrace::NORMAL, epoch).await;
+        supervisor::stop_child(
+            procs,
+            &fleet,
+            child,
+            supervisor::StopGrace::NORMAL,
+            epoch,
+            false,
+        )
+        .await;
     }
     crate::host::stats::record_sleep();
     tracing::info!(
@@ -812,6 +828,11 @@ pub async fn wake_environment(
     let Some(env) = db::get_environment(pool, env_id).await? else {
         anyhow::bail!("environment not found");
     };
+    // Same migration-fence rule as `wake_app`: preview traffic is stopped by
+    // a quiesce and must not spawn behind it.
+    if crate::db::fence::active(pool, &env.app_id).await?.is_some() {
+        anyhow::bail!("project is quiescing");
+    }
     if env.is_stopped() {
         anyhow::bail!("environment is stopped");
     }
@@ -960,6 +981,7 @@ async fn park_after_failed_wake(
                     child,
                     supervisor::StopGrace::FAILED_WAKE,
                     epoch,
+                    false,
                 )
                 .await;
             }

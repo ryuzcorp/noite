@@ -700,6 +700,9 @@ pub async fn apply_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
+    if let Err(e) = crate::service::fence::require_writable(&state.pool, &app.id).await {
+        return e.into_response();
+    }
     let migrations = match validate_migrations(body) {
         Ok(migrations) => migrations,
         Err(error) => return (StatusCode::BAD_REQUEST, Json(error)).into_response(),

@@ -52,6 +52,10 @@ pub async fn mint(
         )));
     }
     let app = app_or_404(state, id.trim()).await?;
+    // A look token admits one request past a *state* page. While a migration
+    // fence holds the project, no visitor (and no pre-minted token) may reach
+    // the fleet, so refuse the mint and let the edge table drop the tokens.
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let raw: [u8; 24] = rand::random();
     let token = URL_SAFE_NO_PAD.encode(raw);
     let hash = hex_hash(&token);

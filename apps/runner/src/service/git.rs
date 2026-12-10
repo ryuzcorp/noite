@@ -49,6 +49,11 @@ fn forge_error(e: anyhow::Error) -> ApiError {
         ApiError::not_found(msg)
     } else if msg.contains("invalid ref") || msg.contains("invalid branch name") {
         ApiError::bad(msg)
+    } else if msg.contains("quiesced for migration") {
+        ApiError::conflict_code(
+            crate::service::fence::CODE_QUIESCED,
+            "project is quiesced for migration; resume it before writing",
+        )
     } else if msg.contains("tip moved") {
         ApiError::conflict(msg)
     } else {

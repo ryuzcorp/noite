@@ -1264,6 +1264,11 @@ pub async fn receive_pack(
         }
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
     }
+    // A migration fence makes the project's source read-only: refuse the
+    // push before git runs, so no ref moves and no bundle is published.
+    if let Err(error) = crate::service::fence::require_writable(&state.pool, &app.id).await {
+        return error.into_response();
+    }
     // The bearer passed `authorize` before the upload and may have been
     // revoked — or narrowed to another project — while the body streamed or
     // the push waited on this guard. Re-authenticate at the mutation

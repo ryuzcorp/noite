@@ -1167,6 +1167,49 @@ pub async fn deploy_app(
     // immediately). `None` = this run creates its own.
     deploy_id: Option<&str>,
 ) {
+    // A migration fence owns this project's source: no deploy (build, D1
+    // migration, fleet start or activation) may run while it is live. This is
+    // the executor every deploy path converges on (push, rollback, branch,
+    // preview, Void, reconcile), so checking here closes the gate even for a
+    // path that queued its row before the fence landed.
+    match crate::db::fence::active(pool, &app.id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            if let Some(id) = deploy_id {
+                let _ = db::upsert_deploy(
+                    pool,
+                    Some(id),
+                    &app.id,
+                    target.environment_id(),
+                    DeployStatus::Failed,
+                    tip_sha,
+                    "ERROR: project is quiesced for migration; resume it before deploying\n",
+                )
+                .await;
+            }
+            tracing::info!(slug = %app.slug, "deploy skip (project quiesced)");
+            return;
+        }
+        Err(e) => {
+            // Fail closed: an unreadable fence cannot prove the project is
+            // writable, and the same database is required by every deploy
+            // step below.
+            if let Some(id) = deploy_id {
+                let _ = db::upsert_deploy(
+                    pool,
+                    Some(id),
+                    &app.id,
+                    target.environment_id(),
+                    DeployStatus::Failed,
+                    tip_sha,
+                    "ERROR: project fence state is unavailable; refusing to deploy\n",
+                )
+                .await;
+            }
+            tracing::error!(slug = %app.slug, error = %e, "deploy skip (fence read failed)");
+            return;
+        }
+    }
     // One deploy per app at a time: its builds share the app's build cache,
     // which every deploy prunes when it ends. A deploy someone is watching —
     // the caller pre-created its "queued" row (a rollback, an environment's

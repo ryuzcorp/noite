@@ -160,6 +160,7 @@ pub async fn d1_write(
     key: &BTreeMap<String, Option<String>>,
 ) -> Result<(), ApiError> {
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
     // Slug lock first, environment lock second (see `live_env_guard`).
@@ -187,6 +188,7 @@ pub async fn d1_delete_rows(
     keys: &[BTreeMap<String, Option<String>>],
 ) -> Result<u64, ApiError> {
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     let _push = state.wal.sync().lock(&app.slug).await;
     // Slug lock first, environment lock second (see `live_env_guard`).
@@ -262,6 +264,7 @@ pub async fn r2_delete_many(
     keys: &[String],
 ) -> Result<usize, ApiError> {
     let app = app_or_404(state, id).await?;
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
     // R2 takes no slug lock, so the environment lock alone orders this
     // against teardown (which takes slug first, then this lock exclusive).

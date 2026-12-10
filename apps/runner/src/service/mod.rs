@@ -15,6 +15,7 @@ pub mod env_gate;
 pub mod environments;
 pub mod errors;
 pub mod events;
+pub mod fence;
 pub mod git;
 pub mod github_sync;
 pub mod limits;
