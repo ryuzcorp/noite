@@ -180,6 +180,16 @@ mod tests {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        http_router(h.router.clone(), method, path, bearer, body).await
+    }
+
+    async fn http_router(
+        router: axum::Router,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut builder = Request::builder().method(method).uri(path);
         if let Some(token) = bearer {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -191,9 +201,7 @@ mod tests {
             }
             None => Body::empty(),
         };
-        let res = h
-            .router
-            .clone()
+        let res = router
             .oneshot(builder.body(body).expect("request"))
             .await
             .expect("router call");
@@ -854,6 +862,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_between_drain_and_certification_conflicts() {
+        let h = Harness::with_config(|cfg| cfg.fleet_drain_proof = true).await;
+        let app = h.seed_app("fence-interleave").await;
+        let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child(0).await,
+            true,
+        )
+        .await;
+        let gate = crate::service::fence::test_gate::arm(&app.id).await;
+        let router = h.router.clone();
+        let path = quiesce_path(&app.id);
+        let task = tokio::spawn(async move {
+            http_router(
+                router,
+                "POST",
+                &path,
+                Some(&admin),
+                Some(json!({"idempotencyKey":"interleave"})),
+            )
+            .await
+        });
+        gate.entered.notified().await;
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(row.state, "quiescing");
+        // The exact race: a full resume commits between the drain observation
+        // and the guarded certification transition.
+        assert!(
+            crate::db::fence::begin_resume(&h.state.pool, &app.id, &row.fence_id)
+                .await
+                .expect("begin resume")
+        );
+        assert!(crate::db::fence::finish_resume(
+            &h.state.pool,
+            &app.id,
+            &row.fence_id,
+            &row.prior_state,
+            &row.prior_desired,
+        )
+        .await
+        .expect("finish resume"));
+        gate.release.notify_one();
+        let (status, body) = task.await.expect("quiesce task");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "fence_conflict");
+        let after = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(after.state, "resumed");
+        assert!(!after.blocks_writers());
+        crate::service::fence::test_gate::clear(&app.id).await;
+    }
+
+    #[tokio::test]
+    async fn queued_delete_refuses_certification() {
+        let h = Harness::with_config(|cfg| cfg.fleet_drain_proof = true).await;
+        let app = h.seed_app("fence-queued-delete").await;
+        let admin = instance_grant(&h.state.pool, &[crate::authority::Scope::InstanceAdmin]).await;
+        crate::host::supervisor::test_insert_child(
+            &h.state.procs,
+            &app.slug,
+            drain_child(0).await,
+            true,
+        )
+        .await;
+        let gate = crate::service::fence::test_gate::arm(&app.id).await;
+        let router = h.router.clone();
+        let path = quiesce_path(&app.id);
+        let task = tokio::spawn(async move {
+            http_router(
+                router,
+                "POST",
+                &path,
+                Some(&admin),
+                Some(json!({"idempotencyKey":"queued-delete"})),
+            )
+            .await
+        });
+        gate.entered.notified().await;
+        // A delete claimed the app before the fence took the deploy claim and
+        // is waiting behind it.
+        assert!(crate::service::apps::deleting_claim_for_test(&app.id));
+        gate.release.notify_one();
+        let (status, body) = task.await.expect("quiesce task");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["code"], "fence_pending");
+        let after = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .expect("fence read")
+            .expect("fence row");
+        assert_eq!(
+            after.state, "quiescing",
+            "a queued delete must block certification"
+        );
+        crate::service::apps::deleting_release_for_test(&app.id);
+        crate::service::fence::test_gate::clear(&app.id).await;
+    }
+
+    #[tokio::test]
     async fn trusted_drain_zero_certifies_and_exit_four_fails_closed() {
         let h = Harness::with_config(|cfg| cfg.fleet_drain_proof = true).await;
         let app = h.seed_app("fence-drain-ok").await;
@@ -918,6 +1031,7 @@ mod tests {
             crate::db::fence::mark_quiesced(&h.state.pool, &app.id, "cert-fence", "sealed")
                 .await
                 .expect("mark")
+                .is_some()
         );
         let (status, body) = http(
             &h,

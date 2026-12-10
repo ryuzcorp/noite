@@ -861,6 +861,14 @@ async fn rename_app_inner(
     else {
         anyhow::bail!("deploy in flight; retry rename shortly");
     };
+    // A quiesce can have certified while the claim was queued: re-check under
+    // the claim, before moving or purging any prefix.
+    if crate::service::fence::require_writable(pool, app_id)
+        .await
+        .is_err()
+    {
+        anyhow::bail!("a migration fence is active; resume it before renaming");
+    }
     // The row above was read *before* the claim. A delete claims the app too,
     // so it can have committed while we waited: moving the prefixes of a row
     // that no longer exists would resurrect the deleted tenant's `git/`,
@@ -1088,6 +1096,14 @@ async fn cancel_pending_rename(
     else {
         anyhow::bail!("deploy in flight; retry rename shortly");
     };
+    // Same race as the forward move: the fence may have certified while this
+    // cancel waited for the claim, so refuse before moving anything back.
+    if crate::service::fence::require_writable(pool, &app.id)
+        .await
+        .is_err()
+    {
+        anyhow::bail!("a migration fence is active; resume it before cancelling a rename");
+    }
     // The row was read before the claim: a delete can have committed while we
     // waited, and cancelling a move for a row that no longer exists would
     // resurrect its data. Re-read under the claim.

@@ -810,6 +810,11 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
             "delete failed: a deploy is still in flight; retry the delete shortly",
         ));
     };
+    // The fence check in `delete` ran before this claim. A quiesce can have
+    // certified while the claim was queued behind a deploy; re-check now that
+    // no other owner exists, or the purge would destroy the source the fence
+    // just proved stopped.
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     // Re-read the row: the persona above may have waited out a deploy, and a
     // rename (which wins the AppLock too) can have moved the app to another
     // slug in that window. Everything below — the fleet stop, the wipe, the

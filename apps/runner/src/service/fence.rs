@@ -167,6 +167,47 @@ async fn audit(state: &AppState, access: &Access, action: &str, project: &str, o
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_gate {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, LazyLock},
+    };
+    use tokio::sync::{Mutex, Notify};
+
+    pub(crate) struct Gate {
+        pub(crate) entered: Notify,
+        pub(crate) release: Notify,
+    }
+
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Arm the pre-certification barrier for one app; other tests are
+    /// untouched because the map is keyed by app id.
+    pub(crate) async fn arm(app_id: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        GATES.lock().await.insert(app_id.to_string(), gate.clone());
+        gate
+    }
+
+    pub(crate) async fn clear(app_id: &str) {
+        GATES.lock().await.remove(app_id);
+    }
+
+    pub(crate) async fn fire(app_id: &str) -> Option<Arc<Gate>> {
+        GATES.lock().await.get(app_id).cloned()
+    }
+}
+
+#[cfg(test)]
+async fn pre_cert_gate(app_id: &str) -> Option<std::sync::Arc<test_gate::Gate>> {
+    test_gate::fire(app_id).await
+}
+
 fn receipt(
     row: &fence_db::FenceRow,
     process: &str,
@@ -356,12 +397,45 @@ async fn quiesce_inner(
     .await;
     match drain_certified(observation.app, state.config.fleet_drain_proof) {
         Ok(()) => {
+            // Test barrier: pause after the drain observation and before the
+            // certification transition, so a test can interleave a resume or
+            // a queued delete at the exact race the review found.
+            #[cfg(test)]
+            if let Some(gate) = pre_cert_gate(&app.id).await {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            // A delete that started before the fence took the claim is
+            // waiting behind us; certifying would let it purge the very
+            // prefixes the fence just proved stopped. Reject the receipt and
+            // let the delete wake, hit `require_writable`, and clear its
+            // marker; the retry then certifies.
+            if crate::service::apps::deleting(&app.id) {
+                let detail = "a delete started while this fence was stopping; it is refused by the fence and a retry certifies";
+                let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
+                return Ok(QuiesceOutcome::Pending(receipt(
+                    &reload(state, &app.id, &row.fence_id).await?,
+                    "blocked",
+                    "unverified",
+                    true,
+                )));
+            }
             let detail = "trusted drain proof: exit 0 after required-mode drain, durability quiesce, bucket node-log seal and local shutdown";
-            fence_db::mark_quiesced(&state.pool, &app.id, &row.fence_id, detail)
-                .await
-                .map_err(|_| ApiError::internal("project fence write failed"))?;
+            // The certified receipt comes from the guarded transition itself:
+            // a resume that moved the row after the stop makes this `None`,
+            // and a state we did not transition cannot be reported certified.
+            let Some(certified) =
+                fence_db::mark_quiesced(&state.pool, &app.id, &row.fence_id, detail)
+                    .await
+                    .map_err(|_| ApiError::internal("project fence write failed"))?
+            else {
+                return Err(ApiError::conflict_code(
+                    CODE_CONFLICT,
+                    "a resume started while the stop was draining; the fence was not certified — resume it or start a new quiesce",
+                ));
+            };
             Ok(QuiesceOutcome::Quiesced(receipt(
-                &reload(state, &app.id, &row.fence_id).await?,
+                &certified,
                 "exited",
                 "certified",
                 false,
@@ -520,6 +594,18 @@ async fn stop_project_fleets(state: &AppState, app: &crate::models::App) -> Stop
 /// nothing. Another fence id (an older run, or one for another project) is a
 /// conflict. The in-memory mark is cleared only after the row says `resumed`;
 /// a crash between the two leaves the row authoritative (fail-closed).
+/// Restore the edge route and purge before releasing the in-memory mark: a
+/// request that raced the release must still see the fence. Idempotent, so a
+/// replay after a failed push runs it again.
+async fn restore_released(state: &AppState, app: &crate::models::App) -> Result<(), ApiError> {
+    crate::host::edge_table::push_routes(&state.pool, &state.config)
+        .await
+        .map_err(|_| ApiError::internal("edge push failed"))?;
+    crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
+    supervisor::clear_app_fenced(&state.procs, &app.id).await;
+    Ok(())
+}
+
 pub async fn resume(
     state: &AppState,
     access: &Access,
@@ -559,6 +645,9 @@ async fn resume_inner(
         ));
     }
     if row.fence_state() == Some(fence_db::FenceState::Resumed) {
+        // A replay after a resume whose edge push failed must retry the
+        // release side effects, not just report success.
+        restore_released(state, app).await?;
         return Ok(resume_receipt(&row, true));
     }
     // Enter `resuming`; a concurrent resume that already moved the row is
@@ -571,7 +660,7 @@ async fn resume_inner(
         .map_err(|_| ApiError::internal("project fence read failed"))?
         .ok_or_else(|| ApiError::internal("project fence vanished"))?;
     if current.fence_state() == Some(fence_db::FenceState::Resumed) {
-        supervisor::clear_app_fenced(&state.procs, &app.id).await;
+        restore_released(state, app).await?;
         return Ok(resume_receipt(&current, true));
     }
     if !moved && current.fence_state() != Some(fence_db::FenceState::Resuming) {
@@ -598,14 +687,7 @@ async fn resume_inner(
         current
     };
     if row.fence_state() == Some(fence_db::FenceState::Resumed) {
-        // Restore the edge route and purge before releasing the in-memory
-        // mark: a request that raced the release must still see the fence.
-        crate::host::edge_table::push_routes(&state.pool, &state.config)
-            .await
-            .map_err(|_| ApiError::internal("edge push failed"))?;
-        crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await)
-            .await;
-        supervisor::clear_app_fenced(&state.procs, &app.id).await;
+        restore_released(state, app).await?;
         return Ok(resume_receipt(&row, false));
     }
     Err(ApiError::conflict_code(

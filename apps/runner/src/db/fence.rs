@@ -246,25 +246,30 @@ pub async fn begin(
 /// service deliberately fails closed until a supported drain receipt exists,
 /// so no live request marks a row `quiesced` today.
 #[allow(dead_code)]
+/// The certified transition, guarded in the same statement as the state it
+/// certifies: a resume that moved the row to `resuming`/`resumed` between the
+/// drain observation and this write makes it return `None`, and the caller
+/// must not answer with a certified receipt for a state it did not own.
 pub async fn mark_quiesced(
     pool: &SqlitePool,
     app_id: &str,
     fence_id: &str,
     detail: &str,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Option<FenceRow>> {
     let now = now_iso();
-    let done = sqlx::query(
+    sqlx::query_as::<_, FenceRow>(
         "UPDATE project_fence SET state = 'quiesced', detail = ?, quiesced_at = ?, updated_at = ? \
-         WHERE app_id = ? AND fence_id = ? AND state = 'quiescing'",
+         WHERE app_id = ? AND fence_id = ? AND state = 'quiescing' \
+         RETURNING app_id, fence_id, idem_key, principal_id, state, prior_state, prior_desired, \
+         hold_state, detail, started_at, updated_at, quiesced_at, resumed_at",
     )
     .bind(detail)
     .bind(&now)
     .bind(&now)
     .bind(app_id)
     .bind(fence_id)
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() > 0)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Record the pending stop detail without leaving `quiescing` (a retry
@@ -452,7 +457,8 @@ mod tests {
         };
         assert!(mark_quiesced(&pool, &app.id, "f1", "stopped")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert!(begin_resume(&pool, &app.id, "f1").await.unwrap());
         assert!(finish_resume(
             &pool,
@@ -520,7 +526,10 @@ mod tests {
         let app = seed(&pool, "move").await;
         let _ = begin(&pool, &app.id, "f1", "k1", "svc").await.unwrap();
         assert!(!begin_resume(&pool, &app.id, "old").await.unwrap());
-        assert!(!mark_quiesced(&pool, &app.id, "old", "x").await.unwrap());
+        assert!(mark_quiesced(&pool, &app.id, "old", "x")
+            .await
+            .unwrap()
+            .is_none());
         let row = get(&pool, &app.id).await.unwrap().expect("row");
         assert_eq!(row.fence_state(), Some(FenceState::Quiescing));
     }
