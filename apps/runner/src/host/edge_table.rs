@@ -539,13 +539,23 @@ pub fn build_table_with(
             };
             let host = format!("{}.{}.{base}", env.label, app.slug).to_lowercase();
             // Flat single-label preview hostname (SPEC-V2 §5.3), canonical
-            // for new previews: resolved by exact lookup, so a hyphenated
-            // slug can never collide with another target's hash. Carries the
-            // same route (including the members-only gate) as the legacy
-            // two-level host beside it.
+            // for previews: resolved by exact lookup, so a hyphenated slug
+            // can never collide with another target's hash. It is published
+            // beside the legacy two-level host for *every* environment — a
+            // row that is not live yet still answers the runner's page, so
+            // the hostname a preview URL is handed from creation onward is
+            // never left to the base wildcard.
             let flat =
                 preview_auth::flat_preview_hostname(&app.slug, &env.app_id, &env.git_ref, &base);
-            if edge::env_live(env) {
+            let ctx = AppRoutes {
+                cfg,
+                app,
+                limits,
+                states,
+                policies,
+                tokens,
+            };
+            let route = if edge::env_live(env) {
                 // A gate that admits an asleep environment wakes it, so a
                 // gated site needs no separate wake hop (and an
                 // unauthenticated visitor never spawns a fleet).
@@ -565,56 +575,33 @@ pub fn build_table_with(
                         Some("/v1/edge/fallback".into()),
                     ),
                 };
-                let ctx = AppRoutes {
-                    cfg,
-                    app,
-                    limits,
-                    states,
-                    policies,
-                    tokens,
-                };
-                let route = fleet_route(&ctx, kind, up, rewrite, asleep, gated);
-                insert_env_route(
-                    &mut exact,
-                    &platform,
-                    &reserved,
-                    host,
-                    route.clone(),
-                    "environment",
-                );
-                insert_env_route(
-                    &mut exact,
-                    &platform,
-                    &reserved,
-                    flat,
-                    route,
-                    "environment-flat",
-                );
+                fleet_route(&ctx, kind, up, rewrite, asleep, gated)
             } else {
-                let ctx = AppRoutes {
-                    cfg,
-                    app,
-                    limits,
-                    states,
-                    policies,
-                    tokens,
-                };
-                insert_env_route(
-                    &mut exact,
-                    &platform,
-                    &reserved,
-                    host,
-                    fleet_route(
-                        &ctx,
-                        EdgeKind::EnvParked,
-                        cfg.caddy_api_upstream.clone(),
-                        Some("/v1/edge/fallback".into()),
-                        false,
-                        false,
-                    ),
-                    "environment",
-                );
-            }
+                fleet_route(
+                    &ctx,
+                    EdgeKind::EnvParked,
+                    cfg.caddy_api_upstream.clone(),
+                    Some("/v1/edge/fallback".into()),
+                    false,
+                    false,
+                )
+            };
+            insert_env_route(
+                &mut exact,
+                &platform,
+                &reserved,
+                host,
+                route.clone(),
+                "environment",
+            );
+            insert_env_route(
+                &mut exact,
+                &platform,
+                &reserved,
+                flat,
+                route,
+                "environment-flat",
+            );
         }
         // Every label under an app that owns an environment answers the
         // runner's page (a deleted environment, a typo), like the tenant
@@ -1455,6 +1442,112 @@ mod tests {
             .find(|w| w.suffix == ".myapp.localhost")
             .expect("env wildcard");
         assert_eq!(wild.route.kind, EdgeKind::Fallback);
+    }
+
+    /// The flat canonical preview host (`<slug-prefix>-p-<hash8>.<base>`,
+    /// SPEC-V2 §5.3) is published beside the legacy two-level host for every
+    /// environment, and both carry the same route: a live row forwards to its
+    /// own fleet port under its own project id, a non-live row answers the
+    /// runner's page. A hostname computed for a ref no environment owns is
+    /// never in the table, so it fails closed to the base wildcard.
+    #[test]
+    fn flat_preview_hosts_route_beside_legacy_ones() {
+        let cfg = config_for_tests();
+        let base = cfg.tenant_bases().first().cloned().expect("tenant base");
+        let app = test_app("myapp");
+        let live = test_env(&app, "feat-x");
+        let mut parked = test_env(&app, "old");
+        parked.listen_port = None;
+        let t = build_table(
+            &cfg,
+            std::slice::from_ref(&app),
+            &[],
+            &[],
+            &[live.clone(), parked.clone()],
+        );
+
+        let flat = preview_auth::flat_preview_hostname(&app.slug, &app.id, &live.git_ref, &base);
+        assert!(flat.starts_with("myapp-p-"), "flat host shape: {flat}");
+        assert_eq!(
+            flat.matches('.').count(),
+            1,
+            "one DNS label under the base: {flat}"
+        );
+        let legacy = t
+            .exact
+            .get("feat-x.myapp.localhost")
+            .expect("legacy live route");
+        let flat_route = t.exact.get(&flat).expect("flat live route");
+        assert_eq!(flat_route, legacy, "both hosts carry the same route");
+        assert_eq!(flat_route.kind, EdgeKind::Env);
+        assert_eq!(
+            flat_route.upstream, "127.0.0.1:20021",
+            "the flat host forwards to its own fleet port"
+        );
+        assert_eq!(
+            flat_route.project_id, app.id,
+            "the route carries its own project id"
+        );
+        assert!(
+            flat_route.gated,
+            "the members-only gate travels with both hosts"
+        );
+
+        // Not live yet: both names still route (to the runner's page), never
+        // to a fleet port.
+        let flat_old =
+            preview_auth::flat_preview_hostname(&app.slug, &app.id, &parked.git_ref, &base);
+        let parked_flat = t.exact.get(&flat_old).expect("flat parked route");
+        let parked_legacy = t
+            .exact
+            .get("old.myapp.localhost")
+            .expect("legacy parked route");
+        assert_eq!(parked_flat, parked_legacy);
+        assert_eq!(parked_flat.kind, EdgeKind::EnvParked);
+        assert_eq!(parked_flat.upstream, cfg.caddy_api_upstream);
+
+        // Unknown hash: no exact route, so the request falls to the base
+        // wildcard (the runner's not-found page), never a preview.
+        let unknown =
+            preview_auth::flat_preview_hostname(&app.slug, &app.id, "refs/heads/nope", &base);
+        assert!(
+            !t.exact.contains_key(&unknown),
+            "unknown flat host is unrouted: {unknown}"
+        );
+        assert!(t.wildcards.iter().any(|w| w.suffix == ".localhost"));
+    }
+
+    /// A flat preview host forwards only to its own project's fleet: two apps
+    /// with the same branch label never share a host, an upstream or a
+    /// project id, so a request cannot cross projects through the edge table.
+    #[test]
+    fn flat_preview_hosts_stay_on_their_project() {
+        let cfg = config_for_tests();
+        let base = cfg.tenant_bases().first().cloned().expect("tenant base");
+        let alpha = test_app("alpha");
+        let beta = test_app("beta");
+        let mut alpha_env = test_env(&alpha, "feat");
+        alpha_env.listen_port = Some(20021);
+        let mut beta_env = test_env(&beta, "feat");
+        beta_env.listen_port = Some(20031);
+        let t = build_table(
+            &cfg,
+            &[alpha.clone(), beta.clone()],
+            &[],
+            &[],
+            &[alpha_env.clone(), beta_env.clone()],
+        );
+        let alpha_host =
+            preview_auth::flat_preview_hostname(&alpha.slug, &alpha.id, &alpha_env.git_ref, &base);
+        let beta_host =
+            preview_auth::flat_preview_hostname(&beta.slug, &beta.id, &beta_env.git_ref, &base);
+        assert_ne!(alpha_host, beta_host);
+        let alpha_route = &t.exact[&alpha_host];
+        let beta_route = &t.exact[&beta_host];
+        assert_eq!(alpha_route.project_id, alpha.id);
+        assert_eq!(alpha_route.upstream, "127.0.0.1:20021");
+        assert_eq!(beta_route.project_id, beta.id);
+        assert_eq!(beta_route.upstream, "127.0.0.1:20031");
     }
 
     /// With the external hook configured, every app route carries its
