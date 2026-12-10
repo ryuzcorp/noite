@@ -2875,9 +2875,10 @@ mod tests {
     use crate::authority::grants::{self, NewGrant};
     use crate::service::mutation_gate::test_gate::{self, Stage};
 
-    /// Serializes the tests that exhaust a concurrency lane: the lanes are
-    /// process-global, so two lane tests overlapping would shed each
-    /// other's rows.
+    /// Serializes every test that holds a process-global concurrency lane
+    /// (transfer or mutation) across a pause or a detached completion. The
+    /// shedding tests and the migration-gate tests share this lock, so a
+    /// detached upload from one test cannot exhaust another test's global cap.
     static LANE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     /// A real grant minted in runner SQLite, authenticated back to an
     /// [`Access`] exactly as the bearer middleware resolves it.
@@ -3054,10 +3055,6 @@ mod tests {
         harness.finish().await;
     }
 
-    /// Serializes the migration-gate tests: each one holds a process-global
-    /// transfer/mutation lane across a pause, so overlapping runs could shed.
-    static GATE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// A process that exits 0 on SIGTERM while advertising the strict drain
     /// proof, so quiesce's Preserve-request fallback certifies the stop.
     async fn drain_child() -> tokio::process::Child {
@@ -3200,7 +3197,7 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_upload_keeps_certification_pending_until_it_drains() {
-        let _serial = GATE_SERIAL.lock().await;
+        let _serial = LANE_SERIAL.lock().await;
         let fake = FakeBackend::new();
         fake.hold();
         let h = harness_with_fake(&fake).await;
@@ -3289,7 +3286,7 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_dashboard_upload_drains_after_caller_cancel() {
-        let _serial = GATE_SERIAL.lock().await;
+        let _serial = LANE_SERIAL.lock().await;
         let fake = FakeBackend::new();
         fake.hold();
         let h = harness_with_fake(&fake).await;
@@ -3363,7 +3360,7 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_delete_keeps_certification_pending_until_it_drains() {
-        let _serial = GATE_SERIAL.lock().await;
+        let _serial = LANE_SERIAL.lock().await;
         let fake = FakeBackend::new();
         fake.hold();
         let h = harness_with_fake(&fake).await;
@@ -3434,7 +3431,7 @@ mod tests {
 
     #[tokio::test]
     async fn spooled_request_is_refused_at_the_post_fence_boundary() {
-        let _serial = GATE_SERIAL.lock().await;
+        let _serial = LANE_SERIAL.lock().await;
         let fake = FakeBackend::new();
         let h = harness_with_fake(&fake).await;
         let app = seed_owned_app(&h.state.pool, "post-fence", "post-fence-owner", 31120).await;
@@ -3537,7 +3534,7 @@ mod tests {
     /// next quiesce certify (the restart-durable half adds no false block).
     #[tokio::test]
     async fn acknowledged_upload_clears_its_intent_and_allows_certification() {
-        let _serial = GATE_SERIAL.lock().await;
+        let _serial = LANE_SERIAL.lock().await;
         let fake = FakeBackend::new();
         let h = harness_with_fake(&fake).await;
         let app = seed_owned_app(
@@ -3617,7 +3614,7 @@ mod tests {
     /// and clears only its own row.
     #[tokio::test]
     async fn unsettled_intent_keeps_certification_pending_and_resume_preserves_it() {
-        let _serial = GATE_SERIAL.lock().await;
+        let _serial = LANE_SERIAL.lock().await;
         let fake = FakeBackend::new();
         let h = harness_with_fake(&fake).await;
         let app = seed_owned_app(
