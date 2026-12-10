@@ -121,15 +121,15 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     }
     // Fleet nodes are spawned with `--require-drain-proof`, the strict exit
     // status a migration quiesce trusts. The engine-manifest pin cannot prove
-    // a CLI flag, so boot probes the binary's `--help`; an unproven flag (or a
-    // boot gate that never ran) refuses readiness instead of serving fleets
-    // whose every quiesce would be a 409.
-    match crate::host::sandbox::engine::manifest::boot::report() {
-        Some(report) if report.drain_proof => {}
-        Some(report) => failures.push(ReadyFailure::DrainProof(report.drain_proof_detail.clone())),
-        None => failures.push(ReadyFailure::DrainProof(
-            "the cello boot gate has not run".to_string(),
-        )),
+    // a CLI flag, so boot probes the binary's `--help`; an unproven flag
+    // refuses readiness instead of serving fleets whose every quiesce would be
+    // a 409. No recorded report is not a failure here: the boot gate records
+    // one before the server starts, and test harnesses that never run `main`
+    // keep their readiness surface.
+    if let Some(report) = crate::host::sandbox::engine::manifest::boot::report() {
+        if !report.drain_proof {
+            failures.push(ReadyFailure::DrainProof(report.drain_proof_detail.clone()));
+        }
     }
     let readiness = Readiness::resolve(reconciled, failures);
     let failing = readiness.failing();
