@@ -147,9 +147,27 @@ co-located product reaches tenants through the loopback listener. On that
 listener the edge trusts `X-Forwarded-For` / `CF-Connecting-IP` from the
 loopback peer for client keying (per-client rate zones stay armed), and
 trusts nothing else anywhere: no non-loopback peer can reach the bind.
-Noite cannot tell the forwarding proxy apart from any other loopback
-peer, so the proxy must overwrite both headers with the client address
-it attested (for example the Cloudflare-verified IP) on every request and
+
+The loopback peer set is not the tenant set. Require
+`NOITE_EXTERNAL_INGRESS_UID` (the authority's uid, outside the
+`RUNNER_BUILD_UID_BASE` and `RUNNER_APP_UID_BASE` ranges and not the fleet uid) and run external ingress
+only in `multi` or `hosted` tenancy: the runner then installs a strict nft
+OUTPUT allowlist for the edge `ip:port` — one `meta skuid <uid> … accept`
+followed by a global `… tcp dport <port> reject` for v4 and v6. Every
+tenant/build/fleet uid is rejected before it can reach the listener, so it
+cannot present forged forwarding headers. The allowlist is installed before
+Caddy starts; `/ready` re-reads the live `inet noite` output chain and fails
+unless exactly that trusted accept and the global reject are present, in
+that order, with no other uid accepted. It also publishes
+`edge_ingress: {mode, bind, trusted_uid, policy, netns}` where `policy` is
+`owner-match` only after that live check. The authority must verify the
+same uid/bind/netns before trusting the hop. Requires `CAP_NET_ADMIN` and
+`nft` in the runner container (the same requirement as the tenant egress
+policy); a deployment where the authority does not share the runner's
+network namespace cannot reach this loopback listener at all.
+
+The proxy must still overwrite both headers with the client address it
+attested (for example the Cloudflare-verified IP) on every request and
 never pass inbound values through; otherwise a visitor can choose their
 own rate-limit key.
 (With `NOITE_INGRESS=tunnel` the runner instead supervises `cloudflared`; see

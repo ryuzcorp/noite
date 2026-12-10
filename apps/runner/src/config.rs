@@ -644,6 +644,28 @@ fn env_opt_uid(key: &str, default: u32, problems: &mut Vec<String>) -> Option<u3
     }
 }
 
+/// Strict `Option<u32>` env var with no default: unset/blank is `None`,
+/// `none`/`disabled`/`-1` also unset it, and anything else must be a user id.
+fn env_opt_uid_unset(key: &str, problems: &mut Vec<String>) -> Option<u32> {
+    let raw = match env::var(key) {
+        Err(_) => return None,
+        Ok(v) if v.trim().is_empty() => return None,
+        Ok(v) => v,
+    };
+    match raw.trim() {
+        "none" | "disabled" | "-1" => None,
+        v => match v.parse() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                problems.push(format!(
+                    "{key} must be a user id, `none`, `disabled` or `-1`, got {v:?}"
+                ));
+                None
+            }
+        },
+    }
+}
+
 /// `NOITE_TELEMETRY` kill switch: `0`/`false`/`off` (case-insensitive) lock the
 /// instance heartbeat off. Anything else — including unset — leaves it on
 /// (opt-out).
@@ -1883,6 +1905,12 @@ pub struct Config {
     /// public site is rendered — platform API hosts stay off the public
     /// internet while the co-located product reaches the edge on loopback.
     pub external_ingress: bool,
+    /// The one uid allowed to dial the external-ingress loopback edge
+    /// (`NOITE_EXTERNAL_INGRESS_UID`): the co-located authority's uid. The
+    /// nft OUTPUT allowlist rejects every other local uid on the edge
+    /// ip:port, so a tenant/build/fleet uid cannot set forwarding headers.
+    /// Required with `external_ingress`; validated outside every tenant range.
+    pub external_ingress_uid: Option<u32>,
     /// Reserved path prefix the edge itself answers (stack spec §4.5,
     /// `NOITE_STATE_PATH_PREFIX`, default `/.noite`): state pages live
     /// under it and an app can never serve it. Must start with `/` and
@@ -2142,6 +2170,8 @@ impl Config {
         let external_ingress =
             crate::host::tunnel::external_ingress(std::env::var("NOITE_INGRESS").ok().as_deref())
                 .unwrap_or(false);
+        let external_ingress_uid =
+            env_opt_uid_unset("NOITE_EXTERNAL_INGRESS_UID", &mut env_problems);
         // Reserved state-page prefix (stack spec §4.5): must name a real
         // path, never the whole site — `/` would swallow every app route.
         let mut state_path_prefix =
@@ -2536,6 +2566,7 @@ impl Config {
             tunnel_edge_bind,
             tunnel_public_api,
             external_ingress,
+            external_ingress_uid,
             state_path_prefix,
             edge_auth,
             cookie_isolation,
@@ -2904,6 +2935,59 @@ impl Config {
                 ));
             }
         }
+        // External ingress trusts forwarding headers from the loopback edge:
+        // only the co-located authority may dial that edge, and the nft
+        // OUTPUT allowlist must be installable. `single` has no uid
+        // separation and installs no policy, so it cannot prove the hop.
+        if self.external_ingress {
+            if self.tenancy == Tenancy::Single {
+                problems.push(
+                    "NOITE_INGRESS=external needs multi or hosted tenancy: single has no tenant uid separation and installs no egress policy".into(),
+                );
+            }
+            if matches!(self.tenancy, Tenancy::Multi) && self.build_uid_base.is_none() {
+                problems.push(
+                    "NOITE_INGRESS=external in multi needs RUNNER_BUILD_UID_BASE: without a policed tenant range there is no nft table to hold the edge allowlist".into(),
+                );
+            }
+            match self.external_ingress_uid {
+                None => problems.push(
+                    "NOITE_INGRESS=external needs NOITE_EXTERNAL_INGRESS_UID (the co-located authority uid allowed to dial the loopback edge)".into(),
+                ),
+                Some(uid) => {
+                    if uid == 0 {
+                        problems.push(
+                            "NOITE_EXTERNAL_INGRESS_UID must be a non-root uid (0 would allow the runner/root to impersonate the authority)".into(),
+                        );
+                    }
+                    if let Some(base) = self.build_uid_base {
+                        let end = base.saturating_add(self.build_uid_range);
+                        if uid >= base && uid < end {
+                            problems.push(format!(
+                                "NOITE_EXTERNAL_INGRESS_UID {uid} is inside the build uid range {base}..{end}"
+                            ));
+                        }
+                    }
+                    if let Some(base) = self.app_uid_base {
+                        let end = base.saturating_add(self.app_uid_range);
+                        if uid >= base && uid < end {
+                            problems.push(format!(
+                                "NOITE_EXTERNAL_INGRESS_UID {uid} is inside the app uid range {base}..{end}"
+                            ));
+                        }
+                    }
+                    if self.fleet_uid == Some(uid) {
+                        problems.push(format!(
+                            "NOITE_EXTERNAL_INGRESS_UID {uid} is the shared fleet uid"
+                        ));
+                    }
+                }
+            }
+        } else if self.external_ingress_uid.is_some() {
+            problems.push(
+                "NOITE_EXTERNAL_INGRESS_UID is set but NOITE_INGRESS is not `external`".into(),
+            );
+        }
         if std::env::var("RAILWAY_DEPLOYMENT_ID").is_ok() {
             if let Ok(grace) = std::env::var("RAILWAY_DEPLOYMENT_DRAINING_SECONDS") {
                 if let Ok(g) = grace.parse::<u64>() {
@@ -3180,6 +3264,7 @@ pub(crate) fn config_for_tests() -> Config {
         tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
         tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
         external_ingress: false,
+        external_ingress_uid: None,
         state_path_prefix: "/.noite".into(),
         edge_auth: None,
         cookie_isolation: false,
@@ -3621,6 +3706,49 @@ mod tests {
     }
 
     #[test]
+    fn external_ingress_requires_a_trusted_uid_outside_tenant_ranges() {
+        let mut cfg = config_for_tests();
+        cfg.external_ingress = true;
+        // Single has no uid separation and installs no egress table.
+        assert!(cfg.validate().is_err(), "external ingress in single");
+        cfg.tenancy = Tenancy::Multi;
+        assert!(cfg.validate().is_err(), "multis without a build range");
+        cfg.build_uid_base = Some(BUILD_UID_BASE);
+        cfg.fleet_uid = Some(10020);
+        assert!(cfg.validate().is_err(), "missing trusted uid");
+        cfg.external_ingress_uid = Some(0);
+        assert!(cfg.validate().is_err(), "root trusted uid");
+        cfg.external_ingress_uid = Some(BUILD_UID_BASE + 1);
+        assert!(
+            cfg.validate().is_err(),
+            "trusted uid inside the build range"
+        );
+        cfg.external_ingress_uid = Some(cfg.fleet_uid.unwrap());
+        assert!(cfg.validate().is_err(), "trusted uid is the fleet uid");
+        cfg.external_ingress_uid = Some(20000);
+        assert!(cfg.validate().is_ok(), "trusted uid outside tenant ranges");
+
+        let mut hosted = config_for_tests();
+        hosted.tenancy = Tenancy::Hosted;
+        hosted.app_uid_base = Some(APP_UID_BASE);
+        hosted.external_ingress = true;
+        hosted.external_ingress_uid = Some(APP_UID_BASE + 7);
+        assert!(
+            hosted.validate().is_err(),
+            "trusted uid inside the app range"
+        );
+        hosted.external_ingress_uid = Some(20000);
+        assert!(hosted.validate().is_ok(), "trusted uid outside every range");
+
+        let mut stray = config_for_tests();
+        stray.external_ingress_uid = Some(20000);
+        assert!(
+            stray.validate().is_err(),
+            "uid set without external ingress"
+        );
+    }
+
+    #[test]
     fn cookie_isolation_defaults_on_for_hosted() {
         // Hostile strangers share base domains: hosted boots isolated
         // unless the operator explicitly opts out.
@@ -3798,6 +3926,7 @@ mod tests {
                 "NOITE_EDGE_AUTH_COOKIES",
                 "NOITE_EDGE_AUTH_CHALLENGE_PATH",
                 "NOITE_EDGE_AUTH_OWNER",
+                "NOITE_EXTERNAL_INGRESS_UID",
                 // The canary probe path reads a plain string var; a test-set
                 // value must not leak into a parallel `from_env` either.
                 "RUNNER_DEPLOY_PROBE_PATH",

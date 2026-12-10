@@ -70,6 +70,38 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
             failures.push(ReadyFailure::Isolation(iso_failures.join("; ")));
         }
     }
+    // External ingress: the loopback edge must still carry the strict nft
+    // OUTPUT allowlist. A missing, widened or reordered live chain means a
+    // tenant uid could spoof the visitor address, so `/ready` fails even if
+    // every other probe is green. `edge_ingress` is the machine-readable
+    // proof the co-located authority preflights (policy is `owner-match`
+    // only after the live chain parsed, never just because a table applied).
+    let mut edge_ingress = serde_json::Value::Null;
+    if state.config.external_ingress {
+        let (uid, ok, detail) = match state.config.external_ingress_uid {
+            Some(uid) => {
+                let (ok, detail) =
+                    crate::host::netisolation::ingress_status(uid, &state.config.tunnel_edge_bind)
+                        .await;
+                (Some(uid), ok, detail)
+            }
+            None => (
+                None,
+                false,
+                "NOITE_EXTERNAL_INGRESS_UID is not set".to_string(),
+            ),
+        };
+        if !ok {
+            failures.push(ReadyFailure::Ingress(detail));
+        }
+        edge_ingress = json!({
+            "mode": "external",
+            "bind": state.config.tunnel_edge_bind,
+            "trusted_uid": uid,
+            "policy": if ok { "owner-match" } else { "invalid" },
+            "netns": crate::host::netisolation::netns_inode(),
+        });
+    }
     // Per-fleet cgroups (SPEC, Tenant isolation): the live status, not the
     // boot snapshot — a fleet limit refused after boot trips install-wide
     // containment, and `multi` refuses exactly like a boot-time failure
@@ -111,6 +143,7 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
             ),
         },
         "cgroups": { "active": cgroups_active, "detail": cgroups_detail },
+        "edge_ingress": edge_ingress,
         "credentials": credentials,
         "credential_sweep": credential_sweep,
         "snapshot": snapshot,
@@ -383,6 +416,7 @@ mod tests {
             vec![
                 crate::ReadyFailure::Bucket("head-bucket b unreachable".into()),
                 crate::ReadyFailure::Isolation("cgroups unavailable".into()),
+                crate::ReadyFailure::Ingress("edge allowlist missing".into()),
                 crate::ReadyFailure::Caddy("load refused".into()),
             ],
         );
@@ -393,6 +427,7 @@ mod tests {
                 "reconcile".to_string(),
                 "bucket: head-bucket b unreachable".to_string(),
                 "isolation: cgroups unavailable".to_string(),
+                "ingress: edge allowlist missing".to_string(),
                 "caddy: load refused".to_string(),
             ]
         );

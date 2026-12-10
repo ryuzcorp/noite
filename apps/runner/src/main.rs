@@ -65,6 +65,7 @@ pub enum ReadyFailure {
     Reconcile,
     Bucket(String),
     Isolation(String),
+    Ingress(String),
     Cgroups(String),
     Caddy(String),
 }
@@ -75,6 +76,7 @@ impl ReadyFailure {
             Self::Reconcile => "reconcile".to_string(),
             Self::Bucket(detail) => format!("bucket: {detail}"),
             Self::Isolation(detail) => format!("isolation: {detail}"),
+            Self::Ingress(detail) => format!("ingress: {detail}"),
             Self::Cgroups(detail) => format!("cgroups: {detail}"),
             Self::Caddy(detail) => format!("caddy: {detail}"),
         }
@@ -92,7 +94,7 @@ impl Readiness {
         }
         if failures
             .iter()
-            .any(|f| matches!(f, ReadyFailure::Isolation(_)))
+            .any(|f| matches!(f, ReadyFailure::Isolation(_) | ReadyFailure::Ingress(_)))
         {
             return Self::Blocked { failures };
         }
@@ -478,16 +480,25 @@ async fn main() -> anyhow::Result<()> {
     let app_uids = (config.tenancy.is_hosted())
         .then(|| config.app_uid_base.map(|b| (b, config.app_uid_range)))
         .flatten();
+    let ingress = if config.external_ingress {
+        config
+            .external_ingress_uid
+            .and_then(|uid| host::netisolation::ingress_edge(uid, &config.tunnel_edge_bind).ok())
+    } else {
+        None
+    };
     let nft_installed = match (config.tenancy.enforces_isolation(), build_uids, app_uids) {
         (true, build, app) if build.is_some() || app.is_some() => {
             let storage = host::netisolation::storage_target(&config.s3_endpoint).await;
-            let policy = host::netisolation::current_policy(&pool, build, app).await;
+            let policy =
+                host::netisolation::current_policy(&pool, build, app, ingress.clone()).await;
             let ok = host::netisolation::ensure(&policy, &storage).await;
             if ok {
                 host::netisolation::spawn_policy_refresh(
                     pool.clone(),
                     build,
                     app,
+                    ingress.clone(),
                     config.s3_endpoint.clone(),
                 );
             }
