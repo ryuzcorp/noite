@@ -172,8 +172,13 @@ struct ProjectHead {
 #[serde(rename_all = "camelCase")]
 struct EnvRecord {
     name: String,
+    /// Empty for runner-provisioned rows: their value is a credential the
+    /// destination must re-mint, never a plaintext export.
     value: String,
     updated_at: String,
+    /// `""` (operator), `auth-default`, `void-proxy-token`, or
+    /// `void-sandbox-admission`.
+    source: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -462,7 +467,7 @@ fn body_hash(destination: &DestinationView) -> String {
 
 enum Claim {
     Run,
-    Replay(ExportReceipt),
+    Replay(Box<ExportReceipt>),
     InProgress,
     Failed,
     Mismatch,
@@ -491,8 +496,8 @@ async fn claim(
     if inserted.rows_affected() == 1 {
         return Ok(Claim::Run);
     }
-    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT body_hash, status, receipt FROM transfer_export \
+    let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT body_hash, status, receipt, started_at FROM transfer_export \
          WHERE project_id = ? AND operation_key = ?",
     )
     .bind(project_id)
@@ -500,7 +505,7 @@ async fn claim(
     .fetch_optional(pool)
     .await
     .map_err(internal)?;
-    let Some((stored_hash, status, receipt)) = row else {
+    let Some((stored_hash, status, receipt, started_at)) = row else {
         return Err(ApiError::internal("transfer receipt vanished"));
     };
     if stored_hash != hash {
@@ -509,14 +514,33 @@ async fn claim(
     match status.as_str() {
         "completed" => match receipt {
             Some(json) => serde_json::from_str::<ExportReceipt>(&json)
-                .map(Claim::Replay)
+                .map(|receipt| Claim::Replay(Box::new(receipt)))
                 .map_err(|error| {
                     tracing::warn!(error = %error, "stored transfer receipt is unreadable");
                     ApiError::internal_fixed("stored transfer receipt is unreadable")
                 }),
             None => Err(ApiError::internal_fixed("stored transfer receipt is empty")),
         },
-        "running" => Ok(Claim::InProgress),
+        "running" => {
+            // A crashed runner (or a failed receipt write) must not block the
+            // key forever. A running row older than the lease is reclaimed as
+            // failed and the same key may retry; a live export finishes far
+            // inside this window.
+            const STALE_RUNNING_SECS: i64 = 3600;
+            let stale = crate::models::parse_time(&started_at)
+                .map(|started| {
+                    chrono::Utc::now()
+                        .signed_duration_since(started)
+                        .num_seconds()
+                        > STALE_RUNNING_SECS
+                })
+                .unwrap_or(false);
+            if stale {
+                mark_failed(pool, project_id, key).await;
+                return Ok(Claim::Run);
+            }
+            Ok(Claim::InProgress)
+        }
         _ => Ok(Claim::Failed),
     }
 }
@@ -562,6 +586,22 @@ async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str) {
     .await;
 }
 
+/// One process-wide lock per destination triple, so two exports cannot
+/// interleave writes at the same deterministic keys.
+fn destination_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry(key.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// MCP/HTTP shared admission: one operator export. Returns the receipt; a
 /// replay of a completed key returns the stored receipt unchanged.
 pub async fn export(
@@ -583,11 +623,65 @@ pub async fn export(
     let destination = normalized_destination(&body.destination, configured)?;
     let key = idem_key(&body.operation_key)?;
     let hash = body_hash(&destination);
-    match claim(&state.pool, &app.id, &key, &access.principal_id, &hash).await? {
-        Claim::Run => {}
+    let (source_bucket, _) = split_bucket_uri(&app.fleet_bucket).map_err(|f| f.into_api())?;
+    if transfer::endpoint_matches(&state.config.s3_endpoint, &destination.endpoint)
+        && destination.bucket == source_bucket
+    {
+        return Err(ApiError::bad(
+            "destination must be a different store than the source; this export never writes to the source bucket",
+        ));
+    }
+    let _destination_guard = match claim(&state.pool, &app.id, &key, &access.principal_id, &hash)
+        .await?
+    {
+        Claim::Run => {
+            let state_name = db::get_project_state(&state.pool, &app.id)
+                .await
+                .map_err(internal)?;
+            if state_name != "held" {
+                mark_failed(&state.pool, &app.id, &key).await;
+                audit(&state.pool, access, &app.id, "denied").await;
+                return Err(ApiError::conflict_code(
+                    "transfer_source_not_held",
+                    "hold the project (state `held`) before exporting; a live copy is not a point-in-time snapshot",
+                ));
+            }
+            let lock_key = format!(
+                "{}|{}|{}",
+                destination.endpoint, destination.bucket, destination.prefix
+            );
+            let guard = destination_lock(&lock_key).lock_owned().await;
+            let dest_store = transfer::Store::new(
+                destination.endpoint.clone(),
+                destination.bucket.clone(),
+                configured.region.clone(),
+            );
+            let dest_keys = transfer::Keys {
+                access_key_id: configured.access_key_id.clone(),
+                secret_access_key: configured.secret_access_key.clone(),
+                session_token: configured.session_token.clone(),
+            };
+            let list_prefix = if destination.prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", destination.prefix)
+            };
+            let existing = transfer::list(&dest_store, &dest_keys, &list_prefix)
+                .await
+                .map_err(|error| Failure::Transfer(error).into_api())?;
+            if !existing.is_empty() {
+                mark_failed(&state.pool, &app.id, &key).await;
+                audit(&state.pool, access, &app.id, "denied").await;
+                return Err(ApiError::conflict_code(
+                    "transfer_destination_not_empty",
+                    "the destination prefix already holds objects; use a fresh prefix",
+                ));
+            }
+            Some(guard)
+        }
         Claim::Replay(receipt) => {
             audit(&state.pool, access, &app.id, "ok").await;
-            return Ok(receipt);
+            return Ok(*receipt);
         }
         Claim::Mismatch => {
             audit(&state.pool, access, &app.id, "denied").await;
@@ -610,10 +704,16 @@ pub async fn export(
                 "a previous export for this operationKey failed; use a new operationKey",
             ));
         }
-    }
+    };
     match run(state, &app, configured, &destination, &key).await {
         Ok(receipt) => {
-            complete(&state.pool, &app.id, &key, &receipt).await?;
+            if let Err(error) = complete(&state.pool, &app.id, &key, &receipt).await {
+                // Close the claim even when the receipt write failed: a
+                // "running" row with no usable receipt blocks the key.
+                mark_failed(&state.pool, &app.id, &key).await;
+                audit(&state.pool, access, &app.id, "failed").await;
+                return Err(error);
+            }
             audit(&state.pool, access, &app.id, "ok").await;
             Ok(receipt)
         }
@@ -643,18 +743,23 @@ fn split_bucket_uri(uri: &str) -> Result<(String, String), Failure> {
 }
 
 /// One copied source object: read, upload with metadata, verify, record.
+struct CopyContext<'a> {
+    source: &'a transfer::Store,
+    source_keys: &'a transfer::Keys,
+    dest: &'a transfer::Store,
+    dest_keys: &'a transfer::Keys,
+    spool_dir: &'a std::path::Path,
+    prefix: &'a str,
+}
+
 async fn copy_object(
-    source: &transfer::Store,
-    source_keys: &transfer::Keys,
-    dest: &transfer::Store,
-    dest_keys: &transfer::Keys,
-    spool_dir: &std::path::Path,
+    ctx: &CopyContext<'_>,
     source_key: &str,
-    dest_key: &str,
     kind: &str,
 ) -> Result<ObjectEntry, Failure> {
-    let spool = transfer::spool_path(spool_dir, "object");
-    let fetched = transfer::fetch_to_file(source, source_keys, source_key, &spool).await?;
+    let dest_key = destination_key(ctx.prefix, source_key);
+    let spool = transfer::spool_path(ctx.spool_dir, "object");
+    let fetched = transfer::fetch_to_file(ctx.source, ctx.source_keys, source_key, &spool).await?;
     if !fetched
         .headers
         .iter()
@@ -669,15 +774,15 @@ async fn copy_object(
         ));
     }
     transfer::put_file(
-        dest,
-        dest_keys,
-        dest_key,
+        ctx.dest,
+        ctx.dest_keys,
+        &dest_key,
         &spool,
         fetched.size,
         &fetched.headers,
     )
     .await?;
-    transfer::verify(dest, dest_keys, dest_key, &fetched).await?;
+    transfer::verify(ctx.dest, ctx.dest_keys, &dest_key, &fetched).await?;
     let _ = tokio::fs::remove_file(&spool).await;
     let content_type = fetched
         .headers
@@ -693,7 +798,7 @@ async fn copy_object(
     Ok(ObjectEntry {
         kind: kind.to_string(),
         source_key: Some(source_key.to_string()),
-        key: dest_key.to_string(),
+        key: dest_key,
         size: fetched.size,
         sha256: fetched.sha256,
         content_type,
@@ -802,6 +907,14 @@ async fn run_inner(
         secret_access_key: configured.secret_access_key.clone(),
         session_token: configured.session_token.clone(),
     };
+    let copy_ctx = CopyContext {
+        source: &source_store,
+        source_keys: &source_keys,
+        dest: &dest_store,
+        dest_keys: &dest_keys,
+        spool_dir,
+        prefix: &destination.prefix,
+    };
 
     let mut objects: Vec<ObjectEntry> = Vec::new();
     let mut cells: Vec<CellView> = Vec::new();
@@ -873,18 +986,7 @@ async fn run_inner(
             }
             // Keep the full source key (`fleets/{slug}/cells/...`) under the
             // operator prefix so an import sees the layout Cello expects.
-            let dest_key = destination_key(&destination.prefix, &object.key);
-            let entry = copy_object(
-                &source_store,
-                &source_keys,
-                &dest_store,
-                &dest_keys,
-                spool_dir,
-                &object.key,
-                &dest_key,
-                "cell",
-            )
-            .await?;
+            let entry = copy_object(&copy_ctx, &object.key, "cell").await?;
             objects.push(entry);
         }
         // A blank owner record, never the source's: the destination claims
@@ -920,18 +1022,7 @@ async fn run_inner(
     let mut r2_objects = transfer::list(&source_store, &source_keys, &r2_prefix).await?;
     r2_objects.sort_by(|a, b| a.key.cmp(&b.key));
     for object in &r2_objects {
-        let dest_key = destination_key(&destination.prefix, &object.key);
-        let entry = copy_object(
-            &source_store,
-            &source_keys,
-            &dest_store,
-            &dest_keys,
-            spool_dir,
-            &object.key,
-            &dest_key,
-            "r2",
-        )
-        .await?;
+        let entry = copy_object(&copy_ctx, &object.key, "r2").await?;
         objects.push(entry);
     }
 
@@ -1001,8 +1092,13 @@ async fn run_inner(
             .into_iter()
             .map(|row| EnvRecord {
                 name: row.name,
-                value: row.value,
+                value: if row.source.is_provisioned() {
+                    String::new()
+                } else {
+                    row.value
+                },
                 updated_at: row.updated_at,
+                source: row.source.as_str().to_string(),
             })
             .collect(),
         secrets: secrets.clone(),
@@ -1258,7 +1354,12 @@ async fn export_git(
         }
         let head = git_head(&bare).await?;
         let path = bundle.to_string_lossy().into_owned();
-        let args = ["bundle", "create", path.as_str(), "--all"];
+        let mut args = vec!["bundle", "create", path.as_str()];
+        if head.is_some() {
+            // `--all` alone excludes a detached HEAD; name it explicitly.
+            args.push("HEAD");
+        }
+        args.push("--all");
         let output = exec::run_cmd_output(
             "git",
             &args,

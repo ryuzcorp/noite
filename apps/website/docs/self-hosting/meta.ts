@@ -12,6 +12,7 @@ export default defineMeta({
     "protection",
     "ci-oidc",
     "operations",
+    "transfer-export",
   ],
   title: "Self-hosting",
 });

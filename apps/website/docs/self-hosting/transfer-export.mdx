@@ -1,0 +1,52 @@
+---
+title: Transfer export
+description: Move one project's portable state to another S3-compatible destination with a held source, verified hashes, and a manifest.
+---
+
+`POST /v2/projects/{id}/transfer/export` copies one project's portable state to an operator-supplied S3 endpoint. It is an instance-level operation: the caller needs `instance:state` (or `instance:admin`) on an instance-scoped grant. A project grant carrying `instance:state` is refused.
+
+The destination keys are never in the request. Set them on the runner:
+
+```bash
+NOITE_TRANSFER_DEST_ENDPOINT=https://s3.example.com
+NOITE_TRANSFER_DEST_ACCESS_KEY_ID=...
+NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY=...
+NOITE_TRANSFER_DEST_REGION=us-east-1        # optional, defaults to AWS_REGION
+# NOITE_TRANSFER_DEST_SESSION_TOKEN=...     # temporary credentials only
+```
+
+The request names only the endpoint, bucket and prefix. The endpoint must match `NOITE_TRANSFER_DEST_ENDPOINT`'s origin; the destination must not be the source store, and its prefix must be empty.
+
+```bash
+curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
+  -H "authorization: Bearer $INSTANCE_STATE_GRANT" \
+  -H "content-type: application/json" \
+  -d '{
+    "operationKey": "move-shop-2026-12-10",
+    "destination": { "endpoint": "https://s3.example.com", "bucket": "migration", "prefix": "shop" }
+  }'
+```
+
+## Before exporting
+
+Hold the project first (`POST /v2/projects/{id}/quiesce`). Export refuses a project whose state is not `held`: hashes describe copied bytes, not a live app.
+
+## What is copied
+
+- `fleets/{slug}/cells/**`, excluding `own.json`, with `content-type`, `content-encoding`, `cache-control`, `content-language`, `content-disposition`, and every `x-amz-meta-*` preserved.
+- A blank owner record per cell: `{"node":"","epoch":E}` at the source epoch. The source node/epoch live only in the manifest. Wake data is never copied; the destination re-seeds it from `cells/`.
+- `fleets/{slug}/r2/**` application objects.
+- One `cello d1 export` SQL dump per database, replayed into scratch SQLite and required to answer `PRAGMA integrity_check` = `ok`.
+- One `git bundle --all` (with `HEAD` named) of the project's mirror, plus refs/tips.
+- `project.json`: project head, state, effective limits, operator env values, and secret **names only**. Runner-provisioned rows (`__VOID_PROXY_TOKEN`, auth defaults) and sealed secrets are name-only and must be re-set at the destination.
+- `manifest.json` last: every exported object's size, SHA-256, content type and `x-amz-meta-*`, plus cells/epochs, D1 dumps, git refs and exclusions.
+
+Every destination object is read back and checked for size, SHA-256 and metadata. A mismatch aborts with a typed 409 and leaves no manifest.
+
+## Idempotency and retries
+
+`operationKey` is the receipt key. Replaying the same key and destination returns the stored receipt; a different destination is `409 idempotency_key_mismatch`. A failed key is closed and needs a new key. A non-empty destination prefix is refused, so a failed partial copy is never silently resumed over.
+
+## Limits
+
+Endpoint-to-object copy is single-request PUT; objects over 5 GiB need multipart and are not supported by this slice. Preview environments (`envs/{slug}/{label}/`) are not exported.

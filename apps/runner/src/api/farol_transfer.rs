@@ -199,7 +199,11 @@ mod tests {
         // Refusals never wrote anything, even though the destination is a
         // live stub.
         assert!(dest_objects.lock().unwrap().is_empty());
-        // The same body is accepted once the caller holds instance:state.
+        // The same body is accepted once the caller holds instance:state and
+        // the source is held.
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
         let instance = grant(&h, &["instance:state"], "instance", None).await;
         let (status, receipt) = call(&h, Some(&instance), &app.id, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -221,6 +225,15 @@ mod tests {
             &app.id,
             "API_KEY",
             "super-secret",
+        )
+        .await
+        .unwrap();
+        crate::db::set_provisioned(
+            &h.state.pool,
+            &app.id,
+            "__VOID_PROXY_TOKEN",
+            "provisioned-token-value",
+            crate::models::EnvSource::VoidProxyToken,
         )
         .await
         .unwrap();
@@ -332,7 +345,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(owner, json!({"node": "", "epoch": 3}));
-        assert!(!map.values().any(|body| body.contains("source-node")));
+        assert!(!map.iter().any(|(key, body)| {
+            !key.starts_with('\u{0}')
+                && key != "exports/shop/manifest.json"
+                && body.contains("source-node")
+        }));
 
         // project.json carries state, limits, plaintext env and secret names
         // only — never the sealed value.
@@ -341,8 +358,20 @@ mod tests {
         assert_eq!(project["project"]["state"], "held");
         assert_eq!(project["env"][0]["name"], "PUBLIC_URL");
         assert_eq!(project["env"][0]["value"], "https://shop.test");
+        assert_eq!(project["env"][0]["source"], "");
+        let provisioned = project["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "__VOID_PROXY_TOKEN")
+            .expect("provisioned token row");
+        assert_eq!(provisioned["value"], "");
+        assert_eq!(provisioned["source"], "void-proxy-token");
         assert_eq!(project["secrets"]["names"], json!(["API_KEY"]));
         assert!(!map.values().any(|body| body.contains("super-secret")));
+        assert!(!map
+            .values()
+            .any(|body| body.contains("provisioned-token-value")));
 
         // The manifest is last and its size/sha256 entries match the bytes
         // actually stored at the destination.
@@ -375,6 +404,9 @@ mod tests {
     async fn export_is_idempotent_by_operation_key() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
         seed_s3_object(
             &h.s3_objects,
             "fleets/shop/cells/do:Room/own.json",
