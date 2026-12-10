@@ -25,7 +25,8 @@ Every app is its own Cello fleet on one host, each in its own cgroup with its ow
 
 | Knob | Default | Effect |
 | --- | --- | --- |
-| `RUNNER_FLEET_MEMORY_MB` | `512` | Per-fleet `memory.max` in MiB (own cgroup per fleet, plus `pids.max`); overridable per app in Settings → Limits → Fleet memory (applies on next spawn) |
+| `RUNNER_FLEET_MEMORY_MB` | `512` | Per-fleet `memory.max` in MiB (own cgroup per fleet); overridable per app in Settings → Limits → Fleet memory (applies on next spawn) |
+| `RUNNER_FLEET_CPU_MAX` | `50000 100000` | Per-fleet `cpu.max` (`quota period`, cgroup v2): half a core by default. The install ceiling, overridable per app as a percent of one core in Settings → Limits → CPU (a project can only lower it) |
 | `RUNNER_FLEET_MAX_RSS_MB` | `0` | Shed threshold in MiB; over it, fleets refuse cells with `503` + `Retry-After` instead of OOM-ing |
 | `RUNNER_FLEET_LOCAL_CACHE_MB` | 1/16 of detected memory, clamped `64`–`512` | Per-fleet Cello hibernated-DB cache (`CELLO_LOCAL_CACHE_MAX_BYTES`); Cello's own default is 2 GiB per node |
 | `RUNNER_FLEET_SPAWN_BATCH` | `1` on ≤ 2 cores, else `2` | Cold fleets started per reconcile pass; restarts are never batched |
@@ -77,6 +78,18 @@ An app idle past its threshold stops costing anything; the next request brings i
 6. Answers 200; Caddy proxies the held request as if the app never slept.
 
 Concurrent requests share one wake (per-app lock), and at most `RUNNER_WAKE_CONCURRENCY` apps (default 4) cold-start at once; the rest queue within the same timeout. Only a failed wake answers `503` — and records a tenant-visible `wake failed` fleet event plus the `wake_failed` sleep counter. A deploy, rollback, or web commit to an asleep app wakes it first; TLS ask treats asleep apps as live so certificates renew. First-request cost after a quiet day: one cold fleet start (Cello boot + ready gate, typically seconds).
+
+## Per-project fleet caps
+
+Each fleet leaf carries `memory.max`, `cpu.max` and `pids.max`; a project can lower any of them through **Settings → Limits** (`PUT …/limits`, `PATCH …/settings`, or the initial `limits` object on `POST /v2/projects`). On `PUT …/limits` and in the create object, an omitted field and an explicit `null` both clear to the install value; `PATCH …/settings` leaves an omitted field unchanged and resets on `null`. Swap is always `0` and cannot be raised through limits.
+
+| Field | Range | Default | Effect |
+| --- | --- | --- | --- |
+| Fleet memory (`memoryMb`) | `64`–ceiling | `RUNNER_FLEET_MEMORY_MB` | `memory.max` in MiB. In `multi`/`hosted` the ceiling is `RUNNER_FLEET_MEMORY_MAX_MB`; single installs accept up to `1048576` |
+| CPU (`cpuMaxPercent`) | `1`–ceiling | install `RUNNER_FLEET_CPU_MAX` | `cpu.max` quota as percent of one core (`100` = one core, `250` = 2.5 cores), rendered on the install's period. The ceiling is the install quota (`50000 100000` → `50`). A project can only lower it; `null` restores the install value |
+| pids (`pidsMax`) | `64`–`4096` | `4096` (`FLEET_PIDS_MAX`) | `pids.max` processes and threads. The ceiling is the install cap; a project can only lower it |
+
+`GET …/limits` reports the project's own values; the v1 `/v1/apps/{id}/limits` view adds `defaults` with `memoryMb`, `cpuMaxPercent`/`cpuMaxPercentMax` and `pidsMax`/`pidsMaxMax`. `/ready` reports the same install ceilings under `fleet_limits` (`memory_mb`, `cpu_max`, `cpu_max_percent`, `cpu_max_percent_max`, `pids_max`) for `make doctor`. New values apply on the next fleet spawn.
 
 ## Data retention
 

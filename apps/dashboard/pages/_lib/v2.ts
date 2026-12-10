@@ -663,6 +663,8 @@ export interface SettingsLimits {
   clientRpm?: number | null;
   appRpm?: number | null;
   memoryMb?: number | null;
+  cpuMaxPercent?: number | null;
+  pidsMax?: number | null;
   sleepAfterS?: number | null;
   monthlyCap?: number | null;
   indexPolicy?: string | null;
@@ -683,6 +685,8 @@ export interface PatchSettingsBody {
   clientRpm?: number | null;
   appRpm?: number | null;
   memoryMb?: number | null;
+  cpuMaxPercent?: number | null;
+  pidsMax?: number | null;
   sleepAfterS?: number | null;
   monthlyCap?: number | null;
   indexPolicy?: string | null;
@@ -704,6 +708,8 @@ export interface PutLimitsBody {
   clientRpm?: number | null;
   appRpm?: number | null;
   memoryMb?: number | null;
+  cpuMaxPercent?: number | null;
+  pidsMax?: number | null;
   sleepAfterS?: number | null;
   monthlyCap?: number | null;
   indexPolicy?: string | null;

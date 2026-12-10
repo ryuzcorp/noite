@@ -35,6 +35,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_300_to_301(conn).await?;
                 version = 301;
             }
+            301 => {
+                step_301_to_302(conn).await?;
+                version = 302;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -205,6 +209,52 @@ async fn rebuild_principal_300_to_301(conn: &mut SqliteConnection) -> anyhow::Re
     }
 }
 
+/// 301 → 302: add the per-project fleet CPU and pids caps to `app_limit`
+/// (stack spec §4.4: `cpu.max`, `memory.max`, `pids.max` set through
+/// `PUT …/limits`). Two additive `ALTER TABLE ADD COLUMN` statements; SQLite
+/// refuses a duplicate column, so each is guarded by `pragma_table_info` and
+/// a crash between the ALTER and the stamp re-runs cleanly.
+///
+/// A database without `app_limit` (only the narrow identity fixtures) skips
+/// the step: the schema apply that follows creates the full table shape.
+pub(crate) async fn step_301_to_302(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'app_limit'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe app_limit before the additive step")?;
+    if present == 0 {
+        return Ok(());
+    }
+    for (column, ddl) in [
+        (
+            "cpu_max_percent",
+            "ALTER TABLE app_limit ADD COLUMN cpu_max_percent INTEGER",
+        ),
+        (
+            "pids_max",
+            "ALTER TABLE app_limit ADD COLUMN pids_max INTEGER",
+        ),
+    ] {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('app_limit') WHERE name = ?",
+        )
+        .bind(column)
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("probe app_limit.{column}"))?;
+        if exists == 0 {
+            sqlx::query(ddl)
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("add app_limit.{column}"))?;
+        }
+    }
+    tracing::info!("migrated app_limit to schema 302 (per-project cpu/pids caps)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,7 +372,10 @@ mod tests {
         .await
         .expect("migrate");
         // All identity rows survive, with the new stamp.
-        assert_eq!(counts(&mut conn).await, (2, 2, 1, 1, 301));
+        assert_eq!(
+            counts(&mut conn).await,
+            (2, 2, 1, 1, crate::schema_version::SCHEMA_VERSION)
+        );
         // The grant still joins its principal: the FK survived the rebuild.
         let joined: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM main.grant g JOIN principal p ON p.id = g.principal_id",
@@ -367,15 +420,60 @@ mod tests {
         )
         .await
         .expect("re-run after the crash");
-        assert_eq!(counts(&mut conn).await, (2, 2, 1, 1, 301));
+        assert_eq!(
+            counts(&mut conn).await,
+            (2, 2, 1, 1, crate::schema_version::SCHEMA_VERSION)
+        );
+    }
+
+    /// The additive 301 → 302 step keeps the limit rows and adds both
+    /// columns; running it twice (a crash before the stamp) is a no-op.
+    #[tokio::test]
+    async fn migrate_301_to_302_adds_limit_columns_and_keeps_rows() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE app_limit (
+               app_id TEXT PRIMARY KEY NOT NULL,
+               client_rpm INTEGER,
+               app_rpm INTEGER,
+               memory_mb INTEGER,
+               sleep_after_s INTEGER,
+               updated_at TEXT NOT NULL
+             );
+             INSERT INTO app_limit (app_id, client_rpm, app_rpm, memory_mb, sleep_after_s, updated_at)
+             VALUES ('proj-1', 120, 300, 512, 900, '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 301;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("301 app_limit fixture");
+        step_301_to_302(&mut conn).await.expect("first step");
+        step_301_to_302(&mut conn).await.expect("re-run is a no-op");
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('app_limit') WHERE name IN ('cpu_max_percent', 'pids_max') ORDER BY name",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("columns");
+        assert_eq!(
+            columns,
+            vec!["cpu_max_percent".to_string(), "pids_max".to_string()]
+        );
+        let kept: (i64, i64, i64) = sqlx::query_as(
+            "SELECT client_rpm, memory_mb, sleep_after_s FROM app_limit WHERE app_id = 'proj-1'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("row kept");
+        assert_eq!(kept, (120, 512, 900));
     }
 
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 301, 302)
+        let err = run(&mut conn, 302, 303)
             .await
-            .expect_err("no 301->302 step");
+            .expect_err("no 302->303 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }
@@ -383,7 +481,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_leaves_fk_enforcement_on() {
         let mut conn = memory_300().await;
-        run(&mut conn, 300, 301).await.expect("migrate");
+        run(&mut conn, 300, 302).await.expect("migrate");
         let fks: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(&mut conn)
             .await

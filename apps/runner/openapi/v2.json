@@ -2066,6 +2066,13 @@
               "null"
             ]
           },
+          "cpuMaxPercent": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "desiredState": {
             "type": [
               "string",
@@ -2093,6 +2100,13 @@
             ]
           },
           "monthlyCap": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pidsMax": {
             "format": "int64",
             "type": [
               "integer",
@@ -2556,6 +2570,14 @@
               "null"
             ]
           },
+          "cpuMaxPercent": {
+            "description": "Fleet CPU quota as percent of one core (`None` = the install\n`RUNNER_FLEET_CPU_MAX`; 100 = one core).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "indexPolicy": {
             "type": [
               "string",
@@ -2578,6 +2600,14 @@
             ]
           },
           "monthlyCap": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pidsMax": {
+            "description": "Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).",
             "format": "int64",
             "type": [
               "integer",
@@ -3474,6 +3504,14 @@
               "null"
             ]
           },
+          "cpuMaxPercent": {
+            "description": "Fleet CPU quota as percent of one core (`None` = the install\n`RUNNER_FLEET_CPU_MAX`).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "indexPolicy": {
             "type": "string"
           },
@@ -3493,6 +3531,14 @@
             ]
           },
           "monthlyCap": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pidsMax": {
+            "description": "Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).",
             "format": "int64",
             "type": [
               "integer",

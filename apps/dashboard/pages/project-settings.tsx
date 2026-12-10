@@ -75,6 +75,8 @@ const LIMIT_FIELDS = [
   { key: "clientRpm", label: "Client RPM (empty = default)" },
   { key: "appRpm", label: "App RPM (empty = default)" },
   { key: "memoryMb", label: "Memory MB (empty = default)" },
+  { key: "cpuMaxPercent", label: "CPU percent of one core (empty = install ceiling)" },
+  { key: "pidsMax", label: "Max processes/threads (empty = install cap)" },
   { key: "sleepAfterS", label: "Sleep after seconds (empty = default)" },
 ] as const;
 
@@ -85,6 +87,8 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
   const clientRpm = atom("");
   const appRpm = atom("");
   const memoryMb = atom("");
+  const cpuMaxPercent = atom("");
+  const pidsMax = atom("");
   const sleepAfterS = atom("");
   const confirm = atom<OpsConfirm>({ _tag: "Idle" });
   const pending = atom<{ action: string; hostname: string }>({ action: "", hostname: "" });
@@ -115,6 +119,8 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
       clientRpm.set(next.limits.clientRpm?.toString() ?? "");
       appRpm.set(next.limits.appRpm?.toString() ?? "");
       memoryMb.set(next.limits.memoryMb?.toString() ?? "");
+      cpuMaxPercent.set(next.limits.cpuMaxPercent?.toString() ?? "");
+      pidsMax.set(next.limits.pidsMax?.toString() ?? "");
       sleepAfterS.set(next.limits.sleepAfterS?.toString() ?? "");
     } catch (error) {
       fail(error);
@@ -179,6 +185,8 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
           appRpm: limitValue(appRpm()),
           clientRpm: limitValue(clientRpm()),
           memoryMb: limitValue(memoryMb()),
+          cpuMaxPercent: limitValue(cpuMaxPercent()),
+          pidsMax: limitValue(pidsMax()),
           sleepAfterS: limitValue(sleepAfterS()),
         });
         const next = settings();
@@ -210,7 +218,7 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
   const failureSnapshot = failure();
   const confirmState = confirm();
   const current = settings();
-  const limitAtoms = { appRpm, clientRpm, memoryMb, sleepAfterS };
+  const limitAtoms = { appRpm, clientRpm, memoryMb, cpuMaxPercent, pidsMax, sleepAfterS };
   return (
     <div class={stylex.attrs(styles.stack).class}>
       <section aria-label="Project settings" class={card()}>

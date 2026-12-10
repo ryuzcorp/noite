@@ -581,6 +581,7 @@ impl SideProvisioner for CelloSideProvisioner {
                     &fleet_key,
                     u64::from(self.config.fleet_memory_mb),
                     &self.config.fleet_cpu_max,
+                    crate::host::cgroups::FLEET_PIDS_MAX,
                 ) {
                     Ok(dir) => Some(dir),
                     Err(e) => {
