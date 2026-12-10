@@ -42,17 +42,24 @@
 //!   prefix. Backups under `backups/` are outside the fleet prefix and never
 //!   counted. There is no separate DO kind and no per-database split.
 //!
-//! Wire identity and cursor semantics (`feedVersion: 2`): every record carries
+//! Wire identity and cursor semantics (`feedVersion: 3`): every record carries
 //! a stable `recordId` (never an index; build records name their persisted
 //! receipt) so a minute window holding several builds does not collapse them.
 //! Every non-empty page carries `resumeCursor`, the cursor of the last
 //! emitted record — including the final page — while `nextCursor` keeps its
 //! has-more-only meaning. Consumers commit `resumeCursor` as their checkpoint.
+//! Version 3 is additive on v2: the same IDs, resume cursor and `d1_bytes`
+//! samples, plus the optional measured `builderMs` below.
 //!
 //! Build `value` is admission-to-terminal wall clock, not measured builder
 //! time. `source` names the persisted receipt (`deploy` or `build`) and
 //! `gapMs`, when the receipt records a start, is the pre-build queue time
-//! included in the value. No estimated builder field is reported.
+//! included in the value. `builderMs`, when the receipt persisted schema
+//! 303's `build_stage_ms`, is the measured tenant builder-stage time (CI
+//! workflow, package install and build command) only — never estimated from
+//! `value` or `gapMs`. A measured sub-millisecond stage is a real `0`; an
+//! absent measurement is omitted (unknown), including pre-build rejects,
+//! crashed runs and rows written before the measurement existed.
 //!
 //! At-least-once: counter kinds are stable per `(project, kind, window)`,
 //! but the storage gauges re-emit while their hour is current — a consumer
@@ -122,6 +129,12 @@ pub struct UsageRecord {
     /// Never a claim about measured builder time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gap_ms: Option<i64>,
+    /// `build_ms` only: the persisted schema-303 `build_stage_ms`
+    /// measurement — tenant install/workflow/build-command window — when the
+    /// receipt stored one. Never estimated from `value` or `gapMs`; omitted
+    /// when unknown, and a measured sub-millisecond stage is a real `0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder_ms: Option<i64>,
     /// Intra-window resume position (`updated_at|id` for `build_ms`, empty
     /// otherwise): never serialized, so the wire shape is unchanged. Several
     /// terminal deploys can share one `(window, project, kind)`; without a
@@ -137,9 +150,10 @@ pub struct UsageRecord {
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsagePage {
-    /// Feed semantics version: 2 certifies stable `recordId` on every record,
-    /// `resumeCursor` on every non-empty page, and revision-checked
-    /// `d1_bytes` samples. Absent on pre-v2 feeds.
+    /// Feed semantics version: 3 certifies v2's stable `recordId` on every
+    /// record, `resumeCursor` on every non-empty page and revision-checked
+    /// `d1_bytes` samples, plus the optional measured `builderMs` on
+    /// `build_ms` attempts. Additive on v2; absent on pre-v2 feeds.
     pub feed_version: u32,
     /// Records in `(window, project, kind)` order, at most the limit.
     pub records: Vec<UsageRecord>,
@@ -208,7 +222,7 @@ const KINDS: &[&str] = &[
 ];
 
 /// This build's feed semantics (`UsagePage::feed_version`).
-const FEED_VERSION: u32 = 2;
+const FEED_VERSION: u32 = 3;
 
 /// A parsed page cursor: the `(window, project, kind)` triple plus the
 /// optional intra-window resume position. Only `build_ms` pages carry a
@@ -531,6 +545,7 @@ async fn requests_after(
             sampled_at: None,
             source: None,
             gap_ms: None,
+            builder_ms: None,
         })
         .collect())
 }
@@ -560,9 +575,9 @@ async fn builds_after(
     // The position is the cursor's `updated_at|id` (or empty for a plain
     // minute floor); splitting keeps a stray `|` from shifting the keyset.
     let (pos_updated_at, pos_id) = pos.and_then(|raw| raw.rsplit_once('|')).unwrap_or(("", ""));
-    let rows: Vec<(String, String, String, String)> = if let Some(project) = project {
+    let rows: Vec<(String, String, String, String, Option<i64>)> = if let Some(project) = project {
         sqlx::query_as(
-            "SELECT app_id, created_at, updated_at, id FROM deploy \
+            "SELECT app_id, created_at, updated_at, id, build_stage_ms FROM deploy \
              WHERE app_id = ? AND status IN ('success','failed','cancelled','stalled') \
              AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
              OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
@@ -580,7 +595,7 @@ async fn builds_after(
         .await
     } else {
         sqlx::query_as(
-            "SELECT app_id, created_at, updated_at, id FROM deploy \
+            "SELECT app_id, created_at, updated_at, id, build_stage_ms FROM deploy \
              WHERE status IN ('success','failed','cancelled','stalled') \
              AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
              OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
@@ -601,7 +616,7 @@ async fn builds_after(
         ApiError::internal("internal error")
     })?;
     let mut records = Vec::new();
-    for (project, created_at, updated_at, id) in rows {
+    for (project, created_at, updated_at, id, builder_ms) in rows {
         let window = minute_of(&updated_at);
         if window.as_str() < since || window.as_str() < floor {
             continue;
@@ -620,6 +635,7 @@ async fn builds_after(
             sampled_at: None,
             source: Some("deploy".to_string()),
             gap_ms: None,
+            builder_ms,
         });
         if records.len() >= want {
             break;
@@ -627,6 +643,10 @@ async fn builds_after(
     }
     Ok(records)
 }
+
+/// One terminal build-check row: `(project, created_at, updated_at, id,
+/// started_at, build_stage_ms)`.
+type BuildCheckRow = (String, String, String, String, Option<String>, Option<i64>);
 
 /// Non-serving build checks meter like deploys: one `build_ms` record per
 /// terminal `project_build` row, wall ms from acceptance to close, windowed
@@ -642,10 +662,10 @@ async fn build_checks_after(
     want: usize,
 ) -> Result<Vec<UsageRecord>, ApiError> {
     let (pos_updated_at, pos_id) = pos.and_then(|raw| raw.rsplit_once('|')).unwrap_or(("", ""));
-    let rows: Vec<(String, String, String, String, Option<String>)> =
+    let rows: Vec<BuildCheckRow> =
         if let Some(project) = project {
             sqlx::query_as(
-                "SELECT project_id, created_at, updated_at, id, started_at FROM project_build \
+                "SELECT project_id, created_at, updated_at, id, started_at, build_stage_ms FROM project_build \
              WHERE project_id = ? AND status IN ('success','failed','stale') \
              AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
              OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
@@ -663,7 +683,7 @@ async fn build_checks_after(
             .await
         } else {
             sqlx::query_as(
-                "SELECT project_id, created_at, updated_at, id, started_at FROM project_build \
+                "SELECT project_id, created_at, updated_at, id, started_at, build_stage_ms FROM project_build \
              WHERE status IN ('success','failed','stale') \
              AND (substr(updated_at, 1, 16) > substr(?, 1, 16) \
              OR (substr(updated_at, 1, 16) = substr(?, 1, 16) \
@@ -684,7 +704,7 @@ async fn build_checks_after(
             ApiError::internal("internal error")
         })?;
     let mut records = Vec::new();
-    for (project, created_at, updated_at, id, started_at) in rows {
+    for (project, created_at, updated_at, id, started_at, builder_ms) in rows {
         let window = minute_of(&updated_at);
         if window.as_str() < since || window.as_str() < floor {
             continue;
@@ -711,6 +731,7 @@ async fn build_checks_after(
             sampled_at: None,
             source: Some("build".to_string()),
             gap_ms,
+            builder_ms,
         });
         if records.len() >= want {
             break;
@@ -769,6 +790,7 @@ async fn hourly_after(
                 sampled_at: None,
                 source: None,
                 gap_ms: None,
+                builder_ms: None,
             });
         }
         if kinds.contains(&"memory_bytes") {
@@ -782,6 +804,7 @@ async fn hourly_after(
                 sampled_at: None,
                 source: None,
                 gap_ms: None,
+                builder_ms: None,
             });
         }
     }
@@ -844,6 +867,7 @@ async fn logs_after(
             sampled_at: None,
             source: None,
             gap_ms: None,
+            builder_ms: None,
         })
         .collect())
 }
@@ -928,6 +952,7 @@ async fn d1_gauges(
             sampled_at: Some(gauge.sampled_at),
             source: None,
             gap_ms: None,
+            builder_ms: None,
         });
     }
     records
@@ -972,6 +997,7 @@ async fn storage_gauges(
                 sampled_at: None,
                 source: None,
                 gap_ms: None,
+                builder_ms: None,
             });
         }
         if kinds.contains(&"durable_bytes") {
@@ -985,6 +1011,7 @@ async fn storage_gauges(
                 sampled_at: None,
                 source: None,
                 gap_ms: None,
+                builder_ms: None,
             });
         }
     }
@@ -1156,6 +1183,7 @@ mod tests {
             sampled_at: None,
             source: None,
             gap_ms: None,
+            builder_ms: None,
         };
         let cursor = page_cursor(&record);
         assert_eq!(cursor, "2026-12-09T07:42:00Z|abc|requests");
@@ -1175,6 +1203,7 @@ mod tests {
             sampled_at: None,
             source: Some("deploy".to_string()),
             gap_ms: None,
+            builder_ms: None,
         };
         let cursor = page_cursor(&build);
         assert_eq!(
@@ -1595,6 +1624,180 @@ mod tests {
         h.finish().await;
     }
 
+    /// The schema-303 builder measurement rides the existing `build_ms`
+    /// attempt record: a stored positive (including a failed attempt) and a
+    /// stored zero both surface as `builderMs`, an unmeasured receipt omits
+    /// the field, and an in-flight attempt never reports. Deploy and
+    /// build-check rows share one completion minute, so walking `limit=2`
+    /// also proves the stable IDs and the resume cursor across both tables.
+    #[tokio::test]
+    async fn build_attempts_report_measured_builder_ms() {
+        let h = Harness::new().await;
+        let app = h.seed_app("usage-builder-field").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let base = minutes_ago(25);
+        let at = |secs: i64| {
+            (base + chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%S.000Z")
+                .to_string()
+        };
+        let since = (base - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:00Z")
+            .to_string();
+        let mut ids = Vec::new();
+        for (sha, status, created, updated, stage) in [
+            ("zero", "success", 0, 10, Some(0_i64)),
+            ("positive", "failed", 2, 20, Some(1_234_i64)),
+            ("unknown", "success", 3, 30, None),
+        ] {
+            let id = new_id();
+            ids.push(id.clone());
+            sqlx::query(
+                "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at, build_stage_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&app.id)
+            .bind(sha)
+            .bind(status)
+            .bind(at(created))
+            .bind(at(updated))
+            .bind(stage)
+            .execute(&h.state.pool)
+            .await
+            .expect("seed deploy");
+        }
+        // A non-terminal row is not an attempt; it never reports, measured or
+        // not.
+        sqlx::query(
+            "INSERT INTO deploy (id, app_id, sha, status, created_at, updated_at, build_stage_ms) \
+             VALUES (?, ?, 'running', 'building', ?, ?, 999)",
+        )
+        .bind(new_id())
+        .bind(&app.id)
+        .bind(at(4))
+        .bind(at(40))
+        .execute(&h.state.pool)
+        .await
+        .expect("seed in-flight deploy");
+        let check = new_id();
+        ids.push(check.clone());
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, \
+              created_at, updated_at, started_at, finished_at, build_stage_ms) \
+             VALUES (?, ?, 'refs/drafts/d1', 'check', '', 'success', '', 0, ?, ?, ?, ?, 777)",
+        )
+        .bind(&check)
+        .bind(&app.id)
+        .bind(at(5))
+        .bind(at(50))
+        .bind(at(6))
+        .bind(at(50))
+        .execute(&h.state.pool)
+        .await
+        .expect("seed build check");
+        // Each page records the cursor that produced it, so a re-fetch can
+        // prove the same rows resume under the same IDs.
+        let mut pages: Vec<(Option<String>, Vec<serde_json::Value>)> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..4 {
+            let uri = match &cursor {
+                Some(c) => format!(
+                    "/v2/usage?project={}&kind=build_ms&limit=2&since={since}&cursor={c}",
+                    app.id
+                ),
+                None => format!(
+                    "/v2/usage?project={}&kind=build_ms&limit=2&since={since}",
+                    app.id
+                ),
+            };
+            let (status, page) = http(&h, &uri, Some(&service)).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(page["feedVersion"], 3);
+            let records: Vec<serde_json::Value> =
+                page["records"].as_array().expect("records").to_vec();
+            if records.is_empty() {
+                break;
+            }
+            let terminal = page.get("nextCursor").is_none();
+            pages.push((cursor.clone(), records));
+            cursor = page["nextCursor"].as_str().map(str::to_string);
+            if terminal {
+                break;
+            }
+        }
+        assert_eq!(pages.len(), 2, "four attempts, two per page");
+        let mut record_by_id = std::collections::HashMap::new();
+        for (_, records) in &pages {
+            for record in records {
+                let rid = record["recordId"].as_str().expect("recordId").to_string();
+                assert!(
+                    record_by_id.insert(rid.clone(), record.clone()).is_none(),
+                    "duplicate {rid}"
+                );
+            }
+        }
+        assert_eq!(record_by_id.len(), 4, "in-flight attempt stays hidden");
+        let zero = record_by_id
+            .get(&format!("build_ms:deploy:{}", ids[0]))
+            .expect("zero-stage attempt");
+        assert_eq!(zero["builderMs"], 0, "a measured zero is real");
+        assert_eq!(zero["value"], 10_000, "value stays wall clock");
+        let failed = record_by_id
+            .get(&format!("build_ms:deploy:{}", ids[1]))
+            .expect("failed attempt is still metered");
+        assert_eq!(failed["builderMs"], 1_234);
+        assert_eq!(failed["value"], 18_000);
+        assert_eq!(failed["source"], "deploy");
+        let unknown = record_by_id
+            .get(&format!("build_ms:deploy:{}", ids[2]))
+            .expect("unmeasured attempt");
+        assert!(
+            unknown.get("builderMs").is_none(),
+            "NULL is unknown, omitted, never estimated"
+        );
+        let check = record_by_id
+            .get(&format!("build_ms:build:{}", ids[3]))
+            .expect("measured build check");
+        assert_eq!(check["builderMs"], 777);
+        assert_eq!(check["gapMs"], 1_000);
+        assert_eq!(check["source"], "build");
+        assert!(
+            record_by_id.values().all(|r| r["value"] != 999),
+            "a non-terminal row's stored stage never leaks"
+        );
+        // The old page cursor still resumes: fetching page 2 again with the
+        // exact `nextCursor` page 1 returned yields the same rows and IDs.
+        let page2_cursor = pages[1].0.as_deref();
+        let (status, again) = http(
+            &h,
+            &format!(
+                "/v2/usage?project={}&kind=build_ms&limit=2&since={since}&cursor={}",
+                app.id,
+                page2_cursor.expect("page 2 was reached through nextCursor")
+            ),
+            Some(&service),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let again_ids: Vec<String> = again["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .map(|r| r["recordId"].as_str().expect("recordId").to_string())
+            .collect();
+        assert_eq!(
+            again_ids,
+            vec![
+                format!("build_ms:deploy:{}", ids[2]),
+                format!("build_ms:build:{}", ids[3])
+            ],
+            "resume keeps the stable attempt IDs"
+        );
+        h.finish().await;
+    }
+
     // --- authoritative d1_bytes meter (background sampler) -----------------
 
     fn fake_cello(tag: &str) -> (crate::testutil::TempDir, String) {
@@ -1720,7 +1923,7 @@ mod tests {
         let report = crate::host::d1_usage::sample_tick(&h.state.pool, &h.state.config).await;
         assert_eq!((report.sampled, report.omitted), (1, 0));
         let page = d1_records(&h, &token, &app.id).await;
-        assert_eq!(page["feedVersion"], 2);
+        assert_eq!(page["feedVersion"], 3);
         let records = page["records"].as_array().expect("records");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["kind"], "d1_bytes");
@@ -1936,7 +2139,7 @@ mod tests {
             };
             let (status, page) = http(&h, &uri, Some(&token)).await;
             assert_eq!(status, axum::http::StatusCode::OK);
-            assert_eq!(page["feedVersion"], 2);
+            assert_eq!(page["feedVersion"], 3);
             let records = page["records"].as_array().expect("records");
             if records.is_empty() {
                 assert!(page.get("resumeCursor").is_none());
@@ -2013,7 +2216,7 @@ mod tests {
         };
         let (status, first) = http(&h, &uri(None), Some(&service)).await;
         assert_eq!(status, axum::http::StatusCode::OK);
-        assert_eq!(first["feedVersion"], 2);
+        assert_eq!(first["feedVersion"], 3);
         let first_records = first["records"].as_array().expect("records");
         assert_eq!(first_records.len(), 1);
         let first_id = first_records[0]["recordId"].as_str().expect("recordId");
