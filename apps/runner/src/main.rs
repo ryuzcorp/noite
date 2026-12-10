@@ -363,9 +363,16 @@ async fn main() -> anyhow::Result<()> {
         tenancy = %config.tenancy.as_str(),
         "tenant bucket credentials"
     );
+    // Hosted strangers never hold the store's root keys, so a root fallback
+    // refuses the boot instead of warning (stack spec §4.4). This is the
+    // post-probe re-check for `auto`: `validate` already refused a provider
+    // that was root before the bucket answered.
+    if let Some(refusal) = config.hosted_credentials_refusal() {
+        anyhow::bail!("{refusal}");
+    }
     if !config.credentials.is_scoped() && config.tenancy.enforces_isolation() {
         tracing::warn!(
-            "multi/hosted-tenant install runs fleets with the root bucket keys: \
+            "multi-tenant install runs fleets with the root bucket keys: \
              a compromised fleet process can reach every prefix (SPEC, Scoped credentials)"
         );
     }

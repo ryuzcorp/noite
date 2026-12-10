@@ -2668,6 +2668,33 @@ impl Config {
         Ok(())
     }
 
+    /// Why `hosted` cannot boot with these credentials, if it cannot:
+    /// mutually hostile strangers require prefix-scoped keys per project, so
+    /// the root fallback `multi` names as a warned mode is a refusal here
+    /// (stack spec §4.4). `auto` against an unidentified store is still
+    /// undecided when [`from_env`](Self::from_env) validates; the same call
+    /// after [`resolve_credentials`](Self::resolve_credentials) refuses the
+    /// boot there. Other tenancies always keep the root mode unchanged.
+    pub fn hosted_credentials_refusal(&self) -> Option<String> {
+        if !self.tenancy.is_hosted() {
+            return None;
+        }
+        match &self.credentials {
+            Credentials::Scoped(_) => None,
+            Credentials::Root { reason } => Some(format!(
+                "NOITE_TENANCY=hosted requires prefix-scoped bucket credentials, but the provider \
+                 fell back to the root keys ({reason}); configure R2 temporary credentials \
+                 (NOITE_CREDENTIAL_PROVIDER=r2 with NOITE_R2_ACCOUNT_ID and NOITE_R2_API_TOKEN) or \
+                 an IAM provider for this store, or run NOITE_TENANCY=multi"
+            )),
+            Credentials::Detect => Some(
+                "NOITE_TENANCY=hosted cannot boot until the bucket credentials resolve to a \
+                 scoped provider (NOITE_CREDENTIAL_PROVIDER=auto against an unidentified store)"
+                    .into(),
+            ),
+        }
+    }
+
     /// The instance KEK root for sealed rows. Fails closed while boot has
     /// not loaded it: every credential mint/open path goes through here so
     /// a missing key refuses the operation instead of minting under a
@@ -2876,6 +2903,16 @@ impl Config {
                 "RUNNER_APP_UID_BASE=none with NOITE_TENANCY=hosted: hosted needs one uid per project; set a range"
                     .into(),
             );
+        }
+        // Hosted strangers never share the object store's root keys. A
+        // provider already resolved to root (explicit `root`, missing
+        // `NOITE_R2_*` on R2, a refused minter) refuses the boot here;
+        // `auto` against an unidentified store stays undecided until the
+        // boot probe, which main.rs re-checks with the same helper.
+        if !matches!(self.credentials, Credentials::Detect) {
+            if let Some(refusal) = self.hosted_credentials_refusal() {
+                problems.push(refusal);
+            }
         }
         if self.app_uid_range == 0 {
             problems.push("RUNNER_APP_UID_RANGE must be >= 1".into());
@@ -3682,6 +3719,61 @@ mod tests {
         // Zero range refuses in every mode.
         cfg.app_uid_range = 0;
         assert!(cfg.validate().is_err(), "empty app range");
+    }
+
+    #[test]
+    fn hosted_tenancy_refuses_root_bucket_credentials() {
+        let store = StoreAccess {
+            endpoint: "http://rustfs:9000".into(),
+            identity_endpoint: "http://rustfs:9000".into(),
+            region: "us-east-1".into(),
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+        };
+        let mut cfg = config_for_tests();
+        cfg.tenancy = Tenancy::Hosted;
+        cfg.app_uid_base = Some(APP_UID_BASE);
+        // `auto` against an unidentified store is undecided here: the boot
+        // probe decides, and main.rs re-checks with the same helper.
+        assert!(cfg.validate().is_ok(), "undecided auto still validates");
+        assert!(
+            cfg.hosted_credentials_refusal().is_some(),
+            "the unresolved case refuses once the probe has run"
+        );
+        cfg.credentials = Credentials::configure(ProviderSetting::Rustfs, &store, "noite");
+        assert!(cfg.validate().is_ok(), "scoped credentials boot");
+        assert!(cfg.hosted_credentials_refusal().is_none());
+        // Explicit root, and R2 with no temporary-credentials inputs, both
+        // resolve to root and refuse instead of booting with warnings.
+        for root in [
+            Credentials::Root {
+                reason: "NOITE_CREDENTIAL_PROVIDER=root".into(),
+            },
+            Credentials::configure(ProviderSetting::R2, &store, "noite"),
+        ] {
+            cfg.credentials = root;
+            let error = cfg.validate().expect_err("hosted refuses root keys");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("NOITE_TENANCY=hosted requires prefix-scoped bucket credentials"),
+                "{message}"
+            );
+            assert!(
+                message.contains("NOITE_R2_API_TOKEN"),
+                "the refusal names the R2 fix: {message}"
+            );
+            assert!(cfg.hosted_credentials_refusal().is_some());
+        }
+        // Outside hosted the same provider is the explicit, warned mode.
+        for tenancy in [Tenancy::Multi, Tenancy::Single] {
+            cfg.tenancy = tenancy;
+            assert!(
+                cfg.validate().is_ok(),
+                "{} keeps the root mode",
+                tenancy.as_str()
+            );
+            assert!(cfg.hosted_credentials_refusal().is_none());
+        }
     }
 
     #[test]

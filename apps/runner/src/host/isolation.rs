@@ -61,8 +61,13 @@ pub struct IsolationStatus {
     /// print this next to the failing capabilities.
     pub detail: String,
     /// What tenant fleets hold (SPEC, Scoped credentials): `scoped (...)`
-    /// or `root (<why>)`. Root is an explicit documented mode, not a block.
+    /// or `root (<why>)`. Root is an explicit documented mode in `multi`,
+    /// never in `hosted`: that install refuses to boot with it, and this
+    /// flag keeps `/ready` blocked if such a process ever asks.
     pub credentials: String,
+    /// Whether fleets hold prefix-scoped keys. `hosted` fails closed on
+    /// `false`; `multi` keeps its warned root mode.
+    pub credentials_scoped: bool,
 }
 
 impl IsolationStatus {
@@ -78,11 +83,12 @@ impl IsolationStatus {
     /// `make doctor` report, so an install that loses its nft table or has a
     /// fleet's cgroup refused after boot no longer reads healthy.
     ///
-    /// The credential mode is deliberately not here: root bucket keys in
-    /// `multi` are an explicit, documented mode (`self.detail` records it as a
-    /// warning, `credentials` names it on every answer), not a contained
-    /// failure, and blocking on it would 503 every install on R2, Tigris or
-    /// plain AWS keys.
+    /// Root bucket keys are a hard failure in `hosted` only: `multi` keeps
+    /// them as an explicit, documented mode (`self.detail` records it as a
+    /// warning, `credentials` names it on every answer), and blocking there
+    /// would 503 every install on R2, Tigris or plain AWS keys. `hosted`
+    /// refuses the boot with them, so this entry exists to keep `/ready`
+    /// blocked rather than healthy if a running process ever reports root.
     pub fn failures(&self) -> Vec<String> {
         // The boot snapshot's warnings are already joined in `detail`; the
         // capabilities are added here so a caller that built the status from
@@ -113,7 +119,22 @@ impl IsolationStatus {
         if !nft_ok {
             push(&mut out, format!("egress policy: {nft_detail}"));
         }
+        if let Some(failure) = self.credential_failure() {
+            push(&mut out, failure);
+        }
         out
+    }
+
+    /// The hosted-only credential failure: strangers never share the store's
+    /// root keys, so a hosted status that reports root keeps `/ready` at 503
+    /// even though the install should have refused the boot before serving.
+    fn credential_failure(&self) -> Option<String> {
+        (!self.credentials_scoped && self.tenancy == "hosted").then(|| {
+            format!(
+                "scoped bucket credentials: hosted requires them, tenant fleets would hold the root keys ({})",
+                self.credentials
+            )
+        })
     }
 }
 
@@ -179,12 +200,19 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
     .into_iter()
     .filter_map(|(name, cap)| cap.failure().map(|why| format!("{name}: {why}")))
     .collect();
-    // Root bucket keys in multi/hosted are explicit, not silent: warn loudly here
-    // (and in the boot log, /ready and doctor) without blocking.
+    // Root bucket keys are an explicit, warned mode in multi. Hosted never
+    // reaches this point with them (boot refuses), and if it ever did the
+    // status's `credentials_scoped` keeps `/ready` blocked.
     let credentials = cfg.credentials.summary();
-    if !cfg.credentials.is_scoped() {
-        if cfg.tenancy.enforces_isolation() {
-            tracing::warn!(credentials = %credentials, "multi/hosted-tenant install without scoped bucket keys");
+    let credentials_scoped = cfg.credentials.is_scoped();
+    if !credentials_scoped {
+        if cfg.tenancy.is_hosted() {
+            tracing::error!(
+                credentials = %credentials,
+                "hosted install reports root bucket keys; /ready stays 503"
+            );
+        } else if cfg.tenancy.enforces_isolation() {
+            tracing::warn!(credentials = %credentials, "multi-tenant install without scoped bucket keys");
         }
         problems.push(format!(
             "tenant fleets hold the root bucket keys ({credentials})"
@@ -210,6 +238,7 @@ pub async fn self_check(cfg: &Config, nft_installed: bool) -> IsolationStatus {
         cgroups,
         detail: problems.join("; "),
         credentials,
+        credentials_scoped,
     };
     if status.blocked() {
         tracing::error!(tenancy = %cfg.tenancy.as_str(), problems = ?problems, "isolation self-check failed");
@@ -321,7 +350,7 @@ pub fn harden_data_dir(_cfg: &Config) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{sandbox_unattributed, Tenancy};
+    use super::{sandbox_unattributed, IsolationStatus, Tenancy};
 
     #[test]
     fn degraded_attribution_is_single_or_hosted_without_cgroups_only() {
@@ -423,5 +452,38 @@ mod tests {
         assert_eq!(mode(&leaf), 0o700, "app leaf stays private");
         assert_eq!(mode(&work.join("stray.txt")), 0o600, "stray file private");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Hosted strangers never share the store's root keys: the isolation
+    /// status turns that mode into a `/ready` failure, while multi keeps the
+    /// explicit root mode it documents.
+    #[test]
+    fn hosted_status_blocks_on_root_bucket_keys() {
+        let status = |tenancy: &str, scoped: bool| IsolationStatus {
+            tenancy: tenancy.into(),
+            credentials: if scoped {
+                "scoped (rustfs)".into()
+            } else {
+                "root (NOITE_CREDENTIAL_PROVIDER=root)".into()
+            },
+            credentials_scoped: scoped,
+            ..Default::default()
+        };
+        let hosted_root = status("hosted", false);
+        assert!(
+            hosted_root
+                .credential_failure()
+                .expect("hosted root is a failure")
+                .contains("scoped bucket credentials"),
+            "the failure names the scoped requirement"
+        );
+        assert!(hosted_root
+            .failures()
+            .iter()
+            .any(|f| f.starts_with("scoped bucket credentials:")));
+        assert!(status("hosted", true).credential_failure().is_none());
+        // Multi and single keep the documented root mode.
+        assert!(status("multi", false).credential_failure().is_none());
+        assert!(status("single", false).credential_failure().is_none());
     }
 }
