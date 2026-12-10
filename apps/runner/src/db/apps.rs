@@ -710,6 +710,15 @@ pub struct NewCreatePending<'a> {
     pub body_hash: &'a str,
 }
 
+/// A transfer-destination write embargo written in the create transaction.
+/// The generic kind keeps the primitive reusable; the first kind is the
+/// `/v2` transfer destination.
+pub struct NewWriteEmbargo<'a> {
+    pub kind: &'a str,
+    pub operation_key: &'a str,
+    pub generation: &'a str,
+}
+
 /// Like [`create_app`], but when `pending` is set the app row and its
 /// in-flight create identity commit together, so the row can never exist
 /// without a name a retry can reconcile against.
@@ -719,7 +728,7 @@ pub async fn create_app_with_pending(
     new: NewApp<'_>,
     pending: Option<&NewCreatePending<'_>>,
 ) -> sqlx::Result<App> {
-    create_app_with_pending_and_state(pool, cfg, new, pending, None).await
+    create_app_with_pending_and_state(pool, cfg, new, pending, None, None).await
 }
 
 /// The desire a project created in `initial_state` must carry from its very
@@ -743,6 +752,7 @@ pub async fn create_app_with_pending_and_state(
     new: NewApp<'_>,
     pending: Option<&NewCreatePending<'_>>,
     initial_state: Option<&str>,
+    embargo: Option<&NewWriteEmbargo<'_>>,
 ) -> sqlx::Result<App> {
     let id = new_id();
     let ts = now_iso();
@@ -778,6 +788,21 @@ pub async fn create_app_with_pending_and_state(
         )
         .bind(&id)
         .bind(state)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(embargo) = embargo {
+        sqlx::query(
+            "INSERT INTO project_write_embargo \
+             (app_id, kind, generation, operation_key, phase, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'quarantine', ?, ?)",
+        )
+        .bind(&id)
+        .bind(embargo.kind)
+        .bind(embargo.generation)
+        .bind(embargo.operation_key)
+        .bind(&ts)
         .bind(&ts)
         .execute(&mut *tx)
         .await?;

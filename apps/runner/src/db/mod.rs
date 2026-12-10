@@ -19,6 +19,7 @@ mod credentials;
 pub(crate) use credentials::{mutate_fence, TRANSFER_CLEANUP_LEASE_SECS};
 mod deploys;
 mod domain_cf;
+pub mod embargo;
 mod env;
 pub mod environments;
 mod errors;
@@ -47,6 +48,10 @@ pub use apps::{
     set_project_state, set_project_state_guarded, verified_domain_owner, verify_domain,
     write_app_status, NewApp, NewCreatePending, VerifyOutcome, PROJECT_STATES,
 };
+
+#[cfg(test)]
+pub use apps::NewWriteEmbargo;
+
 pub use compaction::{
     bump_metric_version, delete_compactions_for, delete_compactions_for_slug, get_compacted_hours,
     get_metric_version, mark_hour_compacted, prune_compactions,

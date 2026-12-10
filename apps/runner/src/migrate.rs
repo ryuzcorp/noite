@@ -47,6 +47,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_303_to_304_activated_config_fingerprint(conn).await?;
                 version = 304;
             }
+            304 => {
+                step_304_to_305(conn).await?;
+                version = 305;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -336,6 +340,39 @@ pub(crate) async fn step_303_to_304_activated_config_fingerprint(
             .context("add target_deployment.activated_config_fingerprint")?;
     }
     tracing::info!("migrated target_deployment to schema 304 (activated_config_fingerprint)");
+    Ok(())
+}
+
+/// 304 → 305: add the transfer destination write-embargo row. The table is
+/// empty until a create opts into a destination, so existing projects keep
+/// their writer behavior. `schema.sql` carries the same shape.
+pub(crate) async fn step_304_to_305(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS project_write_embargo (
+            app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('transfer_destination')),
+            generation TEXT NOT NULL,
+            operation_key TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK (phase IN (
+                'quarantine','staging','staged','preparing','released','aborting','aborted')),
+            owner_principal_id TEXT NOT NULL DEFAULT '',
+            claim_token TEXT,
+            staged_sha TEXT,
+            staged_receipt_sha256 TEXT,
+            abort_token TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            staged_at TEXT,
+            prepared_at TEXT,
+            released_at TEXT,
+            aborted_at TEXT
+        )"#,
+    )
+    .execute(&mut *conn)
+    .await
+    .context("create project_write_embargo")?;
+    tracing::info!("migrated to schema 305 (project_write_embargo)");
+
     Ok(())
 }
 
@@ -632,9 +669,9 @@ mod tests {
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 304, 305)
+        let err = run(&mut conn, 305, 306)
             .await
-            .expect_err("no 304->305 step");
+            .expect_err("no 305->306 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }
