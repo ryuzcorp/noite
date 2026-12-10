@@ -289,6 +289,8 @@ pub(crate) enum D1VerifyError {
     DrainUnproven(String),
     #[error("scratch cleanup failed: {0}")]
     Cleanup(String),
+    #[error("scratch cleanup is still pending: {0}")]
+    CleanupPending(String),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("internal: {0}")]
@@ -370,6 +372,67 @@ pub(crate) async fn verify_detached(
             "{error}; additionally, cleanup failed: {cleanup_error}"
         ))),
     }
+}
+
+/// Reap a persisted abandoned operation using runner-side control keys
+/// (never a child grant). The credential-free obligation is the only
+/// authority: its operation id, scratch prefix, endpoint/bucket and work dir
+/// must all match this operation and scratch base. With no obligation only an
+/// empty derived prefix is accepted; a dirty prefix is refused, not deleted.
+pub(crate) async fn reap_persisted_obligation(
+    operation_id: &str,
+    scratch: &ScratchGrant,
+    work_root: &Path,
+) -> Result<(), D1VerifyError> {
+    validate_operation_id(operation_id)?;
+    let scratch_base = normalize_prefix(&scratch.prefix, "scratch prefix", false)?;
+    let derived = format!("{scratch_base}/d1-verify/{operation_id}");
+    let work = work_root.join("d1-verify").join(operation_id);
+    let obligation_path = work.join("obligation.json");
+    let artifact_prefix = if obligation_path.exists() {
+        let obligation: Obligation = serde_json::from_slice(
+            &tokio::fs::read(&obligation_path)
+                .await
+                .map_err(D1VerifyError::Io)?,
+        )
+        .map_err(|_| {
+            D1VerifyError::Cleanup(
+                "persisted scratch obligation is unreadable; refusing to reap".into(),
+            )
+        })?;
+        if obligation.operation_id != operation_id
+            || obligation.scratch_prefix != derived
+            || obligation.endpoint != scratch.store.endpoint
+            || obligation.bucket != scratch.store.bucket
+            || Path::new(&obligation.work_dir) != work
+        {
+            return Err(D1VerifyError::Cleanup(
+                "persisted scratch obligation does not match this operation".into(),
+            ));
+        }
+        obligation.artifact_prefix
+    } else {
+        let listed = transfer::list(&scratch.store, &scratch.keys, &format!("{derived}/")).await?;
+        if !listed.is_empty() {
+            return Err(D1VerifyError::Cleanup(format!(
+                "scratch prefix {derived} holds objects with no obligation; refusing to delete them"
+            )));
+        }
+        if work.exists() {
+            remove_work_dir(work_root, &work, operation_id)?;
+        }
+        return Ok(());
+    };
+    // The artifact side is only used for overlap validation; the cleanup
+    // itself deletes exactly the derived scratch prefix and work dir.
+    let artifact = ArtifactGrant {
+        store: scratch.store.clone(),
+        keys: scratch.keys.clone(),
+        prefix: artifact_prefix,
+        fleet_prefix: String::new(),
+        objects: Vec::new(),
+    };
+    reap_obligation(operation_id, &artifact, scratch, work_root).await
 }
 
 /// Reap what a crashed or cancelled run that established an obligation left

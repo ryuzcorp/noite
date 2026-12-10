@@ -53,12 +53,12 @@ pub use compaction::{
 };
 pub use credentials::{
     all_operator_tokens, all_scoped_credential_handles, delete_scoped_credential,
-    expire_transfer_scoped_credentials, get_operator_token, insert_operator_token,
-    insert_scoped_credential, live_scoped_credential, live_scoped_credentials,
-    mark_app_scoped_credentials_revoking, mark_scoped_credential_revoking,
-    operator_token_scopes_for_app, orphan_operator_token_scopes, orphan_scoped_credentials,
-    remove_app_operator_token_rows, remove_operator_token_row, revoking_scoped_credentials,
-    scoped_credential_handle_exists, scoped_credentials_for_prefix, NewScopedCredential,
+    get_operator_token, insert_operator_token, insert_scoped_credential, live_scoped_credential,
+    live_scoped_credentials, mark_app_scoped_credentials_revoking, mark_scoped_credential_revoking,
+    mark_transfer_revoking_if_stale, operator_token_scopes_for_app, orphan_operator_token_scopes,
+    orphan_scoped_credentials, remove_app_operator_token_rows, remove_operator_token_row,
+    revoking_scoped_credentials, scoped_credential_handle_exists, scoped_credentials_for_prefix,
+    stale_live_transfer_credentials, touch_scoped_credential, NewScopedCredential,
     ScopedCredential, ScopedCredentialState,
 };
 pub use deploys::{

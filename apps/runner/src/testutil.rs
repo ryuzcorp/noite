@@ -424,9 +424,15 @@ pub async fn spawn_stateful_s3_stub() -> (
                         }
                         "DELETE" => {
                             let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
-                            map.remove(key);
-                            map.remove(&meta_key);
-                            ("204 No Content", String::new())
+                            // A test can hold the sentinel to force scratch
+                            // cleanup to fail without changing the harness.
+                            if key.starts_with("d1/") && map.contains_key("\u{0}fail-delete") {
+                                ("500 Internal Server Error", String::new())
+                            } else {
+                                map.remove(key);
+                                map.remove(&meta_key);
+                                ("204 No Content", String::new())
+                            }
                         }
                         // Batch delete (`DeleteObjects ?delete`, what the
                         // prefix wipes use): every `<Key>` in the body is

@@ -179,26 +179,61 @@ pub async fn mark_app_scoped_credentials_revoking(
     Ok(())
 }
 
-/// Mark live one-operation transfer scratch keys older than `older_than_secs`
-/// as revoking. Imports are bounded below the one-hour stale-claim lease, so
-/// a live transfer row older than that has no running verifier; marking it
-/// lets the existing sweep delete the store key after a crash. Rows a live
-/// import still owns are younger and untouched.
-pub async fn expire_transfer_scoped_credentials(
+/// Refresh a live key's lease. Transfer scratch reuse runs this under the
+/// mutation fence, so a sweep that re-checks staleness cannot revoke a key a
+/// retry just adopted.
+pub async fn touch_scoped_credential(pool: &SqlitePool, scope: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE main.scoped_credential SET updated_at = datetime('now') \
+         WHERE scope = ? AND state = ?",
+    )
+    .bind(scope)
+    .bind(ScopedCredentialState::Live)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Live one-operation transfer rows older than the lease. Cleanup uses the
+/// rows' exact scope/prefix and only after the runner-side scratch paths are
+/// confirmed empty; a row refreshed by a retry is no longer returned.
+pub async fn stale_live_transfer_credentials(
     pool: &SqlitePool,
     older_than_secs: i64,
-) -> sqlx::Result<u64> {
+) -> sqlx::Result<Vec<ScopedCredential>> {
+    let modifier = format!("-{older_than_secs} seconds");
+    let rows: Vec<ScopedRow> = sqlx::query_as(
+        "SELECT scope, app_id, handle, prefix, store, state, nonce, ciphertext \
+         FROM main.scoped_credential WHERE state = ? AND scope LIKE 'transfer:%' \
+         AND updated_at <= datetime('now', ?) ORDER BY updated_at",
+    )
+    .bind(ScopedCredentialState::Live)
+    .bind(modifier)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(ScopedCredential::from_row).collect())
+}
+
+/// Atomically mark a transfer key revoking only if it is still live and its
+/// lease has not been refreshed since the sweep observed it. `false` means a
+/// retry adopted the row first; the sweep must keep the key.
+pub async fn mark_transfer_revoking_if_stale(
+    pool: &SqlitePool,
+    scope: &str,
+    older_than_secs: i64,
+) -> sqlx::Result<bool> {
     let modifier = format!("-{older_than_secs} seconds");
     let result = sqlx::query(
         "UPDATE main.scoped_credential SET state = ?, updated_at = datetime('now') \
-         WHERE state = ? AND scope LIKE 'transfer:%' AND updated_at <= datetime('now', ?)",
+         WHERE scope = ? AND state = ? AND updated_at <= datetime('now', ?)",
     )
     .bind(ScopedCredentialState::Revoking)
+    .bind(scope)
     .bind(ScopedCredentialState::Live)
     .bind(modifier)
     .execute(pool)
     .await?;
-    Ok(result.rows_affected())
+    Ok(result.rows_affected() == 1)
 }
 
 /// Every key still awaiting its store delete.

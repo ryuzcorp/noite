@@ -17,7 +17,7 @@ use super::{
     transfer_scratch_credentials, AppCredentials, CredentialProvider, Credentials, MintedKey,
     ProviderSetting, Scope, StoreAccess,
 };
-use crate::config::{config_for_tests, Config, Tenancy};
+use crate::config::{config_for_tests, Config, Tenancy, TransferScratch};
 use crate::db;
 use crate::host::master_key::MasterKey;
 
@@ -146,6 +146,12 @@ impl CredentialProvider for FakeProvider {
 fn test_config(provider: FakeProvider) -> (Config, FakeProvider) {
     let mut cfg = config_for_tests();
     cfg.credentials = Credentials::Scoped(Arc::new(provider.clone()));
+    cfg.transfer_scratch = Some(TransferScratch {
+        endpoint: cfg.s3_endpoint.clone(),
+        bucket: "scratch".into(),
+        prefix: "d1".into(),
+        region: "us-east-1".into(),
+    });
     (cfg, provider)
 }
 
@@ -693,7 +699,7 @@ async fn transfer_scratch_key_is_exact_reused_and_released() {
 }
 
 #[tokio::test]
-async fn stale_transfer_scratch_keys_expire_without_touching_live_work() {
+async fn stale_transfer_scratch_rows_refresh_on_reuse() {
     let (cfg, provider) = test_config(FakeProvider::new());
     let pool = memory_db().await;
     let old_scope = "transfer:app-1:d1-old";
@@ -714,16 +720,32 @@ async fn stale_transfer_scratch_keys_expire_without_touching_live_work() {
     .await
     .unwrap();
 
-    assert_eq!(
-        db::expire_transfer_scoped_credentials(&pool, 3600)
+    let stale = db::stale_live_transfer_credentials(&pool, 3600)
+        .await
+        .unwrap();
+    assert_eq!(stale.len(), 1, "only the aged transfer row is stale");
+    assert_eq!(stale[0].scope, old_scope);
+
+    // A retry adopts the old row at the durable owner check and refreshes its
+    // lease before any sweep can revoke it.
+    transfer_scratch_credentials(&pool, &cfg, "app-1", old_scope, "scratch", old_prefix)
+        .await
+        .expect("reused old key");
+    assert_eq!(provider.mint_count(), 2);
+    assert!(
+        db::stale_live_transfer_credentials(&pool, 3600)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the reused lease is no longer stale"
+    );
+    assert!(
+        !db::mark_transfer_revoking_if_stale(&pool, old_scope, 3600)
             .await
             .unwrap(),
-        1,
-        "only the stale transfer row is marked"
+        "a sweep arriving after reuse cannot mark it revoking"
     );
-    assert!(provider.revoked().is_empty(), "the sweep has not run");
-    assert_eq!(sweep(&pool, &cfg).await, 0);
-    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(provider.revoked().is_empty());
     assert!(
         db::live_scoped_credential(&pool, live_scope)
             .await

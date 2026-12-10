@@ -299,6 +299,12 @@ enum Failure {
     /// up: the winner owns the destination now.
     #[error("the import claim was reclaimed by another caller")]
     ClaimLost,
+    /// Detached D1 bytes (or their scratch process) could not be confirmed
+    /// removed. The operation is not closed: the one-operation key stays live
+    /// and the claim becomes `cleanup`, so a retry or the sweep finishes the
+    /// owned cleanup before anything is revoked.
+    #[error("{message}")]
+    CleanupPending { code: &'static str, message: String },
     #[error("{0}")]
     Internal(anyhow::Error),
 }
@@ -319,6 +325,7 @@ impl Failure {
                 "transfer_claim_lost",
                 "the import finished after another caller reclaimed its claim; retry with a fresh operationKey",
             ),
+            Self::CleanupPending { code, message } => ApiError::conflict_code(code, message),
             Self::Artifact(error) => {
                 if error.is_store_failure() {
                     tracing::warn!(code = error.code(), error = %error, "import artifact store failure");
@@ -548,11 +555,15 @@ async fn import_inner(
     let deadline = Duration::from_secs(state.config.transfer_import.deadline_secs);
     let result = match tokio::time::timeout(
         deadline,
-        install(state, &app, &source, &expected, &key, &token, &spool),
+        install(state, &app, &source, &expected, &key, &spool),
     )
     .await
     {
-        Ok(result) => result,
+        // Completion is not cancellable: once the objects are installed, the
+        // metadata commit runs outside the deadline so a late timeout can
+        // never clear a receipt that committed.
+        Ok(Ok(installed)) => finish_import(state, &app, &key, &token, installed).await,
+        Ok(Err(error)) => Err(error),
         Err(_) => {
             tracing::warn!(
                 deadline_secs = state.config.transfer_import.deadline_secs,
@@ -561,14 +572,22 @@ async fn import_inner(
             // The dropped install may have left a scratch node, prefix or
             // obligation; a cancellation cannot certify a drain, so this only
             // reaps resources — the import still fails and never settles.
-            reap_cancelled_d1(state, &app.id, &key, &source).await;
-            Err(Failure::Conflict {
-                code: "transfer_import_timeout",
-                message: format!(
-                    "the import exceeded its {} s deadline; the destination was cleared and stays held",
-                    state.config.transfer_import.deadline_secs
-                ),
-            })
+            if reap_cancelled_d1(state, &app.id, &key, &source).await {
+                Err(Failure::CleanupPending {
+                    code: "transfer_d1_cleanup_pending",
+                    message: "the import deadline left detached D1 scratch state; cleanup is \
+                              pending and the one-operation key stays live"
+                        .into(),
+                })
+            } else {
+                Err(Failure::Conflict {
+                    code: "transfer_import_timeout",
+                    message: format!(
+                        "the import exceeded its {} s deadline; the destination was cleared and stays held",
+                        state.config.transfer_import.deadline_secs
+                    ),
+                })
+            }
         }
     };
     let _ = tokio::fs::remove_dir_all(&spool).await;
@@ -583,6 +602,14 @@ async fn import_inner(
             // Cleaning here would delete its install, so only close ours.
             audit(state, access, &app.id, "failed").await;
             Err(Failure::ClaimLost.into_api())
+        }
+        Err(error @ Failure::CleanupPending { .. }) => {
+            // Nothing was installed: the D1 gate runs before the first
+            // destination write. Keep the claim resumable and the minted key
+            // live so the same operation can finish the owned cleanup.
+            mark_cleanup(&state.pool, &app.id, &key, &token).await;
+            audit(state, access, &app.id, "failed").await;
+            Err(error.into_api())
         }
         Err(error) => {
             let cleanup = clear_destination(state, &app).await;
@@ -607,9 +634,8 @@ async fn install(
     source: &ArtifactSource,
     expected: &ExpectedTransfer,
     key: &str,
-    token: &str,
     spool_dir: &Path,
-) -> Result<ImportReceipt, Failure> {
+) -> Result<Installed, Failure> {
     let verified = verify_transfer_artifact(source, expected).await?;
     validate_installable(state, &verified).await?;
     let (bucket, fleet_prefix) = split_fleet_bucket(&app.fleet_bucket)?;
@@ -743,6 +769,29 @@ async fn install(
             .map_err(|error| Failure::Internal(error.into()))?;
     }
 
+    let receipt = build_receipt(app, expected, &verified, key)?;
+    Ok(Installed {
+        receipt,
+        project: verified.project,
+    })
+}
+
+/// The installed objects and metadata, with the receipt not yet committed.
+struct Installed {
+    receipt: ImportReceipt,
+    project: ProjectDoc,
+}
+
+/// Commit the receipt and metadata after the cancellable install has returned.
+/// Nothing here runs under the deadline, so a completed receipt can never be
+/// mistaken for a timed-out partial install.
+async fn finish_import(
+    state: &AppState,
+    app: &App,
+    key: &str,
+    token: &str,
+    installed: Installed,
+) -> Result<ImportReceipt, Failure> {
     // The destination must still be held right before its metadata is
     // written; a concurrent activation is refused and the installed objects
     // are cleared by the caller.
@@ -755,18 +804,16 @@ async fn install(
             message: format!("the destination project became {state_name:?} during the import"),
         });
     }
-
-    let receipt = build_receipt(app, expected, &verified, key)?;
     complete(
         &state.pool,
         &app.id,
         key,
         token,
-        &verified.project,
-        &receipt,
+        &installed.project,
+        &installed.receipt,
     )
     .await?;
-    Ok(receipt)
+    Ok(installed.receipt)
 }
 
 /// Stable, path-safe D1 scratch operation id from the destination project
@@ -790,8 +837,25 @@ fn d1_operation_id(project_id: &str, operation_key: &str) -> String {
 /// The manifest's D1 declarations and the durable cell states that carry
 /// them. A declaration absent from `cells` was never materialized at the
 /// source (declared but empty), which is not missing bytes.
-fn d1_inventory(verified: &VerifiedTransfer) -> D1Inventory {
-    D1Inventory {
+fn d1_inventory(verified: &VerifiedTransfer) -> Result<D1Inventory, Failure> {
+    let declared: BTreeSet<&str> = verified.d1.iter().map(|view| view.cell.as_str()).collect();
+    for cell in verified
+        .cells
+        .iter()
+        .filter(|cell| cell.cell.starts_with("__D1Database:"))
+    {
+        if !declared.contains(cell.cell.as_str()) {
+            return Err(Failure::Conflict {
+                code: "transfer_d1_undeclared_cell",
+                message: format!(
+                    "durable D1 cell {} has no verified declaration; refusing to install D1 state \
+                     the detached proof never covered (including a removed-binding export)",
+                    cell.cell
+                ),
+            });
+        }
+    }
+    Ok(D1Inventory {
         declarations: verified
             .d1
             .iter()
@@ -811,7 +875,7 @@ fn d1_inventory(verified: &VerifiedTransfer) -> D1Inventory {
                 epoch: cell.epoch,
             })
             .collect(),
-    }
+    })
 }
 
 /// Whether any declared D1 database has a durable source cell. Only this
@@ -893,7 +957,7 @@ async fn verify_d1_for_import(
     verified: &VerifiedTransfer,
     key: &str,
 ) -> Result<Option<D1VerificationSet>, Failure> {
-    let inventory = d1_inventory(verified);
+    let inventory = d1_inventory(verified)?;
     if !d1_has_materialized(&inventory) {
         return Ok(None);
     }
@@ -971,16 +1035,20 @@ async fn verify_d1_for_import(
         inventory,
     )
     .await;
-    // The child is gone (or never started); release the one-operation key.
-    // A store failure leaves the row marked revoking for the sweep.
-    if let Err(error) =
-        crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope).await
-    {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            scope = %scope,
-            "D1 scratch key release failed; the sweep retries"
-        );
+    // Only release once cleanup is confirmed. A pending cleanup keeps the
+    // minted key live so a retry or the sweep can own the scratch paths;
+    // revoking the only cleanup grant would strand tenant D1 bytes.
+    if !matches!(result, Err(D1VerifyError::CleanupPending(_))) {
+        if let Err(error) =
+            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
+                .await
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                scope = %scope,
+                "D1 scratch key release failed; the sweep retries"
+            );
+        }
     }
     result.map_err(d1_failure)
 }
@@ -1020,15 +1088,37 @@ pub(crate) async fn verify_materialized_d1(
         Err(error) => {
             // The verifier reaps its own path; this retry covers a failed or
             // partial cleanup and never settles the import.
-            if let Err(reap) =
+            if let Err(child_reap) =
                 transfer_d1::reap_obligation(&operation_id, &artifact, &scratch, &runtime.work_root)
                     .await
             {
-                tracing::warn!(
-                    error = %reap,
-                    operation_id,
-                    "D1 verification cleanup failed; the scratch obligation remains for the next attempt"
-                );
+                // The child grant may be unable to finish (store permission,
+                // drain proof, a lost process). Retry the same persisted
+                // obligation with runner-side control keys, constrained to
+                // the exact derived scratch prefix and work dir. No root key
+                // ever reaches the child.
+                let operator_scratch = ScratchGrant {
+                    store: scratch.store.clone(),
+                    keys: operator_keys.clone(),
+                    prefix: scratch.prefix.clone(),
+                };
+                if let Err(operator_reap) = transfer_d1::reap_persisted_obligation(
+                    &operation_id,
+                    &operator_scratch,
+                    &runtime.work_root,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %child_reap,
+                        operator_error = %operator_reap,
+                        operation_id,
+                        "D1 verification cleanup still pending; keeping the one-operation key live"
+                    );
+                    return Err(D1VerifyError::CleanupPending(format!(
+                        "scratch cleanup is not confirmed: {child_reap}; operator cleanup: {operator_reap}"
+                    )));
+                }
             }
             Err(error)
         }
@@ -1061,6 +1151,10 @@ fn d1_failure(error: D1VerifyError) -> Failure {
             message: format!("artifact object {key} failed D1 verification: {detail}"),
         },
         E::Transfer(error) => Failure::Storage(error),
+        E::CleanupPending(message) => Failure::CleanupPending {
+            code: "transfer_d1_cleanup_pending",
+            message,
+        },
         other @ (E::DumpTooLarge { .. }
         | E::DumpUnsupported { .. }
         | E::DumpCorrupt { .. }
@@ -1079,14 +1173,19 @@ fn d1_failure(error: D1VerifyError) -> Failure {
 /// obligation is the only authority for what this operation wrote. The
 /// one-operation key row is the proof an attempt minted anything at all; a
 /// timeout before that point has nothing to reap.
-async fn reap_cancelled_d1(state: &AppState, app_id: &str, key: &str, source: &ArtifactSource) {
+async fn reap_cancelled_d1(
+    state: &AppState,
+    app_id: &str,
+    key: &str,
+    source: &ArtifactSource,
+) -> bool {
     let Some(scratch_cfg) = state.config.transfer_scratch.as_ref() else {
-        return;
+        return false;
     };
     let operation_id = d1_operation_id(app_id, key);
     let scope = d1_scratch_scope(app_id, &operation_id);
     let Some(prefix) = d1_scratch_prefix(&state.config, &operation_id) else {
-        return;
+        return false;
     };
     if crate::db::live_scoped_credential(&state.pool, &scope)
         .await
@@ -1094,10 +1193,10 @@ async fn reap_cancelled_d1(state: &AppState, app_id: &str, key: &str, source: &A
         .flatten()
         .is_none()
     {
-        return;
+        return false;
     }
     // Reuse the row this attempt recorded; never mint a second key just to
-    // clean up. A mismatched row refuses in the credentials helper.
+    // clean up. A mismatched row means cleanup cannot be confirmed.
     let Ok(minted) = crate::host::credentials::transfer_scratch_credentials(
         &state.pool,
         &state.config,
@@ -1108,10 +1207,10 @@ async fn reap_cancelled_d1(state: &AppState, app_id: &str, key: &str, source: &A
     )
     .await
     else {
-        return;
+        return true;
     };
     let Some(store) = d1_scratch_store(&state.config) else {
-        return;
+        return true;
     };
     let scratch = ScratchGrant {
         store,
@@ -1135,24 +1234,52 @@ async fn reap_cancelled_d1(state: &AppState, app_id: &str, key: &str, source: &A
         transfer_d1::reap_obligation(&operation_id, &artifact, &scratch, &runtime.work_root),
     )
     .await;
-    match reaped {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(
-            error = %error,
-            operation_id,
-            "cancelled D1 verification cleanup failed"
-        ),
-        Err(_) => tracing::warn!(operation_id, "cancelled D1 verification cleanup timed out"),
+    let mut pending = match reaped {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                error = %error,
+                operation_id,
+                "cancelled D1 verification cleanup failed; trying operator cleanup"
+            );
+            true
+        }
+        Err(_) => {
+            tracing::warn!(
+                operation_id,
+                "cancelled D1 verification cleanup timed out; trying operator cleanup"
+            );
+            true
+        }
+    };
+    if pending {
+        let operator_scratch = ScratchGrant {
+            store: scratch.store.clone(),
+            keys: Keys::runner(&state.config),
+            prefix: scratch.prefix.clone(),
+        };
+        pending = transfer_d1::reap_persisted_obligation(
+            &operation_id,
+            &operator_scratch,
+            &runtime.work_root,
+        )
+        .await
+        .is_err();
     }
-    if let Err(error) =
-        crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope).await
-    {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            scope = %scope,
-            "cancelled D1 scratch key release failed; the sweep retries"
-        );
+    if !pending {
+        if let Err(error) =
+            crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
+                .await
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                scope = %scope,
+                "cancelled D1 scratch key release failed; the sweep retries"
+            );
+            pending = true;
+        }
     }
+    pending
 }
 
 struct Planned {
@@ -1776,6 +1903,31 @@ async fn claim(
                 },
                 None => Err(ClaimError::Corrupt("stored import receipt is empty".into())),
             },
+            "cleanup" => {
+                // An unsettled scratch cleanup owns the operation identity.
+                // Reclaiming it lets the same key finish the owned cleanup and
+                // the import; nothing was installed, so no receipt exists.
+                let token = crate::models::now_iso();
+                let reset = sqlx::query(
+                    "UPDATE transfer_import SET status = 'running', started_at = ?, \
+                     finished_at = NULL, receipt = NULL \
+                     WHERE project_id = ? AND operation_key = ? AND status = 'cleanup' \
+                     AND started_at = ?",
+                )
+                .bind(&token)
+                .bind(project_id)
+                .bind(key)
+                .bind(&started_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(ClaimError::Sql)?;
+                if reset.rows_affected() == 1 {
+                    tx.commit().await.map_err(ClaimError::Sql)?;
+                    Ok(Claim::Resume(token))
+                } else {
+                    Ok(Claim::InProgress)
+                }
+            }
             "running" => {
                 let stale = crate::models::parse_time(&started_at)
                     .map(|started| {
@@ -1889,6 +2041,22 @@ async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token
          AND started_at = ?",
     )
     .bind(crate::models::now_iso())
+    .bind(project_id)
+    .bind(key)
+    .bind(token)
+    .execute(pool)
+    .await;
+}
+
+/// Keep the operation resumable after a durable cleanup obligation: no
+/// receipt, no permanent failure, and a retry with the same key may finish
+/// the owned scratch cleanup. Token-fenced like [`mark_failed`].
+async fn mark_cleanup(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
+    let _ = sqlx::query(
+        "UPDATE transfer_import SET status = 'cleanup', finished_at = NULL \
+         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+         AND started_at = ?",
+    )
     .bind(project_id)
     .bind(key)
     .bind(token)
@@ -3338,6 +3506,110 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows, 0, "the one-operation key row is gone");
+    }
+
+    #[tokio::test]
+    async fn a_durable_d1_cell_without_a_declaration_is_refused_before_destination_contact() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (mut receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        rewrite_manifest(&artifacts, &mut receipt, |manifest| {
+            manifest["d1"] = json!([]);
+        });
+        receipt["d1"] = json!([]);
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (status, error) =
+            call_import(&h, &token, &dest, import_body(&endpoint, &receipt)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_undeclared_cell", "{error}");
+        assert!(fleet_keys(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_scratch_reap_keeps_the_grant_and_a_retry_settles_it() {
+        let (endpoint, artifacts) = spawn_stateful_s3_stub().await;
+        let ep = endpoint.clone();
+        let provider = TestProvider::default();
+        let provider_cfg = provider.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.s3_endpoint = ep.clone();
+            cfg.s3_public_endpoint = ep.clone();
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: ep.clone(),
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+            cfg.credentials = Credentials::Scoped(Arc::new(provider_cfg));
+            cfg.transfer_scratch = Some(TransferScratch {
+                endpoint: ep,
+                bucket: "scratch".into(),
+                prefix: "d1".into(),
+                region: "us-east-1".into(),
+            });
+            cfg.cello_bin = "/bin/false".into();
+        })
+        .await;
+        let (mut receipt, dest, _) = export_fixture_on(&h, &endpoint, &artifacts, &artifacts).await;
+        materialize_d1(&artifacts, &mut receipt);
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+
+        artifacts
+            .lock()
+            .unwrap()
+            .insert("\u{0}fail-delete".into(), "1".into());
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending", "{error}");
+        assert!(
+            provider.revoked().is_empty(),
+            "the cleanup grant stays live"
+        );
+        let claim: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim.0, "cleanup", "the operation is resumable, not burned");
+        assert_eq!(
+            provider.minted().len(),
+            1,
+            "retry does not mint a second cleanup key"
+        );
+        assert!(fleet_keys_in(&artifacts).is_empty());
+
+        artifacts.lock().unwrap().remove("\u{0}fail-delete");
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_eq!(
+            claim_status(&h, &dest).await,
+            "failed",
+            "confirmed cleanup closes the operation normally"
+        );
+        assert_eq!(provider.revoked(), vec!["scratch-1".to_string()]);
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scoped_credential WHERE scope LIKE 'transfer:%'",
+        )
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        assert!(fleet_keys_in(&artifacts).is_empty());
+    }
+
+    async fn claim_status(h: &Harness, dest: &App) -> String {
+        let row: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        row.0
     }
 
     #[tokio::test]
