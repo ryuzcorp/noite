@@ -202,6 +202,16 @@ Both operator copy paths exist:
   values, and leaves the project `held` for the owner to activate. A failed or
   crashed import clears its partial state; a stale claim resumes.
 
+:::caution[The destination reuses the source slug]
+The artifact's fleet prefix is `fleets/{slug}/` and the importer binds the
+destination to that exact slug; a cross-slug destination is refused
+`transfer_manifest_invalid`. The move order is: certify and export the source,
+delete the source project (freeing the slug on that instance), create the
+destination **with the same slug**, leave it `held`, import, re-set secrets,
+deploy and verify, and only then activate. Phase 4 deliberately has no slug
+rewrite.
+:::
+
 The pinned migration snapshot and the cross-service cutover journal remain
 separate steps. See [Transfer export](../self-hosting/transfer-export.mdx) and
 [Transfer import](../self-hosting/transfer-import.mdx).

@@ -1547,6 +1547,172 @@ fn parse_transfer_destination(problems: &mut Vec<String>) -> Option<TransferDest
     }
 }
 
+/// Parse one `NOITE_TRANSFER_SOURCE_HOSTS` entry (`host` or `host:port`).
+/// A URL, userinfo, path, query or fragment is refused: this list names a
+/// destination, not a request spelling.
+pub(crate) fn parse_transfer_source_host(raw: &str) -> Result<TransferSourceHost, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("is empty");
+    }
+    if raw.contains("://") {
+        return Err("must be `host[:port]`, not a URL");
+    }
+    let url = reqwest::Url::parse(&format!("http://{raw}")).map_err(|_| "is not `host[:port]`")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("must be `host[:port]` with no userinfo, path, query or fragment");
+    }
+    let host = url.host_str().ok_or("names no host")?;
+    Ok(TransferSourceHost {
+        host: host.to_ascii_lowercase(),
+        port: url.port(),
+    })
+}
+
+/// Extra allowlisted import source hosts (`NOITE_TRANSFER_SOURCE_HOSTS`,
+/// comma/whitespace separated). A malformed entry is a boot problem: an
+/// allowlist the operator mis-typed must not silently mean something else.
+fn parse_transfer_source_hosts(problems: &mut Vec<String>) -> Vec<TransferSourceHost> {
+    let Ok(raw) = env::var("NOITE_TRANSFER_SOURCE_HOSTS") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in raw
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+    {
+        match parse_transfer_source_host(entry) {
+            Ok(host) => {
+                if !out.contains(&host) {
+                    out.push(host);
+                }
+            }
+            Err(detail) => problems.push(format!(
+                "NOITE_TRANSFER_SOURCE_HOSTS entry {entry:?} {detail}"
+            )),
+        }
+    }
+    out
+}
+
+/// A positive `u64` knob with a hard ceiling. An unset/blank value is the
+/// default; a malformed, zero or over-ceiling value is a boot problem (the
+/// boot is refused with every problem at once), so a mis-typed bound can
+/// never weaken a safety limit.
+fn env_u64_bounded(
+    key: &str,
+    default: u64,
+    max: u64,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> u64 {
+    let raw = match env::var(key) {
+        Err(_) => return default,
+        Ok(value) if value.trim().is_empty() => return default,
+        Ok(value) => value,
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(value) if value > 0 && value <= max => value,
+        Ok(value) if value > max => {
+            problems.push(format!("{key}={value} exceeds {what} ({max})"));
+            default
+        }
+        _ => {
+            problems.push(format!(
+                "{key}={raw:?} must be a positive integer ({what}); using {default}"
+            ));
+            default
+        }
+    }
+}
+
+fn parse_transfer_import_limits(problems: &mut Vec<String>) -> TransferImportLimits {
+    TransferImportLimits {
+        max_objects: env_u64_bounded(
+            "NOITE_TRANSFER_IMPORT_MAX_OBJECTS",
+            TRANSFER_IMPORT_MAX_OBJECTS_DEFAULT,
+            TRANSFER_IMPORT_MAX_OBJECTS_CEILING,
+            "the artifact verifier's object ceiling",
+            problems,
+        ),
+        max_bytes: env_u64_bounded(
+            "NOITE_TRANSFER_IMPORT_MAX_BYTES",
+            TRANSFER_IMPORT_MAX_BYTES_DEFAULT,
+            TRANSFER_IMPORT_MAX_BYTES_CEILING,
+            "the artifact verifier's byte ceiling",
+            problems,
+        ),
+        deadline_secs: env_u64_bounded(
+            "NOITE_TRANSFER_IMPORT_DEADLINE_SECS",
+            TRANSFER_IMPORT_DEADLINE_SECS_DEFAULT,
+            TRANSFER_IMPORT_DEADLINE_SECS_MAX,
+            "the stale-claim lease (3300 s)",
+            problems,
+        ),
+    }
+}
+
+/// Origin host and effective port of an http(s) endpoint, lowercased. Used by
+/// the import allowlist and its DNS pinning.
+pub(crate) fn endpoint_host_port(endpoint: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(endpoint.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some((
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default()?,
+    ))
+}
+
+/// Whether an import may dial `host:port`. The runner's own configured store
+/// endpoints are always allowed (prod's source is its rustfs); the operator
+/// allowlist adds more. A bare `host` entry allows any port.
+pub(crate) fn transfer_source_host_allowed(config: &Config, host: &str, port: u16) -> bool {
+    let host = host.to_ascii_lowercase();
+    let entry_matches = |entry: &TransferSourceHost| {
+        entry.host.eq_ignore_ascii_case(&host) && entry.port.is_none_or(|allowed| allowed == port)
+    };
+    if config.transfer_source_hosts.iter().any(entry_matches) {
+        return true;
+    }
+    let mut configured: Vec<&str> = vec![
+        config.s3_endpoint.as_str(),
+        config.s3_endpoint_as_configured.as_str(),
+        config.s3_public_endpoint.as_str(),
+    ];
+    if let Some(destination) = &config.transfer_destination {
+        configured.push(destination.endpoint.as_str());
+    }
+    configured
+        .into_iter()
+        .any(|endpoint| endpoint_host_port(endpoint).is_some_and(|(h, p)| h == host && p == port))
+}
+
+/// Whether `host:port` is one of the runner's own configured store
+/// endpoints. Those may resolve to loopback/private/link-local addresses
+/// (the bundled rustfs does); an allowlisted hostname elsewhere may not
+/// resolve to loopback/link-local/metadata unless it is an IP literal.
+pub(crate) fn transfer_source_is_configured(config: &Config, host: &str, port: u16) -> bool {
+    let host = host.to_ascii_lowercase();
+    let mut configured: Vec<&str> = vec![
+        config.s3_endpoint.as_str(),
+        config.s3_endpoint_as_configured.as_str(),
+        config.s3_public_endpoint.as_str(),
+    ];
+    if let Some(destination) = &config.transfer_destination {
+        configured.push(destination.endpoint.as_str());
+    }
+    configured
+        .into_iter()
+        .any(|endpoint| endpoint_host_port(endpoint).is_some_and(|(h, p)| h == host && p == port))
+}
+
 /// Cloudflare R2 temporary-credentials inputs (`NOITE_R2_*`): `Some` only
 /// when the account id and API token are both set (the parent key defaults
 /// to the runner's own S3 access key). One-sided configuration is a boot
@@ -1748,6 +1914,49 @@ impl std::fmt::Debug for TransferDestination {
     }
 }
 
+/// One operator-supplied import source host (`NOITE_TRANSFER_SOURCE_HOSTS`):
+/// a bare `host` (any port) or `host:port`. The runner's own configured store
+/// endpoints are always allowed; this list adds more, e.g. the source
+/// runner's artifact store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferSourceHost {
+    pub host: String,
+    /// `None` allows any port for this host.
+    pub port: Option<u16>,
+}
+
+/// Bounds for one operator transfer import. The defaults are conservative
+/// (one project move, not an unbounded mirror): 100k objects, 100 GiB and
+/// 30 minutes. The deadline is capped below the one-hour stale-claim lease so
+/// a live import is never reclaimed by a retry.
+#[derive(Clone, Copy, Debug)]
+pub struct TransferImportLimits {
+    pub max_objects: u64,
+    pub max_bytes: u64,
+    pub deadline_secs: u64,
+}
+
+impl Default for TransferImportLimits {
+    fn default() -> Self {
+        Self {
+            max_objects: TRANSFER_IMPORT_MAX_OBJECTS_DEFAULT,
+            max_bytes: TRANSFER_IMPORT_MAX_BYTES_DEFAULT,
+            deadline_secs: TRANSFER_IMPORT_DEADLINE_SECS_DEFAULT,
+        }
+    }
+}
+
+pub const TRANSFER_IMPORT_MAX_OBJECTS_DEFAULT: u64 = 100_000;
+pub const TRANSFER_IMPORT_MAX_BYTES_DEFAULT: u64 = 100 * 1024 * 1024 * 1024;
+pub const TRANSFER_IMPORT_DEADLINE_SECS_DEFAULT: u64 = 1_800;
+/// Hard ceiling for the configured deadline: the stale-claim lease is one
+/// hour, so a longer deadline could be reclaimed while still running.
+pub const TRANSFER_IMPORT_DEADLINE_SECS_MAX: u64 = 3_300;
+/// Mirrors the artifact verifier's hard inventory ceilings; a configured
+/// value above these would make every import refuse.
+const TRANSFER_IMPORT_MAX_OBJECTS_CEILING: u64 = 1_000_000;
+const TRANSFER_IMPORT_MAX_BYTES_CEILING: u64 = 100 * 1024 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
@@ -1775,6 +1984,12 @@ pub struct Config {
     /// means the transfer export API refuses with a configuration error;
     /// nothing falls back to the source store.
     pub transfer_destination: Option<TransferDestination>,
+    /// Extra hosts an operator transfer import may read its artifact from
+    /// (`NOITE_TRANSFER_SOURCE_HOSTS`). The runner's own configured store
+    /// endpoints are always allowed; an empty list adds no others.
+    pub transfer_source_hosts: Vec<TransferSourceHost>,
+    /// Bounds for one operator transfer import (`NOITE_TRANSFER_IMPORT_*`).
+    pub transfer_import: TransferImportLimits,
     pub aws_region: String,
     pub aws_access_key_id: String,
     pub aws_secret_access_key: String,
@@ -2421,6 +2636,8 @@ impl Config {
             }
         };
         let transfer_destination = parse_transfer_destination(&mut env_problems);
+        let transfer_source_hosts = parse_transfer_source_hosts(&mut env_problems);
+        let transfer_import = parse_transfer_import_limits(&mut env_problems);
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
@@ -2438,6 +2655,8 @@ impl Config {
                 .unwrap_or_else(|_| "http://127.0.0.1:9000".into()),
             s3_bucket: env_or(&["NOITE_S3_BUCKET"], "noite"),
             transfer_destination,
+            transfer_source_hosts,
+            transfer_import,
             aws_region: env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into()),
             aws_access_key_id: env::var("AWS_ACCESS_KEY_ID")
                 .or_else(|_| env::var("RUSTFS_ACCESS_KEY"))
@@ -3399,6 +3618,8 @@ pub(crate) fn config_for_tests() -> Config {
         s3_public_endpoint: "http://rustfs:9000".into(),
         s3_bucket: "noite".into(),
         transfer_destination: None,
+        transfer_source_hosts: Vec::new(),
+        transfer_import: TransferImportLimits::default(),
         aws_region: "us-east-1".into(),
         aws_access_key_id: "key".into(),
         aws_secret_access_key: "secret".into(),
@@ -4018,6 +4239,99 @@ mod tests {
     }
 
     #[test]
+    fn transfer_source_hosts_parse_and_default_to_configured_endpoints() {
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("defaults boot");
+            assert!(cfg.transfer_source_hosts.is_empty());
+            assert!(transfer_source_host_allowed(&cfg, "rustfs", 9000));
+            assert!(!transfer_source_host_allowed(&cfg, "evil.example", 80));
+        });
+        with_env(
+            &[(
+                "NOITE_TRANSFER_SOURCE_HOSTS",
+                "Artifact.Example:9443, host-second, [::1]:9000",
+            )],
+            || {
+                let cfg = Config::from_env().expect("allowlist boots");
+                assert_eq!(
+                    cfg.transfer_source_hosts,
+                    vec![
+                        TransferSourceHost {
+                            host: "artifact.example".into(),
+                            port: Some(9443),
+                        },
+                        TransferSourceHost {
+                            host: "host-second".into(),
+                            port: None,
+                        },
+                        TransferSourceHost {
+                            host: "[::1]".into(),
+                            port: Some(9000),
+                        },
+                    ]
+                );
+                assert!(transfer_source_host_allowed(&cfg, "artifact.example", 9443));
+                assert!(!transfer_source_host_allowed(
+                    &cfg,
+                    "artifact.example",
+                    9000
+                ));
+                // A bare host allows any port.
+                assert!(transfer_source_host_allowed(&cfg, "host-second", 8090));
+            },
+        );
+        with_env(
+            &[("NOITE_TRANSFER_SOURCE_HOSTS", "https://evil.example")],
+            || {
+                let error = Config::from_env().expect_err("a URL is not a host");
+                assert!(
+                    format!("{error:#}").contains("NOITE_TRANSFER_SOURCE_HOSTS"),
+                    "{error:#}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn transfer_import_limits_are_bounded_and_conservative() {
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("defaults boot");
+            assert_eq!(cfg.transfer_import.max_objects, 100_000);
+            assert_eq!(cfg.transfer_import.max_bytes, 100 * 1024 * 1024 * 1024);
+            assert_eq!(cfg.transfer_import.deadline_secs, 1_800);
+        });
+        with_env(
+            &[
+                ("NOITE_TRANSFER_IMPORT_MAX_OBJECTS", "1234"),
+                ("NOITE_TRANSFER_IMPORT_MAX_BYTES", "4096"),
+                ("NOITE_TRANSFER_IMPORT_DEADLINE_SECS", "900"),
+            ],
+            || {
+                let cfg = Config::from_env().expect("explicit bounds boot");
+                assert_eq!(cfg.transfer_import.max_objects, 1234);
+                assert_eq!(cfg.transfer_import.max_bytes, 4096);
+                assert_eq!(cfg.transfer_import.deadline_secs, 900);
+            },
+        );
+        // A deadline past the stale-claim lease refuses the boot: a live
+        // import must not outlive the reclaim window.
+        with_env(&[("NOITE_TRANSFER_IMPORT_DEADLINE_SECS", "7200")], || {
+            let error = Config::from_env().expect_err("an out-of-lease deadline refuses");
+            assert!(
+                format!("{error:#}").contains("NOITE_TRANSFER_IMPORT_DEADLINE_SECS"),
+                "{error:#}"
+            );
+        });
+        with_env(&[("NOITE_TRANSFER_IMPORT_MAX_OBJECTS", "0")], || {
+            let error = Config::from_env().expect_err("zero objects is a boot problem");
+            assert!(
+                format!("{error:#}").contains("NOITE_TRANSFER_IMPORT_MAX_OBJECTS"),
+                "{error:#}"
+            );
+        });
+    }
+
+    #[test]
     fn caddy_admin_url_must_stay_loopback() {
         let mut cfg = config_for_tests();
         assert!(cfg.validate().is_ok(), "default loopback admin URL");
@@ -4253,6 +4567,10 @@ mod tests {
                 "NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY",
                 "NOITE_TRANSFER_DEST_REGION",
                 "NOITE_TRANSFER_DEST_SESSION_TOKEN",
+                "NOITE_TRANSFER_SOURCE_HOSTS",
+                "NOITE_TRANSFER_IMPORT_MAX_OBJECTS",
+                "NOITE_TRANSFER_IMPORT_MAX_BYTES",
+                "NOITE_TRANSFER_IMPORT_DEADLINE_SECS",
                 "NOITE_COOKIE_ISOLATION",
                 "NOITE_STATE_PATH_PREFIX",
                 "NOITE_EDGE_AUTH_SOCKET",

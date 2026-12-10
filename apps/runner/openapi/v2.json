@@ -1,6 +1,40 @@
 {
   "components": {
     "schemas": {
+      "AbandonBody": {
+        "additionalProperties": false,
+        "description": "Operator request to close a stuck import claim before the stale lease.",
+        "properties": {
+          "operationKey": {
+            "description": "The `operationKey` of the running import claim.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationKey"
+        ],
+        "type": "object"
+      },
+      "AbandonReceipt": {
+        "description": "Result of abandoning a stuck claim. The destination stays `held`; the\noperation key is closed `failed` and cannot be retried, so a fresh key\nstarts the next import.",
+        "properties": {
+          "operationKey": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationKey",
+          "projectId",
+          "status"
+        ],
+        "type": "object"
+      },
       "AddDomainBody": {
         "description": "`POST .../domains` body: which hostname to claim.",
         "properties": {
@@ -10987,7 +11021,7 @@
             "description": "The artifact is installed and the project is still held (or an idempotent replay returned the stored import receipt)"
           },
           "400": {
-            "description": "Malformed operation key or artifact source (including a userinfo endpoint)"
+            "description": "Malformed operation key or artifact source (userinfo, or a host not covered by NOITE_TRANSFER_SOURCE_HOSTS/configured store endpoints)"
           },
           "401": {
             "description": "No valid runner grant"
@@ -10999,10 +11033,72 @@
             "description": "No such destination project"
           },
           "409": {
-            "description": "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"
+            "description": "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, transfer_import_spool_full, transfer_import_timeout, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"
           },
           "500": {
             "description": "Artifact object store, Git WAL, datastore or local spool failure"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/transfer/import/abandon": {
+      "post": {
+        "operationId": "abandon_handler",
+        "parameters": [
+          {
+            "description": "Destination project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AbandonBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AbandonReceipt"
+                }
+              }
+            },
+            "description": "The stuck claim is closed failed and the destination's partial state is cleared; a fresh operationKey starts the next import"
+          },
+          "400": {
+            "description": "Malformed operation key"
+          },
+          "401": {
+            "description": "No valid runner grant"
+          },
+          "403": {
+            "description": "Grant is not project:deploy for this destination"
+          },
+          "404": {
+            "description": "No such destination project"
+          },
+          "409": {
+            "description": "No claim for this key, the claim is not running, or it was reclaimed concurrently (typed codes: transfer_claim_missing, transfer_claim_not_running, transfer_claim_lost)"
+          },
+          "500": {
+            "description": "The claim closed but the destination cleanup failed, or a datastore failure"
           }
         },
         "security": [

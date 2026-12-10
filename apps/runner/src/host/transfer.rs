@@ -70,6 +70,12 @@ pub struct Store {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
+    /// A per-store client that pins one hostname to an address resolved
+    /// once. The artifact import resolves its source host before any request
+    /// and connects only there, so a second DNS answer cannot redirect a
+    /// signed request to another address. `None` keeps the shared client's
+    /// DNS.
+    client: Option<std::sync::Arc<reqwest::Client>>,
 }
 
 impl Store {
@@ -82,7 +88,48 @@ impl Store {
             endpoint: endpoint.into(),
             bucket: bucket.into(),
             region: region.into(),
+            client: None,
         }
+    }
+
+    /// A store whose requests for `host` connect to `addr` (DNS pinned once).
+    /// `None` when the client cannot be built; callers must fail instead of
+    /// falling back to unpinned DNS.
+    pub fn pinned(
+        endpoint: impl Into<String>,
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+        host: &str,
+        addr: std::net::SocketAddr,
+    ) -> Option<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(host, addr)
+            .build()
+            .ok()?;
+        Some(Self {
+            endpoint: endpoint.into(),
+            bucket: bucket.into(),
+            region: region.into(),
+            client: Some(std::sync::Arc::new(client)),
+        })
+    }
+
+    /// Fill in the bucket/region after an endpoint was resolved/pinned
+    /// before its request parameters were validated. Keeps the pinned
+    /// client; never touches DNS.
+    pub fn with_bucket_region(
+        mut self,
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+    ) -> Self {
+        self.bucket = bucket.into();
+        self.region = region.into();
+        self
+    }
+
+    fn client(&self) -> &reqwest::Client {
+        self.client.as_deref().unwrap_or_else(|| transfer_client())
     }
 }
 
@@ -338,7 +385,8 @@ pub async fn list(store: &Store, keys: &Keys, prefix: &str) -> Result<Vec<Listed
             action.with_continuation_token(token.to_string());
         }
         let url = action.sign(SIGN_TTL);
-        let resp = transfer_client()
+        let resp = store
+            .client()
             .get(url)
             .timeout(Duration::from_secs(60))
             .send()
@@ -448,7 +496,8 @@ async fn get_response(
 ) -> Result<reqwest::Response, TransferError> {
     let (bucket, creds) = handle(store, keys)?;
     let url = bucket.get_object(Some(&creds), key).sign(SIGN_TTL);
-    let resp = transfer_client()
+    let resp = store
+        .client()
         .get(url)
         .timeout(Duration::from_secs(1800))
         .send()
@@ -671,7 +720,8 @@ pub async fn put_file(
             detail: "cannot open the spool file to upload".into(),
         })?;
     let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-    let mut request = transfer_client()
+    let mut request = store
+        .client()
         .put(url)
         .timeout(Duration::from_secs(1800))
         .header(reqwest::header::CONTENT_LENGTH, size)
@@ -706,7 +756,8 @@ pub async fn verify(
 ) -> Result<(), TransferError> {
     let (bucket, creds) = handle(store, keys)?;
     let url = bucket.get_object(Some(&creds), key).sign(SIGN_TTL);
-    let resp = transfer_client()
+    let resp = store
+        .client()
         .get(url)
         .timeout(Duration::from_secs(1800))
         .send()
