@@ -116,10 +116,11 @@ is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
 2. **Copy without lossy helpers:** preserve `Content-Type` and every
    `x-amz-meta-*` header. The rename helper (`host::s3::s3_copy_key`) is a
    download/re-upload that drops both and must not be used for a migration
-   copy. Copy the fleet prefix, R2 objects, a pinned D1 export and a git
-   bundle; verify object counts and SHA-256, and run SQLite
-   `PRAGMA integrity_check` on the exported D1 — never trust a single database
-   file.
+   copy. Copy the fleet prefix (D1 bytes ride in `cells/d1:*`), R2 objects and
+   a git bundle; verify object counts and SHA-256. `cello d1 export` needs a
+   reachable fleet, so no dump is taken from the fenced source: restore the
+   detached copy and run `cello d1 export` plus `PRAGMA integrity_check` on
+   that copy — never trust a single database file, and never wake the source.
 3. **Cello ownership records:** write `cells/<cell>/own.json` as a blank owner
    record `{node:"",epoch:E}` at the **source epoch E**; preserve epochs so the
    destination's first writer takes `E+1`. A missing `own.json` beside existing
@@ -138,7 +139,9 @@ is empty" gate. The corrected migration plan (vault/stack/spec.md §7) requires:
 7. **Operator-only copy path:** the copy requires a certified fence for the
    source and is audited; never add a bypass to the tenant writers.
 
-The current slice ships the fence and the writer gates only. The import lock,
-proven-empty check, blank `own.json`, wake rule, metadata-preserving copy,
-D1 integrity verification, pinned snapshot, and cutover transaction are the
-next slice.
+The operator copy path now exists: `POST /v2/projects/{id}/transfer/export`
+requires the exact certified `fenceId`, preserves metadata, writes blank
+`own.json` records at the source epoch, copies no wake data, and records D1
+database identities with verification required at import. The import lock,
+proven-empty check, pinned snapshot, and cutover transaction are the next
+slice. See [Transfer export](../self-hosting/transfer-export.mdx).
