@@ -2334,10 +2334,16 @@ async fn delete_scratch_prefix(
 mod tests {
     use super::*;
 
+    use crate::api::tests::Harness;
     use crate::config::{config_for_tests, TransferScratch};
     use crate::host::credentials::{
         release_transfer_scratch, transfer_scratch_credentials, Credentials, ProviderSetting,
         StoreAccess,
+    };
+    use crate::service::transfer::{
+        destination_key, CellView, Counts, D1View, DestinationView, ExportReceipt, GitView,
+        Manifest, ObjectEntry, ProjectDoc, ProjectHead, SecretsView, SnapshotView, SourceView,
+        WakeView, EXCLUDED, MANIFEST_FORMAT, PROJECT_FORMAT, SNAPSHOT_DETAIL,
     };
 
     fn object(key: &str, bytes: &[u8]) -> VerifiedObject {
@@ -3209,6 +3215,173 @@ mod tests {
         );
     }
 
+    struct SeededCell {
+        cell: String,
+        node: String,
+        epoch: u64,
+        /// Every object under `<prefix>/cells/<cell>/`, owner already blanked.
+        objects: Vec<(String, transfer::Fetched)>,
+    }
+
+    /// Generate one real D1 cell with the pinned Cello binary: deploy an
+    /// inert project, insert the seeded row, certify the Preserve stop, then
+    /// blank the owner record and return the exact bytes. Shared by every
+    /// real-store fixture so the seed mechanics exist once.
+    async fn seed_real_cell(
+        store: &transfer::Store,
+        keys: &transfer::Keys,
+        cello_bin: &str,
+        work_root: &Path,
+        prefix: &str,
+    ) -> SeededCell {
+        let prefix = prefix.trim_end_matches('/');
+        let decl = declaration(Some("DB"), "seed-db", "seed-db");
+        let cell = decl.cell.clone();
+        let grant = ScratchGrant {
+            store: store.clone(),
+            keys: keys.clone(),
+            prefix: prefix.to_string(),
+        };
+        let runtime = ScratchRuntime::with_budget(cello_bin, work_root, 25_000);
+        let layout = Layout {
+            operation_id: "seed".into(),
+            artifact_prefix: prefix.to_string(),
+            work_root: work_root.to_path_buf(),
+            work: work_root.join("d1-verify/seed"),
+            project: work_root.join("d1-verify/seed/project"),
+            state: work_root.join("d1-verify/seed/state"),
+            spool: work_root.join("d1-verify/seed/spool"),
+            scratch_prefix: prefix.to_string(),
+        };
+        prepare_work_dir(&layout, &grant, &runtime).unwrap();
+        let plan = PlannedCell {
+            cell: decl.cell.clone(),
+            identity: decl.identity.clone(),
+            declarations: vec![decl.clone()],
+            epoch: 0,
+            owner: PlannedObject {
+                object: object("seed-owner", b""),
+                relative: "own.json".into(),
+            },
+            ltx: Vec::new(),
+            scratch_binding: "DB_0".into(),
+            scratch_database: "seed-db".into(),
+        };
+        write_inert_project(&layout, std::slice::from_ref(&plan)).unwrap();
+        deploy_inert(&layout, &grant, &runtime).await.unwrap();
+        let mut node = ScratchNode::start(&layout, &grant, &runtime).await.unwrap();
+        let env = cli_env(&grant, &layout.work, &node.operator_token);
+        let env = as_env(&env);
+        let project = layout.project.to_str().unwrap();
+        let spec = bucket_spec(store, prefix);
+        let output = exec::run_cmd_output(
+            cello_bin,
+            &[
+                "d1",
+                "execute",
+                "seed-db",
+                "--command",
+                "CREATE TABLE seed (id INTEGER PRIMARY KEY, value TEXT);\
+                 INSERT INTO seed (id, value) VALUES (1, 'seeded-row');",
+                project,
+                "--bucket",
+                &spec,
+                "--endpoint",
+                &store.endpoint,
+                "--region",
+                &store.region,
+            ],
+            Some(&layout.work),
+            &env,
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "seed execute: {}",
+            tail(&output.stderr)
+        );
+        let readback = exec::run_cmd_output(
+            cello_bin,
+            &[
+                "d1",
+                "execute",
+                "seed-db",
+                "--command",
+                "SELECT count(*) AS n FROM seed;",
+                "--json",
+                project,
+                "--bucket",
+                &spec,
+                "--endpoint",
+                &store.endpoint,
+                "--region",
+                &store.region,
+            ],
+            Some(&layout.work),
+            &env,
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert!(
+            readback.status.success(),
+            "seed readback: {}",
+            tail(&readback.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&readback.stdout).contains("\"n\":1"),
+            "seed row exists before the stop: {:?}",
+            String::from_utf8_lossy(&readback.stdout)
+        );
+        drain_certified(node.stop(25_000).await).expect("source Preserve stop");
+
+        let cell_root = format!("{prefix}/cells/{cell}");
+        let listed = transfer::list(store, keys, &format!("{cell_root}/"))
+            .await
+            .unwrap();
+        assert!(!listed.is_empty(), "seeded cell has objects");
+        assert!(
+            listed.iter().any(|entry| entry.key.ends_with("/own.json")),
+            "seeded cell has an owner record"
+        );
+        assert!(
+            listed.iter().any(|entry| entry.key.contains("/ltx/")),
+            "seeded cell has LTX"
+        );
+        let mut node_name = String::new();
+        let mut epoch = 0_u64;
+        let mut objects = Vec::with_capacity(listed.len());
+        for entry in listed {
+            let spool = transfer::spool_path(&layout.spool, "object");
+            let mut fetched = transfer::fetch_to_file(store, keys, &entry.key, &spool)
+                .await
+                .unwrap();
+            if entry.key.ends_with("/own.json") {
+                let owner: OwnerWire =
+                    serde_json::from_slice(&tokio::fs::read(&spool).await.unwrap()).unwrap();
+                assert!(!owner.node.is_empty(), "seeded owner names the node");
+                node_name = owner.node.clone();
+                epoch = owner.epoch;
+                let blank =
+                    serde_json::to_vec(&serde_json::json!({"node": "", "epoch": epoch})).unwrap();
+                let headers = vec![("content-type".to_string(), "application/json".to_string())];
+                fetched = transfer::put_bytes(store, keys, &entry.key, &blank, &headers, &spool)
+                    .await
+                    .unwrap();
+            }
+            objects.push((entry.key, fetched));
+            let _ = tokio::fs::remove_file(&spool).await;
+        }
+        SeededCell {
+            cell,
+            node: node_name,
+            epoch,
+            objects,
+        }
+    }
+
     /// Real pinned-Cello round trip. Ignored by default: it needs a live S3
     /// store and a 0.3.9 binary. Run with:
     ///
@@ -3266,21 +3439,7 @@ mod tests {
 
         // Dedicated bucket, created if missing. The operation prefixes below
         // are unique, so a shared test bucket is safe.
-        let (bucket, creds) = bucket_for(&store, &keys).unwrap();
-        let action = bucket.create_bucket(&creds);
-        let url = action.sign(Duration::from_secs(60));
-        let body = action.body();
-        let response = crate::host::s3::http_client()
-            .put(url)
-            .body(body)
-            .send()
-            .await
-            .expect("create bucket");
-        assert!(
-            response.status().is_success() || response.status() == reqwest::StatusCode::CONFLICT,
-            "create bucket: {}",
-            response.status()
-        );
+        ensure_bucket(&store, &keys).await;
 
         let source_prefix = format!("it/{nonce}/source");
         let target_prefix = format!("it/{nonce}/run");
@@ -3288,11 +3447,6 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let runtime = ScratchRuntime::with_budget(&cello_bin, &root, 25_000);
         let decl = declaration(Some("DB"), "seed-db", "seed-db");
-        let source_scratch = ScratchGrant {
-            store: store.clone(),
-            keys: keys.clone(),
-            prefix: source_prefix.clone(),
-        };
 
         // The production one-operation grant, against the installed scoped
         // provider (the real RustFS admin API, not a fake): the importer
@@ -3360,162 +3514,27 @@ mod tests {
             prefix: target_prefix.clone(),
         };
 
-        // Seed a real cell through a real scratch fleet: deploy, start,
-        // execute, Preserve stop. This is the same mechanics the verifier
-        // uses, with the source prefix as the "export destination".
-        let source_layout = Layout {
-            operation_id: "seed".into(),
-            artifact_prefix: source_prefix.clone(),
-            work_root: root.clone(),
-            work: root.join("d1-verify/seed"),
-            project: root.join("d1-verify/seed/project"),
-            state: root.join("d1-verify/seed/state"),
-            spool: root.join("d1-verify/seed/spool"),
-            scratch_prefix: source_prefix.clone(),
-        };
-        prepare_work_dir(&source_layout, &source_scratch, &runtime).unwrap();
-        let source_plan = PlannedCell {
-            cell: decl.cell.clone(),
-            identity: decl.identity.clone(),
-            declarations: vec![decl.clone()],
-            epoch: 0,
-            owner: PlannedObject {
-                object: object("seed-owner", b""),
-                relative: "own.json".into(),
-            },
-            ltx: Vec::new(),
-            scratch_binding: "DB_0".into(),
-            // The seeding commands below use this display name.
-            scratch_database: "seed-db".into(),
-        };
-        write_inert_project(&source_layout, std::slice::from_ref(&source_plan)).unwrap();
-        deploy_inert(&source_layout, &source_scratch, &runtime)
-            .await
-            .unwrap();
-        let mut seed_node = ScratchNode::start(&source_layout, &source_scratch, &runtime)
-            .await
-            .unwrap();
-        let env = cli_env(
-            &source_scratch,
-            &source_layout.work,
-            &seed_node.operator_token,
-        );
-        let env = as_env(&env);
-        let project = source_layout.project.to_str().unwrap();
-        let spec = bucket_spec(&store, &source_prefix);
-        let output = exec::run_cmd_output(
-            &cello_bin,
-            &[
-                "d1",
-                "execute",
-                "seed-db",
-                "--command",
-                "CREATE TABLE seed (id INTEGER PRIMARY KEY, value TEXT);\
-                 INSERT INTO seed (id, value) VALUES (1, 'seeded-row');",
-                project,
-                "--bucket",
-                &spec,
-                "--endpoint",
-                &endpoint,
-                "--region",
-                &region,
-            ],
-            Some(&source_layout.work),
-            &env,
-            Duration::from_secs(120),
-        )
-        .await
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "seed execute: {}",
-            tail(&output.stderr)
-        );
-        let readback = exec::run_cmd_output(
-            &cello_bin,
-            &[
-                "d1",
-                "execute",
-                "seed-db",
-                "--command",
-                "SELECT count(*) AS n FROM seed;",
-                "--json",
-                project,
-                "--bucket",
-                &spec,
-                "--endpoint",
-                &endpoint,
-                "--region",
-                &region,
-            ],
-            Some(&source_layout.work),
-            &env,
-            Duration::from_secs(120),
-        )
-        .await
-        .unwrap();
-        assert!(
-            readback.status.success(),
-            "seed readback: {}",
-            tail(&readback.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&readback.stdout).contains("\"n\":1"),
-            "seed row exists before the stop: {:?}",
-            String::from_utf8_lossy(&readback.stdout)
-        );
-        let stop = seed_node.stop(25_000).await;
-        drain_certified(stop).expect("source Preserve stop");
-
-        // The export rewrites the owner record blank at the source epoch;
-        // do the same, then take the object list the importer would have.
-        let cell = decl.cell.clone();
-        let own_key = format!("{source_prefix}/cells/{cell}/own.json");
-        let spool = transfer::spool_path(&source_layout.spool, "own");
-        let fetched = transfer::fetch_to_file(&store, &keys, &own_key, &spool)
-            .await
-            .unwrap();
-        assert!(fetched.size > 0);
-        let owner: OwnerWire =
-            serde_json::from_slice(&tokio::fs::read(&spool).await.unwrap()).unwrap();
-        assert!(!owner.node.is_empty(), "seeded owner must name the node");
-        let epoch = owner.epoch;
-        let blank = serde_json::to_vec(&serde_json::json!({"node": "", "epoch": epoch})).unwrap();
-        let headers = vec![("content-type".to_string(), "application/json".to_string())];
-        transfer::put_bytes(&store, &keys, &own_key, &blank, &headers, &spool)
-            .await
-            .unwrap();
-
-        let cell_root = format!("{source_prefix}/cells/{cell}/");
-        let listed = transfer::list(&store, &keys, &cell_root).await.unwrap();
-        assert!(!listed.is_empty(), "source cell has objects");
-        assert!(
-            listed.iter().any(|entry| entry.key.ends_with("/own.json")),
-            "source cell has an owner record"
-        );
-        assert!(
-            listed.iter().any(|entry| entry.key.contains("/ltx/")),
-            "source cell has LTX"
-        );
-        let mut objects = Vec::new();
-        for entry in listed {
-            let spool = transfer::spool_path(&source_layout.spool, "object");
-            let fetched = transfer::fetch_to_file(&store, &keys, &entry.key, &spool)
-                .await
-                .unwrap();
-            objects.push(VerifiedObject {
-                kind: if entry.key.ends_with("/own.json") {
+        // Seed a real cell with the pinned Cello and take the exact bytes.
+        let seeded = seed_real_cell(&store, &keys, &cello_bin, &root, &source_prefix).await;
+        let cell = seeded.cell.clone();
+        let epoch = seeded.epoch;
+        let objects: Vec<VerifiedObject> = seeded
+            .objects
+            .iter()
+            .map(|(key, fetched)| VerifiedObject {
+                kind: if key.ends_with("/own.json") {
                     "owner".into()
                 } else {
                     "cell".into()
                 },
-                key: entry.key.clone(),
+                key: key.clone(),
                 size: fetched.size,
-                sha256: fetched.sha256,
+                sha256: fetched.sha256.clone(),
                 headers: transfer::header_map(&fetched.headers),
-            });
-            let _ = tokio::fs::remove_file(&spool).await;
-        }
+            })
+            .collect();
+        let probe_dir = root.join("d1-verify/probe");
+        std::fs::create_dir_all(&probe_dir).unwrap();
 
         let artifact = ArtifactGrant {
             store: store.clone(),
@@ -3607,7 +3626,7 @@ mod tests {
             );
         }
         let sibling = format!("{source_prefix}/intruder.txt");
-        let spool = transfer::spool_path(&source_layout.spool, "intruder");
+        let spool = transfer::spool_path(&probe_dir, "intruder");
         let refused = transfer::put_bytes(&store, &child_keys, &sibling, b"x", &[], &spool)
             .await
             .expect_err("the child key cannot write a sibling prefix");
@@ -3628,7 +3647,7 @@ mod tests {
                 .is_none(),
             "the recorded key is gone after release"
         );
-        let spool = transfer::spool_path(&source_layout.spool, "revoked");
+        let spool = transfer::spool_path(&probe_dir, "revoked");
         let refused = transfer::put_bytes(
             &store,
             &child_keys,
@@ -3662,6 +3681,588 @@ mod tests {
             "delete bucket: {}",
             response.status()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn ensure_bucket(store: &transfer::Store, keys: &transfer::Keys) {
+        let (bucket, creds) = bucket_for(store, keys).unwrap();
+        let action = bucket.create_bucket(&creds);
+        let url = action.sign(Duration::from_secs(60));
+        let response = crate::host::s3::http_client()
+            .put(url)
+            .body(action.body())
+            .send()
+            .await
+            .expect("create bucket");
+        assert!(
+            response.status().is_success() || response.status() == reqwest::StatusCode::CONFLICT,
+            "create bucket: {}",
+            response.status()
+        );
+    }
+
+    async fn remove_bucket(store: &transfer::Store, keys: &transfer::Keys) {
+        let (bucket, creds) = bucket_for(store, keys).unwrap();
+        let action = bucket.delete_bucket(&creds);
+        let url = action.sign(Duration::from_secs(60));
+        let response = crate::host::s3::http_client()
+            .delete(url)
+            .send()
+            .await
+            .expect("delete bucket");
+        assert!(
+            response.status().is_success(),
+            "delete bucket: {}",
+            response.status()
+        );
+    }
+
+    async fn grant_token(pool: &sqlx::SqlitePool, project_id: &str, scopes: &[&str]) -> String {
+        let token = crate::authority::mint_bearer();
+        let now = crate::models::now_iso();
+        let principal = format!("agent-{}", crate::models::new_id());
+        sqlx::query("INSERT INTO principal (id, kind, created_at) VALUES (?, 'agent', ?)")
+            .bind(&principal)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO grant (id, principal_id, token_digest, scopes, resource_type, project_id, created_at) \
+             VALUES (?, ?, ?, ?, 'project', ?, ?)",
+        )
+        .bind(format!("grant-{}", crate::models::new_id()))
+        .bind(&principal)
+        .bind(crate::authority::bearer_digest(&token))
+        .bind(serde_json::to_string(scopes).unwrap())
+        .bind(project_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        token
+    }
+
+    async fn post_bearer(
+        h: &Harness,
+        path: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+        let request = Request::post(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// The importer's stable scratch scope id, mirrored from
+    /// `service::transfer_import::d1_operation_id` so this fixture can mint
+    /// (and later probe) the exact key the production gate mints for itself.
+    fn fixture_operation_id(project_id: &str, key: &str) -> String {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"noite-transfer-d1\0");
+        input.extend_from_slice(project_id.as_bytes());
+        input.push(0);
+        input.extend_from_slice(key.as_bytes());
+        format!("d1-{}", &transfer::sha256_hex(&input)[..32])
+    }
+
+    /// One full materialized import against the real store and the pinned
+    /// Cello binary: production claim/install/complete, a same-key replay,
+    /// and the released scoped child key's effective revocation.
+    ///
+    /// The artifact is deterministic: the source cell is generated by the
+    /// real pinned Cello, but the manifest/receipt are packaged here instead
+    /// of by `service::transfer::export`. A real export needs a certified
+    /// (quiesced) fence, and the fixture must not insert a fake quiesced row,
+    /// so the export path is deliberately not exercised and is labelled so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs a live S3 store, the scoped provider and a pinned Cello binary"]
+    async fn real_import_installs_materialized_d1_and_replays() {
+        let Ok(cello_bin) = std::env::var("D1_VERIFY_CELLO_BIN") else {
+            if std::env::var("CI").is_ok() {
+                panic!(
+                    "the materialized import gate needs the pinned binary and a live store: CI \
+                     provisions them through D1_VERIFY_CELLO_BIN and D1_VERIFY_S3_*; refusing to \
+                     skip the gate"
+                );
+            }
+            eprintln!("SKIP materialized import gate: set D1_VERIFY_CELLO_BIN and D1_VERIFY_S3_*");
+            return;
+        };
+        let endpoint = std::env::var("D1_VERIFY_S3_ENDPOINT").expect("D1_VERIFY_S3_ENDPOINT");
+        let base_bucket = std::env::var("D1_VERIFY_S3_BUCKET").expect("D1_VERIFY_S3_BUCKET");
+        let access = std::env::var("D1_VERIFY_S3_ACCESS_KEY").expect("access key");
+        let secret = std::env::var("D1_VERIFY_S3_SECRET_KEY").expect("secret key");
+        let region = std::env::var("D1_VERIFY_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dest_bucket = format!("{base_bucket}-imp-dest-{nonce}");
+        let artifact_bucket = format!("{base_bucket}-imp-art-{nonce}");
+        let scratch_bucket = format!("{base_bucket}-imp-scratch-{nonce}");
+        let keys = transfer::Keys {
+            access_key_id: access.clone(),
+            secret_access_key: secret.clone(),
+            session_token: None,
+        };
+        let dest_store = transfer::Store::new(&endpoint, &dest_bucket, &region);
+        let artifact_store = transfer::Store::new(&endpoint, &artifact_bucket, &region);
+        let scratch_store = transfer::Store::new(&endpoint, &scratch_bucket, &region);
+        for store in [&dest_store, &artifact_store, &scratch_store] {
+            ensure_bucket(store, &keys).await;
+        }
+
+        let artifact_root = format!("artifacts/{nonce}");
+        let fleet_prefix = "fleets/shop/";
+        let root = std::env::temp_dir().join(format!("d1-import-it-{nonce}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let fixture_dir = root.join("d1-verify/fixture");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+
+        // The source cell bytes are produced by the pinned Cello itself, in
+        // the artifact store at the exact artifact keys an export writes.
+        let seed_prefix = format!("{artifact_root}/{fleet_prefix}");
+        let seeded = seed_real_cell(&artifact_store, &keys, &cello_bin, &root, &seed_prefix).await;
+        let cell = seeded.cell.clone();
+        let cell_node = seeded.node.clone();
+        let epoch = seeded.epoch;
+        let mut objects: Vec<ObjectEntry> = seeded
+            .objects
+            .iter()
+            .map(|(key, fetched)| ObjectEntry {
+                kind: if key.ends_with("/own.json") {
+                    "owner".into()
+                } else {
+                    "cell".into()
+                },
+                source_key: Some(
+                    key.strip_prefix(&format!("{artifact_root}/"))
+                        .unwrap()
+                        .to_string(),
+                ),
+                key: key.clone(),
+                size: fetched.size,
+                sha256: fetched.sha256.clone(),
+                headers: transfer::header_map(&fetched.headers),
+            })
+            .collect();
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        // The destination runner: the real store, the installed scoped
+        // provider, a dedicated scratch bucket, and the pinned Cello binary.
+        let ep = endpoint.clone();
+        let ep2 = endpoint.clone();
+        let dest_bucket_c = dest_bucket.clone();
+        let scratch_bucket_c = scratch_bucket.clone();
+        let access_c = access.clone();
+        let secret_c = secret.clone();
+        let region_c = region.clone();
+        let cello_c = cello_bin.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.s3_endpoint = ep.clone();
+            cfg.s3_endpoint_as_configured = ep.clone();
+            cfg.s3_public_endpoint = ep.clone();
+            cfg.s3_bucket = dest_bucket_c.clone();
+            cfg.aws_access_key_id = access_c.clone();
+            cfg.aws_secret_access_key = secret_c.clone();
+            cfg.aws_region = region_c.clone();
+            cfg.credentials = Credentials::configure(
+                ProviderSetting::Rustfs,
+                &StoreAccess {
+                    endpoint: ep2.clone(),
+                    identity_endpoint: ep2,
+                    region: region_c.clone(),
+                    access_key: access_c,
+                    secret_key: secret_c,
+                },
+                &dest_bucket_c,
+            );
+            cfg.transfer_scratch = Some(TransferScratch {
+                endpoint: ep,
+                bucket: scratch_bucket_c,
+                prefix: "scratch".into(),
+                region: region_c,
+            });
+            cfg.cello_bin = cello_c;
+        })
+        .await;
+        let dest = h.seed_app("shop").await;
+        crate::db::set_project_state(&h.state.pool, &dest.id, "held", "test")
+            .await
+            .unwrap();
+
+        let secrets = SecretsView {
+            exported: false,
+            reset_required: true,
+            names: Vec::new(),
+        };
+        let head = ProjectHead {
+            id: format!("source-{nonce}"),
+            slug: "shop".into(),
+            name: "shop".into(),
+            subdomain: "shop.localhost".into(),
+            state: "held".into(),
+            last_deploy_sha: None,
+            updated_at: crate::models::now_iso(),
+        };
+        let doc = ProjectDoc {
+            format: PROJECT_FORMAT.into(),
+            exported_at: crate::models::now_iso(),
+            project: head.clone(),
+            limits: crate::service::limits::get(&h.state, &dest.id)
+                .await
+                .unwrap(),
+            env: Vec::new(),
+            secrets: secrets.clone(),
+        };
+        let spool = transfer::spool_path(&fixture_dir, "fixture");
+        let project_key = destination_key(&artifact_root, "project.json");
+        let project_bytes = serde_json::to_vec_pretty(&doc).unwrap();
+        let project_headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-amz-meta-noite-kind".to_string(), "project".to_string()),
+        ];
+        let project_fetched = transfer::put_bytes(
+            &artifact_store,
+            &keys,
+            &project_key,
+            &project_bytes,
+            &project_headers,
+            &spool,
+        )
+        .await
+        .unwrap();
+        objects.push(ObjectEntry {
+            kind: "project".into(),
+            source_key: None,
+            key: project_key,
+            size: project_fetched.size,
+            sha256: project_fetched.sha256,
+            headers: transfer::header_map(&project_fetched.headers),
+        });
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+
+        let d1 = vec![D1View {
+            binding: Some("DB".into()),
+            database: "seed-db".into(),
+            identity: "seed-db".into(),
+            cell: cell.clone(),
+            key_prefix: format!("{artifact_root}/{fleet_prefix}cells/{cell}"),
+            verification: "required_at_import".into(),
+        }];
+        let cells = vec![CellView {
+            cell: cell.clone(),
+            node: cell_node.clone(),
+            epoch,
+        }];
+        let git = GitView {
+            state: "empty".into(),
+            key: None,
+            head: None,
+            refs: BTreeMap::new(),
+            size: None,
+            sha256: None,
+        };
+        let destination = DestinationView {
+            endpoint: endpoint.clone(),
+            bucket: artifact_bucket.clone(),
+            prefix: artifact_root.clone(),
+        };
+        let counts = Counts {
+            objects: objects.len() as u64,
+            bytes: objects.iter().map(|entry| entry.size).sum(),
+        };
+        let manifest = Manifest {
+            format: MANIFEST_FORMAT.into(),
+            operation_key: "source-export-1".into(),
+            fence_id: "fixture-fence-1".into(),
+            created_at: crate::models::now_iso(),
+            source: SourceView {
+                endpoint: endpoint.clone(),
+                bucket: artifact_bucket.clone(),
+                fleet_prefix: fleet_prefix.to_string(),
+            },
+            destination: destination.clone(),
+            project: head.clone(),
+            objects,
+            cells: cells.clone(),
+            d1: d1.clone(),
+            git: git.clone(),
+            wake: WakeView { exported: false },
+            snapshot: SnapshotView {
+                atomic: false,
+                detail: SNAPSHOT_DETAIL.to_string(),
+            },
+            secrets: secrets.clone(),
+            counts,
+            excluded: EXCLUDED.iter().map(|caveat| caveat.to_string()).collect(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let manifest_key = destination_key(&artifact_root, "manifest.json");
+        let manifest_headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-amz-meta-noite-kind".to_string(), "manifest".to_string()),
+        ];
+        transfer::put_bytes(
+            &artifact_store,
+            &keys,
+            &manifest_key,
+            &manifest_bytes,
+            &manifest_headers,
+            &spool,
+        )
+        .await
+        .unwrap();
+        let receipt = ExportReceipt {
+            operation_key: "source-export-1".into(),
+            project_id: head.id.clone(),
+            fence_id: "fixture-fence-1".into(),
+            destination,
+            manifest_key,
+            manifest_sha256: transfer::sha256_hex(&manifest_bytes),
+            manifest_size: manifest_bytes.len() as u64,
+            objects: manifest.counts.objects,
+            bytes: manifest.counts.bytes,
+            cells,
+            d1,
+            git,
+            secrets: secrets.clone(),
+        };
+
+        // Mimic the production gate's one-operation mint for the exact
+        // scope/prefix it will derive, so the key can be probed after the
+        // importer releases it (install reuses this live row).
+        let operation_id = fixture_operation_id(&dest.id, "import-1");
+        let scope = format!("transfer:{}:{}", dest.id, operation_id);
+        let scratch_prefix = format!("scratch/d1-verify/{operation_id}/");
+        let child = transfer_scratch_credentials(
+            &h.state.pool,
+            &h.state.config,
+            &dest.id,
+            &scope,
+            &scratch_bucket,
+            &scratch_prefix,
+        )
+        .await
+        .expect("mint the operation scratch key");
+        assert_ne!(child.access_key, access, "the child is not the root key");
+        let child_keys = transfer::Keys {
+            access_key_id: child.access_key,
+            secret_access_key: child.secret_key,
+            session_token: child.session_token,
+        };
+
+        let body = serde_json::json!({
+            "operationKey": "import-1",
+            "receipt": serde_json::to_value(&receipt).unwrap(),
+            "source": {
+                "endpoint": endpoint.clone(),
+                "bucket": artifact_bucket.clone(),
+                "prefix": artifact_root.clone(),
+                "accessKeyId": access.clone(),
+                "secretAccessKey": secret.clone(),
+                "region": region.clone(),
+            }
+        });
+        let path = format!("/v2/projects/{}/transfer/import", dest.id);
+        let token = grant_token(&h.state.pool, &dest.id, &["project:deploy"]).await;
+        let (status, imported) = post_bearer(&h, &path, &token, body.clone()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{imported}");
+        assert_eq!(imported["state"], "held");
+        assert_eq!(imported["projectId"], serde_json::json!(dest.id));
+        assert_eq!(imported["sourceProjectId"], serde_json::json!(head.id));
+        let installed_objects = manifest
+            .objects
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind.as_str(),
+                    "cell" | "owner" | "r2" | "kv-blob" | "kv-blob-v2"
+                )
+            })
+            .count() as u64;
+        let installed_bytes: u64 = manifest
+            .objects
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind.as_str(),
+                    "cell" | "owner" | "r2" | "kv-blob" | "kv-blob-v2"
+                )
+            })
+            .map(|entry| entry.size)
+            .sum();
+        assert_eq!(imported["objects"], serde_json::json!(installed_objects));
+        assert_eq!(imported["bytes"], serde_json::json!(installed_bytes));
+        assert_eq!(imported["cells"].as_array().unwrap().len(), 1);
+        assert_eq!(imported["d1"].as_array().unwrap().len(), 1);
+        assert_eq!(imported["git"]["state"], "empty");
+        assert!(imported["secretsRequired"].as_array().unwrap().is_empty());
+
+        // Byte-identical install: every artifact object landed at the mapped
+        // destination key with the same size, digest and preserved headers.
+        let dest_prefix = fleet_prefix.to_string();
+        let listed = transfer::list(&dest_store, &keys, &dest_prefix)
+            .await
+            .unwrap();
+        let installed: BTreeMap<String, &transfer::Listed> = listed
+            .iter()
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+        let installable: Vec<&ObjectEntry> = manifest
+            .objects
+            .iter()
+            .filter(|entry| entry.kind != "project" && entry.kind != "git")
+            .collect();
+        assert_eq!(
+            installed.len(),
+            installable.len(),
+            "no extra destination objects"
+        );
+        for entry in &installable {
+            let tail = entry
+                .source_key
+                .as_deref()
+                .unwrap()
+                .strip_prefix(fleet_prefix)
+                .unwrap();
+            let dest_key = format!("{dest_prefix}{tail}");
+            assert!(installed.contains_key(&dest_key), "missing {dest_key}");
+            let art_spool = transfer::spool_path(&fixture_dir, "compare-art");
+            let dst_spool = transfer::spool_path(&fixture_dir, "compare-dst");
+            let _art = transfer::fetch_to_file(&artifact_store, &keys, &entry.key, &art_spool)
+                .await
+                .unwrap();
+            let dst = transfer::fetch_to_file(&dest_store, &keys, &dest_key, &dst_spool)
+                .await
+                .unwrap();
+            assert_eq!(dst.size, entry.size, "{dest_key} size");
+            assert_eq!(dst.sha256, entry.sha256, "{dest_key} digest");
+            assert_eq!(
+                transfer::header_map(&dst.headers),
+                entry.headers,
+                "{dest_key} headers"
+            );
+            assert_eq!(
+                tokio::fs::read(&art_spool).await.unwrap(),
+                tokio::fs::read(&dst_spool).await.unwrap(),
+                "{dest_key} bytes differ from the artifact"
+            );
+            let _ = tokio::fs::remove_file(&art_spool).await;
+            let _ = tokio::fs::remove_file(&dst_spool).await;
+        }
+
+        // The claim completed with the receipt; the project never deployed,
+        // activated or started a fleet.
+        let row: (String, String) = sqlx::query_as(
+            "SELECT status, receipt FROM transfer_import \
+             WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "completed");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.1).unwrap(),
+            imported
+        );
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "held"
+        );
+        let deploys: i64 = sqlx::query_scalar("SELECT count(*) FROM deploy WHERE app_id = ?")
+            .bind(&dest.id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(deploys, 0, "an import never deploys");
+        assert_eq!(
+            crate::db::get_app(&h.state.pool, &dest.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::models::AppStatus::Provisioned
+        );
+
+        // Scratch is empty, the recorded key row is closed, and the retained
+        // child key is effectively revoked: the store refuses its former
+        // prefix. Principal-record deletion is deliberately not claimed.
+        let leftover = transfer::list(&scratch_store, &keys, &scratch_prefix)
+            .await
+            .unwrap();
+        assert!(leftover.is_empty(), "scratch prefix was reaped");
+        assert!(crate::db::live_scoped_credential(&h.state.pool, &scope)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            crate::db::scoped_credentials_for_prefix(&h.state.pool, &scratch_prefix)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let probe_spool = transfer::spool_path(&fixture_dir, "revoked-probe");
+        let refused = transfer::put_bytes(
+            &scratch_store,
+            &child_keys,
+            &format!("{scratch_prefix}revoked-probe"),
+            b"x",
+            &[],
+            &probe_spool,
+        )
+        .await
+        .expect_err("a released key cannot write its former prefix");
+        assert!(
+            matches!(refused, transfer::TransferError::Store { status: 403, .. }),
+            "{refused:?}"
+        );
+
+        // Same key + same body replays the stored receipt and writes nothing.
+        let before = transfer::list(&dest_store, &keys, &dest_prefix)
+            .await
+            .unwrap();
+        let before: Vec<String> = before.into_iter().map(|entry| entry.key).collect();
+        let (status, replayed) = post_bearer(&h, &path, &token, body).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{replayed}");
+        assert_eq!(replayed, imported, "the replayed receipt is identical");
+        let after = transfer::list(&dest_store, &keys, &dest_prefix)
+            .await
+            .unwrap();
+        let after: Vec<String> = after.into_iter().map(|entry| entry.key).collect();
+        assert_eq!(before, after, "a replay writes no destination object");
+
+        delete_scratch_prefix(&artifact_store, &keys, &artifact_root)
+            .await
+            .unwrap();
+        delete_scratch_prefix(&dest_store, &keys, "fleets/shop")
+            .await
+            .unwrap();
+        remove_bucket(&artifact_store, &keys).await;
+        remove_bucket(&dest_store, &keys).await;
+        remove_bucket(&scratch_store, &keys).await;
+        h.finish().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }
