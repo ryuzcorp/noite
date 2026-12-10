@@ -326,7 +326,31 @@ pub async fn spawn_stateful_s3_stub() -> (
                 let is_versions = query
                     .split('&')
                     .any(|pair| pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versions");
-                let (status, body) = if is_versions {
+                let is_versioning = query.split('&').any(|pair| {
+                    pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) == "versioning"
+                });
+                let (status, body) = if is_versioning {
+                    // The transfer D1 gate proves a scratch bucket has no
+                    // version history; the `versioned-scratch` bucket models
+                    // the refused shape.
+                    let bucket = path.split('/').next().unwrap_or_default();
+                    if bucket == "versioned-scratch" {
+                        (
+                            "200 OK",
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01\">\
+                             <Status>Enabled</Status></VersioningConfiguration>"
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01\"/>"
+                                .to_string(),
+                        )
+                    }
+                } else if is_versions {
                     (
                         "200 OK",
                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -440,7 +464,11 @@ pub async fn spawn_stateful_s3_stub() -> (
                 // A real store returns an object's stored metadata verbatim: an
                 // object PUT without a content-type is read back without one.
                 // The XML default below belongs only to list/error bodies.
-                let object_get = method == "GET" && !is_list && !is_versions && status == "200 OK";
+                let object_get = method == "GET"
+                    && !is_list
+                    && !is_versions
+                    && !is_versioning
+                    && status == "200 OK";
                 if method == "GET" && status == "200 OK" {
                     if let Some(meta) = &stored_meta {
                         if let Some(headers) = meta.get("headers").and_then(|v| v.as_object()) {

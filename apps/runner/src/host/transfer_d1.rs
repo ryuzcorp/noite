@@ -3355,53 +3355,74 @@ mod tests {
             let _ = tokio::fs::remove_file(&spool).await;
         }
 
+        let artifact = ArtifactGrant {
+            store: store.clone(),
+            keys: keys.clone(),
+            prefix: source_prefix.clone(),
+            fleet_prefix: String::new(),
+            objects,
+        };
+        let inventory = D1Inventory {
+            declarations: vec![
+                decl.clone(),
+                DeclaredD1 {
+                    binding: Some("DB_ALIAS".into()),
+                    database: "seed-db-alias".into(),
+                    identity: decl.identity.clone(),
+                    cell: cell.clone(),
+                },
+            ],
+            cells: vec![D1CellState {
+                cell: cell.clone(),
+                epoch,
+            }],
+        };
         let result = verify_detached(VerifyD1Request {
             operation_id: "verify".into(),
-            artifact: ArtifactGrant {
-                store: store.clone(),
-                keys: keys.clone(),
-                prefix: source_prefix.clone(),
-                fleet_prefix: String::new(),
-                objects,
-            },
+            artifact: artifact.clone(),
             scratch: target_scratch.clone(),
             runtime: runtime.clone(),
-            inventory: D1Inventory {
-                declarations: vec![
-                    decl.clone(),
-                    DeclaredD1 {
-                        binding: Some("DB_ALIAS".into()),
-                        database: "seed-db-alias".into(),
-                        identity: decl.identity.clone(),
-                        cell: cell.clone(),
-                    },
-                ],
-                cells: vec![D1CellState {
-                    cell: cell.clone(),
-                    epoch,
-                }],
-            },
+            inventory: inventory.clone(),
         })
         .await
         .expect("verify detached D1");
 
-        assert_eq!(result.d1.len(), 2, "both alias declarations retained");
-        for verified in &result.d1 {
-            assert_eq!(verified.outcome, D1Outcome::Verified);
-            let dump = verified.dump.as_ref().expect("dump report");
-            assert_eq!(dump.integrity, "ok");
-            assert_eq!(dump.tables, 1, "the seeded table survives");
-            assert_eq!(dump.rows, 1, "the seeded row survives");
-            // Pinned 0.3.9 dump text: this proves the seeded value, not just
-            // a row count, survived restore -> export -> replay.
-            let expected = b"CREATE TABLE seed (id INTEGER PRIMARY KEY, value TEXT);\nINSERT INTO \"seed\" (\"id\",\"value\") VALUES (1,'seeded-row');\n";
-            assert_eq!(
-                dump.sha256,
-                transfer::sha256_hex(expected),
-                "the dumped SQL carries the seeded value"
-            );
+        fn assert_seeded_alias_set(set: &D1VerificationSet) {
+            assert_eq!(set.d1.len(), 2, "both alias declarations retained");
+            for verified in &set.d1 {
+                assert_eq!(verified.outcome, D1Outcome::Verified);
+                let dump = verified.dump.as_ref().expect("dump report");
+                assert_eq!(dump.integrity, "ok");
+                assert_eq!(dump.tables, 1, "the seeded table survives");
+                assert_eq!(dump.rows, 1, "the seeded row survives");
+                // Pinned 0.3.9 dump text: this proves the seeded value, not
+                // just a row count, survived restore -> export -> replay.
+                let expected = b"CREATE TABLE seed (id INTEGER PRIMARY KEY, value TEXT);\nINSERT INTO \"seed\" (\"id\",\"value\") VALUES (1,'seeded-row');\n";
+                assert_eq!(
+                    dump.sha256,
+                    transfer::sha256_hex(expected),
+                    "the dumped SQL carries the seeded value"
+                );
+            }
+            assert_eq!(set.d1[0].dump, set.d1[1].dump);
         }
-        assert_eq!(result.d1[0].dump, result.d1[1].dump);
+        assert_seeded_alias_set(&result);
+
+        // The import's production gate runs the same seeded fixture through
+        // the authenticated non-versioned probe and detached verifier. This
+        // is the path `service::transfer_import::install` calls, not a stub.
+        let gate = crate::service::transfer_import::verify_materialized_d1(
+            "import-verify".into(),
+            artifact.clone(),
+            target_scratch.clone(),
+            keys.clone(),
+            runtime.clone(),
+            inventory.clone(),
+        )
+        .await
+        .expect("import D1 gate")
+        .expect("a materialized inventory returns proof");
+        assert_seeded_alias_set(&gate);
         let leftover = transfer::list(&store, &keys, &format!("{target_prefix}/"))
             .await
             .unwrap();

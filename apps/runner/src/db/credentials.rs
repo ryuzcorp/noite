@@ -179,6 +179,28 @@ pub async fn mark_app_scoped_credentials_revoking(
     Ok(())
 }
 
+/// Mark live one-operation transfer scratch keys older than `older_than_secs`
+/// as revoking. Imports are bounded below the one-hour stale-claim lease, so
+/// a live transfer row older than that has no running verifier; marking it
+/// lets the existing sweep delete the store key after a crash. Rows a live
+/// import still owns are younger and untouched.
+pub async fn expire_transfer_scoped_credentials(
+    pool: &SqlitePool,
+    older_than_secs: i64,
+) -> sqlx::Result<u64> {
+    let modifier = format!("-{older_than_secs} seconds");
+    let result = sqlx::query(
+        "UPDATE main.scoped_credential SET state = ?, updated_at = datetime('now') \
+         WHERE state = ? AND scope LIKE 'transfer:%' AND updated_at <= datetime('now', ?)",
+    )
+    .bind(ScopedCredentialState::Revoking)
+    .bind(ScopedCredentialState::Live)
+    .bind(modifier)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Every key still awaiting its store delete.
 pub async fn revoking_scoped_credentials(pool: &SqlitePool) -> sqlx::Result<Vec<ScopedCredential>> {
     let rows: Vec<ScopedRow> = sqlx::query_as(

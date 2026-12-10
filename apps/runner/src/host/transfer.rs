@@ -213,6 +213,8 @@ pub enum TransferError {
     ReadLimit { key: String, limit: u64 },
     #[error("listing {prefix} failed: {detail}")]
     Listing { prefix: String, detail: String },
+    #[error("scratch bucket versioning is not provably disabled: {detail}")]
+    Versioned { detail: String },
     #[error("local transfer spool failed: {detail}")]
     Spool { detail: String },
 }
@@ -235,6 +237,7 @@ impl TransferError {
                 "transfer_store_failed"
             }
             Self::Listing { .. } => "transfer_listing_failed",
+            Self::Versioned { .. } => "transfer_scratch_versioned",
         }
     }
 
@@ -267,6 +270,9 @@ impl TransferError {
                 format!("object {key} exceeds the {limit}-byte read limit")
             }
             Self::Listing { prefix, detail } => format!("listing {prefix} failed: {detail}"),
+            Self::Versioned { detail } => {
+                format!("scratch bucket versioning is not provably disabled: {detail}")
+            }
             Self::Spool { detail } => format!("local transfer spool failed: {detail}"),
         }
     }
@@ -411,6 +417,134 @@ pub async fn list(store: &Store, keys: &Keys, prefix: &str) -> Result<Vec<Listed
         }
     }
     Ok(out)
+}
+
+/// Bucket versioning state read from the store's authenticated
+/// `?versioning` subresource. `Never` means the bucket never enabled
+/// versioning (S3 omits `Status`); `Enabled`/`Suspended` both keep history
+/// behind deletes, so cleanup cannot claim erasure. `Unknown` is every shape
+/// that is not exactly a versioning document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucketVersioning {
+    Never,
+    Enabled,
+    Suspended,
+    Unknown,
+}
+
+/// A bounded versioning probe body: the document is a few hundred bytes;
+/// anything past this is not evidence.
+const MAX_VERSIONING_BODY: usize = 64 * 1024;
+
+/// Parse a `GET ?versioning` response. Deliberately strict: only the S3
+/// `VersioningConfiguration` document is accepted, a missing `Status` means
+/// the bucket never enabled versioning, and anything else (an error page, a
+/// different root, a second status, an unreadable body) is `Unknown` — never
+/// silently treated as unversioned.
+pub(crate) fn parse_bucket_versioning(body: &str) -> BucketVersioning {
+    let body = body.trim();
+    let body = match body.strip_prefix("<?xml") {
+        Some(rest) => match rest.split_once("?>") {
+            Some((_, rest)) => rest.trim(),
+            None => return BucketVersioning::Unknown,
+        },
+        None => body,
+    };
+    let Some(rest) = body.strip_prefix("<VersioningConfiguration") else {
+        return BucketVersioning::Unknown;
+    };
+    let Some(open_end) = rest.find('>') else {
+        return BucketVersioning::Unknown;
+    };
+    let self_closing = rest[..open_end].trim_end().ends_with('/');
+    let tail = &rest[open_end + 1..];
+    if self_closing {
+        // The whole document is the empty root element.
+        return if tail.is_empty() {
+            BucketVersioning::Never
+        } else {
+            BucketVersioning::Unknown
+        };
+    }
+    let Some(inner) = tail.strip_suffix("</VersioningConfiguration>") else {
+        return BucketVersioning::Unknown;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return BucketVersioning::Never;
+    }
+    let Some(status) = inner
+        .strip_prefix("<Status>")
+        .and_then(|rest| rest.strip_suffix("</Status>"))
+    else {
+        return BucketVersioning::Unknown;
+    };
+    match status.trim() {
+        "Enabled" => BucketVersioning::Enabled,
+        "Suspended" => BucketVersioning::Suspended,
+        _ => BucketVersioning::Unknown,
+    }
+}
+
+/// Prove a scratch bucket has no version history before the D1 verifier
+/// writes or deletes anything under its prefix. The probe is a signed GET of
+/// the bucket's `?versioning` subresource, so it needs bucket-level
+/// permission but no key material in a URL; `Enabled`, `Suspended` and any
+/// unrecognised answer refuse.
+pub async fn require_unversioned(store: &Store, keys: &Keys) -> Result<(), TransferError> {
+    let (bucket, creds) = handle(store, keys)?;
+    // A GET on the bucket root with the `versioning` subresource. The
+    // object key is empty so the signed path is the bucket itself.
+    let mut action = bucket.get_object(Some(&creds), "");
+    action.query_mut().insert("versioning", "");
+    let url = action.sign(SIGN_TTL);
+    let resp = store
+        .client()
+        .get(url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| transport("versioning", e))?;
+    if !resp.status().is_success() {
+        return Err(status_error("versioning", resp));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|length| length > MAX_VERSIONING_BODY as u64)
+    {
+        return Err(TransferError::Versioned {
+            detail: "the versioning response is larger than the runner accepts".into(),
+        });
+    }
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| transport("versioning", e))?;
+        if body.len().saturating_add(chunk.len()) > MAX_VERSIONING_BODY {
+            return Err(TransferError::Versioned {
+                detail: "the versioning response is larger than the runner accepts".into(),
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(body).map_err(|_| TransferError::Versioned {
+        detail: "the versioning response is not UTF-8".into(),
+    })?;
+    match parse_bucket_versioning(&text) {
+        BucketVersioning::Never => Ok(()),
+        BucketVersioning::Enabled => Err(TransferError::Versioned {
+            detail: "the scratch bucket has versioning Enabled; deleted keys would remain as                      versions behind delete markers"
+                .into(),
+        }),
+        BucketVersioning::Suspended => Err(TransferError::Versioned {
+            detail: "the scratch bucket has versioning Suspended; earlier versions would survive                      the prefix deletion"
+                .into(),
+        }),
+        BucketVersioning::Unknown => Err(TransferError::Versioned {
+            detail: "the store did not answer a VersioningConfiguration document; refusing to                      assume the bucket has no history"
+                .into(),
+        }),
+    }
 }
 
 /// Header value names the copy keeps from a source response: the standard
@@ -1047,6 +1181,119 @@ mod tests {
              <MaxKeys>1000</MaxKeys>{truncated}{contents}</ListBucketResult>",
             keys.len()
         )
+    }
+
+    #[test]
+    fn versioning_documents_are_read_strictly() {
+        // Never enabled: S3 omits Status.
+        assert_eq!(
+            parse_bucket_versioning(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01\"/>"
+            ),
+            BucketVersioning::Never
+        );
+        assert_eq!(
+            parse_bucket_versioning(
+                "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01\">\
+                 </VersioningConfiguration>"
+            ),
+            BucketVersioning::Never
+        );
+        assert_eq!(
+            parse_bucket_versioning(
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+            ),
+            BucketVersioning::Enabled
+        );
+        assert_eq!(
+            parse_bucket_versioning(
+                "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"
+            ),
+            BucketVersioning::Suspended
+        );
+        // Unknown status, error page, wrong root, duplicate status and
+        // unreadable mark-up are all Unknown, never "unversioned".
+        for body in [
+            "<VersioningConfiguration><Status>Starting</Status></VersioningConfiguration>",
+            "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>",
+            "<BucketVersioning><Status>Enabled</Status></BucketVersioning>",
+            "<VersioningConfiguration><Status>Enabled</Status><Status>Enabled</Status></VersioningConfiguration>",
+            "<VersioningConfiguration><Status>Enabled",
+            "<VersioningConfiguration><Foo/></VersioningConfiguration>",
+            "<VersioningConfiguration/>trailing",
+            "",
+        ] {
+            assert_eq!(
+                parse_bucket_versioning(body),
+                BucketVersioning::Unknown,
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unversioned_probe_is_signed_and_refuses_history() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let response = Arc::new(std::sync::Mutex::new(String::from(
+            "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01\"/>",
+        )));
+        let endpoint = spawn_fixture({
+            let requests = requests.clone();
+            let response = response.clone();
+            move |mut sock| {
+                let requests = requests.clone();
+                let response = response.clone();
+                async move {
+                    let head = read_request_head(&mut sock).await;
+                    requests.lock().unwrap().push(head.clone());
+                    let body = response.lock().unwrap().clone();
+                    respond(
+                        &mut sock,
+                        "200 OK",
+                        "Content-Type: application/xml\r\n",
+                        &body,
+                    )
+                    .await;
+                }
+            }
+        })
+        .await;
+        let store = Store::new(endpoint, "scratch", "us-east-1");
+
+        require_unversioned(&store, &test_keys()).await.unwrap();
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].contains("versioning"), "{}", requests[0]);
+            assert!(
+                requests[0].contains("X-Amz-Signature="),
+                "the probe is signed with the scratch grant: {}",
+                requests[0]
+            );
+        }
+
+        for (body, needle) in [
+            (
+                "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+                "Enabled",
+            ),
+            (
+                "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+                "Suspended",
+            ),
+            (
+                "<Error><Code>NoSuchBucket</Code></Error>",
+                "VersioningConfiguration",
+            ),
+        ] {
+            *response.lock().unwrap() = body.to_string();
+            let error = require_unversioned(&store, &test_keys())
+                .await
+                .expect_err("history is refused");
+            assert_eq!(error.code(), "transfer_scratch_versioned");
+            assert!(error.message().contains(needle), "{error}");
+        }
     }
 
     #[tokio::test]

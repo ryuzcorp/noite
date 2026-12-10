@@ -698,6 +698,164 @@ pub async fn tenant_process_credentials(
     }
 }
 
+/// A one-operation scratch key for detached D1 verification. Unlike a
+/// tenant scope, this is not an app/environment prefix: the caller names a
+/// dedicated scratch bucket and the exact `.../d1-verify/<operation-id>/`
+/// prefix, and the child Cello process receives only that key. The runner's
+/// control credentials are used to mint and to sign the versioning probe;
+/// they never reach the child.
+///
+/// The row is recorded before the credentials are returned, so a crash can
+/// leave no key the orphan sweep would consider foreign; a retry with the same
+/// scope reuses the live row only when app, store and exact prefix all match.
+pub async fn transfer_scratch_credentials(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    app_id: &str,
+    scope_key: &str,
+    bucket: &str,
+    prefix: &str,
+) -> anyhow::Result<AppCredentials> {
+    if !scope_key.starts_with("transfer:") {
+        anyhow::bail!("a transfer scratch scope must start with `transfer:`");
+    }
+    if bucket.is_empty() || !prefix.ends_with('/') || prefix.trim_end_matches('/').is_empty() {
+        anyhow::bail!("a transfer scratch grant needs a bucket and an exact operation prefix");
+    }
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        anyhow::bail!(
+            "detached D1 verification needs a scoped credential provider; {}",
+            cfg.credentials.summary()
+        );
+    };
+    if provider.name() == "r2" {
+        // R2 temporary credentials are minted for the configured bucket and
+        // cannot be revoked individually; they cannot safely scope a
+        // dedicated scratch bucket.
+        anyhow::bail!(
+            "R2 temporary credentials cannot target a dedicated D1 scratch bucket; use a              MinIO/RustFS/AWS scoped provider for the scratch store"
+        );
+    }
+    let store = store_id(cfg, provider.as_ref());
+    let _guard = db::mutate_fence().await;
+
+    if let Some(row) = db::live_scoped_credential(pool, scope_key).await? {
+        if row.app_id == app_id && row.prefix == prefix && row.store == store {
+            // A retry of the same operation: reuse only when the live row
+            // still names exactly this prefix and store.
+            let master = cfg.require_master_key()?;
+            match decrypt(master, SCOPED_CTX, scope_key, &row.nonce, &row.ciphertext)
+                .and_then(|json| Ok(serde_json::from_str::<StoredKey>(&json)?))
+            {
+                Ok(key) => {
+                    return Ok(AppCredentials {
+                        access_key: key.access_key,
+                        secret_key: key.secret_key,
+                        session_token: key.session_token,
+                    });
+                }
+                Err(_) => {
+                    return Err(CredentialError::NeedsReissue {
+                        scope: scope_key.to_string(),
+                    }
+                    .into())
+                }
+            }
+        }
+        db::mark_scoped_credential_revoking(pool, &row.handle).await?;
+    }
+
+    // No key may still reach this exact prefix. A revoking row is a teardown
+    // this runner already owns: finish it before minting. A live row under a
+    // different scope is another attempt's work; refuse rather than revoke it
+    // out from under a running verifier.
+    for row in db::scoped_credentials_for_prefix(pool, prefix).await? {
+        if row.store != store {
+            continue;
+        }
+        if row.state == db::ScopedCredentialState::Live {
+            anyhow::bail!(
+                "a live scoped key already reaches {prefix}; refusing to mint a second one"
+            );
+        }
+        revoke_row(pool, provider.as_ref(), &row).await?;
+    }
+
+    let minted = provider
+        .mint(bucket, prefix)
+        .await
+        .map_err(|e| anyhow::anyhow!("mint transfer scratch key for {prefix}: {e:#}"))?;
+    if minted.access_key == cfg.aws_access_key_id {
+        let _ = provider.revoke(&minted.handle).await;
+        anyhow::bail!(
+            "{} returned the root access key for {prefix}",
+            provider.name()
+        );
+    }
+    let json = serde_json::to_string(&StoredKey {
+        access_key: minted.access_key.clone(),
+        secret_key: minted.secret_key.clone(),
+        session_token: minted.session_token.clone(),
+    })?;
+    let (nonce, ciphertext) = encrypt(cfg.require_master_key()?, SCOPED_CTX, scope_key, &json)?;
+    let row = db::NewScopedCredential {
+        app_id,
+        ciphertext: &ciphertext,
+        handle: &minted.handle,
+        nonce: &nonce,
+        prefix,
+        scope: scope_key,
+        store: &store,
+    };
+    if let Err(error) = db::insert_scoped_credential(pool, &row).await {
+        // Unrecorded, the key could never be revoked: delete it now.
+        if let Err(revoke) = provider.revoke(&minted.handle).await {
+            tracing::error!(
+                handle = %minted.handle,
+                prefix = %prefix,
+                error = %format!("{revoke:#}"),
+                "minted a transfer scratch key that could not be stored or revoked; delete it at the store"
+            );
+        }
+        return Err(error.into());
+    }
+    tracing::info!(scope = %scope_key, prefix = %prefix, provider = provider.name(), "minted transfer scratch key");
+    Ok(AppCredentials {
+        access_key: minted.access_key,
+        secret_key: minted.secret_key,
+        session_token: minted.session_token,
+    })
+}
+
+/// Revoke a transfer scratch key after verification or cleanup. Marks the
+/// row first so the existing sweep retries a store failure; returns the
+/// store error for the caller's log when the immediate delete failed.
+pub async fn release_transfer_scratch(
+    pool: &sqlx::SqlitePool,
+    cfg: &Config,
+    scope_key: &str,
+) -> anyhow::Result<()> {
+    let Some(row) = db::live_scoped_credential(pool, scope_key).await? else {
+        return Ok(());
+    };
+    let _guard = db::mutate_fence().await;
+    db::mark_scoped_credential_revoking(pool, &row.handle).await?;
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        anyhow::bail!(
+            "transfer scratch key {} is marked for revocation but no scoped provider is configured",
+            row.handle
+        );
+    };
+    let store = store_id(cfg, provider.as_ref());
+    if row.store != store {
+        anyhow::bail!(
+            "transfer scratch key {} was minted in another store; delete it there by hand",
+            row.handle
+        );
+    }
+    revoke_row(pool, provider.as_ref(), &row).await
+}
+
 /// The prefix the scope names *today*, read from the current app row (and,
 /// for an environment scope, the current environment row). `None` when the
 /// app — or that environment — no longer exists. A rename changes the app's
@@ -1226,9 +1384,25 @@ pub async fn reissue_undecryptable(
     Ok(report)
 }
 
+/// A live transfer scratch key older than this has no running import: the
+/// import deadline is capped at 55 minutes and the stale-claim lease at one
+/// hour. Marking it here lets the same sweep delete it after a crash.
+const TRANSFER_SCRATCH_LEASE_SECS: i64 = 3600;
+
 /// Delete every key marked `revoking` at the store. A failure stays marked
 /// and is retried on the next pass. Returns how many are still pending.
 pub async fn sweep(pool: &sqlx::SqlitePool, cfg: &Config) -> usize {
+    match db::expire_transfer_scoped_credentials(pool, TRANSFER_SCRATCH_LEASE_SECS).await {
+        Ok(0) => {}
+        Ok(expired) => tracing::warn!(
+            expired,
+            "marked stale one-operation transfer scratch keys for revocation"
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            "could not expire stale transfer scratch keys; retrying on the next sweep"
+        ),
+    }
     let pending = match db::revoking_scoped_credentials(pool).await {
         Ok(rows) => rows,
         Err(e) => {

@@ -90,6 +90,14 @@ services:
       NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY: ${NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY:-}
       NOITE_TRANSFER_DEST_REGION: ${NOITE_TRANSFER_DEST_REGION:-}
       NOITE_TRANSFER_DEST_SESSION_TOKEN: ${NOITE_TRANSFER_DEST_SESSION_TOKEN:-}
+      # Dedicated D1 verification scratch store for operator imports. Blank
+      # refuses imports with a materialized D1 database. Must be a dedicated
+      # bucket on the scoped provider's endpoint with no version history; the
+      # runner mints a child key scoped to one operation prefix.
+      NOITE_TRANSFER_SCRATCH_ENDPOINT: ${NOITE_TRANSFER_SCRATCH_ENDPOINT:-}
+      NOITE_TRANSFER_SCRATCH_BUCKET: ${NOITE_TRANSFER_SCRATCH_BUCKET:-}
+      NOITE_TRANSFER_SCRATCH_PREFIX: ${NOITE_TRANSFER_SCRATCH_PREFIX:-}
+      NOITE_TRANSFER_SCRATCH_REGION: ${NOITE_TRANSFER_SCRATCH_REGION:-}
       # Extra import source hosts (host[:port], comma-separated). Blank adds
       # none beyond the configured store endpoints.
       NOITE_TRANSFER_SOURCE_HOSTS: ${NOITE_TRANSFER_SOURCE_HOSTS:-}
