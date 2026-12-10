@@ -2,13 +2,15 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
+  appOrigin,
   createApp,
   deleteApp,
   grantToken,
   pushAppDir,
   runnerApi,
   runnerCall,
+  tenantAuthority,
   waitForDeploy,
 } from "./helpers";
 
@@ -147,12 +149,14 @@ test("browser errors symbolicate to original sources", async ({
 
   expect(deployLog.log).toMatch(/sourcemaps: /u);
 
-  const port = await appListenPort(request, appId);
-  const base = `http://localhost:${port}`;
   await expect
     .poll(
       async () => {
-        const res = await request.get(`${base}/api/greeting`).catch(() => null);
+        const res = await appGet(
+          request,
+          SOURCEMAPS_SLUG,
+          "/api/greeting"
+        ).catch(() => null);
 
         return res?.ok() ? await res.json() : null;
       },
@@ -185,13 +189,15 @@ test("browser errors symbolicate to original sources", async ({
   });
 
   try {
-    const dsn = `http://${ingest.key}@localhost:${port}/${ingest.projectId}`;
+    const dsn = `http://${ingest.key}@${tenantAuthority(SOURCEMAPS_SLUG)}/${ingest.projectId}`;
 
     const envelopePosted = page.waitForResponse("**/envelope**", {
       timeout: 60_000,
     });
 
-    await page.goto(`${base}/?dsn=${encodeURIComponent(dsn)}&boom=${token}`);
+    await page.goto(
+      `${appOrigin(SOURCEMAPS_SLUG)}/?dsn=${encodeURIComponent(dsn)}&boom=${token}`
+    );
     // The SDK captured the throw and posted the envelope (rerouted above);
     // the ingest poll below only starts once the post left the tab.
     await envelopePosted;

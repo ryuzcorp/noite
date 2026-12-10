@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantToken,
@@ -54,16 +54,15 @@ const pushMarkerRevision = (grant: string, marker: string): string =>
 /** What the deployed revision currently serves for the probe text. */
 const readMarker = async (
   request: APIRequestContext,
-  port: number
+  slug: string
 ): Promise<string> => {
-  const base = `http://localhost:${port}`;
-  const stored = await request.get(`${base}/upload-test-txt`);
+  const stored = await appGet(request, slug, "/upload-test-txt");
 
   if (!stored.ok()) {
     throw new Error(`probe write ${stored.status()} ${await stored.text()}`);
   }
 
-  const res = await request.get(`${base}/files/test.txt`);
+  const res = await appGet(request, slug, "/files/test.txt");
 
   if (!res.ok()) {
     throw new Error(`probe read ${res.status()} ${await res.text()}`);
@@ -92,14 +91,13 @@ test(
     const first = await waitForDeploy(request, appId, 8 * 60_000, sha1);
     expect(first.status, first.log).toBe("success");
 
-    const port = await appListenPort(request, appId);
-    expect(await readMarker(request, port)).toBe(V1_MARKER);
+    expect(await readMarker(request, SLUG)).toBe(V1_MARKER);
 
     const sha2 = pushMarkerRevision(grant, V2_MARKER);
     expect(sha2).not.toBe(sha1);
     const second = await waitForDeploy(request, appId, 8 * 60_000, sha2);
     expect(second.status, second.log).toBe("success");
-    expect(await readMarker(request, port)).toBe(V2_MARKER);
+    expect(await readMarker(request, SLUG)).toBe(V2_MARKER);
 
     const rolled = await runnerCall(request, `/v1/apps/${appId}/rollback`, {
       body: { sha: sha1 },
@@ -114,8 +112,8 @@ test(
     expect(live.sha).toBe(sha1);
 
     // The earlier revision serves traffic again, not just a matching row.
-    expect(await readMarker(request, port)).toBe(V1_MARKER);
-    const sample = await readSampleApp(request, port);
+    expect(await readMarker(request, SLUG)).toBe(V1_MARKER);
+    const sample = await readSampleApp(request, SLUG);
     expect(Number.isInteger(sample.n)).toBe(true);
 
     // Visible, not invisible: a rollback issued while another deploy holds

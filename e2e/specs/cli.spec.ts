@@ -6,7 +6,6 @@ import { expect, test } from "@playwright/test";
 
 import {
   CHILD_PROC_TIMEOUT_MS,
-  appListenPort,
   createApp,
   deleteApp,
   grantToken,
@@ -189,9 +188,8 @@ test("noite project drives the versioned API with the lane grant", async ({
   expect(sync.projectId).toBe(appId);
   expect(sync.servingSha).toBe(sha);
 
-  // The deployed app serves reads on its fleet port.
-  const port = await appListenPort(request, appId);
-  const body = await readSampleApp(request, port);
+  // The deployed app serves reads through the edge.
+  const body = await readSampleApp(request, CLI_SLUG);
   expect(Number.isInteger(body.n)).toBe(true);
 
   // The grant never travels in argv: it is env-only by construction, and

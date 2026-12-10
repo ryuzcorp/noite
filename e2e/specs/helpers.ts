@@ -75,7 +75,49 @@ export const execGitRedacted = (
 
 const apiBase = process.env.E2E_API_BASE ?? "http://localhost:8080";
 const gitBase = process.env.E2E_GIT_BASE ?? "http://localhost:8080/v1/git";
-const tenantBase = (port: number): string => `http://localhost:${port}`;
+
+// Fleet listeners bind loopback inside the runner's netns, so no published
+// fleet port reaches one. App traffic goes through the co-located edge,
+// exactly like a visitor: the API request carries the tenant Host header to
+// the lane's edge origin, and browser navigation uses the tenant hostname
+// (`*.localhost` resolves to loopback in Chromium).
+const edgeBaseUrl = new URL(
+  process.env.E2E_BASE_URL ?? "http://noite.localhost:8090"
+);
+
+/** The tenant's DNS name under the lane's base domain. */
+export const tenantHost = (slug: string): string =>
+  `${slug}.${edgeBaseUrl.hostname}`;
+
+/** `host:port` for `slug.<base>`, for URLs a browser or SDK builds. */
+export const tenantAuthority = (slug: string): string =>
+  `${tenantHost(slug)}${edgeBaseUrl.port === "" ? "" : `:${edgeBaseUrl.port}`}`;
+
+/** Origin a browser navigates to for the app (`http://<slug>.<base>:<port>`). */
+export const appOrigin = (slug: string): string =>
+  `${edgeBaseUrl.protocol}//${tenantAuthority(slug)}`;
+
+/** Edge URL for the app's route path (Host routing selects the tenant). */
+export const appUrl = (slug: string, path: string): string =>
+  `${edgeBaseUrl.origin}${path}`;
+
+/** The Host header that routes an edge request to `slug`'s app. */
+export const appHeaders = (slug: string) => ({
+  host: tenantHost(slug),
+});
+
+/** A normal proxied request to the app's edge route (Host-routed), the way a
+ * visitor reaches a fleet; the fleet's own port is loopback-only. */
+export const appGet = (
+  request: APIRequestContext,
+  slug: string,
+  path: string,
+  options?: Parameters<APIRequestContext["get"]>[1]
+) =>
+  request.get(appUrl(slug, path), {
+    ...options,
+    headers: { ...appHeaders(slug), ...options?.headers },
+  });
 
 const runnerToken = (): string => {
   const token = process.env.E2E_RUNNER_TOKEN ?? "";
@@ -105,7 +147,6 @@ interface RunnerApp {
   id: string;
   slug: string;
   status: string;
-  listenPort: number | null;
   /** The runner's automatic-deploy budget, derived from the deploy rows. */
   autoDeploy: {
     state: "eligible" | "failing" | "exhausted" | "stopped";
@@ -296,22 +337,6 @@ export const deleteApp = async (
   await runnerCall(request, `/v1/apps/${appId}`, { method: "DELETE" });
 };
 
-/** Tenant listen port for raw-port traffic (the lane publishes the slot's
- * fleet range 1:1, so the runner's allocated port is reachable directly). */
-export const appListenPort = async (
-  request: APIRequestContext,
-  appId: string
-): Promise<number> => {
-  const app = await runnerApi<RunnerApp>(request, `/v1/apps/${appId}`);
-  const { listenPort } = app;
-
-  if (listenPort === null || listenPort === undefined) {
-    throw new TypeError(`app ${appId} has no listen port yet`);
-  }
-
-  return listenPort;
-};
-
 /** Deploy status poll interval: the runner API is local and a status read is
  * one row, so a short interval only trims the wait after a deploy ends. */
 export const DEPLOY_POLL_MS = 500;
@@ -447,11 +472,11 @@ export const gitRefs = (grant: string, slug: string): string =>
 /** Read-only probe of the deployed sample (counter `?read=1` never advances). */
 export const readSampleApp = async (
   request: APIRequestContext,
-  port: number
+  slug: string
 ): Promise<{ n: number }> => {
-  const res = await request.get(`${tenantBase(port)}/?read=1`);
+  const res = await appGet(request, slug, "/?read=1");
 
-  if (!res.ok) {
+  if (!res.ok()) {
     throw new Error(`tenant ${res.status()} ${await res.text()}`);
   }
 

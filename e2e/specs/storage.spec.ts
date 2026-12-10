@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantToken,
@@ -35,8 +35,6 @@ const runnerToken = (): string => {
 
   return token;
 };
-
-const tenant = (port: number): string => `http://localhost:${port}`;
 
 let deployedAppId: string | null = null;
 
@@ -180,14 +178,11 @@ test("the overview lists the app's storage resources by id", async ({
 test("the D1 tables view lists a database past five tables", async ({
   request,
 }) => {
-  const appId = storageApp();
-  const port = await appListenPort(request, appId);
-
   // Six tables: Cello applies workerd's SQLite budget to every cell, where
   // `SQLITE_LIMIT_COMPOUND_SELECT` is 5. The row counts used to be one
   // `SELECT … UNION ALL …` over the whole list, so a sixth table broke the
   // listing.
-  const created = await request.get(`${tenant(port)}/d1-many-tables`);
+  const created = await appGet(request, SLUG, "/d1-many-tables");
   expect(created.ok()).toBe(true);
 
   const { body, status } = await storageJson<{ tables: D1Table[] }>(
@@ -217,10 +212,9 @@ test("R2 objects round-trip through the runner with the Worker as referee", asyn
   request,
 }) => {
   const appId = storageApp();
-  const port = await appListenPort(request, appId);
 
   // Worker -> R2: GET /upload-test-txt stores test.txt as text/plain.
-  const written = await request.get(`${tenant(port)}/upload-test-txt`);
+  const written = await appGet(request, SLUG, "/upload-test-txt");
   expect(written.ok()).toBe(true);
 
   const listed = await storageJson<R2Listing>(request, "/storage/r2/uploads");
@@ -247,8 +241,10 @@ test("R2 objects round-trip through the runner with the Worker as referee", asyn
 
   expect(put.ok(), await put.text()).toBe(true);
 
-  const roundTrip = await request.get(
-    `${tenant(port)}/files/${encodeURIComponent("my docs/note.txt")}`
+  const roundTrip = await appGet(
+    request,
+    SLUG,
+    `/files/${encodeURIComponent("my docs/note.txt")}`
   );
 
   expect(roundTrip.ok()).toBe(true);
@@ -264,8 +260,10 @@ test("R2 objects round-trip through the runner with the Worker as referee", asyn
 
   expect(deleted.status).toBe(200);
 
-  const gone = await request.get(
-    `${tenant(port)}/files/${encodeURIComponent("my docs/note.txt")}`
+  const gone = await appGet(
+    request,
+    SLUG,
+    `/files/${encodeURIComponent("my docs/note.txt")}`
   );
 
   expect(gone.status()).toBe(404);
@@ -342,10 +340,8 @@ test("D1 rows insert, edit and delete through the runner endpoints", async ({
 test("the Durable Object view reads the instance's stored state", async ({
   request,
 }) => {
-  const port = await appListenPort(request, storageApp());
-
   // Calling the app advances the Counter and creates/adopts its instance.
-  const visited = await request.get(`${tenant(port)}/`);
+  const visited = await appGet(request, SLUG, "/");
   expect(visited.ok()).toBe(true);
 
   // The DO surface is read-only (no write endpoints exist under it); the

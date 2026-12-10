@@ -5,9 +5,10 @@ import { changedSpecPatterns } from "./specs/changed-specs";
 // Headless lane (Farol, 0.3.0): the edge serves no control UI on the bare
 // base, so specs drive the runner API direct on localhost:8080 (`/v1/*` with
 // the lane's operator token), git smart-HTTP and `/v2/*` with the lane's
-// scoped grant (`E2E_GRANT_TOKEN`), and tenant fleets on their own ports. No
-// Caddy site per app, no /etc/hosts entry: the lane's base is `*.localhost`,
-// which the browser resolves to loopback.
+// scoped grant (`E2E_GRANT_TOKEN`), and tenant apps through the edge's Host
+// routing. No Caddy site per app, no /etc/hosts entry: the lane's base is
+// `*.localhost`, which the browser resolves to loopback (the resolver rule
+// below makes that deterministic).
 const baseURL = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
 
 // Spec files run in parallel across workers (E2E_WORKERS, default 3: the lane
@@ -169,6 +170,12 @@ export default defineConfig({
     // out the 10-minute test deadline.
     actionTimeout: 30_000,
     baseURL,
+    // Tenant origins are `<slug>.<base>`; map the lane's base to loopback so
+    // browser navigation never depends on the host resolver's `*.localhost`
+    // handling (the edge is the only listener for those hosts).
+    launchOptions: {
+      args: ["--host-resolver-rules=MAP *.noite.localhost 127.0.0.1"],
+    },
     navigationTimeout: 30_000,
     screenshot: "only-on-failure",
     trace: "retain-on-failure",

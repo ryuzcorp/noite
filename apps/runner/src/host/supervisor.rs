@@ -2193,17 +2193,47 @@ async fn spawn_fleet(
     result
 }
 
-/// The three addresses a fleet spawn advertises: the public listener, the
-/// internal listener, and the node-discovery address (the internal one).
+/// The three addresses a fleet spawn advertises: the app-serving listener,
+/// the internal listener, and the node-discovery address (the internal one).
+/// Both listeners bind loopback in every profile. Caddy is co-located (it
+/// dials `caddy_upstream_host`, always `127.0.0.1`) and a single-node fleet
+/// has no remote peer, so no documented consumer needs a wildcard bind. The
+/// bind matters on a host-netns install: a `0.0.0.0` listener accepts
+/// packets routed to a local address via `lo`, while the tenant egress
+/// policy refuses loopback destinations for every tenant uid except the
+/// fleet's own ports — so only a loopback bind closes that path.
+///
 /// The internal listener carries Cello's operator API and binds loopback
 /// only — token-guarded on top, and closed to tenant code by the Worker
 /// egress policy — so a worker that learns another fleet's port from its
 /// own environment still has nothing dialable to aim at.
-fn fleet_listen_addrs(listen: i64, internal: i64) -> (String, String, String) {
-    let listen_addr = format!("0.0.0.0:{listen}");
+pub(crate) fn fleet_listen_addrs(listen: i64, internal: i64) -> (String, String, String) {
+    let listen_addr = format!("127.0.0.1:{listen}");
     let internal_addr = format!("127.0.0.1:{internal}");
     let advertise_addr = internal_addr.clone();
     (listen_addr, internal_addr, advertise_addr)
+}
+
+/// The Cello argv for one fleet spawn, address flags included. One builder
+/// for the spawn and the tests that pin the listeners it asks Cello to
+/// bind, so the flags cannot drift from the addresses under test.
+fn fleet_cello_args(cfg: &Config, spec: &FleetSpec) -> Vec<String> {
+    let (listen_addr, internal_addr, advertise_addr) =
+        fleet_listen_addrs(spec.listen, spec.internal);
+    vec![
+        "--bucket".into(),
+        spec.bucket.clone(),
+        "--endpoint".into(),
+        cfg.s3_endpoint.clone(),
+        "--region".into(),
+        cfg.aws_region.clone(),
+        "--listen".into(),
+        listen_addr,
+        "--internal-listen".into(),
+        internal_addr,
+        "--advertise".into(),
+        advertise_addr,
+    ]
 }
 
 /// The body of [`spawn_fleet`]: everything between "a claim exists" and "the
@@ -2256,15 +2286,13 @@ async fn spawn_fleet_inner(
     )
     .await?;
     // Advertise on loopback: a tenant fleet is a single node, a child of the
-    // runner in its own network namespace, and the runner already reaches it
+    // runner in the same network namespace, and the runner already reaches it
     // at 127.0.0.1:{internal} (reload_fleet). A hostname advertise
     // (fleet-{slug}) doesn't resolve inside the container, which breaks Cello
     // node discovery (d1/diagnose read the lease and dial `addr`). The
     // internal listener binds loopback too: it carries Cello's operator API,
     // token-guarded (SPEC, Tenant isolation) and closed to tenant code by
     // the Worker egress policy on top.
-    let (listen_addr, internal_addr, advertise_addr) =
-        fleet_listen_addrs(spec.listen, spec.internal);
     // Boot-reap identity (`host::fleet_orphans`): the previous run's fleets
     // are reaped by this install's marker before the first spawn. The marker
     // rides argv[0], not the environment: fleet nodes are non-dumpable, so
@@ -2274,20 +2302,7 @@ async fn spawn_fleet_inner(
     let install_tag = crate::host::fleet_orphans::install_tag_for(cfg);
     let mut cmd = Command::new(&cfg.cello_bin);
     cmd.arg0(crate::host::fleet_orphans::fleet_argv0(&install_tag));
-    cmd.args([
-        "--bucket",
-        &spec.bucket,
-        "--endpoint",
-        &cfg.s3_endpoint,
-        "--region",
-        &cfg.aws_region,
-        "--listen",
-        listen_addr.as_str(),
-        "--internal-listen",
-        internal_addr.as_str(),
-        "--advertise",
-        advertise_addr.as_str(),
-    ]);
+    cmd.args(fleet_cello_args(cfg, &spec));
     // Every fleet node runs the strict drain contract: exit 0 only after a
     // required-mode drain, durability quiesce, bucket node-log seal and local
     // shutdown, exit 4 otherwise. Cello's `--require-drain-proof` is pinned
@@ -2734,19 +2749,146 @@ async fn reload_at(fleet: &str, port: i64, scope_key: &str) -> ReloadOutcome {
 mod tests {
     use super::*;
 
-    /// Port of Outer hostile test 9 (fleet control loopback-only): the
-    /// internal listener — the token-guarded operator API — binds loopback,
-    /// and node discovery advertises that same loopback address, so no
-    /// fleet port is ever a dialable cross-tenant target.
+    /// Port of Outer hostile test 9 (fleet control loopback-only): every
+    /// listener a tenant or preview fleet binds is loopback — both the
+    /// app-serving one and the token-guarded operator API — and node
+    /// discovery advertises that loopback address. On a host-netns install
+    /// a wildcard bind would accept packets addressed to the host's public
+    /// IP (Linux routes it via `lo`), which the tenant egress policy only
+    /// closes for loopback destinations, so another project's build or
+    /// release could dial a sibling fleet directly.
     #[test]
-    fn hostile_fleet_internal_listen_is_loopback_only() {
+    fn hostile_fleet_listeners_are_loopback_only() {
         let (listen, internal, advertise) = fleet_listen_addrs(21001, 22001);
-        assert_eq!(listen, "0.0.0.0:21001");
-        assert!(
-            internal.starts_with("127.0.0.1:"),
-            "internal binds loopback, got {internal}"
-        );
+        assert_eq!(listen, "127.0.0.1:21001");
+        assert_eq!(internal, "127.0.0.1:22001");
         assert_eq!(advertise, internal);
+    }
+
+    fn fleet_spec_for_test(listen: i64, internal: i64, preview: bool) -> FleetSpec {
+        FleetSpec {
+            key: if preview { "shop.preview" } else { "shop" }.into(),
+            app_id: "app_test".into(),
+            env_id: preview.then(|| "env_test".into()),
+            scope: if preview {
+                credentials::Scope::Environment {
+                    env_id: "env_test".into(),
+                    app_id: "app_test".into(),
+                    slug: "shop".into(),
+                    label: "preview".into(),
+                }
+            } else {
+                credentials::Scope::App {
+                    app_id: "app_test".into(),
+                    slug: "shop".into(),
+                }
+            },
+            uid: None,
+            gid: None,
+            bucket: if preview {
+                "s3://noite/envs/shop/preview".into()
+            } else {
+                "s3://noite/fleets/shop".into()
+            },
+            listen,
+            internal,
+            state_dir: std::path::PathBuf::from("/tmp/noite-fleet-test"),
+            env: Vec::new(),
+            memory_mb: 256,
+            cpu_max: "50000 100000".into(),
+            pids_max: crate::host::cgroups::FLEET_PIDS_MAX,
+        }
+    }
+
+    /// The real command tells Cello to bind loopback for both a production
+    /// and a preview fleet: the app-serving port is exactly the row's,
+    /// dialable by the co-located Caddy at `127.0.0.1`, and no wildcard
+    /// remains anywhere in the address flags.
+    #[test]
+    fn app_and_preview_spawn_commands_bind_loopback() {
+        let cfg = crate::config::config_for_tests();
+        for (label, preview, listen, internal) in [
+            ("production", false, 30000, 30001),
+            ("preview", true, 30010, 30011),
+        ] {
+            let spec = fleet_spec_for_test(listen, internal, preview);
+            let args = fleet_cello_args(&cfg, &spec);
+            let value_of = |flag: &str| -> &str {
+                let at = args
+                    .iter()
+                    .position(|arg| arg == flag)
+                    .unwrap_or_else(|| panic!("{label} command lacks {flag}: {args:?}"));
+                args.get(at + 1)
+                    .unwrap_or_else(|| panic!("{label} command ends after {flag}"))
+            };
+            assert_eq!(value_of("--listen"), format!("127.0.0.1:{listen}"));
+            assert_eq!(
+                value_of("--internal-listen"),
+                format!("127.0.0.1:{internal}")
+            );
+            assert_eq!(value_of("--advertise"), value_of("--internal-listen"));
+            for flag in ["--listen", "--internal-listen"] {
+                let ip = value_of(flag)
+                    .rsplit_once(':')
+                    .expect("host:port")
+                    .0
+                    .parse::<std::net::IpAddr>()
+                    .expect("ip literal");
+                assert!(
+                    ip.is_loopback(),
+                    "{label} {flag} must not be a wildcard bind: {}",
+                    value_of(flag)
+                );
+            }
+        }
+    }
+
+    /// The bind Cello performs with those flags serves a normal proxied
+    /// request on loopback and is not a wildcard socket: the listener's own
+    /// address is `127.0.0.1`, so a packet addressed to the host's public IP
+    /// (routed via `lo`) is not accepted by it.
+    #[test]
+    fn fleet_listener_is_loopback_and_serves_a_proxy_request() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::Shutdown;
+        let (listen, _, _) = fleet_listen_addrs(0, 0);
+        let listener = std::net::TcpListener::bind(&listen).expect("bind fleet listener");
+        let addr = listener.local_addr().expect("listener addr");
+        assert!(
+            addr.ip().is_loopback(),
+            "fleet listener must not be a wildcard bind, got {addr}"
+        );
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept proxy request");
+            // Drain the whole request head before answering: closing with
+            // unread inbound bytes turns the close into a reset.
+            let mut reader = BufReader::new(conn.try_clone().expect("clone proxy conn"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("read request line") == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("answer proxy request");
+            conn.flush().expect("flush response");
+            conn.shutdown(Shutdown::Write).expect("finish response");
+            // The client half-closes after its request; drain to EOF so the
+            // final close is graceful.
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+        });
+        let mut conn = std::net::TcpStream::connect(addr).expect("dial fleet on loopback");
+        write!(
+            conn,
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send proxy request");
+        conn.shutdown(Shutdown::Write).expect("finish request");
+        let mut response = String::new();
+        conn.read_to_string(&mut response).expect("read response");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        server.join().expect("server thread");
     }
 
     /// The F2 contract: a teardown's exclusive acquisition waits for

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import {
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantToken,
@@ -84,10 +84,8 @@ test(
     const deploy = await waitForDeploy(request, appId);
     expect(deploy.status).toBe("success");
 
-    const port = await appListenPort(request, appId);
-
     const get = async (path: string): Promise<number> => {
-      const res = await request.get(`http://localhost:${port}${path}`);
+      const res = await appGet(request, OOM_SLUG, path);
 
       return res.status();
     };
@@ -98,8 +96,8 @@ test(
     // bursts accumulate when isolates persist. Either way the fleet total
     // crosses the 256 MiB cap while every isolate stays well under its own
     // 128 MiB heap limit. The request in flight when the kernel's OOM-killer
-    // fires never answers (its connection dies with the fleet); later
-    // requests fail while the supervisor respawns it.
+    // fires never answers (its connection dies with the fleet, and the edge
+    // holds or refuses the rest while the supervisor respawns it).
     let killObserved = false;
 
     for (let batch = 1; batch <= 4; batch += 1) {

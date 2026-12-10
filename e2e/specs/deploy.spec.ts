@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 import {
   E2E_SLUG,
-  appListenPort,
+  appGet,
   createApp,
   deleteApp,
   grantJson,
@@ -52,8 +52,7 @@ test(
     const deploy = await waitForDeploy(request, appId, 8 * 60_000, sha);
     expect(deploy.status, deploy.log).toBe("success");
 
-    const port = await appListenPort(request, appId);
-    const body = await readSampleApp(request, port);
+    const body = await readSampleApp(request, E2E_SLUG);
     expect(Number.isInteger(body.n)).toBe(true);
 
     // The versioned API reports the same reality: running, serving this SHA.
@@ -104,18 +103,14 @@ test(
       })
       .toBe("running");
 
-    // A parked fleet wakes on edge traffic, not on a raw-port dial: one
-    // request through the edge wakes it ("Running" then means spawned, not
-    // yet listening — a read in that gap is reset, so keep polling raw).
-    const edgeBase = process.env.E2E_BASE_URL ?? "http://noite.localhost:8090";
-    await request
-      .get(`${edgeBase}/?read=1`, {
-        headers: { host: `${E2E_SLUG}.noite.localhost` },
-        timeout: 120_000,
-      })
-      .catch(() => null);
+    // A parked fleet wakes on edge traffic: one request through the edge
+    // wakes it ("Running" then means spawned, not yet listening — a read in
+    // that gap is refused, so keep polling the edge).
+    await appGet(request, E2E_SLUG, "/?read=1", { timeout: 120_000 }).catch(
+      () => null
+    );
     await expect(async () => {
-      const restarted = await readSampleApp(request, port);
+      const restarted = await readSampleApp(request, E2E_SLUG);
       expect(Number.isInteger(restarted.n)).toBe(true);
     }).toPass({ timeout: 60_000 });
   }

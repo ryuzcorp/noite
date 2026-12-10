@@ -4,7 +4,7 @@ import nodePath from "node:path";
 import { expect, test } from "@playwright/test";
 import * as Schema from "effect/Schema";
 
-import { appListenPort, gitRefs, runnerCall } from "../specs/helpers";
+import { appGet, gitRefs, runnerCall } from "../specs/helpers";
 import { hasCollaborator } from "./lane";
 
 /** Prove the old image still serves its seed after the tree refused it: the
@@ -143,16 +143,12 @@ test("the old image still serves its seed after the tree refused it", async ({
 
   // The tenant serves: the R2 object reads back byte-identical, and the
   // worker answers (read-only probe, never advancing the counter).
-  const port = await appListenPort(request, state.appId);
-
-  const file = await request.get(
-    `http://localhost:${port}/files/upgrade-marker.txt`
-  );
+  const file = await appGet(request, state.slug, "/files/upgrade-marker.txt");
 
   expect(file.ok()).toBe(true);
   expect(await file.text()).toBe(state.fileBody);
 
-  const probe = await request.get(`http://localhost:${port}/?read=1`);
+  const probe = await appGet(request, state.slug, "/?read=1");
   expect(probe.ok()).toBe(true);
 
   const counter = Schema.decodeUnknownSync(Schema.Struct({ n: Schema.Number }))(
