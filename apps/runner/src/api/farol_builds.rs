@@ -367,12 +367,21 @@ pub async fn start_build(
     // provably the commit resolved above. The guard is held through the
     // admission transaction so a delete cannot win between pin and row.
     let _pin_guard = state.wal.lock(&app.slug).await;
-    if crate::db::get_app(&state.pool, &app.id)
+    let Some(current) = crate::db::get_app(&state.pool, &app.id)
         .await
         .map_err(internal)?
-        .is_none()
-    {
+    else {
         return Err(ApiError::not_found("project not found"));
+    };
+    // A rename that committed while this admission waited for the lock
+    // moved the slug; the lock we hold belongs to the freed one, so retrying
+    // under the new slug is the only safe answer (never write a pin under a
+    // prefix the renamed app no longer owns).
+    if current.slug != app.slug {
+        return Err(ApiError::busy(
+            "project_moved",
+            "the project was renamed while this build was admitted; retry",
+        ));
     }
     if let Err(e) = builds::pin_input(state, &app, &build_id, &source_ref, &sha, &input_key).await {
         tracing::warn!(
@@ -1129,11 +1138,14 @@ mod tests {
         assert!(row.log.contains("timed out in the queue"));
     }
 
-    /// The global heavy-job pool bounds checks against deploys/CI: with every
-    /// permit held a tick claims nothing; releasing one lets it drive the row.
+    /// The global heavy-job pool bounds checks against deploys/CI: with the
+    /// (injected) gate held a drive pass claims nothing; releasing it lets
+    /// the serving path claim and run the row. No sweep or process-global
+    /// gate is involved, so neither timing nor test order can make this pass
+    /// vacuously.
     #[tokio::test]
     async fn heavy_gate_bounds_cross_app_contention() {
-        use crate::host::deploy::{shared_heavy_gate, HeavyPriority};
+        use crate::host::deploy::{HeavyGate, HeavyPriority};
         let h = Harness::new().await;
         let app = h.seed_app("builds-gate").await;
         let now = now_iso();
@@ -1151,40 +1163,30 @@ mod tests {
         .execute(&h.state.pool)
         .await
         .unwrap();
-        let gate = shared_heavy_gate(&h.state.config);
-        let mut permits = Vec::new();
-        for _ in 0..h.state.config.build_concurrency.max(1) {
-            permits.push(gate.acquire(HeavyPriority::Preview).await);
+        let gate: &'static HeavyGate = Box::leak(Box::new(HeavyGate::new(1)));
+        let held = gate.acquire(HeavyPriority::Preview).await;
+        let pass = crate::host::builds::drive_one(
+            &h.state.pool,
+            &h.state.config,
+            &h.state.deploying,
+            gate,
+        );
+        tokio::pin!(pass);
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            result = &mut pass => panic!("a pass without a heavy permit finished: {result:?}"),
         }
-        let held = crate::host::builds::tick(
-            h.state.pool.clone(),
-            h.state.config.clone(),
-            h.state.deploying.clone(),
-        );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(150), held)
-                .await
-                .is_err(),
-            "a tick without a heavy permit must not claim work"
-        );
         let status: String = sqlx::query_scalar("SELECT status FROM project_build WHERE id = ?")
             .bind(&id)
             .fetch_one(&h.state.pool)
             .await
             .unwrap();
         assert_eq!(status, "queued");
-        drop(permits);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            crate::host::builds::tick(
-                h.state.pool.clone(),
-                h.state.config.clone(),
-                h.state.deploying.clone(),
-            ),
-        )
-        .await
-        .expect("tick after the permit is released")
-        .expect("tick");
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut pass)
+            .await
+            .expect("pass after the permit is released")
+            .expect("pass");
         // The pinned object is absent from the stub store: the run must close
         // `stale` (unknown), never `failed`.
         let (status, error): (String, Option<String>) =
@@ -1194,6 +1196,117 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "stale", "{error:?}");
+    }
+
+    /// GC only considers pins older than the cutoff, and the window rotates
+    /// so every candidate is eventually examined.
+    #[tokio::test]
+    async fn gc_cutoff_rotation_and_row_existence() {
+        let old = json!({
+            "Key": "build-checks/slug/orphan.bundle",
+            "LastModified": "2026-01-01T00:00:00.000Z"
+        });
+        let fresh = json!({
+            "Key": "build-checks/slug/fresh.bundle",
+            "LastModified": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+        let candidates = builds::orphan_pin_candidates(
+            &[old, fresh],
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].1, "orphan");
+        assert_eq!(builds::rotated_indices(3, 2, 2), vec![2, 0]);
+        assert_eq!(builds::rotated_indices(0, 0, 2), Vec::<usize>::new());
+
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-gc").await;
+        let now = now_iso();
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
+             VALUES ('known-build', ?, 'refs/drafts/d1', ?, 'build-checks/builds-gc/known-build.bundle', 'success', '', 0, ?, ?)",
+        )
+        .bind(&app.id)
+        .bind("d".repeat(40))
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        {
+            let mut store = h.s3_objects.lock().unwrap();
+            store.insert(
+                "build-checks/builds-gc/known-build.bundle".to_string(),
+                "known".to_string(),
+            );
+            store.insert(
+                "build-checks/builds-gc/orphan.bundle".to_string(),
+                "orphan".to_string(),
+            );
+        }
+        builds::gc_orphan_pins_pass(
+            &h.state.pool,
+            &h.state.config,
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+        let store = h.s3_objects.lock().unwrap();
+        assert!(store.contains_key("build-checks/builds-gc/known-build.bundle"));
+        assert!(
+            !store.contains_key("build-checks/builds-gc/orphan.bundle"),
+            "a pin with no row must be deleted"
+        );
+    }
+
+    /// A rename between loading the row and the download is retried against
+    /// the committed key, not failed on the stale one.
+    #[tokio::test]
+    async fn fetch_retries_a_renamed_pin_key() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-fetch-retry").await;
+        let now = now_iso();
+        let id = crate::models::new_id();
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
+             VALUES (?, ?, 'refs/drafts/d1', ?, ?, 'running', '', 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&app.id)
+        .bind("e".repeat(40))
+        .bind(format!("build-checks/old/{id}.bundle"))
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        // Snapshot before the rename (the worker's loaded row).
+        let stale_row = builds::get(&h.state.pool, &app.id, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let new_key = format!("build-checks/new/{id}.bundle");
+        sqlx::query("UPDATE project_build SET input_key = ? WHERE id = ?")
+            .bind(&new_key)
+            .bind(&id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        h.s3_objects
+            .lock()
+            .unwrap()
+            .insert(new_key.clone(), "not a git bundle".to_string());
+        let work = h.dir.join("fetch-retry-work");
+        std::fs::create_dir_all(&work).unwrap();
+        let err = builds::fetch_pinned(&h.state.pool, &h.state.config, &stale_row, &work)
+            .await
+            .expect_err("the placeholder is not a bundle");
+        assert!(
+            format!("{err:#}").contains(&new_key),
+            "must retry the committed key, got: {err:#}"
+        );
     }
 
     /// Rename closes queued checks and rewrites every remaining key, so a

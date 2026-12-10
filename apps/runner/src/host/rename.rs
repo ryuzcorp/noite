@@ -1211,6 +1211,16 @@ async fn cancel_pending_rename(
         ),
     )
     .await?;
+    // Reverse the forward pass's build-row migration: keys move back to the
+    // old prefix and any rows the forward pass staled stay terminal with a
+    // key the sweep can now delete.
+    crate::host::builds::on_slug_moved(
+        pool,
+        &app.id,
+        &format!("{}/{}/", crate::host::builds::INPUT_PREFIX, pending.to),
+        &format!("{}/{}/", crate::host::builds::INPUT_PREFIX, app.slug),
+    )
+    .await?;
     // The forward move pointed every environment row (and its in-memory log
     // ring) at the target prefix; put them back on the app's slug, or preview
     // deploys keep writing into a prefix this call frees.

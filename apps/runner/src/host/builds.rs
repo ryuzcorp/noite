@@ -35,6 +35,7 @@
 //! WAL lock (so a delete or rename cannot interleave the pin) and
 //! `db::delete_app` removes this project's rows, so a delete always wins.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -358,22 +359,90 @@ async fn cleanup_terminal_inputs(pool: &SqlitePool, cfg: &Config) {
     }
 }
 
-/// A crash between the pin upload and the row insert leaves an object with no
-/// receipt. Delete pins older than an hour that no row names; a newer object
-/// may belong to an admission still committing.
-async fn gc_orphan_pins(pool: &SqlitePool, cfg: &Config) {
-    let prefix = format!("{INPUT_PREFIX}/");
-    let Ok(listing) = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await else {
+/// Orphan-pin GC cadence: a full list of the pin namespace is cheap enough
+/// every 15 minutes, never on the 2 s worker tick (a store slowdown must not
+/// delay builds).
+const GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Pins examined per GC pass; the cursor rotates over the candidate list so
+/// every orphan is eventually considered even past this window.
+const GC_WINDOW: usize = 200;
+static GC_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GC_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Throttled entry point called from every sweep.
+pub(crate) async fn gc_orphan_pins(pool: &SqlitePool, cfg: &Config) {
+    let now = millis_now();
+    let last = GC_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < u64::try_from(GC_INTERVAL.as_millis()).unwrap_or(u64::MAX) {
         return;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&listing) else {
-        return;
-    };
+    }
+    GC_LAST_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
+    if let Err(e) = gc_orphan_pins_pass(pool, cfg, cutoff).await {
+        tracing::warn!(error = %format!("{e:#}"), "build worker: orphan pin GC failed");
+    }
+}
+
+/// One GC pass: list the pin namespace, rotate a window over the candidates
+/// older than `cutoff`, batch-check their rows, and delete unreferenced
+/// objects. Pins younger than the cutoff may belong to an admission still
+/// committing.
+pub(crate) async fn gc_orphan_pins_pass(
+    pool: &SqlitePool,
+    cfg: &Config,
+    cutoff: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let listing = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &format!("{INPUT_PREFIX}/")).await?;
+    let value: serde_json::Value = serde_json::from_str(&listing)?;
     let Some(contents) = value.get("Contents").and_then(|c| c.as_array()) else {
-        return;
+        return Ok(());
     };
-    let cut = chrono::Utc::now() - chrono::Duration::hours(1);
-    for object in contents.iter().take(200) {
+    let candidates = orphan_pin_candidates(contents, cutoff);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let start =
+        GC_CURSOR.fetch_add(GC_WINDOW, std::sync::atomic::Ordering::Relaxed) % candidates.len();
+    let window: Vec<(String, String)> = rotated_indices(candidates.len(), start, GC_WINDOW)
+        .into_iter()
+        .map(|index| candidates[index].clone())
+        .collect();
+    let mut known: HashSet<String> = HashSet::new();
+    for chunk in window.chunks(200) {
+        let mut sql = String::from("SELECT id FROM project_build WHERE id IN (");
+        sql.push_str(&vec!["?"; chunk.len()].join(","));
+        sql.push(')');
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for (_, id) in chunk {
+            query = query.bind(id);
+        }
+        for id in query.fetch_all(pool).await? {
+            known.insert(id);
+        }
+    }
+    for (key, id) in &window {
+        if !known.contains(id) {
+            let _ = s3::s3_delete_key(cfg, key).await;
+        }
+    }
+    Ok(())
+}
+
+/// Pins older than `cutoff`, as `(key, build id)`. A key without the
+/// `<id>.bundle` shape or a parseable `LastModified` is left alone.
+pub(crate) fn orphan_pin_candidates(
+    contents: &[serde_json::Value],
+    cutoff: chrono::DateTime<chrono::Utc>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for object in contents {
         let Some(key) = object.get("Key").and_then(|k| k.as_str()) else {
             continue;
         };
@@ -384,7 +453,7 @@ async fn gc_orphan_pins(pool: &SqlitePool, cfg: &Config) {
         else {
             continue;
         };
-        if modified.with_timezone(&chrono::Utc) > cut {
+        if modified.with_timezone(&chrono::Utc) >= cutoff {
             continue;
         }
         let Some(id) = key
@@ -394,19 +463,20 @@ async fn gc_orphan_pins(pool: &SqlitePool, cfg: &Config) {
         else {
             continue;
         };
-        let known: Option<i64> =
-            match sqlx::query_scalar("SELECT 1 FROM project_build WHERE id = ?")
-                .bind(id)
-                .fetch_optional(pool)
-                .await
-            {
-                Ok(found) => found,
-                Err(_) => continue,
-            };
-        if known.is_none() {
-            let _ = s3::s3_delete_key(cfg, key).await;
-        }
+        out.push((key.to_string(), id.to_string()));
     }
+    out
+}
+
+/// `take` indices starting at `start`, wrapping: the GC window rotates over
+/// the whole candidate list across passes.
+pub(crate) fn rotated_indices(len: usize, start: usize, take: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    (0..take.min(len))
+        .map(|offset| (start + offset) % len)
+        .collect()
 }
 
 /// Rename support: queued builds under the old slug can never be fetched
@@ -514,6 +584,18 @@ pub(crate) async fn tick(
 ) -> anyhow::Result<()> {
     let (pool, cfg, deploying) = (&pool, &*cfg, &deploying);
     sweep(pool, cfg).await;
+    drive_one(pool, cfg, deploying, deploy::shared_heavy_gate(cfg)).await
+}
+
+/// Claim and run at most one queued build under `gate`. Split from [`tick`]
+/// so the gate-before-claim ordering is testable without the process-global
+/// pool or the sweep's timing.
+pub(crate) async fn drive_one(
+    pool: &SqlitePool,
+    cfg: &Config,
+    deploying: &deploy::Deploying,
+    gate: &deploy::HeavyGate,
+) -> anyhow::Result<()> {
     for id in queued_ids(pool).await? {
         let Some(row): Option<BuildRow> =
             sqlx::query_as("SELECT * FROM project_build WHERE id = ? AND status = 'queued'")
@@ -540,9 +622,7 @@ pub(crate) async fn tick(
         // this process: take a permit before claiming the app/row, so a check
         // can never run beside a deploy, CI run or Replay. Non-serving checks
         // yield to production deploys (preview priority).
-        let _slot = deploy::shared_heavy_gate(cfg)
-            .acquire(deploy::HeavyPriority::Preview)
-            .await;
+        let _slot = gate.acquire(deploy::HeavyPriority::Preview).await;
         // One build per app at a time: builds share the app's cache and uid
         // with deploys, so a busy app is skipped (its row stays queued) in
         // favour of another project instead of racing a deploy.
@@ -613,9 +693,9 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
             let detail = crate::lifecycle::strip_ansi(&format!("{e:#}")).into_owned();
             let summary = crate::lifecycle::tail_utf8(detail.trim_end(), 1024)
                 .lines()
-                .next()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
                 .unwrap_or("pinned build input unavailable")
-                .trim()
                 .to_string();
             let _ = close(
                 pool,
@@ -752,7 +832,7 @@ async fn run_build(
 /// There is deliberately no fallback to a live ref or mirror: the input is
 /// the pin, and a missing/undecodable one fails the build instead of
 /// building different bytes.
-async fn fetch_pinned(
+pub(crate) async fn fetch_pinned(
     pool: &SqlitePool,
     cfg: &Config,
     row: &BuildRow,
