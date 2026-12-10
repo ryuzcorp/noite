@@ -1,6 +1,6 @@
 //! One async mutex per project for lifecycle operations that must not
-//! interleave: a migration export and the fence `resume` (and `quiesce`)
-//! that could release or replace its fence mid-copy.
+//! interleave: a migration export and the fence `resume` that could release
+//! its fence mid-copy. (`quiesce` does not take this lock.)
 //!
 //! Only the async mutex is held across I/O. The process-wide map behind it is
 //! a `std::sync::Mutex` held for one lookup only, never across an await, so
