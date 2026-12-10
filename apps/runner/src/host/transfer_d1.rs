@@ -75,18 +75,20 @@ use crate::service::fence::drain_certified;
 /// export itself refuses past this; the verifier enforces it again on the
 /// file the CLI wrote, so a corrupted or replaced file is also bounded.
 pub(crate) const MAX_DUMP_BYTES: u64 = 32 * 1024 * 1024;
-/// Cap on the throwaway SQLite file the dump builds. A 32 MiB logical dump
-/// can legitimately expand, but not without bound (page image plus indexes).
-/// One declaration list this size is already pathological for one app; the
-/// bound keeps a manifest from turning into thousands of subprocesses.
 /// Total config entries, aliases included. Cello accepts several bindings
 /// for one physical database, so this is separate from the distinct-cell cap.
+/// The cap keeps a manifest from turning into thousands of subprocesses.
 const MAX_DECLARATIONS: usize = 512;
 /// Physical D1 cells restored/exported in one operation.
 const MAX_DISTINCT_D1_CELLS: usize = 64;
 /// One cell's object list: enough for any real LTX history, bounded so a
 /// bad manifest cannot make the verifier list/copy forever.
 const MAX_OBJECTS_PER_CELL: usize = 100_000;
+/// Generous serialization/arg bound for the two upstream strings. This is not
+/// a deployed-grammar cap: it only keeps a forged inventory from producing
+/// multi-megabyte results or JSON, and sits far above any Cello deployment.
+const MAX_DATABASE_BYTES: usize = 64 * 1024;
+const MAX_IDENTITY_BYTES: usize = 64 * 1024;
 /// A real owner record is a small JSON object. Bound the read before parsing
 /// so a forged multi-gigabyte `own.json` cannot reach serde_json.
 const MAX_OWNER_BYTES: usize = 4096;
@@ -370,9 +372,16 @@ pub(crate) async fn verify_detached(
     }
 }
 
-/// Remove what a cancelled or crashed run left behind: its scratch prefix,
-/// its local work dir, and any scratch Cello process still alive for that
-/// prefix. Idempotent, and safe with no obligation file.
+/// Reap what a crashed or cancelled run that established an obligation left
+/// behind: its exact scratch prefix, its local work dir, and any scratch
+/// Cello process still alive for that prefix. The persisted obligation is
+/// validated against this grant first; a mismatch deletes nothing.
+///
+/// With **no** obligation, no scratch write can have happened (the base
+/// obligation is written before `copy_cells`), so this only accepts an empty
+/// derived prefix: a non-empty prefix is refused as stale/foreign rather than
+/// deleted, and a leftover empty work dir is removed only if it is the exact
+/// operation directory. A fresh call is therefore an empty-prefix probe.
 ///
 /// A crash cannot certify a drain, so this path never settles an import: it
 /// only prevents resource leaks. The importer must not treat a crash-reaped
@@ -425,11 +434,20 @@ pub(crate) async fn reap_obligation(
     } else {
         None
     };
+    kill_stray_scratch_nodes(&scratch_prefix).await;
     let Some(obligation) = obligation else {
         // No obligation means no scratch write happened (the base obligation
-        // is written before `copy_cells`). Remove only a work dir left by a
-        // crash between directory creation and that write; never delete a
-        // prefix this operation did not establish.
+        // is written before `copy_cells`). A surviving object is stale or
+        // foreign state this operation must not inherit; refuse rather than
+        // delete it. An empty prefix is the only fresh-grant case.
+        let listed =
+            transfer::list(&scratch.store, &scratch.keys, &format!("{scratch_prefix}/")).await?;
+        if !listed.is_empty() {
+            return Err(D1VerifyError::Cleanup(format!(
+                "scratch prefix {scratch_prefix} holds {} object(s) with no operation obligation; refusing to inherit stale state",
+                listed.len()
+            )));
+        }
         if work.exists() {
             remove_work_dir(work_root, &work, operation_id)?;
         }
@@ -457,8 +475,6 @@ pub(crate) async fn reap_obligation(
             wait_or_kill(pid, obligation.term_budget()).await;
         }
     }
-    kill_stray_scratch_nodes(&scratch_prefix).await;
-
     delete_scratch_prefix(&scratch.store, &scratch.keys, &scratch_prefix).await?;
     remove_work_dir(work_root, &work, operation_id)?;
     Ok(())
@@ -820,14 +836,20 @@ fn plan_cells(
 }
 
 fn validate_declaration(decl: &DeclaredD1) -> Result<(), D1VerifyError> {
-    if decl.database.is_empty() || decl.database.contains('\0') {
+    if decl.database.is_empty()
+        || decl.database.contains('\0')
+        || decl.database.len() > MAX_DATABASE_BYTES
+    {
         return Err(D1VerifyError::Invalid(
-            "a D1 display name is empty or contains NUL".into(),
+            "a D1 display name is empty, contains NUL, or exceeds the serialization cap".into(),
         ));
     }
-    if decl.identity.is_empty() || decl.identity.contains('\0') {
+    if decl.identity.is_empty()
+        || decl.identity.contains('\0')
+        || decl.identity.len() > MAX_IDENTITY_BYTES
+    {
         return Err(D1VerifyError::Invalid(
-            "a D1 identity is empty or contains NUL".into(),
+            "a D1 identity is empty, contains NUL, or exceeds the serialization cap".into(),
         ));
     }
     let expected = d1_cell_scope(&decl.identity);
@@ -2853,6 +2875,52 @@ mod tests {
             .expect_err("wrong prefix");
         assert!(matches!(error, D1VerifyError::Cleanup(_)));
         assert!(layout.work.exists(), "a refused reap deletes nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn no_obligation_reap_accepts_empty_and_refuses_a_sentinel() {
+        let (endpoint, objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let store = transfer::Store::new(endpoint, "noite", "us-east-1");
+        let keys = transfer::Keys {
+            access_key_id: "key".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        let artifact = ArtifactGrant {
+            store: store.clone(),
+            keys: keys.clone(),
+            prefix: "artifacts".into(),
+            fleet_prefix: String::new(),
+            objects: Vec::new(),
+        };
+        let scratch = ScratchGrant {
+            store: store.clone(),
+            keys: keys.clone(),
+            prefix: "scratch".into(),
+        };
+        let root = std::env::temp_dir().join(format!("d1-noob-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Fresh grant: the derived prefix is empty, so the probe succeeds.
+        reap_obligation("op", &artifact, &scratch, &root)
+            .await
+            .expect("empty fresh prefix");
+
+        // A surviving object with no obligation is stale/foreign state: the
+        // reap refuses before deleting anything, including the work dir.
+        let sentinel = "scratch/d1-verify/op/cells/sentinel/own.json".to_string();
+        objects
+            .lock()
+            .unwrap()
+            .insert(sentinel.clone(), "sentinel".into());
+        std::fs::create_dir_all(root.join("d1-verify/op")).unwrap();
+        let error = reap_obligation("op", &artifact, &scratch, &root)
+            .await
+            .expect_err("sentinel refused");
+        assert!(matches!(error, D1VerifyError::Cleanup(_)));
+        assert!(objects.lock().unwrap().contains_key(&sentinel));
+        assert!(root.join("d1-verify/op").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
