@@ -437,6 +437,10 @@ pub async fn spawn_stateful_s3_stub() -> (
                 };
                 let mut response_headers = String::new();
                 let mut has_content_type = false;
+                // A real store returns an object's stored metadata verbatim: an
+                // object PUT without a content-type is read back without one.
+                // The XML default below belongs only to list/error bodies.
+                let object_get = method == "GET" && !is_list && !is_versions && status == "200 OK";
                 if method == "GET" && status == "200 OK" {
                     if let Some(meta) = &stored_meta {
                         if let Some(headers) = meta.get("headers").and_then(|v| v.as_object()) {
@@ -449,7 +453,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                         }
                     }
                 }
-                if !has_content_type {
+                if !has_content_type && !object_get {
                     response_headers.push_str("Content-Type: application/xml\r\n");
                 }
                 let body_bytes = if method == "GET" && status == "200 OK" {
