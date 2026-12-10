@@ -150,7 +150,10 @@ jobs:
           # binaries while reporting success. Discover them instead; an empty
           # result fails loudly with the tree layout for triage.
           set -o pipefail
-          BINS="$(find target/debug/build target/debug/deps -type f -executable -name 'noite_runner-*' ! -name '*.*' 2>/dev/null | sort -u)"
+          # `set -o pipefail` plus a missing deps/ would otherwise fail this
+          # assignment (find exits 1 on the absent path) before any probe
+          # runs; the empty-result check below still fails loudly.
+          BINS="$( { find target/debug/build target/debug/deps -type f -executable -name 'noite_runner-*' ! -name '*.*' 2>/dev/null || true; } | sort -u)"
           if [ -z "$BINS" ]; then
             echo "no noite_runner test executables under target/debug" >&2
             find target/debug -maxdepth 3 | head -50 >&2
