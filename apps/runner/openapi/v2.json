@@ -1932,6 +1932,181 @@
         ],
         "type": "object"
       },
+      "ImportBody": {
+        "additionalProperties": false,
+        "properties": {
+          "operationKey": {
+            "description": "Stable import identity (1..=128 bytes) for the destination project.\nA replay with the same key and body returns the stored receipt; a\ndifferent body is a 409.",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/ExportReceipt",
+            "description": "The exact receipt the export operation returned. The manifest and\nevery object are verified against it."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImportSource"
+          }
+        },
+        "required": [
+          "operationKey",
+          "receipt",
+          "source"
+        ],
+        "type": "object"
+      },
+      "ImportReceipt": {
+        "description": "What an import installed. The destination is still `held`; the caller\nmust re-set `secretsRequired` and deploy before activating it.",
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/CellView"
+            },
+            "type": "array"
+          },
+          "d1": {
+            "items": {
+              "$ref": "#/components/schemas/D1View"
+            },
+            "type": "array"
+          },
+          "env": {
+            "description": "Plaintext operator env names installed from the project document.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "fenceId": {
+            "description": "The source's certified fence id, recorded for the cutover journal.",
+            "type": "string"
+          },
+          "git": {
+            "$ref": "#/components/schemas/GitView"
+          },
+          "manifestSha256": {
+            "type": "string"
+          },
+          "manifestSize": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "objects": {
+            "description": "Every installed object except the manifest and the git bundle.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operationKey": {
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Destination project id.",
+            "type": "string"
+          },
+          "projectSha256": {
+            "description": "SHA-256 of the project document that produced the metadata rows.",
+            "type": "string"
+          },
+          "secretsRequired": {
+            "description": "Secret names installed as name-only rows; the owner must re-set each\nvalue before the project can deploy.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sourceProjectId": {
+            "description": "Source project id carried by the artifact (the identity it was\nexported from; it need not still exist on this instance).",
+            "type": "string"
+          },
+          "sourceSlug": {
+            "description": "The project slug both sides share (the fleet prefix is derived from it).",
+            "type": "string"
+          },
+          "state": {
+            "description": "Always `held`: an import never activates the project.",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "operationKey",
+          "projectId",
+          "sourceProjectId",
+          "sourceSlug",
+          "fenceId",
+          "manifestSha256",
+          "manifestSize",
+          "projectSha256",
+          "objects",
+          "bytes",
+          "cells",
+          "d1",
+          "git",
+          "secretsRequired",
+          "env",
+          "state",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "ImportSource": {
+        "additionalProperties": false,
+        "description": "Where the artifact objects live and how to read them. Supplied in the\nrequest, never inferred from this runner's own bucket.",
+        "properties": {
+          "accessKeyId": {
+            "description": "Credentials scoped to the artifact root. Request-only; never logged,\nnever stored in the receipt or an audit row.",
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "Artifact store endpoint. Must be a bare origin: no userinfo, path,\nquery or fragment.",
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Artifact root prefix (the exporter's destination prefix).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "description": "S3 region for signing. Defaults to this runner's `AWS_REGION`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secretAccessKey": {
+            "type": "string"
+          },
+          "sessionToken": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket",
+          "accessKeyId",
+          "secretAccessKey"
+        ],
+        "type": "object"
+      },
       "InviteRequest": {
         "properties": {
           "label": {
@@ -10766,6 +10941,68 @@
           },
           "500": {
             "description": "Object store, git, D1 or local spool failure"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/transfer/import": {
+      "post": {
+        "operationId": "import_handler",
+        "parameters": [
+          {
+            "description": "Destination project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportReceipt"
+                }
+              }
+            },
+            "description": "The artifact is installed and the project is still held (or an idempotent replay returned the stored import receipt)"
+          },
+          "400": {
+            "description": "Malformed operation key or artifact source (including a userinfo endpoint)"
+          },
+          "401": {
+            "description": "No valid runner grant"
+          },
+          "403": {
+            "description": "Grant is not project:deploy for this destination"
+          },
+          "404": {
+            "description": "No such destination project"
+          },
+          "409": {
+            "description": "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"
+          },
+          "500": {
+            "description": "Artifact object store, Git WAL, datastore or local spool failure"
           }
         },
         "security": [

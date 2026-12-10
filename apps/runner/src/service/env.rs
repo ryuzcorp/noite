@@ -134,6 +134,15 @@ fn open_sealed(
     owner_id: &str,
     row: &db::SealedEnv,
 ) -> anyhow::Result<(String, String)> {
+    // A transfer import installs the name only (values never travel). There is
+    // no ciphertext to open, so fail the deploy instead of shipping an empty
+    // or missing secret: the owner must re-set it before the app can run.
+    if row.is_name_only() {
+        anyhow::bail!(
+            "secret {} was imported without a value; set it before deploying",
+            row.name
+        );
+    }
     let aad = seal_aad(owner, owner_id, &row.name);
     let sealed = crate::host::master_key::Sealed {
         nonce: row

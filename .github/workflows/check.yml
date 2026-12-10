@@ -213,6 +213,7 @@ jobs:
           scoped_credential
           telemetry_replay
           transfer_export
+          transfer_import
           void_cohost_hash
           void_deploy_event
           void_deployment_meta

@@ -170,6 +170,45 @@ pub async fn spawn_stateful_s3_stub() -> (
     /// Companion-key prefix: stored headers live in the same map under a key
     /// no listing or object read can confuse with a real S3 key.
     const META_PREFIX: &str = "\u{0}meta\u{0}";
+    /// Binary bodies (git bundles, packs) cannot live in the map's `String`
+    /// values verbatim. They are stored as this marker plus lower-case hex;
+    /// LIST/GET still see one object, and GET decodes it back to raw bytes.
+    const BINARY_PREFIX: &str = "\u{0}hex\u{0}";
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn hex_decode(text: &str) -> Option<Vec<u8>> {
+        if !text.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(text.len() / 2);
+        let bytes = text.as_bytes();
+        for pair in bytes.chunks(2) {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+        }
+        Some(out)
+    }
+
+    fn encode_body(bytes: &[u8]) -> String {
+        match std::str::from_utf8(bytes) {
+            Ok(text) if !text.starts_with(BINARY_PREFIX) => text.to_string(),
+            _ => format!("{BINARY_PREFIX}{}", hex_encode(bytes)),
+        }
+    }
+
+    fn decode_body(value: &str) -> Option<Vec<u8>> {
+        value.strip_prefix(BINARY_PREFIX).and_then(hex_decode)
+    }
 
     fn percent_decode(value: &str) -> String {
         let bytes = value.as_bytes();
@@ -254,10 +293,12 @@ pub async fn spawn_stateful_s3_stub() -> (
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 let path = percent_decode(path.trim_start_matches('/'));
                 let (_, key) = path.split_once('/').unwrap_or((path.as_str(), ""));
-                let body_start = text
-                    .find("\r\n\r\n")
+                let body_start = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
                     .map(|pos| pos + 4)
                     .unwrap_or(request.len());
+                let raw_body = &request[body_start.min(request.len())..];
                 let body = text.get(body_start..).unwrap_or("").to_string();
                 // Headers the transfer copy carries: exactly the set
                 // `host::transfer::keeps_header` preserves — content type, the
@@ -326,7 +367,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                         "PUT" => {
                             let meta = serde_json::json!({ "headers": headers });
                             let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
-                            map.insert(key.to_string(), body);
+                            map.insert(key.to_string(), encode_body(raw_body));
                             map.insert(meta_key.clone(), meta.to_string());
                             ("200 OK", String::new())
                         }
@@ -411,17 +452,52 @@ pub async fn spawn_stateful_s3_stub() -> (
                 if !has_content_type {
                     response_headers.push_str("Content-Type: application/xml\r\n");
                 }
-                let response = format!(
+                let body_bytes = if method == "GET" && status == "200 OK" {
+                    decode_body(&body).unwrap_or_else(|| body.clone().into_bytes())
+                } else {
+                    body.into_bytes()
+                };
+                let head = format!(
                     "HTTP/1.1 {status}\r\n{response_headers}\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
                 );
-                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body_bytes).await;
             });
         }
     });
     (format!("http://{addr}"), objects)
 }
+/// One stored object's raw bytes, decoding the stateful stub's binary-body
+/// marker. Tests that hand a stored git bundle or pack to git must use this
+/// instead of the map value: a binary body is hex-encoded there so the map
+/// stays `String`.
+pub fn stub_object_bytes(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+) -> Option<Vec<u8>> {
+    const BINARY_PREFIX: &str = "\u{0}hex\u{0}";
+    let value = objects
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)?
+        .clone();
+    let Some(hex) = value.strip_prefix(BINARY_PREFIX) else {
+        return Some(value.into_bytes());
+    };
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 /// Seed one object with the exact headers a transfer copy must preserve. The
 /// names are lower-cased into the same map the stub echoes back on GET.
 pub fn seed_s3_object_with_headers(
@@ -430,8 +506,32 @@ pub fn seed_s3_object_with_headers(
     body: &str,
     headers: &[(&str, &str)],
 ) {
+    seed_s3_object_bytes_with_headers(objects, key, body.as_bytes(), headers);
+}
+
+/// Binary-body variant for git bundles/packs. The body is stored hex-encoded
+/// under a reserved marker and decoded on GET, so a copy that streams it back
+/// sees the exact bytes.
+pub fn seed_s3_object_bytes_with_headers(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) {
     let mut map = objects.lock().unwrap_or_else(|p| p.into_inner());
-    map.insert(key.to_string(), body.to_string());
+    let encoded = match std::str::from_utf8(body) {
+        Ok(text) if !text.starts_with("\u{0}hex\u{0}") => text.to_string(),
+        _ => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(body.len() * 2);
+            for byte in body {
+                hex.push(HEX[(byte >> 4) as usize] as char);
+                hex.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+            format!("\u{0}hex\u{0}{hex}")
+        }
+    };
+    map.insert(key.to_string(), encoded);
     let headers: std::collections::BTreeMap<String, String> = headers
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
@@ -634,8 +734,9 @@ pub async fn spawn_versioned_s3_stub() -> (
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 let path = percent_decode(path.trim_start_matches('/'));
                 let (_, key) = path.split_once('/').unwrap_or((path.as_str(), ""));
-                let body_start = text
-                    .find("\r\n\r\n")
+                let body_start = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
                     .map(|pos| pos + 4)
                     .unwrap_or(request.len());
                 let body = text.get(body_start..).unwrap_or("").to_string();

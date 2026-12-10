@@ -553,9 +553,7 @@ pub async fn fetch_to_file(
 /// Stream one source object to `dest`, refusing to write more than `limit`
 /// bytes. Used when the expected size is already known from a manifest: a
 /// store that streams past it cannot fill the work volume before the digest
-/// comparison runs. The phase-4 importer is its only consumer today, so the
-/// export-only binary target allows it to be unused until that slice lands.
-#[allow(dead_code)]
+/// comparison runs.
 pub(crate) async fn fetch_to_file_bounded(
     store: &Store,
     keys: &Keys,
@@ -571,8 +569,6 @@ pub(crate) async fn fetch_to_file_bounded(
 /// the caller before a buffer grows past it, and an announced Content-Length
 /// over the cap is refused without reading the body. Used for the manifest,
 /// project record and blank owner records: everything else is spooled.
-/// Allowed to be unused until the phase-4 importer consumes it.
-#[allow(dead_code)]
 pub async fn fetch_bounded(
     store: &Store,
     keys: &Keys,

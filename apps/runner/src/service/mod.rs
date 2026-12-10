@@ -27,12 +27,10 @@ pub mod source;
 pub mod storage;
 pub mod telemetry;
 pub mod transfer;
-/// Read-only transfer artifact verification for the phase-4 importer. The
-/// importer that consumes it lands as a separate slice, so in this worktree
-/// the module is exercised only by its own tests; the non-test target must
-/// not report the not-yet-wired interface as dead code.
-#[allow(dead_code)]
+/// Read-only transfer artifact verification and the importer that installs
+/// a verified artifact into a held, empty destination (stack spec §7).
 pub(crate) mod transfer_artifact;
+pub(crate) mod transfer_import;
 pub mod update_check;
 
 #[cfg(test)]

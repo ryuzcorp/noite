@@ -149,6 +149,42 @@ pub(crate) struct VerifiedTransfer {
     pub kv_blobs_v2: Vec<ObjectEntry>,
 }
 
+/// Stable API code for one verification refusal. The importer maps these to
+/// 409s and keeps a store failure (an outage, not a bad artifact) separate.
+impl ArtifactError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Store(error) => error.code(),
+            Self::Source(_) => "transfer_artifact_source_invalid",
+            Self::Receipt(_) => "transfer_receipt_invalid",
+            Self::Manifest(_) => "transfer_manifest_invalid",
+            Self::Project(_) => "transfer_project_invalid",
+            Self::Owner { .. } => "transfer_owner_record_invalid",
+            Self::Object { .. } => "transfer_object_mismatch",
+            Self::WakeNotExported { .. } => "transfer_wake_not_exported",
+            Self::ExtraObject { .. } => "transfer_artifact_extra_object",
+            Self::Limit(_) => "transfer_artifact_too_large",
+        }
+    }
+
+    /// A store/transport failure says nothing about the artifact, so an
+    /// importer must answer 5xx and let the caller retry. A missing or
+    /// tampered object is a data mismatch (the artifact is wrong), not an
+    /// outage, and stays a 409.
+    pub(crate) fn is_store_failure(&self) -> bool {
+        match self {
+            Self::Store(error) => matches!(
+                error,
+                transfer::TransferError::Store { .. }
+                    | transfer::TransferError::Transport { .. }
+                    | transfer::TransferError::Spool { .. }
+                    | transfer::TransferError::Listing { .. }
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// Typed verification refusal. A store/transport failure is kept separate so
 /// a caller can retry; every other variant is an artifact mismatch.
 #[derive(Debug, thiserror::Error)]
@@ -1453,6 +1489,17 @@ fn validate_project_doc(
             ));
         }
     }
+    // A name is either a secret or a plaintext var, never both. The destination
+    // writers keep that invariant (setting one clears the other), so an
+    // artifact that would install both must be refused rather than left for
+    // the deploy overlay to resolve silently.
+    for name in &doc.secrets.names {
+        if names.contains(name.as_str()) {
+            return Err(ArtifactError::Project(format!(
+                "name {name:?} is both a plaintext env value and a secret"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -2094,6 +2141,22 @@ mod tests {
             // Verification is read-only.
             assert_eq!(before, *fixture.objects.lock().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_project_document_that_makes_one_name_env_and_secret() {
+        let fixture = sample_fixture(false).await;
+        let layout = Layout::build(&fixture.source, &fixture.expected).expect("layout");
+        let mut manifest = fixture.manifest.clone();
+        manifest.secrets.names.push("MODE".into());
+        let mut doc = project_doc();
+        doc.secrets = manifest.secrets.clone();
+        let error = validate_project_doc(&layout, &manifest, &doc)
+            .expect_err("an overlapping env/secret name is refused");
+        assert!(
+            matches!(&error, ArtifactError::Project(message) if message.contains("both")),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

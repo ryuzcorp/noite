@@ -131,6 +131,24 @@ CREATE TABLE IF NOT EXISTS transfer_export (
   PRIMARY KEY (project_id, operation_key)
 );
 
+-- Operator transfer imports (stack spec §7 per-app move): one row per
+-- (destination project, operationKey), the durable import lock and resume
+-- point. The first request claims the key after proving the destination
+-- held and empty; a replay with the same body hash serves the stored
+-- receipt, a different body is a 409. A stale `running` row is reclaimed
+-- and its partial destination state cleared before a fresh install.
+CREATE TABLE IF NOT EXISTS transfer_import (
+  project_id TEXT NOT NULL,
+  operation_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  receipt TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  PRIMARY KEY (project_id, operation_key)
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_build_uid ON app(build_uid);
 
 CREATE INDEX IF NOT EXISTS idx_app_user ON app(user_id);

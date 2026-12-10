@@ -184,6 +184,45 @@ pub struct SealedEnv {
     pub updated_at: String,
 }
 
+impl SealedEnv {
+    /// A name-only row written by a transfer import: the secret name was
+    /// installed, its value never travelled. The empty nonce is the marker;
+    /// listing masks it like any sealed name and the deploy inject path
+    /// refuses until the owner sets a real value.
+    pub fn is_name_only(&self) -> bool {
+        self.nonce.is_empty() && self.ciphertext.is_empty()
+    }
+}
+
+/// Record one imported secret name without a value (stack spec §7: secret
+/// names travel, values never do). The row is the same `env_secret` a real
+/// secret uses, so listing, deletion and re-setting see an ordinary name;
+/// the empty nonce is the reset-required marker. Runs inside the caller's
+/// transaction, which owns the destination's import lock.
+pub(crate) async fn insert_secret_name<'e, E>(
+    db: E,
+    owner: SecretOwner,
+    owner_id: &str,
+    name: &str,
+) -> sqlx::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query(
+        "INSERT INTO env_secret (owner_kind, owner_id, name, nonce, ciphertext, updated_at) \
+         VALUES (?, ?, ?, x'', x'', ?) \
+         ON CONFLICT (owner_kind, owner_id, name) DO UPDATE SET nonce = x'', \
+         ciphertext = x'', updated_at = excluded.updated_at",
+    )
+    .bind(owner.as_str())
+    .bind(owner_id)
+    .bind(name)
+    .bind(now_iso())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// The project that owns a preview environment. The migration fence is per
 /// project, so a preview's env/sealed writes take the same barrier as the
 /// app's own rows.

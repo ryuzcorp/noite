@@ -1,12 +1,16 @@
-//! `POST /v2/projects/{id}/transfer/export` (stack spec §7): the operator
-//! move's data export. Instance-level (`instance:state`/`instance:admin`)
-//! and project-confined; the service owns validation of the exact certified
-//! `fenceId`, idempotency, audit and every byte-level verification.
-//! Destination credentials are read from the runner environment
-//! (`NOITE_TRANSFER_DEST_*`) and never appear in this module's schema.
+//! Operator transfer routes (stack spec §7).
+//!
+//! - `POST /v2/projects/{id}/transfer/export` is instance-level
+//!   (`instance:state`/`instance:admin`) and copies a certified project to an
+//!   operator destination.
+//! - `POST /v2/projects/{id}/transfer/import` is project-level
+//!   (`project:deploy`) and installs a verified artifact into a held, empty
+//!   destination. The artifact source credentials ride in the request, so the
+//!   request body has its own (larger) limit and no credential is ever
+//!   derived from this runner's environment.
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     routing::post,
     Extension, Json, Router,
 };
@@ -17,22 +21,31 @@ use crate::service::transfer::{
     self, CellView, D1View, DestinationView, ExportBody, ExportDestination, ExportReceipt, GitView,
     SecretsView,
 };
+use crate::service::transfer_import::{self, ImportBody, ImportReceipt, ImportSource};
 use crate::AppState;
 
 /// v2 route table for this module (merged by the parent `/v2` router).
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/v2/projects/{project_id}/transfer/export",
-        post(export_handler),
-    )
+    Router::new()
+        .route(
+            "/v2/projects/{project_id}/transfer/export",
+            post(export_handler),
+        )
+        .route(
+            "/v2/projects/{project_id}/transfer/import",
+            post(import_handler).layer(DefaultBodyLimit::max(
+                transfer_import::MAX_IMPORT_BODY_BYTES,
+            )),
+        )
 }
 
-/// OpenAPI surface: one path plus the request/response schemas. No schema
-/// here carries a credential: the destination endpoint/bucket/prefix are
-/// operator input, and the destination keys ride only in the runner's env.
+/// OpenAPI surface: both paths plus their request/response schemas. No schema
+/// here carries a credential *value*: the export destination keys come from
+/// the runner's environment, and the import source fields are request-only
+/// and never logged or stored.
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(export_handler),
+    paths(export_handler, import_handler),
     components(schemas(
         ExportBody,
         ExportDestination,
@@ -41,7 +54,10 @@ pub fn router() -> Router<AppState> {
         CellView,
         D1View,
         GitView,
-        SecretsView
+        SecretsView,
+        ImportBody,
+        ImportSource,
+        ImportReceipt
     ))
 )]
 pub(super) struct TransferApi;
@@ -69,6 +85,33 @@ async fn export_handler(
     Json(body): Json<ExportBody>,
 ) -> Result<Json<ExportReceipt>, ApiError> {
     transfer::export(&state, &access, &project_id, body)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/transfer/import",
+    params(("project_id" = String, Path, description = "Destination project id")),
+    request_body = ImportBody,
+    responses(
+        (status = 200, description = "The artifact is installed and the project is still held (or an idempotent replay returned the stored import receipt)", body = ImportReceipt),
+        (status = 400, description = "Malformed operation key or artifact source (including a userinfo endpoint)"),
+        (status = 401, description = "No valid runner grant"),
+        (status = 403, description = "Grant is not project:deploy for this destination"),
+        (status = 404, description = "No such destination project"),
+        (status = 409, description = "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"),
+        (status = 500, description = "Artifact object store, Git WAL, datastore or local spool failure")
+    ),
+    security(("grant" = []))
+)]
+async fn import_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<ImportBody>,
+) -> Result<Json<ImportReceipt>, ApiError> {
+    transfer_import::import(&state, &access, &project_id, body)
         .await
         .map(Json)
 }
