@@ -1466,6 +1466,87 @@ fn parse_cpu_max(key: &str, default: &str, problems: &mut Vec<String>) -> String
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Canonical origin of the operator transfer destination endpoint.
+///
+/// The endpoint is an identity, not a base path: S3 keys already carry the
+/// bucket and the operator prefix, so a non-root path (or a query,
+/// fragment or userinfo) would make the request spelling and the stored
+/// identity disagree. Scheme/host case and a trailing slash are cosmetic and
+/// normalize away. The returned string is the only endpoint used for I/O,
+/// destination locks, receipts and the idempotency hash.
+pub(crate) fn canonical_transfer_endpoint(raw: &str) -> Result<String, &'static str> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "is not a URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("must be http(s)");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "must not carry userinfo; use NOITE_TRANSFER_DEST_ACCESS_KEY_ID/SECRET_ACCESS_KEY",
+        );
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err("must be an origin (no path, query or fragment)");
+    }
+    let host = url.host_str().ok_or("must name a host")?;
+    let mut endpoint = format!("{}://{}", url.scheme(), host.to_ascii_lowercase());
+    if let Some(port) = url.port() {
+        endpoint.push(':');
+        endpoint.push_str(&port.to_string());
+    }
+    Ok(endpoint)
+}
+
+/// Operator transfer destination (`NOITE_TRANSFER_DEST_*`, stack spec §7):
+/// `Some` only when endpoint and both key halves are set, with the endpoint
+/// canonicalized to an origin. Blank disables export; a partial set refuses
+/// the boot rather than half-configuring a write path with credentials.
+fn parse_transfer_destination(problems: &mut Vec<String>) -> Option<TransferDestination> {
+    let present = |key: &str| env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let endpoint = present("NOITE_TRANSFER_DEST_ENDPOINT");
+    let access_key_id = present("NOITE_TRANSFER_DEST_ACCESS_KEY_ID");
+    let secret_access_key = present("NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY");
+    let session_token = present("NOITE_TRANSFER_DEST_SESSION_TOKEN");
+    match (&endpoint, &access_key_id, &secret_access_key) {
+        (None, None, None) => {
+            if session_token.is_some() {
+                problems.push(
+                    "NOITE_TRANSFER_DEST_SESSION_TOKEN is set but \
+                     NOITE_TRANSFER_DEST_ENDPOINT/ACCESS_KEY_ID/SECRET_ACCESS_KEY are not"
+                        .into(),
+                );
+            }
+            None
+        }
+        (Some(endpoint), Some(access_key_id), Some(secret_access_key)) => {
+            let endpoint = match canonical_transfer_endpoint(endpoint) {
+                Ok(endpoint) => endpoint,
+                Err(detail) => {
+                    problems.push(format!("NOITE_TRANSFER_DEST_ENDPOINT {detail}"));
+                    return None;
+                }
+            };
+            let region = present("NOITE_TRANSFER_DEST_REGION")
+                .or_else(|| env::var("AWS_REGION").ok().filter(|v| !v.trim().is_empty()))
+                .unwrap_or_else(|| "us-east-1".into());
+            Some(TransferDestination {
+                endpoint,
+                access_key_id: access_key_id.clone(),
+                secret_access_key: secret_access_key.clone(),
+                session_token,
+                region,
+            })
+        }
+        _ => {
+            problems.push(
+                "NOITE_TRANSFER_DEST_ENDPOINT, NOITE_TRANSFER_DEST_ACCESS_KEY_ID and \
+                 NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY must all be set or all be empty"
+                    .into(),
+            );
+            None
+        }
+    }
+}
+
 /// Cloudflare R2 temporary-credentials inputs (`NOITE_R2_*`): `Some` only
 /// when the account id and API token are both set (the parent key defaults
 /// to the runner's own S3 access key). One-sided configuration is a boot
@@ -1636,6 +1717,37 @@ impl FarolSandboxPolicy {
     }
 }
 
+/// Out-of-band credentials for the operator transfer destination (stack
+/// spec §7). The destination endpoint, bucket, and prefix travel in the
+/// request, but the endpoint is bound to this configured origin: a caller
+/// can never point the runner's store credentials at a host the operator
+/// did not configure. Keys never appear in the request, the manifest, the
+/// audit trail, or a `Debug` rendering.
+#[derive(Clone)]
+pub struct TransferDestination {
+    /// Normalized endpoint origin (no userinfo, no trailing slash).
+    pub endpoint: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub region: String,
+}
+
+impl std::fmt::Debug for TransferDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferDestination")
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &"[redacted]")
+            .field("secret_access_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
@@ -1659,6 +1771,10 @@ pub struct Config {
     pub s3_public_endpoint: String,
     /// Single rustfs bucket; git + fleets are prefixes under it.
     pub s3_bucket: String,
+    /// Operator transfer destination credentials (stack spec §7). `None`
+    /// means the transfer export API refuses with a configuration error;
+    /// nothing falls back to the source store.
+    pub transfer_destination: Option<TransferDestination>,
     pub aws_region: String,
     pub aws_access_key_id: String,
     pub aws_secret_access_key: String,
@@ -2304,6 +2420,7 @@ impl Config {
                 PublishGateOnError::Deny
             }
         };
+        let transfer_destination = parse_transfer_destination(&mut env_problems);
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
@@ -2320,6 +2437,7 @@ impl Config {
             s3_public_endpoint: env::var("S3_PUBLIC_ENDPOINT")
                 .unwrap_or_else(|_| "http://127.0.0.1:9000".into()),
             s3_bucket: env_or(&["NOITE_S3_BUCKET"], "noite"),
+            transfer_destination,
             aws_region: env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into()),
             aws_access_key_id: env::var("AWS_ACCESS_KEY_ID")
                 .or_else(|_| env::var("RUSTFS_ACCESS_KEY"))
@@ -3280,6 +3398,7 @@ pub(crate) fn config_for_tests() -> Config {
         s3_endpoint_as_configured: "http://rustfs:9000".into(),
         s3_public_endpoint: "http://rustfs:9000".into(),
         s3_bucket: "noite".into(),
+        transfer_destination: None,
         aws_region: "us-east-1".into(),
         aws_access_key_id: "key".into(),
         aws_secret_access_key: "secret".into(),
@@ -3833,6 +3952,72 @@ mod tests {
     }
 
     #[test]
+    fn transfer_destination_is_blank_or_a_complete_origin() {
+        with_env(&[], || {
+            let cfg = Config::from_env().expect("blank transfer destination boots");
+            assert!(cfg.transfer_destination.is_none());
+        });
+        with_env(
+            &[
+                (
+                    "NOITE_TRANSFER_DEST_ENDPOINT",
+                    "HTTPS://S3.Example.COM:443/",
+                ),
+                ("NOITE_TRANSFER_DEST_ACCESS_KEY_ID", "id"),
+                ("NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY", "secret"),
+                ("NOITE_TRANSFER_DEST_REGION", "eu-west-1"),
+            ],
+            || {
+                let cfg = Config::from_env().expect("complete destination boots");
+                let destination = cfg.transfer_destination.expect("configured");
+                assert_eq!(destination.endpoint, "https://s3.example.com");
+                assert_eq!(destination.region, "eu-west-1");
+            },
+        );
+
+        with_env(
+            &[("NOITE_TRANSFER_DEST_ENDPOINT", "https://s3.example.com")],
+            || {
+                let error = Config::from_env().expect_err("a partial set fails closed");
+                assert!(
+                    format!("{error:#}").contains("must all be set"),
+                    "{error:#}"
+                );
+            },
+        );
+        with_env(&[("NOITE_TRANSFER_DEST_SESSION_TOKEN", "token")], || {
+            let error = Config::from_env().expect_err("a lone token fails closed");
+            assert!(
+                format!("{error:#}").contains("NOITE_TRANSFER_DEST_SESSION_TOKEN"),
+                "{error:#}"
+            );
+        });
+
+        for endpoint in [
+            "https://s3.example.com/bucket",
+            "https://s3.example.com?query=1",
+            "https://s3.example.com#fragment",
+            "https://user:pass@s3.example.com",
+            "ftp://s3.example.com",
+        ] {
+            with_env(
+                &[
+                    ("NOITE_TRANSFER_DEST_ENDPOINT", endpoint),
+                    ("NOITE_TRANSFER_DEST_ACCESS_KEY_ID", "id"),
+                    ("NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY", "secret"),
+                ],
+                || {
+                    let error = Config::from_env().expect_err("not an endpoint origin");
+                    assert!(
+                        format!("{error:#}").contains("NOITE_TRANSFER_DEST_ENDPOINT"),
+                        "names the var for {endpoint:?}: {error:#}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
     fn caddy_admin_url_must_stay_loopback() {
         let mut cfg = config_for_tests();
         assert!(cfg.validate().is_ok(), "default loopback admin URL");
@@ -4063,6 +4248,11 @@ mod tests {
                 "NOITE_R2_API_BASE",
                 "NOITE_R2_CREDENTIAL_TTL_S",
                 "NOITE_R2_PARENT_ACCESS_KEY_ID",
+                "NOITE_TRANSFER_DEST_ENDPOINT",
+                "NOITE_TRANSFER_DEST_ACCESS_KEY_ID",
+                "NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY",
+                "NOITE_TRANSFER_DEST_REGION",
+                "NOITE_TRANSFER_DEST_SESSION_TOKEN",
                 "NOITE_COOKIE_ISOLATION",
                 "NOITE_STATE_PATH_PREFIX",
                 "NOITE_EDGE_AUTH_SOCKET",

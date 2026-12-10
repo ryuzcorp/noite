@@ -8,6 +8,7 @@
 
 use sqlx::SqlitePool;
 
+use super::fence::{self, WriteRefusal};
 use crate::models::{
     new_id, now_iso, AppEnv, AppStatus, DesiredState, EnvSource, Environment, EnvironmentKind,
     StatusWrite, WriteGuard,
@@ -249,18 +250,42 @@ pub async fn list_environment_labels(pool: &SqlitePool, app_id: &str) -> sqlx::R
 /// Remove one environment row without reading it back. The boot teardown of
 /// retired rows needs this: `EnvironmentKind` can no longer decode a
 /// `workspace` row, so the row is never loaded as a model.
-/// Its cohost skip-state goes first: a reused label gets a fresh id and must
-/// not inherit it (`environment_env` cascades; the hash table keys production
-/// on `''`, so it cannot cascade the same way).
-pub async fn delete_environment_row(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
-    crate::db::delete_environment_hashes(pool, id).await?;
+///
+/// This is a metadata writer the transfer export reads, so it takes the
+/// project's migration barrier: one `BEGIN IMMEDIATE` over the sealed
+/// overrides, the cohost skip-state, the persisted divert hold and the row.
+/// A quiesce either serializes behind this commit (the deletion is part of the
+/// certified snapshot) or the live fence refuses it and nothing is removed —
+/// the same rule the env/limit writers follow. A row that is already gone is
+/// a clean no-op (a second teardown run).
+pub async fn delete_environment_row(pool: &SqlitePool, id: &str) -> Result<(), WriteRefusal> {
+    // The owning project never changes; resolving it before the transaction
+    // cannot open a fence window, and a missing row has nothing to delete.
+    let app_id: Option<String> = sqlx::query_scalar("SELECT app_id FROM environment WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(app_id) = app_id else {
+        return Ok(());
+    };
+    let mut tx = fence::begin_write(pool, &app_id).await?;
+    crate::db::delete_environment_hashes(&mut *tx, id).await?;
     // A persisted divert hold names its environment without an FK: clear it
     // with the row, or it would linger until a boot sweep calls it stale.
-    crate::deployment_target::clear_divert_holds_for_environment(pool, id).await?;
+    crate::deployment_target::clear_divert_holds_for_environment(&mut tx, id).await?;
+    // Sealed override values go with the environment (stack spec §4.8): the
+    // rows are keyed by environment id with no FK cascade, and a re-created
+    // name must never resurrect a dead secret. Same transaction as the row, so
+    // a crash cannot leave one without the other.
+    sqlx::query("DELETE FROM env_secret WHERE owner_kind = 'environment' AND owner_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM environment WHERE id = ?")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -475,12 +500,19 @@ pub async fn get_env_override(
     .await
 }
 
+/// Set one preview override. Guarded exactly like the app's own rows: the
+/// preview takes the owning project's fence, and the plaintext/sealed pair
+/// commits in one transaction.
 pub async fn set_env_override(
     pool: &SqlitePool,
     environment_id: &str,
     name: &str,
     value: &str,
-) -> sqlx::Result<()> {
+) -> Result<(), WriteRefusal> {
+    let app_id = crate::db::env::environment_project(pool, environment_id)
+        .await
+        .map_err(WriteRefusal::Sql)?;
+    let mut tx = fence::begin_write(pool, &app_id).await?;
     sqlx::query(
         r#"INSERT INTO environment_env (environment_id, name, value, updated_at, source) VALUES (?, ?, ?, ?, '')
            ON CONFLICT (environment_id, name) DO UPDATE SET value = excluded.value,
@@ -490,8 +522,16 @@ pub async fn set_env_override(
     .bind(name)
     .bind(value)
     .bind(now_iso())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "DELETE FROM env_secret WHERE owner_kind = 'environment' AND owner_id = ? AND name = ?",
+    )
+    .bind(environment_id)
+    .bind(name)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -503,7 +543,11 @@ pub async fn insert_env_override_provisioned(
     name: &str,
     value: &str,
     source: EnvSource,
-) -> sqlx::Result<bool> {
+) -> Result<bool, WriteRefusal> {
+    let app_id = crate::db::env::environment_project(pool, environment_id)
+        .await
+        .map_err(WriteRefusal::Sql)?;
+    let mut tx = fence::begin_write(pool, &app_id).await?;
     let done = sqlx::query(
         "INSERT INTO environment_env (environment_id, name, value, updated_at, source) \
          VALUES (?, ?, ?, ?, ?) ON CONFLICT (environment_id, name) DO NOTHING",
@@ -513,8 +557,19 @@ pub async fn insert_env_override_provisioned(
     .bind(value)
     .bind(now_iso())
     .bind(source.as_str())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    // Same name-exclusivity as the app's rows: a sealed override under the
+    // provisioned name is cleared in this transaction, never left beside its
+    // plaintext twin.
+    sqlx::query(
+        "DELETE FROM env_secret WHERE owner_kind = 'environment' AND owner_id = ? AND name = ?",
+    )
+    .bind(environment_id)
+    .bind(name)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(done.rows_affected() == 1)
 }
 
@@ -525,7 +580,11 @@ pub async fn set_env_override_provisioned(
     name: &str,
     value: &str,
     source: EnvSource,
-) -> sqlx::Result<()> {
+) -> Result<(), WriteRefusal> {
+    let app_id = crate::db::env::environment_project(pool, environment_id)
+        .await
+        .map_err(WriteRefusal::Sql)?;
+    let mut tx = fence::begin_write(pool, &app_id).await?;
     sqlx::query(
         r#"INSERT INTO environment_env (environment_id, name, value, updated_at, source) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT (environment_id, name) DO UPDATE SET value = excluded.value,
@@ -536,8 +595,17 @@ pub async fn set_env_override_provisioned(
     .bind(value)
     .bind(now_iso())
     .bind(source.as_str())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    // Rotation takes the name back from any sealed twin, like the app rows.
+    sqlx::query(
+        "DELETE FROM env_secret WHERE owner_kind = 'environment' AND owner_id = ? AND name = ?",
+    )
+    .bind(environment_id)
+    .bind(name)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -545,12 +613,25 @@ pub async fn delete_env_override(
     pool: &SqlitePool,
     environment_id: &str,
     name: &str,
-) -> sqlx::Result<()> {
+) -> Result<(), WriteRefusal> {
+    let app_id = crate::db::env::environment_project(pool, environment_id)
+        .await
+        .map_err(WriteRefusal::Sql)?;
+    let mut tx = fence::begin_write(pool, &app_id).await?;
+    // Delete clears both rows, like every other env writer.
     sqlx::query("DELETE FROM environment_env WHERE environment_id = ? AND name = ?")
         .bind(environment_id)
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "DELETE FROM env_secret WHERE owner_kind = 'environment' AND owner_id = ? AND name = ?",
+    )
+    .bind(environment_id)
+    .bind(name)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1117,6 +1198,85 @@ mod tests {
             .seeded_at
             .expect("stamped");
         assert!(!stamped.is_empty(), "the stamp is a timestamp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preview's metadata delete (its row plus its sealed overrides) is a
+    /// fenced writer, like every other row the export reads: under a live hold
+    /// it refuses and removes nothing, so a preview cannot be deleted beneath
+    /// a certified fence. Resume releases the barrier and the same call drops
+    /// the row and the sealed values together.
+    #[tokio::test]
+    async fn preview_delete_refuses_under_a_live_fence() {
+        let dir = std::env::temp_dir().join(format!("noite-env-fence-del-{}", new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let url = format!("sqlite:{}?mode=rwc", dir.join("noite.sqlite").display());
+        let pool = connect(&url).await.expect("boot");
+        let cfg = crate::config::config_for_tests();
+        let app = seed(&pool).await;
+        let env = create_environment(&pool, &cfg, new(&app.id, "staging", "refs/heads/staging"))
+            .await
+            .expect("env");
+        crate::db::set_sealed_env(
+            &pool,
+            crate::db::SecretOwner::Environment,
+            &env.id,
+            "TOKEN",
+            &[0u8; 12],
+            &[1, 2, 3],
+        )
+        .await
+        .expect("seal override");
+        let _ = crate::db::fence::begin(&pool, &app.id, "f1", "k1", "svc")
+            .await
+            .expect("begin");
+        assert!(
+            crate::db::fence::mark_quiesced(&pool, &app.id, "f1", "stopped")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let refusal = delete_environment_row(&pool, &env.id)
+            .await
+            .expect_err("fenced preview delete must refuse");
+        assert_eq!(
+            refusal.fenced().map(|row| row.state.as_str()),
+            Some("quiesced"),
+            "typed fence refusal: {refusal}"
+        );
+        assert!(
+            get_environment(&pool, &env.id).await.unwrap().is_some(),
+            "the refused delete removed the row"
+        );
+        assert_eq!(
+            crate::db::list_sealed_env(&pool, crate::db::SecretOwner::Environment, &env.id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the refused delete removed the sealed overrides"
+        );
+
+        assert!(crate::db::fence::begin_resume(&pool, &app.id, "f1")
+            .await
+            .unwrap());
+        assert!(
+            crate::db::fence::finish_resume(&pool, &app.id, "f1", "active", "running")
+                .await
+                .unwrap()
+        );
+        delete_environment_row(&pool, &env.id).await.unwrap();
+        assert!(get_environment(&pool, &env.id).await.unwrap().is_none());
+        assert!(
+            crate::db::list_sealed_env(&pool, crate::db::SecretOwner::Environment, &env.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A second teardown run is a clean no-op.
+        delete_environment_row(&pool, &env.id).await.unwrap();
+        pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

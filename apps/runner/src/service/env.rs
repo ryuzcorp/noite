@@ -62,14 +62,13 @@ pub async fn set(state: &AppState, id: &str, name: &str, value: &str) -> Result<
         return Err(ApiError::bad("value exceeds 32 KiB"));
     }
     let app = app_or_404(state, id).await?;
+    // The db writer takes the fence barrier itself; a live fence is the
+    // typed 409, never a write admitted behind a check.
     db::set_env(&state.pool, &app.id, &name, value)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    // Toggling a secret back to plaintext clears the sealed row: a name is
-    // either secret or plaintext, never both.
-    db::delete_sealed_env(&state.pool, db::SecretOwner::App, &app.id, &name)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(super::fence::write_refusal)?;
+    // The same transaction cleared any sealed row under the name (a name is
+    // either secret or plaintext, never both).
     Ok(name)
 }
 
@@ -122,7 +121,7 @@ pub async fn set_secret(
         &sealed.ciphertext,
     )
     .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .map_err(super::fence::write_refusal)?;
     Ok(name)
 }
 
@@ -285,12 +284,9 @@ pub async fn delete(state: &AppState, id: &str, name: &str) -> Result<(), ApiErr
         return Err(ApiError::bad("invalid name"));
     }
     let app = app_or_404(state, id).await?;
+    // One guarded transaction clears the plaintext row and the sealed twin:
+    // a stale sealed value can never resurface under a re-set name.
     db::delete_env(&state.pool, &app.id, name)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    // A name is either secret or plaintext: deleting clears both rows so a
-    // stale sealed value can never resurface under a re-set plaintext name.
-    db::delete_sealed_env(&state.pool, db::SecretOwner::App, &app.id, name)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+        .map_err(super::fence::write_refusal)
 }

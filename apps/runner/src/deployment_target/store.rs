@@ -972,16 +972,15 @@ pub async fn clear_divert_hold(pool: &SqlitePool, hold_key: &str) -> sqlx::Resul
 /// `db::delete_environment_row` with the row. Skips bare pools that never
 /// created the table instead of failing.
 pub async fn clear_divert_holds_for_environment(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     environment_id: &str,
 ) -> sqlx::Result<()> {
-    let mut conn = pool.acquire().await?;
-    if !side_table_exists(&mut conn, "divert_hold").await? {
+    if !side_table_exists(&mut *conn, "divert_hold").await? {
         return Ok(());
     }
     sqlx::query("DELETE FROM divert_hold WHERE environment_id = ?")
         .bind(environment_id)
-        .execute(&mut *conn)
+        .execute(conn)
         .await?;
     Ok(())
 }

@@ -110,17 +110,34 @@ pub enum QuiesceOutcome {
 pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
     match fence_db::active(pool, app_id).await {
         Ok(None) => Ok(()),
-        Ok(Some(row)) => Err(ApiError::conflict_code(
-            CODE_QUIESCED,
-            format!(
-                "project is quiesced for migration (fence {} is {}); resume it before writing",
-                row.fence_id, row.state
-            ),
-        )),
+        Ok(Some(row)) => Err(quiesced_error(&row)),
         Err(e) => {
             tracing::warn!(app_id, error = %e, "fence admission read failed");
             Err(ApiError::internal("project fence state is unavailable"))
         }
+    }
+}
+
+/// The typed `409 project_quiesced` the fence routes and the guarded settings
+/// writers share.
+fn quiesced_error(row: &fence_db::FenceRow) -> ApiError {
+    ApiError::conflict_code(
+        CODE_QUIESCED,
+        format!(
+            "project is quiesced for migration (fence {} is {}); resume it before writing",
+            row.fence_id, row.state
+        ),
+    )
+}
+
+/// Surface a guarded settings write (`db::env`, `db::environments`,
+/// `service::limits`) exactly as the fence routes do: a live fence is the
+/// typed `409 project_quiesced`, a real database failure stays an internal
+/// error instead of masquerading as admission.
+pub fn write_refusal(error: crate::db::fence::WriteRefusal) -> ApiError {
+    match error {
+        crate::db::fence::WriteRefusal::Fenced(row) => quiesced_error(row.as_ref()),
+        crate::db::fence::WriteRefusal::Sql(e) => ApiError::internal(e.to_string()),
     }
 }
 
@@ -652,6 +669,10 @@ async fn resume_inner(
     app: &crate::models::App,
     fence_id: &str,
 ) -> Result<ResumeReceipt, ApiError> {
+    // Wait for an in-progress export to finish (and for a concurrent quiesce
+    // to settle) before restoring the project: a resume during the copy would
+    // make the exported fence no longer quiesced.
+    let _lifecycle = super::project_lock::acquire(&app.id).await;
     let Some(row) = fence_db::get(&state.pool, &app.id)
         .await
         .map_err(|_| ApiError::internal("project fence read failed"))?

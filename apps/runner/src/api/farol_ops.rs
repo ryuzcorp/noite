@@ -1222,19 +1222,12 @@ pub async fn set_env_var(
         .await
         .map_err(scrub),
         EnvAddress::Preview { env_id, .. } => {
+            // The db writer takes the owning project's fence barrier and
+            // clears the sealed twin in one transaction.
             crate::db::set_env_override(&state.pool, &env_id, &name, value)
                 .await
-                .map_err(|e| scrub(ApiError::internal(format!("override write failed: {e:#}"))))?;
-            // A v1-style plaintext write clears the sealed twin, like
-            // `service::env::set` does for project rows.
-            crate::db::delete_sealed_env(
-                &state.pool,
-                crate::db::SecretOwner::Environment,
-                &env_id,
-                &name,
-            )
-            .await
-            .map_err(|e| scrub(ApiError::internal(format!("sealed env delete failed: {e}"))))?;
+                .map_err(crate::service::fence::write_refusal)
+                .map_err(scrub)?;
             Ok(name.clone())
         }
     };
@@ -1332,15 +1325,8 @@ pub async fn delete_env_var(
         EnvAddress::Preview { env_id, .. } => {
             crate::db::delete_env_override(&state.pool, &env_id, name)
                 .await
-                .map_err(|e| scrub(ApiError::internal(format!("override delete failed: {e:#}"))))?;
-            crate::db::delete_sealed_env(
-                &state.pool,
-                crate::db::SecretOwner::Environment,
-                &env_id,
-                name,
-            )
-            .await
-            .map_err(|e| scrub(ApiError::internal(format!("sealed env delete failed: {e}"))))
+                .map_err(crate::service::fence::write_refusal)
+                .map_err(scrub)
         }
     };
     match write {

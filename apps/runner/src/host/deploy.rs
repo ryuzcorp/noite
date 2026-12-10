@@ -10091,6 +10091,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
+            .filter(|key| !key.starts_with('\u{0}'))
             .cloned()
             .collect();
         let _ = std::fs::remove_dir_all(&base);

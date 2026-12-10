@@ -334,6 +334,29 @@
         ],
         "type": "object"
       },
+      "CellView": {
+        "properties": {
+          "cell": {
+            "type": "string"
+          },
+          "epoch": {
+            "description": "Source epoch: the destination writer starts at `epoch + 1`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node": {
+            "description": "Source owner node (`\"\"` for a released record).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cell",
+          "node",
+          "epoch"
+        ],
+        "type": "object"
+      },
       "CloseBody": {
         "description": "`POST .../close`.",
         "properties": {
@@ -958,6 +981,45 @@
         ],
         "type": "object"
       },
+      "D1View": {
+        "properties": {
+          "binding": {
+            "description": "Configured binding name (`binding`), when the deployed config declares\none: what the app's code binds, which may differ from the display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cell": {
+            "description": "Portable cell the database's bytes live at:\n`__D1Database:<hex>` from Cello's `d1_cell_scope(identity)`.",
+            "type": "string"
+          },
+          "database": {
+            "description": "Configured display name (`database_name`).",
+            "type": "string"
+          },
+          "identity": {
+            "description": "Canonical Cello database identity: `database_id` when set, otherwise\nthe display name, exactly as Cello 0.3.9 `read_d1_project` derives it.",
+            "type": "string"
+          },
+          "keyPrefix": {
+            "description": "Destination key prefix holding this cell's objects:\n`{destinationPrefix}/{fleetPrefix}cells/{cell}`.",
+            "type": "string"
+          },
+          "verification": {
+            "description": "Always `required_at_import`: no dump is produced from the fenced\nsource. An importer restores a detached copy of the exported cell,\nthen runs `cello d1 export` and `PRAGMA integrity_check` there.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "identity",
+          "cell",
+          "keyPrefix",
+          "verification"
+        ],
+        "type": "object"
+      },
       "D1WriteBody": {
         "properties": {
           "key": {
@@ -1069,6 +1131,25 @@
         },
         "required": [
           "deployments"
+        ],
+        "type": "object"
+      },
+      "DestinationView": {
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket",
+          "prefix"
         ],
         "type": "object"
       },
@@ -1349,6 +1430,126 @@
           "cancelled",
           "output",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "ExportBody": {
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/ExportDestination"
+          },
+          "fenceId": {
+            "description": "The certified (`quiesced`) migration fence this copy is made under.\nIt is bound into the idempotency hash, the receipt and the manifest.",
+            "type": "string"
+          },
+          "operationKey": {
+            "description": "Stable operation identity (1..=128 bytes). A replay with the same key\nand body returns the stored receipt; a different body is a 409.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationKey",
+          "fenceId",
+          "destination"
+        ],
+        "type": "object"
+      },
+      "ExportDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "Destination bucket.",
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "Destination S3 endpoint. Must match `NOITE_TRANSFER_DEST_ENDPOINT`'s\norigin; credentials for it come from the runner's environment.",
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Key prefix under the bucket; empty means the bucket root.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "ExportReceipt": {
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/CellView"
+            },
+            "type": "array"
+          },
+          "d1": {
+            "items": {
+              "$ref": "#/components/schemas/D1View"
+            },
+            "type": "array"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/DestinationView"
+          },
+          "fenceId": {
+            "description": "The exact certified fence the copy was made under.",
+            "type": "string"
+          },
+          "git": {
+            "$ref": "#/components/schemas/GitView"
+          },
+          "manifestKey": {
+            "type": "string"
+          },
+          "manifestSha256": {
+            "type": "string"
+          },
+          "manifestSize": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "objects": {
+            "description": "Every exported object except the manifest itself.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operationKey": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "secrets": {
+            "$ref": "#/components/schemas/SecretsView"
+          }
+        },
+        "required": [
+          "operationKey",
+          "projectId",
+          "fenceId",
+          "destination",
+          "manifestKey",
+          "manifestSha256",
+          "manifestSize",
+          "objects",
+          "bytes",
+          "cells",
+          "d1",
+          "git",
+          "secrets"
         ],
         "type": "object"
       },
@@ -1659,6 +1860,53 @@
         },
         "required": [
           "commits"
+        ],
+        "type": "object"
+      },
+      "GitView": {
+        "properties": {
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`exported` or `empty` (no mirror/refs to export).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
         ],
         "type": "object"
       },
@@ -3407,6 +3655,30 @@
           "sha",
           "matches",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "SecretsView": {
+        "properties": {
+          "exported": {
+            "description": "Always false: sealed values never leave the instance.",
+            "type": "boolean"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resetRequired": {
+            "description": "True: the destination must re-set every name below.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exported",
+          "resetRequired",
+          "names"
         ],
         "type": "object"
       },
@@ -10432,6 +10704,68 @@
               }
             },
             "description": "Production plus preview targets"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/transfer/export": {
+      "post": {
+        "operationId": "export_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportReceipt"
+                }
+              }
+            },
+            "description": "Export finished under the certified fence (or an idempotent replay returned the stored receipt while that fence is still quiesced)"
+          },
+          "400": {
+            "description": "Malformed destination/operation key, or no transfer destination configured"
+          },
+          "401": {
+            "description": "No valid runner grant"
+          },
+          "403": {
+            "description": "Grant is not instance:state/admin or not scoped to this project"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "409": {
+            "description": "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, a final object key over S3's 1024-byte limit, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_key_too_long, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"
+          },
+          "500": {
+            "description": "Object store, git, D1 or local spool failure"
           }
         },
         "security": [

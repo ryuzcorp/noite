@@ -21,9 +21,11 @@ pub mod github_sync;
 pub mod limits;
 pub mod look_tokens;
 pub mod observe;
+pub(crate) mod project_lock;
 pub mod source;
 pub mod storage;
 pub mod telemetry;
+pub mod transfer;
 pub mod update_check;
 
 #[cfg(test)]

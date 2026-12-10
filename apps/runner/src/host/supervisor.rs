@@ -4703,6 +4703,19 @@ mod tests {
             .await
             .expect("app plaintext");
         let env_id = "env-preview-1";
+        // The sealed writer takes the owning project's fence, which resolves it
+        // from the environment row: the preview must exist first.
+        sqlx::query(
+            "INSERT INTO environment (id, app_id, label, kind, git_ref, created_by, fleet_bucket, \
+             listen_port, internal_port, created_at, updated_at) \
+             VALUES (?, ?, 'preview-1', 'branch', 'refs/heads/preview-1', 'local', 'bucket', \
+             30006, 30007, 't', 't')",
+        )
+        .bind(env_id)
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .expect("seed preview row");
         let master = cfg.master_key.as_ref().expect("test master key");
         let sealed = crate::host::master_key::seal(
             master,

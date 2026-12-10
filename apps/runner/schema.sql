@@ -115,6 +115,22 @@ CREATE TABLE IF NOT EXISTS build_idempotency (
   PRIMARY KEY (project_id, idem_key)
 );
 
+-- Operator transfer exports (stack spec §7 per-app move): one row per
+-- `(project_id, operationKey)`. The first request claims the key; a replay
+-- with the same body hash serves the stored receipt, a different body is a
+-- 409. `receipt` is the exact JSON the export returned — never store keys.
+CREATE TABLE IF NOT EXISTS transfer_export (
+  project_id TEXT NOT NULL,
+  operation_key TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  receipt TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  PRIMARY KEY (project_id, operation_key)
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_build_uid ON app(build_uid);
 
 CREATE INDEX IF NOT EXISTS idx_app_user ON app(user_id);

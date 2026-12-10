@@ -167,6 +167,10 @@ pub async fn spawn_stateful_s3_stub() -> (
     use std::collections::BTreeMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Companion-key prefix: stored headers live in the same map under a key
+    /// no listing or object read can confuse with a real S3 key.
+    const META_PREFIX: &str = "\u{0}meta\u{0}";
+
     fn percent_decode(value: &str) -> String {
         let bytes = value.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -248,13 +252,35 @@ pub async fn spawn_stateful_s3_stub() -> (
                 let method = parts.next().unwrap_or_default();
                 let target = parts.next().unwrap_or_default();
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let path = path.trim_start_matches('/');
-                let (_, key) = path.split_once('/').unwrap_or((path, ""));
+                let path = percent_decode(path.trim_start_matches('/'));
+                let (_, key) = path.split_once('/').unwrap_or((path.as_str(), ""));
                 let body_start = text
                     .find("\r\n\r\n")
                     .map(|pos| pos + 4)
                     .unwrap_or(request.len());
                 let body = text.get(body_start..).unwrap_or("").to_string();
+                // Headers the transfer copy carries: exactly the set
+                // `host::transfer::keeps_header` preserves — content type, the
+                // standard content headers, and every `x-amz-meta-*`. The stub
+                // keeps them beside the body under a reserved companion key,
+                // invisible to LIST, so a test can prove a copy preserved every
+                // header its manifest claims.
+                let mut headers = std::collections::BTreeMap::new();
+                for line in text.get(..body_start).unwrap_or("").split("\r\n").skip(1) {
+                    let Some((name, value)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let name = name.trim().to_ascii_lowercase();
+                    if crate::host::transfer::keeps_header(&name) {
+                        headers.insert(name, value.trim().to_string());
+                    }
+                }
+                let meta_key = format!("{META_PREFIX}{key}");
+                let stored_meta: Option<serde_json::Value> = store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&meta_key)
+                    .and_then(|json| serde_json::from_str(json).ok());
                 let is_list = query_param(query, "list-type").as_deref() == Some("2");
                 let is_versions = query
                     .split('&')
@@ -273,7 +299,9 @@ pub async fn spawn_stateful_s3_stub() -> (
                     let mut contents = String::new();
                     let mut count = 0_usize;
                     let map = store.lock().unwrap_or_else(|p| p.into_inner());
-                    for (key, value) in map.iter().filter(|(key, _)| key.starts_with(&prefix)) {
+                    for (key, value) in map.iter().filter(|(key, _)| {
+                        !key.starts_with(META_PREFIX) && key.starts_with(&prefix)
+                    }) {
                         count += 1;
                         contents.push_str(&format!(
                             "<Contents><Key>{key}</Key>\
@@ -296,10 +324,10 @@ pub async fn spawn_stateful_s3_stub() -> (
                 } else {
                     match method {
                         "PUT" => {
-                            store
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(key.to_string(), body);
+                            let meta = serde_json::json!({ "headers": headers });
+                            let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
+                            map.insert(key.to_string(), body);
+                            map.insert(meta_key.clone(), meta.to_string());
                             ("200 OK", String::new())
                         }
                         "GET" => {
@@ -330,7 +358,9 @@ pub async fn spawn_stateful_s3_stub() -> (
                             }
                         }
                         "DELETE" => {
-                            store.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+                            let mut map = store.lock().unwrap_or_else(|p| p.into_inner());
+                            map.remove(key);
+                            map.remove(&meta_key);
                             ("204 No Content", String::new())
                         }
                         // Batch delete (`DeleteObjects ?delete`, what the
@@ -348,6 +378,7 @@ pub async fn spawn_stateful_s3_stub() -> (
                                 };
                                 let key = &after[..end];
                                 store.remove(key);
+                                store.remove(&format!("{META_PREFIX}{key}"));
                                 deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
                                 rest = &after[end + "</Key>".len()..];
                             }
@@ -363,8 +394,25 @@ pub async fn spawn_stateful_s3_stub() -> (
                         _ => ("400 Bad Request", String::new()),
                     }
                 };
+                let mut response_headers = String::new();
+                let mut has_content_type = false;
+                if method == "GET" && status == "200 OK" {
+                    if let Some(meta) = &stored_meta {
+                        if let Some(headers) = meta.get("headers").and_then(|v| v.as_object()) {
+                            for (name, value) in headers {
+                                if let Some(value) = value.as_str() {
+                                    response_headers.push_str(&format!("{name}: {value}\r\n"));
+                                    has_content_type |= name.eq_ignore_ascii_case("content-type");
+                                }
+                            }
+                        }
+                    }
+                }
+                if !has_content_type {
+                    response_headers.push_str("Content-Type: application/xml\r\n");
+                }
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
+                    "HTTP/1.1 {status}\r\n{response_headers}\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -374,6 +422,80 @@ pub async fn spawn_stateful_s3_stub() -> (
     });
     (format!("http://{addr}"), objects)
 }
+/// Seed one object with the exact headers a transfer copy must preserve. The
+/// names are lower-cased into the same map the stub echoes back on GET.
+pub fn seed_s3_object_with_headers(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) {
+    let mut map = objects.lock().unwrap_or_else(|p| p.into_inner());
+    map.insert(key.to_string(), body.to_string());
+    let headers: std::collections::BTreeMap<String, String> = headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+        .collect();
+    map.insert(
+        format!("\u{0}meta\u{0}{key}"),
+        serde_json::json!({ "headers": headers }).to_string(),
+    );
+}
+
+/// Seed one object plus the content type and `x-amz-meta-*` headers a
+/// transfer copy must preserve. The stateful stub stores headers beside the
+/// body under a reserved companion key, invisible to listings.
+pub fn seed_s3_object(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+    body: &str,
+    content_type: Option<&str>,
+    metadata: &[(&str, &str)],
+) {
+    let mut headers: Vec<(&str, &str)> = metadata.to_vec();
+    if let Some(content_type) = content_type {
+        headers.push(("content-type", content_type));
+    }
+    seed_s3_object_with_headers(objects, key, body, &headers);
+}
+
+/// Read back every header the stub stored for one object, in the same
+/// lower-case shape the transfer copy keeps.
+pub fn s3_object_headers(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let map = objects.lock().unwrap_or_else(|p| p.into_inner());
+    let value: serde_json::Value =
+        serde_json::from_str(map.get(&format!("\u{0}meta\u{0}{key}"))?).ok()?;
+    let headers = value.get("headers")?.as_object()?;
+    Some(
+        headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .as_str()
+                    .map(|value| (name.clone(), value.to_string()))
+            })
+            .collect(),
+    )
+}
+
+/// Read back a stub object's stored headers: content type plus the
+/// `x-amz-meta-*` map.
+pub fn s3_object_meta(
+    objects: &std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    key: &str,
+) -> Option<(Option<String>, std::collections::BTreeMap<String, String>)> {
+    let headers = s3_object_headers(objects, key)?;
+    let content_type = headers.get("content-type").cloned();
+    let metadata = headers
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("x-amz-meta-"))
+        .collect();
+    Some((content_type, metadata))
+}
+
 /// A stateful S3 stand-in with the bundled store's delete-marker semantics:
 /// an unversioned delete hides the key (LIST/GET miss from then on) but
 /// keeps a null delete marker, and only a versioned delete (`VersionId`)
@@ -510,8 +632,8 @@ pub async fn spawn_versioned_s3_stub() -> (
                 let method = parts.next().unwrap_or_default();
                 let target = parts.next().unwrap_or_default();
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let path = path.trim_start_matches('/');
-                let (_, key) = path.split_once('/').unwrap_or((path, ""));
+                let path = percent_decode(path.trim_start_matches('/'));
+                let (_, key) = path.split_once('/').unwrap_or((path.as_str(), ""));
                 let body_start = text
                     .find("\r\n\r\n")
                     .map(|pos| pos + 4)
