@@ -60,6 +60,7 @@ pub mod target_fence;
 pub mod telemetry_report;
 pub mod tenant_d1;
 pub mod tips;
+pub mod transfer;
 pub mod tunnel;
 pub mod update_check;
 pub mod void_cohost;

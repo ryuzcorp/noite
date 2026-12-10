@@ -1472,6 +1472,76 @@ fn parse_cpu_max(key: &str, default: &str, problems: &mut Vec<String>) -> String
 /// problem, not a silent half: a fleet must never run on a grant minted by
 /// a key the operator did not mean. Mirrors Outer's `OUTER_R2_*` bounds
 /// (TTL 3600..=604800, refresh at TTL minus a day, at least half the TTL).
+fn parse_transfer_destination(problems: &mut Vec<String>) -> Option<TransferDestination> {
+    let present = |key: &str| env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let endpoint = present("NOITE_TRANSFER_DEST_ENDPOINT");
+    let access_key_id = present("NOITE_TRANSFER_DEST_ACCESS_KEY_ID");
+    let secret_access_key = present("NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY");
+    let session_token = present("NOITE_TRANSFER_DEST_SESSION_TOKEN");
+    match (&endpoint, &access_key_id, &secret_access_key) {
+        (None, None, None) => {
+            if session_token.is_some() {
+                problems.push(
+                    "NOITE_TRANSFER_DEST_SESSION_TOKEN is set but \
+                     NOITE_TRANSFER_DEST_ENDPOINT/ACCESS_KEY_ID/SECRET_ACCESS_KEY are not"
+                        .into(),
+                );
+            }
+            None
+        }
+        (Some(endpoint), Some(access_key_id), Some(secret_access_key)) => {
+            let endpoint = endpoint.trim().trim_end_matches('/').to_string();
+            let url = match reqwest::Url::parse(&endpoint) {
+                Ok(url) => url,
+                Err(_) => {
+                    problems.push(format!(
+                        "NOITE_TRANSFER_DEST_ENDPOINT={endpoint:?} is not a URL"
+                    ));
+                    return None;
+                }
+            };
+            if !matches!(url.scheme(), "http" | "https") {
+                problems.push(format!(
+                    "NOITE_TRANSFER_DEST_ENDPOINT must be http(s), got {:?}",
+                    url.scheme()
+                ));
+                return None;
+            }
+            if !url.username().is_empty() || url.password().is_some() {
+                problems.push(
+                    "NOITE_TRANSFER_DEST_ENDPOINT must not carry userinfo; \
+                     use NOITE_TRANSFER_DEST_ACCESS_KEY_ID/SECRET_ACCESS_KEY"
+                        .into(),
+                );
+                return None;
+            }
+            if url.query().is_some() || url.fragment().is_some() {
+                problems
+                    .push("NOITE_TRANSFER_DEST_ENDPOINT must not carry a query or fragment".into());
+                return None;
+            }
+            let region = present("NOITE_TRANSFER_DEST_REGION")
+                .or_else(|| env::var("AWS_REGION").ok().filter(|v| !v.trim().is_empty()))
+                .unwrap_or_else(|| "us-east-1".into());
+            Some(TransferDestination {
+                endpoint,
+                access_key_id: access_key_id.clone(),
+                secret_access_key: secret_access_key.clone(),
+                session_token,
+                region,
+            })
+        }
+        _ => {
+            problems.push(
+                "NOITE_TRANSFER_DEST_ENDPOINT, NOITE_TRANSFER_DEST_ACCESS_KEY_ID and \
+                 NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY must all be set or all be empty"
+                    .into(),
+            );
+            None
+        }
+    }
+}
+
 fn parse_r2_temp_config(
     setting: ProviderSetting,
     s3_endpoint: &str,
@@ -1636,6 +1706,37 @@ impl FarolSandboxPolicy {
     }
 }
 
+/// Out-of-band credentials for the operator transfer destination (stack
+/// spec §7). The destination endpoint, bucket, and prefix travel in the
+/// request, but the endpoint is bound to this configured origin: a caller
+/// can never point the runner's store credentials at a host the operator
+/// did not configure. Keys never appear in the request, the manifest, the
+/// audit trail, or a `Debug` rendering.
+#[derive(Clone)]
+pub struct TransferDestination {
+    /// Normalized endpoint origin (no userinfo, no trailing slash).
+    pub endpoint: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub region: String,
+}
+
+impl std::fmt::Debug for TransferDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferDestination")
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &"[redacted]")
+            .field("secret_access_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
@@ -1659,6 +1760,10 @@ pub struct Config {
     pub s3_public_endpoint: String,
     /// Single rustfs bucket; git + fleets are prefixes under it.
     pub s3_bucket: String,
+    /// Operator transfer destination credentials (stack spec §7). `None`
+    /// means the transfer export API refuses with a configuration error;
+    /// nothing falls back to the source store.
+    pub transfer_destination: Option<TransferDestination>,
     pub aws_region: String,
     pub aws_access_key_id: String,
     pub aws_secret_access_key: String,
@@ -2304,6 +2409,7 @@ impl Config {
                 PublishGateOnError::Deny
             }
         };
+        let transfer_destination = parse_transfer_destination(&mut env_problems);
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
@@ -2320,6 +2426,7 @@ impl Config {
             s3_public_endpoint: env::var("S3_PUBLIC_ENDPOINT")
                 .unwrap_or_else(|_| "http://127.0.0.1:9000".into()),
             s3_bucket: env_or(&["NOITE_S3_BUCKET"], "noite"),
+            transfer_destination,
             aws_region: env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into()),
             aws_access_key_id: env::var("AWS_ACCESS_KEY_ID")
                 .or_else(|_| env::var("RUSTFS_ACCESS_KEY"))
@@ -3280,6 +3387,7 @@ pub(crate) fn config_for_tests() -> Config {
         s3_endpoint_as_configured: "http://rustfs:9000".into(),
         s3_public_endpoint: "http://rustfs:9000".into(),
         s3_bucket: "noite".into(),
+        transfer_destination: None,
         aws_region: "us-east-1".into(),
         aws_access_key_id: "key".into(),
         aws_secret_access_key: "secret".into(),

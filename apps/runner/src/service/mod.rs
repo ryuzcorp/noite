@@ -24,6 +24,7 @@ pub mod observe;
 pub mod source;
 pub mod storage;
 pub mod telemetry;
+pub mod transfer;
 pub mod update_check;
 
 #[cfg(test)]

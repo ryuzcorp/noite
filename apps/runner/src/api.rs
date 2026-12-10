@@ -36,6 +36,7 @@ mod farol_replay;
 mod farol_sandbox;
 mod farol_snapshots;
 mod farol_streams;
+mod farol_transfer;
 mod farol_usage;
 mod farol_workflows;
 pub mod git;
