@@ -846,4 +846,76 @@ mod tests {
         .unwrap();
         assert_eq!(owner, json!({"node": "", "epoch": 4}));
     }
+
+    #[tokio::test]
+    async fn cancelled_caller_leaves_a_replayable_receipt() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-cancel").await;
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let gate = crate::service::transfer::test_gate::arm(&app.id).await;
+        let app_id = app.id.clone();
+        let body = export_body(&endpoint, "op-cancel", "fence-cancel").to_string();
+        let export_token = token.clone();
+        let router = h.router.clone();
+        let caller = tokio::spawn(async move {
+            let request = Request::post(format!("/v2/projects/{app_id}/transfer/export"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {export_token}"))
+                .body(Body::from(body))
+                .unwrap();
+            router.oneshot(request).await
+        });
+        gate.entered.notified().await;
+        // The client goes away after admission. The export task is detached
+        // from the request and must still finish with the receipt.
+        caller.abort();
+        let _ = caller.await;
+        gate.release.notify_one();
+
+        let mut status = String::new();
+        for _ in 0..200 {
+            status = sqlx::query_scalar(
+                "SELECT status FROM transfer_export WHERE project_id = ? AND operation_key = 'op-cancel'",
+            )
+            .bind(&app.id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+            if status == "completed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, "completed", "the cancelled export must finish");
+        crate::service::transfer::test_gate::clear(&app.id).await;
+
+        let (status, receipt) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-cancel", "fence-cancel"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["fenceId"], "fence-cancel");
+        assert!(dest_objects
+            .lock()
+            .unwrap()
+            .contains_key("exports/shop/manifest.json"));
+    }
 }
