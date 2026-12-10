@@ -1516,25 +1516,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two environment rows rendering one flat hostname (a parked rival is
-    /// enough, since ownership is decided over the whole routed inventory)
-    /// make it ambiguous: the edge publishes one winner, so no project's
-    /// counters may claim it. An active-only index would have attributed the
-    /// served line to the live row, double-reading the logged request.
+    /// Two environment rows rendering one flat hostname (one live, one
+    /// parked — ownership is decided over the whole routed inventory) make it
+    /// ambiguous: the edge publishes one winner, so no project's counters may
+    /// claim it. An active-only index would have attributed the served line to
+    /// the live row, double-reading the logged request.
     #[tokio::test]
     async fn an_ambiguous_flat_host_never_counts() {
         let cfg = crate::config::config_for_tests();
         let live = crate::host::preview_auth::FlatHostEnv {
-            slug: "collision-a",
-            app_id: "app_collision_alpha",
-            environment_id: "env-alpha",
-            git_ref: "refs/heads/alpha-202788",
+            slug: "blog",
+            app_id: "app-blog",
+            environment_id: "env-live",
+            git_ref: "refs/heads/feature",
         };
         let parked = crate::host::preview_auth::FlatHostEnv {
-            slug: "collision--a",
-            app_id: "app_collision_beta",
-            environment_id: "env-beta",
-            git_ref: "refs/heads/beta-55738",
+            environment_id: "env-parked",
+            ..live
         };
         let host = crate::host::preview_auth::flat_preview_hostname(
             live.slug,
@@ -1542,21 +1540,11 @@ mod tests {
             live.git_ref,
             "localhost",
         );
-        assert_eq!(
-            host,
-            crate::host::preview_auth::flat_preview_hostname(
-                parked.slug,
-                parked.app_id,
-                parked.git_ref,
-                "localhost"
-            ),
-            "fixture must render one hostname"
-        );
         let flat_hosts =
             crate::host::preview_auth::unique_flat_hosts(&[live, parked], &cfg.tenant_bases());
         assert!(
             flat_hosts.is_empty(),
-            "the collision has no owner, telemetry fleet or not"
+            "a duplicate row leaves the hostname without an owner, telemetry fleet or not"
         );
 
         let dir = std::env::temp_dir().join(format!(
@@ -1580,14 +1568,11 @@ mod tests {
         ))
         .await
         .expect("file db");
-        let slug_id = HashMap::from([
-            (live.app_id.to_string(), live.app_id.to_string()),
-            (parked.app_id.to_string(), parked.app_id.to_string()),
+        let slug_id = HashMap::from([(live.app_id.to_string(), live.app_id.to_string())]);
+        let slug_env = HashMap::from([
+            ("blog.live".to_string(), live.environment_id.to_string()),
+            ("blog.parked".to_string(), parked.environment_id.to_string()),
         ]);
-        let slug_env = HashMap::from([(
-            format!("{}.feat-a", live.slug),
-            live.environment_id.to_string(),
-        )]);
         let mut requests = RequestIndex::default();
         super::tick(
             &pool,
@@ -1601,16 +1586,18 @@ mod tests {
         .await
         .expect("tick consumes the log");
         let mut conn = pool.acquire().await.expect("connection");
-        for (app, env) in [
-            (live.app_id, live.environment_id),
-            (parked.app_id, parked.environment_id),
-        ] {
+        for env in [live.environment_id, parked.environment_id] {
             assert!(
-                crate::db::get_app_hour(&mut conn, app, env, &super::hour_bucket(ts as i64))
-                    .await
-                    .expect("read hour")
-                    .is_none(),
-                "an ambiguous flat host counts for nobody ({app}/{env})"
+                crate::db::get_app_hour(
+                    &mut conn,
+                    live.app_id,
+                    env,
+                    &super::hour_bucket(ts as i64)
+                )
+                .await
+                .expect("read hour")
+                .is_none(),
+                "an ambiguous flat host counts for nobody ({env})"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

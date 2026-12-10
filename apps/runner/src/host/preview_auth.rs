@@ -135,12 +135,11 @@ pub struct FlatHostEnv<'a> {
 /// just live fleets: a parked rival can still render a hostname.
 ///
 /// A hostname two rows render is ambiguous — a same-ref teardown duplicate,
-/// or two projects whose slug prefix and 32-bit hash coincide (the prefix
-/// normalizes `--` to `-`, and the hash is brute-forceable). The edge table
-/// publishes one arbitrary winner, so neither project may claim the name's
-/// traffic: that would disclose the other's request metadata to both feeds.
-/// Ambiguous hostnames are omitted (their traffic stays unattributed, fail
-/// closed) rather than attributed to a guessed owner.
+/// or two projects that render the same label. The edge table publishes one
+/// arbitrary winner, so neither project may claim the name's traffic: that
+/// would disclose the other's request metadata to both feeds. Ambiguous
+/// hostnames are omitted (their traffic stays unattributed, fail closed)
+/// rather than attributed to a guessed owner.
 ///
 /// Built once per tick / once per requests read (never per log line).
 /// Tenant, legacy environment and verified custom precedence stays with the
@@ -150,15 +149,30 @@ pub fn unique_flat_hosts(
     envs: &[FlatHostEnv<'_>],
     bases: &[String],
 ) -> HashMap<String, (String, String)> {
+    unique_flat_owners(envs.iter().flat_map(|env| {
+        bases.iter().map(move |base| {
+            (
+                flat_preview_hostname(env.slug, env.app_id, env.git_ref, base),
+                env.app_id.to_string(),
+                env.environment_id.to_string(),
+            )
+        })
+    }))
+}
+
+/// The ownership collapse behind [`unique_flat_hosts`], over already-rendered
+/// `(host, app id, environment id)` rows: exactly one row owns a host, two or
+/// more make it ambiguous. Split out so tests can inject duplicate rendered
+/// keys directly instead of constructing two inputs that really collide.
+fn unique_flat_owners(
+    rows: impl Iterator<Item = (String, String, String)>,
+) -> HashMap<String, (String, String)> {
     let mut owners: HashMap<String, Option<(String, String)>> = HashMap::new();
-    for env in envs {
-        for base in bases {
-            let host = flat_preview_hostname(env.slug, env.app_id, env.git_ref, base);
-            owners
-                .entry(host)
-                .and_modify(|owner| *owner = None)
-                .or_insert_with(|| Some((env.app_id.to_string(), env.environment_id.to_string())));
-        }
+    for (host, app_id, environment_id) in rows {
+        owners
+            .entry(host)
+            .and_modify(|owner| *owner = None)
+            .or_insert_with(|| Some((app_id, environment_id)));
     }
     owners
         .into_iter()
@@ -987,30 +1001,29 @@ mod tests {
 
     /// A flat hostname two environment rows render is ambiguous: the edge
     /// publishes one winner, so neither project may claim the name's traffic.
-    /// This fixture is a real cross-project pair whose slug prefixes coincide
-    /// (`collision-a` normalizes `collision--a` to the same label) and whose
-    /// 32-bit hashes collide, so both rows render one hostname. The map must
-    /// omit it — a parked rival included — while a lone row keeps its host.
+    /// Two rows for one project and ref (a teardown duplicate) render one
+    /// hostname naturally; the map omits it while a lone row keeps its host.
     #[test]
     fn duplicate_flat_hosts_are_ambiguous_and_owned_by_nobody() {
         let bases = vec!["localhost".to_string()];
-        let a = FlatHostEnv {
-            slug: "collision-a",
-            app_id: "app_collision_alpha",
-            environment_id: "env-alpha",
-            git_ref: "refs/heads/alpha-202788",
+        let live = FlatHostEnv {
+            slug: "blog",
+            app_id: "app-blog",
+            environment_id: "env-live",
+            git_ref: "refs/heads/feature",
         };
-        let b = FlatHostEnv {
-            slug: "collision--a",
-            app_id: "app_collision_beta",
-            environment_id: "env-beta",
-            git_ref: "refs/heads/beta-55738",
+        let parked = FlatHostEnv {
+            environment_id: "env-parked",
+            ..live
         };
-        let host_a = flat_preview_hostname(a.slug, a.app_id, a.git_ref, "localhost");
-        let host_b = flat_preview_hostname(b.slug, b.app_id, b.git_ref, "localhost");
-        assert_eq!(host_a, host_b, "fixture must render one hostname");
+        let host = flat_preview_hostname(live.slug, live.app_id, live.git_ref, "localhost");
+        assert_eq!(
+            host,
+            flat_preview_hostname(parked.slug, parked.app_id, parked.git_ref, "localhost"),
+            "the duplicate rows render one hostname"
+        );
         assert!(
-            unique_flat_hosts(&[a, b], &bases).is_empty(),
+            unique_flat_hosts(&[live, parked], &bases).is_empty(),
             "an ambiguous hostname has no owner, so no feed selects it"
         );
 
@@ -1031,21 +1044,39 @@ mod tests {
             Some(&("app-solo".to_string(), "env-solo".to_string())),
             "a hostname exactly one row renders keeps its owner"
         );
+    }
 
-        // Same-ref teardown duplicate (two env ids, one project) is ambiguous
-        // for the same reason: neither row can claim which one the edge sent
-        // the request to.
-        let dup_a = FlatHostEnv {
-            environment_id: "env-old",
-            ..solo
-        };
-        let dup_b = FlatHostEnv {
-            environment_id: "env-new",
-            ..solo
-        };
+    /// The ownership collapse is tested directly with already-rendered keys:
+    /// two projects supplying the same hoststring have no owner, so neither
+    /// consumer can select it. The keys are injected, never discovered by
+    /// constructing inputs that really collide.
+    #[test]
+    fn synthetic_duplicate_rendered_keys_have_no_owner() {
+        let shared = "shared-p-01234567.localhost".to_string();
+        let solo = "solo-p-89abcdef.localhost".to_string();
+        let owners = unique_flat_owners(
+            [
+                (
+                    shared.clone(),
+                    "app-alpha".to_string(),
+                    "env-alpha".to_string(),
+                ),
+                (
+                    shared.clone(),
+                    "app-beta".to_string(),
+                    "env-beta".to_string(),
+                ),
+                (solo.clone(), "app-solo".to_string(), "env-solo".to_string()),
+            ]
+            .into_iter(),
+        );
         assert!(
-            unique_flat_hosts(&[dup_a, dup_b], &bases).is_empty(),
-            "a duplicate row makes the hostname ambiguous"
+            !owners.contains_key(&shared),
+            "two rows rendering one key leave it with no owner"
+        );
+        assert_eq!(
+            owners.get(&solo),
+            Some(&("app-solo".to_string(), "env-solo".to_string()))
         );
     }
 

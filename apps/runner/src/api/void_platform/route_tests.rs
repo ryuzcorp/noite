@@ -944,35 +944,22 @@ async fn requests_feed_attributes_own_flat_preview_host() {
     let _ = std::fs::remove_file(&log);
 }
 
-/// Two projects whose slug prefixes coincide and whose 32-bit preview hashes
-/// collide render the same flat hostname; the edge routes it to one winner,
-/// so neither project's feed may select those log lines (fail closed). The
-/// fixture is a real collision pair, and each project still sees its own
-/// unambiguous flat host (including a port in the logged host).
+/// Two environment rows of one project for the same ref (a teardown
+/// duplicate; the edge routes the name to one winner) render one flat
+/// hostname, so no feed may select those log lines. A sibling project's feed
+/// never sees them, and each project still sees its own unambiguous host
+/// (including a port in the logged host). Ownership is decided over the whole
+/// routed inventory, parked rows included.
 #[tokio::test]
-async fn requests_feed_drops_a_flat_host_two_projects_render() {
+async fn requests_feed_drops_a_flat_host_two_environment_rows_render() {
     let (mut state, _, _) = two_apps().await;
-    insert_app(&state, "app_collision_alpha", "collision-a").await;
-    insert_app(&state, "app_collision_beta", "collision--a").await;
+    insert_app(&state, "app_dup", "dup-a").await;
+    insert_app(&state, "app_sibling", "dup-b").await;
     for (id, app, label, git_ref) in [
-        (
-            "env-col-a",
-            "app_collision_alpha",
-            "feat-a",
-            "refs/heads/alpha-202788",
-        ),
-        (
-            "env-col-b",
-            "app_collision_beta",
-            "feat-b",
-            "refs/heads/beta-55738",
-        ),
-        (
-            "env-solo-a",
-            "app_collision_alpha",
-            "solo-a",
-            "refs/heads/solo-a",
-        ),
+        ("env-dup-live", "app_dup", "feat-1", "refs/heads/feat"),
+        ("env-dup-parked", "app_dup", "feat-2", "refs/heads/feat"),
+        ("env-dup-solo", "app_dup", "solo", "refs/heads/solo"),
+        ("env-sibling", "app_sibling", "feat", "refs/heads/feat"),
     ] {
         sqlx::query(
             "INSERT INTO environment \
@@ -995,29 +982,26 @@ async fn requests_feed_drops_a_flat_host_two_projects_render() {
         .first()
         .cloned()
         .expect("tenant base");
-    let collided = crate::host::preview_auth::flat_preview_hostname(
-        "collision-a",
-        "app_collision_alpha",
-        "refs/heads/alpha-202788",
+    let ambiguous = crate::host::preview_auth::flat_preview_hostname(
+        "dup-a",
+        "app_dup",
+        "refs/heads/feat",
         &base,
-    );
-    assert_eq!(
-        collided,
-        crate::host::preview_auth::flat_preview_hostname(
-            "collision--a",
-            "app_collision_beta",
-            "refs/heads/beta-55738",
-            &base,
-        ),
-        "fixture must render one hostname"
     );
     let solo = crate::host::preview_auth::flat_preview_hostname(
-        "collision-a",
-        "app_collision_alpha",
-        "refs/heads/solo-a",
+        "dup-a",
+        "app_dup",
+        "refs/heads/solo",
         &base,
     );
-    assert_ne!(solo, collided);
+    let sibling = crate::host::preview_auth::flat_preview_hostname(
+        "dup-b",
+        "app_sibling",
+        "refs/heads/feat",
+        &base,
+    );
+    assert_ne!(solo, ambiguous);
+    assert_ne!(sibling, ambiguous);
     let log = std::env::temp_dir().join(format!(
         "void-requests-duplicate-flat-{}.log",
         crate::models::new_id()
@@ -1037,8 +1021,9 @@ async fn requests_feed_drops_a_flat_host_two_projects_render() {
     std::fs::write(
         &log,
         [
-            line(&format!("{collided}:9443")),
+            line(&format!("{ambiguous}:9443")),
             line(&format!("{solo}:9443")),
+            line(&format!("{sibling}:9443")),
         ]
         .concat(),
     )
@@ -1047,21 +1032,18 @@ async fn requests_feed_drops_a_flat_host_two_projects_render() {
     cfg.caddy_access_log = log.display().to_string();
     state.config = std::sync::Arc::new(cfg);
 
-    let (_, alpha) = mint(
+    let (_, dup) = mint(
         &state,
-        "p-alpha",
+        "p-dup",
         all_scopes(),
         Resource::Project {
-            project_id: "app_collision_alpha".to_string(),
+            project_id: "app_dup".to_string(),
         },
     )
     .await;
     let (status, body) = roundtrip(
         router_app(&state),
-        get(
-            "/projects/app_collision_alpha/requests".to_string(),
-            Some(&alpha),
-        ),
+        get("/projects/app_dup/requests".to_string(), Some(&dup)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1069,30 +1051,30 @@ async fn requests_feed_drops_a_flat_host_two_projects_render() {
     assert_eq!(
         data.len(),
         1,
-        "the collided host is ambiguous; only the solo host counts: {body}"
+        "the duplicated host is ambiguous; only the solo host counts: {body}"
     );
-    let (_, beta) = mint(
+    let (_, sibling_bearer) = mint(
         &state,
-        "p-beta",
+        "p-sibling",
         all_scopes(),
         Resource::Project {
-            project_id: "app_collision_beta".to_string(),
+            project_id: "app_sibling".to_string(),
         },
     )
     .await;
     let (status, body) = roundtrip(
         router_app(&state),
         get(
-            "/projects/app_collision_beta/requests".to_string(),
-            Some(&beta),
+            "/projects/app_sibling/requests".to_string(),
+            Some(&sibling_bearer),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body["data"],
-        serde_json::json!([]),
-        "the rival project never sees the ambiguous host: {body}"
+        body["data"].as_array().map(Vec::len),
+        Some(1),
+        "the sibling sees its own host only, never the duplicated one: {body}"
     );
     let _ = std::fs::remove_file(&log);
 }
