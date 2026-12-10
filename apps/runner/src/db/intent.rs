@@ -51,6 +51,9 @@ pub enum ArmError {
     /// A live migration fence published while the request was admitted. The
     /// child is never spawned.
     Quiesced,
+    /// A transfer destination embargo holds the project; the child is never
+    /// spawned.
+    Embargoed,
     /// The intent row could not be written; fail closed rather than launch an
     /// unrecorded mutation.
     Unavailable(sqlx::Error),
@@ -63,6 +66,9 @@ impl fmt::Display for ArmError {
             Self::Quiesced => {
                 f.write_str("project is quiesced for migration; resume it before writing")
             }
+            Self::Embargoed => {
+                f.write_str("project is a transfer destination; release it before writing")
+            }
             Self::Unavailable(_) => f.write_str("project data intent state is unavailable"),
         }
     }
@@ -72,7 +78,7 @@ impl std::error::Error for ArmError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unavailable(error) => Some(error),
-            Self::ProjectGone | Self::Quiesced => None,
+            Self::ProjectGone | Self::Quiesced | Self::Embargoed => None,
         }
     }
 }
@@ -126,6 +132,14 @@ pub async fn arm(
             tx.rollback().await.map_err(ArmError::Unavailable)?;
             return Err(ArmError::Quiesced);
         }
+    }
+    if crate::db::embargo::blocking(&mut *tx, app_id)
+        .await
+        .map_err(ArmError::Unavailable)?
+        .is_some()
+    {
+        tx.rollback().await.map_err(ArmError::Unavailable)?;
+        return Err(ArmError::Embargoed);
     }
     let intent_id = crate::models::new_id();
     let armed_at = now_iso();

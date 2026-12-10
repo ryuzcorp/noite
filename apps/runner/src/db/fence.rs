@@ -123,6 +123,7 @@ pub async fn active(pool: &SqlitePool, app_id: &str) -> sqlx::Result<Option<Fenc
 #[derive(Debug)]
 pub enum WriteRefusal {
     Fenced(Box<FenceRow>),
+    Embargoed(Box<crate::db::embargo::Row>),
     Sql(sqlx::Error),
 }
 
@@ -134,7 +135,7 @@ impl WriteRefusal {
     pub fn fenced(&self) -> Option<&FenceRow> {
         match self {
             WriteRefusal::Fenced(row) => Some(row.as_ref()),
-            WriteRefusal::Sql(_) => None,
+            WriteRefusal::Embargoed(_) | WriteRefusal::Sql(_) => None,
         }
     }
 }
@@ -147,6 +148,11 @@ impl std::fmt::Display for WriteRefusal {
                 "project is quiesced for migration (fence {} is {}); resume it before writing",
                 row.fence_id, row.state
             ),
+            WriteRefusal::Embargoed(row) => write!(
+                f,
+                "project is a transfer destination (embargo {} is {} for operation {}); release it before writing",
+                row.generation, row.phase, row.operation_key
+            ),
             WriteRefusal::Sql(e) => write!(f, "{e}"),
         }
     }
@@ -155,7 +161,7 @@ impl std::fmt::Display for WriteRefusal {
 impl std::error::Error for WriteRefusal {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            WriteRefusal::Fenced(_) => None,
+            WriteRefusal::Fenced(_) | WriteRefusal::Embargoed(_) => None,
             WriteRefusal::Sql(e) => Some(e),
         }
     }
@@ -185,6 +191,13 @@ pub async fn begin_write(
         .await
         .map_err(WriteRefusal::Sql)?;
     ensure_unfenced(&mut *tx, app_id).await?;
+    if let Some(row) = crate::db::embargo::blocking(&mut *tx, app_id)
+        .await
+        .map_err(WriteRefusal::Sql)?
+    {
+        tx.rollback().await.map_err(WriteRefusal::Sql)?;
+        return Err(WriteRefusal::Embargoed(Box::new(row)));
+    }
     Ok(tx)
 }
 

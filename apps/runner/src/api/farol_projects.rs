@@ -5340,6 +5340,7 @@ mod tests {
                 body_hash: &body_hash,
             }),
             Some("held"),
+            None,
         )
         .await
         .expect("seed crashed create");
@@ -5584,6 +5585,7 @@ mod tests {
                 },
                 None,
                 Some(state),
+                None,
             )
             .await
             .expect("create with state");
@@ -5619,6 +5621,7 @@ mod tests {
                 body_hash: "hash",
             }),
             Some("bogus"),
+            None,
         )
         .await;
         assert!(result.is_err(), "the CHECK must reject the state row");

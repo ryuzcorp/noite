@@ -109,11 +109,21 @@ pub enum QuiesceOutcome {
 /// rather than after a build has written the source.
 pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
     match fence_db::active(pool, app_id).await {
-        Ok(None) => Ok(()),
-        Ok(Some(row)) => Err(quiesced_error(&row)),
+        Ok(Some(row)) => return Err(quiesced_error(&row)),
+        Ok(None) => {}
         Err(e) => {
             tracing::warn!(app_id, error = %e, "fence admission read failed");
-            Err(ApiError::internal("project fence state is unavailable"))
+            return Err(ApiError::internal("project fence state is unavailable"));
+        }
+    }
+    match crate::db::embargo::active(pool, app_id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(row)) => Err(embargoed_error(&row)),
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "embargo admission read failed");
+            Err(ApiError::internal(
+                "project write embargo state is unavailable",
+            ))
         }
     }
 }
@@ -137,8 +147,20 @@ fn quiesced_error(row: &fence_db::FenceRow) -> ApiError {
 pub fn write_refusal(error: crate::db::fence::WriteRefusal) -> ApiError {
     match error {
         crate::db::fence::WriteRefusal::Fenced(row) => quiesced_error(row.as_ref()),
+        crate::db::fence::WriteRefusal::Embargoed(row) => embargoed_error(row.as_ref()),
         crate::db::fence::WriteRefusal::Sql(e) => ApiError::internal(e.to_string()),
     }
+}
+
+/// The typed refusal for a project that is still a transfer destination.
+fn embargoed_error(row: &crate::db::embargo::Row) -> ApiError {
+    ApiError::conflict_code(
+        "project_write_embargoed",
+        format!(
+            "project is a transfer destination (embargo {} is {} for operation {}); release it before writing",
+            row.generation, row.phase, row.operation_key
+        ),
+    )
 }
 
 /// The instance-state gate: `instance:state` on an instance-scoped grant.

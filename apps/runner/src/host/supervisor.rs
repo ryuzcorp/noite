@@ -1652,7 +1652,9 @@ pub async fn ensure_fleet(
     // durable fence row is live. Fail-fast only: the decisive check runs
     // atomically with the claim in `ensure_spawned` below, against the
     // in-memory mark a quiesce sets after the row commits.
-    if crate::db::fence::active(pool, &app.id).await?.is_some() || app_fenced(procs, &app.id).await
+    if crate::db::fence::active(pool, &app.id).await?.is_some()
+        || crate::db::embargo::active(pool, &app.id).await?.is_some()
+        || app_fenced(procs, &app.id).await
     {
         anyhow::bail!("project {} is quiescing; not starting its fleet", app.id);
     }
@@ -1705,6 +1707,9 @@ pub async fn ensure_environment_fleet(
     // Same migration-fence rule as the app fleet: preview traffic is part of
     // what a quiesce stops, and its fleet writes the preview's own data.
     if crate::db::fence::active(pool, &env.app_id).await?.is_some()
+        || crate::db::embargo::active(pool, &env.app_id)
+            .await?
+            .is_some()
         || app_fenced(procs, &env.app_id).await
     {
         anyhow::bail!(

@@ -1061,6 +1061,33 @@ CREATE TABLE IF NOT EXISTS project_fence (
 -- acknowledgement deletes it. A row stores no key, bucket, body or credential;
 -- it only tells quiesce that a remote outcome is still unsettled. An uncertain
 -- child leaves its row behind on purpose.
+-- Project write embargo (stack spec §7 move destinations): one row per
+-- project created as a transfer destination. The row is the positive,
+-- restart-durable gate: every writer refuses while any phase other than
+-- `released` is current. `quarantine` is the creation phase; `staging` is an
+-- import owner; `staged` has a verified artifact; `preparing` has admitted
+-- destination writes (reverse required); `aborting` owns cleanup; `aborted`
+-- is terminal. The row is created in the same transaction as the app row.
+CREATE TABLE IF NOT EXISTS project_write_embargo (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('transfer_destination')),
+  generation TEXT NOT NULL,
+  operation_key TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN (
+    'quarantine','staging','staged','preparing','released','aborting','aborted')),
+  owner_principal_id TEXT NOT NULL DEFAULT '',
+  claim_token TEXT,
+  staged_sha TEXT,
+  staged_receipt_sha256 TEXT,
+  abort_token TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  staged_at TEXT,
+  prepared_at TEXT,
+  released_at TEXT,
+  aborted_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS project_data_intent (
   intent_id TEXT PRIMARY KEY NOT NULL,
   app_id TEXT NOT NULL REFERENCES app(id) ON DELETE CASCADE,

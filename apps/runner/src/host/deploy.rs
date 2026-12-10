@@ -1167,6 +1167,43 @@ pub async fn deploy_app(
     // immediately). `None` = this run creates its own.
     deploy_id: Option<&str>,
 ) {
+    // A transfer destination embargo has the same consequence as a fence:
+    // no build, D1 migration, fleet start or activation may run behind it.
+    match crate::db::embargo::active(pool, &app.id).await {
+        Ok(None) => {}
+        Ok(Some(row)) => {
+            if let Some(id) = deploy_id {
+                let _ = db::upsert_deploy(
+                    pool,
+                    Some(id),
+                    &app.id,
+                    target.environment_id(),
+                    DeployStatus::Failed,
+                    tip_sha,
+                    "ERROR: project is a transfer destination; release it before deploying\n",
+                )
+                .await;
+            }
+            tracing::info!(slug = %app.slug, phase = %row.phase, "deploy skip (project embargoed)");
+            return;
+        }
+        Err(e) => {
+            if let Some(id) = deploy_id {
+                let _ = db::upsert_deploy(
+                    pool,
+                    Some(id),
+                    &app.id,
+                    target.environment_id(),
+                    DeployStatus::Failed,
+                    tip_sha,
+                    "ERROR: project write embargo state is unavailable; refusing to deploy\n",
+                )
+                .await;
+            }
+            tracing::warn!(slug = %app.slug, error = %e, "deploy skip (embargo read failed)");
+            return;
+        }
+    }
     // A migration fence owns this project's source: no deploy (build, D1
     // migration, fleet start or activation) may run while it is live. This is
     // the executor every deploy path converges on (push, rollback, branch,
