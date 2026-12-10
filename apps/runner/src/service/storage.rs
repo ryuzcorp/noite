@@ -265,9 +265,15 @@ pub async fn r2_delete_many(
 ) -> Result<usize, ApiError> {
     let app = app_or_404(state, id).await?;
     crate::service::fence::require_writable(&state.pool, &app.id).await?;
+    // Admission is not the barrier: take the project's mutation gate and
+    // re-read the fence row at the backend boundary, so a delete admitted
+    // before the fence cannot land after certification. The owned guard is
+    // released only when the backend call returns (or fails) inside this
+    // task, including when the caller already dropped its wait.
+    let _mutation = crate::service::mutation_gate::acquire(&state.pool, &app.id).await?;
     let store = crate::host::storage::TargetStore { app: &app, env };
-    // R2 takes no slug lock, so the environment lock alone orders this
-    // against teardown (which takes slug first, then this lock exclusive).
+    // Mutation gate first, environment lock second; teardown takes no gate,
+    // so the two orders cannot deadlock.
     let _live = live_env_guard(&state.procs, &state.pool, &app.id, env).await?;
     storage::r2_delete_many(&state.config, &state.pool, store, bucket, keys)
         .await

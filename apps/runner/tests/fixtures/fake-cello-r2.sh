@@ -13,6 +13,15 @@ if [ -f "$dir/fail-next-stdout" ]; then cat "$dir/fail-next-stdout"; rm "$dir/fa
 case "$2" in
   list) cat "$dir/list.json";;
   head) cat "$dir/head.json";;
+  # A `hold` fifo makes one put/delete wait inside the backend verb: the fake
+  # writes `held`, then blocks until the test writes a release byte. Absent
+  # the fifo (every other seam test) the verb succeeds immediately.
+  put|delete)
+    if [ -p "$dir/hold" ]; then
+      printf 'held\n' > "$dir/hold"
+      read -r _ < "$dir/hold"
+    fi
+    ;;
   # A `slow-get` file holds the number of seconds to stall mid-body: the
   # first 1500 bytes arrive at once (past the 1 KiB verdict window), then
   # nothing until the sleep ends — the download idle-deadline tests stall

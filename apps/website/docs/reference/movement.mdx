@@ -77,6 +77,27 @@ tokens for a fenced project, so a previously minted token cannot admit a
 request past the hold page, and wake requests answer the hold page instead of
 spawning a fleet.
 
+Admission is not the barrier for a streamed upload: a request the fence
+admitted can spend its client budget spooling and only then reach the R2
+backend. Every R2 put and delete therefore re-reads the fence at the backend
+boundary under a per-project mutation guard, so a request that crosses the
+fence while spooling is refused with `409 project_quiesced` without writing.
+Quiesce takes the exclusive side of that guard before it stops the fleet: an
+admitted R2 mutation still completing answers `202` with code `fence_pending`
+and `process: "blocked"`, and the retry certifies once it has drained. The
+guard is owned by the completing mutation task, so dropping the caller does
+not release certification while the backend call is still live.
+
+:::caution[Local drain, not remote settlement]
+The guarantee covers the runner's own R2 mutation: it finished, or failed,
+before certification. It cannot prove what the store did with a request whose
+response was lost — a `cello r2` timeout, a killed child, or a runner restart
+mid-call leaves the remote write ambiguous. Such a write is a hard cutover
+block until its remote outcome is conclusively resolved against the certified
+snapshot; re-reading the source once after certification is not resolution,
+and a certified fence is not proof that no remote write landed.
+:::
+
 Reads stay available: project reads, logs, metrics, D1/R2/DO reads, and
 taking a D1 snapshot (the copy the mover needs). A snapshot restore is a
 write and is refused.
@@ -151,7 +172,9 @@ requires the exact certified `fenceId`, preserves metadata, writes blank
 namespaces, copies no wake data, and records each deployed D1 declaration's
 binding, display name, canonical identity and `__D1Database` cell with
 verification required at import. It is a fence-bound
-copy, not an atomic snapshot: a write admitted before the fence can land while
-the copy runs, so re-verify the destination before cutover. The import lock,
+copy, not an atomic snapshot: an R2 write admitted before the fence cannot
+reach the backend after it (the mutation guard plus the durable intent), but a
+write whose acknowledgement was lost stays ambiguous as above, so re-verify
+the destination before cutover. The import lock,
 proven-empty check, pinned snapshot, and cutover transaction are the next
 slice. See [Transfer export](../self-hosting/transfer-export.mdx).

@@ -377,6 +377,28 @@ async fn quiesce_inner(
         .map_err(|_| ApiError::internal("edge push failed"))?;
     crate::host::cf_purge::purge_project_hosts(&state.config, &state_hosts(state, app).await).await;
 
+    // The durable row already refuses new admission, but a request it
+    // admitted before the row can still spool and only reach an R2 backend
+    // later. Take the exclusive side of the per-project mutation gate before
+    // the deploy claim and the fleet stop: a mutation already inside its
+    // backend call holds the shared side, so this answers the nonblocking
+    // pending receipt before anything is stopped and the retry certifies
+    // after it drains. Held across the deploy claim, the stop and the
+    // certification transition, so no admitted mutation can write between
+    // the two; a request that reaches the gate afterwards blocks until this
+    // returns and then re-reads the row, refusing without writing.
+    let Some(_certifying) = crate::service::mutation_gate::try_certify(&app.id) else {
+        let detail =
+            "an admitted storage mutation is still completing; retry to certify after it drains";
+        let _ = fence_db::note_pending(&state.pool, &app.id, &row.fence_id, detail).await;
+        return Ok(QuiesceOutcome::Pending(receipt(
+            &reload(state, &app.id, &row.fence_id).await?,
+            "blocked",
+            "unverified",
+            true,
+        )));
+    };
+
     // One deploy at a time. A running deploy owns the app claim; do not wait
     // on a build inside this call, and do not hold the claim across one.
     let Some(_claim) = crate::host::deploy::claim_owned(&state.deploying, &app.id).await else {
