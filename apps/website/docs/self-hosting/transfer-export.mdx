@@ -1,6 +1,6 @@
 ---
 title: Transfer export
-description: Move one project's portable state to another S3-compatible destination with a held source, verified hashes, and a manifest.
+description: Move one project's portable state to another S3-compatible destination under an exact certified migration fence, with verified hashes and a manifest.
 ---
 
 `POST /v2/projects/{id}/transfer/export` copies one project's portable state to an operator-supplied S3 endpoint. It is an instance-level operation: the caller needs `instance:state` (or `instance:admin`) on an instance-scoped grant. A project grant carrying `instance:state` is refused.
@@ -15,7 +15,7 @@ NOITE_TRANSFER_DEST_REGION=us-east-1        # optional, defaults to AWS_REGION
 # NOITE_TRANSFER_DEST_SESSION_TOKEN=...     # temporary credentials only
 ```
 
-The request names only the endpoint, bucket and prefix. The endpoint must match `NOITE_TRANSFER_DEST_ENDPOINT`'s origin; the destination must not be the source store, and its prefix must be empty.
+The request names only the fence, endpoint, bucket and prefix. The endpoint must match `NOITE_TRANSFER_DEST_ENDPOINT`'s origin; the destination must not be the source store, and its prefix must be empty.
 
 ```bash
 curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
@@ -23,13 +23,14 @@ curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
   -H "content-type: application/json" \
   -d '{
     "operationKey": "move-shop-2026-12-10",
+    "fenceId": "'"$FENCE_ID"'",
     "destination": { "endpoint": "https://s3.example.com", "bucket": "migration", "prefix": "shop" }
   }'
 ```
 
-## Before exporting
+## Before exporting: a certified fence, not just `held`
 
-Hold the project first. `POST /v2/projects/{id}/quiesce` takes an `idempotencyKey` and returns the fence; export refuses a project whose state is not `held`: hashes describe copied bytes, not a live app.
+A `held` edge page is not a fence. Quiesce the project, then use the fence id only when the answer says the stop is certified:
 
 ```bash
 curl -X POST "$API/v2/projects/$PROJECT_ID/quiesce" \
@@ -38,22 +39,37 @@ curl -X POST "$API/v2/projects/$PROJECT_ID/quiesce" \
   -d '{"idempotencyKey":"move-shop-2026-12-10"}'
 ```
 
+The export is admitted only when the project's durable fence row matches the requested `fenceId` exactly and is in `quiesced` state (a certified drain). These are refused with a typed 409:
+
+- no fence at all — `transfer_fence_missing`;
+- a `fenceId` from another project, or an old fence replaced by a newer quiesce — `transfer_fence_mismatch`;
+- a fence that is `quiescing`, `resuming` or `resumed` — `transfer_fence_not_quiesced`.
+
+Export and `resume` hold the same per-project lifecycle lock. A resume that arrives during an export waits for the copy to finish; it cannot release the fence mid-export, and the export never answers success while a resume is in progress.
+
 ## What is copied
 
 - `fleets/{slug}/cells/**`, excluding `own.json`, with `content-type`, `content-encoding`, `cache-control`, `content-language`, `content-disposition`, and every `x-amz-meta-*` preserved.
 - A blank owner record per cell: `{"node":"","epoch":E}` at the source epoch. The source node/epoch live only in the manifest. Wake data is never copied; the destination re-seeds it from `cells/`.
 - `fleets/{slug}/r2/**` application objects.
-- One `cello d1 export` SQL dump per database, replayed into scratch SQLite and required to answer `PRAGMA integrity_check` = `ok`.
 - One `git bundle --all` (with `HEAD` named) of the project's mirror, plus refs/tips.
 - `project.json`: project head, state, effective limits, operator env values, and secret **names only**. Runner-provisioned rows (`__VOID_PROXY_TOKEN`, auth defaults) and sealed secrets are name-only and must be re-set at the destination.
-- `manifest.json` last: every exported object's size, SHA-256, content type and `x-amz-meta-*`, plus cells/epochs, D1 dumps, git refs and exclusions.
+- `manifest.json` last: the bound `fenceId`, every exported object's size, SHA-256, content type and `x-amz-meta-*`, plus cells/epochs, D1 database identities, git refs and exclusions.
+
+D1 has no dump in this export. Its bytes are the portable Cello cell objects under `fleets/{slug}/cells/d1:*`, copied with the rest of `cells/`. `cello d1 export` requires a reachable fleet, and starting or keeping the fenced source live to run it would defeat the fence, so the export never wakes it. The manifest lists each deployed D1 `database_name` with `"verification": "required_at_import"`. Import acceptance is: restore a detached copy of the exact exported bytes, then run `cello d1 export` and `PRAGMA integrity_check` on that copy, outside the source.
 
 Every destination object is read back and checked for size, SHA-256 and metadata. A mismatch aborts with a typed 409 and leaves no manifest.
 
-## Idempotency and retries
+## Idempotency, replay and cancellation
 
-`operationKey` is the receipt key. Replaying the same key and destination returns the stored receipt; a different destination is `409 idempotency_key_mismatch`. A failed key is closed and needs a new key. If a caller loses its claim to a stale-lease retry, completion answers `409 transfer_claim_lost` instead of a 200 without a receipt; use a fresh key and prefix. A non-empty destination prefix is refused, so a failed partial copy is never silently resumed over.
+`operationKey` is the receipt key, bound to the exact `fenceId` and destination. Replaying the same key, fence and destination while that fence is still certified returns the stored receipt; a different destination or fence is `409 idempotency_key_mismatch`. A completed receipt is the authority only together with its manifest hash and the still-quiesced fence it names: replaying after a `resume` answers `409 transfer_fence_not_quiesced`, not a success.
+
+The copy runs in its own task. If the caller's request is cancelled or the connection drops, the export finishes and stores the completed receipt; retry with the same body to read it. If a caller loses its claim to a stale-lease retry, completion answers `409 transfer_claim_lost` instead of a 200 without a receipt; use a fresh key and prefix. A non-empty destination prefix is refused, so a failed partial copy is never silently resumed over.
 
 ## Limits
 
 Endpoint-to-object copy is single-request PUT; objects over 5 GiB are refused with `409 transfer_object_too_large` (multipart is not implemented in this slice). Preview environments (`envs/{slug}/{label}/`) are not exported.
+
+## Fence seam this export relies on
+
+The certified fence stops the project's Cello fleet and blocks new writer admission: every runner writer calls `require_writable` before doing work, and the only presigned URLs the runner mints are read-only GET downloads, so none can write after the fence. The remaining gap is a request that was already admitted before the fence: `require_writable` is a check, not a barrier, and a spooled R2 upload or in-progress Git receive can still complete afterwards. A fully proven point-in-time copy therefore needs a per-project writer barrier held for the whole mutation and taken exclusively around the fence transition and this export; that seam does not exist yet. Treat the exported bytes as the fenced source's state at the certified stop, not as a barrier over every request already in flight.

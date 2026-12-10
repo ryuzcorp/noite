@@ -13,35 +13,46 @@
 //!   source owner record, with the source node/epoch recorded in the
 //!   manifest;
 //! - `fleets/{slug}/r2/**` app objects;
-//! - one `cello d1 export` SQL dump per D1 database, replayed and
-//!   `PRAGMA integrity_check`-ed before upload;
 //! - one `git bundle --all` of the project's mirror, with refs/tips recorded;
 //! - `project.json` with the project head, state, effective limits, plaintext
 //!   env values and sealed secret *names only* (sealed values are never
 //!   exported; the destination must re-set them);
 //! - `manifest.json` last, listing every object's size, SHA-256, content type
-//!   and `x-amz-meta-*`, plus cells/epochs, D1 dumps, git refs and exclusions.
+//!   and `x-amz-meta-*`, plus the bound fence id, cells/epochs, D1 database
+//!   identities, git refs and exclusions.
+//!
+//! The export is admitted only under the exact fence id of a certified
+//! (`quiesced`) migration fence for the same project. A `held` edge page is
+//! not a fence; `quiescing`, `resuming` and `resumed` fences are refused.
+//! Resume and export hold the same per-project lifecycle lock, so a resume
+//! cannot release the fence while the copy is running.
+//!
+//! D1 state is the portable Cello cell bytes under `cells/d1:*`; there is no
+//! `cello d1 export` step. A dump requires a reachable fleet, and waking or
+//! keeping the fenced source live would defeat the fence. The manifest
+//! records each deployed D1 database identity and requires integrity
+//! verification on a detached restored copy at import, never at export.
 //!
 //! No wake data is copied: the destination re-seeds it from `cells/`.
-//! Every copied object is written, read back, and verified; a size, hash,
-//! metadata or D1 integrity mismatch aborts with a typed 409 code. The
-//! operation is idempotent by `(projectId, operationKey)`: a replay with the
-//! same body returns the stored receipt, a different body is
-//! `idempotency_key_mismatch`.
+//! Every copied object is written, read back, and verified; a size, hash or
+//! metadata mismatch aborts with a typed 409 code. The operation is
+//! idempotent by `(projectId, operationKey)` bound to the exact fence id: a
+//! replay with the same body returns the stored receipt while that fence is
+//! still quiesced, a different body is `idempotency_key_mismatch`. The
+//! export runs in its own task, so a caller cancelling its request does not
+//! abort the copy: it finishes and leaves the completed receipt for a replay.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::Connection as _;
 use utoipa::ToSchema;
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
 use crate::config::TransferDestination;
 use crate::db;
-use crate::host::storage::TargetStore;
+use crate::db::fence as fence_db;
 use crate::host::{exec, transfer};
 use crate::models::App;
 use crate::service;
@@ -52,9 +63,48 @@ pub const CODE_IN_PROGRESS: &str = "transfer_in_progress";
 pub const CODE_FAILED: &str = "transfer_failed";
 pub const CODE_OWNER_MISSING: &str = "transfer_owner_record_missing";
 pub const CODE_OWNER_INVALID: &str = "transfer_owner_record_invalid";
-pub const CODE_INTEGRITY: &str = "transfer_integrity_failed";
+pub const CODE_FENCE_MISSING: &str = "transfer_fence_missing";
+pub const CODE_FENCE_MISMATCH: &str = "transfer_fence_mismatch";
+pub const CODE_FENCE_NOT_QUIESCED: &str = "transfer_fence_not_quiesced";
+pub const CODE_RECEIPT_UNBOUND: &str = "transfer_receipt_unbound";
+const MAX_FENCE_ID_BYTES: usize = 64;
 
 const MAX_OPERATION_KEY_BYTES: usize = 128;
+
+/// Test-only pause between fence validation and the first copy, so a router
+/// test can hold an export open and prove a competing resume waits for it.
+#[cfg(test)]
+pub(crate) mod test_gate {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock};
+
+    use tokio::sync::{Mutex, Notify};
+
+    pub(crate) struct Gate {
+        pub(crate) entered: Notify,
+        pub(crate) release: Notify,
+    }
+
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) async fn arm(app_id: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        GATES.lock().await.insert(app_id.to_string(), gate.clone());
+        gate
+    }
+
+    pub(crate) async fn clear(app_id: &str) {
+        GATES.lock().await.remove(app_id);
+    }
+
+    pub(crate) async fn fire(app_id: &str) -> Option<Arc<Gate>> {
+        GATES.lock().await.get(app_id).cloned()
+    }
+}
 const MANIFEST_FORMAT: &str = "noite-transfer-manifest-v1";
 const PROJECT_FORMAT: &str = "noite-transfer-project-v1";
 /// The spool lives on the runner's work volume, never the OS temp dir: a
@@ -80,6 +130,9 @@ pub struct ExportBody {
     /// Stable operation identity (1..=128 bytes). A replay with the same key
     /// and body returns the stored receipt; a different body is a 409.
     pub operation_key: String,
+    /// The certified (`quiesced`) migration fence this copy is made under.
+    /// It is bound into the idempotency hash, the receipt and the manifest.
+    pub fence_id: String,
     pub destination: ExportDestination,
 }
 
@@ -104,11 +157,13 @@ pub struct CellView {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct D1View {
+    /// Deployed D1 database identity (`database_name`).
     pub database: String,
-    pub key: String,
-    pub size: u64,
-    pub sha256: String,
-    pub integrity_check: String,
+    /// Always `required_at_import`: no dump is produced from the fenced
+    /// source. The database's bytes are the exported `cells/d1:*` cell
+    /// objects; an importer restores a detached copy, then runs
+    /// `cello d1 export` and `PRAGMA integrity_check` there.
+    pub verification: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -143,6 +198,8 @@ pub struct SecretsView {
 pub struct ExportReceipt {
     pub operation_key: String,
     pub project_id: String,
+    /// The exact certified fence the copy was made under.
+    pub fence_id: String,
     pub destination: DestinationView,
     pub manifest_key: String,
     pub manifest_sha256: String,
@@ -234,6 +291,7 @@ struct Counts {
 struct Manifest {
     format: &'static str,
     operation_key: String,
+    fence_id: String,
     created_at: String,
     source: SourceView,
     destination: DestinationView,
@@ -255,7 +313,6 @@ enum Failure {
     Transfer(transfer::TransferError),
     OwnerMissing { cell: String },
     OwnerInvalid { cell: String, detail: String },
-    Integrity { database: String, detail: String },
     Internal(anyhow::Error),
 }
 
@@ -293,10 +350,6 @@ impl Failure {
             Self::OwnerInvalid { cell, detail } => ApiError::conflict_code(
                 CODE_OWNER_INVALID,
                 format!("cell {cell} has an unreadable own.json owner record: {detail}"),
-            ),
-            Self::Integrity { database, detail } => ApiError::conflict_code(
-                CODE_INTEGRITY,
-                format!("D1 export for {database} failed integrity_check: {detail}"),
             ),
             Self::Internal(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "transfer export failed");
@@ -442,15 +495,17 @@ fn normalized_destination(
     })
 }
 
-fn body_hash(destination: &DestinationView) -> String {
+fn body_hash(destination: &DestinationView, fence_id: &str) -> String {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Hashed<'a> {
+        fence_id: &'a str,
         endpoint: &'a str,
         bucket: &'a str,
         prefix: &'a str,
     }
     let bytes = serde_json::to_vec(&Hashed {
+        fence_id,
         endpoint: &destination.endpoint,
         bucket: &destination.bucket,
         prefix: &destination.prefix,
@@ -618,11 +673,10 @@ async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token
 /// One process-wide lock per destination triple, so two exports cannot
 /// interleave writes at the same deterministic keys.
 fn destination_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<
+    static LOCKS: std::sync::LazyLock<
         std::sync::Mutex<BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-    > = std::sync::OnceLock::new();
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
     let mut locks = LOCKS
-        .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     locks
@@ -633,7 +687,77 @@ fn destination_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 
 /// MCP/HTTP shared admission: one operator export. Returns the receipt; a
 /// replay of a completed key returns the stored receipt unchanged.
+///
+/// The copy runs in its own task: dropping the caller's request (a
+/// disconnected client, a cancelled future) detaches it instead of aborting
+/// mid-copy, so the outcome is either a completed, replayable receipt or a
+/// typed failure row, never a partial prefix with no authority.
 pub async fn export(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: ExportBody,
+) -> Result<ExportReceipt, ApiError> {
+    let state = state.clone();
+    let access = access.clone();
+    let project = project.to_string();
+    let handle = tokio::spawn(async move { export_inner(&state, &access, &project, body).await });
+    match handle.await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(error = %error, "transfer export task failed");
+            Err(ApiError::internal_fixed(
+                "runner could not complete the transfer",
+            ))
+        }
+    }
+}
+
+/// The exact certified fence this export is made under, or a typed refusal.
+/// A `held` edge page is not a fence: only the durable row's `quiesced`
+/// state, after a certified drain, authorizes a migration copy.
+async fn certified_fence(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    fence_id: &str,
+) -> Result<fence_db::FenceRow, ApiError> {
+    let row = fence_db::get(pool, app_id).await.map_err(internal)?;
+    let Some(row) = row else {
+        return Err(ApiError::conflict_code(
+            CODE_FENCE_MISSING,
+            "this project has no migration fence; quiesce it and export only a certified (quiesced) fence",
+        ));
+    };
+    if row.fence_id != fence_id {
+        return Err(ApiError::conflict_code(
+            CODE_FENCE_MISMATCH,
+            "fenceId does not match this project's migration fence; a refreshed or foreign fence cannot export",
+        ));
+    }
+    if row.fence_state() != Some(fence_db::FenceState::Quiesced) {
+        return Err(ApiError::conflict_code(
+            CODE_FENCE_NOT_QUIESCED,
+            format!(
+                "fence {} is {}; only a certified quiesced fence can export",
+                row.fence_id, row.state
+            ),
+        ));
+    }
+    Ok(row)
+}
+
+/// A stored receipt is the export's authority only when it names this project,
+/// this operation key and the fence it was admitted under, with a manifest
+/// hash to verify the destination against.
+fn receipt_is_bound(receipt: &ExportReceipt, app_id: &str, key: &str, fence_id: &str) -> bool {
+    receipt.project_id == app_id
+        && receipt.operation_key == key
+        && receipt.fence_id == fence_id
+        && !receipt.manifest_key.is_empty()
+        && !receipt.manifest_sha256.is_empty()
+}
+
+async fn export_inner(
     state: &AppState,
     access: &Access,
     project: &str,
@@ -649,9 +773,13 @@ pub async fn export(
             "transfer destination is not configured; set NOITE_TRANSFER_DEST_*",
         ));
     };
+    let fence_id = body.fence_id.trim().to_string();
+    if fence_id.is_empty() || fence_id.len() > MAX_FENCE_ID_BYTES {
+        return Err(ApiError::bad("fenceId must be 1..=64 chars"));
+    }
     let destination = normalized_destination(&body.destination, configured)?;
     let key = idem_key(&body.operation_key)?;
-    let hash = body_hash(&destination);
+    let hash = body_hash(&destination, &fence_id);
     let (source_bucket, _) = split_bucket_uri(&app.fleet_bucket).map_err(|f| f.into_api())?;
     if transfer::endpoint_matches(&state.config.s3_endpoint, &destination.endpoint)
         && destination.bucket == source_bucket
@@ -660,98 +788,114 @@ pub async fn export(
             "destination must be a different store than the source; this export never writes to the source bucket",
         ));
     }
-    let (claim_token, _destination_guard) = match claim(
-        &state.pool,
-        &app.id,
-        &key,
-        &access.principal_id,
-        &hash,
-    )
-    .await?
-    {
-        Claim::Run(token) => {
-            let state_name = match db::get_project_state(&state.pool, &app.id).await {
-                Ok(state_name) => state_name,
-                Err(error) => {
-                    mark_failed(&state.pool, &app.id, &key, &token).await;
-                    audit(&state.pool, access, &app.id, "failed").await;
-                    return Err(internal(error));
-                }
-            };
-            if state_name != "held" {
-                mark_failed(&state.pool, &app.id, &key, &token).await;
-                audit(&state.pool, access, &app.id, "denied").await;
-                return Err(ApiError::conflict_code(
-                    "transfer_source_not_held",
-                    "hold the project (state `held`) before exporting; a live copy is not a point-in-time snapshot",
-                ));
-            }
-            let lock_key = format!(
-                "{}|{}|{}",
-                destination.endpoint, destination.bucket, destination.prefix
-            );
-            let guard = destination_lock(&lock_key).lock_owned().await;
-            let dest_store = transfer::Store::new(
-                destination.endpoint.clone(),
-                destination.bucket.clone(),
-                configured.region.clone(),
-            );
-            let dest_keys = transfer::Keys {
-                access_key_id: configured.access_key_id.clone(),
-                secret_access_key: configured.secret_access_key.clone(),
-                session_token: configured.session_token.clone(),
-            };
-            let list_prefix = if destination.prefix.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", destination.prefix)
-            };
-            let existing = match transfer::list(&dest_store, &dest_keys, &list_prefix).await {
-                Ok(existing) => existing,
-                Err(error) => {
-                    mark_failed(&state.pool, &app.id, &key, &token).await;
-                    audit(&state.pool, access, &app.id, "failed").await;
-                    return Err(Failure::Transfer(error).into_api());
-                }
-            };
-            if !existing.is_empty() {
-                mark_failed(&state.pool, &app.id, &key, &token).await;
-                audit(&state.pool, access, &app.id, "denied").await;
-                return Err(ApiError::conflict_code(
-                    "transfer_destination_not_empty",
-                    "the destination prefix already holds objects; use a fresh prefix",
-                ));
-            }
-            (token, Some(guard))
-        }
-        Claim::Replay(receipt) => {
-            audit(&state.pool, access, &app.id, "ok").await;
-            return Ok(*receipt);
-        }
-        Claim::Mismatch => {
+
+    // The same lock holds resume for its whole run: the fence this export
+    // validates cannot be released or replaced while bytes are copied.
+    let _lifecycle = service::project_lock::acquire(&app.id).await;
+    let _fence = match certified_fence(&state.pool, &app.id, &fence_id).await {
+        Ok(row) => row,
+        Err(error) => {
             audit(&state.pool, access, &app.id, "denied").await;
-            return Err(ApiError::conflict_code(
-                CODE_IDEMPOTENCY_MISMATCH,
-                "operationKey was already used for a different destination",
-            ));
-        }
-        Claim::InProgress => {
-            audit(&state.pool, access, &app.id, "denied").await;
-            return Err(ApiError::conflict_code(
-                CODE_IN_PROGRESS,
-                "an export for this operationKey is still running",
-            ));
-        }
-        Claim::Failed => {
-            audit(&state.pool, access, &app.id, "denied").await;
-            return Err(ApiError::conflict_code(
-                CODE_FAILED,
-                "a previous export for this operationKey failed; use a new operationKey",
-            ));
+            return Err(error);
         }
     };
-    match run(state, &app, configured, &destination, &key).await {
+
+    #[cfg(test)]
+    if let Some(gate) = test_gate::fire(&app.id).await {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+
+    let (claim_token, _destination_guard) =
+        match claim(&state.pool, &app.id, &key, &access.principal_id, &hash).await? {
+            Claim::Run(token) => {
+                let lock_key = format!(
+                    "{}|{}|{}",
+                    destination.endpoint, destination.bucket, destination.prefix
+                );
+                let guard = destination_lock(&lock_key).lock_owned().await;
+                let dest_store = transfer::Store::new(
+                    destination.endpoint.clone(),
+                    destination.bucket.clone(),
+                    configured.region.clone(),
+                );
+                let dest_keys = transfer::Keys {
+                    access_key_id: configured.access_key_id.clone(),
+                    secret_access_key: configured.secret_access_key.clone(),
+                    session_token: configured.session_token.clone(),
+                };
+                let list_prefix = if destination.prefix.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", destination.prefix)
+                };
+                let existing = match transfer::list(&dest_store, &dest_keys, &list_prefix).await {
+                    Ok(existing) => existing,
+                    Err(error) => {
+                        mark_failed(&state.pool, &app.id, &key, &token).await;
+                        audit(&state.pool, access, &app.id, "failed").await;
+                        return Err(Failure::Transfer(error).into_api());
+                    }
+                };
+                if !existing.is_empty() {
+                    mark_failed(&state.pool, &app.id, &key, &token).await;
+                    audit(&state.pool, access, &app.id, "denied").await;
+                    return Err(ApiError::conflict_code(
+                        "transfer_destination_not_empty",
+                        "the destination prefix already holds objects; use a fresh prefix",
+                    ));
+                }
+                (token, Some(guard))
+            }
+            Claim::Replay(receipt) => {
+                if !receipt_is_bound(&receipt, &app.id, &key, &fence_id) {
+                    audit(&state.pool, access, &app.id, "denied").await;
+                    return Err(ApiError::conflict_code(
+                        CODE_RECEIPT_UNBOUND,
+                        "the stored receipt is not bound to this project, operation key and fence",
+                    ));
+                }
+                audit(&state.pool, access, &app.id, "ok").await;
+                return Ok(*receipt);
+            }
+            Claim::Mismatch => {
+                audit(&state.pool, access, &app.id, "denied").await;
+                return Err(ApiError::conflict_code(
+                    CODE_IDEMPOTENCY_MISMATCH,
+                    "operationKey was already used for a different destination or fence",
+                ));
+            }
+            Claim::InProgress => {
+                audit(&state.pool, access, &app.id, "denied").await;
+                return Err(ApiError::conflict_code(
+                    CODE_IN_PROGRESS,
+                    "an export for this operationKey is still running",
+                ));
+            }
+            Claim::Failed => {
+                audit(&state.pool, access, &app.id, "denied").await;
+                return Err(ApiError::conflict_code(
+                    CODE_FAILED,
+                    "a previous export for this operationKey failed; use a new operationKey",
+                ));
+            }
+        };
+    match run(state, &app, configured, &destination, &fence_id, &key).await {
         Ok(receipt) => {
+            // The lifecycle lock excludes a resume, but re-read the row so a
+            // fence that changed through any other path can never be reported
+            // as the one this receipt is bound to.
+            if certified_fence(&state.pool, &app.id, &fence_id)
+                .await
+                .is_err()
+            {
+                mark_failed(&state.pool, &app.id, &key, &claim_token).await;
+                audit(&state.pool, access, &app.id, "failed").await;
+                return Err(ApiError::conflict_code(
+                    CODE_FENCE_NOT_QUIESCED,
+                    "the fence stopped being certified while the export was running",
+                ));
+            }
             if let Err(error) = complete(&state.pool, &app.id, &key, &claim_token, &receipt).await {
                 // Close the claim even when the receipt write failed: a
                 // "running" row with no usable receipt blocks the key.
@@ -903,6 +1047,7 @@ async fn run(
     app: &App,
     configured: &TransferDestination,
     destination: &DestinationView,
+    fence_id: &str,
     operation_key: &str,
 ) -> Result<ExportReceipt, Failure> {
     let spool_dir = exec::work_root(&state.config).join(SPOOL_DIR).join(format!(
@@ -918,6 +1063,7 @@ async fn run(
         app,
         configured,
         destination,
+        fence_id,
         operation_key,
         &spool_dir,
     )
@@ -931,6 +1077,7 @@ async fn run_inner(
     app: &App,
     configured: &TransferDestination,
     destination: &DestinationView,
+    fence_id: &str,
     operation_key: &str,
     spool_dir: &std::path::Path,
 ) -> Result<ExportReceipt, Failure> {
@@ -1071,19 +1218,22 @@ async fn run_inner(
         objects.push(entry);
     }
 
-    // D1: logical export dumps, verified by replay + integrity_check.
-    let d1 = export_d1(state, app, &dest_store, &dest_keys, destination, spool_dir).await?;
-    for dump in &d1 {
-        objects.push(ObjectEntry {
-            kind: "d1".into(),
-            source_key: None,
-            key: dump.key.clone(),
-            size: dump.size,
-            sha256: dump.sha256.clone(),
-            content_type: Some("application/sql".into()),
-            metadata: BTreeMap::new(),
-        });
-    }
+    // D1: identities only. The bytes are the `cells/d1:*` objects copied
+    // above; `cello d1 export` needs a reachable fleet, and waking or keeping
+    // the fenced source live would defeat the fence. The importer restores a
+    // detached copy of those exact bytes and verifies it there.
+    let d1_items = crate::host::storage::list_storage(&state.config, app, None)
+        .await
+        .map_err(Failure::Internal)?;
+    let mut d1: Vec<D1View> = d1_items
+        .into_iter()
+        .filter(|item| item.kind == "d1")
+        .map(|item| D1View {
+            database: item.name,
+            verification: "required_at_import".into(),
+        })
+        .collect();
+    d1.sort_by(|a, b| a.database.cmp(&b.database));
 
     // Git: one bundle of every ref in the project's mirror.
     let git = export_git(state, app, &dest_store, &dest_keys, destination, spool_dir).await?;
@@ -1176,6 +1326,7 @@ async fn run_inner(
     let manifest = Manifest {
         format: MANIFEST_FORMAT,
         operation_key: operation_key.to_string(),
+        fence_id: fence_id.to_string(),
         created_at: crate::models::now_iso(),
         source: SourceView {
             endpoint: state.config.s3_endpoint.clone(),
@@ -1198,6 +1349,7 @@ async fn run_inner(
             "fleets/{slug}/wake/** (wake data is re-seeded from cells/)",
             "fleets/{slug}/cells/{cell}/own.json (source owner record; a blank record is written instead)",
             "fleets/{slug}/nodes/** (node leases are not tenant data)",
+            "cello d1 export dumps (D1 bytes ride in cells/d1:*; a detached restored copy is verified at import, never by waking the fenced source)",
             "sealed secret values (names are listed; the destination must re-set them)",
         ],
     };
@@ -1220,6 +1372,7 @@ async fn run_inner(
     Ok(ExportReceipt {
         operation_key: operation_key.to_string(),
         project_id: app.id.clone(),
+        fence_id: fence_id.to_string(),
         destination: destination.clone(),
         manifest_key,
         manifest_sha256: manifest_fetched.sha256,
@@ -1231,135 +1384,6 @@ async fn run_inner(
         git,
         secrets,
     })
-}
-
-async fn export_d1(
-    state: &AppState,
-    app: &App,
-    dest_store: &transfer::Store,
-    dest_keys: &transfer::Keys,
-    destination: &DestinationView,
-    spool_dir: &std::path::Path,
-) -> Result<Vec<D1View>, Failure> {
-    let items = crate::host::storage::list_storage(&state.config, app, None)
-        .await
-        .map_err(Failure::Internal)?;
-    let mut databases: BTreeSet<String> = BTreeSet::new();
-    for item in items {
-        if item.kind == "d1" {
-            databases.insert(item.name);
-        }
-    }
-    let mut out = Vec::new();
-    for (index, database) in databases.into_iter().enumerate() {
-        let dump = transfer::spool_path(spool_dir, &format!("d1-{index}.sql"));
-        {
-            let _guard = state.wal.sync().lock(&app.slug).await;
-            crate::host::storage::d1_export_dump(
-                &state.config,
-                &state.pool,
-                TargetStore { app, env: None },
-                &database,
-                &dump,
-            )
-            .await
-            .map_err(Failure::Internal)?;
-        }
-        if let Err(error) = verify_sqlite_dump(&dump, spool_dir, index).await {
-            let _ = tokio::fs::remove_file(&dump).await;
-            return Err(Failure::Integrity {
-                database,
-                detail: error,
-            });
-        }
-        let size = transfer::file_size(&dump).await?;
-        let sha256 = transfer::sha256_file(&dump).await?;
-        let safe = database
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>();
-        let relative = format!("d1/{index}-{safe}.sql");
-        let key = destination_key(&destination.prefix, &relative);
-        let mut extra = vec![
-            ("x-amz-meta-noite-kind", "d1-export"),
-            ("x-amz-meta-noite-integrity-check", "ok"),
-            ("x-amz-meta-noite-sha256", sha256.as_str()),
-        ];
-        let database_meta = ascii_meta(&database);
-        if let Some(name) = database_meta.as_deref() {
-            extra.push(("x-amz-meta-noite-database", name));
-        }
-        let headers = generated_headers("application/sql", &extra);
-        transfer::put_file(dest_store, dest_keys, &key, &dump, size, &headers).await?;
-        let expected = transfer::Fetched {
-            size,
-            sha256: sha256.clone(),
-            headers,
-        };
-        transfer::verify(dest_store, dest_keys, &key, &expected).await?;
-        let _ = tokio::fs::remove_file(&dump).await;
-        out.push(D1View {
-            database,
-            key,
-            size,
-            sha256,
-            integrity_check: "ok".into(),
-        });
-    }
-    Ok(out)
-}
-
-/// Replay a `cello d1 export` SQL dump into a scratch SQLite database and
-/// require `PRAGMA integrity_check` to answer exactly `ok`. There is no
-/// single D1 file to PRAGMA, so the logical dump is the only verifiable
-/// artifact.
-async fn verify_sqlite_dump(
-    dump: &std::path::Path,
-    spool_dir: &std::path::Path,
-    index: usize,
-) -> Result<(), String> {
-    let sql = tokio::fs::read_to_string(dump)
-        .await
-        .map_err(|error| format!("dump is unreadable: {error}"))?;
-    let db_path = spool_dir.join(format!("integrity-{index}.sqlite"));
-    let _ = tokio::fs::remove_file(&db_path).await;
-    let options = SqliteConnectOptions::new()
-        .filename(&db_path)
-        .create_if_missing(true);
-    let mut connection = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .map_err(|error| format!("scratch database could not open: {error}"))?;
-    let replay = async {
-        if !sql.trim().is_empty() {
-            // The dump is Cello's own `d1 export` output, not caller input:
-            // replaying it into a scratch database is the integrity check.
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-                .execute(&mut connection)
-                .await
-                .map_err(|error| format!("dump did not replay: {error}"))?;
-        }
-        let rows: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
-            .fetch_all(&mut connection)
-            .await
-            .map_err(|error| format!("integrity_check did not run: {error}"))?;
-        Ok::<(), String>(()).and_then(|_| {
-            if rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok") {
-                Ok(())
-            } else {
-                Err(format!("{rows:?}"))
-            }
-        })
-    }
-    .await;
-    let _ = connection.close().await;
-    let _ = tokio::fs::remove_file(&db_path).await;
-    replay
 }
 
 async fn export_git(
@@ -1506,35 +1530,6 @@ async fn git_head(bare: &std::path::Path) -> Result<Option<String>, Failure> {
 mod tests {
     use super::*;
 
-    fn spool() -> crate::testutil::TempDir {
-        crate::testutil::TempDir::new("noite-transfer-integrity")
-    }
-
-    #[tokio::test]
-    async fn valid_dump_replays_and_passes_integrity_check() {
-        let dir = spool();
-        let dump = dir.path().join("dump.sql");
-        tokio::fs::write(
-            &dump,
-            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);\n\
-             INSERT INTO items (name) VALUES ('a'), ('b');\n",
-        )
-        .await
-        .unwrap();
-        verify_sqlite_dump(&dump, dir.path(), 0).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn malformed_dump_fails_integrity_check() {
-        let dir = spool();
-        let dump = dir.path().join("dump.sql");
-        tokio::fs::write(&dump, "CREATE TABLE broken (id INTEGER;\n")
-            .await
-            .unwrap();
-        let error = verify_sqlite_dump(&dump, dir.path(), 0).await.unwrap_err();
-        assert!(error.contains("did not replay"), "{error}");
-    }
-
     #[test]
     fn destination_prefix_normalizes_and_refuses_escapes() {
         assert_eq!(normalize_prefix(Some("/a//b/")).unwrap(), "a/b");
@@ -1555,6 +1550,7 @@ mod tests {
         ExportReceipt {
             operation_key: "k".into(),
             project_id: "p".into(),
+            fence_id: "f".into(),
             destination: DestinationView {
                 endpoint: "http://127.0.0.1:1".into(),
                 bucket: "b".into(),

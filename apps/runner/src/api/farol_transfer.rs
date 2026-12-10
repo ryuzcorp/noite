@@ -1,9 +1,9 @@
 //! `POST /v2/projects/{id}/transfer/export` (stack spec §7): the operator
 //! move's data export. Instance-level (`instance:state`/`instance:admin`)
-//! and project-confined; the service owns validation, idempotency, audit and
-//! every byte-level verification. Destination credentials are read from the
-//! runner environment (`NOITE_TRANSFER_DEST_*`) and never appear in this
-//! module's schema.
+//! and project-confined; the service owns validation of the exact certified
+//! `fenceId`, idempotency, audit and every byte-level verification.
+//! Destination credentials are read from the runner environment
+//! (`NOITE_TRANSFER_DEST_*`) and never appear in this module's schema.
 
 use axum::{
     extract::{Path, State},
@@ -52,12 +52,12 @@ pub(super) struct TransferApi;
     params(("project_id" = String, Path, description = "Project id")),
     request_body = ExportBody,
     responses(
-        (status = 200, description = "Export finished (or an idempotent replay returned the stored receipt)", body = ExportReceipt),
+        (status = 200, description = "Export finished under the certified fence (or an idempotent replay returned the stored receipt while that fence is still quiesced)", body = ExportReceipt),
         (status = 400, description = "Malformed destination/operation key, or no transfer destination configured"),
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not instance:state/admin or not scoped to this project"),
         (status = 404, description = "No such project"),
-        (status = 409, description = "Idempotency conflict, source not held, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_source_not_held, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_integrity_failed, transfer_claim_lost)"),
+        (status = 409, description = "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"),
         (status = 500, description = "Object store, git, D1 or local spool failure")
     ),
     security(("grant" = []))
@@ -140,15 +140,34 @@ mod tests {
         (status, value)
     }
 
-    fn export_body(destination: &str, key: &str) -> Value {
+    fn export_body(destination: &str, key: &str, fence_id: &str) -> Value {
         json!({
             "operationKey": key,
+            "fenceId": fence_id,
             "destination": {
                 "endpoint": destination,
                 "bucket": "destination",
                 "prefix": "exports/shop"
             }
         })
+    }
+
+    /// A certified (`quiesced`) fence for the app: what quiesce returns only
+    /// after a trusted drain. `held` alone is not this.
+    async fn certified_fence(h: &Harness, app: &crate::models::App, fence_id: &str) -> String {
+        let begun = crate::db::fence::begin(&h.state.pool, &app.id, fence_id, fence_id, "svc")
+            .await
+            .expect("begin fence");
+        let row = match begun {
+            crate::db::fence::BeginFence::Started(row)
+            | crate::db::fence::BeginFence::Existing(row) => row,
+        };
+        assert_eq!(row.fence_id, fence_id);
+        crate::db::fence::mark_quiesced(&h.state.pool, &app.id, fence_id, "test certified")
+            .await
+            .unwrap()
+            .expect("certified transition");
+        fence_id.to_string()
     }
 
     async fn configured_harness() -> (
@@ -177,7 +196,7 @@ mod tests {
         let app = h.seed_app("shop").await;
         // The configured endpoint is a real stub; this test only proves the
         // 401/403 gates run before any copy.
-        let body = export_body(&endpoint, "op-1");
+        let body = export_body(&endpoint, "op-1", "fence-1");
 
         let (status, _) = call(&h, None, &app.id, body.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -200,10 +219,8 @@ mod tests {
         // live stub.
         assert!(dest_objects.lock().unwrap().is_empty());
         // The same body is accepted once the caller holds instance:state and
-        // the source is held.
-        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
-            .await
-            .unwrap();
+        // the project has a certified fence.
+        certified_fence(&h, &app, "fence-1").await;
         let instance = grant(&h, &["instance:state"], "instance", None).await;
         let (status, receipt) = call(&h, Some(&instance), &app.id, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -213,7 +230,14 @@ mod tests {
     async fn export_preserves_metadata_blanks_owner_and_records_hashes() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
-        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+        certified_fence(&h, &app, "fence-meta").await;
+        sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
+            .bind(
+                json!({"d1_databases": [{"binding": "DB", "database_name": "shop-db"}]})
+                    .to_string(),
+            )
+            .bind(&app.id)
+            .execute(&h.state.pool)
             .await
             .unwrap();
         crate::db::set_env(&h.state.pool, &app.id, "PUBLIC_URL", "https://shop.test")
@@ -287,11 +311,16 @@ mod tests {
             &h,
             Some(&token),
             &app.id,
-            export_body(&endpoint, "op-metadata"),
+            export_body(&endpoint, "op-metadata", "fence-meta"),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{receipt}");
         assert_eq!(receipt["projectId"], app.id);
+        assert_eq!(receipt["fenceId"], "fence-meta");
+        assert_eq!(
+            receipt["d1"],
+            json!([{"database": "shop-db", "verification": "required_at_import"}])
+        );
         assert_eq!(receipt["secrets"]["exported"], false);
         assert_eq!(receipt["secrets"]["resetRequired"], true);
         assert_eq!(receipt["secrets"]["names"], json!(["API_KEY"]));
@@ -311,6 +340,9 @@ mod tests {
         );
         assert!(keys.iter().all(|key| !key.contains("wake")), "{keys:?}");
         assert!(keys.iter().all(|key| !key.contains("nodes/")), "{keys:?}");
+        // D1 is exported as portable cell bytes only: no dump is produced
+        // from the fenced source.
+        assert!(keys.iter().all(|key| !key.ends_with(".sql")), "{keys:?}");
 
         // Content type and x-amz-meta-* survived the cross-endpoint copy.
         let (content_type, metadata) = s3_object_meta(
@@ -378,6 +410,11 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(map.get("exports/shop/manifest.json").unwrap()).unwrap();
         assert_eq!(manifest["wake"]["exported"], false);
+        assert_eq!(manifest["fenceId"], "fence-meta");
+        assert_eq!(
+            manifest["d1"],
+            json!([{"database": "shop-db", "verification": "required_at_import"}])
+        );
         assert_eq!(manifest["destination"]["prefix"], "exports/shop");
         let cells = manifest["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 2);
@@ -404,9 +441,7 @@ mod tests {
     async fn export_is_idempotent_by_operation_key() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
-        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
-            .await
-            .unwrap();
+        certified_fence(&h, &app, "fence-repeat").await;
         seed_s3_object(
             &h.s3_objects,
             "fleets/shop/cells/do:Room/own.json",
@@ -422,7 +457,7 @@ mod tests {
             &[],
         );
         let token = grant(&h, &["instance:state"], "instance", None).await;
-        let body = export_body(&endpoint, "op-repeat");
+        let body = export_body(&endpoint, "op-repeat", "fence-repeat");
         let (first_status, first) = call(&h, Some(&token), &app.id, body.clone()).await;
         assert_eq!(first_status, StatusCode::OK, "{first}");
         let before = dest_objects.lock().unwrap().len();
@@ -437,22 +472,34 @@ mod tests {
         let (mismatch, error) = call(&h, Some(&token), &app.id, different).await;
         assert_eq!(mismatch, StatusCode::CONFLICT);
         assert_eq!(error["code"], "idempotency_key_mismatch");
+
+        // The fence id is part of the body binding: another fence id for the
+        // same key is refused before any copy.
+        let mut foreign = body.clone();
+        foreign["fenceId"] = json!("fence-elsewhere");
+        let (wrong_fence, error) = call(&h, Some(&token), &app.id, foreign).await;
+        assert_eq!(wrong_fence, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_fence_mismatch");
     }
 
     #[tokio::test]
-    async fn active_source_is_refused_without_writes() {
+    async fn held_without_a_fence_is_refused_without_writes() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
+        // The edge page the old export gate looked at: not a fence.
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
         let token = grant(&h, &["instance:state"], "instance", None).await;
         let (status, error) = call(
             &h,
             Some(&token),
             &app.id,
-            export_body(&endpoint, "op-active"),
+            export_body(&endpoint, "op-active", "fence-absent"),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
-        assert_eq!(error["code"], "transfer_source_not_held");
+        assert_eq!(error["code"], "transfer_fence_missing");
         assert!(dest_objects.lock().unwrap().is_empty());
     }
 
@@ -477,6 +524,7 @@ mod tests {
         let token = grant(&h, &["instance:state"], "instance", None).await;
         let body = json!({
             "operationKey": "op-source",
+            "fenceId": "fence-source",
             "destination": {
                 "endpoint": endpoint,
                 "bucket": bucket,
@@ -491,9 +539,7 @@ mod tests {
     async fn non_empty_destination_prefix_is_refused() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
-        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
-            .await
-            .unwrap();
+        certified_fence(&h, &app, "fence-nonempty").await;
         seed_s3_object(
             &dest_objects,
             "exports/shop/already-here.txt",
@@ -506,7 +552,7 @@ mod tests {
             &h,
             Some(&token),
             &app.id,
-            export_body(&endpoint, "op-nonempty"),
+            export_body(&endpoint, "op-nonempty", "fence-nonempty"),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
@@ -522,9 +568,7 @@ mod tests {
     async fn stale_running_claim_is_reclaimed_and_replays() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
-        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
-            .await
-            .unwrap();
+        certified_fence(&h, &app, "fence-stale").await;
         seed_s3_object(
             &h.s3_objects,
             "fleets/shop/cells/do:Room/own.json",
@@ -540,7 +584,7 @@ mod tests {
             &[],
         );
         let token = grant(&h, &["instance:state"], "instance", None).await;
-        let body = export_body(&endpoint, "op-stale");
+        let body = export_body(&endpoint, "op-stale", "fence-stale");
         let (status, first) = call(&h, Some(&token), &app.id, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{first}");
         dest_objects.lock().unwrap().clear();
@@ -559,5 +603,247 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{replayed}");
         assert_eq!(replayed, retried);
         let _ = first;
+    }
+
+    #[tokio::test]
+    async fn quiescing_resumed_foreign_and_refreshed_fences_are_refused() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+
+        // A fence that has not certified a stop is not an export authority.
+        let begun = crate::db::fence::begin(&h.state.pool, &app.id, "fence-live", "idem", "svc")
+            .await
+            .unwrap();
+        assert!(matches!(begun, crate::db::fence::BeginFence::Started(_)));
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-live", "fence-live"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_fence_not_quiesced");
+        assert!(dest_objects.lock().unwrap().is_empty());
+
+        // A resumed fence is released, so it authorizes nothing.
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::db::fence::begin_resume(&h.state.pool, &app.id, "fence-live")
+                .await
+                .unwrap()
+        );
+        assert!(crate::db::fence::finish_resume(
+            &h.state.pool,
+            &app.id,
+            "fence-live",
+            &row.prior_state,
+            &row.prior_desired,
+        )
+        .await
+        .unwrap());
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-live", "fence-live"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_fence_not_quiesced");
+        assert!(dest_objects.lock().unwrap().is_empty());
+
+        // Another project's certified fence is not this project's authority.
+        let other = h.seed_app("other").await;
+        certified_fence(&h, &other, "fence-other").await;
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-live", "fence-other"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_fence_mismatch");
+
+        // A refreshed fence replaces the row; the old id is stale.
+        certified_fence(&h, &app, "fence-refreshed").await;
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-live", "fence-live"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_fence_mismatch");
+        assert!(dest_objects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_after_resume_is_refused_and_writes_nothing() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-replay").await;
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let body = export_body(&endpoint, "op-replay", "fence-replay");
+        let (status, first) = call(&h, Some(&token), &app.id, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["fenceId"], "fence-replay");
+
+        let row = crate::db::fence::get(&h.state.pool, &app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::db::fence::begin_resume(&h.state.pool, &app.id, "fence-replay")
+                .await
+                .unwrap()
+        );
+        assert!(crate::db::fence::finish_resume(
+            &h.state.pool,
+            &app.id,
+            "fence-replay",
+            &row.prior_state,
+            &row.prior_desired,
+        )
+        .await
+        .unwrap());
+        let before = dest_objects.lock().unwrap().len();
+
+        // The stored receipt is authority only under its still-quiesced
+        // fence; a released fence cannot re-answer 200.
+        let (status, error) = call(&h, Some(&token), &app.id, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_fence_not_quiesced");
+        assert_eq!(dest_objects.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn competing_resume_waits_for_the_export() {
+        let (h, _dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-race").await;
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let gate = crate::service::transfer::test_gate::arm(&app.id).await;
+
+        let router = h.router.clone();
+        let app_id = app.id.clone();
+        let body = export_body(&endpoint, "op-race", "fence-race").to_string();
+        let export_token = token.clone();
+        let export = tokio::spawn(async move {
+            let request = Request::post(format!("/v2/projects/{app_id}/transfer/export"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {export_token}"))
+                .body(Body::from(body))
+                .unwrap();
+            router.oneshot(request).await.unwrap()
+        });
+        gate.entered.notified().await;
+
+        let resume_request = Request::post(format!("/v2/projects/{}/resume", app.id))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(json!({"fenceId": "fence-race"}).to_string()))
+            .unwrap();
+        let mut resume = Box::pin(h.router.clone().oneshot(resume_request));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut resume)
+                .await
+                .is_err(),
+            "resume must wait for the export's fence"
+        );
+        gate.release.notify_one();
+        let exported = export.await.unwrap();
+        assert_eq!(exported.status(), StatusCode::OK);
+        let resumed = resume.await.unwrap();
+        assert_eq!(resumed.status(), StatusCode::OK);
+        crate::service::transfer::test_gate::clear(&app.id).await;
+    }
+
+    #[tokio::test]
+    async fn d1_export_uses_portable_cell_bytes_with_no_running_source() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-d1").await;
+        sqlx::query("UPDATE app SET deployed_config = ? WHERE id = ?")
+            .bind(
+                json!({"d1_databases": [{"binding": "DB", "database_name": "orders"}]}).to_string(),
+            )
+            .bind(&app.id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/d1:7f/own.json",
+            r#"{"node":"fenced-node","epoch":4}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/d1:7f/ltx/e4/00000001-00000001.ltx",
+            "d1-cell-bytes",
+            Some("application/octet-stream"),
+            &[("x-amz-meta-cello-owner", "fenced-node")],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, receipt) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-d1", "fence-d1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(
+            receipt["d1"],
+            json!([{"database": "orders", "verification": "required_at_import"}])
+        );
+        let map = dest_objects.lock().unwrap().clone();
+        let keys: Vec<&String> = map.keys().filter(|key| !key.starts_with('\u{0}')).collect();
+        assert!(keys.contains(
+            &&"exports/shop/fleets/shop/cells/d1:7f/ltx/e4/00000001-00000001.ltx".to_string()
+        ));
+        assert!(keys.iter().all(|key| !key.ends_with(".sql")), "{keys:?}");
+        let owner: Value = serde_json::from_str(
+            map.get("exports/shop/fleets/shop/cells/d1:7f/own.json")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(owner, json!({"node": "", "epoch": 4}));
     }
 }

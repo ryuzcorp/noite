@@ -984,29 +984,17 @@
       "D1View": {
         "properties": {
           "database": {
+            "description": "Deployed D1 database identity (`database_name`).",
             "type": "string"
           },
-          "integrityCheck": {
+          "verification": {
+            "description": "Always `required_at_import`: no dump is produced from the fenced\nsource. The database's bytes are the exported `cells/d1:*` cell\nobjects; an importer restores a detached copy, then runs\n`cello d1 export` and `PRAGMA integrity_check` there.",
             "type": "string"
-          },
-          "key": {
-            "type": "string"
-          },
-          "sha256": {
-            "type": "string"
-          },
-          "size": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
           }
         },
         "required": [
           "database",
-          "key",
-          "size",
-          "sha256",
-          "integrityCheck"
+          "verification"
         ],
         "type": "object"
       },
@@ -1429,6 +1417,10 @@
           "destination": {
             "$ref": "#/components/schemas/ExportDestination"
           },
+          "fenceId": {
+            "description": "The certified (`quiesced`) migration fence this copy is made under.\nIt is bound into the idempotency hash, the receipt and the manifest.",
+            "type": "string"
+          },
           "operationKey": {
             "description": "Stable operation identity (1..=128 bytes). A replay with the same key\nand body returns the stored receipt; a different body is a 409.",
             "type": "string"
@@ -1436,6 +1428,7 @@
         },
         "required": [
           "operationKey",
+          "fenceId",
           "destination"
         ],
         "type": "object"
@@ -1487,6 +1480,10 @@
           "destination": {
             "$ref": "#/components/schemas/DestinationView"
           },
+          "fenceId": {
+            "description": "The exact certified fence the copy was made under.",
+            "type": "string"
+          },
           "git": {
             "$ref": "#/components/schemas/GitView"
           },
@@ -1520,6 +1517,7 @@
         "required": [
           "operationKey",
           "projectId",
+          "fenceId",
           "destination",
           "manifestKey",
           "manifestSha256",
@@ -10678,7 +10676,7 @@
                 }
               }
             },
-            "description": "Export finished (or an idempotent replay returned the stored receipt)"
+            "description": "Export finished under the certified fence (or an idempotent replay returned the stored receipt while that fence is still quiesced)"
           },
           "400": {
             "description": "Malformed destination/operation key, or no transfer destination configured"
@@ -10693,7 +10691,7 @@
             "description": "No such project"
           },
           "409": {
-            "description": "Idempotency conflict, source not held, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_source_not_held, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_integrity_failed, transfer_claim_lost)"
+            "description": "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"
           },
           "500": {
             "description": "Object store, git, D1 or local spool failure"

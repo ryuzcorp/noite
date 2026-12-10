@@ -652,6 +652,10 @@ async fn resume_inner(
     app: &crate::models::App,
     fence_id: &str,
 ) -> Result<ResumeReceipt, ApiError> {
+    // Wait for an in-progress export to finish (and for a concurrent quiesce
+    // to settle) before restoring the project: a resume during the copy would
+    // make the exported fence no longer quiesced.
+    let _lifecycle = super::project_lock::acquire(&app.id).await;
     let Some(row) = fence_db::get(&state.pool, &app.id)
         .await
         .map_err(|_| ApiError::internal("project fence read failed"))?
