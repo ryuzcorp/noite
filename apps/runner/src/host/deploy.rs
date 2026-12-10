@@ -6422,7 +6422,7 @@ async fn release_cmd(src_dir: &Path) -> Option<String> {
 
 /// `root` resolved, proven to lie inside `src` (canonical), with no Wrangler
 /// config in it that is a symlink.
-fn contained_deploy_root(src: &Path, root: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn contained_deploy_root(src: &Path, root: &Path) -> anyhow::Result<PathBuf> {
     let resolved = root.canonicalize()?;
     if !resolved.starts_with(src) {
         anyhow::bail!(

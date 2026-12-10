@@ -87,6 +87,9 @@ CREATE INDEX IF NOT EXISTS idx_project_build_queue ON project_build(status, crea
 
 CREATE INDEX IF NOT EXISTS idx_project_build_project ON project_build(project_id, created_at);
 
+-- The usage feed's merged `build_ms` scan: terminal rows by close time.
+CREATE INDEX IF NOT EXISTS idx_project_build_usage ON project_build(status, updated_at, id);
+
 -- Build idempotency receipts (`POST .../builds` with `idempotencyKey`): one
 -- row per `(project_id, key)` naming the build the first request accepted,
 -- plus the request body hash so a reused key with a different body is a 409

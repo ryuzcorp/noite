@@ -1591,6 +1591,13 @@ async fn rename_slugged(
         ),
     )
     .await?;
+    crate::host::builds::on_slug_moved(
+        pool,
+        &app.id,
+        &format!("{}/{}/", crate::host::builds::INPUT_PREFIX, app.slug),
+        &format!("{}/{}/", crate::host::builds::INPUT_PREFIX, new_slug),
+    )
+    .await?;
 
     // Carry the in-memory log rings to the new keys (`fleets/<slug>` and each
     // `slug.label` environment ring).
@@ -1684,6 +1691,13 @@ async fn rename_slugged(
             crate::host::builds::INPUT_PREFIX,
             new_slug
         ),
+    )
+    .await?;
+    crate::host::builds::on_slug_moved(
+        pool,
+        &app.id,
+        &format!("{}/{}/", crate::host::builds::INPUT_PREFIX, app.slug),
+        &format!("{}/{}/", crate::host::builds::INPUT_PREFIX, new_slug),
     )
     .await?;
 

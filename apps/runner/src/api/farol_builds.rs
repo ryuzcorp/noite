@@ -60,9 +60,10 @@ pub struct StartBuildBody {
     /// deploy, not a check.
     #[serde(rename = "ref")]
     pub source_ref: String,
-    /// Stable retry key (required, at most 128 bytes). Repeating it with the
-    /// same body replays the first build; a different body is a 409.
-    pub idempotency_key: Option<String>,
+    /// Stable retry key (required, non-empty, at most 128 bytes). Repeating
+    /// it with the same body replays the first build; a different body is a
+    /// 409. The field is required; an empty value is a 400 on the same route.
+    pub idempotency_key: String,
 }
 
 /// One build receipt/status.
@@ -191,7 +192,8 @@ async fn project_lookup(pool: &sqlx::SqlitePool, id: &str) -> Result<App, ApiErr
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
-    ApiError::internal(e.to_string())
+    tracing::warn!(error = %e, "build check datastore failure");
+    ApiError::internal_fixed("build check store unavailable")
 }
 
 /// Audit one admission outcome (append failure never fails the request).
@@ -217,10 +219,11 @@ async fn audit_start(
     }
 }
 
-fn idem_key(raw: Option<&str>) -> Result<String, ApiError> {
-    let Some(key) = raw.map(str::trim).filter(|k| !k.is_empty()) else {
+fn idem_key(raw: &str) -> Result<String, ApiError> {
+    let key = raw.trim();
+    if key.is_empty() {
         return Err(ApiError::bad("idempotencyKey is required"));
-    };
+    }
     if key.len() > MAX_IDEMPOTENCY_KEY_LEN {
         return Err(ApiError::bad("idempotencyKey is at most 128 bytes"));
     }
@@ -289,7 +292,12 @@ pub async fn start_build(
     body: StartBuildBody,
 ) -> Result<(Build, bool), ApiError> {
     let project = project.trim();
-    require_project_deploy(access, project)?;
+    if let Err(e) = require_project_deploy(access, project) {
+        // Scope denials are admissions too: audit them (no project id, the
+        // path value is unvalidated before the scope check).
+        audit_start(&state.pool, access, None, None, "denied").await;
+        return Err(e);
+    }
     let app = project_lookup(&state.pool, project).await?;
     let source_ref = body.source_ref.trim().to_string();
     if !forge::is_draft_ref(&source_ref) {
@@ -298,7 +306,7 @@ pub async fn start_build(
             "ref must be a named draft ref (refs/drafts/<id>); branches and shas are deploy inputs",
         ));
     }
-    let key = idem_key(body.idempotency_key.as_deref())?;
+    let key = idem_key(&body.idempotency_key)?;
     let limit = BUILD_ADMISSION_LIMITER.decision(
         &format!("build-admission:{}", access.principal_id),
         Instant::now(),
@@ -315,20 +323,29 @@ pub async fn start_build(
             audit_start(&state.pool, access, Some(&app.id), None, "denied").await;
             return Err(idempotency_mismatch());
         }
+        if expired(&row) {
+            audit_start(&state.pool, access, Some(&app.id), Some(&row.sha), "denied").await;
+            return Err(ApiError::gone_code(
+                "build_receipt_expired",
+                "the accepted build receipt is past its 24 hour read horizon; use a new idempotencyKey",
+            ));
+        }
         audit_start(&state.pool, access, Some(&app.id), Some(&row.sha), "ok").await;
         return Ok((Build::from_row(row), false));
     }
     // Resolve the draft tip once. Everything after this point is pinned to
     // `sha`; the ref is never re-read by the worker.
-    let bare = forge::read_mirror(state, &app.slug)
-        .await
-        .map_err(|e| ApiError::internal(format!("project mirror unavailable: {e:#}")))?;
+    let bare = forge::read_mirror(state, &app.slug).await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "build admission: project mirror unavailable");
+        ApiError::internal_fixed("project mirror unavailable")
+    })?;
     let sha = forge::resolve_ref(&bare, &source_ref).await.map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("not found") {
             ApiError::not_found("unknown draft ref (commit to refs/drafts/<id> first)")
         } else {
-            ApiError::bad(msg)
+            tracing::warn!(error = %msg, "build admission: draft ref did not resolve");
+            ApiError::bad("draft ref is invalid")
         }
     })?;
     // A pre-check keeps an obviously capped project from pinning bytes; the
@@ -357,7 +374,7 @@ pub async fn start_build(
     {
         return Err(ApiError::not_found("project not found"));
     }
-    if let Err(e) = builds::pin_input(state, &app, &source_ref, &sha, &input_key).await {
+    if let Err(e) = builds::pin_input(state, &app, &build_id, &source_ref, &sha, &input_key).await {
         tracing::warn!(
             slug = %app.slug,
             sha = %sha,
@@ -389,14 +406,25 @@ pub async fn start_build(
         }
         Ok(None) => {
             // A concurrent request with the same key won after our pin: drop
-            // the orphan object and replay the winner.
+            // the orphan object (no committed row names it) and replay the
+            // winner, including its horizon.
             let _ = crate::host::s3::s3_delete_key(&state.config, &input_key).await;
             let (row, _) = receipt_build(&state.pool, &app.id, &key)
                 .await?
-                .ok_or_else(|| ApiError::internal("idempotency receipt vanished mid-admission"))?;
+                .ok_or_else(|| ApiError::internal_fixed("idempotency receipt vanished"))?;
+            if expired(&row) {
+                audit_start(&state.pool, access, Some(&app.id), Some(&row.sha), "denied").await;
+                return Err(ApiError::gone_code(
+                    "build_receipt_expired",
+                    "the accepted build receipt is past its 24 hour read horizon; use a new idempotencyKey",
+                ));
+            }
             audit_start(&state.pool, access, Some(&app.id), Some(&row.sha), "ok").await;
             Ok((Build::from_row(row), false))
         }
+        // `admit` only fails before it commits (pin/cap/conflict): the pin is
+        // unreferenced and may be dropped. A committed admission never
+        // reaches this arm, so a live receipt's pin is never deleted.
         Err(e) => {
             let _ = crate::host::s3::s3_delete_key(&state.config, &input_key).await;
             Err(e)
@@ -493,11 +521,23 @@ async fn admit(
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    let row = builds::get(&state.pool, &app.id, build_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::internal("queued build vanished"))?;
-    Ok(Some(row))
+    // Constructed from the values just committed: a post-commit read failure
+    // must never make the caller drop a pin a live row names.
+    Ok(Some(builds::BuildRow {
+        id: build_id.to_string(),
+        project_id: app.id.clone(),
+        source_ref: source_ref.to_string(),
+        sha: sha.to_string(),
+        input_key: input_key.to_string(),
+        status: "queued".to_string(),
+        error: None,
+        log: "▸ queued\n".to_string(),
+        log_truncated: 0,
+        created_at: now.clone(),
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+    }))
 }
 
 fn expired(row: &builds::BuildRow) -> bool {
@@ -576,7 +616,9 @@ pub async fn get_build_log(
     request_body = StartBuildBody,
     responses(
         (status = 202, description = "Build accepted (source pinned) and queued", body = Build),
-        (status = 200, description = "Replay: the idempotency key already accepted this build", body = Build)
+        (status = 200, description = "Replay: the idempotency key already accepted this build", body = Build),
+        (status = 409, description = "The idempotency key was used for a different request (typed code idempotency_key_mismatch)"),
+        (status = 410, description = "The replayed receipt is past its 24 hour read horizon (typed code build_receipt_expired)")
     ),
     security(("grant" = []))
 )]
@@ -602,7 +644,10 @@ async fn start_build_handler(
         ("project_id" = String, Path, description = "Project id"),
         ("build_id" = String, Path, description = "Build id")
     ),
-    responses((status = 200, description = "The build receipt", body = Build)),
+    responses(
+        (status = 200, description = "The build receipt", body = Build),
+        (status = 410, description = "Receipt past its 24 hour read horizon (typed code build_receipt_expired)")
+    ),
     security(("grant" = []))
 )]
 async fn build_status_handler(
@@ -620,9 +665,13 @@ async fn build_status_handler(
     path = "/v2/projects/{project_id}/builds/{build_id}/log",
     params(
         ("project_id" = String, Path, description = "Project id"),
-        ("build_id" = String, Path, description = "Build id")
+        ("build_id" = String, Path, description = "Build id"),
+        BuildLogQuery
     ),
-    responses((status = 200, description = "The bounded build log", body = BuildLog)),
+    responses(
+        (status = 200, description = "The bounded build log", body = BuildLog),
+        (status = 410, description = "Receipt past its 24 hour read horizon (typed code build_receipt_expired)")
+    ),
     security(("grant" = []))
 )]
 async fn build_log_handler(
@@ -813,6 +862,14 @@ mod tests {
         // Scope first: project:read cannot admit a build.
         let (status, _) = req(&h, "POST", &base, &reader, Some(start_body("d1", "k1"))).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // Scope-denied admissions are audited like other denials.
+        let denied: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'build.start' AND outcome = 'denied'",
+        )
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert!(denied >= 1, "denied admission must be audited");
 
         // Only a named draft ref is accepted.
         let (status, _) = req(
@@ -834,7 +891,10 @@ mod tests {
             Some(json!({ "ref": "refs/drafts/d1" })),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "a missing key is refused: {status}"
+        );
 
         // An unknown draft is a 404, never an invented SHA.
         let (status, _) = req(&h, "POST", &base, &deploy, Some(start_body("nope", "k3"))).await;
@@ -1067,5 +1127,146 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, "failed");
         assert!(row.log.contains("timed out in the queue"));
+    }
+
+    /// The global heavy-job pool bounds checks against deploys/CI: with every
+    /// permit held a tick claims nothing; releasing one lets it drive the row.
+    #[tokio::test]
+    async fn heavy_gate_bounds_cross_app_contention() {
+        use crate::host::deploy::{shared_heavy_gate, HeavyPriority};
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-gate").await;
+        let now = now_iso();
+        let id = crate::models::new_id();
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
+             VALUES (?, ?, 'refs/drafts/d1', ?, 'build-checks/builds-gate/missing.bundle', 'queued', '', 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&app.id)
+        .bind("a".repeat(40))
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        let gate = shared_heavy_gate(&h.state.config);
+        let mut permits = Vec::new();
+        for _ in 0..h.state.config.build_concurrency.max(1) {
+            permits.push(gate.acquire(HeavyPriority::Preview).await);
+        }
+        let held = crate::host::builds::tick(
+            h.state.pool.clone(),
+            h.state.config.clone(),
+            h.state.deploying.clone(),
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), held)
+                .await
+                .is_err(),
+            "a tick without a heavy permit must not claim work"
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM project_build WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "queued");
+        drop(permits);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::host::builds::tick(
+                h.state.pool.clone(),
+                h.state.config.clone(),
+                h.state.deploying.clone(),
+            ),
+        )
+        .await
+        .expect("tick after the permit is released")
+        .expect("tick");
+        // The pinned object is absent from the stub store: the run must close
+        // `stale` (unknown), never `failed`.
+        let (status, error): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error FROM project_build WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "stale", "{error:?}");
+    }
+
+    /// Rename closes queued checks and rewrites every remaining key, so a
+    /// running fetch retries the moved object and no key points at the old
+    /// prefix.
+    #[tokio::test]
+    async fn rename_stales_queued_and_rewrites_pins() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-rename").await;
+        let now = now_iso();
+        for (id, status) in [("q1", "queued"), ("r1", "running")] {
+            sqlx::query(
+                "INSERT INTO project_build \
+                 (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
+                 VALUES (?, ?, 'refs/drafts/d1', ?, ?, ?, '', 0, ?, ?)",
+            )
+            .bind(id)
+            .bind(&app.id)
+            .bind("b".repeat(40))
+            .bind(format!("build-checks/old-slug/{id}.bundle"))
+            .bind(status)
+            .bind(&now)
+            .bind(&now)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        }
+        builds::on_slug_moved(
+            &h.state.pool,
+            &app.id,
+            "build-checks/old-slug/",
+            "build-checks/new-slug/",
+        )
+        .await
+        .unwrap();
+        let (queued, key, error): (String, String, Option<String>) =
+            sqlx::query_as("SELECT status, input_key, error FROM project_build WHERE id = 'q1'")
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, "stale");
+        assert!(error.unwrap().contains("renamed"));
+        assert_eq!(key, "build-checks/new-slug/q1.bundle");
+        let (running, key): (String, String) =
+            sqlx::query_as("SELECT status, input_key FROM project_build WHERE id = 'r1'")
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(running, "running", "a running build must not be disturbed");
+        assert_eq!(key, "build-checks/new-slug/r1.bundle");
+    }
+
+    /// A replay past the receipt horizon is a typed 410, not a forever-200
+    /// burned key.
+    #[tokio::test]
+    async fn replay_after_expiry_is_typed_gone() {
+        let h = Harness::new().await;
+        let (app, _) = seed_draft(&h, "builds-expire", "d1").await;
+        let token = grant_token(&h, r#"["project:deploy"]"#, &app.id).await;
+        let base = format!("/v2/projects/{}/builds", app.id);
+        let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "exp-1"))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+        let old = (chrono::Utc::now() - chrono::Duration::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE project_build SET status = 'success', finished_at = ? WHERE id = ?")
+            .bind(&old)
+            .bind(&id)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        let (status, body) = req(&h, "POST", &base, &token, Some(start_body("d1", "exp-1"))).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["code"], "build_receipt_expired");
     }
 }

@@ -227,7 +227,7 @@ pub async fn close(
 /// starve another project's build).
 async fn queued_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
-        "SELECT id FROM project_build WHERE status = 'queued' ORDER BY created_at ASC LIMIT 8",
+        "SELECT id FROM project_build WHERE status = 'queued' ORDER BY created_at ASC LIMIT 32",
     )
     .fetch_all(pool)
     .await
@@ -314,6 +314,7 @@ pub async fn sweep(pool: &SqlitePool, cfg: &Config) {
         tracing::warn!(error = %format!("{e:#}"), "build worker: queue sweep failed");
     }
     cleanup_terminal_inputs(pool, cfg).await;
+    gc_orphan_pins(pool, cfg).await;
     cleanup_worktrees(
         cfg,
         Duration::from_secs(u64::try_from(lifetime + 60).unwrap_or(u64::MAX)),
@@ -355,6 +356,96 @@ async fn cleanup_terminal_inputs(pool: &SqlitePool, cfg: &Config) {
             }
         }
     }
+}
+
+/// A crash between the pin upload and the row insert leaves an object with no
+/// receipt. Delete pins older than an hour that no row names; a newer object
+/// may belong to an admission still committing.
+async fn gc_orphan_pins(pool: &SqlitePool, cfg: &Config) {
+    let prefix = format!("{INPUT_PREFIX}/");
+    let Ok(listing) = s3::s3_list_prefix(cfg, &cfg.s3_bucket, &prefix).await else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&listing) else {
+        return;
+    };
+    let Some(contents) = value.get("Contents").and_then(|c| c.as_array()) else {
+        return;
+    };
+    let cut = chrono::Utc::now() - chrono::Duration::hours(1);
+    for object in contents.iter().take(200) {
+        let Some(key) = object.get("Key").and_then(|k| k.as_str()) else {
+            continue;
+        };
+        let Some(modified) = object
+            .get("LastModified")
+            .and_then(|v| v.as_str())
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        else {
+            continue;
+        };
+        if modified.with_timezone(&chrono::Utc) > cut {
+            continue;
+        }
+        let Some(id) = key
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".bundle"))
+        else {
+            continue;
+        };
+        let known: Option<i64> =
+            match sqlx::query_scalar("SELECT 1 FROM project_build WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+            {
+                Ok(found) => found,
+                Err(_) => continue,
+            };
+        if known.is_none() {
+            let _ = s3::s3_delete_key(cfg, key).await;
+        }
+    }
+}
+
+/// Rename support: queued builds under the old slug can never be fetched
+/// again, so they close `stale`; every remaining key (running and terminal)
+/// is rewritten to the moved prefix under the same guards the rename holds.
+pub async fn on_slug_moved(
+    pool: &SqlitePool,
+    project_id: &str,
+    old_prefix: &str,
+    new_prefix: &str,
+) -> sqlx::Result<()> {
+    let now = now_iso();
+    let stale = format!(
+        "project renamed; start the build again ({} -> {})",
+        old_prefix, new_prefix
+    );
+    sqlx::query(
+        "UPDATE project_build SET status = 'stale', error = ?, finished_at = ?, updated_at = ?, \
+         log = log || ? WHERE project_id = ? AND status = 'queued'",
+    )
+    .bind(&stale)
+    .bind(&now)
+    .bind(&now)
+    .bind(format!("ERROR: {stale}\n"))
+    .bind(project_id)
+    .execute(pool)
+    .await?;
+    let like = format!("{old_prefix}%");
+    sqlx::query(
+        "UPDATE project_build SET input_key = ? || substr(input_key, ?) \
+         WHERE project_id = ? AND input_key LIKE ?",
+    )
+    .bind(new_prefix)
+    .bind(i64::try_from(old_prefix.len() + 1).unwrap_or(i64::MAX))
+    .bind(project_id)
+    .bind(&like)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Remove marked, abandoned build worktrees (a crash leaves them behind).
@@ -399,8 +490,16 @@ pub async fn run_worker_forever(
 ) {
     recover_running(&pool).await;
     while !shutdown.load(Ordering::Relaxed) {
-        if let Err(e) = tick(&pool, &cfg, &deploying).await {
-            tracing::warn!(error = %format!("{e:#}"), "build worker tick failed");
+        // One supervised tick per iteration: a panic inside tenant-influenced
+        // parsing kills only that tick (and releases its claim/row to the
+        // sweep), never the worker or the queue behind it.
+        match tokio::spawn(tick(pool.clone(), cfg.clone(), deploying.clone())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "build worker tick failed"),
+            Err(e) if e.is_panic() => {
+                tracing::error!(error = %e, "build worker tick panicked; continuing")
+            }
+            Err(e) => tracing::warn!(error = %e, "build worker tick was cancelled"),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -408,11 +507,12 @@ pub async fn run_worker_forever(
 
 /// One tick: sweep, then drive at most one queued build (the heavy gate
 /// serializes builds anyway; claiming one keeps the loop honest).
-async fn tick(
-    pool: &SqlitePool,
-    cfg: &Config,
-    deploying: &deploy::Deploying,
+pub(crate) async fn tick(
+    pool: SqlitePool,
+    cfg: Arc<Config>,
+    deploying: deploy::Deploying,
 ) -> anyhow::Result<()> {
+    let (pool, cfg, deploying) = (&pool, &*cfg, &deploying);
     sweep(pool, cfg).await;
     for id in queued_ids(pool).await? {
         let Some(row): Option<BuildRow> =
@@ -436,6 +536,13 @@ async fn tick(
             .await?;
             continue;
         };
+        // The global heavy-job pool (SPEC-V2 §9.2) bounds *every* build in
+        // this process: take a permit before claiming the app/row, so a check
+        // can never run beside a deploy, CI run or Replay. Non-serving checks
+        // yield to production deploys (preview priority).
+        let _slot = deploy::shared_heavy_gate(cfg)
+            .acquire(deploy::HeavyPriority::Preview)
+            .await;
         // One build per app at a time: builds share the app's cache and uid
         // with deploys, so a busy app is skipped (its row stays queued) in
         // favour of another project instead of racing a deploy.
@@ -498,9 +605,37 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
         }
     };
     let lifetime = build_lifetime(cfg);
-    let build = tokio::time::timeout(lifetime, run_build(pool, cfg, &app, &row, &work.path)).await;
+    // The pin is the only source: a missing/unreadable one is an unknown
+    // outcome (`stale`), never a build failure of a valid tree.
+    let fetched = match fetch_pinned(pool, cfg, &row, &work.path).await {
+        Ok(src) => src,
+        Err(e) => {
+            let detail = crate::lifecycle::strip_ansi(&format!("{e:#}")).into_owned();
+            let summary = crate::lifecycle::tail_utf8(detail.trim_end(), 1024)
+                .lines()
+                .next()
+                .unwrap_or("pinned build input unavailable")
+                .trim()
+                .to_string();
+            let _ = close(
+                pool,
+                &row.id,
+                STALE,
+                Some(&summary),
+                &format!("ERROR: {summary}\n"),
+            )
+            .await;
+            cleanup_after_run(pool, cfg, &app, &row, &work.path).await;
+            return;
+        }
+    };
+    let build = tokio::time::timeout(
+        lifetime,
+        run_build(pool, cfg, &app, &row, &work.path, fetched),
+    )
+    .await;
     match build {
-        Ok(Ok((_staged, _src))) => {
+        Ok(Ok(())) => {
             let text = "✓ build ok: the tree produces a deployable root\n";
             let _ = close(pool, &row.id, SUCCESS, None, text).await;
         }
@@ -534,11 +669,32 @@ async fn run_one(pool: &SqlitePool, cfg: &Config, app: App, row: BuildRow) {
             .await;
         }
     }
-    let _ = tokio::fs::remove_dir_all(&work.path).await;
+    cleanup_after_run(pool, cfg, &app, &row, &work.path).await;
+}
+
+/// Worktree/cache cleanup plus the input delete the sweep would otherwise
+/// retry. Deleting an already-moved (renamed) key is a no-op for the next
+/// sweep because the row's key was rewritten with the prefix.
+async fn cleanup_after_run(
+    pool: &SqlitePool,
+    cfg: &Config,
+    app: &App,
+    row: &BuildRow,
+    work: &Path,
+) {
+    let _ = tokio::fs::remove_dir_all(work).await;
     exec::prune_build_cache(&exec::build_cache_dir(cfg, &app.slug), cfg.build_cache_mb);
-    // The pinned input has served its purpose; the sweep retries if this
-    // delete fails.
-    if let Err(e) = s3::s3_delete_key(cfg, &row.input_key).await {
+    let key: Option<String> =
+        sqlx::query_scalar("SELECT input_key FROM project_build WHERE id = ?")
+            .bind(&row.id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(key) = key.filter(|k| !k.is_empty()) else {
+        return;
+    };
+    if let Err(e) = s3::s3_delete_key(cfg, &key).await {
         tracing::warn!(build_id = %row.id, error = %format!("{e:#}"), "build worker: input delete failed; sweep retries");
     } else {
         let _ = sqlx::query("UPDATE project_build SET input_key = '' WHERE id = ?")
@@ -556,7 +712,8 @@ async fn run_build(
     app: &App,
     row: &BuildRow,
     work: &Path,
-) -> anyhow::Result<(deploy::BuildStage, PathBuf)> {
+    src: PathBuf,
+) -> anyhow::Result<()> {
     let mut log = RowLog {
         pool,
         id: row.id.clone(),
@@ -571,7 +728,6 @@ async fn run_build(
         ),
     )
     .await?;
-    let src = fetch_pinned(cfg, work, &row.input_key, &row.sha).await?;
     let staged = deploy::run_build_stage(
         pool,
         cfg,
@@ -582,27 +738,49 @@ async fn run_build(
         &mut log,
     )
     .await?;
-    // A check must prove the root is safe to deploy later, not just that the
-    // build exited 0: the same containment rule the deploy applies to the
-    // canonical root (a `dist` symlink out of the worktree would ship
-    // platform files).
-    let root = staged.deploy_root.canonicalize()?;
+    // Deploy-root parity: the exact containment rule the deploy applies
+    // after taking the tree back (canonical root inside the worktree, no
+    // symlinked config), so a tree the check calls ok is one the deploy would
+    // also accept.
     let src_root = src.canonicalize()?;
-    if !root.starts_with(&src_root) {
-        anyhow::bail!(
-            "deploy root {} resolves outside the worktree",
-            staged.deploy_root.display()
-        );
-    }
+    let root = deploy::contained_deploy_root(&src_root, &staged.deploy_root)?;
     log.log(&format!("✓ build: {}\n", root.display())).await?;
-    Ok((staged, src))
+    Ok(())
 }
 
 /// Download the per-build input bundle and check out exactly its pinned sha.
 /// There is deliberately no fallback to a live ref or mirror: the input is
 /// the pin, and a missing/undecodable one fails the build instead of
 /// building different bytes.
-async fn fetch_pinned(cfg: &Config, work: &Path, key: &str, sha: &str) -> anyhow::Result<PathBuf> {
+async fn fetch_pinned(
+    pool: &SqlitePool,
+    cfg: &Config,
+    row: &BuildRow,
+    work: &Path,
+) -> anyhow::Result<PathBuf> {
+    // Rename rewrites the row's key after moving the prefix; a worker that
+    // loaded the row before that retries with the committed key rather than
+    // failing a still-valid pin.
+    let mut key = row.input_key.clone();
+    let mut result = fetch_bundle(cfg, work, &key, &row.sha).await;
+    if result.is_err() {
+        if let Some(fresh) = get(pool, &row.project_id, &row.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.input_key)
+            .filter(|fresh| !fresh.is_empty() && *fresh != key)
+        {
+            key = fresh;
+            result = fetch_bundle(cfg, work, &key, &row.sha).await;
+        }
+    }
+    result.map_err(|e| anyhow::anyhow!("pinned build input {key} is unavailable: {e:#}"))
+}
+
+/// Download one bundle and check out exactly its pinned sha. There is
+/// deliberately no fallback to a live ref or mirror: the input is the pin.
+async fn fetch_bundle(cfg: &Config, work: &Path, key: &str, sha: &str) -> anyhow::Result<PathBuf> {
     let bare = work.join("repo.git");
     tokio::fs::create_dir_all(&bare).await?;
     let bare_arg = bare
@@ -618,9 +796,7 @@ async fn fetch_pinned(cfg: &Config, work: &Path, key: &str, sha: &str) -> anyhow
     )
     .await?;
     let bundle = work.join("input.bundle");
-    s3::s3_cp_download(cfg, &cfg.s3_uri(key), &bundle)
-        .await
-        .map_err(|e| anyhow::anyhow!("pinned build input {key} is unavailable: {e:#}"))?;
+    s3::s3_cp_download(cfg, &cfg.s3_uri(key), &bundle).await?;
     let bundle_arg = bundle
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("bundle path is not UTF-8"))?;
@@ -637,7 +813,7 @@ async fn fetch_pinned(cfg: &Config, work: &Path, key: &str, sha: &str) -> anyhow
         Duration::from_secs(60),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("pinned build input does not contain {sha}: {e:#}"))?;
+    .map_err(|e| anyhow::anyhow!("bundle does not contain {sha}: {e:#}"))?;
     let src = work.join("src");
     source::checkout_into(&bare, "refs/build-check/tip", &src).await?;
     Ok(src)
@@ -650,6 +826,7 @@ async fn fetch_pinned(cfg: &Config, work: &Path, key: &str, sha: &str) -> anyhow
 pub async fn pin_input(
     state: &crate::AppState,
     app: &App,
+    build_id: &str,
     source_ref: &str,
     sha: &str,
     key: &str,
@@ -675,6 +852,18 @@ pub async fn pin_input(
     )
     .await
     .map_err(|e| anyhow::anyhow!("commit {sha} is not available in the project mirror: {e:#}"))?;
+    // `git bundle create <file> <sha>` refuses a raw revision ("empty
+    // bundle"); bundle a named temporary ref under the pushed refs, then drop
+    // it (the WAL lock excludes any concurrent ref move).
+    let pin_ref = format!("refs/build-checks/pin-{build_id}");
+    exec::run_cmd(
+        "git",
+        &[&git_dir, "update-ref", &pin_ref, sha],
+        None,
+        &[],
+        Duration::from_secs(10),
+    )
+    .await?;
     let tmp = std::env::temp_dir().join(format!("noite-build-input-{}", new_id()));
     let tmp_arg = tmp
         .to_str()
@@ -682,10 +871,18 @@ pub async fn pin_input(
         .to_string();
     let bundled = exec::run_cmd(
         "git",
-        &[&git_dir, "bundle", "create", &tmp_arg, sha],
+        &[&git_dir, "bundle", "create", &tmp_arg, &pin_ref],
         None,
         &[],
         Duration::from_secs(120),
+    )
+    .await;
+    let _ = exec::run_cmd(
+        "git",
+        &[&git_dir, "update-ref", "-d", &pin_ref],
+        None,
+        &[],
+        Duration::from_secs(10),
     )
     .await;
     let result = match bundled {

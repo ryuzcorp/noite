@@ -3528,11 +3528,8 @@
         "description": "`POST /v2/projects/{project_id}/builds` body.",
         "properties": {
           "idempotencyKey": {
-            "description": "Stable retry key (required, at most 128 bytes). Repeating it with the\nsame body replays the first build; a different body is a 409.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Stable retry key (required, non-empty, at most 128 bytes). Repeating\nit with the same body replays the first build; a different body is a\n409. The field is required; an empty value is a 400 on the same route.",
+            "type": "string"
           },
           "ref": {
             "description": "Named draft ref to build: `refs/drafts/<id>`. Only a draft ref is\naccepted — a branch or bare sha names serving intent, which is a\ndeploy, not a check.",
@@ -3540,7 +3537,8 @@
           }
         },
         "required": [
-          "ref"
+          "ref",
+          "idempotencyKey"
         ],
         "type": "object"
       },
@@ -5665,6 +5663,12 @@
               }
             },
             "description": "Build accepted (source pinned) and queued"
+          },
+          "409": {
+            "description": "The idempotency key was used for a different request (typed code idempotency_key_mismatch)"
+          },
+          "410": {
+            "description": "The replayed receipt is past its 24 hour read horizon (typed code build_receipt_expired)"
           }
         },
         "security": [
@@ -5708,6 +5712,9 @@
               }
             },
             "description": "The build receipt"
+          },
+          "410": {
+            "description": "Receipt past its 24 hour read horizon (typed code build_receipt_expired)"
           }
         },
         "security": [
@@ -5739,6 +5746,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Byte offset to resume from (the previous `nextOffset`); absent/0\nreturns the whole bounded tail.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -5751,6 +5768,9 @@
               }
             },
             "description": "The bounded build log"
+          },
+          "410": {
+            "description": "Receipt past its 24 hour read horizon (typed code build_receipt_expired)"
           }
         },
         "security": [
