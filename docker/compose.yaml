@@ -87,6 +87,16 @@ services:
       NOITE_EDGE_GIT_RPM: ${NOITE_EDGE_GIT_RPM:-120}
       NOITE_EDGE_APP_RPM: ${NOITE_EDGE_APP_RPM:-0}
       NOITE_TRUSTED_PROXIES: ${NOITE_TRUSTED_PROXIES:-}
+      # External edge-authorization hook (hosted): absolute Unix socket in a
+      # protected 0700 parent (mount that directory here, e.g. at
+      # /run/noite-auth) plus its HMAC secret; unset leaves native routing
+      # unchanged. There is no TCP form and no fallback.
+      NOITE_EDGE_AUTH_SOCKET: ${NOITE_EDGE_AUTH_SOCKET:-}
+      NOITE_EDGE_AUTH_SECRET: ${NOITE_EDGE_AUTH_SECRET:-}
+      NOITE_EDGE_AUTH_TIMEOUT_MS: ${NOITE_EDGE_AUTH_TIMEOUT_MS:-}
+      NOITE_EDGE_AUTH_COOKIES: ${NOITE_EDGE_AUTH_COOKIES:-}
+      NOITE_EDGE_AUTH_CHALLENGE_PATH: ${NOITE_EDGE_AUTH_CHALLENGE_PATH:-}
+      NOITE_EDGE_AUTH_OWNER: ${NOITE_EDGE_AUTH_OWNER:-}
       # Tenancy and bounds (see .env.example).
       NOITE_TENANCY: ${NOITE_TENANCY:-}
       # Opt-out instance heartbeat (SPEC, telemetry): pass the host's switches

@@ -216,7 +216,7 @@ func TestCookieTossNeverReachesSibling(t *testing.T) {
 	// What hostile app A sets: a cross-host cookie the old way.
 	h := http.Header{}
 	h.Set("Set-Cookie", "sid=victim; Domain=noite.localhost; Path=/")
-	rewriteSetCookieHeaders(h, prefix)
+	rewriteSetCookieHeaders(h, prefix, nil)
 	stored := h.Get("Set-Cookie")
 	if !strings.HasPrefix(stored, prefix+"sid=victim") {
 		t.Fatalf("not host-locked: %q", stored)

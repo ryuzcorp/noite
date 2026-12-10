@@ -153,6 +153,28 @@ jobs:
           NOITE_S3_BUCKET: qualify-ci
         run: bun docker/qualify-store.ts
 
+  # The Caddy edge module (edge/, a separate Go module): vet, format and
+  # race-test it on every runtime change. The image job builds it through
+  # xcaddy, but this lane is what catches a request-path or hook regression
+  # before the gate goes green.
+  edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: edge/go.mod
+          cache-dependency-path: edge/go.sum
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)"
+      - run: go test -race ./...
+
   # The browser-direct Farol dashboard: a standalone VICE app outside the
   # root workspace (its own lockfile), checked and built on its own.
   dashboard:
@@ -486,7 +508,8 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [check, rust, dashboard, image, changes, e2e, upgrade, voidcompat]
+    needs:
+      [check, rust, dashboard, edge, image, changes, e2e, upgrade, voidcompat]
     runs-on: ubuntu-latest
     # ~3x the 0.1 min p95 (49 runs, 2026-11-11), floor 10.
     timeout-minutes: 10
@@ -496,6 +519,7 @@ jobs:
           check_result="${{ needs.check.result }}"
           rust_result="${{ needs.rust.result }}"
           dashboard_result="${{ needs.dashboard.result }}"
+          edge_result="${{ needs.edge.result }}"
           image_result="${{ needs.image.result }}"
           changes_result="${{ needs.changes.result }}"
           e2e_result="${{ needs.e2e.result }}"
@@ -511,6 +535,7 @@ jobs:
           require_success check "$check_result"
           require_success rust "$rust_result"
           require_success dashboard "$dashboard_result"
+          require_success edge "$edge_result"
           require_success image "$image_result"
           # The paths-filter job runs on pull_request and push; elsewhere it is
           # legitimately skipped.
@@ -555,6 +580,7 @@ jobs:
             echo "| check | ${check_result} |"
             echo "| rust | ${rust_result} |"
             echo "| dashboard | ${dashboard_result} |"
+            echo "| edge | ${edge_result} |"
             echo "| image | ${image_result} |"
             echo "| changes | ${changes_result} |"
             echo "| e2e | ${e2e_result} |"

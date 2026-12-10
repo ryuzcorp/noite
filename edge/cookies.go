@@ -97,6 +97,12 @@ func isKeptAttr(name string) bool {
 // form, or "" when the app must not set it at all (empty, nameless, or a
 // platform-cookie collision).
 func rewriteSetCookie(value, prefix string) string {
+	return rewriteSetCookieWithReserved(value, prefix, nil)
+}
+
+// rewriteSetCookieWithReserved is rewriteSetCookie plus the external hook's
+// reserved auth names, which an app may never set on any route.
+func rewriteSetCookieWithReserved(value, prefix string, reserved map[string]bool) string {
 	attrs := splitAttrs(value)
 	if len(attrs) == 0 {
 		return ""
@@ -106,7 +112,7 @@ func rewriteSetCookie(value, prefix string) string {
 	if i := strings.IndexByte(head, '='); i >= 0 {
 		name, val = trimWS(head[:i]), head[i+1:]
 	}
-	if name == "" || isPlatformCookie(name) {
+	if name == "" || isPlatformCookie(name) || reserved[name] {
 		return ""
 	}
 	if strings.HasPrefix(name, hostPrefix) {
@@ -139,14 +145,14 @@ func rewriteSetCookie(value, prefix string) string {
 // rewriteSetCookieHeaders rewrites every Set-Cookie on a shared-domain
 // upstream response in place: each value maps through rewriteSetCookie,
 // drops vanish, survivors keep their separate headers.
-func rewriteSetCookieHeaders(h http.Header, prefix string) {
+func rewriteSetCookieHeaders(h http.Header, prefix string, reserved map[string]bool) {
 	values := h.Values("Set-Cookie")
 	if len(values) == 0 {
 		return
 	}
 	h.Del("Set-Cookie")
 	for _, v := range values {
-		if rewritten := rewriteSetCookie(v, prefix); rewritten != "" {
+		if rewritten := rewriteSetCookieWithReserved(v, prefix, reserved); rewritten != "" {
 			h.Add("Set-Cookie", rewritten)
 		}
 	}
@@ -158,6 +164,13 @@ func rewriteSetCookieHeaders(h http.Header, prefix string) {
 // app's own `__Host-x` as-is, everything else dropped. "" when nothing
 // survives (so no empty Cookie header is sent).
 func isolateRequestCookies(merged, prefix string) string {
+	return isolateRequestCookiesWithReserved(merged, prefix, nil)
+}
+
+// isolateRequestCookiesWithReserved maps request cookies for an isolated
+// route and drops the external hook's reserved auth names, which the app
+// never sees.
+func isolateRequestCookiesWithReserved(merged, prefix string, reserved map[string]bool) string {
 	var kept []string
 	for _, pair := range strings.Split(merged, ";") {
 		trimmed := strings.Trim(pair, " \t")
@@ -169,7 +182,7 @@ func isolateRequestCookies(merged, prefix string) string {
 			name = trimmed[:i]
 		}
 		name = strings.Trim(name, " \t")
-		if name == "" || isPlatformCookie(name) {
+		if name == "" || isPlatformCookie(name) || reserved[name] {
 			continue
 		}
 		if rest, ok := strings.CutPrefix(name, prefix); ok {
@@ -178,6 +191,31 @@ func isolateRequestCookies(merged, prefix string) string {
 			kept = append(kept, trimmed)
 		}
 		// Anything else is a foreign tossed cookie: dropped.
+	}
+	return strings.Join(kept, "; ")
+}
+
+// stripCookieNames removes the hook's reserved auth names from a Request
+// Cookie header on a non-isolated (custom-domain) route, leaving every other
+// cookie byte-identical. "" means no Cookie header is sent.
+func stripCookieNames(merged string, reserved map[string]bool) string {
+	if merged == "" || len(reserved) == 0 {
+		return merged
+	}
+	var kept []string
+	for _, pair := range strings.Split(merged, ";") {
+		trimmed := trimWS(pair)
+		if trimmed == "" {
+			continue
+		}
+		name := trimmed
+		if i := strings.IndexByte(trimmed, '='); i >= 0 {
+			name = trimWS(trimmed[:i])
+		}
+		if reserved[name] {
+			continue
+		}
+		kept = append(kept, trimmed)
 	}
 	return strings.Join(kept, "; ")
 }

@@ -31,6 +31,7 @@ type cookieWriter struct {
 	http.ResponseWriter
 	prefix   string
 	noindex  bool
+	reserved map[string]bool
 	status   int
 	sawWrite bool
 	buffer   bool
@@ -62,6 +63,9 @@ func (w *noindexWriter) Write(p []byte) (int, error) {
 }
 
 // Flush forwards the flush to the underlying writer.
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (w *noindexWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *noindexWriter) Flush() {
 	if !w.wrote {
 		w.WriteHeader(http.StatusOK)
@@ -87,7 +91,7 @@ func (w *cookieWriter) WriteHeader(status int) {
 	w.sawWrite = true
 	w.status = status
 	h := w.ResponseWriter.Header()
-	rewriteSetCookieHeaders(h, w.prefix)
+	rewriteSetCookieHeaders(h, w.prefix, w.reserved)
 	// Any Content-Encoding means the body is opaque bytes: buffering it
 	// for the shim would corrupt the page, so it streams through with
 	// only the header rewrites above.
@@ -112,6 +116,10 @@ func (w *cookieWriter) Write(p []byte) (int, error) {
 	}
 	return w.body.Write(p)
 }
+
+// Unwrap exposes the underlying writer to http.ResponseController (protocol
+// upgrades, deadlines) without exposing the buffering.
+func (w *cookieWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Flush forwards the flush: a buffered HTML page flushes what it holds,
 // a streamed response flushes the underlying writer.

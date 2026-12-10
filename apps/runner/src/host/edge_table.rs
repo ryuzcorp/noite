@@ -45,6 +45,10 @@ pub enum EdgeKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeRoute {
     pub kind: EdgeKind,
+    /// Noite project id of the validated route. The external authorization
+    /// hook receives this, never a client-supplied id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upstream: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +105,37 @@ pub struct EdgeWildcard {
     pub route: EdgeRoute,
 }
 
+/// External edge-authorization hook config (mirrors `edge.Authz`). The
+/// secret travels only in the runner-owned table file and the loopback
+/// admin push, never in tenant env or a log line. The endpoint is a Unix
+/// socket in a protected parent, never a TCP address.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeAuthWire {
+    pub socket: String,
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub challenge_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
+}
+
+impl std::fmt::Debug for EdgeAuthWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeAuthWire")
+            .field("socket", &"<redacted>")
+            .field("secret", &"<redacted>")
+            .field("timeout_ms", &self.timeout_ms)
+            .field("cookies", &self.cookies)
+            .field("challenge_path", &self.challenge_path)
+            .field("owner_uid", &self.owner_uid)
+            .finish()
+    }
+}
+
 /// The whole pushed route table (mirrors `edge.Table`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeTable {
@@ -113,6 +148,9 @@ pub struct EdgeTable {
     /// Cookie isolation prefix (`__Host-`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cookie_prefix: String,
+    /// External authorization hook; absent leaves native routing unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authz: Option<EdgeAuthWire>,
 }
 
 /// Per-client zone rate, collapsed when the edge cannot tell clients apart
@@ -207,6 +245,7 @@ fn fleet_route(
         && matches!(kind, EdgeKind::Tenant | EdgeKind::Env | EdgeKind::EnvParked);
     EdgeRoute {
         kind,
+        project_id: ctx.app.id.clone(),
         upstream,
         rewrite,
         client_rpm,
@@ -237,6 +276,7 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
     let rpm = per_client_rpm(cfg, rpm);
     EdgeRoute {
         kind,
+        project_id: String::new(),
         upstream,
         rewrite: None,
         client_rpm: rpm,
@@ -509,7 +549,10 @@ pub fn build_table_with(
                 // A gate that admits an asleep environment wakes it, so a
                 // gated site needs no separate wake hop (and an
                 // unauthenticated visitor never spawns a fleet).
-                let gated = !env.public;
+                // With the external hook configured, hosted previews use
+                // that authority instead of Noite's (unavailable over
+                // tenant ingress) human passkey gate.
+                let gated = !env.public && cfg.edge_auth.is_none();
                 let asleep = !gated && env.asleep_since.is_some();
                 // A live environment with no fleet port yet keeps its host
                 // but answers the runner's page (matches the old parked
@@ -595,6 +638,14 @@ pub fn build_table_with(
         wildcards,
         state_prefix: cfg.state_path_prefix.clone(),
         cookie_prefix: cfg.cookie_prefix.clone(),
+        authz: cfg.edge_auth.as_ref().map(|a| EdgeAuthWire {
+            socket: a.socket.clone(),
+            secret: a.secret.clone(),
+            timeout_ms: a.timeout_ms,
+            cookies: a.cookies.clone(),
+            challenge_path: a.challenge_path.clone(),
+            owner_uid: a.owner_uid,
+        }),
     }
 }
 
@@ -641,8 +692,14 @@ pub enum Pushed {
 /// Shared admin-API client. The reconcile tick probes the edge before every
 /// push, so keep-alive matters: a fresh client per tick allocated a pool and
 /// a connector for a request that is usually a few bytes over loopback.
-static ADMIN_CLIENT: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(reqwest::Client::new);
+static ADMIN_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        // The admin URL is loopback and the body can carry the hook
+        // secret: an environment proxy must never see it.
+        .no_proxy()
+        .build()
+        .expect("admin client")
+});
 
 fn admin_url(cfg: &Config) -> String {
     format!("{}/edge/routes", cfg.caddy_admin_url.trim_end_matches('/'))
@@ -851,11 +908,68 @@ impl Drop for RouteHold {
     }
 }
 
+/// Write the table through a same-directory temp file created owner-only
+/// from the first byte, then rename atomically. The table carries the hook
+/// secret, so there is no world-readable write→chmod window for a co-tenant
+/// to race; `harden_routes_file` still tightens a pre-existing file.
+async fn write_routes_file_atomic(path: &Path, next: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).await?;
+    // `create` mode only applies when the temp file is new. A leftover
+    // 0644 temp from an interrupted write must be tightened on the open
+    // descriptor before any secret byte is written, so the write→chmod
+    // window disappears even for that case.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+    }
+    {
+        use tokio::io::AsyncWriteExt;
+        file.write_all(next.as_bytes()).await?;
+        file.sync_all().await?;
+    }
+    drop(file);
+    tokio::fs::rename(&tmp, path).await
+}
+
 /// Fold a fresh build onto the previous file state: keep the old generation
 /// when nothing changed (and skip the write), else bump it.
+/// The table can carry the hook secret, so the Caddy module's file is
+/// owner-only. Best-effort: the file lives under `/data` in the runner's
+/// container, and a filesystem without POSIX modes keeps working.
+async fn harden_routes_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
+        {
+            tracing::warn!(path = %path.display(), error = %e, "edge routes file permissions not tightened");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 fn apply_table(prev: Option<&EdgeTable>, mut fresh: EdgeTable) -> (EdgeTable, bool) {
     match prev {
-        Some(prev) if prev.exact == fresh.exact && prev.wildcards == fresh.wildcards => {
+        Some(prev)
+            if prev.exact == fresh.exact
+                && prev.wildcards == fresh.wildcards
+                && prev.state_prefix == fresh.state_prefix
+                && prev.cookie_prefix == fresh.cookie_prefix
+                && prev.authz == fresh.authz =>
+        {
             fresh.generation = prev.generation;
             (fresh, false)
         }
@@ -995,11 +1109,14 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             tokio::fs::create_dir_all(parent).await?;
         }
         let next = serde_json::to_string_pretty(&table)?;
-        let tmp = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &next).await?;
-        tokio::fs::rename(&tmp, path).await?;
+        write_routes_file_atomic(path, &next).await?;
         tracing::info!(path = %cfg.routes_path, n = table.exact.len(), "edge routes updated");
     } else if !full_push_due(cfg) && served_generation(cfg).await == Some(table.generation) {
+        // The file can predate the hook (or an older image) and still hold
+        // the secret; tighten it even when this push changed nothing.
+        if cfg.edge_auth.is_some() {
+            harden_routes_file(Path::new(&cfg.routes_path)).await;
+        }
         // Nothing changed and the edge already serves this generation.
         // Skipping the POST is the point: an idle runner must not re-send
         // (and Caddy must not re-parse, re-validate and re-install) the
@@ -1037,7 +1154,7 @@ pub fn warn_if_blind(cfg: &Config, limits: &[AppLimit]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::config_for_tests;
+    use crate::config::{config_for_tests, EdgeAuthConfig};
     use crate::models::{AppStatus, DesiredState, DomainStatus};
 
     fn test_app(slug: &str) -> App {
@@ -1332,6 +1449,74 @@ mod tests {
         assert_eq!(wild.route.kind, EdgeKind::Fallback);
     }
 
+    /// With the external hook configured, every app route carries its
+    /// project id and hosted previews stop using Noite's passkey gate: the
+    /// hook is their authority. Native installs (no hook) are unchanged.
+    #[test]
+    fn edge_auth_arms_app_routes_and_replaces_the_preview_gate() {
+        let mut cfg = config_for_tests();
+        cfg.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: vec!["__Host-outer-access".into()],
+            challenge_path: "/.noite/auth".into(),
+            owner_uid: None,
+        });
+        let app = test_app("myapp");
+        let mut private = test_env(&app, "auth");
+        private.public = false;
+        let mut public = test_env(&app, "main");
+        public.public = true;
+        let t = build_table(
+            &cfg,
+            std::slice::from_ref(&app),
+            &[],
+            &[],
+            &[private, public],
+        );
+
+        let tenant = &t.exact["myapp.localhost"];
+        assert_eq!(tenant.project_id, app.id);
+        assert!(!tenant.gated);
+
+        let private = t
+            .exact
+            .get("auth.myapp.localhost")
+            .expect("private preview");
+        assert_eq!(private.kind, EdgeKind::Env);
+        assert_eq!(private.project_id, app.id);
+        assert!(
+            !private.gated,
+            "the external hook replaces Noite's passkey gate"
+        );
+
+        let public = t.exact.get("main.myapp.localhost").expect("public preview");
+        assert_eq!(public.project_id, app.id);
+        assert!(!public.gated);
+
+        let authz = t.authz.as_ref().expect("authz config on the table");
+        assert_eq!(authz.socket, "/run/noite-auth/edge.sock");
+        assert_eq!(authz.secret, "hook-secret");
+        assert_eq!(authz.challenge_path, "/.noite/auth");
+        assert_eq!(authz.cookies, vec!["__Host-outer-access".to_string()]);
+
+        // No hook configured: the preview gate stays exactly as before.
+        let native = build_table(
+            &config_for_tests(),
+            &[app],
+            &[],
+            &[],
+            &[{
+                let mut env = test_env(&test_app("myapp"), "auth");
+                env.public = false;
+                env
+            }],
+        );
+        assert!(native.authz.is_none());
+        assert!(native.exact["auth.myapp.localhost"].gated);
+    }
+
     /// A tenant slug spelling another preview's flat host never takes it
     /// over: tenant and custom routes win every collision with environment
     /// hosts, logged like the platform collisions.
@@ -1436,6 +1621,38 @@ mod tests {
         assert_eq!(tenant.client_zone, "app:myapp:client");
     }
 
+    /// Arming or disarming the hook is table content: it must bump the
+    /// generation and push, not wait for a route change.
+    #[test]
+    fn hook_config_change_bumps_the_generation() {
+        let cfg = config_for_tests();
+        let app = test_app("myapp");
+        let plain = build_table(&cfg, std::slice::from_ref(&app), &[], &[], &[]);
+        let (prev, _) = apply_table(None, plain);
+        let (again, same) = apply_table(
+            Some(&prev),
+            build_table(&cfg, std::slice::from_ref(&app), &[], &[], &[]),
+        );
+        assert!(!same, "identical tables do not push");
+        assert_eq!(again.generation, prev.generation);
+
+        let mut armed = config_for_tests();
+        armed.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            owner_uid: None,
+        });
+        let (next, changed) = apply_table(
+            Some(&prev),
+            build_table(&armed, std::slice::from_ref(&app), &[], &[], &[]),
+        );
+        assert!(changed, "arming the hook must push");
+        assert_eq!(next.generation, prev.generation + 1);
+    }
+
     #[test]
     fn wire_shape_matches_the_go_module() {
         // Kinds serialize exactly as edge/table.go expects (kebab-case).
@@ -1443,6 +1660,7 @@ mod tests {
         let t = table(&cfg);
         let raw = serde_json::to_value(&t).expect("table serializes");
         assert_eq!(raw["exact"]["myapp.localhost"]["kind"], "tenant");
+        assert_eq!(raw["exact"]["myapp.localhost"]["project_id"], "app-myapp");
         assert_eq!(raw["generation"], 0);
         // Wildcards serialize nested ({suffix, route}), never flattened:
         // the Go module decodes that exact shape (a flat route would fail
@@ -1954,6 +2172,44 @@ mod tests {
         );
 
         assert!(envs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_table_temp_file_is_owner_only_even_when_preexisting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "noite-routes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("routes.json");
+        let tmp = dir.join("routes.json.tmp");
+        // An interrupted previous write can leave a world-readable temp. It
+        // must be tightened before the new secret is written, not after.
+        tokio::fs::write(&tmp, "previous").await.unwrap();
+        tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+        write_routes_file_atomic(&path, "{\"secret\":\"value\"}")
+            .await
+            .unwrap();
+        let mode = tokio::fs::metadata(&path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "routes file is owner-only");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "{\"secret\":\"value\"}"
+        );
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
     #[test]

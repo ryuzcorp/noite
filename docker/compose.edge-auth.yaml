@@ -1,0 +1,15 @@
+# Optional overlay for the external edge-authorization hook (hosted, SPEC
+# §4.4/§4.5): bind the authority's protected directory into the runner.
+# The directory must be a dedicated mount with mode 0700 owned by root, by
+# the runner, or by the authority uid named in NOITE_EDGE_AUTH_OWNER; the
+# socket itself is created inside it by the authority, never by Noite.
+#
+#   NOITE_EDGE_AUTH_DIR=/run/noite-auth \
+#     docker compose -f docker/compose.yaml -f docker/compose.edge-auth.yaml up -d
+#
+# Then set NOITE_EDGE_AUTH_SOCKET to the container path (for example
+# /run/noite-auth/edge.sock) plus NOITE_EDGE_AUTH_SECRET in .env.
+services:
+  noite:
+    volumes:
+      - ${NOITE_EDGE_AUTH_DIR:?set NOITE_EDGE_AUTH_DIR to the authority socket directory}:/run/noite-auth:ro

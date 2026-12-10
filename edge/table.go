@@ -127,6 +127,9 @@ func (m Mode) Gate() bool { return m.gated }
 // Route is one host's edge behavior, fully resolved by the runner.
 type Route struct {
 	Kind string `json:"kind"`
+	// ProjectID is the validated route's Noite project id. The external
+	// authorization hook receives this, never a client-supplied id.
+	ProjectID string `json:"project_id,omitempty"`
 	// Upstream is "127.0.0.1:port". Empty for KindDeny.
 	Upstream string `json:"upstream,omitempty"`
 	// Rewrite is a URI rewrite applied by the static config before
@@ -191,6 +194,12 @@ type Table struct {
 	// (never reaching an app). CookiePrefix mints isolation cookies.
 	StatePrefix  string `json:"state_prefix,omitempty"`
 	CookiePrefix string `json:"cookie_prefix,omitempty"`
+	// Authz arms the external loopback authorization hook; absent leaves
+	// native routing unchanged.
+	Authz *Authz `json:"authz,omitempty"`
+	// auth is the compiled hook, built by Validate so requests never parse
+	// config or construct a client.
+	auth *authzRuntime
 }
 
 // validUpstream admits only loopback upstreams: the runner's upstreams
@@ -227,6 +236,9 @@ func rewritesKind(kind string) bool {
 
 // Validate rejects a malformed table so the old one keeps serving.
 func (t *Table) Validate() error {
+	if err := t.compileAuthz(); err != nil {
+		return err
+	}
 	for host, r := range t.Exact {
 		if strings.TrimSpace(host) == "" {
 			return fmt.Errorf("edge: exact route with empty host")
@@ -236,6 +248,9 @@ func (t *Table) Validate() error {
 		}
 		if err := r.validate(); err != nil {
 			return fmt.Errorf("edge: host %q: %w", host, err)
+		}
+		if t.auth != nil && r.mode().appShape() && r.ProjectID == "" {
+			return fmt.Errorf("edge: host %q: app route needs a project_id while authz is armed", host)
 		}
 	}
 	for i, w := range t.Wildcards {
@@ -247,6 +262,9 @@ func (t *Table) Validate() error {
 		}
 		if err := w.Route.validate(); err != nil {
 			return fmt.Errorf("edge: wildcard %q: %w", w.Suffix, err)
+		}
+		if t.auth != nil && w.Route.mode().appShape() && w.Route.ProjectID == "" {
+			return fmt.Errorf("edge: wildcard %q: app route needs a project_id while authz is armed", w.Suffix)
 		}
 	}
 	return nil
@@ -275,8 +293,8 @@ func (r Route) validate() error {
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("deny route must not set look tokens")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate {
-			return fmt.Errorf("deny route must not set state, indexing, caps or isolation")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" {
+			return fmt.Errorf("deny route must not set state, indexing, caps, isolation or a project id")
 		}
 		return nil
 	}

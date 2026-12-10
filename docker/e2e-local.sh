@@ -56,6 +56,14 @@ command -v bun >/dev/null 2>&1 || {
 
 TAG="${TAG:-}"
 E2E_IMAGE="${E2E_IMAGE:-}"
+E2E_EDGE_AUTH="${E2E_EDGE_AUTH:-0}"
+case "$E2E_EDGE_AUTH" in
+  0|1) ;;
+  *)
+    echo "error: E2E_EDGE_AUTH must be 0 or 1, not '${E2E_EDGE_AUTH}'"
+    exit 1
+    ;;
+esac
 FILES="-f docker/compose.yaml -f docker/compose.e2e.yaml"
 if [ -n "$E2E_IMAGE" ]; then
   export NOITE_IMAGE="$E2E_IMAGE"
@@ -143,6 +151,7 @@ if [ "$SLOT" = 0 ]; then
   PROJECT=noite-e2e
   BUCKET=noite-e2e
   AUTH_DIR="$PWD/e2e/specs/.auth"
+  EDGE_AUTH_DIR="$PWD/e2e/specs/.edge-auth"
   REPORT_DIR="$PWD/e2e/playwright-report"
   TEST_OUT_DIR="$PWD/e2e/test-results"
 else
@@ -156,6 +165,7 @@ else
   PROJECT="noite-e2e-${SLOT}"
   BUCKET="noite-e2e-${SLOT}"
   AUTH_DIR="$PWD/e2e/specs/.auth-${SLOT}"
+  EDGE_AUTH_DIR="$PWD/e2e/specs/.edge-auth-${SLOT}"
   REPORT_DIR="$PWD/e2e/playwright-report-${SLOT}"
   TEST_OUT_DIR="$PWD/e2e/test-results-${SLOT}"
 fi
@@ -184,6 +194,15 @@ export E2E_REPORT_DIR="${E2E_REPORT_DIR:-$REPORT_DIR}"
 export E2E_TEST_DIR="${E2E_TEST_DIR:-$TEST_OUT_DIR}"
 export E2E_FLEET_RANGE="$FLEET_RANGE" E2E_FLEET_PORTS="$FLEET_PORTS"
 export E2E_BUCKET="$BUCKET"
+export E2E_EDGE_AUTH
+export E2E_EDGE_AUTH_DIR="${E2E_EDGE_AUTH_DIR:-$EDGE_AUTH_DIR}"
+if [ "$E2E_EDGE_AUTH" = 1 ]; then
+  # Hosted hook lane: bind the authority's protected directory into the
+  # runner. The directory is created and populated before `up`; the runner
+  # receives only the container path.
+  export NOITE_EDGE_AUTH_DIR="$E2E_EDGE_AUTH_DIR"
+  FILES="$FILES -f docker/compose.edge-auth.yaml"
+fi
 if [ -z "$E2E_TENANCY" ]; then
   # No explicit lane tenancy: follow the runner's own default
   # (is_multi_tenancy mirrors parse_tenancy), so the overlay decision can
@@ -210,6 +229,82 @@ if [ "$SLOT" != 0 ]; then
 fi
 CE2E="$COMPOSE -p $PROJECT $FILES"
 
+# Stop the hook fixture (and clear its 0700 directory). `force` ignores
+# E2E_KEEP: an explicit `down` always frees the slot. Idempotent, so the
+# EXIT trap can call it after an early failure.
+stop_edge_auth_hook() {
+  hook_dir="${E2E_EDGE_AUTH_DIR:-}"
+  [ -n "$hook_dir" ] || return 0
+  # Never delete an arbitrary directory: only a hook-mode lane, or a kept
+  # session that left its pid file, owns this path.
+  if [ "$E2E_EDGE_AUTH" != 1 ] && [ ! -f "$hook_dir/server.pid" ]; then
+    return 0
+  fi
+  if [ "${1:-}" != force ] && [ "${E2E_KEEP:-0}" = 1 ]; then
+    return 0
+  fi
+  if [ -f "$hook_dir/server.pid" ]; then
+    hook_pid="$(cat "$hook_dir/server.pid" 2>/dev/null || true)"
+    if [ -n "$hook_pid" ] && kill -0 "$hook_pid" 2>/dev/null; then
+      kill "$hook_pid" 2>/dev/null || true
+    fi
+    rm -f "$hook_dir/server.pid"
+  fi
+  rm -rf "$hook_dir"
+}
+
+# Start the real Unix-socket authority the runner's edge calls. The secret
+# is generated here and reaches the authority and the runner only through
+# the environment; it is never printed, and the authority logs metadata
+# only. `od` keeps it out of the shell history and argv.
+start_edge_auth_hook() {
+  hook_dir="$E2E_EDGE_AUTH_DIR"
+  rm -rf "$hook_dir"
+  mkdir -p "$hook_dir"
+  chmod 700 "$hook_dir"
+  hook_secret="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  if [ "${#hook_secret}" -ne 64 ]; then
+    echo "error: could not generate the edge-auth hook secret"
+    exit 1
+  fi
+  mkdir -p "$E2E_REPORT_DIR"
+  E2E_EDGE_AUTH_SOCKET_HOST="$hook_dir/edge.sock" \
+  E2E_EDGE_AUTH_SECRET="$hook_secret" \
+  E2E_EDGE_AUTH_DIR="$hook_dir" \
+    bun e2e/specs/edge-auth-hook-server.ts > "$E2E_REPORT_DIR/edge-auth-hook.log" 2>&1 &
+  hook_pid=$!
+  printf '%s\n' "$hook_pid" > "$hook_dir/server.pid"
+  attempts=0
+  while [ "$attempts" -lt 300 ]; do
+    if [ -S "$hook_dir/edge.sock" ] && [ -s "$hook_dir/control.port" ]; then
+      break
+    fi
+    if ! kill -0 "$hook_pid" 2>/dev/null; then
+      break
+    fi
+    attempts=$((attempts + 1))
+    sleep 0.1
+  done
+  if [ ! -S "$hook_dir/edge.sock" ] || [ ! -s "$hook_dir/control.port" ]; then
+    echo "error: edge-auth hook fixture did not start"
+    cat "$E2E_REPORT_DIR/edge-auth-hook.log" 2>/dev/null || true
+    stop_edge_auth_hook force
+    exit 1
+  fi
+  export NOITE_EDGE_AUTH_SOCKET=/run/noite-auth/edge.sock
+  export NOITE_EDGE_AUTH_SECRET="$hook_secret"
+  export NOITE_EDGE_AUTH_TIMEOUT_MS=2000
+  export NOITE_EDGE_AUTH_COOKIES="__Host-e2e-edge-auth"
+  export NOITE_EDGE_AUTH_CHALLENGE_PATH="/.noite/auth"
+  # The host bind mount carries the host user's uid; pin it as the trusted
+  # authority owner so the root-run runner accepts the 0700 parent.
+  NOITE_EDGE_AUTH_OWNER="$(id -u)"
+  export NOITE_EDGE_AUTH_OWNER
+  E2E_EDGE_AUTH_CONTROL_URL="http://127.0.0.1:$(cat "$hook_dir/control.port")"
+  export E2E_EDGE_AUTH_CONTROL_URL
+  echo "==> edge-auth hook fixture: protected mount ${hook_dir} (owner $(id -u))"
+}
+
 if [ "$DOWN" = 1 ]; then
   echo "==> E2E slot ${SLOT}: stopping the stack and freeing the session"
   # shellcheck disable=SC2086
@@ -223,6 +318,7 @@ if [ "$DOWN" = 1 ]; then
     rm -f "$KEEP_FILE"
   fi
   rm -rf "$E2E_AUTH_DIR/user.json"
+  stop_edge_auth_hook force
   echo "==> E2E slot ${SLOT} is down"
   exit 0
 fi
@@ -252,6 +348,11 @@ for p in "$API_PORT" "$LANE_HTTP_PORT" "$LANE_HTTPS_PORT" "$RUSTFS_API_PORT"; do
     exit 1
   fi
 done
+
+if [ "$E2E_EDGE_AUTH" = 1 ]; then
+  start_edge_auth_hook
+  trap 'stop_edge_auth_hook' EXIT
+fi
 
 echo "==> image: ${NOITE_IMAGE:-built from the tree}; tenancy: ${E2E_TENANCY}"
 # shellcheck disable=SC2086
@@ -374,6 +475,19 @@ while [ "$attempt" -lt 100 ]; do
       # shellcheck disable=SC2086
       $CLI inspect --format '{{.Name}} restarts={{.RestartCount}} oom_killed={{.State.OOMKilled}}' $id >> "$E2E_REPORT_DIR/lane-stats.txt" 2>&1 || true
     done
+    if [ "$E2E_EDGE_AUTH" = 1 ] && [ -n "${NOITE_EDGE_AUTH_SECRET:-}" ]; then
+      # The hook secret is operator config, not a log line. Scan every
+      # captured log (container, Caddy access, authority stdout) before the
+      # green checks, so a leak names itself instead of shipping.
+      if cat "$E2E_REPORT_DIR/lane-containers.log" \
+        "$E2E_REPORT_DIR/lane-caddy-access.log" \
+        "$E2E_REPORT_DIR/edge-auth-hook.log" 2>/dev/null | grep -Fq -- "$NOITE_EDGE_AUTH_SECRET"; then
+        echo "error: the edge-auth hook secret appeared in a lane log"
+        rc=1
+      else
+        echo "ok   edge-auth hook secret absent from lane logs"
+      fi
+    fi
     if [ "$rc" -eq 0 ]; then
       # The lane grant round-trips the admin channel end to end: minted
       # above through `noite-runner admin`, proven by the grant ceremony

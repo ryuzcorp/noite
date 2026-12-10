@@ -190,6 +190,225 @@ pub enum PublishGateOnError {
     Allow,
 }
 
+/// External edge-authorization hook (stack spec §4.5/§4.4, hosted tenancy):
+/// the operator-configured Unix socket the edge consults before any wake or
+/// fleet forwarding. It carries its own secret, so the hook can
+/// prove the request came from this edge; the edge table carries it to the
+/// Caddy module (never tenant env, never a log line).
+#[derive(Clone, PartialEq, Eq)]
+pub struct EdgeAuthConfig {
+    /// Absolute path to the operator's Unix socket (fixed resource
+    /// `/v1/edge-auth`). Never a TCP endpoint.
+    pub socket: String,
+    /// HMAC-SHA256 secret, separate from the publish gate and every
+    /// platform token.
+    pub secret: String,
+    /// Hook HTTP timeout; bounded so a hung hook cannot hold a request.
+    pub timeout_ms: u64,
+    /// Reserved auth cookie names: only these leave the edge for the hook,
+    /// and the app never sees them in either direction.
+    pub cookies: Vec<String>,
+    /// Canonical hook-owned challenge path under the state prefix.
+    pub challenge_path: String,
+    /// Operator-pinned owner uid of the socket parent (the authority's
+    /// user), when it is not root or the runner.
+    pub owner_uid: Option<u32>,
+}
+
+impl std::fmt::Debug for EdgeAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeAuthConfig")
+            .field("socket", &"<redacted>")
+            .field("secret", &"<redacted>")
+            .field("timeout_ms", &self.timeout_ms)
+            .field("cookies", &self.cookies)
+            .field("challenge_path", &self.challenge_path)
+            .field("owner_uid", &self.owner_uid)
+            .finish()
+    }
+}
+
+/// Whether one reserved auth cookie name is acceptable: host-locked
+/// (`__Host-`) and a single valid cookie token, so it can never be
+/// Domain-scoped by the hook or shadowed by app cookie syntax.
+fn valid_edge_auth_cookie_name(name: &str) -> bool {
+    name.strip_prefix("__Host-")
+        .is_some_and(|rest| !rest.is_empty())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'=' | b' ' | b'"' | b'\\'))
+}
+
+/// The trusted owner policy shared with the Go edge: root, the runner's
+/// effective uid, or the operator-pinned authority uid.
+#[cfg(unix)]
+fn trusted_socket_owner(owner: u32, euid: u32, configured: Option<u32>) -> bool {
+    owner == 0 || owner == euid || configured == Some(owner)
+}
+
+/// Parse `NOITE_EDGE_AUTH_*`. The socket and the secret are a pair; the
+/// socket must be an absolute, clean path, so a config typo can never send
+/// signed identities — or a challenge form body — anywhere but the mounted
+/// Unix socket. The edge enforces the protected parent at runtime.
+fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Option<EdgeAuthConfig> {
+    let socket = env::var("NOITE_EDGE_AUTH_SOCKET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let secret = env::var("NOITE_EDGE_AUTH_SECRET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let cookies: Vec<String> = env::var("NOITE_EDGE_AUTH_COOKIES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut owner_uid: Option<u32> = None;
+    match env::var("NOITE_EDGE_AUTH_OWNER") {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u32>() {
+            Ok(uid) => owner_uid = Some(uid),
+            Err(_) => problems.push("NOITE_EDGE_AUTH_OWNER must be a numeric uid".into()),
+        },
+        _ => {}
+    }
+    let challenge_raw = env::var("NOITE_EDGE_AUTH_CHALLENGE_PATH")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    match (socket, secret) {
+        (None, None) => {
+            if !cookies.is_empty() || challenge_raw.is_some() || owner_uid.is_some() {
+                problems.push(
+                    "NOITE_EDGE_AUTH_COOKIES / NOITE_EDGE_AUTH_CHALLENGE_PATH / NOITE_EDGE_AUTH_OWNER need NOITE_EDGE_AUTH_SOCKET and NOITE_EDGE_AUTH_SECRET (the hook is inert without its endpoint)".into(),
+                );
+            }
+            None
+        }
+        (Some(_), None) => {
+            problems.push(
+                "NOITE_EDGE_AUTH_SOCKET needs NOITE_EDGE_AUTH_SECRET (unsigned hook requests are refused)"
+                    .into(),
+            );
+            None
+        }
+        (None, Some(_)) => {
+            problems.push(
+                "NOITE_EDGE_AUTH_SECRET needs NOITE_EDGE_AUTH_SOCKET (the hook has no endpoint)"
+                    .into(),
+            );
+            None
+        }
+        (Some(socket), Some(secret)) => {
+            let path = std::path::Path::new(&socket);
+            let normalized: std::path::PathBuf = path.components().collect();
+            let clean = path.is_absolute()
+                && !socket.contains('\0')
+                && path.components().all(|c| {
+                    !matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+                && normalized.to_str().is_some_and(|n| n == socket);
+            if !clean {
+                problems.push(
+                    "NOITE_EDGE_AUTH_SOCKET must be an absolute, clean Unix-socket path (no `..` or `.` components)".into(),
+                );
+                return None;
+            }
+            // When the mount already exists, refuse an insecure one at boot;
+            // a missing parent is allowed (the authority may create it) and
+            // every request then fails closed until it is present.
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::PermissionsExt;
+                match std::fs::symlink_metadata(parent) {
+                    Ok(md) => {
+                        use std::os::unix::fs::MetadataExt;
+                        let euid = unsafe { libc::geteuid() };
+                        if !md.is_dir()
+                            || md.file_type().is_symlink()
+                            || md.permissions().mode() & 0o077 != 0
+                        {
+                            problems.push(
+                                "NOITE_EDGE_AUTH_SOCKET parent must be a real directory with no group/other permission bits".into(),
+                            );
+                        } else if !trusted_socket_owner(md.uid(), euid, owner_uid) {
+                            problems.push(
+                                "NOITE_EDGE_AUTH_SOCKET parent owner is not trusted; set NOITE_EDGE_AUTH_OWNER to the authority's uid".into(),
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => problems.push(format!(
+                        "NOITE_EDGE_AUTH_SOCKET parent cannot be inspected: {e}"
+                    )),
+                }
+            }
+            for name in &cookies {
+                if !valid_edge_auth_cookie_name(name) {
+                    problems.push(format!(
+                        "NOITE_EDGE_AUTH_COOKIES entry {name:?} must be a `__Host-` cookie token"
+                    ));
+                }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for name in &cookies {
+                if !seen.insert(name.clone()) {
+                    problems.push(format!("NOITE_EDGE_AUTH_COOKIES lists {name:?} twice"));
+                }
+            }
+            let timeout_ms = match env::var("NOITE_EDGE_AUTH_TIMEOUT_MS") {
+                Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+                    Ok(ms) if (100..=10_000).contains(&ms) => ms,
+                    _ => {
+                        problems.push(
+                            "NOITE_EDGE_AUTH_TIMEOUT_MS must be 100-10000 (milliseconds)".into(),
+                        );
+                        2_000
+                    }
+                },
+                _ => 2_000,
+            };
+            let prefix = state_path_prefix.trim_end_matches('/');
+            let challenge_path = challenge_raw.unwrap_or_else(|| format!("{prefix}/auth"));
+            let inside_prefix = challenge_path == prefix
+                || challenge_path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            let clean = challenge_path.starts_with('/')
+                && challenge_path != "/"
+                && !challenge_path.contains("//")
+                && !challenge_path
+                    .split('/')
+                    .any(|seg| seg == "." || seg == "..")
+                && challenge_path
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/".contains(c));
+            if !clean || !inside_prefix {
+                problems.push(
+                    "NOITE_EDGE_AUTH_CHALLENGE_PATH must be a canonical ASCII path under NOITE_STATE_PATH_PREFIX (no `%`, `//`, dot segments, query or fragment)".into(),
+                );
+            }
+            Some(EdgeAuthConfig {
+                socket,
+                secret,
+                timeout_ms,
+                cookies,
+                challenge_path,
+                owner_uid,
+            })
+        }
+    }
+}
+
 fn parse_tenancy(raw: Option<&str>, base_domain: &str) -> Tenancy {
     let raw = raw
         .map(str::trim)
@@ -1670,6 +1889,11 @@ pub struct Config {
     /// carry more than the slash, so `/` itself can never reserve the
     /// whole site.
     pub state_path_prefix: String,
+    /// External edge-authorization hook (stack spec §4.5): when configured,
+    /// the edge consults this Unix socket before any wake or fleet
+    /// forwarding and fails closed on any non-allow decision. Absent (the
+    /// default) leaves native Noite routing untouched.
+    pub edge_auth: Option<EdgeAuthConfig>,
     /// Cookie isolation on shared base domains (stack spec §4.5,
     /// `NOITE_COOKIE_ISOLATION=1`): app cookies are rewritten to
     /// [`cookie_prefix`] `__Host-` names on the way out and mapped back on
@@ -1920,13 +2144,20 @@ impl Config {
                 .unwrap_or(false);
         // Reserved state-page prefix (stack spec §4.5): must name a real
         // path, never the whole site — `/` would swallow every app route.
-        let state_path_prefix =
+        let mut state_path_prefix =
             env::var("NOITE_STATE_PATH_PREFIX").unwrap_or_else(|_| "/.noite".into());
+        // `reserved()` matches on the literal prefix: a trailing slash would
+        // reserve `/.outer/` but miss `/.outer`, so normalize before the
+        // edge and the hook both read it.
+        while state_path_prefix.len() > 1 && state_path_prefix.ends_with('/') {
+            state_path_prefix.pop();
+        }
         if !state_path_prefix.starts_with('/') || state_path_prefix.len() < 2 {
             env_problems.push(format!(
                 "NOITE_STATE_PATH_PREFIX={state_path_prefix:?} must start with `/` and name a path (e.g. `/.noite`)"
             ));
         }
+        let edge_auth = parse_edge_auth(&state_path_prefix, &mut env_problems);
         // Hostile strangers share base domains, so isolation defaults on
         // in hosted tenancy: reaching boot with it off means an explicit
         // opt-out, which the boot log warns about and `/ready` reports.
@@ -2306,6 +2537,7 @@ impl Config {
             tunnel_public_api,
             external_ingress,
             state_path_prefix,
+            edge_auth,
             cookie_isolation,
             cookie_prefix,
             cf_api_token,
@@ -2514,6 +2746,22 @@ impl Config {
                 self.base_domain
             ));
         }
+        // The admin API can install a route table carrying the hook secret.
+        // A remote URL would send that secret over the network, and the
+        // no_proxy client cannot protect it from a deliberate host change.
+        match reqwest::Url::parse(&self.caddy_admin_url) {
+            Ok(url)
+                if url.scheme() == "http"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url
+                        .host_str()
+                        .is_some_and(is_loopback_host) => {}
+            _ => problems.push(format!(
+                "CADDY_ADMIN_URL must be an http loopback URL (for example http://127.0.0.1:2019), got {:?}",
+                self.caddy_admin_url
+            )),
+        }
         // An extra host may not spell an api/git route: the collision would
         // be resolved first-wins by `build_table`, but the operator's intent
         // and the api/git host are contradictory.
@@ -2628,6 +2876,32 @@ impl Config {
                         "RUNNER_APP_UID_BASE range {base}..{end} covers the fleet uid {fleet}"
                     ));
                 }
+            }
+        }
+        // The hook's trusted socket parent owner is an authority uid, not a
+        // tenant: a pin inside any policed range would let that tenant
+        // replace the socket and answer its own authorization requests.
+        if let Some(owner) = self.edge_auth.as_ref().and_then(|a| a.owner_uid) {
+            if let Some(base) = self.build_uid_base {
+                let end = base.saturating_add(self.build_uid_range);
+                if owner >= base && owner < end {
+                    problems.push(format!(
+                        "NOITE_EDGE_AUTH_OWNER {owner} is inside the build uid range {base}..{end}"
+                    ));
+                }
+            }
+            if let Some(base) = self.app_uid_base {
+                let end = base.saturating_add(self.app_uid_range);
+                if owner >= base && owner < end {
+                    problems.push(format!(
+                        "NOITE_EDGE_AUTH_OWNER {owner} is inside the app uid range {base}..{end}"
+                    ));
+                }
+            }
+            if self.fleet_uid == Some(owner) {
+                problems.push(format!(
+                    "NOITE_EDGE_AUTH_OWNER {owner} is the shared fleet uid"
+                ));
             }
         }
         if std::env::var("RAILWAY_DEPLOYMENT_ID").is_ok() {
@@ -2907,6 +3181,7 @@ pub(crate) fn config_for_tests() -> Config {
         tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
         external_ingress: false,
         state_path_prefix: "/.noite".into(),
+        edge_auth: None,
         cookie_isolation: false,
         cookie_prefix: "__Host-n.".into(),
         cf_api_token: None,
@@ -2998,6 +3273,217 @@ mod tests {
         assert!(!parse_auto_https(Some(""), "localhost"));
         assert!(parse_auto_https(Some(""), "noite.now"));
         assert!(!parse_auto_https(Some("  "), "localhost"));
+    }
+
+    #[test]
+    fn edge_auth_requires_an_absolute_socket_and_secret() {
+        with_env(&[], || {
+            let mut problems = Vec::new();
+            assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+            assert!(problems.is_empty(), "unset hook is not a problem");
+        });
+        with_env(
+            &[("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock")],
+            || {
+                let mut problems = Vec::new();
+                assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+                assert!(
+                    problems
+                        .iter()
+                        .any(|p| p.contains("NOITE_EDGE_AUTH_SECRET")),
+                    "{problems:?}"
+                );
+            },
+        );
+        with_env(&[("NOITE_EDGE_AUTH_SECRET", "s")], || {
+            let mut problems = Vec::new();
+            assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("NOITE_EDGE_AUTH_SOCKET")),
+                "{problems:?}"
+            );
+        });
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
+                assert!(problems.is_empty(), "{problems:?}");
+                assert_eq!(cfg.socket, "/run/noite-auth/edge.sock");
+                assert_eq!(cfg.timeout_ms, 2_000);
+                assert_eq!(cfg.challenge_path, "/.noite/auth");
+                assert!(cfg.cookies.is_empty());
+                // Debug never renders the secret or the socket path.
+                let debug = format!("{cfg:?}");
+                assert!(!debug.contains("hook-secret"), "{debug}");
+                assert!(!debug.contains("edge.sock"), "{debug}");
+            },
+        );
+        for (name, socket) in [
+            ("relative", "run/edge.sock"),
+            ("parent", "/run/../edge.sock"),
+            ("dot", "/run/./edge.sock"),
+            ("empty", ""),
+        ] {
+            with_env(
+                &[
+                    ("NOITE_EDGE_AUTH_SOCKET", socket),
+                    ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                ],
+                || {
+                    let mut problems = Vec::new();
+                    assert!(
+                        parse_edge_auth("/.noite", &mut problems).is_none(),
+                        "{name} accepted"
+                    );
+                    assert!(
+                        problems
+                            .iter()
+                            .any(|p| p.contains("NOITE_EDGE_AUTH_SOCKET")),
+                        "{name}: {problems:?}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn edge_auth_refuses_an_insecure_socket_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("noite-edge-auth-parent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let socket = dir.join("edge.sock").to_string_lossy().into_owned();
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_SOCKET", &socket),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let _ = parse_edge_auth("/.noite", &mut problems);
+                assert!(
+                    problems.iter().any(|p| p.contains("parent")),
+                    "{problems:?}"
+                );
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edge_auth_owner_policy_and_parse() {
+        assert!(trusted_socket_owner(0, 1000, None));
+        assert!(trusted_socket_owner(1000, 1000, None));
+        assert!(!trusted_socket_owner(10020, 0, None));
+        assert!(trusted_socket_owner(10020, 0, Some(10020)));
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                ("NOITE_EDGE_AUTH_OWNER", "1001"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
+                assert!(problems.is_empty(), "{problems:?}");
+                assert_eq!(cfg.owner_uid, Some(1001));
+            },
+        );
+        with_env(&[("NOITE_EDGE_AUTH_OWNER", "1001")], || {
+            let mut problems = Vec::new();
+            assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+            assert!(!problems.is_empty());
+        });
+    }
+
+    #[test]
+    fn edge_auth_owner_cannot_name_a_tenant_uid() {
+        let auth = |owner: u32| EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "s".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            owner_uid: Some(owner),
+        };
+        let mut cfg = config_for_tests();
+        cfg.build_uid_base = Some(10030);
+        cfg.build_uid_range = 1024;
+        cfg.fleet_uid = Some(10020);
+        assert!(cfg.validate().is_ok(), "baseline");
+        cfg.edge_auth = Some(auth(10030));
+        assert!(cfg.validate().is_err(), "owner inside the build range");
+        cfg.edge_auth = Some(auth(10020));
+        assert!(cfg.validate().is_err(), "owner is the fleet uid");
+        cfg.tenancy = Tenancy::Hosted;
+        cfg.app_uid_base = Some(APP_UID_BASE);
+        cfg.edge_auth = Some(auth(APP_UID_BASE + 1));
+        assert!(cfg.validate().is_err(), "owner inside the app range");
+        cfg.edge_auth = Some(auth(20000));
+        assert!(cfg.validate().is_ok(), "owner outside every tenant range");
+    }
+
+    #[test]
+    fn edge_auth_reserves_host_locked_cookies_and_a_bounded_challenge() {
+        with_env(
+            &[
+                ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
+                ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                (
+                    "NOITE_EDGE_AUTH_COOKIES",
+                    "__Host-outer-access, __Host-outer-age",
+                ),
+                ("NOITE_EDGE_AUTH_CHALLENGE_PATH", "/.noite/auth"),
+                ("NOITE_EDGE_AUTH_TIMEOUT_MS", "1500"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
+                assert!(problems.is_empty(), "{problems:?}");
+                assert_eq!(cfg.cookies.len(), 2);
+                assert_eq!(cfg.timeout_ms, 1500);
+                assert_eq!(cfg.challenge_path, "/.noite/auth");
+            },
+        );
+        for (name, cookies, challenge, timeout) in [
+            ("unhosted cookie", "session", "/.noite/auth", "2000"),
+            (
+                "duplicate cookie",
+                "__Host-a,__Host-a",
+                "/.noite/auth",
+                "2000",
+            ),
+            ("outside prefix", "__Host-a", "/auth", "2000"),
+            ("traversal", "__Host-a", "/.noite/../auth", "2000"),
+            ("encoded", "__Host-a", "/.noite/%2f/auth", "2000"),
+            ("space", "__Host-a", "/.noite/a b", "2000"),
+            ("control", "__Host-a", "/.noite/a\tb", "2000"),
+            ("empty challenge", "__Host-a", "/", "2000"),
+            ("short timeout", "__Host-a", "/.noite/auth", "10"),
+            ("long timeout", "__Host-a", "/.noite/auth", "20000"),
+        ] {
+            with_env(
+                &[
+                    ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
+                    ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+                    ("NOITE_EDGE_AUTH_COOKIES", cookies),
+                    ("NOITE_EDGE_AUTH_CHALLENGE_PATH", challenge),
+                    ("NOITE_EDGE_AUTH_TIMEOUT_MS", timeout),
+                ],
+                || {
+                    let mut problems = Vec::new();
+                    parse_edge_auth("/.noite", &mut problems);
+                    assert!(!problems.is_empty(), "{name} accepted");
+                },
+            );
+        }
     }
 
     #[test]
@@ -3103,6 +3589,35 @@ mod tests {
         // Zero range refuses in every mode.
         cfg.app_uid_range = 0;
         assert!(cfg.validate().is_err(), "empty app range");
+    }
+
+    #[test]
+    fn state_prefix_trailing_slash_is_normalized() {
+        with_env(&[("NOITE_STATE_PATH_PREFIX", "/.outer/")], || {
+            let cfg = Config::from_env().expect("state prefix");
+            assert_eq!(cfg.state_path_prefix, "/.outer");
+        });
+        with_env(&[("NOITE_STATE_PATH_PREFIX", "/")], || {
+            assert!(Config::from_env().is_err(), "the whole site is reserved");
+        });
+    }
+
+    #[test]
+    fn caddy_admin_url_must_stay_loopback() {
+        let mut cfg = config_for_tests();
+        assert!(cfg.validate().is_ok(), "default loopback admin URL");
+        for bad in [
+            "http://caddy.example:2019",
+            "https://127.0.0.1:2019",
+            "http://user:pass@127.0.0.1:2019",
+            "unix//run/caddy/admin.sock",
+            "not a url",
+        ] {
+            cfg.caddy_admin_url = bad.into();
+            assert!(cfg.validate().is_err(), "accepted {bad:?}");
+        }
+        cfg.caddy_admin_url = "http://[::1]:2019".into();
+        assert!(cfg.validate().is_ok(), "IPv6 loopback admin URL");
     }
 
     #[test]
@@ -3225,6 +3740,7 @@ mod tests {
         "NOITE_EDGE_APP_RPM",
         "RUNNER_WAKE_CONCURRENCY",
         "RUNNER_DEPLOY_PROBE_TIMEOUT_S",
+        "NOITE_EDGE_AUTH_TIMEOUT_MS",
     ];
 
     /// Run `f` with a hermetic env: every strictly-parsed numeric var
@@ -3275,6 +3791,13 @@ mod tests {
                 "NOITE_R2_CREDENTIAL_TTL_S",
                 "NOITE_R2_PARENT_ACCESS_KEY_ID",
                 "NOITE_COOKIE_ISOLATION",
+                "NOITE_STATE_PATH_PREFIX",
+                "NOITE_EDGE_AUTH_SOCKET",
+                "NOITE_EDGE_AUTH_SECRET",
+                "NOITE_EDGE_AUTH_TIMEOUT_MS",
+                "NOITE_EDGE_AUTH_COOKIES",
+                "NOITE_EDGE_AUTH_CHALLENGE_PATH",
+                "NOITE_EDGE_AUTH_OWNER",
                 // The canary probe path reads a plain string var; a test-set
                 // value must not leak into a parallel `from_env` either.
                 "RUNNER_DEPLOY_PROBE_PATH",
