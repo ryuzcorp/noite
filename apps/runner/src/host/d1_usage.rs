@@ -284,7 +284,11 @@ struct SizeAnswer {
 
 /// Interpret one size answer. Every failure is unknown (`Err`), never zero.
 fn parse_size(stdout: &[u8]) -> anyhow::Result<(u64, bool)> {
-    let answer: SizeAnswer = serde_json::from_slice(stdout)?;
+    // The parse error text is deliberately discarded: serde can echo an
+    // unexpected value (e.g. a credential a hostile fake prints) and this
+    // error reaches the tick log.
+    let answer: SizeAnswer =
+        serde_json::from_slice(stdout).map_err(|_| anyhow::anyhow!("malformed d1-size answer"))?;
     if answer.version != D1_SIZE_VERSION {
         bail!("unexpected d1-size version {}", answer.version);
     }
