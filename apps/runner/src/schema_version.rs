@@ -25,9 +25,10 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// baseline starts at 300, 301 widens `principal.kind` for the `service`
 /// principal, 302 adds the per-project CPU and pids caps to `app_limit`, and
 /// 303 adds the nullable `build_stage_ms` builder-stage measurement to
-/// `deploy` and `project_build`, and 304 adds the exact activated-config
-/// fingerprint to `target_deployment` (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 304;
+/// `deploy` and `project_build`, 304 adds the exact activated-config
+/// fingerprint to `target_deployment`, and 305 adds the transfer write-embargo
+/// row (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 305;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

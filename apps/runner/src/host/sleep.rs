@@ -629,8 +629,10 @@ pub async fn wake_app(
     // wake the fleet: the edge already serves the hold page, and the mapper
     // must never spawn a process behind the fence even if a request slips
     // through.
-    if crate::db::fence::active(pool, app_id).await?.is_some() {
-        anyhow::bail!("project is quiescing");
+    if crate::db::fence::active(pool, app_id).await?.is_some()
+        || crate::db::embargo::active(pool, app_id).await?.is_some()
+    {
+        anyhow::bail!("project is quiescing or embargoed");
     }
     if app.is_stopped() {
         anyhow::bail!("app is stopped");
@@ -832,8 +834,12 @@ pub async fn wake_environment(
     };
     // Same migration-fence rule as `wake_app`: preview traffic is stopped by
     // a quiesce and must not spawn behind it.
-    if crate::db::fence::active(pool, &env.app_id).await?.is_some() {
-        anyhow::bail!("project is quiescing");
+    if crate::db::fence::active(pool, &env.app_id).await?.is_some()
+        || crate::db::embargo::active(pool, &env.app_id)
+            .await?
+            .is_some()
+    {
+        anyhow::bail!("project is quiescing or embargoed");
     }
     if env.is_stopped() {
         anyhow::bail!("environment is stopped");

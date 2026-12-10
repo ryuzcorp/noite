@@ -131,7 +131,10 @@ async fn persist_month_baseline(
 ) -> anyhow::Result<()> {
     let mut tx = match crate::db::fence::begin_write(pool, app_id).await {
         Ok(tx) => tx,
-        Err(crate::db::fence::WriteRefusal::Fenced(_)) => return Ok(()),
+        Err(
+            crate::db::fence::WriteRefusal::Fenced(_)
+            | crate::db::fence::WriteRefusal::Embargoed(_),
+        ) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     db::advance_month_used(&mut *tx, app_id, window, month_used).await?;
