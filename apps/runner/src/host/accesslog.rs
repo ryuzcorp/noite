@@ -41,6 +41,7 @@ use crate::db;
 use crate::host::edge::{parse_edge_slug, parse_env_host};
 use crate::host::errors::{RequestCtx, RequestIndex};
 use crate::host::metrics::hourly;
+use crate::host::preview_auth::normalize_preview_host;
 /// Log lines are tiny; past this the file is truncated after consuming.
 const TRUNCATE_BYTES: u64 = 2 * 1024 * 1024;
 /// Burst guard: past this, scan the skipped bytes for their fleets and jump
@@ -317,6 +318,7 @@ fn parse_line(
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
 ) -> Option<Line> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let host = v
@@ -325,9 +327,13 @@ fn parse_line(
         .unwrap_or("");
     // A tenant host resolves to the app's production fleet; an environment
     // host (`<label>.<slug>.<base>`) to that environment's fleet, whose
-    // rows key on the environment id. Slugs never contain dots, so the two
-    // parsers never claim the same host (edge.rs pins this).
-    let (app_id, environment_id) = attribute_host(host, cfg, slug_id, slug_env, domain_id)?;
+    // rows key on the environment id; a canonical flat preview host
+    // (`<slug-prefix>-p-<hash8>.<base>`) to the environment it names. Slugs
+    // never contain dots, so the tenant and legacy parsers never claim the
+    // same host (edge.rs pins this); a flat host is a single label, so it
+    // parses as a slug shape and is resolved only by exact index lookup.
+    let (app_id, environment_id) =
+        attribute_host(host, cfg, slug_id, slug_env, domain_id, flat_hosts)?;
     let ua = first_header(&v, "User-Agent");
     let uri = v
         .pointer("/request/uri")
@@ -404,30 +410,52 @@ fn first_header<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// A host's fleet: the production fleet for a tenant host, the
-/// environment's fleet for an environment host, the owning app for a
-/// verified custom domain — the same rules the consuming tail uses, so the
-/// burst scan touches exactly the fleets the tail would have counted.
+/// A host's fleet: the production fleet for a tenant host, the environment's
+/// fleet for a legacy environment host, the owning app for a verified custom
+/// domain, and the indexed environment for a canonical flat preview host.
+/// This is the edge table's ownership: tenant and verified custom hosts win
+/// every collision, so a preview's flat host never captures traffic the
+/// publisher routed to a tenant or a custom domain. The legacy two-level
+/// host keeps the resolution it always had. The burst scan and the consuming
+/// tail share this function, so both touch exactly the same fleets.
 fn attribute_host(
     host: &str,
     cfg: &Config,
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
 ) -> Option<(String, String)> {
-    match parse_edge_slug(host, &cfg.tenant_bases()) {
-        Some(slug) => Some((slug_id.get(&slug)?.clone(), String::new())),
-        None => match parse_env_host(host, &cfg.tenant_bases()) {
-            Some((slug, label)) => {
-                let key = format!("{slug}.{label}");
-                Some((slug_id.get(&key)?.clone(), slug_env.get(&key)?.clone()))
-            }
-            // A verified custom domain is the app's own traffic, served by the
-            // same edge: without this the counters (and the idle clock that reads
-            // them) would see nothing for an app on its own hostname.
-            None => Some((domain_id.get(&bare_host(host))?.clone(), String::new())),
-        },
+    let bases = cfg.tenant_bases();
+    // A tenant host resolves to production, and keeps the host on the edge
+    // when a preview's flat label happens to spell it.
+    if let Some(slug) = parse_edge_slug(host, &bases) {
+        if let Some(id) = slug_id.get(&slug) {
+            return Some((id.clone(), String::new()));
+        }
     }
+    // The legacy two-level environment host, unchanged: a host of that shape
+    // resolves only through the fleet maps (or nowhere), never as a custom
+    // domain or a flat host.
+    if let Some((slug, label)) = parse_env_host(host, &bases) {
+        let key = format!("{slug}.{label}");
+        return match (slug_id.get(&key), slug_env.get(&key)) {
+            (Some(id), Some(env)) => Some((id.clone(), env.clone())),
+            _ => None,
+        };
+    }
+    // A verified custom domain is the app's own traffic, served by the same
+    // edge: without this the counters (and the idle clock that reads them)
+    // would see nothing for an app on its own hostname. A custom claim on a
+    // preview's flat host keeps the traffic, as the edge table gives custom
+    // routes priority over environment routes.
+    if let Some(id) = domain_id.get(&bare_host(host)) {
+        return Some((id.clone(), String::new()));
+    }
+    // The canonical flat preview host: attributed only when the exact
+    // hostname is in the index built from real environment rows. An unknown
+    // hash, another base, or another project's host is no fleet's traffic.
+    flat_hosts.get(&normalize_preview_host(host)).cloned()
 }
 
 /// The line's request host, found with a byte search for Caddy's JSON
@@ -476,6 +504,7 @@ fn scan_skipped_hosts(
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
 ) -> anyhow::Result<HashSet<(String, String)>> {
     let mut found = HashSet::new();
     let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
@@ -499,7 +528,9 @@ fn scan_skipped_hosts(
             // Whole lines attribute from their bytes, over-long lines from
             // the capped prefix they left behind.
             if let Some(host) = scan_line_host(&prefix) {
-                if let Some(target) = attribute_host(&host, cfg, slug_id, slug_env, domain_id) {
+                if let Some(target) =
+                    attribute_host(&host, cfg, slug_id, slug_env, domain_id, flat_hosts)
+                {
                     found.insert(target);
                 }
             }
@@ -523,6 +554,7 @@ fn scan_skipped_hosts(
 /// Open the log at `pos` and stream-scan the next `len` bytes for request
 /// hosts (see `scan_skipped_hosts`). A replaced file mid-scan just ends the
 /// scan early; the cursor still jumps past the burst.
+#[allow(clippy::too_many_arguments)]
 fn scan_skipped_region(
     path: &std::path::Path,
     pos: u64,
@@ -531,11 +563,14 @@ fn scan_skipped_region(
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
 ) -> anyhow::Result<HashSet<(String, String)>> {
     use std::io::Seek;
     let mut file = std::fs::File::open(path)?;
     file.seek(std::io::SeekFrom::Start(pos))?;
-    scan_skipped_hosts(&mut file, len, cfg, slug_id, slug_env, domain_id)
+    scan_skipped_hosts(
+        &mut file, len, cfg, slug_id, slug_env, domain_id, flat_hosts,
+    )
 }
 
 /// The access-log tail cursor, persisted as the `ino:off` sidecar. The pair
@@ -613,6 +648,9 @@ struct Tail<'a> {
     /// Verified custom `hostname → app_id`: the edge serves those hosts too, so
     /// their requests belong to the owning app.
     domain_id: &'a HashMap<String, String>,
+    /// Canonical flat preview `hostname → (app_id, environment_id)`: the
+    /// exact flat labels the edge routes to an environment's own fleet.
+    flat_hosts: &'a HashMap<String, (String, String)>,
     requests: &'a mut RequestIndex,
 }
 
@@ -695,9 +733,14 @@ async fn consume_lines(
         let advance_by = nl as u64 + 1;
         if let Ok(text) = std::str::from_utf8(line) {
             if !text.is_empty() {
-                if let Some(l) =
-                    parse_line(text, tail.cfg, tail.slug_id, tail.slug_env, tail.domain_id)
-                {
+                if let Some(l) = parse_line(
+                    text,
+                    tail.cfg,
+                    tail.slug_id,
+                    tail.slug_env,
+                    tail.domain_id,
+                    tail.flat_hosts,
+                ) {
                     apply_line(tail, &l).await?;
                     if let Some((trace_id, ctx)) = l.trace {
                         tail.requests.clear_pending(&trace_id);
@@ -729,6 +772,7 @@ pub async fn tick(
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
     requests: &mut RequestIndex,
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -763,6 +807,7 @@ pub async fn tick(
             slug_id,
             slug_env,
             domain_id,
+            flat_hosts,
         )?;
         if !targets.is_empty() {
             let mut tx = pool.begin().await?;
@@ -792,6 +837,7 @@ pub async fn tick(
             slug_id,
             slug_env,
             domain_id,
+            flat_hosts,
             requests,
         };
         consume_lines(&mut tail, &bytes, meta.ino(), cursor, &offset_file).await?;
@@ -857,6 +903,7 @@ mod tests {
             &slug_id,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &mut requests,
         )
         .await;
@@ -875,6 +922,7 @@ mod tests {
             &pool,
             &cfg,
             &slug_id,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &mut requests,
@@ -994,6 +1042,7 @@ mod tests {
             &slug_id,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &mut requests,
         )
         .await
@@ -1057,6 +1106,7 @@ mod tests {
             &pool,
             &cfg,
             &slug_id,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &mut requests,
@@ -1158,6 +1208,7 @@ mod tests {
             &slug_id,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
         )
         .expect("the scan streams");
         assert_eq!(
@@ -1190,6 +1241,7 @@ mod tests {
                 input.len() as u64,
                 &cfg,
                 &slug_id,
+                &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
             )
@@ -1260,6 +1312,7 @@ mod tests {
                     &slug_id,
                     &HashMap::new(),
                     &HashMap::new(),
+                    &HashMap::new(),
                 )
                 .expect("scan")
             },
@@ -1280,8 +1333,17 @@ mod tests {
         ]);
         let slug_env = HashMap::from([("blog.feature".to_string(), "env-1".to_string())]);
         let domains = HashMap::from([("example.com".to_string(), "app-blog".to_string())]);
-        let attribute =
-            |host: &str| super::attribute_host(host, &cfg, &slug_id, &slug_env, &domains);
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-blog",
+            "refs/heads/feature",
+            "localhost",
+        );
+        let flat_hosts =
+            HashMap::from([(flat.clone(), ("app-blog".to_string(), "env-1".to_string()))]);
+        let attribute = |host: &str| {
+            super::attribute_host(host, &cfg, &slug_id, &slug_env, &domains, &flat_hosts)
+        };
         assert_eq!(
             attribute("blog.localhost"),
             Some(("app-blog".to_string(), String::new()))
@@ -1294,10 +1356,261 @@ mod tests {
             attribute("example.com"),
             Some(("app-blog".to_string(), String::new()))
         );
+        assert_eq!(
+            attribute(&flat),
+            Some(("app-blog".to_string(), "env-1".to_string())),
+            "the canonical flat host attributes to its own environment"
+        );
         // No control plane is served: the bare base is no fleet's traffic.
         assert_eq!(attribute("localhost"), None);
         assert_eq!(attribute("unknown.localhost"), None);
         assert_eq!(attribute("ghost.blog.localhost"), None);
+    }
+
+    /// The flat preview host resolves only by exact hostname: the canonical
+    /// host of a real environment row lands on that environment's own
+    /// (app, environment) rows, while an unknown hash or another project's
+    /// host is no fleet's traffic.
+    #[test]
+    fn flat_preview_hosts_attribute_by_exact_hostname() {
+        let cfg = crate::config::config_for_tests();
+        let slug_id = HashMap::from([
+            ("blog".to_string(), "app-blog".to_string()),
+            ("blog.feature".to_string(), "app-blog".to_string()),
+        ]);
+        let slug_env = HashMap::from([("blog.feature".to_string(), "env-1".to_string())]);
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-blog",
+            "refs/heads/feature",
+            "localhost",
+        );
+        let flat_hosts =
+            HashMap::from([(flat.clone(), ("app-blog".to_string(), "env-1".to_string()))]);
+        let attribute = |host: &str| {
+            super::attribute_host(
+                host,
+                &cfg,
+                &slug_id,
+                &slug_env,
+                &HashMap::new(),
+                &flat_hosts,
+            )
+        };
+        assert_eq!(
+            attribute(&flat),
+            Some(("app-blog".to_string(), "env-1".to_string())),
+            "the canonical flat host carries its own environment id"
+        );
+        // Port, case and a trailing dot normalize as the edge normalizes.
+        assert_eq!(
+            attribute(&format!("{flat}:9443")),
+            Some(("app-blog".to_string(), "env-1".to_string()))
+        );
+        assert_eq!(
+            attribute(&format!("{flat}.").to_uppercase()),
+            Some(("app-blog".to_string(), "env-1".to_string()))
+        );
+        // An unknown hash of the same project is unrouted.
+        let unknown = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-blog",
+            "refs/heads/nope",
+            "localhost",
+        );
+        assert_eq!(attribute(&unknown), None);
+        // Another project's flat host is not this project's traffic.
+        let sibling = crate::host::preview_auth::flat_preview_hostname(
+            "shop",
+            "app-shop",
+            "refs/heads/feature",
+            "localhost",
+        );
+        assert_eq!(attribute(&sibling), None);
+        // The legacy two-level host keeps working beside it.
+        assert_eq!(
+            attribute("feature.blog.localhost"),
+            Some(("app-blog".to_string(), "env-1".to_string()))
+        );
+    }
+
+    /// A fleet-served flat preview request updates that environment's own
+    /// counters and idle clock. Regression guard: the single-label host used
+    /// to parse as a production slug, find no app, and be dropped, so a
+    /// preview serving real traffic looked idle and parked.
+    #[tokio::test]
+    async fn a_flat_preview_request_updates_its_environment() {
+        let dir =
+            std::env::temp_dir().join(format!("noite-accesslog-flat-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("access.log");
+        let ts = 1_800_000_000.0f64;
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-id",
+            "refs/heads/feature",
+            "localhost",
+        );
+        let unknown = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-id",
+            "refs/heads/nope",
+            "localhost",
+        );
+        let sibling = crate::host::preview_auth::flat_preview_hostname(
+            "shop",
+            "app-shop",
+            "refs/heads/feature",
+            "localhost",
+        );
+        let fleet = "127.0.0.1:20021";
+        let lines = [
+            served_line(&flat, 200, ts, Some(fleet), Some(fleet), false),
+            served_line(&unknown, 200, ts + 1.0, Some(fleet), Some(fleet), false),
+            served_line(&sibling, 200, ts + 2.0, Some(fleet), Some(fleet), false),
+        ];
+        std::fs::write(&log, lines.concat()).expect("write log");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.caddy_access_log = log.display().to_string();
+        let pool = crate::db::connect(&format!(
+            "sqlite:{}?mode=rwc",
+            dir.join("noite.sqlite").display()
+        ))
+        .await
+        .expect("file db");
+        let slug_id = HashMap::from([("blog".to_string(), "app-id".to_string())]);
+        let slug_env = HashMap::from([("blog.feature".to_string(), "env-1".to_string())]);
+        let flat_hosts =
+            HashMap::from([(flat.clone(), ("app-id".to_string(), "env-1".to_string()))]);
+        let mut requests = RequestIndex::default();
+        super::tick(
+            &pool,
+            &cfg,
+            &slug_id,
+            &slug_env,
+            &HashMap::new(),
+            &flat_hosts,
+            &mut requests,
+        )
+        .await
+        .expect("tick consumes the log");
+        let mut conn = pool.acquire().await.expect("connection");
+        let row =
+            crate::db::get_app_hour(&mut conn, "app-id", "env-1", &super::hour_bucket(ts as i64))
+                .await
+                .expect("read hour")
+                .expect("the flat line created the environment's hour");
+        assert_eq!(row.requests, 1, "only the own flat host counts");
+        assert_eq!(
+            row.last_request_us,
+            ts as i64 * 1_000_000,
+            "the environment's idle clock moved"
+        );
+        assert!(
+            crate::db::get_app_hour(&mut conn, "app-id", "", &super::hour_bucket(ts as i64))
+                .await
+                .expect("read production hour")
+                .is_none(),
+            "a preview request never counts as production traffic"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a host collision the edge's owner keeps the traffic: a tenant slug
+    /// or a verified custom domain that spells a preview's flat host
+    /// attributes to that owner, never to the environment behind the flat
+    /// hostname.
+    #[test]
+    fn flat_preview_host_collisions_keep_the_edge_owner() {
+        let cfg = crate::config::config_for_tests();
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            "victim",
+            "app-victim",
+            "refs/heads/feat",
+            "localhost",
+        );
+        let label = flat
+            .strip_suffix(".localhost")
+            .expect("flat host under the base");
+        let slug_env = HashMap::from([("victim.feat".to_string(), "env-victim".to_string())]);
+        let flat_hosts = HashMap::from([(
+            flat.clone(),
+            ("app-victim".to_string(), "env-victim".to_string()),
+        )]);
+        let attribute = |slug_id: &HashMap<String, String>, domains: &HashMap<String, String>| {
+            super::attribute_host(&flat, &cfg, slug_id, &slug_env, domains, &flat_hosts)
+        };
+        // No collision: the preview owns its host.
+        assert_eq!(
+            attribute(
+                &HashMap::from([("victim".to_string(), "app-victim".to_string())]),
+                &HashMap::new()
+            ),
+            Some(("app-victim".to_string(), "env-victim".to_string()))
+        );
+        // A tenant slug spelling the flat label keeps the host, as the edge
+        // table gives tenant routes priority.
+        assert_eq!(
+            attribute(
+                &HashMap::from([
+                    ("victim".to_string(), "app-victim".to_string()),
+                    (label.to_string(), "app-hijack".to_string()),
+                ]),
+                &HashMap::new()
+            ),
+            Some(("app-hijack".to_string(), String::new()))
+        );
+        // A verified custom domain on the same host wins the same way.
+        assert_eq!(
+            attribute(
+                &HashMap::from([("victim".to_string(), "app-victim".to_string())]),
+                &HashMap::from([(flat.clone(), "app-custom".to_string())])
+            ),
+            Some(("app-custom".to_string(), String::new()))
+        );
+    }
+
+    /// The burst scan attributes exactly the fleets the consuming tail would
+    /// count, flat preview hosts included: a skipped line still touches that
+    /// environment's idle clock, an unknown hash touches nothing.
+    #[test]
+    fn the_burst_scan_agrees_on_flat_preview_fleets() {
+        let cfg = crate::config::config_for_tests();
+        let slug_id = HashMap::from([("blog".to_string(), "app-blog".to_string())]);
+        let slug_env = HashMap::from([("blog.feature".to_string(), "env-1".to_string())]);
+        let flat = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-blog",
+            "refs/heads/feature",
+            "localhost",
+        );
+        let flat_hosts =
+            HashMap::from([(flat.clone(), ("app-blog".to_string(), "env-1".to_string()))]);
+        let scan = |line: &str| {
+            let mut cursor = std::io::Cursor::new(line.as_bytes().to_vec());
+            super::scan_skipped_hosts(
+                &mut cursor,
+                line.len() as u64,
+                &cfg,
+                &slug_id,
+                &slug_env,
+                &HashMap::new(),
+                &flat_hosts,
+            )
+            .expect("scan")
+        };
+        let line = |host: &str| format!("{{\"request\":{{\"host\":\"{host}\",\"uri\":\"/\"}}}}\n");
+        assert_eq!(
+            scan(&line(&flat)),
+            HashSet::from([("app-blog".to_string(), "env-1".to_string())])
+        );
+        let unknown = crate::host::preview_auth::flat_preview_hostname(
+            "blog",
+            "app-blog",
+            "refs/heads/nope",
+            "localhost",
+        );
+        assert!(scan(&line(&unknown)).is_empty());
     }
 
     #[test]
@@ -1360,6 +1673,7 @@ mod tests {
             pool,
             cfg,
             &slug_id,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &mut requests,
@@ -1512,6 +1826,7 @@ mod tests {
             &slug_id,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &mut requests,
         )
         .await
@@ -1532,6 +1847,7 @@ mod tests {
             &pool,
             &cfg,
             &slug_id,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &mut requests,
@@ -1627,6 +1943,7 @@ mod env_tests {
             &slug_id,
             &HashMap::new(),
             &domains,
+            &HashMap::new(),
         )
         .expect("custom host parses");
         assert_eq!(custom.app_id, "app1");
@@ -1637,6 +1954,7 @@ mod env_tests {
             &slug_id,
             &HashMap::new(),
             &domains,
+            &HashMap::new(),
         )
         .expect("case and port do not matter");
         assert_eq!(ported.app_id, "app1");
@@ -1646,7 +1964,8 @@ mod env_tests {
                 &cfg,
                 &slug_id,
                 &HashMap::new(),
-                &domains
+                &domains,
+                &HashMap::new(),
             )
             .is_none(),
             "an unverified host is dropped, never guessed"
@@ -1670,6 +1989,7 @@ mod env_tests {
             &slug_id,
             &slug_env,
             &HashMap::new(),
+            &HashMap::new(),
         )
         .expect("env host parses");
         assert_eq!(env.app_id, "app1");
@@ -1685,6 +2005,7 @@ mod env_tests {
             &slug_id,
             &slug_env,
             &HashMap::new(),
+            &HashMap::new(),
         )
         .expect("tenant host parses");
         assert_eq!(prod.app_id, "app1");
@@ -1695,7 +2016,8 @@ mod env_tests {
                 &cfg,
                 &slug_id,
                 &slug_env,
-                &HashMap::new()
+                &HashMap::new(),
+                &HashMap::new(),
             )
             .is_none(),
             "an unknown label is dropped, never production"
@@ -1706,7 +2028,8 @@ mod env_tests {
                 &cfg,
                 &slug_id,
                 &HashMap::new(),
-                &HashMap::new()
+                &HashMap::new(),
+                &HashMap::new(),
             )
             .is_none(),
             "an environment with no fleet key is dropped"

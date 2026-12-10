@@ -39,11 +39,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 use crate::api::farol_auth::{self, AuthLimits};
 use crate::authority::{self, Access, Scope};
 use crate::config::is_localhost_domain;
-use crate::models::{new_id, now_iso};
+use crate::models::{new_id, now_iso, Environment};
 use crate::{db, AppState};
 
 use super::edge::page;
@@ -114,6 +115,31 @@ pub fn flat_preview_hostname(slug: &str, project_id: &str, source_ref: &str, bas
         preview_hash8(project_id, source_ref)
     )
     .to_lowercase()
+}
+
+/// In-memory index of every environment's canonical flat host under every
+/// tenant base, mapping the exact hostname to its `(app id, environment id)`.
+/// Built once per telemetry tick (never per log line) and once per requests
+/// read, so the access-log tail and the `void project requests` feed
+/// attribute a flat preview host by exact equality — the same rule the edge
+/// table routes it with. Callers still resolve tenant hosts, the legacy
+/// two-level environment host, and verified custom hosts first: the edge
+/// gives those precedence over an environment host that happens to spell
+/// one.
+pub fn flat_host_index<'a>(
+    envs: impl IntoIterator<Item = &'a Environment>,
+    bases: &[String],
+) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    for env in envs {
+        for base in bases {
+            out.insert(
+                flat_preview_hostname(&env.app_slug, &env.app_id, &env.git_ref, base),
+                (env.app_id.clone(), env.id.clone()),
+            );
+        }
+    }
+    out
 }
 
 /// Exact-hostname lookup of a preview environment by its flat host: `host`

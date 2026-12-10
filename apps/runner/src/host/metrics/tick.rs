@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::db;
 use crate::host::accesslog;
 use crate::host::cgroups;
+use crate::host::preview_auth;
 use crate::host::supervisor::{self, ProcMap};
 use crate::models::{App, AppStatus, Environment};
 
@@ -63,6 +64,19 @@ pub async fn tick(
         envs: slug_env,
         shas: fleet_sha,
     };
+    // The canonical flat preview host of every fleet with telemetry, keyed
+    // by exact hostname: the access-log tail attributes a flat host to its
+    // own environment through this map (built once, never scanned per line).
+    // Only fleets that produce telemetry enter, so a never-deployed preview's
+    // parked host never touches an idle clock — the same set the legacy
+    // environment hosts resolve through.
+    let flat_hosts = preview_auth::flat_host_index(
+        envs.iter().filter(|env| {
+            keys.envs
+                .contains_key(&supervisor::env_fleet_key(&env.app_slug, &env.label))
+        }),
+        &cfg.tenant_bases(),
+    );
     // T1.3: aggregation only covers fleets with a live process. A stopped
     // app's sealed Parquet needs no re-scan every 10 s; its status mirrors
     // the supervisor (ensure_fleet marks Running, stop marks Stopped), and a
@@ -78,7 +92,16 @@ pub async fn tick(
     // The tail runs before the ingest so a line already on disk joins its
     // span in the same tick; a line that lands later backfills the stored
     // occurrence when the next tail sees it (host/errors.rs `RequestIndex`).
-    accesslog_step(pool, cfg, &keys.ids, &keys.envs, &domain_id, state).await;
+    accesslog_step(
+        pool,
+        cfg,
+        &keys.ids,
+        &keys.envs,
+        &domain_id,
+        &flat_hosts,
+        state,
+    )
+    .await;
     let (mut touched, new_logs) = ingest_step(pool, cfg, state, &keys, &live_slugs).await;
     compact_step(pool, cfg, state, &keys.ids).await;
     persist_step(pool, &mut touched, new_logs, log_tx).await?;
@@ -342,16 +365,26 @@ async fn ingest_step(
 /// error ingest joins on. Runs before the ingest so a line already on disk
 /// joins its span in the same tick; a line that lands later backfills the
 /// stored occurrence when the tail sees it. Never fails the tick:
+#[allow(clippy::too_many_arguments)]
 async fn accesslog_step(
     pool: &SqlitePool,
     cfg: &Config,
     slug_id: &HashMap<String, String>,
     slug_env: &HashMap<String, String>,
     domain_id: &HashMap<String, String>,
+    flat_hosts: &HashMap<String, (String, String)>,
     state: &mut MetricsState,
 ) {
-    if let Err(e) =
-        accesslog::tick(pool, cfg, slug_id, slug_env, domain_id, &mut state.requests).await
+    if let Err(e) = accesslog::tick(
+        pool,
+        cfg,
+        slug_id,
+        slug_env,
+        domain_id,
+        flat_hosts,
+        &mut state.requests,
+    )
+    .await
     {
         tracing::warn!(error = %e, "access_log");
     }

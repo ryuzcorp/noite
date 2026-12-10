@@ -8,17 +8,24 @@
 //!
 //! The source is the runner's own Caddy access log — the same file the
 //! metrics ingest tails — read per request and attributed by Host to this
-//! app's tenant and environment hosts. Edge-generated responses count:
+//! app's tenant, legacy environment, and canonical flat preview hosts.
+//! Edge-generated responses count:
 //! unlike the metrics counters (which only fold lines the fleet's
 //! `reverse_proxy` answered), this feed includes gate refusals, edge 429s
 //! and error pages, which is exactly the CLI's contract (edge-generated 5xx
-//! included). Custom domains are not attributed yet: traffic on a verified
-//! custom hostname reads as no requests rather than another app's.
+//! included). A flat host is attributed only when it is exactly the hostname
+//! computed from this app's own environment rows and no tenant slug or
+//! verified custom domain owns it (the edge serves that owner there), so a
+//! sibling project's host never leaks in. Custom domains are not attributed
+//! yet: traffic on a verified custom hostname reads as no requests rather
+//! than another app's.
 //!
 //! Bounded: the read takes the file's last megabyte, skips unparseable
 //! lines, caps scanned lines, and clamps `limit` into `1..=1000`. A missing
 //! or unreadable access log reads as no requests, never a 500 — the edge
 //! may legitimately have no log in some installs.
+
+use std::collections::HashSet;
 
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -31,7 +38,9 @@ use serde_json::json;
 
 use crate::{
     authority::{Access, Scope},
+    db,
     host::edge::{parse_edge_slug, parse_env_host},
+    host::preview_auth::{flat_host_index, flat_host_shadowed, normalize_preview_host},
     AppState,
 };
 
@@ -100,6 +109,7 @@ fn parse_request_line(
     line: &str,
     app_slug: &str,
     tenant_bases: &[String],
+    flat_hosts: &HashSet<String>,
     cutoff_ms: i64,
     filter: &StatusFilter,
 ) -> Option<serde_json::Value> {
@@ -111,16 +121,19 @@ fn parse_request_line(
     if host.is_empty() {
         return None;
     }
-    // This app's tenant host, or one of its environment hosts
-    // (`<label>.<slug>.<base>`); anything else belongs to another app
-    // and is skipped.
-    let ours = match parse_edge_slug(host, tenant_bases) {
-        Some(slug) => slug == app_slug,
-        None => match parse_env_host(host, tenant_bases) {
-            Some((slug, _)) => slug == app_slug,
-            None => false,
-        },
-    };
+    // This app's tenant host, one of its legacy environment hosts
+    // (`<label>.<slug>.<base>`), or one of the canonical flat preview hosts
+    // computed from its own environment rows; anything else belongs to
+    // another app and is skipped. A flat host is a single label, so the slug
+    // parser already claims its shape: the exact set decides, never a prefix.
+    let ours = flat_hosts.contains(&normalize_preview_host(host))
+        || match parse_edge_slug(host, tenant_bases) {
+            Some(slug) => slug == app_slug,
+            None => match parse_env_host(host, tenant_bases) {
+                Some((slug, _)) => slug == app_slug,
+                None => false,
+            },
+        };
     if !ours {
         return None;
     }
@@ -181,6 +194,31 @@ fn parse_request_line(
     }))
 }
 
+/// The selected app's own canonical flat preview hosts, normalized. Each is
+/// computed from one of its environment rows with the same generator the
+/// edge table publishes; a host a tenant slug or verified custom domain owns
+/// is left out, matching the edge's precedence (and `flat_host_shadowed`).
+/// One environment read and one shadow check per environment — the files
+/// themselves are filtered against this set in a single pass.
+async fn owned_flat_hosts(state: &AppState, app_id: &str, bases: &[String]) -> HashSet<String> {
+    let Ok(envs) = db::list_environments(&state.pool, app_id).await else {
+        return HashSet::new();
+    };
+    let mut owned = HashSet::new();
+    for host in flat_host_index(envs.iter(), bases).into_keys() {
+        // A read failure fails closed: an unattributed flat host reads as no
+        // requests, never as another owner's traffic.
+        if flat_host_shadowed(&state.pool, bases, &host)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        owned.insert(normalize_preview_host(&host));
+    }
+    owned
+}
+
 pub async fn requests_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -191,6 +229,8 @@ pub async fn requests_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
+    let tenant_bases = state.config.tenant_bases();
+    let flat_hosts = owned_flat_hosts(&state, &app.id, &tenant_bases).await;
     let Some(range_ms) = parse_range_ms(query.since.as_deref().unwrap_or("1h")) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -243,7 +283,6 @@ pub async fn requests_handler(
         return (StatusCode::OK, Json(json!({"data": []}))).into_response();
     }
     let text = String::from_utf8_lossy(&bytes);
-    let tenant_bases = state.config.tenant_bases();
     let mut entries = Vec::new();
     // Chronological file, oldest first: skip a leading partial line (the
     // tail cut lands mid-line), then filter in one pass.
@@ -252,8 +291,14 @@ pub async fn requests_handler(
         lines.next();
     }
     for line in lines.take(MAX_SCANNED_LINES) {
-        if let Some(entry) = parse_request_line(line, &app.slug, &tenant_bases, cutoff_ms, &filter)
-        {
+        if let Some(entry) = parse_request_line(
+            line,
+            &app.slug,
+            &tenant_bases,
+            &flat_hosts,
+            cutoff_ms,
+            &filter,
+        ) {
             entries.push(entry);
         }
     }
@@ -307,6 +352,7 @@ mod tests {
             &line("my-app.localhost", 502, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &StatusFilter {
                 class: Some('5'),
@@ -322,6 +368,7 @@ mod tests {
             &line("other.localhost", 502, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &no_filter(),
         )
@@ -331,6 +378,7 @@ mod tests {
             &line("my-app.localhost", 200, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &StatusFilter {
                 class: Some('5'),
@@ -347,9 +395,99 @@ mod tests {
             &line("preview.my-app.localhost", 200, 1_800_000_000.0),
             "my-app",
             &bases,
+            &HashSet::new(),
             0,
             &no_filter(),
         )
         .is_some());
+    }
+
+    #[test]
+    fn flat_host_attributes_only_when_it_is_this_apps_own() {
+        let bases = vec!["localhost".to_string()];
+        let base = bases.first().expect("base");
+        let own = crate::host::preview_auth::flat_preview_hostname(
+            "my-app",
+            "app-1",
+            "refs/heads/feat-x",
+            base,
+        );
+        let sibling = crate::host::preview_auth::flat_preview_hostname(
+            "other",
+            "app-2",
+            "refs/heads/feat-x",
+            base,
+        );
+        let unknown = crate::host::preview_auth::flat_preview_hostname(
+            "my-app",
+            "app-1",
+            "refs/heads/nope",
+            base,
+        );
+        let own_set = HashSet::from([normalize_preview_host(&own)]);
+        // The exact canonical host is this app's, with or without a port.
+        for host in [own.clone(), format!("{own}:9443")] {
+            assert!(
+                parse_request_line(
+                    &line(&host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &own_set,
+                    0,
+                    &no_filter(),
+                )
+                .is_some(),
+                "own flat host attributes: {host}"
+            );
+        }
+        for host in [&sibling, &unknown] {
+            assert!(
+                parse_request_line(
+                    &line(host, 200, 1_800_000_000.0),
+                    "my-app",
+                    &bases,
+                    &own_set,
+                    0,
+                    &no_filter(),
+                )
+                .is_none(),
+                "a sibling or unknown flat host never attributes: {host}"
+            );
+        }
+        // A sibling project's read never sees this app's host either.
+        let sibling_set = HashSet::from([normalize_preview_host(&sibling)]);
+        assert!(parse_request_line(
+            &line(&own, 200, 1_800_000_000.0),
+            "other",
+            &bases,
+            &sibling_set,
+            0,
+            &no_filter(),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_shadowed_flat_host_is_not_this_apps() {
+        // The set `owned_flat_hosts` builds leaves out a host a tenant slug
+        // or verified custom domain owns; the parser must then skip it even
+        // though it is the canonical hostname for our own environment row.
+        let bases = vec!["localhost".to_string()];
+        let base = bases.first().expect("base");
+        let shadowed = crate::host::preview_auth::flat_preview_hostname(
+            "my-app",
+            "app-1",
+            "refs/heads/feat-x",
+            base,
+        );
+        assert!(parse_request_line(
+            &line(&shadowed, 200, 1_800_000_000.0),
+            "my-app",
+            &bases,
+            &HashSet::new(),
+            0,
+            &no_filter(),
+        )
+        .is_none());
     }
 }

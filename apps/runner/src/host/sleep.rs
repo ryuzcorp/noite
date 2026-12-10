@@ -1186,6 +1186,7 @@ mod tests {
             &slug_id,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &mut requests,
         )
         .await
