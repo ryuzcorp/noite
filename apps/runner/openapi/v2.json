@@ -334,6 +334,29 @@
         ],
         "type": "object"
       },
+      "CellView": {
+        "properties": {
+          "cell": {
+            "type": "string"
+          },
+          "epoch": {
+            "description": "Source epoch: the destination writer starts at `epoch + 1`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node": {
+            "description": "Source owner node (`\"\"` for a released record).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cell",
+          "node",
+          "epoch"
+        ],
+        "type": "object"
+      },
       "CloseBody": {
         "description": "`POST .../close`.",
         "properties": {
@@ -958,6 +981,35 @@
         ],
         "type": "object"
       },
+      "D1View": {
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "integrityCheck": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "key",
+          "size",
+          "sha256",
+          "integrityCheck"
+        ],
+        "type": "object"
+      },
       "D1WriteBody": {
         "properties": {
           "key": {
@@ -1069,6 +1121,25 @@
         },
         "required": [
           "deployments"
+        ],
+        "type": "object"
+      },
+      "DestinationView": {
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket",
+          "prefix"
         ],
         "type": "object"
       },
@@ -1349,6 +1420,116 @@
           "cancelled",
           "output",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "ExportBody": {
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/ExportDestination"
+          },
+          "operationKey": {
+            "description": "Stable operation identity (1..=128 bytes). A replay with the same key\nand body returns the stored receipt; a different body is a 409.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationKey",
+          "destination"
+        ],
+        "type": "object"
+      },
+      "ExportDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "description": "Destination bucket.",
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "Destination S3 endpoint. Must match `NOITE_TRANSFER_DEST_ENDPOINT`'s\norigin; credentials for it come from the runner's environment.",
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Key prefix under the bucket; empty means the bucket root.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "ExportReceipt": {
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/CellView"
+            },
+            "type": "array"
+          },
+          "d1": {
+            "items": {
+              "$ref": "#/components/schemas/D1View"
+            },
+            "type": "array"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/DestinationView"
+          },
+          "git": {
+            "$ref": "#/components/schemas/GitView"
+          },
+          "manifestKey": {
+            "type": "string"
+          },
+          "manifestSha256": {
+            "type": "string"
+          },
+          "manifestSize": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "objects": {
+            "description": "Every exported object except the manifest itself.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operationKey": {
+            "type": "string"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "secrets": {
+            "$ref": "#/components/schemas/SecretsView"
+          }
+        },
+        "required": [
+          "operationKey",
+          "projectId",
+          "destination",
+          "manifestKey",
+          "manifestSha256",
+          "manifestSize",
+          "objects",
+          "bytes",
+          "cells",
+          "d1",
+          "git",
+          "secrets"
         ],
         "type": "object"
       },
@@ -1659,6 +1840,53 @@
         },
         "required": [
           "commits"
+        ],
+        "type": "object"
+      },
+      "GitView": {
+        "properties": {
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`exported` or `empty` (no mirror/refs to export).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
         ],
         "type": "object"
       },
@@ -3407,6 +3635,30 @@
           "sha",
           "matches",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "SecretsView": {
+        "properties": {
+          "exported": {
+            "description": "Always false: sealed values never leave the instance.",
+            "type": "boolean"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resetRequired": {
+            "description": "True: the destination must re-set every name below.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exported",
+          "resetRequired",
+          "names"
         ],
         "type": "object"
       },
@@ -10383,6 +10635,68 @@
               }
             },
             "description": "Production plus preview targets"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/transfer/export": {
+      "post": {
+        "operationId": "export_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportReceipt"
+                }
+              }
+            },
+            "description": "Export finished (or an idempotent replay returned the stored receipt)"
+          },
+          "400": {
+            "description": "Malformed destination/operation key, or no transfer destination configured"
+          },
+          "401": {
+            "description": "No valid runner grant"
+          },
+          "403": {
+            "description": "Grant is not instance:state/admin or not scoped to this project"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "409": {
+            "description": "Idempotency conflict, export in progress/failed, or a copy failed verification"
+          },
+          "500": {
+            "description": "Object store, git, D1 or local spool failure"
           }
         },
         "security": [
