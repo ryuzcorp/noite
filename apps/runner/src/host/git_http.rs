@@ -2551,8 +2551,39 @@ mod tests {
     /// grows by far less than the pack (the old full-read-then-copy path
     /// held two copies, ~96 MiB). No `received.pack` second copy is ever
     /// written — the pack reaches `index-pack` straight from the spool.
+    /// Set in the isolated child so the probe body runs instead of
+    /// re-spawning itself.
+    const RSS_CHILD_ENV: &str = "NOITE_FF_LARGE_PACK_CHILD";
+    /// The exact harness name, for the child's `--exact` filter.
+    const RSS_TEST_NAME: &str =
+        "host::git_http::tests::fast_forward_streams_a_large_pack_with_bounded_memory";
+
     #[tokio::test]
     async fn fast_forward_streams_a_large_pack_with_bounded_memory() {
+        // RSS is process-wide and the test harness runs tests in parallel
+        // threads: another test's allocation inside the measurement window
+        // made this probe flake on main (run 48450258504, RSS assertion).
+        // Run this probe alone in a fresh child so the delta measures only
+        // the pack path; a buffering regression still fails the same bound.
+        if std::env::var_os(RSS_CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let out = std::process::Command::new(exe)
+                .args(["--exact", RSS_TEST_NAME, "--nocapture", "--test-threads=1"])
+                .env(RSS_CHILD_ENV, "1")
+                .output()
+                .expect("spawn the isolated bounded-memory probe");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "isolated bounded-memory probe failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            );
+            assert!(
+                stdout.contains("bounded-memory probe:"),
+                "the child ran no probe body (filter matched nothing)\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+            );
+            return;
+        }
         let guard = temp_dir("ff-large-pack");
         let dir = guard.path().to_path_buf();
         let bare = dir.join("t.git");
@@ -2612,6 +2643,7 @@ mod tests {
             pkt_line_bytes(format!("{a} {b} refs/heads/main\0report-status\n").as_bytes());
         head.extend_from_slice(b"0000");
         let path = dir.join("push-big.pack");
+        let pack_len = pack.len();
         std::fs::write(&path, [head.clone(), pack].concat()).expect("spool");
         std::fs::remove_file(&blob).expect("free the worktree blob");
         let spooled = SpooledPush { path, head };
@@ -2620,10 +2652,17 @@ mod tests {
         let refused = ff_updates_allowed(&bare, &updates, &spooled, &dir).await;
         let after = rss_kib();
         assert_eq!(refused, None, "the large child pack fast-forwards");
+        let delta = after.saturating_sub(before);
+        // Isolated process: the only allocations in this window are the pack
+        // path itself. The bound stays strict — a load-then-copy regression
+        // (~2x48 MiB) is far past it.
         assert!(
-            after.saturating_sub(before) < 32 * 1024,
-            "RSS grew by {} KiB across a 48 MiB pack; the pack must stream, not load",
-            after.saturating_sub(before)
+            delta < 32 * 1024,
+            "RSS grew by {delta} KiB across a 48 MiB pack; the pack must stream, not load"
+        );
+        println!(
+            "bounded-memory probe: RSS delta {delta} KiB across {} bytes",
+            pack_len
         );
         assert!(
             quarantine_dirs(&dir).is_empty(),
