@@ -282,6 +282,23 @@ pub async fn get_success_branch_deploy(
         .await
 }
 
+/// Persist the measured tenant builder stage on one deploy row (monotonic
+/// install/build milliseconds). The update never touches `status`, `log` or
+/// the `created_at`→`updated_at` span, and only applies while the row is
+/// still in flight: a sweep that already closed it keeps NULL (unknown)
+/// instead of attaching a measurement to an abandoned attempt.
+pub async fn set_deploy_build_stage_ms(pool: &SqlitePool, id: &str, ms: i64) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE deploy SET build_stage_ms = ? \
+         WHERE id = ? AND status IN ('queued', 'building', 'deploying')",
+    )
+    .bind(ms)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What one [`upsert_deploy`] did: the row's id, whether the write landed,
 /// and — when it did not — the terminal status that closed the row first.
 pub struct DeployUpsert {
@@ -1114,6 +1131,105 @@ mod tests {
             !detail.contains("USE TEMP B-TREE"),
             "no sort: the index carries newest-first order, plan was: {detail}"
         );
+        pool.close().await;
+    }
+
+    /// The measured builder stage is its own persisted fact: it never
+    /// inherits the admission→terminal span (queue, staging, activation),
+    /// an unknown run stays NULL instead of 0, and a row another writer
+    /// already closed keeps what it had.
+    #[tokio::test]
+    async fn build_stage_measurement_is_its_own_column() {
+        let pool = crate::db::connect("sqlite::memory:").await.expect("db");
+        let app = seed_app(&pool, "stagemeter").await;
+        let queued = upsert_deploy(
+            &pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Queued,
+            Some("abc1234"),
+            "▸ queued\n",
+        )
+        .await
+        .expect("queue");
+        let id = queued.id.clone();
+        upsert_deploy(
+            &pool,
+            Some(&id),
+            &app.id,
+            None,
+            DeployStatus::Building,
+            Some("abc1234"),
+            "▸ install\n",
+        )
+        .await
+        .expect("building");
+        // Backdate admission so the row's `created_at`→`updated_at` span is
+        // an hour while the measured builder stage is 250 ms: a value copied
+        // from the span would not be 250.
+        sqlx::query("UPDATE deploy SET created_at = ? WHERE id = ?")
+            .bind("2026-01-01T00:00:00.000Z")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .expect("backdate");
+        set_deploy_build_stage_ms(&pool, &id, 250)
+            .await
+            .expect("persist stage");
+
+        let (ms, created): (Option<i64>, String) =
+            sqlx::query_as("SELECT build_stage_ms, created_at FROM deploy WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .expect("read row");
+        assert_eq!(ms, Some(250), "the measured stage is stored verbatim");
+        assert_eq!(
+            created, "2026-01-01T00:00:00.000Z",
+            "the persisted measurement must not rewrite the row's timestamps"
+        );
+
+        // A terminal row does not take a late measurement.
+        upsert_deploy(
+            &pool,
+            Some(&id),
+            &app.id,
+            None,
+            DeployStatus::Success,
+            Some("abc1234"),
+            "✓ live\n",
+        )
+        .await
+        .expect("close");
+        set_deploy_build_stage_ms(&pool, &id, 999)
+            .await
+            .expect("late write is a no-op");
+        let ms: Option<i64> = sqlx::query_scalar("SELECT build_stage_ms FROM deploy WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("read after close");
+        assert_eq!(ms, Some(250), "a closed row keeps its measurement");
+
+        // A row that never reached the builder stays unknown, never 0.
+        let unknown = upsert_deploy(
+            &pool,
+            None,
+            &app.id,
+            None,
+            DeployStatus::Queued,
+            Some("def5678"),
+            "▸ queued\n",
+        )
+        .await
+        .expect("second queue");
+        let ms: Option<i64> = sqlx::query_scalar("SELECT build_stage_ms FROM deploy WHERE id = ?")
+            .bind(&unknown.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read unknown");
+        assert_eq!(ms, None, "no builder stage is NULL, never 0");
         pool.close().await;
     }
 }

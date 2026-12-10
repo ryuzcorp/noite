@@ -1387,4 +1387,82 @@ mod tests {
         assert_eq!(status, StatusCode::GONE);
         assert_eq!(body["code"], "build_receipt_expired");
     }
+
+    /// The measured builder stage persists on a running build row and
+    /// survives the terminal close; a row that never ran the builder stays
+    /// NULL (unknown, never 0) and a late write cannot attach to a row
+    /// another writer already closed.
+    #[tokio::test]
+    async fn build_stage_measurement_persists_only_while_running() {
+        let h = Harness::new().await;
+        let app = h.seed_app("builds-stage").await;
+        let now = now_iso();
+        let id = crate::models::new_id();
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at, started_at) \
+             VALUES (?, ?, 'refs/drafts/d1', ?, 'build-checks/builds-stage/x.bundle', 'running', '', 0, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&app.id)
+        .bind("a".repeat(40))
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        builds::set_build_stage_ms(&h.state.pool, &id, 321)
+            .await
+            .expect("persist stage");
+        let ms: Option<i64> =
+            sqlx::query_scalar("SELECT build_stage_ms FROM project_build WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(ms, Some(321));
+
+        // The terminal close keeps the measured value; a late write is a
+        // no-op because the row is no longer running.
+        builds::close(&h.state.pool, &id, builds::SUCCESS, None, "✓ build ok\n")
+            .await
+            .expect("close");
+        builds::set_build_stage_ms(&h.state.pool, &id, 999)
+            .await
+            .expect("late write is a no-op");
+        let ms: Option<i64> =
+            sqlx::query_scalar("SELECT build_stage_ms FROM project_build WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(ms, Some(321), "a closed row keeps its measurement");
+
+        // A queued row never ran the builder: unknown stays NULL.
+        let queued = crate::models::new_id();
+        sqlx::query(
+            "INSERT INTO project_build \
+             (id, project_id, source_ref, sha, input_key, status, log, log_truncated, created_at, updated_at) \
+             VALUES (?, ?, 'refs/drafts/d1', ?, '', 'queued', '', 0, ?, ?)",
+        )
+        .bind(&queued)
+        .bind(&app.id)
+        .bind("a".repeat(40))
+        .bind(&now)
+        .bind(&now)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        builds::set_build_stage_ms(&h.state.pool, &queued, 42)
+            .await
+            .expect("queued row ignores the write");
+        let ms: Option<i64> =
+            sqlx::query_scalar("SELECT build_stage_ms FROM project_build WHERE id = ?")
+                .bind(&queued)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(ms, None, "no builder stage is NULL, never 0");
+    }
 }

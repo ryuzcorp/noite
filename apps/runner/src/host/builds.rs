@@ -224,6 +224,19 @@ pub async fn close(
     Ok(done.rows_affected() == 1)
 }
 
+/// Persist the measured tenant builder stage on one build row. The update
+/// never touches status/logs and only applies while the row is still
+/// `running`: a sweep or restart that already closed it keeps NULL (unknown)
+/// instead of attaching a measurement to an abandoned attempt.
+pub(crate) async fn set_build_stage_ms(pool: &SqlitePool, id: &str, ms: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE project_build SET build_stage_ms = ? WHERE id = ? AND status = 'running'")
+        .bind(ms)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// The oldest queued rows this tick may consider (a busy app's row must not
 /// starve another project's build).
 async fn queued_ids(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
@@ -808,7 +821,8 @@ async fn run_build(
         ),
     )
     .await?;
-    let staged = deploy::run_build_stage(
+    let mut stage_ms = None;
+    let staged_res = deploy::run_build_stage(
         pool,
         cfg,
         app,
@@ -816,8 +830,22 @@ async fn run_build(
         work,
         &src,
         &mut log,
+        &mut stage_ms,
     )
-    .await?;
+    .await;
+    // Record the measured builder stage on the running row before the worker
+    // closes it. Guarded to an in-flight row: a sweep that already closed it
+    // (or a restart) leaves NULL (unknown) instead of 0.
+    if let Some(ms) = stage_ms {
+        if let Err(e) = set_build_stage_ms(pool, &row.id, ms).await {
+            tracing::warn!(
+                build_id = %row.id,
+                error = %format!("{e:#}"),
+                "build check: stage measurement not persisted"
+            );
+        }
+    }
+    let staged = staged_res?;
     // Deploy-root parity: the exact containment rule the deploy applies
     // after taking the tree back (canonical root inside the worktree, no
     // symlinked config), so a tree the check calls ok is one the deploy would

@@ -39,6 +39,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_301_to_302(conn).await?;
                 version = 302;
             }
+            302 => {
+                step_302_to_303(conn).await?;
+                version = 303;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -255,6 +259,47 @@ pub(crate) async fn step_301_to_302(conn: &mut SqliteConnection) -> anyhow::Resu
     Ok(())
 }
 
+/// 302 → 303: add the nullable `build_stage_ms` builder-stage measurement to
+/// `deploy` and `project_build` (the persisted monotonic install/build time
+/// per attempt; NULL means unknown). Additive `ALTER TABLE ADD COLUMN`;
+/// SQLite refuses a duplicate column, so each is guarded by
+/// `pragma_table_info` and a crash between the ALTER and the stamp re-runs
+/// cleanly.
+///
+/// A database without either table (only the narrow identity fixtures) skips
+/// it: the schema apply that follows creates the full table shape.
+pub(crate) async fn step_302_to_303(conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    for table in ["deploy", "project_build"] {
+        let present: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("probe {table} before the additive step"))?;
+        if present == 0 {
+            continue;
+        }
+        let exists: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?"
+        )))
+        .bind("build_stage_ms")
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("probe {table}.build_stage_ms"))?;
+        if exists == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} ADD COLUMN build_stage_ms INTEGER"
+            )))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("add {table}.build_stage_ms"))?;
+        }
+    }
+    tracing::info!("migrated deploy/project_build to schema 303 (build_stage_ms)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,12 +513,59 @@ mod tests {
         assert_eq!(kept, (120, 512, 900));
     }
 
+    /// The additive 302 → 303 step keeps deploy/build rows and adds the
+    /// nullable measurement to both; a second run (a crash before the stamp)
+    /// is a no-op and unmeasured rows stay NULL, never 0.
+    #[tokio::test]
+    async fn migrate_302_to_303_adds_build_stage_and_keeps_rows() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE deploy (
+               id TEXT PRIMARY KEY NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             INSERT INTO deploy (id, created_at) VALUES ('dep-1', '2026-01-01T00:00:00.000Z');
+             CREATE TABLE project_build (
+               id TEXT PRIMARY KEY NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             INSERT INTO project_build (id, created_at) VALUES ('build-1', '2026-01-01T00:00:00.000Z');
+             PRAGMA main.user_version = 302;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("302 deploy/build fixture");
+        step_302_to_303(&mut conn).await.expect("first step");
+        step_302_to_303(&mut conn).await.expect("re-run is a no-op");
+        for table in ["deploy", "project_build"] {
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('{table}') WHERE name = 'build_stage_ms'"
+            )))
+            .fetch_all(&mut conn)
+            .await
+            .expect("column");
+            assert_eq!(columns, vec!["build_stage_ms".to_string()], "{table}");
+        }
+        let deploy: Option<i64> =
+            sqlx::query_scalar("SELECT build_stage_ms FROM deploy WHERE id = 'dep-1'")
+                .fetch_one(&mut conn)
+                .await
+                .expect("deploy row kept");
+        assert_eq!(deploy, None, "an unmeasured deploy is NULL, never 0");
+        let build: Option<i64> =
+            sqlx::query_scalar("SELECT build_stage_ms FROM project_build WHERE id = 'build-1'")
+                .fetch_one(&mut conn)
+                .await
+                .expect("project_build row kept");
+        assert_eq!(build, None, "an unmeasured build is NULL, never 0");
+    }
+
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 302, 303)
+        let err = run(&mut conn, 303, 304)
             .await
-            .expect_err("no 302->303 step");
+            .expect_err("no 303->304 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
     }
