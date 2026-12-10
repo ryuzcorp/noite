@@ -529,6 +529,25 @@ async fn root_mode_keeps_root_keys_for_fleets_only_in_single() {
             .is_none(),
         "multi release runs only with scoped keys"
     );
+    // Hosted refuses the root keys where it matters: boot rejects the
+    // provider, and a fleet spawn on an install that got past boot still
+    // gets no root key.
+    let mut hosted = single.clone();
+    hosted.tenancy = Tenancy::Hosted;
+    let error = fleet_credentials(&pool, &hosted, &app_scope())
+        .await
+        .expect_err("hosted never hands a fleet the root keys");
+    assert!(
+        format!("{error:#}").contains("NOITE_TENANCY=hosted"),
+        "the refusal names hosted: {error:#}"
+    );
+    assert!(
+        tenant_process_credentials(&pool, &hosted, &app_scope())
+            .await
+            .expect("release")
+            .is_none(),
+        "hosted release runs only with scoped keys"
+    );
     pool.close().await;
 }
 

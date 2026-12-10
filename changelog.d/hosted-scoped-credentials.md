@@ -1,0 +1,3 @@
+### Changed
+
+- `NOITE_TENANCY=hosted` fails closed on bucket credentials: the boot refuses unless the object-store provider resolves scoped (`NOITE_CREDENTIAL_PROVIDER=r2` with `NOITE_R2_ACCOUNT_ID`/`NOITE_R2_API_TOKEN`, or an IAM provider for the store) instead of warning when tenant fleets would hold the root keys. An explicit `root`, R2 without the temporary-credentials inputs, and an `auto` probe that resolves to root all stop the boot, naming the fix; `multi` and `single` keep their explicit, warned root mode unchanged. `/ready` reports the root mode as an isolation failure on a hosted process, and a fleet spawn refuses the root keys as the last guard.

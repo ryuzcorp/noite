@@ -15,7 +15,9 @@
 //!   whose grants also carry the session token fleets need).
 //! - **root**: no provider. Fleets keep the root keys exactly as before and
 //!   release commands run only in `single` tenancy. Explicit, surfaced in
-//!   the boot log, `/ready`, the isolation status and `make doctor`.
+//!   the boot log, `/ready`, the isolation status and `make doctor`. Never
+//!   reachable in `hosted` tenancy: boot refuses it and a fleet spawn asks
+//!   for scoped keys.
 //!
 //! Lifecycle: a key is minted lazily by [`ensure`] the first time a scope
 //! needs one (app create, its first fleet spawn or deploy — an install that
@@ -31,7 +33,8 @@
 //!   their env): scoped keys; root keys only with `NOITE_TENANCY=single`.
 //!   See [`tenant_process_credentials`].
 //! - **Fleets** (cello holds the key in its own process; Worker code cannot
-//!   read the process env): the scope's own key, else root in `root` mode.
+//!   read the process env): the scope's own key, else root in `root` mode —
+//!   except `hosted`, which refuses root (boot and this spawn path).
 //!   See [`fleet_credentials`].
 //!
 //! Rows are AES-256-GCM under a context-separated subkey of the instance
@@ -658,7 +661,9 @@ fn unresolved() -> anyhow::Error {
 }
 
 /// Keys for a tenant fleet's cello: the scope's own key, or the root keys
-/// when the install runs the `root` provider.
+/// when the install runs the `root` provider. `hosted` never hands a fleet
+/// the root keys — the boot refuses that provider, and this is the last
+/// guard for a fleet spawn on an install that somehow got past it.
 pub async fn fleet_credentials(
     pool: &sqlx::SqlitePool,
     cfg: &Config,
@@ -666,6 +671,10 @@ pub async fn fleet_credentials(
 ) -> anyhow::Result<AppCredentials> {
     match &cfg.credentials {
         Credentials::Scoped(provider) => ensure(pool, cfg, provider.as_ref(), scope).await,
+        Credentials::Root { reason } if cfg.tenancy.is_hosted() => Err(anyhow::anyhow!(
+            "NOITE_TENANCY=hosted refuses the root bucket keys for a fleet ({reason}); \
+             scoped credentials are required"
+        )),
         Credentials::Root { .. } => Ok(root_keys(cfg)),
         Credentials::Detect => Err(unresolved()),
     }
