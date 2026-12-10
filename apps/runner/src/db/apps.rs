@@ -1090,6 +1090,13 @@ pub async fn delete_app(pool: &SqlitePool, id: &str) -> sqlx::Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // Transfer import claims key on the destination project id with no FK.
+    // A deleted project must not leave a `running`/`failed` claim behind that
+    // a later project could never see or clear.
+    sqlx::query("DELETE FROM main.transfer_import WHERE project_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM main.app WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)
@@ -1709,5 +1716,39 @@ mod tests {
             "a concurrent writer failed the delete: {failed:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A transfer import claim keys on the destination project with no FK;
+    /// deleting the project must clear it, or the claim orphans forever and a
+    /// stale `running` row can outlive its project.
+    #[tokio::test]
+    async fn delete_app_purges_transfer_import_claims() {
+        let pool = connect("sqlite::memory:").await.expect("memory db");
+        insert_app(&pool, "imported", "imported", "imported.localhost").await;
+        sqlx::query(
+            "INSERT INTO main.transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES ('imported', 'move-1', 'test', 'hash', 'running', NULL, '2026-01-01T00:00:00.000Z', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("claim");
+        sqlx::query(
+            "INSERT INTO main.transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES ('imported', 'move-2', 'test', 'hash2', 'failed', NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("failed claim");
+
+        delete_app(&pool, "imported").await.expect("delete");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM main.transfer_import WHERE project_id = ?")
+                .bind("imported")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+        assert_eq!(rows, 0, "every claim for the deleted project is gone");
     }
 }

@@ -1,0 +1,15 @@
+### Fixed
+
+- **Transfer import dials only allowlisted artifact hosts.** The request-supplied source endpoint must be one of the runner's own configured store endpoints (`S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, `NOITE_TRANSFER_DEST_ENDPOINT`) or a `host[:port]` entry in `NOITE_TRANSFER_SOURCE_HOSTS`; anything else is a `400` before DNS or a credentialed request. An allowed hostname is resolved once and the S3 client is pinned to that address, and a hostname resolving to loopback/link-local/metadata is refused unless it is a configured endpoint or an IP literal. Redirects stay unfollowed (typed store failure).
+
+- **The final import transaction re-proofs the full emptiness predicate.** A deploy, domain, preview, D1, event, env/sealed row or other tenant row that appears while objects are installing now fails the import with `409 transfer_destination_not_empty` instead of being overwritten by the metadata commit.
+
+- **Bounded imports and crash recovery.** One import is capped by `NOITE_TRANSFER_IMPORT_MAX_OBJECTS` (default 100000) and `NOITE_TRANSFER_IMPORT_MAX_BYTES` (default 100 GiB), the work volume is checked for the artifact's declared bytes before spooling (`409 transfer_import_spool_full`), and the whole install is bounded by `NOITE_TRANSFER_IMPORT_DEADLINE_SECS` (default 1800, at most 3300) with a typed `409 transfer_import_timeout`. Stale `transfer/import-*` spool directories are swept on boot and before each import.
+
+- **An operator can abandon a stuck claim** before the one-hour stale lease with `POST /v2/projects/{id}/transfer/import/abandon` and its `operationKey` (same `project:deploy` grant). The update is token-fenced on the claim's own `started_at` (typed `transfer_claim_missing`, `transfer_claim_not_running`, `transfer_claim_lost`), closes the claim `failed`, and clears the destination's partial fleet/git state.
+
+- **Refs-only git artifacts import.** The installed HEAD is compared only when the manifest declares `git.head`, so a valid `git bundle create --all` export without a detached HEAD no longer fails. An empty git artifact now purges any pre-existing local WAL mirror for the slug instead of leaving history the source never had.
+
+- **The git-tip watcher never auto-deploys a non-active project.** Push notifications and the fallback tip sweep skip a project whose edge state is not `active` (an absent row is active), so a successful import into a `held` destination no longer starts a fleet/deploy seconds later; the tip stays in the store and the first sweep after activation deploys it normally. `db::delete_app` now also purges `transfer_import` claims for the deleted project (no FK), so they cannot orphan.
+
+- Docs: corrected the transfer-import concurrency claim (per-project in-process lock plus the `(project_id, operation_key)` claim row, not a database-wide guarantee), documented the allowlist, bounds, deadline and abandon route, and made the same-slug requirement explicit (cross-slug is `transfer_manifest_invalid`; the order is export → delete source → create held destination with the same slug → import/verify/activate) in the import page and the movement contract.

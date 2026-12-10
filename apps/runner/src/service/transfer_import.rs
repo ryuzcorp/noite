@@ -28,8 +28,9 @@
 //!   ever activated: the owner activates and re-sets secrets afterwards.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,7 +38,10 @@ use utoipa::ToSchema;
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
-use crate::config::{canonical_transfer_endpoint, Config};
+use crate::config::{
+    canonical_transfer_endpoint, endpoint_host_port, transfer_source_host_allowed,
+    transfer_source_is_configured, Config,
+};
 use crate::db;
 use crate::host::transfer::{self as storage, Fetched, Keys, Store};
 use crate::host::{exec, s3};
@@ -65,8 +69,20 @@ pub const MAX_IMPORT_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SPOOL_DIR: &str = "transfer";
 
 /// A stale `running` row may be reclaimed after this lease (the same horizon
-/// as the exporter). A live import finishes far inside it.
+/// as the exporter). A live import finishes far inside it: the configured
+/// deadline is capped at 3300 s.
 const STALE_RUNNING_SECS: i64 = 3600;
+
+/// An import spool directory older than this has no live owner: the import
+/// deadline is capped below the stale-claim lease, and the mtime advances
+/// with every spool file. The sweep runs on boot and before each import, so
+/// a killed runner never accumulates `transfer/import-*` directories.
+const ORPHAN_SPOOL_SECS: u64 = STALE_RUNNING_SECS as u64 + 300;
+
+/// Extra free space the spool check keeps beyond the receipt's declared
+/// artifact bytes (the manifest, project document, git scratch and filesystem
+/// slack are not all counted in that total).
+const SPOOL_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Where the artifact objects live and how to read them. Supplied in the
 /// request, never inferred from this runner's own bucket.
@@ -137,6 +153,25 @@ pub struct ImportReceipt {
     /// Always `held`: an import never activates the project.
     pub state: String,
     pub warnings: Vec<String>,
+}
+
+/// Operator request to close a stuck import claim before the stale lease.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AbandonBody {
+    /// The `operationKey` of the running import claim.
+    pub operation_key: String,
+}
+
+/// Result of abandoning a stuck claim. The destination stays `held`; the
+/// operation key is closed `failed` and cannot be retried, so a fresh key
+/// starts the next import.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AbandonReceipt {
+    pub operation_key: String,
+    pub project_id: String,
+    pub status: String,
 }
 
 /// Everything the destination must be empty of before a fresh import. The
@@ -361,7 +396,9 @@ async fn import_inner(
         ));
     }
     let key = idem_key(&body.operation_key)?;
-    let source = build_source(&state.config, &body.source).map_err(Failure::into_api)?;
+    let source = build_source(&state.config, &body.source)
+        .await
+        .map_err(Failure::into_api)?;
     if source_overlaps_destination(&state.config, &app, &source) {
         audit(state, access, &app.id, "denied").await;
         return Err(ApiError::bad(
@@ -377,7 +414,10 @@ async fn import_inner(
         operation_key: body.receipt.operation_key.clone(),
         fence_id: body.receipt.fence_id.clone(),
         receipt: body.receipt.clone(),
-        limits: ArtifactLimits::default(),
+        limits: ArtifactLimits {
+            max_objects: state.config.transfer_import.max_objects,
+            max_bytes: state.config.transfer_import.max_bytes,
+        },
         strict_inventory: false,
     };
     let hash = body_hash(&app.id, &source, &body.receipt);
@@ -465,7 +505,7 @@ async fn import_inner(
             Ok(Some(reason)) => {
                 // Leave the key unused: cleanup of foreign rows/objects is the
                 // operator's decision, and the same key may retry afterwards.
-                abandon(&state.pool, &app.id, &key, &token).await;
+                release_claim(&state.pool, &app.id, &key, &token).await;
                 audit(state, access, &app.id, "denied").await;
                 return Err(ApiError::conflict_code(
                     "transfer_destination_not_empty",
@@ -473,24 +513,56 @@ async fn import_inner(
                 ));
             }
             Err(error) => {
-                abandon(&state.pool, &app.id, &key, &token).await;
+                release_claim(&state.pool, &app.id, &key, &token).await;
                 audit(state, access, &app.id, "failed").await;
                 return Err(error.into_api());
             }
         }
     }
 
-    let spool = exec::work_root(&state.config).join(SPOOL_DIR).join(format!(
-        "import-{}-{}",
-        app.slug,
-        crate::models::new_id()
-    ));
+    // A killed runner leaves its spool behind (no `Drop` runs). Sweep stale
+    // directories before adding another one; the boot path runs the same
+    // sweep so they are reaped even when no import follows.
+    sweep_orphaned_spools(&state.config).await;
+    let spool_root = exec::work_root(&state.config).join(SPOOL_DIR);
+    if let Err(error) = tokio::fs::create_dir_all(&spool_root).await {
+        mark_failed(&state.pool, &app.id, &key, &token).await;
+        audit(state, access, &app.id, "failed").await;
+        return Err(api_internal(error));
+    }
+    if let Err(error) = ensure_spool_capacity(&spool_root, body.receipt.bytes) {
+        mark_failed(&state.pool, &app.id, &key, &token).await;
+        audit(state, access, &app.id, "failed").await;
+        return Err(error.into_api());
+    }
+    let spool = spool_root.join(format!("import-{}-{}", app.slug, crate::models::new_id()));
     if let Err(error) = tokio::fs::create_dir_all(&spool).await {
         mark_failed(&state.pool, &app.id, &key, &token).await;
         audit(state, access, &app.id, "failed").await;
         return Err(api_internal(error));
     }
-    let result = install(state, &app, &source, &expected, &key, &token, &spool).await;
+    let deadline = Duration::from_secs(state.config.transfer_import.deadline_secs);
+    let result = match tokio::time::timeout(
+        deadline,
+        install(state, &app, &source, &expected, &key, &token, &spool),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                deadline_secs = state.config.transfer_import.deadline_secs,
+                "transfer import exceeded its deadline"
+            );
+            Err(Failure::Conflict {
+                code: "transfer_import_timeout",
+                message: format!(
+                    "the import exceeded its {} s deadline; the destination was cleared and stays held",
+                    state.config.transfer_import.deadline_secs
+                ),
+            })
+        }
+    };
     let _ = tokio::fs::remove_dir_all(&spool).await;
 
     match result {
@@ -643,6 +715,16 @@ async fn install(
             code: "transfer_git_mismatch",
             message: "the artifact declares an exported git history without a bundle".into(),
         });
+    } else {
+        // An empty artifact carries no history. The destination proved empty
+        // above, so any local WAL mirror for this slug is an orphan from a
+        // deleted or failed project; clear it instead of leaving git state the
+        // source never had.
+        state
+            .wal
+            .purge(&app.slug)
+            .await
+            .map_err(|error| Failure::Internal(error.into()))?;
     }
 
     // The destination must still be held right before its metadata is
@@ -1023,12 +1105,17 @@ async fn install_git(
             message: "the installed mirror refs differ from the manifest".into(),
         });
     }
-    let installed_head = head_sha(&mirror).await?;
-    if installed_head != git.head {
-        return Err(Failure::Conflict {
-            code: "transfer_git_mismatch",
-            message: "the installed mirror HEAD differs from the manifest".into(),
-        });
+    // A refs-only export declares no HEAD (`git bundle create --all` carries
+    // refs, not a detached head). Compare the installed HEAD only when the
+    // manifest declared one; an empty `head` must not reject a valid export.
+    if let Some(head) = &git.head {
+        let installed_head = head_sha(&mirror).await?;
+        if installed_head.as_deref() != Some(head.as_str()) {
+            return Err(Failure::Conflict {
+                code: "transfer_git_mismatch",
+                message: "the installed mirror HEAD differs from the manifest".into(),
+            });
+        }
     }
     Ok(())
 }
@@ -1146,6 +1233,104 @@ async fn head_sha(bare: &Path) -> Result<Option<String>, Failure> {
     }
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!sha.is_empty()).then_some(sha))
+}
+
+/// Abandon one stuck import claim (`POST …/transfer/import/abandon`). An
+/// operator uses this when the import process is known to be dead and the
+/// one-hour stale lease is too long to wait: the running claim is closed
+/// `failed` (fenced on its own `started_at` token, so a concurrent stale
+/// reclaim can never be closed by mistake) and the destination's partial
+/// fleet/git state is cleared. A live import must not be abandoned: it will
+/// keep writing until its next claim check, so only use this for a process
+/// that is gone.
+pub async fn abandon(
+    state: &AppState,
+    access: &Access,
+    project: &str,
+    body: AbandonBody,
+) -> Result<AbandonReceipt, ApiError> {
+    let project = project.trim();
+    if !access.allows(Scope::ProjectDeploy, Some(project), None) {
+        if auditable_own_project(access, project) {
+            audit(state, access, project, "denied").await;
+        }
+        return Err(ApiError::forbidden(
+            "grant does not allow deploying to this project",
+        ));
+    }
+    let app = db::get_app(&state.pool, project)
+        .await
+        .map_err(db_internal)?
+        .ok_or_else(|| ApiError::not_found("project not found"))?;
+    let key = idem_key(&body.operation_key)?;
+    // Serialize with a live in-process import: abandoning must never race
+    // one. If this process's import is alive the lock waits for it, and the
+    // claim then answers `not running`/`missing` instead of being closed.
+    let _lifecycle = project_lock::acquire(&app.id).await;
+
+    let mut tx = authority::begin_immediate(&state.pool)
+        .await
+        .map_err(db_internal)?;
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT status, started_at FROM transfer_import \
+         WHERE project_id = ? AND operation_key = ?",
+    )
+    .bind(&app.id)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_internal)?;
+    let Some((status, token)) = row else {
+        audit(state, access, &app.id, "denied").await;
+        return Err(ApiError::conflict_code(
+            "transfer_claim_missing",
+            "no import claim exists for this operationKey",
+        ));
+    };
+    if status != "running" {
+        audit(state, access, &app.id, "denied").await;
+        return Err(ApiError::conflict_code(
+            "transfer_claim_not_running",
+            format!("the import claim is already {status}"),
+        ));
+    }
+    let closed = sqlx::query(
+        "UPDATE transfer_import SET status = 'failed', finished_at = ? \
+         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+         AND started_at = ?",
+    )
+    .bind(crate::models::now_iso())
+    .bind(&app.id)
+    .bind(&key)
+    .bind(&token)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_internal)?;
+    if closed.rows_affected() != 1 {
+        audit(state, access, &app.id, "denied").await;
+        return Err(ApiError::conflict_code(
+            "transfer_claim_lost",
+            "another caller closed or reclaimed this import claim; nothing was abandoned",
+        ));
+    }
+    tx.commit().await.map_err(db_internal)?;
+
+    if let Err(error) = clear_destination(state, &app).await {
+        audit(state, access, &app.id, "failed").await;
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "transfer import abandon cleanup failed; the destination may hold partial objects"
+        );
+        return Err(ApiError::internal_fixed(
+            "runner closed the claim but could not clear the destination",
+        ));
+    }
+    audit(state, access, &app.id, "abandoned").await;
+    Ok(AbandonReceipt {
+        operation_key: key,
+        project_id: app.id,
+        status: "failed".to_string(),
+    })
 }
 
 /// Claim `(destination, operationKey)` and prove the destination is held and
@@ -1281,7 +1466,7 @@ async fn claim(
 /// Leave a freshly claimed key unused (a storage precondition failed before
 /// any destination write), so the same key may retry after the operator
 /// clears the destination.
-async fn abandon(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
+async fn release_claim(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
     let _ = sqlx::query(
         "DELETE FROM transfer_import WHERE project_id = ? AND operation_key = ? \
          AND status = 'running' AND started_at = ?",
@@ -1337,8 +1522,10 @@ async fn complete(
         Some((status, started_at)) if status == "running" && started_at == token => {}
         _ => return Err(Failure::ClaimLost),
     }
-    // The destination must still be held, and no tenant env/sealed rows may
-    // have appeared while the objects were being installed.
+    // The destination must still be held, and the full emptiness predicate
+    // must still hold: a deploy, domain, preview, D1, event or other row that
+    // appeared while the objects were installed must fail the import instead
+    // of being overwritten by the metadata commit.
     let state_row: Option<(String,)> =
         sqlx::query_as("SELECT state FROM project_state WHERE app_id = ?")
             .bind(project_id)
@@ -1369,17 +1556,8 @@ async fn complete(
                 .into(),
         });
     }
-    for (reason, sql) in [
-        (
-            "plaintext env",
-            "SELECT 1 FROM app_env WHERE app_id = ? LIMIT 1",
-        ),
-        (
-            "sealed env",
-            "SELECT 1 FROM env_secret WHERE owner_kind = 'app' AND owner_id = ? LIMIT 1",
-        ),
-    ] {
-        let found: Option<i64> = sqlx::query_scalar(sql)
+    for (reason, sql) in EMPTY_SQL {
+        let found: Option<i64> = sqlx::query_scalar(*sql)
             .bind(project_id)
             .fetch_optional(&mut *tx)
             .await
@@ -1545,13 +1723,32 @@ fn split_fleet_bucket(uri: &str) -> Result<(&str, &str), Failure> {
 /// Build the artifact reader from the explicit grant. The endpoint is
 /// canonicalized (no userinfo/path/query/fragment), the prefix normalized,
 /// and a partial credential is refused before any network call.
-fn build_source(config: &Config, source: &ImportSource) -> Result<ArtifactSource, Failure> {
+async fn build_source(config: &Config, source: &ImportSource) -> Result<ArtifactSource, Failure> {
     let endpoint = canonical_transfer_endpoint(&source.endpoint).map_err(|detail| {
         Failure::bad(
             "transfer_artifact_source_invalid",
             format!("source endpoint {detail}"),
         )
     })?;
+    // The request names the endpoint, so it must be one the operator allows:
+    // the runner's own configured store endpoints by default, more via
+    // NOITE_TRANSFER_SOURCE_HOSTS. An arbitrary host is refused before DNS or
+    // any credentialed request, which is the SSRF boundary for this route.
+    let (host, port) = endpoint_host_port(&endpoint).ok_or_else(|| {
+        Failure::bad(
+            "transfer_artifact_source_invalid",
+            "source endpoint names no host and port",
+        )
+    })?;
+    if !transfer_source_host_allowed(config, &host, port) {
+        return Err(Failure::bad(
+            "transfer_artifact_source_invalid",
+            format!(
+                "source endpoint {host}:{port} is not an allowed artifact host; add it to NOITE_TRANSFER_SOURCE_HOSTS"
+            ),
+        ));
+    }
+    let store = pinned_source_store(config, &endpoint, &host, port).await?;
     let bucket = source.bucket.trim();
     if bucket.is_empty()
         || bucket.len() > 255
@@ -1588,7 +1785,7 @@ fn build_source(config: &Config, source: &ImportSource) -> Result<ArtifactSource
         ));
     }
     Ok(ArtifactSource {
-        store: Store::new(endpoint, bucket.to_string(), region.to_string()),
+        store: store.with_bucket_region(bucket.to_string(), region.to_string()),
         keys: Keys {
             access_key_id: source.access_key_id.clone(),
             secret_access_key: source.secret_access_key.clone(),
@@ -1596,6 +1793,151 @@ fn build_source(config: &Config, source: &ImportSource) -> Result<ArtifactSource
         },
         root,
     })
+}
+
+/// Resolve the allowlisted source host once and pin the store's client to
+/// that address, so the credentialed request cannot be re-pointed by a second
+/// DNS answer. Only explicitly allowlisted hosts reach this point; a resolved
+/// loopback/link-local/metadata address is refused unless the host is one of
+/// the runner's own configured endpoints or an IP literal.
+async fn pinned_source_store(
+    config: &Config,
+    endpoint: &str,
+    host: &str,
+    port: u16,
+) -> Result<Store, Failure> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(Store::new(endpoint, "", ""));
+    }
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|error| {
+            Failure::Internal(anyhow::anyhow!(
+                "could not resolve the artifact source host: {error}"
+            ))
+        })?
+        .collect();
+    let address = *addresses.first().ok_or_else(|| {
+        Failure::bad(
+            "transfer_artifact_source_invalid",
+            "source host resolves to no address",
+        )
+    })?;
+    if forbidden_source_address(address.ip()) && !transfer_source_is_configured(config, host, port)
+    {
+        return Err(Failure::bad(
+            "transfer_artifact_source_invalid",
+            format!(
+                "source host {host} resolves to {address}, a loopback/link-local/metadata address; list its IP literal in NOITE_TRANSFER_SOURCE_HOSTS to allow it"
+            ),
+        ));
+    }
+    Store::pinned(endpoint, "", "", bare, address).ok_or_else(|| {
+        Failure::Internal(anyhow::anyhow!(
+            "could not build the pinned artifact source client"
+        ))
+    })
+}
+
+/// Address classes an allowlisted hostname may not resolve to (a DNS rebind
+/// to localhost or a cloud metadata service). Private RFC1918 space stays
+/// allowed: the bundled store's `rustfs` resolves there on the compose
+/// network.
+fn forbidden_source_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => {
+            address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || address.is_broadcast()
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || address.is_unicast_link_local()
+                || address.to_ipv4_mapped().is_some_and(|mapped| {
+                    mapped.is_loopback()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified()
+                        || mapped.is_multicast()
+                        || mapped.is_broadcast()
+                })
+        }
+    }
+}
+
+/// Check the spool volume has room for the artifact before downloading it.
+/// Refusing early is the only way to avoid a half-spooled artifact filling
+/// the runner's work volume.
+fn ensure_spool_capacity(root: &Path, bytes: u64) -> Result<(), Failure> {
+    let required = bytes.saturating_add(SPOOL_HEADROOM_BYTES);
+    let available = available_bytes(root).map_err(|error| {
+        Failure::Internal(anyhow::anyhow!(
+            "could not read the spool volume's free space: {error}"
+        ))
+    })?;
+    if required > available {
+        return Err(Failure::Conflict {
+            code: "transfer_import_spool_full",
+            message: format!(
+                "the artifact needs {required} bytes but the runner's work volume has {available} free"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn available_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has a NUL"))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid NUL-terminated string and `stat` is a live,
+    // writable `statvfs` for the duration of the call.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Remove `transfer/import-*` spool directories no live import can own. Age,
+/// not a lock, is the test: the mtime advances as objects spool, and the
+/// import deadline is capped below [`ORPHAN_SPOOL_SECS`].
+pub async fn sweep_orphaned_spools(config: &Config) -> usize {
+    let root = exec::work_root(config).join(SPOOL_DIR);
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut swept = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("import-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata().await else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let old = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age.as_secs() > ORPHAN_SPOOL_SECS);
+        if old && tokio::fs::remove_dir_all(entry.path()).await.is_ok() {
+            swept += 1;
+        }
+    }
+    swept
 }
 
 /// Reading the artifact from this runner's own store at an overlapping prefix
@@ -1710,9 +2052,12 @@ mod tests {
 
     use super::*;
     use crate::api::tests::Harness;
-    use crate::config::TransferDestination;
+    use crate::config::{TransferDestination, TransferSourceHost};
     use crate::models::{AppStatus, EnvSource};
-    use crate::testutil::{seed_s3_object_with_headers, spawn_stateful_s3_stub};
+    use crate::testutil::{
+        s3_object_headers, seed_s3_object_bytes_with_headers, seed_s3_object_with_headers,
+        spawn_stateful_s3_stub,
+    };
 
     type Objects = Arc<Mutex<BTreeMap<String, String>>>;
 
@@ -2040,9 +2385,9 @@ mod tests {
         })
     }
 
-    fn import_hash(h: &Harness, dest: &App, body: &Value) -> String {
+    async fn import_hash(h: &Harness, dest: &App, body: &Value) -> String {
         let body: ImportBody = serde_json::from_value(body.clone()).unwrap();
-        let source = build_source(&h.state.config, &body.source).unwrap();
+        let source = build_source(&h.state.config, &body.source).await.unwrap();
         body_hash(&dest.id, &source, &body.receipt)
     }
 
@@ -2183,12 +2528,23 @@ mod tests {
             Some(source_sha.as_str())
         );
 
-        // Still held, never activated, and no serving/route state was added.
+        // Still held, never activated, and no serving/route state was added:
+        // no deploy row and no fleet. The tip watcher must not start one.
         assert_eq!(
             crate::db::get_project_state(&h.state.pool, &dest.id)
                 .await
                 .unwrap(),
             "held"
+        );
+        let deploys: i64 = sqlx::query_scalar("SELECT count(*) FROM deploy WHERE app_id = ?")
+            .bind(&dest.id)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(deploys, 0, "an import never deploys");
+        assert!(
+            !crate::host::supervisor::has_process(&h.state.procs, "shop").await,
+            "an import never starts a fleet"
         );
         assert_eq!(
             crate::db::get_app(&h.state.pool, &dest.id)
@@ -2433,7 +2789,7 @@ mod tests {
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
-        let hash = import_hash(&h, &dest, &body);
+        let hash = import_hash(&h, &dest, &body).await;
         sqlx::query(
             "INSERT INTO transfer_import \
              (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
@@ -2474,7 +2830,7 @@ mod tests {
         let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
         let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
         let body = import_body(&endpoint, &receipt);
-        let hash = import_hash(&h, &dest, &body);
+        let hash = import_hash(&h, &dest, &body).await;
         sqlx::query(
             "INSERT INTO transfer_import \
              (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
@@ -2508,5 +2864,381 @@ mod tests {
         let (status, error) = call_import(&h, &token, &dest, mismatch).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["code"], "idempotency_key_mismatch");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_source_host_that_is_not_allowlisted() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+
+        let mut body = import_body(&endpoint, &receipt);
+        // A loopback port that is neither configured nor allowlisted. Before
+        // the allowlist this reached the claim and failed only after dialing.
+        body["source"]["endpoint"] = json!("http://127.0.0.1:1");
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(fleet_keys(&h).is_empty());
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM transfer_import WHERE project_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "a refused source never claims the destination");
+    }
+
+    #[tokio::test]
+    async fn refuses_an_allowlisted_hostname_that_resolves_to_loopback() {
+        let (endpoint, artifacts) = spawn_stateful_s3_stub().await;
+        let ep = endpoint.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: ep,
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+            cfg.transfer_source_hosts = vec![TransferSourceHost {
+                host: "localhost".into(),
+                port: None,
+            }];
+        })
+        .await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let (_, port) = endpoint_host_port(&endpoint).unwrap();
+
+        let mut body = import_body(&endpoint, &receipt);
+        body["source"]["endpoint"] = json!(format!("http://localhost:{port}"));
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        assert!(fleet_keys(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn complete_refuses_a_row_that_appeared_after_the_claim() {
+        let h = Harness::new().await;
+        let app = h.seed_app("shop").await;
+        crate::db::set_project_state(&h.state.pool, &app.id, "held", "test")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'import-1', 'test', 'hash', 'running', NULL, 'token-1', NULL)",
+        )
+        .bind(&app.id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        // A domain appeared while the objects were being installed: the
+        // completion transaction must refuse instead of overwriting it.
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, status, token, verified_at, created_at) \
+             VALUES ('raced.example', ?, 'pending', '', NULL, ?)",
+        )
+        .bind(&app.id)
+        .bind(crate::models::now_iso())
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let now = crate::models::now_iso();
+        let doc: ProjectDoc = serde_json::from_value(json!({
+            "format": crate::service::transfer::PROJECT_FORMAT,
+            "exportedAt": now,
+            "project": {
+                "id": app.id,
+                "slug": "shop",
+                "name": "shop",
+                "subdomain": "shop.localhost",
+                "state": "held",
+                "lastDeploySha": null,
+                "updatedAt": now,
+            },
+            "limits": {
+                "clientRpm": null,
+                "appRpm": null,
+                "memoryMb": null,
+                "cpuMaxPercent": null,
+                "pidsMax": null,
+                "sleepAfterS": null,
+                "indexPolicy": "index",
+                "monthlyCap": null,
+                "logRetentionDays": null,
+                "backupsKeep": null,
+                "perClient": false,
+                "defaults": {
+                    "clientRpm": 0,
+                    "appRpm": 0,
+                    "memoryMb": 0,
+                    "memoryMaxMb": null,
+                    "cpuMaxPercent": null,
+                    "cpuMaxPercentMax": 100,
+                    "pidsMax": 0,
+                    "pidsMaxMax": 0,
+                    "defaultSleepAfterS": 0,
+                },
+            },
+            "env": [],
+            "secrets": {"exported": false, "resetRequired": true, "names": []},
+        }))
+        .unwrap();
+        let receipt: ImportReceipt = serde_json::from_value(json!({
+            "operationKey": "import-1",
+            "projectId": app.id,
+            "sourceProjectId": "source",
+            "sourceSlug": "shop",
+            "fenceId": "fence-1",
+            "manifestSha256": "0".repeat(64),
+            "manifestSize": 1,
+            "projectSha256": "0".repeat(64),
+            "objects": 0,
+            "bytes": 0,
+            "cells": [],
+            "d1": [],
+            "git": {"state": "empty"},
+            "secretsRequired": [],
+            "env": [],
+            "state": "held",
+            "warnings": [],
+        }))
+        .unwrap();
+
+        let error = complete(
+            &h.state.pool,
+            &app.id,
+            "import-1",
+            "token-1",
+            &doc,
+            &receipt,
+        )
+        .await
+        .expect_err("a concurrent row must fail completion");
+        match error {
+            Failure::Conflict { code, message } => {
+                assert_eq!(code, "transfer_destination_not_empty");
+                assert!(message.contains("domains"), "{message}");
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+        let status_row: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
+        )
+        .bind(&app.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(status_row.0, "running", "nothing committed");
+    }
+
+    /// Raw stored bytes, decoding the stateful stub's binary hex marker.
+    fn stored_bytes(objects: &Objects, key: &str) -> Vec<u8> {
+        let value = stub_object(objects, key).expect("stored object");
+        let Some(hex) = value.strip_prefix("\u{0}hex\u{0}") else {
+            return value.into_bytes();
+        };
+        assert!(hex.len().is_multiple_of(2), "hex body");
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks(2) {
+            let hi = (pair[0] as char).to_digit(16).expect("hex");
+            let lo = (pair[1] as char).to_digit(16).expect("hex");
+            bytes.push(((hi << 4) | lo) as u8);
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn imports_a_refs_only_export_without_a_declared_head() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let bundle_key = artifact_manifest(&artifacts)["git"]["key"]
+            .as_str()
+            .expect("bundle key")
+            .to_string();
+        let bundle = stored_bytes(&artifacts, &bundle_key);
+        let headers = s3_object_headers(&artifacts, &bundle_key).expect("bundle headers");
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .filter(|(name, _)| name != "x-amz-meta-noite-head")
+            .collect();
+        let refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        seed_s3_object_bytes_with_headers(&artifacts, &bundle_key, &bundle, &refs);
+
+        let mut refs_only = receipt.clone();
+        let manifest = rewrite_manifest(&artifacts, &mut refs_only, |manifest| {
+            if let Some(git) = manifest["git"].as_object_mut() {
+                git.remove("head");
+            }
+            // The bundle entry's preserved header set must drop the head
+            // metadata too: the verifier compares it exactly.
+            if let Some(entry) = manifest["objects"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["kind"] == "git")
+            {
+                if let Some(headers) = entry["headers"].as_object_mut() {
+                    headers.remove("x-amz-meta-noite-head");
+                }
+            }
+        });
+        refs_only["git"] = manifest["git"].clone();
+
+        let mut body = import_body(&endpoint, &refs_only);
+        body["operationKey"] = json!("import-refs-only");
+        let (status, imported) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert!(imported["git"]["head"].is_null(), "{imported}");
+        let mirror = h.state.wal.ensure_synced("shop").await.unwrap();
+        let refs = git_refs(&mirror).await.unwrap();
+        assert!(refs.contains_key("refs/heads/main"), "{refs:?}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_git_artifact_clears_a_pre_existing_mirror() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        // A local mirror from a deleted/abandoned project with the same slug.
+        // The fixture's work dirs are reused per harness; start clean.
+        let _ = std::fs::remove_dir_all(h.dir.join("git-work"));
+        let _ = std::fs::remove_dir_all(h.dir.join("git-empty"));
+        seed_git(&h, &dest).await;
+        let bare = crate::host::git_http::http_bare(&h.state.config, &dest.slug);
+        assert!(bare.exists());
+
+        let mut no_git = receipt.clone();
+        let manifest = rewrite_manifest(&artifacts, &mut no_git, |manifest| {
+            manifest["git"] = json!({"state": "empty"});
+            manifest["objects"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["kind"] != "git");
+            // Counts and totals must still describe the list exactly.
+            let objects = manifest["objects"].as_array().unwrap();
+            let count = objects.len() as u64;
+            let bytes: u64 = objects
+                .iter()
+                .map(|entry| entry["size"].as_u64().unwrap_or(0))
+                .sum();
+            manifest["counts"]["objects"] = json!(count);
+            manifest["counts"]["bytes"] = json!(bytes);
+        });
+        no_git["git"] = manifest["git"].clone();
+        no_git["objects"] = manifest["counts"]["objects"].clone();
+        no_git["bytes"] = manifest["counts"]["bytes"].clone();
+
+        let mut body = import_body(&endpoint, &no_git);
+        body["operationKey"] = json!("import-no-git");
+        let (status, imported) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert!(
+            !bare.exists(),
+            "an empty artifact must not leave a pre-existing git mirror"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operator_can_abandon_a_stuck_claim_before_the_stale_lease() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'stuck', 'test', ?, 'running', NULL, '2026-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        // The dead run left one object and initialized the mirror.
+        seed(
+            &h.s3_objects,
+            "fleets/shop/cells/cell-a/state/dead.sst",
+            "partial",
+            &[("content-type", "application/octet-stream")],
+        );
+        h.state.wal.init_repo("shop").await.unwrap();
+
+        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let (status, abandoned) =
+            post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
+        assert_eq!(status, StatusCode::OK, "{abandoned}");
+        assert_eq!(abandoned["status"], "failed");
+        let status_row: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'stuck'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(status_row.0, "failed");
+        assert!(fleet_keys(&h).is_empty(), "partial fleet objects cleared");
+        assert!(
+            !crate::host::git_http::http_bare(&h.state.config, "shop").exists(),
+            "partial mirror cleared"
+        );
+
+        // The stuck key is closed; abandoning it again is a typed conflict.
+        let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_claim_not_running");
+
+        let (status, error) = post(
+            &h,
+            &path,
+            Some(&token),
+            json!({"operationKey": "no-such-claim"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_claim_missing");
+    }
+
+    #[tokio::test]
+    async fn orphaned_import_spools_are_swept_by_age() {
+        let dir = crate::testutil::TempDir::new("noite-import-spool");
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = dir.path().to_string_lossy().into_owned();
+        let root = dir.path().join(SPOOL_DIR);
+        let stale = root.join("import-shop-old");
+        let live = root.join("import-shop-new");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(stale.join("0.object"), b"partial").unwrap();
+        let file = std::fs::File::open(&stale).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::now() - Duration::from_secs(ORPHAN_SPOOL_SECS + 60)),
+        )
+        .unwrap();
+
+        assert_eq!(sweep_orphaned_spools(&cfg).await, 1);
+        assert!(!stale.exists(), "the stale spool is removed");
+        assert!(live.exists(), "a fresh spool is untouched");
+    }
+
+    #[test]
+    fn spool_capacity_refuses_an_artifact_larger_than_the_volume() {
+        let dir = crate::testutil::TempDir::new("noite-import-capacity");
+        ensure_spool_capacity(dir.path(), 1).expect("a tiny artifact fits");
+        match ensure_spool_capacity(dir.path(), u64::MAX) {
+            Err(Failure::Conflict { code, .. }) => {
+                assert_eq!(code, "transfer_import_spool_full");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

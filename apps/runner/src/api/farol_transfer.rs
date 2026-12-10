@@ -21,7 +21,9 @@ use crate::service::transfer::{
     self, CellView, D1View, DestinationView, ExportBody, ExportDestination, ExportReceipt, GitView,
     SecretsView,
 };
-use crate::service::transfer_import::{self, ImportBody, ImportReceipt, ImportSource};
+use crate::service::transfer_import::{
+    self, AbandonBody, AbandonReceipt, ImportBody, ImportReceipt, ImportSource,
+};
 use crate::AppState;
 
 /// v2 route table for this module (merged by the parent `/v2` router).
@@ -37,6 +39,10 @@ pub fn router() -> Router<AppState> {
                 transfer_import::MAX_IMPORT_BODY_BYTES,
             )),
         )
+        .route(
+            "/v2/projects/{project_id}/transfer/import/abandon",
+            post(abandon_handler),
+        )
 }
 
 /// OpenAPI surface: both paths plus their request/response schemas. No schema
@@ -45,7 +51,7 @@ pub fn router() -> Router<AppState> {
 /// and never logged or stored.
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(export_handler, import_handler),
+    paths(export_handler, import_handler, abandon_handler),
     components(schemas(
         ExportBody,
         ExportDestination,
@@ -57,7 +63,9 @@ pub fn router() -> Router<AppState> {
         SecretsView,
         ImportBody,
         ImportSource,
-        ImportReceipt
+        ImportReceipt,
+        AbandonBody,
+        AbandonReceipt
     ))
 )]
 pub(super) struct TransferApi;
@@ -96,11 +104,11 @@ async fn export_handler(
     request_body = ImportBody,
     responses(
         (status = 200, description = "The artifact is installed and the project is still held (or an idempotent replay returned the stored import receipt)", body = ImportReceipt),
-        (status = 400, description = "Malformed operation key or artifact source (including a userinfo endpoint)"),
+        (status = 400, description = "Malformed operation key or artifact source (userinfo, or a host not covered by NOITE_TRANSFER_SOURCE_HOSTS/configured store endpoints)"),
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not project:deploy for this destination"),
         (status = 404, description = "No such destination project"),
-        (status = 409, description = "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"),
+        (status = 409, description = "The destination is not held/empty, the receipt or manifest is invalid, an object/key/header/secret/git/D1 mismatch was found, the operation key conflicts, an import is running/failed, or the claim was lost (typed codes: transfer_destination_not_held, transfer_destination_not_empty, transfer_destination_fenced, transfer_receipt_invalid, transfer_manifest_invalid, transfer_project_invalid, transfer_owner_record_invalid, transfer_object_mismatch, transfer_wake_not_exported, transfer_artifact_extra_object, transfer_artifact_too_large, transfer_git_mismatch, transfer_git_head_unresolved, transfer_git_install_failed, transfer_d1_cell_missing, transfer_install_incomplete, transfer_key_too_long, transfer_env_invalid, transfer_secret_invalid, transfer_limits_invalid, transfer_import_spool_full, transfer_import_timeout, idempotency_key_mismatch, transfer_in_progress, transfer_import_failed, transfer_import_same_project, transfer_claim_lost)"),
         (status = 500, description = "Artifact object store, Git WAL, datastore or local spool failure")
     ),
     security(("grant" = []))
@@ -112,6 +120,33 @@ async fn import_handler(
     Json(body): Json<ImportBody>,
 ) -> Result<Json<ImportReceipt>, ApiError> {
     transfer_import::import(&state, &access, &project_id, body)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/projects/{project_id}/transfer/import/abandon",
+    params(("project_id" = String, Path, description = "Destination project id")),
+    request_body = AbandonBody,
+    responses(
+        (status = 200, description = "The stuck claim is closed failed and the destination's partial state is cleared; a fresh operationKey starts the next import", body = AbandonReceipt),
+        (status = 400, description = "Malformed operation key"),
+        (status = 401, description = "No valid runner grant"),
+        (status = 403, description = "Grant is not project:deploy for this destination"),
+        (status = 404, description = "No such destination project"),
+        (status = 409, description = "No claim for this key, the claim is not running, or it was reclaimed concurrently (typed codes: transfer_claim_missing, transfer_claim_not_running, transfer_claim_lost)"),
+        (status = 500, description = "The claim closed but the destination cleanup failed, or a datastore failure")
+    ),
+    security(("grant" = []))
+)]
+async fn abandon_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Json(body): Json<AbandonBody>,
+) -> Result<Json<AbandonReceipt>, ApiError> {
+    transfer_import::abandon(&state, &access, &project_id, body)
         .await
         .map(Json)
 }

@@ -24,6 +24,15 @@ curl -X POST "$API/v2/projects/$DEST_PROJECT_ID/transfer/import" \
 
 `receipt` is the exact JSON the export returned. `source` names the artifact store and root; the endpoint must be a bare origin (userinfo, a path, query or fragment is refused) and must equal the receipt's destination endpoint. The receipt's manifest key, length and SHA-256 are checked before the manifest is parsed.
 
+## Artifact source allowlist
+
+The source endpoint comes from the request, so the runner dials only hosts the operator allowed:
+
+- The runner's own configured store endpoints are always allowed: `S3_ENDPOINT`, `S3_PUBLIC_ENDPOINT`, and `NOITE_TRANSFER_DEST_ENDPOINT` (the export destination).
+- `NOITE_TRANSFER_SOURCE_HOSTS` adds more, as a comma/whitespace-separated list of `host` or `host:port` (a bare host allows any port). A URL, userinfo, path, query or fragment is a refused entry.
+
+Any other endpoint is a `400` before DNS or a credentialed request. The runner resolves an allowed hostname once and pins the S3 client to that address, so a second DNS answer cannot re-point a signed request; a hostname that resolves to loopback, link-local (including cloud metadata) or an unspecified address is refused unless it is one of the configured endpoints or an IP literal in the allowlist. Redirects are never followed: a `3xx` is a typed store failure. Private RFC1918 space stays allowed because the bundled `rustfs` resolves there on the compose network.
+
 ## Preconditions: held and empty
 
 The destination must already exist, be `held` (the instance-branded edge page), and be empty:
@@ -34,9 +43,22 @@ The destination must already exist, be `held` (the instance-branded edge page), 
 - no in-flight create/delete, no armed data intents, and no live migration fence;
 - no objects under the destination fleet or git prefix.
 
-The database check and the import claim are one `BEGIN IMMEDIATE` transaction, so two concurrent imports cannot both observe an empty destination. A dirty destination answers `409 transfer_destination_not_empty`; a non-held one answers `transfer_destination_not_held`. Limits, labels and the edge policy are not part of the emptiness proof: the import overwrites the limits it carries.
+The held/empty proof runs inside the same `BEGIN IMMEDIATE` transaction that inserts the claim for this destination and `operationKey`, and a per-project in-process lifecycle lock serializes live imports. This is **not** a database-wide concurrency guarantee: the durable fence is the `(project_id, operation_key)` claim row, so two runners sharing the database could still start different keys against one destination. Run one import per destination at a time. A dirty destination answers `409 transfer_destination_not_empty`; a non-held one answers `transfer_destination_not_held`. Limits, labels and the edge policy are not part of the emptiness proof: the import overwrites the limits it carries. The full emptiness predicate is checked again in the final metadata transaction, so a deploy, domain, preview, D1, event or other row that appears mid-import fails the import instead of being overwritten.
 
 An artifact source that overlaps this runner's own destination store (same endpoint and bucket, with a fleet/git-overlapping root) is refused with `400`: the importer must read an immutable artifact, never its own live writes.
+
+## The destination must reuse the source slug
+
+The manifest records the source's `fleets/{slug}/` prefix, and the importer requires the destination project's slug to equal it. A destination created under another slug is refused `409 transfer_manifest_invalid`; phase 4 has no slug rewrite because every cell/R2/KV object key and the git prefix encode the slug.
+
+The move order is therefore:
+
+1. Quiesce and certify the source, then export (`POST …/transfer/export`).
+2. Delete the source project (on the same instance, this frees the slug; on two instances it retires the source identity).
+3. Create the destination project **with the same slug** and leave it `held`; an import requires `held` and never activates.
+4. Import, re-set every `secretsRequired` value, deploy the imported history, verify the app and its D1/R2 reads, then activate.
+
+Creating the destination before the source is deleted is not a valid move on a shared slug: the old project still owns the prefix and the new one cannot be proven empty.
 
 ## What an import does
 
@@ -57,18 +79,25 @@ Sealed secret values never leave the source. The destination records each secret
 
 `operationKey` is the import receipt key for the destination. Replaying the same key and body returns the stored import receipt; a different body is `409 idempotency_key_mismatch`. A live import answers `transfer_in_progress`; a failed one answers `transfer_import_failed` and needs a new key.
 
-A `running` row older than the lease is treated as a crashed import. Retrying that key reclaims it, clears the previous run's partial fleet/git state, and installs again. A completed row is never re-run.
+A `running` row older than the one-hour lease is treated as a crashed import. Retrying that key reclaims it, clears the previous run's partial fleet/git state, and installs again. A completed row is never re-run.
 
-The install runs in its own task: dropping the caller's request does not abort between the object PUTs and the metadata commit.
+Waiting an hour is not the only option. An operator who knows the import process is gone can close its claim early with `POST /v2/projects/{id}/transfer/import/abandon` and `{"operationKey": "…"}` (same `project:deploy` grant). The claim is closed `failed` only if it is still `running` and still has the same claim token, so a concurrent stale reclaim can never be closed by mistake; the destination's partial fleet/git state is then cleared. Typed conflicts are `transfer_claim_missing`, `transfer_claim_not_running` and `transfer_claim_lost`. Do not abandon a live import: it keeps writing until its next claim check. The abandoned key cannot be retried; start again with a fresh key.
+
+A killed runner leaves its `transfer/import-*` spool directory behind (no `Drop` runs). The runner sweeps spool directories older than the import deadline plus a margin on boot and before each import, so they cannot accumulate; an spool of a live import is never old enough to be reaped.
+
+The install runs in its own task: dropping the caller's request does not abort between the object PUTs and the metadata commit. The whole install is bounded by `NOITE_TRANSFER_IMPORT_DEADLINE_SECS` (default 1800, at most 3300 so it stays inside the stale-claim lease); on expiry the destination is cleared, the claim closes `failed`, and the caller gets `409 transfer_import_timeout`.
 
 Any verification or install failure clears the destination fleet prefix and git state, closes the claim `failed`, and returns a typed 409 (or a 5xx for an artifact-store outage). The project stays `held` with no deployment, route or serving state; the owner can clean up and retry with a fresh key.
 
 ## After the import
 
-The project is still `held`. Re-set every name in `secretsRequired`, deploy the imported git history, verify the app and its D1/R2 reads, and only then activate the project. The import response records the source project id, fence id, manifest digest, installed cells/D1 declarations, git refs, env names and required secret names for the cutover journal.
+The project is still `held`. Re-set every name in `secretsRequired`, deploy the imported git history, verify the app and its D1/R2 reads, and only then activate the project. The tip watcher does not deploy a `held` project (nor a `sleeping`, `suspended` or `expired` one): the imported tip stays in the store and the first sweep after activation deploys it, so an import can never start a fleet before the owner is ready. The import response records the source project id, fence id, manifest digest, installed cells/D1 declarations, git refs, env names and required secret names for the cutover journal.
 
 ## Limits
 
 - The request body (the receipt plus the source grant) is capped at 16 MiB; the artifact itself is never in the body.
 - One artifact object is capped at 5 GiB by the exporter's single-PUT path.
 - The artifact must describe this destination's slug: the fleet prefix the export carries is derived from the shared project slug.
+- One import is capped at `NOITE_TRANSFER_IMPORT_MAX_OBJECTS` objects (default 100000) and `NOITE_TRANSFER_IMPORT_MAX_BYTES` bytes (default 100 GiB). Exceeding either is a typed `409 transfer_artifact_too_large` and writes nothing.
+- Before spooling, the runner checks the work volume has room for the artifact's declared bytes plus headroom; a shortfall is `409 transfer_import_spool_full` and writes nothing.
+- An import exceeds its overall deadline as `409 transfer_import_timeout`; see above for cleanup.

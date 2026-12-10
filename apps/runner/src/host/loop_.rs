@@ -733,6 +733,13 @@ async fn drain_tip(
     if app.desired() == DesiredState::Stopped {
         return;
     }
+    // A held/sleeping/suspended/expired project never auto-deploys: the tip
+    // stays in the bucket and the first sweep after it becomes active deploys
+    // it. This is what keeps an import (which always lands `held`) from
+    // starting a fleet before the owner activates it.
+    if !auto_deploy_eligible(pool, &app).await {
+        return;
+    }
     let target = if notify.git_ref == "refs/heads/main" {
         deploy::DeployTarget::Production
     } else {
@@ -785,6 +792,18 @@ async fn drain_tip(
     spawn_tip_deploy(pool, cfg, procs, logs, deploying, app, target, notify.tip);
 }
 
+/// Auto-deploy (`push` notifications and the fallback tip sweep) runs only
+/// for a project whose edge state is `active` (an absent row is active). A
+/// `held` import destination, `sleeping`, `suspended` or `expired` project
+/// records nothing: its tip bundle stays in the store, and the first sweep
+/// after the project becomes active deploys it normally.
+async fn auto_deploy_eligible(pool: &SqlitePool, app: &App) -> bool {
+    matches!(
+        db::get_project_state(pool, &app.id).await,
+        Ok(state) if state == "active"
+    )
+}
+
 /// Whether the fallback tip sweep must deploy `tip`: the target does not serve
 /// it yet, and nothing here ever built it.
 ///
@@ -800,6 +819,9 @@ async fn sweep_needs_tip(
     target: &deploy::DeployTarget,
     tip_sha: &str,
 ) -> sqlx::Result<bool> {
+    if !auto_deploy_eligible(pool, app).await {
+        return Ok(false);
+    }
     let live = target.last_deploy_sha(app);
     if live.as_deref().is_some_and(|s| sha_same(s, tip_sha)) {
         return Ok(false);
@@ -1100,6 +1122,58 @@ mod tests {
         assert!(!sweep_needs_tip(&pool, &fresh, &preview, "sha2")
             .await
             .unwrap());
+        pool.close().await;
+    }
+
+    /// An import always lands a project `held` and writes its git history
+    /// behind the runner's back, which is exactly what the fallback sweep
+    /// exists to notice. The sweep must still not deploy it: held, sleeping,
+    /// suspended and expired projects record nothing until they are active.
+    #[tokio::test]
+    async fn sweep_never_auto_deploys_a_non_active_project() {
+        let cfg = crate::config::config_for_tests();
+        let pool = db::connect("sqlite::memory:").await.expect("memory db");
+        let app = db::create_app(
+            &pool,
+            &cfg,
+            db::NewApp {
+                name: "held",
+                slug: "held",
+                user_id: "local",
+                subdomain: "held.localhost",
+                listen: 30420,
+                internal: 30421,
+            },
+        )
+        .await
+        .expect("app");
+        let production = deploy::DeployTarget::Production;
+        assert!(
+            sweep_needs_tip(&pool, &app, &production, "sha1")
+                .await
+                .unwrap(),
+            "an absent state row is active and deploys"
+        );
+        for state in ["held", "sleeping", "suspended", "expired"] {
+            db::set_project_state(&pool, &app.id, state, "test")
+                .await
+                .expect("state");
+            assert!(
+                !sweep_needs_tip(&pool, &app, &production, "sha1")
+                    .await
+                    .unwrap(),
+                "a {state} project must not auto-deploy"
+            );
+        }
+        db::set_project_state(&pool, &app.id, "active", "test")
+            .await
+            .expect("activate");
+        assert!(
+            sweep_needs_tip(&pool, &app, &production, "sha1")
+                .await
+                .unwrap(),
+            "activation resumes the normal sweep"
+        );
         pool.close().await;
     }
 
