@@ -359,6 +359,8 @@ CREATE TABLE IF NOT EXISTS app_limit (
   client_rpm INTEGER,
   app_rpm INTEGER,
   memory_mb INTEGER,
+  cpu_max_percent INTEGER,
+  pids_max INTEGER,
   sleep_after_s INTEGER,
   updated_at TEXT NOT NULL
 );

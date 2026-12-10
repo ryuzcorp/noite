@@ -1395,6 +1395,12 @@ struct FleetSpec {
     /// threshold measures too once `CELLO_MEMORY_SCOPE=self` points Cello
     /// at the fleet's own leaf.
     memory_mb: u32,
+    /// Effective `cpu.max` ceiling (`"quota period"`): the project's CPU
+    /// percent rendered on the install's period, else `RUNNER_FLEET_CPU_MAX`.
+    cpu_max: String,
+    /// Effective `pids.max` task cap: the project's override, else
+    /// `FLEET_PIDS_MAX`.
+    pids_max: u64,
 }
 
 /// The identity a fleet spawns as: in hosted tenancy the project's own uid
@@ -1450,6 +1456,62 @@ fn clamp_memory_mb(stored_mb: Option<u32>, default_mb: u32, ceiling_mb: u32, mul
     } else {
         uncapped
     }
+}
+
+/// The three cgroup bounds one fleet spawn carries: the stored per-project
+/// overrides, else the install values. Read once per spawn so memory, CPU
+/// and pids cannot come from different rows.
+struct FleetCaps {
+    memory_mb: u32,
+    cpu_max: String,
+    pids_max: u64,
+}
+
+async fn fleet_caps(pool: &SqlitePool, cfg: &Config, app_id: &str) -> FleetCaps {
+    let stored = match db::get_app_limit(pool, app_id).await {
+        Ok(limit) => limit,
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "could not read app limits; using platform fleet defaults");
+            crate::models::AppLimit::default()
+        }
+    };
+    FleetCaps {
+        memory_mb: clamp_memory_mb(
+            stored.memory_mb.and_then(|v| u32::try_from(v).ok()),
+            cfg.fleet_memory_mb,
+            cfg.fleet_memory_max_mb,
+            cfg.tenancy.enforces_isolation(),
+        ),
+        cpu_max: clamp_cpu_max(cfg, stored.cpu_max_percent),
+        pids_max: clamp_pids_max(stored.pids_max),
+    }
+}
+
+/// Stored CPU percent → the install's `"quota period"` string. An absent or
+/// out-of-range row (only a ceiling change since it was written) falls back
+/// to the install value; an enforcing tenancy also clamps a row above the
+/// current ceiling, exactly like memory.
+fn clamp_cpu_max(cfg: &Config, stored_percent: Option<i64>) -> String {
+    use crate::service::limits::{MAX_FLEET_CPU_PERCENT, MIN_FLEET_CPU_PERCENT};
+    let Some(percent) = stored_percent
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| (*v as i64) >= MIN_FLEET_CPU_PERCENT && (*v as i64) <= MAX_FLEET_CPU_PERCENT)
+    else {
+        return cfg.fleet_cpu_max.clone();
+    };
+    let ceiling = u32::try_from(MAX_FLEET_CPU_PERCENT).unwrap_or(u32::MAX);
+    let ceiling = cfg.fleet_cpu_percent().unwrap_or(ceiling).min(ceiling);
+    cfg.fleet_cpu_max_for_percent(percent.min(ceiling).max(1))
+}
+
+/// Stored `pids.max` → the leaf cap. Absent or out-of-range falls back to
+/// the install value (`FLEET_PIDS_MAX`).
+fn clamp_pids_max(stored: Option<i64>) -> u64 {
+    use crate::service::limits::{MAX_FLEET_PIDS, MIN_FLEET_PIDS};
+    stored
+        .filter(|v| (MIN_FLEET_PIDS..=MAX_FLEET_PIDS).contains(v))
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(crate::host::cgroups::FLEET_PIDS_MAX)
 }
 
 /// What one app-fleet spawn inherits: plaintext tenant rows plus sealed
@@ -1508,6 +1570,7 @@ pub async fn ensure_fleet(
         return Ok(());
     };
     let (uid, gid) = fleet_identity(pool, cfg, &app.id).await?;
+    let caps = fleet_caps(pool, cfg, &app.id).await;
     let spec = FleetSpec {
         key: app.slug.clone(),
         app_id: app.id.clone(),
@@ -1522,7 +1585,9 @@ pub async fn ensure_fleet(
             .join(&app.slug),
         env: fleet_spawn_env(pool, cfg, &app.id).await?,
         scope: crate::host::credentials::Scope::app(app),
-        memory_mb: fleet_memory_mb(pool, cfg, &app.id).await,
+        memory_mb: caps.memory_mb,
+        cpu_max: caps.cpu_max,
+        pids_max: caps.pids_max,
     };
     ensure_spawned(pool, cfg, procs, logs, spec).await
 }
@@ -1576,6 +1641,7 @@ pub async fn ensure_environment_fleet(
         }
     }
     let (uid, gid) = fleet_identity(pool, cfg, &env.app_id).await?;
+    let caps = fleet_caps(pool, cfg, &env.app_id).await;
     let spec = FleetSpec {
         key: env_fleet_key(&env.app_slug, &env.label),
         app_id: env.app_id.clone(),
@@ -1588,7 +1654,9 @@ pub async fn ensure_environment_fleet(
         state_dir,
         env: env_fleet_spawn_env(pool, cfg, env).await?,
         scope: crate::host::credentials::Scope::environment(env),
-        memory_mb: fleet_memory_mb(pool, cfg, &env.app_id).await,
+        memory_mb: caps.memory_mb,
+        cpu_max: caps.cpu_max,
+        pids_max: caps.pids_max,
     };
     ensure_spawned(pool, cfg, procs, logs, spec).await
 }
@@ -2153,7 +2221,8 @@ async fn spawn_fleet_inner(
                 &anchor,
                 &key,
                 u64::from(spec.memory_mb),
-                &cfg.fleet_cpu_max,
+                &spec.cpu_max,
+                spec.pids_max,
             ) {
                 Ok(dir) => Some(dir),
                 Err(e) => {
@@ -2366,7 +2435,7 @@ async fn spawn_fleet_inner(
         cleanup_scaffolding(procs, &key, epoch, SideEffects::Exit).await;
         return Ok(());
     }
-    tracing::info!(fleet = %key, listen = spec.listen, internal = spec.internal, memory_mb = spec.memory_mb, cgroup = fleet_cgroup.is_some(), "started cello");
+    tracing::info!(fleet = %key, listen = spec.listen, internal = spec.internal, memory_mb = spec.memory_mb, cpu_max = %spec.cpu_max, pids_max = spec.pids_max, cgroup = fleet_cgroup.is_some(), "started cello");
     Ok(())
 }
 

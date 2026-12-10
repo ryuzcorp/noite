@@ -803,6 +803,12 @@ pub struct AppLimit {
     pub app_rpm: Option<i64>,
     /// Fleet `memory.max` in MiB (`None` = `RUNNER_FLEET_MEMORY_MB`).
     pub memory_mb: Option<i64>,
+    /// Fleet `cpu.max` quota as percent of one core (`None` = the install
+    /// `RUNNER_FLEET_CPU_MAX`). Rendered on the install's period as
+    /// `<percent × period / 100> <period>`.
+    pub cpu_max_percent: Option<i64>,
+    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
+    pub pids_max: Option<i64>,
     /// Idle seconds before the sweep parks this app (`None` = the install
     /// threshold; `Some(0)` = never).
     pub sleep_after_s: Option<i64>,

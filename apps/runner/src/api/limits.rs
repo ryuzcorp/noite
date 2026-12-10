@@ -21,6 +21,10 @@ pub struct SetLimitsBody {
     #[serde(default)]
     memory_mb: Option<i64>,
     #[serde(default)]
+    cpu_max_percent: Option<i64>,
+    #[serde(default)]
+    pids_max: Option<i64>,
+    #[serde(default)]
     sleep_after_s: Option<i64>,
     #[serde(default)]
     monthly_cap: Option<i64>,
@@ -52,6 +56,8 @@ pub async fn set_limits(
         body.client_rpm,
         body.app_rpm,
         body.memory_mb,
+        body.cpu_max_percent,
+        body.pids_max,
         body.sleep_after_s,
         body.monthly_cap,
         body.index_policy,

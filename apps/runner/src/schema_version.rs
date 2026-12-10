@@ -5,9 +5,10 @@
 //! boot. Farol Core (0.3.0) was a clean break: there is no upgrade from any
 //! pre-0.3 release, so stamps below 300 are refused, never reshaped. From
 //! 300 on, each release appends at most one ordered step in `migrate.rs`
-//! (the current step: 300 → 301 widens `principal.kind` for the `service`
-//! principal); boot runs every step from the stored stamp up to this
-//! build's stamp, then applies `schema.sql` and stamps the new version. A
+//! (the current steps: 300 → 301 widens `principal.kind` for the `service`
+//! principal; 301 → 302 adds `app_limit.cpu_max_percent` and
+//! `app_limit.pids_max`); boot runs every step from the stored stamp up to
+//! this build's stamp, then applies `schema.sql` and stamps the new version. A
 //! database stamped by a newer build is refused with a distinct message:
 //! its fix is the matching image or a pre-upgrade backup, never volume
 //! removal.
@@ -21,9 +22,10 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 
 /// Version a database has after this build boots it. It must not collide
 /// with any pre-0.3 stamp: the 0.2 baseline sat at 200, so the fresh v2
-/// baseline starts at 300, and 301 widens `principal.kind` for the `service`
-/// principal (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 301;
+/// baseline starts at 300, 301 widens `principal.kind` for the `service`
+/// principal, and 302 adds the per-project CPU and pids caps to `app_limit`
+/// (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 302;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

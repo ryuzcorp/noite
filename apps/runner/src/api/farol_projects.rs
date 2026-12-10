@@ -584,6 +584,8 @@ struct InitialPolicy {
     client_rpm: Option<i64>,
     app_rpm: Option<i64>,
     memory_mb: Option<i64>,
+    cpu_max_percent: Option<i64>,
+    pids_max: Option<i64>,
     sleep_after_s: Option<i64>,
     monthly_cap: Option<i64>,
     index_policy: String,
@@ -597,6 +599,8 @@ impl InitialPolicy {
             && self.client_rpm.is_none()
             && self.app_rpm.is_none()
             && self.memory_mb.is_none()
+            && self.cpu_max_percent.is_none()
+            && self.pids_max.is_none()
             && self.sleep_after_s.is_none()
             && self.monthly_cap.is_none()
             && self.index_policy == "index"
@@ -612,6 +616,8 @@ fn normalize_initial_policy(state: Option<&str>, limits: Option<&PutLimitsBody>)
         client_rpm: limits.client_rpm,
         app_rpm: limits.app_rpm,
         memory_mb: limits.memory_mb,
+        cpu_max_percent: limits.cpu_max_percent,
+        pids_max: limits.pids_max,
         sleep_after_s: limits.sleep_after_s,
         monthly_cap: limits.monthly_cap,
         index_policy: limits.index_policy.unwrap_or_else(|| "index".to_string()),
@@ -654,6 +660,8 @@ fn create_body_hash(
             policy.client_rpm,
             policy.app_rpm,
             policy.memory_mb,
+            policy.cpu_max_percent,
+            policy.pids_max,
             policy.sleep_after_s,
             policy.monthly_cap,
             policy.log_retention_days,
@@ -794,6 +802,8 @@ pub async fn create_project(
             limits.client_rpm,
             limits.app_rpm,
             limits.memory_mb,
+            limits.cpu_max_percent,
+            limits.pids_max,
             limits.sleep_after_s,
             limits.monthly_cap,
             limits.index_policy.as_deref(),
@@ -1207,6 +1217,8 @@ async fn finalize_create(
             limits.client_rpm,
             limits.app_rpm,
             limits.memory_mb,
+            limits.cpu_max_percent,
+            limits.pids_max,
             limits.sleep_after_s,
             limits.monthly_cap,
             limits.index_policy.clone(),
@@ -4405,6 +4417,8 @@ mod tests {
             "clientRpm",
             "appRpm",
             "memoryMb",
+            "cpuMaxPercent",
+            "pidsMax",
             "sleepAfterS",
             "monthlyCap",
             "logRetentionDays",
@@ -4456,6 +4470,8 @@ mod tests {
                     "clientRpm": 120,
                     "appRpm": 300,
                     "memoryMb": 256,
+                    "cpuMaxPercent": 25,
+                    "pidsMax": 1024,
                     "sleepAfterS": 900,
                     "monthlyCap": 5000,
                     "indexPolicy": "noindex",
@@ -4480,6 +4496,8 @@ mod tests {
         assert_eq!(limits["clientRpm"], 120, "{limits}");
         assert_eq!(limits["appRpm"], 300, "{limits}");
         assert_eq!(limits["memoryMb"], 256, "{limits}");
+        assert_eq!(limits["cpuMaxPercent"], 25, "{limits}");
+        assert_eq!(limits["pidsMax"], 1024, "{limits}");
         assert_eq!(limits["sleepAfterS"], 900, "{limits}");
         assert_eq!(limits["monthlyCap"], 5000, "{limits}");
         assert_eq!(limits["indexPolicy"], "noindex", "{limits}");
@@ -4503,6 +4521,8 @@ mod tests {
         let limit = db::get_app_limit(pool, &id).await.expect("limit row");
         assert_eq!(limit.client_rpm, Some(120));
         assert_eq!(limit.memory_mb, Some(256));
+        assert_eq!(limit.cpu_max_percent, Some(25));
+        assert_eq!(limit.pids_max, Some(1024));
         assert_eq!(limit.sleep_after_s, Some(900));
         // Explicit defaults are adopted exactly like an omitted policy.
         let (status, defaults_id, body) = created_project(
@@ -4575,6 +4595,16 @@ mod tests {
         );
         for (slug, limits) in [
             ("policy-bad-memory", serde_json::json!({"memoryMb": 1})),
+            ("policy-bad-cpu", serde_json::json!({"cpuMaxPercent": 0})),
+            (
+                "policy-bad-cpu-high",
+                serde_json::json!({"cpuMaxPercent": 4_000}),
+            ),
+            ("policy-bad-pids", serde_json::json!({"pidsMax": 1})),
+            (
+                "policy-bad-pids-high",
+                serde_json::json!({"pidsMax": 5_000}),
+            ),
             ("policy-bad-rpm", serde_json::json!({"clientRpm": -1})),
             (
                 "policy-bad-index",

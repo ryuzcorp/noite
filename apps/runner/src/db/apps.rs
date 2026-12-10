@@ -177,7 +177,7 @@ pub async fn verified_domain_owner(
 /// fleet supervisor reads these on spawn).
 pub async fn list_app_limits(pool: &SqlitePool) -> sqlx::Result<Vec<AppLimit>> {
     sqlx::query_as::<_, AppLimit>(
-        "SELECT app_id, client_rpm, app_rpm, memory_mb, sleep_after_s FROM app_limit",
+        "SELECT app_id, client_rpm, app_rpm, memory_mb, cpu_max_percent, pids_max, sleep_after_s FROM app_limit",
     )
     .fetch_all(pool)
     .await
@@ -186,7 +186,7 @@ pub async fn list_app_limits(pool: &SqlitePool) -> sqlx::Result<Vec<AppLimit>> {
 /// One app's limits; `None` fields when it has never set any.
 pub async fn get_app_limit(pool: &SqlitePool, app_id: &str) -> sqlx::Result<AppLimit> {
     let row = sqlx::query_as::<_, AppLimit>(
-        "SELECT app_id, client_rpm, app_rpm, memory_mb, sleep_after_s FROM app_limit WHERE app_id = ?",
+        "SELECT app_id, client_rpm, app_rpm, memory_mb, cpu_max_percent, pids_max, sleep_after_s FROM app_limit WHERE app_id = ?",
     )
     .bind(app_id)
     .fetch_optional(pool)
@@ -207,6 +207,8 @@ where
     if limit.client_rpm.is_none()
         && limit.app_rpm.is_none()
         && limit.memory_mb.is_none()
+        && limit.cpu_max_percent.is_none()
+        && limit.pids_max.is_none()
         && limit.sleep_after_s.is_none()
     {
         sqlx::query("DELETE FROM app_limit WHERE app_id = ?")
@@ -216,14 +218,17 @@ where
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO app_limit (app_id, client_rpm, app_rpm, memory_mb, sleep_after_s, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
+        "INSERT INTO app_limit (app_id, client_rpm, app_rpm, memory_mb, cpu_max_percent, pids_max, sleep_after_s, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(app_id) DO UPDATE SET client_rpm = excluded.client_rpm, \
-         app_rpm = excluded.app_rpm, memory_mb = excluded.memory_mb, sleep_after_s = excluded.sleep_after_s, updated_at = excluded.updated_at",
+         app_rpm = excluded.app_rpm, memory_mb = excluded.memory_mb, cpu_max_percent = excluded.cpu_max_percent, \
+         pids_max = excluded.pids_max, sleep_after_s = excluded.sleep_after_s, updated_at = excluded.updated_at",
     )
     .bind(&limit.app_id)
     .bind(limit.client_rpm)
     .bind(limit.app_rpm)
     .bind(limit.memory_mb)
+    .bind(limit.cpu_max_percent)
+    .bind(limit.pids_max)
     .bind(limit.sleep_after_s)
     .bind(now_iso())
     .execute(db)

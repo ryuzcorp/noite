@@ -1602,6 +1602,8 @@ mod tests {
             client_rpm: Some(60),
             app_rpm: Some(6),
             memory_mb: None,
+            cpu_max_percent: None,
+            pids_max: None,
             sleep_after_s: None,
         }];
         let t = build_table(&cfg, std::slice::from_ref(&app), &[], &limits, &[]);

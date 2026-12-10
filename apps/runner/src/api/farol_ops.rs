@@ -180,6 +180,11 @@ pub struct SettingsLimits {
     pub client_rpm: Option<i64>,
     pub app_rpm: Option<i64>,
     pub memory_mb: Option<i64>,
+    /// Fleet CPU quota as percent of one core (`None` = the install
+    /// `RUNNER_FLEET_CPU_MAX`).
+    pub cpu_max_percent: Option<i64>,
+    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
+    pub pids_max: Option<i64>,
     pub sleep_after_s: Option<i64>,
     pub monthly_cap: Option<i64>,
     pub index_policy: String,
@@ -215,6 +220,10 @@ pub struct PatchSettingsBody {
     pub app_rpm: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt")]
     pub memory_mb: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub cpu_max_percent: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "opt_opt")]
+    pub pids_max: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt")]
     pub sleep_after_s: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt")]
@@ -277,6 +286,13 @@ pub struct PutLimitsBody {
     pub app_rpm: Option<i64>,
     #[serde(default)]
     pub memory_mb: Option<i64>,
+    /// Fleet CPU quota as percent of one core (`None` = the install
+    /// `RUNNER_FLEET_CPU_MAX`; 100 = one core).
+    #[serde(default)]
+    pub cpu_max_percent: Option<i64>,
+    /// Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).
+    #[serde(default)]
+    pub pids_max: Option<i64>,
     #[serde(default)]
     pub sleep_after_s: Option<i64>,
     #[serde(default)]
@@ -1381,6 +1397,8 @@ fn settings_limits(view: &service::limits::LimitsView) -> SettingsLimits {
         client_rpm: view.client_rpm,
         app_rpm: view.app_rpm,
         memory_mb: view.memory_mb,
+        cpu_max_percent: view.cpu_max_percent,
+        pids_max: view.pids_max,
         sleep_after_s: view.sleep_after_s,
         monthly_cap: view.monthly_cap,
         index_policy: view.index_policy.clone(),
@@ -1425,6 +1443,8 @@ pub async fn patch_settings(
     let limits_touched = body.client_rpm.is_some()
         || body.app_rpm.is_some()
         || body.memory_mb.is_some()
+        || body.cpu_max_percent.is_some()
+        || body.pids_max.is_some()
         || body.sleep_after_s.is_some()
         || body.log_retention_days.is_some()
         || body.backups_keep.is_some();
@@ -1484,6 +1504,8 @@ async fn apply_limits_patch(
         body.client_rpm.unwrap_or(current.client_rpm),
         body.app_rpm.unwrap_or(current.app_rpm),
         body.memory_mb.unwrap_or(current.memory_mb),
+        body.cpu_max_percent.unwrap_or(current.cpu_max_percent),
+        body.pids_max.unwrap_or(current.pids_max),
         body.sleep_after_s.unwrap_or(current.sleep_after_s),
         body.monthly_cap.unwrap_or(current.monthly_cap),
         body.index_policy
@@ -1677,6 +1699,8 @@ pub async fn put_limits_v2(
         body.client_rpm,
         body.app_rpm,
         body.memory_mb,
+        body.cpu_max_percent,
+        body.pids_max,
         body.sleep_after_s,
         body.monthly_cap,
         body.index_policy,
@@ -2072,6 +2096,8 @@ async fn put_limits_handler(
             client_rpm: body.client_rpm,
             app_rpm: body.app_rpm,
             memory_mb: body.memory_mb,
+            cpu_max_percent: body.cpu_max_percent,
+            pids_max: body.pids_max,
             sleep_after_s: body.sleep_after_s,
             monthly_cap: body.monthly_cap,
             index_policy: body.index_policy,

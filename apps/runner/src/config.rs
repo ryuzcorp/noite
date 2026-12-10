@@ -1422,6 +1422,23 @@ fn parse_fleet_ports(problems: &mut Vec<String>) -> (u16, u16) {
 /// `OUTER_FLEET_CPU_MAX` default.
 pub const FLEET_CPU_MAX_DEFAULT: &str = "50000 100000";
 
+/// Split a validated `cpu.max` value (`<quota> <period>` or `max <period>`).
+/// `None` on anything else (only a hand-built Config can hold that).
+fn cpu_max_parts(raw: &str) -> Option<(Option<u64>, u64)> {
+    match raw.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [quota, period] => {
+            let period = period.parse::<u64>().ok().filter(|p| *p > 0)?;
+            if *quota == "max" {
+                Some((None, period))
+            } else {
+                let quota = quota.parse::<u64>().ok().filter(|q| *q > 0)?;
+                Some((Some(quota), period))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parse a cgroup v2 `"quota period"` CPU ceiling (`RUNNER_FLEET_CPU_MAX`):
 /// two positive integers, or `max <period>` for uncapped quota. Unset or
 /// blank is the default; a malformed value is a boot problem yielding the
@@ -3055,6 +3072,34 @@ impl Config {
             || self.tunnel_ingress
             || self.external_ingress
             || !self.edge.trusted_proxies.is_empty()
+    }
+
+    /// The install's fleet CPU ceiling as `(quota, period)` from
+    /// `RUNNER_FLEET_CPU_MAX`; `None` quota means uncapped (`max <period>`).
+    /// The parser only ever stores a valid pair, so a malformed boot value
+    /// is already replaced by the default.
+    pub fn fleet_cpu_quota(&self) -> Option<(Option<u64>, u64)> {
+        cpu_max_parts(&self.fleet_cpu_max)
+    }
+
+    /// The install CPU ceiling in percent of one core (the default a
+    /// project overrides). `None` when the install is uncapped.
+    pub fn fleet_cpu_percent(&self) -> Option<u32> {
+        let (quota, period) = self.fleet_cpu_quota()?;
+        let quota = quota?;
+        u32::try_from((u128::from(quota) * 100 / u128::from(period)).min(u128::from(u32::MAX))).ok()
+    }
+
+    /// Render a project's CPU percent into a cgroup v2 `"quota period"`
+    /// string on the install's period. A percent below the kernel's 1000 us
+    /// minimum quota floors at 1000 so the write is accepted (validation
+    /// refuses values that would round there anyway).
+    pub fn fleet_cpu_max_for_percent(&self, percent: u32) -> String {
+        let period = self.fleet_cpu_quota().map(|(_, p)| p).unwrap_or(100_000);
+        let quota = (u128::from(percent) * u128::from(period) / 100)
+            .max(1)
+            .min(u128::from(u64::MAX));
+        format!("{quota} {period}")
     }
 
     /// Fleet shutdown bound for one Cello node (budget minus drain margin).

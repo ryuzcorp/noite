@@ -853,8 +853,10 @@ pub fn fleet_dir_name(key: &str) -> String {
 /// Create (or reuse) a fleet's cgroup with its limits and return its path.
 /// Reuse after a crash is safe: the limits are rewritten and the new fleet
 /// pid moved in. `memory_mb == 0` means no cap (leave the kernel default).
-/// `cpu_max` is the cgroup v2 `"quota period"` ceiling (`RUNNER_FLEET_CPU_MAX`);
-/// empty skips the write (callers always pass the platform value).
+/// `cpu_max` is the cgroup v2 `"quota period"` ceiling (`RUNNER_FLEET_CPU_MAX`
+/// for the install, or a project's percent rendered on that period); empty
+/// skips the write. `pids_max` is the project's `pids.max` task cap
+/// (`FLEET_PIDS_MAX` when the project sets none).
 ///
 /// Fleet groups are world-traversable (0755), like `builds/` and `fleets/`
 /// (SPEC, Data directory: names visible, contents not): a sibling build can
@@ -866,6 +868,7 @@ pub fn ensure_fleet_cgroup(
     key: &str,
     memory_mb: u64,
     cpu_max: &str,
+    pids_max: u64,
 ) -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let dir = anchor.join(fleet_dir_name(key));
@@ -908,16 +911,16 @@ pub fn ensure_fleet_cgroup(
     }
     // The CPU ceiling is per-project too: a fork-bomb or a busy loop burns
     // its own leaf's quota instead of starving its neighbours. `cpu_max`
-    // is cgroup v2 `"quota period"` (`RUNNER_FLEET_CPU_MAX`, empty skips —
-    // callers always pass the platform value). A refused write trips
-    // containment exactly like a refused `memory.max`.
+    // is cgroup v2 `"quota period"` (`RUNNER_FLEET_CPU_MAX` for the install,
+    // or a project's percent rendered on that period; empty skips). A
+    // refused write trips containment exactly like a refused `memory.max`.
     if !cpu_max.is_empty() {
         if let Err(error) = write_limit(&dir, "cpu.max", cpu_max) {
             note_limit_failed(key, format!("{error:#}"));
             return Err(error);
         }
     }
-    if let Err(error) = write_file(&dir, "pids.max", &FLEET_PIDS_MAX.to_string()) {
+    if let Err(error) = write_file(&dir, "pids.max", &pids_max.to_string()) {
         note_limit_failed(key, format!("{error:#}"));
         return Err(error);
     }
@@ -1284,7 +1287,8 @@ mod tests {
     fn fleet_cgroup_writes_limits_as_bytes() {
         let tmp = fakefs();
         let anchor = tmp.path();
-        let dir = ensure_fleet_cgroup(anchor, "shop", 512, "50000 100000").expect("fleet cgroup");
+        let dir = ensure_fleet_cgroup(anchor, "shop", 512, "50000 100000", FLEET_PIDS_MAX)
+            .expect("fleet cgroup");
         assert_eq!(dir, anchor.join("shop"));
         assert_eq!(
             std::fs::read_to_string(dir.join("memory.max")).expect("memory.max"),
@@ -1305,7 +1309,8 @@ mod tests {
     fn hostile_fleet_leaf_bounds_memory_cpu_pids_and_swap() {
         let tmp = fakefs();
         let anchor = tmp.path();
-        let dir = ensure_fleet_cgroup(anchor, "shop", 512, "50000 100000").expect("fleet cgroup");
+        let dir = ensure_fleet_cgroup(anchor, "shop", 512, "50000 100000", FLEET_PIDS_MAX)
+            .expect("fleet cgroup");
         assert_eq!(
             std::fs::read_to_string(dir.join("memory.max")).expect("memory.max"),
             (512 * 1024 * 1024).to_string()
@@ -1324,6 +1329,35 @@ mod tests {
         if swap.exists() {
             assert_eq!(std::fs::read_to_string(swap).expect("swap.max"), "0");
         }
+    }
+
+    /// Two projects' leaves carry their own CPU and pids ceilings: the
+    /// per-project caps from `PUT …/limits` reach `cpu.max`/`pids.max`
+    /// independently, beside the memory override already covered above.
+    #[test]
+    fn fleet_leaves_apply_distinct_project_cpu_and_pids_caps() {
+        let tmp = fakefs();
+        let anchor = tmp.path();
+        let alpha =
+            ensure_fleet_cgroup(anchor, "alpha", 256, "25000 100000", 1024).expect("alpha leaf");
+        let beta =
+            ensure_fleet_cgroup(anchor, "beta", 512, "100000 100000", 2048).expect("beta leaf");
+        assert_eq!(
+            std::fs::read_to_string(alpha.join("cpu.max")).expect("alpha cpu.max"),
+            "25000 100000"
+        );
+        assert_eq!(
+            std::fs::read_to_string(beta.join("cpu.max")).expect("beta cpu.max"),
+            "100000 100000"
+        );
+        assert_eq!(
+            std::fs::read_to_string(alpha.join("pids.max")).expect("alpha pids.max"),
+            "1024"
+        );
+        assert_eq!(
+            std::fs::read_to_string(beta.join("pids.max")).expect("beta pids.max"),
+            "2048"
+        );
     }
 
     /// The real cgroupfs anchor for the privileged hostile tests below:
@@ -1354,7 +1388,7 @@ mod tests {
         // Prove the anchor enforces before any probe runs under it: a fake
         // apply (a read-only mount after setup, a clamped value) would run
         // the probes uncapped and pass vacuously.
-        match ensure_fleet_cgroup(&anchor, "probe", 64, "50000 100000") {
+        match ensure_fleet_cgroup(&anchor, "probe", 64, "50000 100000", FLEET_PIDS_MAX) {
             Ok(dir) => {
                 remove_fleet_cgroup(&dir);
                 Some(anchor)
@@ -1474,8 +1508,8 @@ mod tests {
             return;
         };
         let key = format!("hog-{}", std::process::id());
-        let leaf =
-            ensure_fleet_cgroup(&anchor, &key, 64, "50000 100000").expect("hog leaf applies");
+        let leaf = ensure_fleet_cgroup(&anchor, &key, 64, "50000 100000", FLEET_PIDS_MAX)
+            .expect("hog leaf applies");
         // A 200 MB shell variable under a 64 MB leaf: the kernel OOM-kills
         // inside the leaf instead of letting the hog grow.
         // The gate (`read` below) holds the hog until the move completes:
@@ -1503,8 +1537,8 @@ mod tests {
         // ceiling, and never exceeds it — the suite reads the ceiling live
         // while the burst is still running.
         let key = format!("fork-{}", std::process::id());
-        let leaf =
-            ensure_fleet_cgroup(&anchor, &key, 256, "50000 100000").expect("fork leaf applies");
+        let leaf = ensure_fleet_cgroup(&anchor, &key, 256, "50000 100000", FLEET_PIDS_MAX)
+            .expect("fork leaf applies");
         std::fs::write(leaf.join("pids.max"), "16").expect("pids.max 16");
         let (burst, gate) = LeafChild::spawn_gated(&leaf, {
             let mut cmd = std::process::Command::new("sh");
@@ -1590,8 +1624,14 @@ mod tests {
         };
         let pid = std::process::id();
         // The spinner burns a whole core inside a half-core leaf.
-        let spin_leaf = ensure_fleet_cgroup(&anchor, &format!("spin-{pid}"), 256, "50000 100000")
-            .expect("spin leaf applies");
+        let spin_leaf = ensure_fleet_cgroup(
+            &anchor,
+            &format!("spin-{pid}"),
+            256,
+            "50000 100000",
+            FLEET_PIDS_MAX,
+        )
+        .expect("spin leaf applies");
         let spin = LeafChild::spawn(&spin_leaf, {
             let mut cmd = std::process::Command::new("sh");
             cmd.arg("-c").arg("while :; do :; done");
@@ -1627,9 +1667,14 @@ mod tests {
         );
         // The neighbour serves /health under its own fleet cap while the
         // spinner is still burning: its p95 must stay interactive.
-        let neighbour_leaf =
-            ensure_fleet_cgroup(&anchor, &format!("neighbour-{pid}"), 256, "50000 100000")
-                .expect("neighbour leaf applies");
+        let neighbour_leaf = ensure_fleet_cgroup(
+            &anchor,
+            &format!("neighbour-{pid}"),
+            256,
+            "50000 100000",
+            FLEET_PIDS_MAX,
+        )
+        .expect("neighbour leaf applies");
         let port: u16 = 47831 + (pid % 1000) as u16;
         let Some(runtime) = js_runtime() else {
             eprintln!(
@@ -1886,9 +1931,10 @@ mod tests {
     fn fleet_cgroup_reuse_rewrites_limits() {
         let tmp = fakefs();
         let anchor = tmp.path();
-        ensure_fleet_cgroup(anchor, "shop", 512, "50000 100000").expect("first spawn");
-        let dir =
-            ensure_fleet_cgroup(anchor, "shop", 256, "50000 100000").expect("respawn after crash");
+        ensure_fleet_cgroup(anchor, "shop", 512, "50000 100000", FLEET_PIDS_MAX)
+            .expect("first spawn");
+        let dir = ensure_fleet_cgroup(anchor, "shop", 256, "50000 100000", FLEET_PIDS_MAX)
+            .expect("respawn after crash");
         assert_eq!(
             std::fs::read_to_string(dir.join("memory.max")).expect("memory.max"),
             (256 * 1024 * 1024).to_string()
@@ -1899,7 +1945,8 @@ mod tests {
     fn fleet_cgroup_zero_memory_leaves_kernel_default() {
         let tmp = fakefs();
         let anchor = tmp.path();
-        let dir = ensure_fleet_cgroup(anchor, "shop", 0, "50000 100000").expect("fleet cgroup");
+        let dir = ensure_fleet_cgroup(anchor, "shop", 0, "50000 100000", FLEET_PIDS_MAX)
+            .expect("fleet cgroup");
         assert!(!dir.join("memory.max").exists(), "no cap written");
         assert!(dir.join("pids.max").exists(), "pids cap still applies");
     }
@@ -2297,7 +2344,7 @@ mod tests {
         // A regular file where the anchor's child has to be a directory.
         let blocker = tmp.path().join("blocked");
         std::fs::write(&blocker, b"not a directory").expect("blocker");
-        let err = ensure_fleet_cgroup(&blocker, "shop", 512, "50000 100000")
+        let err = ensure_fleet_cgroup(&blocker, "shop", 512, "50000 100000", FLEET_PIDS_MAX)
             .expect_err("a leaf under a regular file cannot exist");
         let _ = err;
         let (ok, detail) = status();
@@ -2344,8 +2391,8 @@ mod tests {
         std::fs::create_dir_all(anchor.join("swapped")).expect("fake fleet leaf");
         std::fs::write(anchor.join("swapped").join("memory.swap.max"), "max")
             .expect("fake swap accounting");
-        let dir =
-            ensure_fleet_cgroup(anchor, "swapped", 512, "50000 100000").expect("fleet cgroup");
+        let dir = ensure_fleet_cgroup(anchor, "swapped", 512, "50000 100000", FLEET_PIDS_MAX)
+            .expect("fleet cgroup");
         assert_eq!(
             std::fs::read_to_string(dir.join("memory.swap.max")).expect("swap.max"),
             "0",
@@ -2362,8 +2409,8 @@ mod tests {
         let tmp = fakefs();
         // No memory.swap.max on the fake leaf (a host without swap
         // accounting): nothing to escape into, so the spawn succeeds.
-        let dir =
-            ensure_fleet_cgroup(tmp.path(), "noswap", 512, "50000 100000").expect("fleet cgroup");
+        let dir = ensure_fleet_cgroup(tmp.path(), "noswap", 512, "50000 100000", FLEET_PIDS_MAX)
+            .expect("fleet cgroup");
         assert!(
             !dir.join("memory.swap.max").exists(),
             "no accounting file invented"
@@ -2380,7 +2427,7 @@ mod tests {
         // instead of running the fleet uncapped.
         std::fs::create_dir_all(anchor.join(fleet_dir_name(&key)).join("memory.max"))
             .expect("fake fleet leaf");
-        let err = ensure_fleet_cgroup(anchor, &key, 512, "50000 100000")
+        let err = ensure_fleet_cgroup(anchor, &key, 512, "50000 100000", FLEET_PIDS_MAX)
             .expect_err("must fail on refused write");
         let msg = format!("{err:#}");
         assert!(msg.contains("memory.max"), "names the refused limit: {msg}");

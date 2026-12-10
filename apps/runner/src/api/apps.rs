@@ -24,6 +24,21 @@ fn cgroup_readiness(tenancy: &Tenancy, active: bool, detail: &str) -> Option<Rea
     (!active && tenancy.enforces_isolation()).then(|| ReadyFailure::Cgroups(detail.to_string()))
 }
 
+/// Install-level fleet caps `/ready` reports, so `make doctor` and the e2e
+/// lane can see the ceilings a project's `PUT …/limits` is validated
+/// against (per-project overrides are in the project's limits view).
+fn fleet_limits_status(cfg: &crate::config::Config) -> serde_json::Value {
+    use crate::service::limits::MAX_FLEET_CPU_PERCENT;
+    let cpu_default = cfg.fleet_cpu_percent();
+    json!({
+        "memory_mb": cfg.fleet_memory_mb,
+        "cpu_max": cfg.fleet_cpu_max,
+        "cpu_max_percent": cpu_default,
+        "cpu_max_percent_max": cpu_default.unwrap_or(MAX_FLEET_CPU_PERCENT as u32),
+        "pids_max": crate::host::cgroups::FLEET_PIDS_MAX,
+    })
+}
+
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     // Busy when a deploy holds the runner: informational for operators
     // (in-process gates read the deploy map directly, not this endpoint).
@@ -144,6 +159,9 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         },
         "cgroups": { "active": cgroups_active, "detail": cgroups_detail },
         "edge_ingress": edge_ingress,
+        // The install ceilings every project's CPU/pids override is
+        // validated against; per-project values read from the limits view.
+        "fleet_limits": fleet_limits_status(&state.config),
         "credentials": credentials,
         "credential_sweep": credential_sweep,
         "snapshot": snapshot,
@@ -396,6 +414,27 @@ mod tests {
         assert!(
             cgroup_readiness(&Tenancy::Multi, true, "per-fleet cgroups under /x").is_none(),
             "multi stays ok while containment holds"
+        );
+    }
+
+    #[test]
+    fn readiness_surfaces_the_install_fleet_caps() {
+        let mut cfg = crate::config::config_for_tests();
+        cfg.fleet_memory_mb = 512;
+        cfg.fleet_cpu_max = "50000 100000".into();
+        let status = fleet_limits_status(&cfg);
+        assert_eq!(status["memory_mb"], 512);
+        assert_eq!(status["cpu_max"], "50000 100000");
+        assert_eq!(status["cpu_max_percent"], 50);
+        assert_eq!(status["cpu_max_percent_max"], 50);
+        assert_eq!(status["pids_max"], crate::host::cgroups::FLEET_PIDS_MAX);
+        // An uncapped install reports no default but the absolute ceiling.
+        cfg.fleet_cpu_max = "max 100000".into();
+        let status = fleet_limits_status(&cfg);
+        assert!(status["cpu_max_percent"].is_null());
+        assert_eq!(
+            status["cpu_max_percent_max"],
+            crate::service::limits::MAX_FLEET_CPU_PERCENT
         );
     }
 

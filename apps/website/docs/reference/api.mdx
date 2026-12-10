@@ -238,6 +238,8 @@ Per-project data, metering and the event feed behind scoped grants (`project:dat
 
 Retention is per project through `PUT …/limits` (and `PATCH …/settings`): `logRetentionDays` (1–365, default the platform's `RUNNER_TELEMETRY_RETENTION_DAYS`) bounds logs, errors and hourly rollups, and `backupsKeep` (1–31, default 7) bounds snapshots per database. The oldest dumps past the keep count are deleted synchronously on create; a sweep on the prune cadence deletes per-project rows and dumps past policy for live and idle projects alike, and event ingest refuses rows already older than the project's retention (`400`).
 
+Fleet caps are per project too: `memoryMb` (MiB), `cpuMaxPercent` (percent of one core; `100` = one core, bounded by the install `RUNNER_FLEET_CPU_MAX`) and `pidsMax` (64–4096, bounded by `FLEET_PIDS_MAX`). `null` keeps the install value; a project can only lower the install ceiling, and swap stays at zero. They reach `memory.max`, `cpu.max` and `pids.max` on the project's next fleet spawn. `GET …/limits` reports the values beside `defaults` (with `cpuMaxPercentMax`/`pidsMaxMax`), and `/ready` reports the install ceilings under `fleet_limits`.
+
 ## Metrics and telemetry
 
 | Method | Route | Notes |
@@ -262,8 +264,8 @@ Every observability read takes an optional `environmentId` (the same for logs, m
 
 | Method | Route | Notes |
 | --- | --- | --- |
-| `GET` | `/v1/apps/{id}/limits` | The app's edge rate limits (requests per minute; `null` = platform default, `0` = off), fleet memory cap override and sleep override, beside the platform defaults |
-| `PUT` | `/v1/apps/{id}/limits` | Sets them (body: `clientRpm`, `appRpm`, `memoryMb`, `sleepAfterS`, `role`); `admin` role, otherwise `403` |
+| `GET` | `/v1/apps/{id}/limits` | The app's edge rate limits (requests per minute; `null` = platform default, `0` = off), fleet memory, CPU percent and pids cap overrides, and sleep override, beside the platform defaults |
+| `PUT` | `/v1/apps/{id}/limits` | Sets them (body: `clientRpm`, `appRpm`, `memoryMb`, `cpuMaxPercent`, `pidsMax`, `sleepAfterS`, `role`); `admin` role, otherwise `403` |
 
 ## Events
 

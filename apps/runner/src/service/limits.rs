@@ -36,6 +36,21 @@ const MAX_EDGE_RPM: i64 = 600_000;
 const MIN_FLEET_MEMORY_MB: i64 = 64;
 const MAX_FLEET_MEMORY_MB: i64 = 1_048_576;
 
+/// Bounds on a per-app CPU ceiling, in percent of one core (100 = a full
+/// core; the cgroup `cpu.max` quota is rendered on the install's period).
+/// Below 1% a quota rounds under the kernel's 1000 us minimum; the absolute
+/// max is 64 cores. The install's `RUNNER_FLEET_CPU_MAX` is the real ceiling:
+/// a project can only lower the quota.
+pub const MIN_FLEET_CPU_PERCENT: i64 = 1;
+pub const MAX_FLEET_CPU_PERCENT: i64 = 6_400;
+
+/// Bounds on a per-app `pids.max` (processes and threads): below 64 the
+/// runtime cannot start its own threads, so a typo refuses instead of
+/// crash-looping the fleet. The install ceiling is the same
+/// `FLEET_PIDS_MAX` every fleet carries today.
+pub const MIN_FLEET_PIDS: i64 = 64;
+pub const MAX_FLEET_PIDS: i64 = crate::host::cgroups::FLEET_PIDS_MAX as i64;
+
 /// Bounds on `log_retention_days` through limits: at least a day (the sweep
 /// below coarsens to whole days), at most a year. `None` keeps the platform
 /// default (`RUNNER_TELEMETRY_RETENTION_DAYS`).
@@ -77,6 +92,15 @@ pub struct LimitDefaults {
     /// `Some` ceiling in `multi` (a tenant can only lower its cap);
     /// `None` in `single`, where the operator is the only admin.
     pub memory_max_mb: Option<u32>,
+    /// Install CPU ceiling in percent of one core; `None` when
+    /// `RUNNER_FLEET_CPU_MAX` is `max <period>` (uncapped).
+    pub cpu_max_percent: Option<u32>,
+    /// Largest accepted `cpuMax` on this install (the ceiling, or the
+    /// absolute 64-core bound when the install is uncapped).
+    pub cpu_max_percent_max: u32,
+    /// Install `pids.max` (also its ceiling: a project can only lower it).
+    pub pids_max: u64,
+    pub pids_max_max: u64,
     /// Platform idle-sleep threshold in seconds (`RUNNER_SLEEP_AFTER_MIN`
     /// or `RUNNER_SLEEP_AFTER_H`, derived from detected memory when unset).
     pub default_sleep_after_s: u64,
@@ -92,6 +116,11 @@ pub struct LimitsView {
     pub client_rpm: Option<i64>,
     pub app_rpm: Option<i64>,
     pub memory_mb: Option<i64>,
+    /// This app's CPU quota as percent of one core (`None` = the install
+    /// `RUNNER_FLEET_CPU_MAX`).
+    pub cpu_max_percent: Option<i64>,
+    /// This app's `pids.max` (`None` = `FLEET_PIDS_MAX`).
+    pub pids_max: Option<i64>,
     /// This app's own idle-sleep threshold in seconds (`None` = platform
     /// default, `Some(0)` = never).
     pub sleep_after_s: Option<i64>,
@@ -167,6 +196,8 @@ fn limits_view(
         client_rpm: limit.client_rpm,
         app_rpm: limit.app_rpm,
         memory_mb: limit.memory_mb,
+        cpu_max_percent: limit.cpu_max_percent,
+        pids_max: limit.pids_max,
         sleep_after_s: limit.sleep_after_s,
         index_policy: edge.index_policy.clone(),
         monthly_cap: edge.monthly_cap,
@@ -181,6 +212,12 @@ fn limits_view(
                 .tenancy
                 .enforces_isolation()
                 .then_some(cfg.fleet_memory_max_mb),
+            cpu_max_percent: cfg.fleet_cpu_percent(),
+            cpu_max_percent_max: cfg
+                .fleet_cpu_percent()
+                .unwrap_or(MAX_FLEET_CPU_PERCENT as u32),
+            pids_max: crate::host::cgroups::FLEET_PIDS_MAX,
+            pids_max_max: crate::host::cgroups::FLEET_PIDS_MAX,
             default_sleep_after_s: cfg.sleep_after_s,
         },
     }
@@ -211,6 +248,51 @@ fn check_memory_override(
     Ok(())
 }
 
+/// Whether a per-app CPU override is storable: `None` clears to the
+/// install's `RUNNER_FLEET_CPU_MAX`, otherwise a percent of one core between
+/// the floor and the install ceiling (the absolute 64-core bound when the
+/// install is uncapped). A project can only lower the install quota.
+fn check_cpu_override(cfg: &Config, cpu_max_percent: Option<i64>) -> Result<(), ApiError> {
+    let Some(v) = cpu_max_percent else {
+        return Ok(());
+    };
+    let ceiling = cfg
+        .fleet_cpu_percent()
+        .map(i64::from)
+        .unwrap_or(MAX_FLEET_CPU_PERCENT)
+        .min(MAX_FLEET_CPU_PERCENT);
+    if !(MIN_FLEET_CPU_PERCENT..=ceiling).contains(&v) {
+        return Err(ApiError::bad(format!(
+            "cpuMax must be between {MIN_FLEET_CPU_PERCENT} and {ceiling} percent of one core (ceiling from RUNNER_FLEET_CPU_MAX)"
+        )));
+    }
+    // The kernel refuses a quota under 1000 us; on an install with a period
+    // short enough that 1% rounds under it, refuse rather than write a value
+    // the cgroup silently cannot hold.
+    let period = cfg.fleet_cpu_quota().map(|(_, p)| p).unwrap_or(100_000);
+    let quota = u128::from(v as u64) * u128::from(period) / 100;
+    if quota < 1_000 {
+        return Err(ApiError::bad(format!(
+            "cpuMax {v} percent is below the kernel's 1000 us minimum quota on this install's {period} us period"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a per-app `pids.max` override is storable: `None` clears to
+/// `FLEET_PIDS_MAX`, otherwise 64..=FLEET_PIDS_MAX (the install ceiling).
+fn check_pids_override(pids_max: Option<i64>) -> Result<(), ApiError> {
+    let Some(v) = pids_max else {
+        return Ok(());
+    };
+    if !(MIN_FLEET_PIDS..=MAX_FLEET_PIDS).contains(&v) {
+        return Err(ApiError::bad(format!(
+            "pidsMax must be between {MIN_FLEET_PIDS} and {MAX_FLEET_PIDS} processes/threads (FLEET_PIDS_MAX)"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate one limits write exactly as `PUT .../limits` accepts it. Shared
 /// with the service-plane create, which validates its initial policy before
 /// it creates any row, so a bad limit never leaves a project behind. No
@@ -221,6 +303,8 @@ pub fn validate_set(
     client_rpm: Option<i64>,
     app_rpm: Option<i64>,
     memory_mb: Option<i64>,
+    cpu_max_percent: Option<i64>,
+    pids_max: Option<i64>,
     sleep_after_s: Option<i64>,
     monthly_cap: Option<i64>,
     index_policy: Option<&str>,
@@ -240,6 +324,8 @@ pub fn validate_set(
         memory_mb,
         state.config.fleet_memory_max_mb,
     )?;
+    check_cpu_override(&state.config, cpu_max_percent)?;
+    check_pids_override(pids_max)?;
     if monthly_cap.is_some_and(|v| v < 0) {
         return Err(ApiError::bad("monthly_cap must be non-negative"));
     }
@@ -288,6 +374,8 @@ pub async fn set(
     client_rpm: Option<i64>,
     app_rpm: Option<i64>,
     memory_mb: Option<i64>,
+    cpu_max_percent: Option<i64>,
+    pids_max: Option<i64>,
     sleep_after_s: Option<i64>,
     monthly_cap: Option<i64>,
     index_policy: Option<String>,
@@ -301,6 +389,8 @@ pub async fn set(
         client_rpm,
         app_rpm,
         memory_mb,
+        cpu_max_percent,
+        pids_max,
         sleep_after_s,
         monthly_cap,
         index_policy.as_deref(),
@@ -330,6 +420,8 @@ pub async fn set(
         client_rpm,
         app_rpm,
         memory_mb,
+        cpu_max_percent,
+        pids_max,
         sleep_after_s,
     };
     let edge = crate::models::ProjectEdge {
@@ -450,13 +542,18 @@ mod tests {
         let app = seed_app(&state, "gated").await;
         // No role is a refusal, never a default.
         assert!(matches!(
-            set(&state, &app.id, None, None, None, None, None, None, None, None, None).await,
+            set(&state, &app.id, None, None, None, None, None, None, None, None, None, None, None)
+                .await,
             Err(ApiError::Forbidden(_))
         ));
         // A viewer or pusher writes nothing here.
         for role in [Some("view"), Some("push")] {
             assert!(matches!(
-                set(&state, &app.id, None, None, None, None, None, None, None, None, role).await,
+                set(
+                    &state, &app.id, None, None, None, None, None, None, None, None, None, None,
+                    role
+                )
+                .await,
                 Err(ApiError::Forbidden(_))
             ));
         }
@@ -466,6 +563,8 @@ mod tests {
             &app.id,
             Some(100),
             Some(200),
+            None,
+            None,
             None,
             None,
             None,
@@ -545,6 +644,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             Some(3600),
             None,
             None,
@@ -559,7 +660,7 @@ mod tests {
         assert_eq!(reread.sleep_after_s, Some(3600));
         // Clearing returns the row to all-defaults (deleted).
         let cleared = set(
-            &state, &app.id, None, None, None, None, None, None, None, None, ADMIN,
+            &state, &app.id, None, None, None, None, None, None, None, None, None, None, ADMIN,
         )
         .await
         .expect("admin clears");
@@ -568,6 +669,8 @@ mod tests {
             set(
                 &state,
                 &app.id,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -606,6 +709,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             Some(7),
             Some(3),
             ADMIN,
@@ -624,7 +729,7 @@ mod tests {
         );
         // Clearing returns to platform defaults.
         let cleared = set(
-            &state, &app.id, None, None, None, None, None, None, None, None, ADMIN,
+            &state, &app.id, None, None, None, None, None, None, None, None, None, None, ADMIN,
         )
         .await
         .expect("admin clears");
@@ -643,15 +748,20 @@ mod tests {
             (None, Some(32)),
         ] {
             assert!(
-                set(&state, &app.id, None, None, None, None, None, None, days, keep, ADMIN)
-                    .await
-                    .is_err(),
+                set(
+                    &state, &app.id, None, None, None, None, None, None, None, None, days, keep,
+                    ADMIN
+                )
+                .await
+                .is_err(),
                 "set refuses out-of-range retention (days={days:?}, keep={keep:?})"
             );
         }
         set(
             &state,
             &app.id,
+            None,
+            None,
             None,
             None,
             None,
@@ -667,5 +777,155 @@ mod tests {
         // A failed write stores nothing.
         let reread = get(&state, &app.id).await.expect("get");
         assert_eq!(reread.log_retention_days, Some(1));
+    }
+
+    #[tokio::test]
+    async fn project_cpu_and_pids_caps_are_distinct_and_defaults_hold() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let alpha = seed_app(&state, "caps-alpha").await;
+        let beta = seed_app(&state, "caps-beta").await;
+        // Untouched projects keep today's install values: no override, and
+        // the defaults report the install ceiling and pids cap.
+        let fresh = get(&state, &alpha.id).await.expect("get fresh");
+        assert_eq!(fresh.cpu_max_percent, None);
+        assert_eq!(fresh.pids_max, None);
+        assert_eq!(fresh.defaults.cpu_max_percent, Some(50));
+        assert_eq!(fresh.defaults.cpu_max_percent_max, 50);
+        assert_eq!(fresh.defaults.pids_max, 4096);
+        assert_eq!(fresh.defaults.pids_max_max, 4096);
+        // Two projects carry their own distinct ceilings.
+        let a = set(
+            &state,
+            &alpha.id,
+            None,
+            None,
+            Some(256),
+            Some(20),
+            Some(512),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("alpha caps");
+        assert_eq!(a.cpu_max_percent, Some(20));
+        assert_eq!(a.pids_max, Some(512));
+        let b = set(
+            &state,
+            &beta.id,
+            None,
+            None,
+            Some(512),
+            Some(40),
+            Some(2048),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("beta caps");
+        assert_eq!(b.cpu_max_percent, Some(40));
+        assert_eq!(b.pids_max, Some(2048));
+        let a = get(&state, &alpha.id).await.expect("alpha reread");
+        let b = get(&state, &beta.id).await.expect("beta reread");
+        assert_eq!((a.cpu_max_percent, a.pids_max), (Some(20), Some(512)));
+        assert_eq!((b.cpu_max_percent, b.pids_max), (Some(40), Some(2048)));
+        // The defaults side is unchanged by an override.
+        assert_eq!(a.defaults.cpu_max_percent, Some(50));
+        assert_eq!(a.defaults.pids_max, 4096);
+        // Clearing both returns to the install values.
+        let cleared = set(
+            &state, &alpha.id, None, None, None, None, None, None, None, None, None, None, ADMIN,
+        )
+        .await
+        .expect("clear caps");
+        assert_eq!(cleared.cpu_max_percent, None);
+        assert_eq!(cleared.pids_max, None);
+    }
+
+    #[tokio::test]
+    async fn project_cpu_and_pids_caps_refuse_invalid_and_oversized_values() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "caps-bounds").await;
+        for (cpu, pids) in [
+            (Some(0), None),
+            (Some(51), None), // above the default install ceiling (50%)
+            (Some(6_401), None),
+            (None, Some(63)),
+            (None, Some(4_097)),
+            (None, Some(-1)),
+        ] {
+            assert!(
+                set(
+                    &state, &app.id, None, None, None, cpu, pids, None, None, None, None, None,
+                    ADMIN
+                )
+                .await
+                .is_err(),
+                "cpu={cpu:?} pids={pids:?} refused"
+            );
+        }
+        // The floor and the ceiling itself are accepted.
+        set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            Some(1),
+            Some(64),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("floor accepted");
+        set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            Some(50),
+            Some(4_096),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("ceiling accepted");
+        // A failed write stores nothing new.
+        assert!(set(
+            &state,
+            &app.id,
+            None,
+            None,
+            None,
+            Some(80),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN
+        )
+        .await
+        .is_err());
+        let reread = get(&state, &app.id).await.expect("get");
+        assert_eq!(reread.cpu_max_percent, Some(50));
+        assert_eq!(reread.pids_max, Some(4_096));
     }
 }
