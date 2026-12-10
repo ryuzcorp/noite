@@ -1,49 +1,25 @@
 # Hosted tenancy gate (stack spec §4.4): the `@hosted` e2e lane boots
 # `NOITE_TENANCY=hosted` with the hostile-tenant spec, and the privileged
-# lane runs the contained-build / CPU-spin probes (Outer hostile 14–15
-# equivalents) with real kernel enforcement. Runs on main pushes touching
-# the isolation surface, on PRs touching it, on dispatch, and nightly;
-# schedules only fire from the default branch. Never on every push:
-# `ci.yml` owns every-push coverage, this workflow owns `hosted`.
+# lane runs the contained-build / CPU-spin / ingress-allowlist probes
+# (Outer hostile 14–15 equivalents) with real kernel enforcement.
+#
+# PRs and main pushes are gated by `ci.yml` through `workflow_call`: its
+# `changes` job classifies the isolation surface and its `ci-ok` aggregate
+# requires this workflow (with the shared run image) whenever that surface
+# changed. Do not add `pull_request`/`push` triggers back here: that ran a
+# duplicate independent lane beside `ci-ok`, so a failure could not block
+# the merge. Standalone `workflow_dispatch` and the nightly schedule stay
+# for manual and drift runs; schedules only fire from the default branch.
 name: hosted
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "apps/runner/src/host/**"
-      - "apps/runner/src/db/alloc.rs"
-      - "apps/runner/src/config.rs"
-      - "edge/**"
-      - "docker/compose.yaml"
-      - "docker/e2e-local.sh"
-      - "docker/compose.multi.yaml"
-      - "docker/compose.edge-auth.yaml"
-      - "e2e/playwright.config.ts"
-      - "e2e/specs/edge-auth-hook.spec.ts"
-      - "e2e/specs/edge-auth-hook-server.ts"
-      - "e2e/specs/hostile.spec.ts"
-      - "e2e/specs/fleet-oom.spec.ts"
-      - "e2e/specs/build-checks.spec.ts"
-      - ".github/workflows/hosted.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "apps/runner/src/host/**"
-      - "apps/runner/src/db/alloc.rs"
-      - "apps/runner/src/config.rs"
-      - "edge/**"
-      - "docker/compose.yaml"
-      - "docker/e2e-local.sh"
-      - "docker/compose.multi.yaml"
-      - "docker/compose.edge-auth.yaml"
-      - "e2e/playwright.config.ts"
-      - "e2e/specs/edge-auth-hook.spec.ts"
-      - "e2e/specs/edge-auth-hook-server.ts"
-      - "e2e/specs/hostile.spec.ts"
-      - "e2e/specs/fleet-oom.spec.ts"
-      - "e2e/specs/build-checks.spec.ts"
-      - ".github/workflows/hosted.yml"
+  workflow_call:
+    inputs:
+      image_artifact:
+        default: ""
+        description: Run-local artifact holding the lane image (docker save piped to zstd). When set, the hosted lane downloads and loads it instead of building.
+        required: false
+        type: string
   workflow_dispatch:
   schedule:
     - cron: "31 4 * * *"
@@ -56,7 +32,8 @@ jobs:
   # (per-project uids plus the multi cgroup grant), driven by the fast
   # suite — which, for the hosted tenancy, is exactly the @isolation set
   # (the hostile tenant, the fork-bomb/OOM fleet specs). Same shape as the
-  # e2e.yml lanes: the image builds once here, the lane loads it.
+  # e2e.yml lanes: a caller's shared image is loaded, otherwise the image
+  # builds once here.
   hosted-e2e:
     name: hosted e2e lane
     runs-on: ubuntu-latest
@@ -84,7 +61,21 @@ jobs:
         working-directory: e2e
         timeout-minutes: 10
         run: bunx playwright install chromium
+      # The shared image `ci.yml` built once for this run: download and load
+      # it instead of rebuilding (same reason as the `e2e.yml` lanes — every
+      # lane paid ~280 s for its own build before). Without a caller-provided
+      # artifact (nightly schedule, manual dispatch) build as before.
+      - name: download lane image
+        if: inputs.image_artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.image_artifact }}
+          path: /tmp/noite-image
+      - name: load lane image
+        if: inputs.image_artifact != ''
+        run: zstd -d -c /tmp/noite-image/noite-ci.tar.zst | docker load
       - name: build lane image
+        if: inputs.image_artifact == ''
         timeout-minutes: 20
         run: docker build --file docker/Dockerfile --target noite --tag noite:e2e .
       - name: hosted lane
@@ -92,7 +83,7 @@ jobs:
         env:
           E2E_TENANCY: hosted
           E2E_SUITE: fast
-          E2E_IMAGE: noite:e2e
+          E2E_IMAGE: ${{ inputs.image_artifact == '' && 'noite:e2e' || 'noite:ci' }}
         run: make e2e
       # The external hook lane reuses the image above and runs only its own
       # spec. `docker/e2e-local.sh` starts the fixture authority on a 0700
@@ -104,7 +95,7 @@ jobs:
         timeout-minutes: 15
         env:
           E2E_EDGE_AUTH: "1"
-          E2E_IMAGE: noite:e2e
+          E2E_IMAGE: ${{ inputs.image_artifact == '' && 'noite:e2e' || 'noite:ci' }}
           E2E_REPORT_DIR: ${{ github.workspace }}/e2e/playwright-report-edge-auth
           E2E_SPECS: specs/edge-auth-hook.spec.ts
           E2E_SUITE: release
@@ -158,6 +149,7 @@ jobs:
           # a deps/ glob matches nothing and the loop below would run zero
           # binaries while reporting success. Discover them instead; an empty
           # result fails loudly with the tree layout for triage.
+          set -o pipefail
           BINS="$(find target/debug/build target/debug/deps -type f -executable -name 'noite_runner-*' ! -name '*.*' 2>/dev/null | sort -u)"
           if [ -z "$BINS" ]; then
             echo "no noite_runner test executables under target/debug" >&2
@@ -165,8 +157,38 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$BINS"
+          log=/tmp/privileged-hostile.log
+          : > "$log"
+          failed=0
           # shellcheck disable=SC2086
           for BIN in $BINS; do
-            sudo env "PATH=$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-              "$BIN" hostile_ --ignored --test-threads=1 --nocapture
+            echo "::group::$(basename "$BIN")"
+            if ! sudo env "PATH=$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+              "$BIN" hostile_ --ignored --test-threads=1 --nocapture 2>&1 | tee -a "$log"; then
+              failed=1
+            fi
+            echo "::endgroup::"
           done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::a privileged hostile test binary failed" >&2
+            exit 1
+          fi
+          # A skipped enforcement check (no root, no cgroup delegation, no
+          # nft/CAP_NET_ADMIN, no JS runtime for the neighbour probe) exits
+          # zero from libtest. The whole point of this lane is that the
+          # kernel actually enforced, so any SKIP is a failure — no lenient
+          # rerun.
+          if grep -Eiq '(^|[^[:alnum:]_])skip:' "$log"; then
+            echo "::error::privileged hostile lane skipped an enforcement check" >&2
+            grep -Ein '(^|[^[:alnum:]_])skip:' "$log" >&2
+            exit 1
+          fi
+          # Zero executed tests would also report success (an unmatched filter
+          # or a renamed fixture). Sum libtest's passed counts and fail if the
+          # lane proved nothing.
+          passed="$(sed -nE 's/^test result: (ok|FAILED)\. ([0-9]+) passed.*/\2/p' "$log" | awk '{ sum += $1 } END { print sum + 0 }')"
+          if [ "$passed" -eq 0 ]; then
+            echo "::error::privileged hostile lane executed zero tests" >&2
+            exit 1
+          fi
+          echo "privileged hostile lane: ${passed} test(s) passed, no skips"
