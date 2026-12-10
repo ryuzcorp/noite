@@ -264,8 +264,9 @@ const EMPTY_SQL: &[(&str, &str)] = &[
 enum Claim {
     /// This caller owns a fresh claim token (`started_at`).
     Run(String),
-    /// A stale `running` row was reclaimed: the caller owns the token and
-    /// must clear the previous run's partial destination state first.
+    /// A stale `running` row was reclaimed. The claim transaction proved the
+    /// destination is held, empty, unfenced and has no newer claim, so the
+    /// caller resumes without a blanket prefix clear.
     Resume(String),
     /// A durable scratch-cleanup settlement is pending for this key. This
     /// path only reaps owned scratch state; it never installs or deletes
@@ -285,6 +286,9 @@ enum ClaimError {
     NotHeld(String),
     Dirty(&'static str),
     Fenced,
+    /// A stale running row cannot prove its destination is still held and
+    /// clean. Keep every byte; an operator decides, never a blanket delete.
+    ResumeUnproven(String),
     Corrupt(String),
     Sql(sqlx::Error),
 }
@@ -506,6 +510,10 @@ async fn import_inner(
                 "the destination project has a live migration fence; an import lock is not a fence",
             ));
         }
+        Err(ClaimError::ResumeUnproven(detail)) => {
+            audit(state, access, &app.id, "denied").await;
+            return Err(ApiError::conflict_code("transfer_resume_unproven", detail));
+        }
         Err(ClaimError::Corrupt(detail)) => {
             return Err(ApiError::internal(detail));
         }
@@ -514,42 +522,26 @@ async fn import_inner(
         }
     };
 
-    // A fresh claim proved the database empty inside its transaction; the
-    // object store is checked separately. A resume owns whatever the previous
-    // run left and clears it before installing.
+    // The claim transaction proved the destination is held, empty, unfenced
+    // and has no newer claim. A fresh claim also needs the object store to be
+    // clean; a resume checks it without deleting anything. If it is not
+    // clean, keep every byte and fail closed rather than blanket-clearing a
+    // prefix that a newer writer may own.
     if resume {
-        // A held state alone is not proof that the prefix belongs to this
-        // stale operation. Refuse destructive cleanup when another claim or
-        // any installed object could be a newer import; the operator decides.
-        let other_claim: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM transfer_import WHERE project_id = ? AND operation_key <> ? LIMIT 1",
-        )
-        .bind(&app.id)
-        .bind(&key)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(db_internal)?;
-        let dirty = destination_storage_dirty(state, &app).await;
-        let unproven = other_claim.is_some() || matches!(&dirty, Ok(Some(_)));
-        if unproven {
-            mark_failed(&state.pool, &app.id, &key, &token).await;
-            audit(state, access, &app.id, "failed").await;
-            return Err(ApiError::conflict_code(
-                "transfer_resume_unproven",
-                "a stale running claim cannot prove the destination prefix belongs to it; refusing to clear possible newer install state",
-            ));
-        }
-        if let Err(error) = dirty {
-            mark_failed(&state.pool, &app.id, &key, &token).await;
-            return Err(error.into_api());
-        }
-        if let Err(error) = clear_destination(state, &app).await {
-            mark_failed(&state.pool, &app.id, &key, &token).await;
-            audit(state, access, &app.id, "failed").await;
-            tracing::warn!(error = %format!("{error:#}"), "transfer import resume cleanup failed");
-            return Err(ApiError::internal_fixed(
-                "runner could not clear the previous import's partial state",
-            ));
+        match destination_storage_dirty(state, &app).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                mark_failed(&state.pool, &app.id, &key, &token).await;
+                audit(state, access, &app.id, "failed").await;
+                return Err(ApiError::conflict_code(
+                    "transfer_resume_unproven",
+                    "a stale running claim cannot prove the destination prefix belongs to it; keeping the destination bytes",
+                ));
+            }
+            Err(error) => {
+                mark_failed(&state.pool, &app.id, &key, &token).await;
+                return Err(error.into_api());
+            }
         }
     } else {
         match destination_storage_dirty(state, &app).await {
@@ -1903,10 +1895,73 @@ pub async fn abandon(
     })
 }
 
+/// The stale-resume proof. It runs inside the claim's `BEGIN IMMEDIATE`
+/// transaction, so a concurrent activation, fence or newer claim is seen
+/// atomically with the token reset. Refusal keeps the destination bytes.
+async fn prove_resumable(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &str,
+    key: &str,
+) -> Result<(), ClaimError> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM project_state WHERE app_id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ClaimError::Sql)?;
+    if state.as_deref() != Some("held") {
+        return Err(ClaimError::ResumeUnproven(format!(
+            "the destination is {}; a stale running claim cannot resume onto a non-held project",
+            state.unwrap_or_else(|| "active".into())
+        )));
+    }
+    let fenced: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM project_fence WHERE app_id = ? AND state <> 'resumed' LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    if fenced.is_some() {
+        return Err(ClaimError::ResumeUnproven(
+            "the destination has a live migration fence; a stale running claim cannot resume through it"
+                .into(),
+        ));
+    }
+    let other: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_import WHERE project_id = ? AND operation_key <> ? LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ClaimError::Sql)?;
+    if other.is_some() {
+        return Err(ClaimError::ResumeUnproven(
+            "another import claim exists for this destination; a stale running claim cannot prove it owns the prefix"
+                .into(),
+        ));
+    }
+    for (reason, sql) in EMPTY_SQL {
+        let found: Option<i64> = sqlx::query_scalar(*sql)
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(ClaimError::Sql)?;
+        if found.is_some() {
+            return Err(ClaimError::ResumeUnproven(format!(
+                "the destination has {reason}; a stale running claim cannot resume over them"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Claim `(destination, operationKey)` and prove the destination is held and
 /// empty in the same `BEGIN IMMEDIATE` transaction as the insert. A first
 /// request sees a dirty destination and inserts nothing; a replay of a
-/// completed key returns its receipt; a stale running key is reclaimed.
+/// completed key returns its receipt; a stale running key is reclaimed only
+/// through [`prove_resumable`].
 async fn claim(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -1957,6 +2012,11 @@ async fn claim(
                 if !stale {
                     return Ok(Claim::InProgress);
                 }
+                // A stale row proves only that its writer stopped. Reclaim
+                // it only while the destination is still held, empty,
+                // unfenced and has no newer claim; otherwise keep every byte
+                // and let the operator decide.
+                prove_resumable(&mut tx, project_id, key).await?;
                 let token = crate::models::now_iso();
                 let reset = sqlx::query(
                     "UPDATE transfer_import SET status = 'running', started_at = ?, \
@@ -2365,11 +2425,25 @@ async fn complete(
     Ok(())
 }
 
+#[cfg(test)]
+static CLEARED_APP_IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn clear_was_called_for(app_id: &str) -> bool {
+    CLEARED_APP_IDS
+        .lock()
+        .map(|ids| ids.iter().any(|id| id == app_id))
+        .unwrap_or(false)
+}
+
 /// Clear the destination's portable state: its fleet prefix and its git
-/// repository (objects, manifest, local mirror). Used before a resumed
-/// install and after any failed one; the destination was proven empty or was
-/// ours, so this is the same all-or-nothing boundary as the delete path.
+/// repository (objects, manifest, local mirror). Used after a failed install
+/// and on abandon; a proven-clean stale resume never calls it.
 async fn clear_destination(state: &AppState, app: &App) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Ok(mut ids) = CLEARED_APP_IDS.lock() {
+        ids.push(app.id.clone());
+    }
     let (bucket, fleet_prefix) =
         split_fleet_bucket(&app.fleet_bucket).map_err(|failure| anyhow::anyhow!("{failure}"))?;
     let fleet_prefix = fleet_prefix.trim_matches('/');
@@ -3926,6 +4000,80 @@ mod tests {
                 .unwrap(),
             "held"
         );
+    }
+
+    #[tokio::test]
+    async fn a_clean_stale_held_claim_resumes_without_clearing() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'import-1', 'test', ?, 'running', NULL, '2000-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let (status, imported) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        assert!(
+            !clear_was_called_for(&dest.id),
+            "a clean held resume must not blanket-clear the destination"
+        );
+        assert_eq!(
+            stub_object(&h.s3_objects, "fleets/shop/r2/assets/logo.png").as_deref(),
+            Some(R2_BODY)
+        );
+        assert_eq!(claim_status(&h, &dest).await, "completed");
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_stale_claim_on_an_active_project_is_refused_without_clearing() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        let hash = import_hash(&h, &dest, &body).await;
+        crate::db::set_project_state(&h.state.pool, &dest.id, "active", "test")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'import-1', 'test', ?, 'running', NULL, '2000-01-01T00:00:00.000Z', NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_resume_unproven", "{error}");
+        assert!(
+            !clear_was_called_for(&dest.id),
+            "an unproven stale claim keeps every destination byte"
+        );
+        assert_eq!(
+            crate::db::get_project_state(&h.state.pool, &dest.id)
+                .await
+                .unwrap(),
+            "active"
+        );
+        assert!(fleet_keys(&h).is_empty(), "no destination write ran");
     }
 
     #[tokio::test]

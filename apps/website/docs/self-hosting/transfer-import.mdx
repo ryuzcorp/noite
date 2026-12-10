@@ -69,7 +69,7 @@ Creating the destination before the source is deleted is not a valid move on a s
 5. Installs the project metadata in one transaction: limits, edge policy, retention, operator env values, and secret **names only**.
 6. Verifies that the destination fleet prefix holds exactly the installed object set, then marks the operation completed.
 
-D1 bytes are installed exactly as exported; integrity verification of a restored copy (`cello d1 export` and `PRAGMA integrity_check`) remains a cutover step on a detached copy, because it needs a reachable Cello fleet.
+Before any destination write, a materialized D1 database is restored into a detached scratch Cello fleet and its export is replayed under `PRAGMA integrity_check`; the import then installs the original artifact bytes, never the scratch copy. A never-materialized declaration is created empty and needs no scratch store.
 
 ## Secrets are names only
 
@@ -79,7 +79,9 @@ Sealed secret values never leave the source. The destination records each secret
 
 `operationKey` is the import receipt key for the destination. Replaying the same key and body returns the stored import receipt; a different body is `409 idempotency_key_mismatch`. A live import answers `transfer_in_progress`; a failed one answers `transfer_import_failed` and needs a new key.
 
-A `running` row older than the one-hour lease is treated as a crashed import. Retrying that key reclaims it, clears the previous run's partial fleet/git state, and installs again. A completed row is never re-run.
+A `running` row older than the one-hour lease is treated as a crashed import. Retrying that key reclaims it only when the same transaction still proves the destination `held`, database-empty, unfenced and without a newer claim. A clean object store resumes directly, with no blanket prefix or Git clear. If the object store holds anything, the retry answers `409 transfer_resume_unproven` and keeps every byte; inspect it, then use a fresh destination or make an explicit operator decision—never a blind delete. A completed row is never re-run.
+
+If detached D1 verification cannot confirm scratch cleanup, the import answers `409 transfer_d1_cleanup_pending` and moves that same `operationKey` to `cleanup`. Retry that exact key: it reaps the persisted obligation, then answers `409 transfer_d1_cleanup_settled` (start a new key) or remains pending. Do not mint a new key for the destination while cleanup owns it. Keep `NOITE_TRANSFER_SCRATCH_ENDPOINT`, `_BUCKET`, `_PREFIX` and `_REGION` unchanged while any cleanup obligation is pending: the retry and background sweep resolve the exact persisted store and prefix, and changing them strands the grant. Do not delete the scratch prefix or destination bytes by hand. Project deletion does not yet reap transfer scratch residue; that and the full destination/embargo interlock are rollout blockers for the destination/embargo phase, not reasons for a blind delete.
 
 Waiting an hour is not the only option. An operator who knows the import process is gone can close its claim early with `POST /v2/projects/{id}/transfer/import/abandon` and `{"operationKey": "…"}` (same `project:deploy` grant). The claim is closed `failed` only if it is still `running` and still has the same claim token, so a concurrent stale reclaim can never be closed by mistake; the destination's partial fleet/git state is then cleared. Typed conflicts are `transfer_claim_missing`, `transfer_claim_not_running` and `transfer_claim_lost`. Do not abandon a live import: it keeps writing until its next claim check. The abandoned key cannot be retried; start again with a fresh key.
 
