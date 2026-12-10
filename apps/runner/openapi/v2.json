@@ -4625,7 +4625,7 @@
         "description": "Keyset page of [`UsageRecord`]: `next_cursor` carries the next page's\n`cursor` and is `None` on the last page, while `resume_cursor` names the\nlast emitted record on every non-empty page (the final one included).",
         "properties": {
           "feedVersion": {
-            "description": "Feed semantics version: 2 certifies stable `recordId` on every record,\n`resumeCursor` on every non-empty page, and revision-checked\n`d1_bytes` samples. Absent on pre-v2 feeds.",
+            "description": "Feed semantics version: 3 certifies v2's stable `recordId` on every\nrecord, `resumeCursor` on every non-empty page and revision-checked\n`d1_bytes` samples, plus the optional measured `builderMs` on\n`build_ms` attempts. Additive on v2; absent on pre-v2 feeds.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -4661,6 +4661,14 @@
       "UsageRecord": {
         "description": "One metering record.",
         "properties": {
+          "builderMs": {
+            "description": "`build_ms` only: the persisted schema-303 `build_stage_ms`\nmeasurement — tenant install/workflow/build-command window — when the\nreceipt stored one. Never estimated from `value` or `gapMs`; omitted\nwhen unknown, and a measured sub-millisecond stage is a real `0`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "gapMs": {
             "description": "`build_ms` only: milliseconds between admission and the recorded\nbuild start (pre-build queue), when the receipt has `started_at`.\nNever a claim about measured builder time.",
             "format": "int64",
