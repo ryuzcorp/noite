@@ -2334,7 +2334,7 @@ async fn delete_scratch_prefix(
 mod tests {
     use super::*;
 
-    use crate::config::config_for_tests;
+    use crate::config::{config_for_tests, TransferScratch};
     use crate::host::credentials::{
         release_transfer_scratch, transfer_scratch_credentials, Credentials, ProviderSetting,
         StoreAccess,
@@ -3317,6 +3317,15 @@ mod tests {
         cfg.credentials =
             Credentials::configure(ProviderSetting::Rustfs, &store_access, &bucket_name);
         assert_eq!(cfg.credentials.summary(), "scoped (rustfs)");
+        // `release_transfer_scratch` resolves the minted row's store from the
+        // scratch config, so the fixture configures the same dedicated store
+        // the importer's operator config would.
+        cfg.transfer_scratch = Some(TransferScratch {
+            endpoint: endpoint.clone(),
+            bucket: bucket_name.clone(),
+            prefix: target_prefix.clone(),
+            region: region.clone(),
+        });
         let pool = mint_pool().await;
         let operation_scope = format!("transfer:seed-app:{nonce}");
         let minted_prefix = format!("{target_prefix}/d1-verify/import-verify/");
