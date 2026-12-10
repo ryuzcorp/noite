@@ -10713,7 +10713,7 @@
             "description": "No such project"
           },
           "409": {
-            "description": "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"
+            "description": "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, a final object key over S3's 1024-byte limit, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_key_too_long, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"
           },
           "500": {
             "description": "Object store, git, D1 or local spool failure"

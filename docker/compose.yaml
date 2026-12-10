@@ -81,6 +81,15 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-${RUSTFS_ACCESS_KEY:-noiteaccess}}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-${RUSTFS_SECRET_KEY:-noitesecretnoitesecretnoite12}}
       AWS_EC2_METADATA_DISABLED: "true"
+      # Operator transfer destination (stack spec §7). Blank disables export;
+      # a partial set refuses the boot. The endpoint is an origin only (no
+      # path, query, fragment or userinfo). Credentials stay in the runner
+      # environment and never appear in the request or the manifest.
+      NOITE_TRANSFER_DEST_ENDPOINT: ${NOITE_TRANSFER_DEST_ENDPOINT:-}
+      NOITE_TRANSFER_DEST_ACCESS_KEY_ID: ${NOITE_TRANSFER_DEST_ACCESS_KEY_ID:-}
+      NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY: ${NOITE_TRANSFER_DEST_SECRET_ACCESS_KEY:-}
+      NOITE_TRANSFER_DEST_REGION: ${NOITE_TRANSFER_DEST_REGION:-}
+      NOITE_TRANSFER_DEST_SESSION_TOKEN: ${NOITE_TRANSFER_DEST_SESSION_TOKEN:-}
       NOITE_RATE_LIMIT_RPM: ${NOITE_RATE_LIMIT_RPM:-600}
       NOITE_AUTH_RATE_LIMIT: ${NOITE_AUTH_RATE_LIMIT:-600}
       # Edge limits (SPEC, Edge limits): requests per minute per client IP

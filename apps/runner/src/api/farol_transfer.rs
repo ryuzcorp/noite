@@ -57,7 +57,7 @@ pub(super) struct TransferApi;
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not instance:state/admin or not scoped to this project"),
         (status = 404, description = "No such project"),
-        (status = 409, description = "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"),
+        (status = 409, description = "No certified fence for this exact fenceId, idempotency conflict, destination not empty, export in progress/failed, a final object key over S3's 1024-byte limit, object over 5 GiB, or a copy failed verification (typed codes: transfer_fence_missing, transfer_fence_mismatch, transfer_fence_not_quiesced, transfer_receipt_unbound, idempotency_key_mismatch, transfer_in_progress, transfer_failed, transfer_destination_not_empty, transfer_key_too_long, transfer_object_too_large, transfer_size_mismatch, transfer_hash_mismatch, transfer_metadata_mismatch, transfer_claim_lost)"),
         (status = 500, description = "Object store, git, D1 or local spool failure")
     ),
     security(("grant" = []))
@@ -597,6 +597,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn destination_endpoint_must_be_a_bare_origin_without_writes() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-origin").await;
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let authority = endpoint.split_once("://").expect("stub URL").1;
+        for bad in [
+            format!("{endpoint}/bucket"),
+            format!("{endpoint}?query=1"),
+            format!("{endpoint}#fragment"),
+            format!("http://user:pass@{authority}"),
+        ] {
+            let (status, body) = call(
+                &h,
+                Some(&token),
+                &app.id,
+                export_body(&bad, "op-origin", "fence-origin"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+            assert!(
+                dest_objects.lock().unwrap().is_empty(),
+                "{bad:?} wrote to the destination"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cosmetic_endpoint_spelling_replays_the_canonical_receipt() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-cosmetic").await;
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let cosmetic = format!("{}/", endpoint.replacen("http://", "HTTP://", 1));
+        let (status, first) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&cosmetic, "op-cosmetic", "fence-cosmetic"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["destination"]["endpoint"], endpoint);
+
+        let before = dest_objects.lock().unwrap().len();
+        let (status, replay) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-cosmetic", "fence-cosmetic"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, first);
+        assert_eq!(dest_objects.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn overlong_multibyte_destination_key_is_refused_before_any_put() {
+        let (h, dest_objects, endpoint) = configured_harness().await;
+        let app = h.seed_app("shop").await;
+        certified_fence(&h, &app, "fence-long-key").await;
+        // A normal cell proves an accepted request would have written before
+        // reaching the late R2 object.
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/r2/aaa-short.txt",
+            "short",
+            Some("text/plain"),
+            &[],
+        );
+        let long_key = format!("fleets/shop/r2/zzz-{}", "é".repeat(600));
+        seed_s3_object(
+            &h.s3_objects,
+            &long_key,
+            "long",
+            Some("application/octet-stream"),
+            &[],
+        );
+        let token = grant(&h, &["instance:state"], "instance", None).await;
+        let (status, error) = call(
+            &h,
+            Some(&token),
+            &app.id,
+            export_body(&endpoint, "op-long-key", "fence-long-key"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_key_too_long");
+        assert!(
+            dest_objects.lock().unwrap().is_empty(),
+            "nothing may be written before key preflight"
+        );
+    }
+
+    #[tokio::test]
     async fn stale_running_claim_is_reclaimed_and_replays() {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
@@ -1028,6 +1166,22 @@ mod tests {
         let (h, dest_objects, endpoint) = configured_harness().await;
         let app = h.seed_app("shop").await;
         certified_fence(&h, &app, "fence-d1-bad").await;
+        // Exportable source objects, so a D1 refusal after the first copy
+        // would leave a partial prefix instead of writing nothing.
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/own.json",
+            r#"{"node":"n","epoch":1}"#,
+            Some("application/json"),
+            &[],
+        );
+        seed_s3_object(
+            &h.s3_objects,
+            "fleets/shop/cells/do:Room/ltx/e1/1.ltx",
+            "one",
+            Some("application/octet-stream"),
+            &[],
+        );
         // A present non-string `database_id` is what the released resolver
         // refuses. It must never be treated as absent and mapped to the
         // display name's cell.

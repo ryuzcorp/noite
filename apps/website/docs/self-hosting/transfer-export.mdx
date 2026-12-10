@@ -15,7 +15,7 @@ NOITE_TRANSFER_DEST_REGION=us-east-1        # optional, defaults to AWS_REGION
 # NOITE_TRANSFER_DEST_SESSION_TOKEN=...     # temporary credentials only
 ```
 
-The request names only the fence, endpoint, bucket and prefix. The endpoint must match `NOITE_TRANSFER_DEST_ENDPOINT`'s origin; the destination must not be the source store, and the destination prefix must not already hold objects.
+The request names only the fence, endpoint, bucket and prefix. The endpoint must be the configured endpoint's origin: scheme/host case, a trailing slash and a default port normalize, but a non-root path, query, fragment or userinfo is refused rather than silently dropped. Every store request, destination lock, receipt and idempotency hash uses the configured canonical endpoint, never the request spelling. The destination must not be the source store, and the destination prefix must not already hold objects.
 
 ```bash
 curl -X POST "$API/v2/projects/$PROJECT_ID/transfer/export" \
@@ -65,11 +65,11 @@ Every destination object is read back and checked for size, SHA-256 and every pr
 
 `operationKey` is the receipt key, bound to the exact `fenceId` and destination. Replaying the same key, fence and destination while that fence is still certified returns the stored receipt; a different destination or fence is `409 idempotency_key_mismatch`. A completed receipt is the authority only together with its manifest hash and the still-quiesced fence it names: replaying after a `resume` answers `409 transfer_fence_not_quiesced`, not a success.
 
-The copy runs in its own task. If the caller's request is cancelled or the connection drops, the export finishes and stores the completed receipt; retry with the same body to read it. If a caller loses its claim to a stale-lease retry, completion answers `409 transfer_claim_lost` instead of a 200 without a receipt; use a fresh key and destination. A destination prefix that already holds objects is refused, so a failed partial copy is never silently resumed over.
+The copy runs in its own task. If the caller's request is cancelled or the connection drops, the export finishes and stores the completed receipt; retry with the same body to read it. If a caller loses its claim to a stale-lease retry, completion answers `409 transfer_claim_lost` instead of a 200 without a receipt; use a fresh key and destination. A destination prefix that already holds objects is refused, so a failed partial copy is never silently resumed over. Exports to the same canonical endpoint and bucket are serialized within this runner process, so nested or overlapping prefixes cannot interleave; that scope lock is not a lock against another writer touching the bucket externally.
 
 ## Limits
 
-Endpoint-to-object copy is single-request PUT; objects over 5 GiB are refused with `409 transfer_object_too_large` (multipart is not implemented in this slice). Preview environments (`envs/{slug}/{label}/`) are not exported.
+Endpoint-to-object copy is single-request PUT; objects over 5 GiB are refused with `409 transfer_object_too_large` (multipart is not implemented in this slice). S3 caps one object key at 1024 UTF-8 bytes; every final key (copied cells, R2 and KV objects, the generated owner records, bundle, `project.json` and `manifest.json`) is preflighted before the first PUT. A too-long key answers `409 transfer_key_too_long` and writes nothing, so the destination prefix is not left partially populated. Preview environments (`envs/{slug}/{label}/`) are not exported.
 
 ## Fence seam this export relies on
 

@@ -24,8 +24,6 @@ use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::host::s3::http_client;
-
 /// Most header/metadata bytes one object may carry through the copy. S3 caps
 /// user metadata at 2 KiB; this leaves room for the standard headers.
 const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
@@ -49,6 +47,22 @@ const MAX_LIST_BODY: usize = 16 * 1024 * 1024;
 /// which this slice does not implement. Refuse them as a typed failure
 /// instead of letting the store answer a 500.
 const MAX_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Signed transfer requests never follow redirects: a presigned URL's
+/// authority is the configured store, so a 3xx from the store or a proxy in
+/// front of it must surface as a typed store failure instead of replaying the
+/// signature to another origin. Everything else (pooling, timeouts chosen per
+/// request, streaming bodies) matches the shared S3 client.
+static TRANSFER_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest client")
+});
+
+fn transfer_client() -> &'static reqwest::Client {
+    &TRANSFER_CLIENT
+}
 
 /// One S3 endpoint + bucket + region.
 #[derive(Debug, Clone)]
@@ -226,14 +240,74 @@ fn handle(store: &Store, keys: &Keys) -> Result<(Bucket, Credentials), TransferE
     Ok((bucket, creds))
 }
 
-async fn status_error(op: &'static str, resp: reqwest::Response) -> TransferError {
+fn status_error(op: &'static str, resp: reqwest::Response) -> TransferError {
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    if !body.is_empty() {
-        // The store's XML error body carries a code, never credentials.
-        tracing::debug!(op, status, body = %body.chars().take(512).collect::<String>(), "transfer store refused");
+    // Never read a non-success body: the typed op/status is the diagnostic a
+    // caller needs, the body is unbounded, and both a proxy and a store can
+    // echo the caller-controlled request URI (a presigned URL is a
+    // credential). Dropping the response closes it without draining it.
+    if (300..400).contains(&status) {
+        tracing::warn!(
+            op,
+            status,
+            "transfer store answered a redirect; it is not followed"
+        );
+    } else {
+        tracing::debug!(op, status, "transfer store refused");
     }
     TransferError::Store { op, status }
+}
+
+/// Read one listing page without ever requesting more than `limit` bytes of
+/// buffer (the allocator may round): a declared Content-Length is refused
+/// before any body byte, and a chunked or undeclared page is rejected as soon
+/// as it crosses the cap. Never decode or parse a truncated XML page.
+async fn read_list_page(
+    prefix: &str,
+    resp: reqwest::Response,
+    limit: usize,
+) -> Result<String, TransferError> {
+    let too_large = || TransferError::Listing {
+        prefix: prefix.to_string(),
+        detail: "listing page is larger than the runner accepts".into(),
+    };
+    let announced = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if announced.is_some_and(|length| length > limit as u64) {
+        return Err(too_large());
+    }
+    // One allocation sized from the declared page; a chunked page grows from
+    // a small buffer. Never reserve past the cap.
+    let capacity = announced
+        .map(|length| length.min(limit as u64) as usize)
+        .unwrap_or(0)
+        .max(16 * 1024)
+        .min(limit);
+    let mut body = Vec::with_capacity(capacity);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| transport("list", e))?;
+        let required = body.len().saturating_add(chunk.len());
+        if required > limit {
+            return Err(too_large());
+        }
+        if required > body.capacity() {
+            // Grow explicitly instead of letting `extend_from_slice` grow
+            // geometrically: the request is clamped to the cap, so a chunked
+            // page never reserves past `limit` at the Vec level.
+            let target = body.capacity().saturating_mul(2).max(required).min(limit);
+            body.reserve_exact(target - body.len());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // The XML parser borrows the page; move the buffer instead of copying it.
+    String::from_utf8(body).map_err(|_| TransferError::Listing {
+        prefix: prefix.to_string(),
+        detail: "listing is not UTF-8".into(),
+    })
 }
 
 fn transport(op: &'static str, error: reqwest::Error) -> TransferError {
@@ -256,26 +330,16 @@ pub async fn list(store: &Store, keys: &Keys, prefix: &str) -> Result<Vec<Listed
             action.with_continuation_token(token.to_string());
         }
         let url = action.sign(SIGN_TTL);
-        let resp = http_client()
+        let resp = transfer_client()
             .get(url)
             .timeout(Duration::from_secs(60))
             .send()
             .await
             .map_err(|e| transport("list", e))?;
         if !resp.status().is_success() {
-            return Err(status_error("list", resp).await);
+            return Err(status_error("list", resp));
         }
-        let bytes = resp.bytes().await.map_err(|e| transport("list", e))?;
-        if bytes.len() > MAX_LIST_BODY {
-            return Err(TransferError::Listing {
-                prefix: prefix.to_string(),
-                detail: "listing page is larger than the runner accepts".into(),
-            });
-        }
-        let text = String::from_utf8(bytes.to_vec()).map_err(|_| TransferError::Listing {
-            prefix: prefix.to_string(),
-            detail: "listing is not UTF-8".into(),
-        })?;
+        let text = read_list_page(prefix, resp, MAX_LIST_BODY).await?;
         let mut parsed = rusty_s3::actions::ListObjectsV2::parse_response(&text).map_err(|_| {
             TransferError::Listing {
                 prefix: prefix.to_string(),
@@ -377,7 +441,7 @@ pub async fn fetch_to_file(
 ) -> Result<Fetched, TransferError> {
     let (bucket, creds) = handle(store, keys)?;
     let url = bucket.get_object(Some(&creds), key).sign(SIGN_TTL);
-    let resp = http_client()
+    let resp = transfer_client()
         .get(url)
         .timeout(Duration::from_secs(1800))
         .send()
@@ -390,7 +454,7 @@ pub async fn fetch_to_file(
         });
     }
     if !resp.status().is_success() {
-        return Err(status_error("get", resp).await);
+        return Err(status_error("get", resp));
     }
     let headers = kept_headers(key, resp.headers())?;
     let announced = resp
@@ -476,7 +540,7 @@ pub async fn put_file(
             detail: "cannot open the spool file to upload".into(),
         })?;
     let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-    let mut request = http_client()
+    let mut request = transfer_client()
         .put(url)
         .timeout(Duration::from_secs(1800))
         .header(reqwest::header::CONTENT_LENGTH, size)
@@ -486,7 +550,7 @@ pub async fn put_file(
     }
     let resp = request.send().await.map_err(|e| transport("put", e))?;
     if !resp.status().is_success() {
-        return Err(status_error("put", resp).await);
+        return Err(status_error("put", resp));
     }
     Ok(())
 }
@@ -511,14 +575,14 @@ pub async fn verify(
 ) -> Result<(), TransferError> {
     let (bucket, creds) = handle(store, keys)?;
     let url = bucket.get_object(Some(&creds), key).sign(SIGN_TTL);
-    let resp = http_client()
+    let resp = transfer_client()
         .get(url)
         .timeout(Duration::from_secs(1800))
         .send()
         .await
         .map_err(|e| transport("verify", e))?;
     if !resp.status().is_success() {
-        return Err(status_error("verify", resp).await);
+        return Err(status_error("verify", resp));
     }
     let got_headers = kept_headers(key, resp.headers())?;
     let mut hasher = Sha256::new();
@@ -714,5 +778,336 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "transfer_hash_mismatch");
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt as _;
+
+    fn test_keys() -> Keys {
+        Keys {
+            access_key_id: "key".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        }
+    }
+
+    /// Bind a local HTTP/1.1 fixture: `handler` serves every accepted
+    /// connection. Transfer fixtures stay protocol-level so redirects,
+    /// chunking and error bodies are exactly what the runner sees.
+    async fn spawn_fixture<F, Fut>(handler: F) -> String
+    where
+        F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind transfer fixture");
+        let addr = listener.local_addr().expect("fixture address");
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move { handler(sock).await });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn read_request_head(sock: &mut tokio::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = sock.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    async fn respond(sock: &mut tokio::net::TcpStream, status: &str, headers: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(response.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    }
+
+    fn listing_xml(keys: &[&str], next: Option<&str>) -> String {
+        let mut contents = String::new();
+        for key in keys {
+            contents.push_str(&format!(
+                "<Contents><Key>{key}</Key>\
+                 <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+                 <ETag>\"etag\"</ETag><Size>1</Size>\
+                 <StorageClass>STANDARD</StorageClass></Contents>"
+            ));
+        }
+        let truncated = match next {
+            Some(token) => format!(
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>{token}</NextContinuationToken>"
+            ),
+            None => "<IsTruncated>false</IsTruncated>".to_string(),
+        };
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Name>noite</Name><Prefix>cells/</Prefix><KeyCount>{}</KeyCount>\
+             <MaxKeys>1000</MaxKeys>{truncated}{contents}</ListBucketResult>",
+            keys.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn redirects_are_a_typed_store_failure_and_never_followed() {
+        let followed = Arc::new(AtomicUsize::new(0));
+        let target = spawn_fixture({
+            let followed = Arc::clone(&followed);
+            move |mut sock| {
+                let followed = Arc::clone(&followed);
+                async move {
+                    followed.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_request_head(&mut sock).await;
+                    respond(&mut sock, "200 OK", "", "").await;
+                }
+            }
+        })
+        .await;
+        let location = format!("{target}/moved");
+        let endpoint = spawn_fixture(move |mut sock| {
+            let location = location.clone();
+            async move {
+                let _ = read_request_head(&mut sock).await;
+                let headers = format!("Location: {location}\r\n");
+                respond(&mut sock, "302 Found", &headers, "").await;
+            }
+        })
+        .await;
+        let store = Store::new(endpoint, "noite", "us-east-1");
+        let keys = test_keys();
+        let error = list(&store, &keys, "cells/").await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransferError::Store {
+                    op: "list",
+                    status: 302
+                }
+            ),
+            "{error:?}"
+        );
+        let expected = Fetched {
+            size: 0,
+            sha256: sha256_hex(b""),
+            headers: Vec::new(),
+        };
+        let error = verify(&store, &keys, "cells/x", &expected)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransferError::Store {
+                    op: "verify",
+                    status: 302
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            followed.load(Ordering::SeqCst),
+            0,
+            "a redirect target was contacted"
+        );
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains(&store.endpoint), "{rendered}");
+        assert!(!rendered.contains("Signature"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn chunked_listing_over_the_cap_fails_before_the_page_ends() {
+        let endpoint = spawn_fixture(|mut sock| async move {
+            let _ = read_request_head(&mut sock).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let payload = "x".repeat(96);
+            let chunk = format!("{:x}\r\n{payload}\r\n", payload.len());
+            let _ = sock.write_all(chunk.as_bytes()).await;
+            let _ = sock.flush().await;
+            // The page never ends: a reader that waits for the terminating
+            // chunk hangs instead of rejecting the oversized page.
+            std::future::pending::<()>().await;
+        })
+        .await;
+        let resp = transfer_client()
+            .get(format!("{endpoint}/noite?list-type=2"))
+            .send()
+            .await
+            .unwrap();
+        let error =
+            tokio::time::timeout(Duration::from_secs(5), read_list_page("cells/", resp, 64))
+                .await
+                .expect("an oversized page must fail while streaming, not wait for the body to end")
+                .unwrap_err();
+        assert!(matches!(error, TransferError::Listing { .. }), "{error:?}");
+        assert!(error.to_string().contains("larger"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn listing_page_at_the_cap_is_accepted_and_one_byte_over_is_refused() {
+        let body = listing_xml(&["cells/a", "cells/b"], None);
+        let served = body.clone();
+        let endpoint = spawn_fixture(move |mut sock| {
+            let served = served.clone();
+            async move {
+                let _ = read_request_head(&mut sock).await;
+                respond(
+                    &mut sock,
+                    "200 OK",
+                    "Content-Type: application/xml\r\n",
+                    &served,
+                )
+                .await;
+            }
+        })
+        .await;
+        let url = format!("{endpoint}/noite?list-type=2");
+        let resp = transfer_client().get(&url).send().await.unwrap();
+        let page = read_list_page("cells/", resp, body.len()).await.unwrap();
+        assert_eq!(page, body);
+        let resp = transfer_client().get(&url).send().await.unwrap();
+        let error = read_list_page("cells/", resp, body.len() - 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransferError::Listing { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn irregular_chunks_grow_within_the_cap() {
+        // Irregular chunk sizes that force several growth steps. Geometric
+        // `extend_from_slice` growth would reserve 64 KiB at the fourth
+        // chunk, past the 42,000-byte cap; the explicit clamp stops at it.
+        let sizes = [10_000_usize, 8_000, 9_000, 7_000, 6_096];
+        let body: Vec<u8> = (0..40_096).map(|index| b'a' + (index % 26) as u8).collect();
+        let served = body.clone();
+        let endpoint = spawn_fixture(move |mut sock| {
+            let served = served.clone();
+            async move {
+                let _ = read_request_head(&mut sock).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let mut offset = 0;
+                for size in sizes {
+                    let header = format!("{size:x}\r\n");
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&served[offset..offset + size]).await;
+                    let _ = sock.write_all(b"\r\n").await;
+                    offset += size;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+                let _ = sock.shutdown().await;
+            }
+        })
+        .await;
+        let resp = transfer_client()
+            .get(format!("{endpoint}/noite?list-type=2"))
+            .send()
+            .await
+            .unwrap();
+        let page = read_list_page("cells/", resp, 42_000).await.unwrap();
+        assert_eq!(page.as_bytes(), body.as_slice());
+        assert!(
+            page.capacity() <= 42_000,
+            "reserved {} bytes past the 42,000-byte cap",
+            page.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_response_returns_before_its_body_arrives() {
+        let endpoint = spawn_fixture(|mut sock| async move {
+            let _ = read_request_head(&mut sock).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100000000\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+            // Headers only; the body never arrives. Reading it would hang.
+            std::future::pending::<()>().await;
+        })
+        .await;
+        let store = Store::new(endpoint, "noite", "us-east-1");
+        let keys = test_keys();
+        let error = tokio::time::timeout(Duration::from_secs(5), list(&store, &keys, "cells/"))
+            .await
+            .expect("a non-success response must not be drained")
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransferError::Store {
+                    op: "list",
+                    status: 503
+                }
+            ),
+            "{error:?}"
+        );
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains(&store.endpoint), "{rendered}");
+        assert!(!rendered.contains("Signature"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn list_follows_continuation_tokens_across_pages() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let endpoint = spawn_fixture({
+            let requests = Arc::clone(&requests);
+            move |mut sock| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let head = read_request_head(&mut sock).await;
+                    let page = requests.fetch_add(1, Ordering::SeqCst);
+                    let body = if page == 0 {
+                        listing_xml(&["cells/a"], Some("next"))
+                    } else {
+                        assert!(
+                            head.contains("continuation-token=next"),
+                            "page 2 request: {head}"
+                        );
+                        listing_xml(&["cells/b"], None)
+                    };
+                    respond(
+                        &mut sock,
+                        "200 OK",
+                        "Content-Type: application/xml\r\n",
+                        &body,
+                    )
+                    .await;
+                }
+            }
+        })
+        .await;
+        let store = Store::new(endpoint, "noite", "us-east-1");
+        let keys = test_keys();
+        let listed = list(&store, &keys, "cells/").await.unwrap();
+        let listed: Vec<String> = listed.into_iter().map(|object| object.key).collect();
+        assert_eq!(listed, ["cells/a", "cells/b"]);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 }

@@ -59,7 +59,7 @@ use utoipa::ToSchema;
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
-use crate::config::TransferDestination;
+use crate::config::{canonical_transfer_endpoint, TransferDestination};
 use crate::db;
 use crate::db::fence as fence_db;
 use crate::host::{exec, transfer};
@@ -76,7 +76,10 @@ pub const CODE_FENCE_MISSING: &str = "transfer_fence_missing";
 pub const CODE_FENCE_MISMATCH: &str = "transfer_fence_mismatch";
 pub const CODE_FENCE_NOT_QUIESCED: &str = "transfer_fence_not_quiesced";
 pub const CODE_RECEIPT_UNBOUND: &str = "transfer_receipt_unbound";
+pub const CODE_KEY_TOO_LONG: &str = "transfer_key_too_long";
 const MAX_FENCE_ID_BYTES: usize = 64;
+/// S3 caps one object key at 1024 UTF-8 bytes (not characters).
+const MAX_OBJECT_KEY_BYTES: usize = 1024;
 
 const MAX_OPERATION_KEY_BYTES: usize = 128;
 
@@ -467,6 +470,9 @@ enum Failure {
         cell: String,
         detail: String,
     },
+    /// A final destination object key exceeds S3's byte limit. Raised before
+    /// the first PUT, so the destination prefix is still empty.
+    DestinationKeyTooLong,
     /// A deployed D1 declaration whose `database_id` Cello's resolver
     /// refuses. Carries the display name only, never the malformed value.
     InvalidD1Config {
@@ -509,6 +515,12 @@ impl Failure {
             Self::OwnerInvalid { cell, detail } => ApiError::conflict_code(
                 CODE_OWNER_INVALID,
                 format!("cell {cell} has an unreadable own.json owner record: {detail}"),
+            ),
+            Self::DestinationKeyTooLong => ApiError::conflict_code(
+                CODE_KEY_TOO_LONG,
+                format!(
+                    "an export object key exceeds S3's {MAX_OBJECT_KEY_BYTES}-byte limit; nothing was written"
+                ),
             ),
             Self::InvalidD1Config { database } => {
                 tracing::warn!(
@@ -628,17 +640,40 @@ fn destination_key(prefix: &str, relative: &str) -> String {
     }
 }
 
+/// S3 rejects a key over 1024 UTF-8 bytes. Every final key is checked
+/// before the first PUT so a late, long key cannot leave the destination
+/// prefix partially written and unusable for a fresh retry.
+fn ensure_destination_key(key: &str) -> Result<(), Failure> {
+    if key.len() > MAX_OBJECT_KEY_BYTES {
+        return Err(Failure::DestinationKeyTooLong);
+    }
+    Ok(())
+}
+
+/// The project's bare mirror under the runner work volume. Shared by the
+/// preflight (to know whether a git bundle key exists) and the bundler.
+fn git_mirror(config: &crate::config::Config, app: &App) -> std::path::PathBuf {
+    exec::work_root(config)
+        .join("git-http")
+        .join(format!("{}.git", app.slug))
+}
+
 fn normalized_destination(
     body: &ExportDestination,
     configured: &TransferDestination,
 ) -> Result<DestinationView, ApiError> {
-    let endpoint = body.endpoint.trim().trim_end_matches('/').to_string();
-    if transfer::origin(&endpoint).is_none() {
-        return Err(ApiError::bad(
-            "destination endpoint must be an http(s) URL without userinfo, a query or a fragment",
-        ));
-    }
-    if !transfer::endpoint_matches(&configured.endpoint, &endpoint) {
+    // The configured origin is the destination identity. Cosmetic request
+    // spellings (scheme/host case, a trailing slash, a default port) resolve
+    // to it; a path, query, fragment or userinfo is refused rather than
+    // silently dropped, because the request text must never become an
+    // alternate store. Every I/O, lock, receipt and hash below uses the
+    // configured canonical string, not this request spelling.
+    let endpoint = canonical_transfer_endpoint(&body.endpoint)
+        .map_err(|detail| ApiError::bad(format!("destination endpoint {detail}")))?;
+    let configured_endpoint = canonical_transfer_endpoint(&configured.endpoint).map_err(|_| {
+        ApiError::internal_fixed("configured transfer destination is not an origin")
+    })?;
+    if endpoint != configured_endpoint {
         return Err(ApiError::bad(
             "destination endpoint does not match the configured transfer destination",
         ));
@@ -655,7 +690,7 @@ fn normalized_destination(
     }
     let prefix = normalize_prefix(body.prefix.as_deref())?;
     Ok(DestinationView {
-        endpoint,
+        endpoint: configured_endpoint,
         bucket,
         prefix,
     })
@@ -836,7 +871,16 @@ async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token
     .await;
 }
 
-/// One process-wide lock per destination triple, so two exports cannot
+/// Runner-owned serialization scope for one destination store. Keying on the
+/// endpoint and bucket, not the prefix, makes nested/overlapping prefixes
+/// (e.g. `a` and `a/fleets`, which can address the same object) share one
+/// lock. It covers exports in this process only; it is not a lock against
+/// another writer touching the same bucket externally.
+fn destination_lock_scope(destination: &DestinationView) -> String {
+    format!("{}|{}", destination.endpoint, destination.bucket)
+}
+
+/// One process-wide lock per destination store, so two exports cannot
 /// interleave writes at the same deterministic keys.
 fn destination_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<
@@ -978,11 +1022,9 @@ async fn export_inner(
     let (claim_token, _destination_guard) =
         match claim(&state.pool, &app.id, &key, &access.principal_id, &hash).await? {
             Claim::Run(token) => {
-                let lock_key = format!(
-                    "{}|{}|{}",
-                    destination.endpoint, destination.bucket, destination.prefix
-                );
-                let guard = destination_lock(&lock_key).lock_owned().await;
+                let guard = destination_lock(&destination_lock_scope(&destination))
+                    .lock_owned()
+                    .await;
                 let dest_store = transfer::Store::new(
                     destination.endpoint.clone(),
                     destination.bucket.clone(),
@@ -1237,7 +1279,7 @@ async fn run_inner(
     );
     let source_keys = transfer::Keys::runner(&state.config);
     let dest_store = transfer::Store::new(
-        configured.endpoint.clone(),
+        destination.endpoint.clone(),
         destination.bucket.clone(),
         configured.region.clone(),
     );
@@ -1255,8 +1297,17 @@ async fn run_inner(
         prefix: &destination.prefix,
     };
 
-    let mut objects: Vec<ObjectEntry> = Vec::new();
-    let mut cells: Vec<CellView> = Vec::new();
+    // Plan the entire copy before the first PUT. Source inventories, owner
+    // records and every final destination key are validated once here, so a
+    // malformed owner or a key over S3's limit cannot leave a partial prefix
+    // that a fresh retry would have to overwrite.
+    struct PlannedCell {
+        cell: String,
+        node: String,
+        epoch: u64,
+        source_owner_key: String,
+        data: Vec<transfer::Listed>,
+    }
 
     // Cells: `fleets/{slug}/cells/**`, with blank owner records and epochs.
     let cells_prefix = format!("{fleet_prefix}cells/");
@@ -1280,6 +1331,7 @@ async fn run_inner(
         }
         by_cell.entry(cell.to_string()).or_default().push(object);
     }
+    let mut planned_cells: Vec<PlannedCell> = Vec::new();
     for (cell, mut cell_objects) in by_cell {
         cell_objects.sort_by(|a, b| a.key.cmp(&b.key));
         let own_key = format!("{cells_prefix}{cell}/own.json");
@@ -1319,51 +1371,23 @@ async fn run_inner(
             // No owner record and no data: nothing portable to export.
             continue;
         };
-        for object in &cell_objects {
-            if object.key == own_key {
-                continue;
-            }
-            // Keep the full source key (`fleets/{slug}/cells/...`) under the
-            // operator prefix so an import sees the layout Cello expects.
-            let entry = copy_object(&copy_ctx, &object.key, "cell").await?;
-            objects.push(entry);
-        }
-        // A blank owner record, never the source's: the destination claims
-        // its own node at `epoch + 1`, so the source node never round-trips.
-        let blank = serde_json::to_vec(&serde_json::json!({
-            "node": "",
-            "epoch": owner.epoch,
-        }))
-        .unwrap_or_default();
-        let relative = format!("cells/{cell}/own.json");
-        let dest_key = destination_key(&destination.prefix, &format!("{fleet_prefix}{relative}"));
-        let spool = transfer::spool_path(spool_dir, "blank-own.json");
-        let headers = generated_headers("application/json", &[]);
-        let fetched =
-            transfer::put_bytes(&dest_store, &dest_keys, &dest_key, &blank, &headers, &spool)
-                .await?;
-        objects.push(entry_from_fetched(
-            "owner",
-            Some(own_key),
-            dest_key,
-            &fetched,
-        ));
-        cells.push(CellView {
+        let data = cell_objects
+            .into_iter()
+            .filter(|object| object.key != own_key)
+            .collect();
+        planned_cells.push(PlannedCell {
             cell,
             node: owner.node,
             epoch: owner.epoch,
+            source_owner_key: own_key,
+            data,
         });
     }
-    cells.sort_by(|a, b| a.cell.cmp(&b.cell));
 
     // R2 app objects: the fleet's reserved `r2/<bucket>/` tree.
     let r2_prefix = format!("{fleet_prefix}r2/");
     let mut r2_objects = transfer::list(&source_store, &source_keys, &r2_prefix).await?;
     r2_objects.sort_by(|a, b| a.key.cmp(&b.key));
-    for object in &r2_objects {
-        let entry = copy_object(&copy_ctx, &object.key, "r2").await?;
-        objects.push(entry);
-    }
 
     // KV large values: Cello 0.3.9 `BlobRef` keeps value bodies outside
     // `cells/`, under exactly two portable namespaces — `kv/blobs/`
@@ -1371,22 +1395,53 @@ async fn run_inner(
     // (epoch-scoped `e<epoch>/<digest>`). Copy both verbatim, like R2: no
     // other `kv/` subtree, wake data, node lease, deploy/runtime object or
     // grant is part of a project's portable state.
+    let mut kv_inventories: Vec<(&'static str, Vec<transfer::Listed>)> = Vec::new();
     for (prefix, kind) in [("kv/blobs/", "kv-blob"), ("kv/blobs-v2/", "kv-blob-v2")] {
         let kv_prefix = format!("{fleet_prefix}{prefix}");
         let mut blobs = transfer::list(&source_store, &source_keys, &kv_prefix).await?;
         blobs.sort_by(|a, b| a.key.cmp(&b.key));
-        for object in &blobs {
-            let entry = copy_object(&copy_ctx, &object.key, kind).await?;
-            objects.push(entry);
+        kv_inventories.push((kind, blobs));
+    }
+
+    // A bundle key exists only when the mirror has a HEAD; without one the
+    // git step exports nothing and must not reserve or preflight a key.
+    let git_key = git_mirror(&state.config, app)
+        .join("HEAD")
+        .exists()
+        .then(|| destination_key(&destination.prefix, &format!("git/{}.bundle", app.slug)));
+
+    let project_key = destination_key(&destination.prefix, "project.json");
+    let manifest_key = destination_key(&destination.prefix, "manifest.json");
+    ensure_destination_key(&project_key)?;
+    ensure_destination_key(&manifest_key)?;
+    for planned in &planned_cells {
+        for object in &planned.data {
+            ensure_destination_key(&destination_key(&destination.prefix, &object.key))?;
         }
+        ensure_destination_key(&destination_key(
+            &destination.prefix,
+            &format!("{fleet_prefix}cells/{}/own.json", planned.cell),
+        ))?;
+    }
+    for object in &r2_objects {
+        ensure_destination_key(&destination_key(&destination.prefix, &object.key))?;
+    }
+    for (_, blobs) in &kv_inventories {
+        for object in blobs {
+            ensure_destination_key(&destination_key(&destination.prefix, &object.key))?;
+        }
+    }
+    if let Some(key) = &git_key {
+        ensure_destination_key(key)?;
     }
 
     // D1: one manifest entry per deployed declaration, mapped by canonical
     // identity to the portable Cello cell its bytes live at. The bytes are
-    // the `cells/__D1Database:*` objects copied above; `cello d1 export`
+    // the `cells/__D1Database:*` objects inventoried above; `cello d1 export`
     // needs a reachable fleet, and waking or keeping the fenced source live
     // would defeat the fence. The importer restores a detached copy of those
-    // exact bytes and verifies it there.
+    // exact bytes and verifies it there. Validated before the first PUT so a
+    // refused declaration cannot leave a partial prefix.
     let deployed = crate::host::storage::deployed_wrangler(&state.config, app)
         .await
         .map_err(Failure::Internal)?;
@@ -1411,6 +1466,57 @@ async fn run_inner(
         })
         .collect();
     d1.sort_by(|a, b| a.database.cmp(&b.database).then(a.cell.cmp(&b.cell)));
+
+    let mut objects: Vec<ObjectEntry> = Vec::new();
+    let mut cells: Vec<CellView> = Vec::new();
+
+    for planned in planned_cells {
+        for object in &planned.data {
+            // Keep the full source key (`fleets/{slug}/cells/...`) under the
+            // operator prefix so an import sees the layout Cello expects.
+            let entry = copy_object(&copy_ctx, &object.key, "cell").await?;
+            objects.push(entry);
+        }
+        // A blank owner record, never the source's: the destination claims
+        // its own node at `epoch + 1`, so the source node never round-trips.
+        let blank = serde_json::to_vec(&serde_json::json!({
+            "node": "",
+            "epoch": planned.epoch,
+        }))
+        .unwrap_or_default();
+        let dest_key = destination_key(
+            &destination.prefix,
+            &format!("{fleet_prefix}cells/{}/own.json", planned.cell),
+        );
+        let spool = transfer::spool_path(spool_dir, "blank-own.json");
+        let headers = generated_headers("application/json", &[]);
+        let fetched =
+            transfer::put_bytes(&dest_store, &dest_keys, &dest_key, &blank, &headers, &spool)
+                .await?;
+        objects.push(entry_from_fetched(
+            "owner",
+            Some(planned.source_owner_key),
+            dest_key,
+            &fetched,
+        ));
+        cells.push(CellView {
+            cell: planned.cell,
+            node: planned.node,
+            epoch: planned.epoch,
+        });
+    }
+    cells.sort_by(|a, b| a.cell.cmp(&b.cell));
+
+    for object in &r2_objects {
+        let entry = copy_object(&copy_ctx, &object.key, "r2").await?;
+        objects.push(entry);
+    }
+    for (kind, blobs) in kv_inventories {
+        for object in &blobs {
+            let entry = copy_object(&copy_ctx, &object.key, kind).await?;
+            objects.push(entry);
+        }
+    }
 
     // Git: one bundle of every ref in the project's mirror.
     let (git, git_headers) =
@@ -1477,7 +1583,6 @@ async fn run_inner(
     };
     let project_bytes =
         serde_json::to_vec_pretty(&project_doc).map_err(|error| Failure::Internal(error.into()))?;
-    let project_key = destination_key(&destination.prefix, "project.json");
     let project_headers =
         generated_headers("application/json", &[("x-amz-meta-noite-kind", "project")]);
     let project_spool = transfer::spool_path(spool_dir, "project.json");
@@ -1538,7 +1643,6 @@ async fn run_inner(
     };
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).map_err(|error| Failure::Internal(error.into()))?;
-    let manifest_key = destination_key(&destination.prefix, "manifest.json");
     let manifest_headers =
         generated_headers("application/json", &[("x-amz-meta-noite-kind", "manifest")]);
     let manifest_spool = transfer::spool_path(spool_dir, "manifest.json");
@@ -1577,9 +1681,7 @@ async fn export_git(
     destination: &DestinationView,
     spool_dir: &std::path::Path,
 ) -> Result<(GitView, Vec<(String, String)>), Failure> {
-    let bare = exec::work_root(&state.config)
-        .join("git-http")
-        .join(format!("{}.git", app.slug));
+    let bare = git_mirror(&state.config, app);
     if !bare.join("HEAD").exists() {
         return Ok((
             GitView {
@@ -1729,6 +1831,98 @@ mod tests {
         assert!(normalize_prefix(Some("a/./b")).is_err());
         assert_eq!(destination_key("x", "fleets/a"), "x/fleets/a");
         assert_eq!(destination_key("", "fleets/a"), "fleets/a");
+    }
+
+    fn configured(endpoint: &str) -> TransferDestination {
+        TransferDestination {
+            endpoint: endpoint.into(),
+            access_key_id: "key".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+            region: "us-east-1".into(),
+        }
+    }
+
+    fn destination(endpoint: &str, prefix: Option<&str>) -> ExportDestination {
+        ExportDestination {
+            endpoint: endpoint.into(),
+            bucket: "bucket".into(),
+            prefix: prefix.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn cosmetic_endpoint_variants_share_one_destination_identity() {
+        let configured = configured("http://127.0.0.1:9000");
+        let plain = normalized_destination(
+            &destination("http://127.0.0.1:9000", Some("exports/shop")),
+            &configured,
+        )
+        .unwrap();
+        let cosmetic = normalized_destination(
+            &destination("HTTP://127.0.0.1:9000/", Some("/exports//shop/")),
+            &configured,
+        )
+        .unwrap();
+        assert_eq!(
+            (&plain.endpoint, &plain.bucket, &plain.prefix),
+            (&cosmetic.endpoint, &cosmetic.bucket, &cosmetic.prefix)
+        );
+        assert_eq!(plain.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(body_hash(&plain, "fence"), body_hash(&cosmetic, "fence"));
+        let plain_key = destination_lock_scope(&plain);
+        let cosmetic_key = destination_lock_scope(&cosmetic);
+        assert_eq!(plain_key, cosmetic_key);
+        assert!(std::sync::Arc::ptr_eq(
+            &destination_lock(&plain_key),
+            &destination_lock(&cosmetic_key)
+        ));
+
+        // Nested/overlapping prefixes on one store share the same scope.
+        let nested = normalized_destination(
+            &destination("http://127.0.0.1:9000", Some("exports/shop/fleets")),
+            &configured,
+        )
+        .unwrap();
+        assert_eq!(destination_lock_scope(&nested), plain_key);
+        let other_bucket = normalized_destination(
+            &ExportDestination {
+                endpoint: "http://127.0.0.1:9000".into(),
+                bucket: "other".into(),
+                prefix: None,
+            },
+            &configured,
+        )
+        .unwrap();
+        assert_ne!(destination_lock_scope(&other_bucket), plain_key);
+    }
+
+    #[test]
+    fn destination_endpoint_must_be_a_bare_origin() {
+        let configured = configured("http://127.0.0.1:9000");
+        for bad in [
+            "http://127.0.0.1:9000/prefix",
+            "http://127.0.0.1:9000/?query=1",
+            "http://127.0.0.1:9000/#fragment",
+            "http://user:pass@127.0.0.1:9000",
+            "ftp://127.0.0.1:9000",
+            "http://127.0.0.1:9001",
+        ] {
+            assert!(
+                normalized_destination(&destination(bad, Some("exports/shop")), &configured)
+                    .is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn destination_keys_are_preflighted_in_utf8_bytes() {
+        assert!(ensure_destination_key(&"é".repeat(512)).is_ok());
+        assert!(matches!(
+            ensure_destination_key(&"é".repeat(513)),
+            Err(Failure::DestinationKeyTooLong)
+        ));
     }
 
     #[test]
