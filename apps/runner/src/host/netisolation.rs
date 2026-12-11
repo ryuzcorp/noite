@@ -108,26 +108,32 @@ fn record_applied_storage(storage: &Storage) {
 /// What one install polices: the per-app build range plus, in hosted
 /// tenancy, the per-project range (one uid per project for fleets AND
 /// builds) with per-uid loopback allowances for each fleet's own ports.
-/// The one local uid allowed to dial the external-ingress loopback edge.
-/// The strict OUTPUT allowlist accepts it and rejects every other uid on
-/// that exact ip:port, so a tenant/build/fleet uid cannot present spoofed
+/// The local uids allowed to dial the external-ingress loopback edge, in
+/// trust order (first is primary). The strict OUTPUT allowlist accepts
+/// exactly these uids on that ip:port and rejects every other uid there,
+/// so a tenant/build/fleet uid cannot present spoofed
 /// `X-Forwarded-For` / `CF-Connecting-IP` to Caddy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngressEdge {
-    pub uid: u32,
+    pub uids: Vec<u32>,
     pub host: IpAddr,
     pub port: u16,
 }
 
-/// Parse the operator's ingress uid and the canonical loopback edge bind.
-pub fn ingress_edge(uid: u32, raw_bind: &str) -> Result<IngressEdge, String> {
+/// Parse the operator's ingress uids and the canonical loopback edge bind.
+pub fn ingress_edge(uids: &[u32], raw_bind: &str) -> Result<IngressEdge, String> {
+    if uids.is_empty() {
+        return Err(
+            "ingress edge has no trusted uid (NOITE_EXTERNAL_INGRESS_UID is not set)".to_string(),
+        );
+    }
     let bind = crate::host::tunnel::parse_edge_bind(Some(raw_bind))?;
     let host = bind
         .host
         .parse::<IpAddr>()
         .map_err(|_| format!("ingress edge host {:?} is not an IP literal", bind.host))?;
     Ok(IngressEdge {
-        uid,
+        uids: uids.to_vec(),
         host,
         port: bind.port,
     })
@@ -323,20 +329,18 @@ fn ruleset(policy: &Policy, storage: &Storage) -> String {
     // cannot fail.
     let mut rules = Vec::new();
     // External ingress first, before every other allow (including the
-    // established/replies rule): the authority uid may reach the edge
+    // established/replies rule): the trusted uids may reach the edge
     // socket, every other local uid is rejected on that exact ip:port. A
     // tenant never reaches the DNS/storage/own-port accepts for this
     // socket, and an already-established tenant flow is cut too.
-    // External ingress: one local uid (the co-located authority) may dial
-    // the loopback edge; every other uid is rejected on that exact ip:port
-    // before any later loopback allowance can match. The accept must come
-    // first; a first-match chain means no other accept can widen it.
     if let Some(ingress) = &policy.ingress {
         let family = if ingress.host.is_ipv4() { "ip" } else { "ip6" };
-        rules.push(format!(
-            "    meta skuid {} {family} daddr {} tcp dport {} accept",
-            ingress.uid, ingress.host, ingress.port
-        ));
+        for uid in &ingress.uids {
+            rules.push(format!(
+                "    meta skuid {uid} {family} daddr {} tcp dport {} accept",
+                ingress.host, ingress.port
+            ));
+        }
         rules.push(format!(
             "    {family} daddr {} tcp dport {} reject",
             ingress.host, ingress.port
@@ -519,12 +523,13 @@ pub(crate) async fn nft_run(args: &[&str], stdin_text: Option<&str>) -> Result<(
 }
 
 /// Whether the live output chain carries the strict ingress allowlist:
-/// exactly one accept for the trusted uid on the edge ip:port, followed by a
-/// global reject on the same ip:port, with no second uid accepted. Reads the
-/// installed chain every time (a flushed or widened table fails `/ready`),
-/// bounded so a wedged netlink call cannot hang readiness.
-pub async fn ingress_status(uid: u32, raw_bind: &str) -> (bool, String) {
-    let edge = match ingress_edge(uid, raw_bind) {
+/// exactly one accept per trusted uid on the edge ip:port, in config
+/// order, followed by a global reject on the same ip:port, with no other
+/// uid accepted. Reads the installed chain every time (a flushed or
+/// widened table fails `/ready`), bounded so a wedged netlink call cannot
+/// hang readiness.
+pub async fn ingress_status(uids: &[u32], raw_bind: &str) -> (bool, String) {
+    let edge = match ingress_edge(uids, raw_bind) {
         Ok(edge) => edge,
         Err(e) => return (false, e),
     };
@@ -542,8 +547,13 @@ pub async fn ingress_status(uid: u32, raw_bind: &str) -> (bool, String) {
         Ok(()) => (
             true,
             format!(
-                "ingress allowlist uid {} on {}:{}",
-                edge.uid, edge.host, edge.port
+                "ingress allowlist uids [{}] on {}:{}",
+                uids.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                edge.host,
+                edge.port
             ),
         ),
         Err(e) => (false, e),
@@ -567,10 +577,16 @@ pub fn netns_inode() -> String {
 /// pins missing, widened and reordered rules without a live netns.
 pub fn check_ingress_rules(chain: &str, edge: &IngressEdge) -> Result<(), String> {
     let family = if edge.host.is_ipv4() { "ip" } else { "ip6" };
-    let expected_accept = format!(
-        "meta skuid {} {family} daddr {} tcp dport {} accept",
-        edge.uid, edge.host, edge.port
-    );
+    let expected_accepts: Vec<String> = edge
+        .uids
+        .iter()
+        .map(|uid| {
+            format!(
+                "meta skuid {uid} {family} daddr {} tcp dport {} accept",
+                edge.host, edge.port
+            )
+        })
+        .collect();
     let expected_reject = format!(
         "{family} daddr {} tcp dport {} reject",
         edge.host, edge.port
@@ -587,23 +603,28 @@ pub fn check_ingress_rules(chain: &str, edge: &IngressEdge) -> Result<(), String
         })
         .collect();
 
-    let first = rules.first().copied().unwrap_or("");
-    let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
-    if first != expected_accept {
+    let normalize = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (index, expected) in expected_accepts.iter().enumerate() {
+        let actual = rules.get(index).copied().unwrap_or("");
+        if normalize(actual) != *expected {
+            return Err(format!(
+                "ingress allowlist does not start with the trusted accepts on {family} daddr {} tcp dport {} (rule {} is {actual:?})",
+                edge.host, edge.port, index
+            ));
+        }
+    }
+    let reject_at = expected_accepts.len();
+    let actual_reject = rules.get(reject_at).copied().unwrap_or("");
+    let actual_reject = normalize(actual_reject);
+    if actual_reject != expected_reject
+        && !actual_reject.starts_with(&format!("{expected_reject} with "))
+    {
         return Err(format!(
-            "ingress allowlist does not start with the trusted accept on {family} daddr {} tcp dport {}",
+            "ingress allowlist does not follow the trusted accepts with the global reject on {family} daddr {} tcp dport {}",
             edge.host, edge.port
         ));
     }
-    let second = rules.get(1).copied().unwrap_or("");
-    let second = second.split_whitespace().collect::<Vec<_>>().join(" ");
-    if second != expected_reject && !second.starts_with(&format!("{expected_reject} with ")) {
-        return Err(format!(
-            "ingress allowlist does not follow the trusted accept with the global reject on {family} daddr {} tcp dport {}",
-            edge.host, edge.port
-        ));
-    }
-    for line in rules.iter().skip(2) {
+    for line in rules.iter().skip(reject_at + 1) {
         if !line.ends_with(" accept") {
             continue;
         }
@@ -690,7 +711,7 @@ mod tests {
             app: APP,
             own_ports: Vec::new(),
             ingress: Some(super::IngressEdge {
-                uid: 20_000,
+                uids: vec![20_000],
                 host: "127.0.0.1".parse().unwrap(),
                 port: 8091,
             }),
@@ -722,7 +743,7 @@ mod tests {
     #[test]
     fn ingress_allowlist_check_rejects_missing_widened_and_reordered_rules() {
         let edge = super::IngressEdge {
-            uid: 20_000,
+            uids: vec![20_000],
             host: "127.0.0.1".parse().unwrap(),
             port: 8091,
         };
@@ -759,6 +780,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ingress_allowlist_renders_one_accept_per_trusted_uid_before_the_reject() {
+        let policy = Policy {
+            ingress: Some(super::IngressEdge {
+                uids: vec![1001, 999],
+                host: "127.0.0.1".parse().unwrap(),
+                port: 8091,
+            }),
+            ..ingress_policy()
+        };
+        let rules = ruleset(&policy, &Storage::default());
+        let first = rules
+            .find("meta skuid 1001 ip daddr 127.0.0.1 tcp dport 8091 accept")
+            .expect("first trusted uid accept");
+        let second = rules
+            .find("meta skuid 999 ip daddr 127.0.0.1 tcp dport 8091 accept")
+            .expect("second trusted uid accept");
+        let reject = rules
+            .find("ip daddr 127.0.0.1 tcp dport 8091 reject")
+            .expect("global edge reject");
+        assert!(first < second, "accepts keep config order");
+        assert!(second < reject, "both accepts precede the global reject");
+        assert_eq!(rules.matches("tcp dport 8091 accept").count(), 2);
+    }
+
+    #[test]
+    fn ingress_allowlist_check_requires_every_trusted_uid_accept_in_order() {
+        let edge = super::IngressEdge {
+            uids: vec![1001, 999],
+            host: "127.0.0.1".parse().unwrap(),
+            port: 8091,
+        };
+        let good = "chain output {\n meta skuid 1001 ip daddr 127.0.0.1 tcp dport 8091 accept\n meta skuid 999 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject with icmp port-unreachable\n}\n";
+        assert!(super::check_ingress_rules(good, &edge).is_ok());
+        for bad in [
+            // second trusted accept missing
+            "chain output {\n meta skuid 1001 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // accepts swapped
+            "chain output {\n meta skuid 999 ip daddr 127.0.0.1 tcp dport 8091 accept\n meta skuid 1001 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n}\n",
+            // an untrusted uid accepted after the reject
+            "chain output {\n meta skuid 1001 ip daddr 127.0.0.1 tcp dport 8091 accept\n meta skuid 999 ip daddr 127.0.0.1 tcp dport 8091 accept\n ip daddr 127.0.0.1 tcp dport 8091 reject\n meta skuid 10030 ip daddr 127.0.0.1 tcp dport 8091 accept\n}\n",
+        ] {
+            assert!(
+                super::check_ingress_rules(bad, &edge).is_err(),
+                "accepted widened chain: {bad}"
+            );
+        }
+        assert!(super::ingress_edge(&[], "127.0.0.1:8091").is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     #[ignore = "needs root, nft and CAP_NET_ADMIN; runs in the hosted privileged job"]
@@ -776,7 +847,7 @@ mod tests {
         let tenant = 23_457u32;
         let policy = Policy {
             ingress: Some(super::IngressEdge {
-                uid: trusted,
+                uids: vec![trusted],
                 host: "127.0.0.1".parse().unwrap(),
                 port,
             }),
@@ -788,7 +859,7 @@ mod tests {
             "nft policy must install"
         );
         let bind = format!("127.0.0.1:{port}");
-        let (ok, detail) = rt.block_on(super::ingress_status(trusted, &bind));
+        let (ok, detail) = rt.block_on(super::ingress_status(&[trusted], &bind));
         assert!(
             ok,
             "live /ready proof must parse the applied chain: {detail}"
@@ -841,7 +912,7 @@ mod tests {
             None,
         ))
         .expect("insert adversarial rule");
-        let (ok, detail) = rt.block_on(super::ingress_status(trusted, &bind));
+        let (ok, detail) = rt.block_on(super::ingress_status(&[trusted], &bind));
         assert!(!ok, "widened live chain must fail /ready: {detail}");
         let _ = rt.block_on(super::nft_run(&["delete", "table", "inet", "noite"], None));
     }

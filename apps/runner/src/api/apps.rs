@@ -39,6 +39,22 @@ fn fleet_limits_status(cfg: &crate::config::Config) -> serde_json::Value {
     })
 }
 
+/// The machine-readable external-ingress proof `/ready` publishes:
+/// `trusted_uids` is the full configured list in trust order and
+/// `trusted_uid` stays the first entry for pre-list readers. `policy` is
+/// `owner-match` only after the live chain parsed, never just because a
+/// table applied.
+fn edge_ingress_value(uids: &[u32], bind: &str, ok: bool) -> serde_json::Value {
+    json!({
+        "mode": "external",
+        "bind": bind,
+        "trusted_uids": uids,
+        "trusted_uid": uids.first(),
+        "policy": if ok { "owner-match" } else { "invalid" },
+        "netns": crate::host::netisolation::netns_inode(),
+    })
+}
+
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     // Busy when a deploy holds the runner: informational for operators
     // (in-process gates read the deploy map directly, not this endpoint).
@@ -93,29 +109,16 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     // only after the live chain parsed, never just because a table applied).
     let mut edge_ingress = serde_json::Value::Null;
     if state.config.external_ingress {
-        let (uid, ok, detail) = match state.config.external_ingress_uid {
-            Some(uid) => {
-                let (ok, detail) =
-                    crate::host::netisolation::ingress_status(uid, &state.config.tunnel_edge_bind)
-                        .await;
-                (Some(uid), ok, detail)
-            }
-            None => (
-                None,
-                false,
-                "NOITE_EXTERNAL_INGRESS_UID is not set".to_string(),
-            ),
+        let uids = &state.config.external_ingress_uids;
+        let (ok, detail) = if uids.is_empty() {
+            (false, "NOITE_EXTERNAL_INGRESS_UID is not set".to_string())
+        } else {
+            crate::host::netisolation::ingress_status(uids, &state.config.tunnel_edge_bind).await
         };
         if !ok {
             failures.push(ReadyFailure::Ingress(detail));
         }
-        edge_ingress = json!({
-            "mode": "external",
-            "bind": state.config.tunnel_edge_bind,
-            "trusted_uid": uid,
-            "policy": if ok { "owner-match" } else { "invalid" },
-            "netns": crate::host::netisolation::netns_inode(),
-        });
+        edge_ingress = edge_ingress_value(uids, &state.config.tunnel_edge_bind, ok);
     }
     // Per-fleet cgroups (SPEC, Tenant isolation): the live status, not the
     // boot snapshot — a fleet limit refused after boot trips install-wide
@@ -407,6 +410,27 @@ mod tests {
             serde_json::json!({ "state": "exhausted", "sha": "sha1", "failures": 2 })
         );
         h.finish().await;
+    }
+
+    #[test]
+    fn edge_ingress_reports_the_trusted_uid_list_with_the_first_as_primary() {
+        let multi = super::edge_ingress_value(&[1001, 999], "127.0.0.1:8091", true);
+        assert_eq!(multi["trusted_uids"], serde_json::json!([1001, 999]));
+        assert_eq!(multi["trusted_uid"], serde_json::json!(1001));
+        assert_eq!(multi["policy"], serde_json::json!("owner-match"));
+        assert_eq!(multi["mode"], serde_json::json!("external"));
+        assert_eq!(multi["bind"], serde_json::json!("127.0.0.1:8091"));
+        assert!(multi["netns"].is_string());
+
+        // The pre-list shape: one uid reads exactly as before.
+        let single = super::edge_ingress_value(&[1001], "127.0.0.1:8091", true);
+        assert_eq!(single["trusted_uids"], serde_json::json!([1001]));
+        assert_eq!(single["trusted_uid"], serde_json::json!(1001));
+
+        let unset = super::edge_ingress_value(&[], "127.0.0.1:8091", false);
+        assert_eq!(unset["trusted_uids"], serde_json::json!([]));
+        assert!(unset["trusted_uid"].is_null());
+        assert_eq!(unset["policy"], serde_json::json!("invalid"));
     }
 
     #[test]

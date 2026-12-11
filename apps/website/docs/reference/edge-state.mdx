@@ -175,19 +175,22 @@ says: tenants reach their apps, never the control plane. `grants` only
 lifts that guard on a Noite-managed `tunnel`, whose ingress Noite renders.
 
 The loopback peer set is not the tenant set. Require
-`NOITE_EXTERNAL_INGRESS_UID` (the authority's uid, outside the
-`RUNNER_BUILD_UID_BASE` and `RUNNER_APP_UID_BASE` ranges and not the fleet uid) and run external ingress
-only in `multi` or `hosted` tenancy: the runner then installs a strict nft
-OUTPUT allowlist for the edge `ip:port` — one `meta skuid <uid> … accept`
-followed by a global `… tcp dport <port> reject` for v4 and v6. Every
-tenant/build/fleet uid is rejected before it can reach the listener, so it
-cannot present forged forwarding headers. The allowlist is installed before
-Caddy starts; `/ready` re-reads the live `inet noite` output chain and fails
-unless exactly that trusted accept and the global reject are present, in
-that order, with no other uid accepted. It also publishes
-`edge_ingress: {mode, bind, trusted_uid, policy, netns}` where `policy` is
-`owner-match` only after that live check. The authority must verify the
-same uid/bind/netns before trusting the hop. Requires `CAP_NET_ADMIN` and
+`NOITE_EXTERNAL_INGRESS_UID` — one uid or a comma-separated list
+(`1001,999`; order preserved, first is primary) of the authorities' uids,
+each outside the `RUNNER_BUILD_UID_BASE` and `RUNNER_APP_UID_BASE` ranges
+and not the fleet uid — and run external ingress only in `multi` or
+`hosted` tenancy: the runner then installs a strict nft OUTPUT allowlist
+for the edge `ip:port` — one `meta skuid <uid> … accept` per trusted uid,
+in list order, followed by a global `… tcp dport <port> reject` for v4 and
+v6. Every tenant/build/fleet uid is rejected before it can reach the
+listener, so it cannot present forged forwarding headers. The allowlist is
+installed before Caddy starts; `/ready` re-reads the live `inet noite`
+output chain and fails unless exactly those trusted accepts and the global
+reject are present, in that order, with no other uid accepted. It also
+publishes `edge_ingress: {mode, bind, trusted_uids, trusted_uid, policy,
+netns}` (`trusted_uid` is the first entry of `trusted_uids`) where `policy`
+is `owner-match` only after that live check. The authority must verify the
+same uids/bind/netns before trusting the hop. Requires `CAP_NET_ADMIN` and
 `nft` in the runner container (the same requirement as the tenant egress
 policy); a deployment where the authority does not share the runner's
 network namespace cannot reach this loopback listener at all.

@@ -509,9 +509,8 @@ async fn main() -> anyhow::Result<()> {
         .then(|| config.app_uid_base.map(|b| (b, config.app_uid_range)))
         .flatten();
     let ingress = if config.external_ingress {
-        config
-            .external_ingress_uid
-            .and_then(|uid| host::netisolation::ingress_edge(uid, &config.tunnel_edge_bind).ok())
+        host::netisolation::ingress_edge(&config.external_ingress_uids, &config.tunnel_edge_bind)
+            .ok()
     } else {
         None
     };

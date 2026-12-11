@@ -684,25 +684,50 @@ fn env_opt_uid(key: &str, default: u32, problems: &mut Vec<String>) -> Option<u3
     }
 }
 
-/// Strict `Option<u32>` env var with no default: unset/blank is `None`,
-/// `none`/`disabled`/`-1` also unset it, and anything else must be a user id.
-fn env_opt_uid_unset(key: &str, problems: &mut Vec<String>) -> Option<u32> {
-    let raw = match env::var(key) {
-        Err(_) => return None,
-        Ok(v) if v.trim().is_empty() => return None,
-        Ok(v) => v,
+/// Parse `NOITE_EXTERNAL_INGRESS_UID`: one uid, or a comma-separated list
+/// (`1001,999`) in trust order — the first entry is the primary authority
+/// uid `/ready` still reports as `trusted_uid`. Unset/blank/`none`/
+/// `disabled`/`-1` mean no trusted uid. Entries are trimmed; an empty
+/// entry, a non-uid entry or a repeat is an error (the caller keeps an
+/// empty list). Range/fleet collisions are `validate`'s job, which needs
+/// the configured ranges.
+pub(crate) fn parse_external_ingress_uid_list(raw: Option<&str>) -> Result<Vec<u32>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
     };
-    match raw.trim() {
-        "none" | "disabled" | "-1" => None,
-        v => match v.parse() {
-            Ok(n) => Some(n),
-            Err(_) => {
-                problems.push(format!(
-                    "{key} must be a user id, `none`, `disabled` or `-1`, got {v:?}"
-                ));
-                None
-            }
-        },
+    let raw = raw.trim();
+    if raw.is_empty() || matches!(raw, "none" | "disabled" | "-1") {
+        return Ok(Vec::new());
+    }
+    let mut uids = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "NOITE_EXTERNAL_INGRESS_UID has an empty entry in {raw:?}; expected a comma-separated uid list like `1001,999`"
+            ));
+        }
+        let uid: u32 = entry
+            .parse()
+            .map_err(|_| format!("NOITE_EXTERNAL_INGRESS_UID entry {entry:?} is not a user id"))?;
+        if uids.contains(&uid) {
+            return Err(format!("NOITE_EXTERNAL_INGRESS_UID repeats uid {uid}"));
+        }
+        uids.push(uid);
+    }
+    Ok(uids)
+}
+
+/// `NOITE_EXTERNAL_INGRESS_UID` from the environment: a malformed list
+/// records a boot problem and yields no trusted uids, so `validate`
+/// refuses external ingress instead of trusting a partial list.
+fn env_external_ingress_uids(problems: &mut Vec<String>) -> Vec<u32> {
+    match parse_external_ingress_uid_list(env::var("NOITE_EXTERNAL_INGRESS_UID").ok().as_deref()) {
+        Ok(uids) => uids,
+        Err(e) => {
+            problems.push(e);
+            Vec::new()
+        }
     }
 }
 
@@ -2401,12 +2426,14 @@ pub struct Config {
     /// public site is rendered — platform API hosts stay off the public
     /// internet while the co-located product reaches the edge on loopback.
     pub external_ingress: bool,
-    /// The one uid allowed to dial the external-ingress loopback edge
-    /// (`NOITE_EXTERNAL_INGRESS_UID`): the co-located authority's uid. The
+    /// The uids allowed to dial the external-ingress loopback edge
+    /// (`NOITE_EXTERNAL_INGRESS_UID`, comma-separated, order preserved —
+    /// the first is the primary): the co-located authorities' uids. The
     /// nft OUTPUT allowlist rejects every other local uid on the edge
     /// ip:port, so a tenant/build/fleet uid cannot set forwarding headers.
-    /// Required with `external_ingress`; validated outside every tenant range.
-    pub external_ingress_uid: Option<u32>,
+    /// Required with `external_ingress`; every entry validated outside
+    /// every tenant range.
+    pub external_ingress_uids: Vec<u32>,
     /// Reserved path prefix the edge itself answers (stack spec §4.5,
     /// `NOITE_STATE_PATH_PREFIX`, default `/.noite`): state pages live
     /// under it and an app can never serve it. Must start with `/` and
@@ -2666,8 +2693,7 @@ impl Config {
         let external_ingress =
             crate::host::tunnel::external_ingress(std::env::var("NOITE_INGRESS").ok().as_deref())
                 .unwrap_or(false);
-        let external_ingress_uid =
-            env_opt_uid_unset("NOITE_EXTERNAL_INGRESS_UID", &mut env_problems);
+        let external_ingress_uids = env_external_ingress_uids(&mut env_problems);
         // Reserved state-page prefix (stack spec §4.5): must name a real
         // path, never the whole site — `/` would swallow every app route.
         let mut state_path_prefix =
@@ -3070,7 +3096,7 @@ impl Config {
             tunnel_edge_bind,
             tunnel_public_api,
             external_ingress,
-            external_ingress_uid,
+            external_ingress_uids,
             state_path_prefix,
             edge_auth,
             cookie_isolation,
@@ -3524,40 +3550,47 @@ impl Config {
                     "NOITE_INGRESS=external in multi needs RUNNER_BUILD_UID_BASE: without a policed tenant range there is no nft table to hold the edge allowlist".into(),
                 );
             }
-            match self.external_ingress_uid {
-                None => problems.push(
-                    "NOITE_INGRESS=external needs NOITE_EXTERNAL_INGRESS_UID (the co-located authority uid allowed to dial the loopback edge)".into(),
-                ),
-                Some(uid) => {
-                    if uid == 0 {
-                        problems.push(
-                            "NOITE_EXTERNAL_INGRESS_UID must be a non-root uid (0 would allow the runner/root to impersonate the authority)".into(),
-                        );
-                    }
-                    if let Some(base) = self.build_uid_base {
-                        let end = base.saturating_add(self.build_uid_range);
-                        if uid >= base && uid < end {
-                            problems.push(format!(
-                                "NOITE_EXTERNAL_INGRESS_UID {uid} is inside the build uid range {base}..{end}"
-                            ));
-                        }
-                    }
-                    if let Some(base) = self.app_uid_base {
-                        let end = base.saturating_add(self.app_uid_range);
-                        if uid >= base && uid < end {
-                            problems.push(format!(
-                                "NOITE_EXTERNAL_INGRESS_UID {uid} is inside the app uid range {base}..{end}"
-                            ));
-                        }
-                    }
-                    if self.fleet_uid == Some(uid) {
+            if self.external_ingress_uids.is_empty() {
+                problems.push(
+                    "NOITE_INGRESS=external needs NOITE_EXTERNAL_INGRESS_UID (the co-located authority uid allowed to dial the loopback edge; comma-separate additional trusted uids)".into(),
+                );
+            }
+            let mut seen: Vec<u32> = Vec::new();
+            for uid in &self.external_ingress_uids {
+                let uid = *uid;
+                if seen.contains(&uid) {
+                    problems.push(format!("NOITE_EXTERNAL_INGRESS_UID repeats uid {uid}"));
+                    continue;
+                }
+                seen.push(uid);
+                if uid == 0 {
+                    problems.push(
+                        "NOITE_EXTERNAL_INGRESS_UID must be a non-root uid (0 would allow the runner/root to impersonate the authority)".into(),
+                    );
+                }
+                if let Some(base) = self.build_uid_base {
+                    let end = base.saturating_add(self.build_uid_range);
+                    if uid >= base && uid < end {
                         problems.push(format!(
-                            "NOITE_EXTERNAL_INGRESS_UID {uid} is the shared fleet uid"
+                            "NOITE_EXTERNAL_INGRESS_UID {uid} is inside the build uid range {base}..{end}"
                         ));
                     }
                 }
+                if let Some(base) = self.app_uid_base {
+                    let end = base.saturating_add(self.app_uid_range);
+                    if uid >= base && uid < end {
+                        problems.push(format!(
+                            "NOITE_EXTERNAL_INGRESS_UID {uid} is inside the app uid range {base}..{end}"
+                        ));
+                    }
+                }
+                if self.fleet_uid == Some(uid) {
+                    problems.push(format!(
+                        "NOITE_EXTERNAL_INGRESS_UID {uid} is the shared fleet uid"
+                    ));
+                }
             }
-        } else if self.external_ingress_uid.is_some() {
+        } else if !self.external_ingress_uids.is_empty() {
             problems.push(
                 "NOITE_EXTERNAL_INGRESS_UID is set but NOITE_INGRESS is not `external`".into(),
             );
@@ -3878,7 +3911,7 @@ pub(crate) fn config_for_tests() -> Config {
         tunnel_edge_bind: crate::host::tunnel::TUNNEL_EDGE_BIND.to_string(),
         tunnel_public_api: crate::host::tunnel::PublicApiMode::TailscaleOnly,
         external_ingress: false,
-        external_ingress_uid: None,
+        external_ingress_uids: Vec::new(),
         state_path_prefix: "/.noite".into(),
         edge_auth: None,
         cookie_isolation: false,
@@ -4704,36 +4737,93 @@ mod tests {
         cfg.build_uid_base = Some(BUILD_UID_BASE);
         cfg.fleet_uid = Some(10020);
         assert!(cfg.validate().is_err(), "missing trusted uid");
-        cfg.external_ingress_uid = Some(0);
+        cfg.external_ingress_uids = vec![0];
         assert!(cfg.validate().is_err(), "root trusted uid");
-        cfg.external_ingress_uid = Some(BUILD_UID_BASE + 1);
+        cfg.external_ingress_uids = vec![BUILD_UID_BASE + 1];
         assert!(
             cfg.validate().is_err(),
             "trusted uid inside the build range"
         );
-        cfg.external_ingress_uid = Some(cfg.fleet_uid.unwrap());
+        cfg.external_ingress_uids = vec![cfg.fleet_uid.unwrap()];
         assert!(cfg.validate().is_err(), "trusted uid is the fleet uid");
-        cfg.external_ingress_uid = Some(20000);
+        cfg.external_ingress_uids = vec![20000];
         assert!(cfg.validate().is_ok(), "trusted uid outside tenant ranges");
+        cfg.external_ingress_uids = vec![20000, 20001];
+        assert!(
+            cfg.validate().is_ok(),
+            "trusted uid list outside tenant ranges"
+        );
+        cfg.external_ingress_uids = vec![20000, BUILD_UID_BASE + 1];
+        assert!(
+            cfg.validate().is_err(),
+            "second trusted uid inside the build range"
+        );
+        cfg.external_ingress_uids = vec![20000, 20000];
+        assert!(cfg.validate().is_err(), "repeated trusted uid");
+        cfg.external_ingress_uids = vec![20000, 0];
+        assert!(cfg.validate().is_err(), "root among the trusted uids");
 
         let mut hosted = config_for_tests();
         hosted.tenancy = Tenancy::Hosted;
         hosted.app_uid_base = Some(APP_UID_BASE);
         hosted.external_ingress = true;
-        hosted.external_ingress_uid = Some(APP_UID_BASE + 7);
+        hosted.external_ingress_uids = vec![APP_UID_BASE + 7];
         assert!(
             hosted.validate().is_err(),
             "trusted uid inside the app range"
         );
-        hosted.external_ingress_uid = Some(20000);
+        hosted.external_ingress_uids = vec![20000];
         assert!(hosted.validate().is_ok(), "trusted uid outside every range");
 
         let mut stray = config_for_tests();
-        stray.external_ingress_uid = Some(20000);
+        stray.external_ingress_uids = vec![20000];
         assert!(
             stray.validate().is_err(),
             "uid set without external ingress"
         );
+    }
+
+    #[test]
+    fn external_ingress_uid_list_parses_in_order_and_rejects_repeats() {
+        assert_eq!(
+            parse_external_ingress_uid_list(None).unwrap(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            parse_external_ingress_uid_list(Some("")).unwrap(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            parse_external_ingress_uid_list(Some("none")).unwrap(),
+            Vec::<u32>::new()
+        );
+        // The pre-list shape: one uid parses exactly as before.
+        assert_eq!(
+            parse_external_ingress_uid_list(Some("1001")).unwrap(),
+            vec![1001]
+        );
+        // Order preserved: the first entry stays the primary uid.
+        assert_eq!(
+            parse_external_ingress_uid_list(Some("1001,999")).unwrap(),
+            vec![1001, 999]
+        );
+        assert_eq!(
+            parse_external_ingress_uid_list(Some(" 1001 , 999 ")).unwrap(),
+            vec![1001, 999]
+        );
+        for bad in [
+            "1001,1001",
+            "1001,,999",
+            "1001,",
+            ",1001",
+            "1001,abc",
+            "-1,999",
+        ] {
+            assert!(
+                parse_external_ingress_uid_list(Some(bad)).is_err(),
+                "accepted {bad:?}"
+            );
+        }
     }
 
     #[test]
