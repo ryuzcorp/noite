@@ -1202,3 +1202,16 @@ CREATE TABLE IF NOT EXISTS project_retention (
   backups_keep INTEGER,
   updated_at TEXT NOT NULL
 );
+
+-- Browser telemetry switch (direct-ingress beacons): one row per project
+-- that turned beacon intake off. No row means ON, so every existing and
+-- newly created project reports until explicitly opted out. A table of its
+-- own (not a `project_edge` column, whose delete-on-default writer would
+-- silently reset it) so an existing install gains it at boot with no
+-- forward migration step.
+CREATE TABLE IF NOT EXISTS project_browser_telemetry (
+  app_id TEXT PRIMARY KEY NOT NULL REFERENCES app(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT ''
+);

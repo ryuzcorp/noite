@@ -234,6 +234,48 @@ pub fn parse_log_error(body: &str) -> Option<ParsedError> {
     })
 }
 
+/// One browser-beacon error as the loopback intake hands it over: the
+/// script's `message`/`stack` pair (already scrubbed and truncated by the
+/// beacon layer), the page path, and the raw user agent (classified here,
+/// never stored raw).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserEvent {
+    pub message: String,
+    pub stack: String,
+    pub path: String,
+    pub user_agent: String,
+}
+
+/// A V8 browser stack (`Error: msg\n    at fn (file:line:col)\n …`) as the
+/// stored parse. Unlike Sentry's oldest-first frames ([`sdk_parsed`]),
+/// V8 stacks are already newest-first — the phase-1 order — so frames are
+/// taken as-is and a browser exception fingerprints with its server twin.
+/// Extension and `node_modules` locations are not app code.
+pub fn parse_browser_stack(message: &str, stack: &str) -> ParsedError {
+    let mut frames = Vec::new();
+    for line in stack.lines() {
+        let t = line.trim();
+        if !t.starts_with("at ") || frames.len() >= MAX_FRAMES {
+            continue;
+        }
+        let mut frame = parse_frame(t);
+        if frame.location.contains("node_modules")
+            || frame.location.starts_with("chrome-extension://")
+            || frame.location.starts_with("moz-extension://")
+        {
+            frame.in_app = false;
+        }
+        frames.push(frame);
+    }
+    let (kind, text) = split_header(message.trim());
+    ParsedError {
+        kind: clip(&kind, MAX_MESSAGE),
+        message: clip(&text, MAX_MESSAGE),
+        frames,
+        context: String::new(),
+    }
+}
+
 /// `worker.js:21:27` → `worker.js`.
 fn file_of(location: &str) -> &str {
     let mut s = location;
@@ -517,7 +559,7 @@ pub async fn ingest(
             release: String::new(),
             environment: String::new(),
         };
-        let (fp, hour, n) = record(pool, &occ).await?;
+        let (fp, hour, n) = record(pool, &occ, None).await?;
         *hours
             .entry((app_id.clone(), env_id.to_string(), fp.clone(), hour))
             .or_default() += n;
@@ -555,10 +597,10 @@ pub async fn ingest(
             request: take_request(requests, &row.trace_id),
             sha: fleet_sha.get(&row.slug).map(String::as_str),
             url: String::new(),
-            release: String::new(),
             environment: String::new(),
+            release: String::new(),
         };
-        let (fp, hour, c) = record(pool, &occ).await?;
+        let (fp, hour, c) = record(pool, &occ, None).await?;
         *hours
             .entry((app_id.clone(), env_id.to_string(), fp.clone(), hour))
             .or_default() += c;
@@ -583,8 +625,14 @@ pub async fn ingest(
 /// occurrence event unless it is already stored, and keep the newest
 /// `EVENTS_PER_ISSUE`. Returns `(fingerprint, hour bucket, count)` so the
 /// caller can aggregate hour buckets and refresh the derived issue count.
-async fn record(pool: &SqlitePool, occ: &Occurrence<'_>) -> anyhow::Result<(String, String, i64)> {
-    let fp = fingerprint(&occ.parsed);
+async fn record(
+    pool: &SqlitePool,
+    occ: &Occurrence<'_>,
+    fp_override: Option<&str>,
+) -> anyhow::Result<(String, String, i64)> {
+    let fp = fp_override
+        .map(str::to_string)
+        .unwrap_or_else(|| fingerprint(&occ.parsed));
     db::upsert_error_issue(
         pool,
         occ.app_id,
@@ -788,7 +836,7 @@ pub async fn ingest_sdk(
             release: clip(&event.release, MAX_MESSAGE),
             environment: clip(&event.environment, MAX_MESSAGE),
         };
-        let (fp, hour, n) = record(pool, &occ).await?;
+        let (fp, hour, n) = record(pool, &occ, None).await?;
         *counts
             .entry((
                 app_id.to_string(),
@@ -802,6 +850,89 @@ pub async fn ingest_sdk(
     }
     for ((app_id, env_id, fp, hour), n) in &counts {
         db::set_error_hour(pool, app_id, env_id, fp, hour, *n).await?;
+    }
+    for (app_id, env_id, fp) in &issues {
+        db::refresh_error_issue_count(pool, app_id, env_id, fp).await?;
+    }
+    Ok(fps)
+}
+
+/// Browser-source issues kept per (app, environment) scope: beacons are
+/// visitor-writable, so distinct new fingerprints past this fold into
+/// [`BROWSER_OVERFLOW_FINGERPRINT`] instead of growing the table without
+/// bound. Known fingerprints always update in place.
+pub const MAX_BROWSER_ERROR_ISSUES: i64 = 200;
+/// Fingerprint every folded/past-cap browser occurrence lands on.
+pub const BROWSER_OVERFLOW_FINGERPRINT: &str = "overflow-browser";
+/// Shown on the overflow issue: folded occurrences carry many messages,
+/// so the fold-in names itself instead of the latest folded text.
+const BROWSER_OVERFLOW_MESSAGE: &str = "browser error overflow (issue cap reached)";
+
+/// Turn browser-beacon events into stored issues through the same
+/// [`record`] path as telemetry/SDK ingest, differing only where beacon
+/// assumptions do: frames stay newest-first (V8 order, no reversal),
+/// storage is environment-scoped (preview beacons never pollute
+/// production), and the browser issue cap folds overflow. Hour buckets
+/// accumulate ([`db::add_error_hour`]) because beacons arrive live, one
+/// at a time, with no ingest boundary to recompute from. Returns the
+/// fingerprints that gained occurrences.
+pub async fn ingest_browser(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    events: &[BrowserEvent],
+) -> anyhow::Result<Vec<String>> {
+    let mut issues: HashSet<(String, String, String)> = HashSet::new();
+    let mut fps = Vec::new();
+    for event in events {
+        let parsed = parse_browser_stack(&event.message, &event.stack);
+        let fp = fingerprint(&parsed);
+        let known = db::error_issue_exists(pool, app_id, environment_id, &fp).await?;
+        let fold = !known
+            && fp != BROWSER_OVERFLOW_FINGERPRINT
+            && db::count_browser_issues(pool, app_id, environment_id).await?
+                >= MAX_BROWSER_ERROR_ISSUES;
+        let parsed = if fold {
+            ParsedError {
+                kind: parsed.kind,
+                message: BROWSER_OVERFLOW_MESSAGE.to_string(),
+                frames: parsed.frames,
+                context: parsed.context,
+            }
+        } else {
+            parsed
+        };
+        let (browser, os) = super::accesslog::device_classify(&event.user_agent);
+        let ts = super::metrics::now_us();
+        let occ = Occurrence {
+            app_id,
+            environment_id,
+            parsed,
+            source: "browser",
+            handler: "browser".to_string(),
+            cell: String::new(),
+            trace_id: String::new(),
+            count: 1,
+            first_us: ts,
+            last_us: ts,
+            logs: Vec::new(),
+            request: Some(RequestCtx {
+                method: String::new(),
+                path: event.path.clone(),
+                status: 0,
+                browser,
+                os,
+            }),
+            sha: None,
+            url: event.path.clone(),
+            release: String::new(),
+            environment: String::new(),
+        };
+        let (fp, hour, n) =
+            record(pool, &occ, fold.then_some(BROWSER_OVERFLOW_FINGERPRINT)).await?;
+        db::add_error_hour(pool, app_id, environment_id, &fp, &hour, n).await?;
+        issues.insert((app_id.to_string(), environment_id.to_string(), fp.clone()));
+        fps.push(fp);
     }
     for (app_id, env_id, fp) in &issues {
         db::refresh_error_issue_count(pool, app_id, env_id, fp).await?;
@@ -1096,5 +1227,122 @@ mod tests {
         // Replace-semantics buckets aggregate in memory first: both events
         // count instead of the second hour write overwriting the first.
         assert_eq!(issue.count, 2);
+    }
+
+    fn browser_event(message: &str, stack: &str) -> BrowserEvent {
+        BrowserEvent {
+            message: message.to_string(),
+            stack: stack.to_string(),
+            path: "/checkout".to_string(),
+            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36".to_string(),
+        }
+    }
+
+    /// V8 stacks are newest-first as sent: frames keep that order (no
+    /// Sentry reversal), extension/`node_modules` frames are not in-app,
+    /// and the fingerprint matches the server twin of the same throw.
+    #[test]
+    fn browser_stack_parses_newest_first_without_reversal() {
+        let stack = "TypeError: boom\n    at chargeCard (https://shop.example.com/app.js:21:27)\n    at Object.<anonymous> (chrome-extension://abc/content.js:1:1)\n    at fetch (https://shop.example.com/page.js:34:9)\n    at lib (https://shop.example.com/node_modules/lib/index.js:9:3)";
+        let parsed = parse_browser_stack("TypeError: boom", stack);
+        assert_eq!(parsed.kind, "TypeError");
+        assert_eq!(parsed.message, "boom");
+        assert_eq!(parsed.frames.len(), 4);
+        assert_eq!(parsed.frames[0].function, "chargeCard");
+        assert!(parsed.frames[0].in_app);
+        assert!(!parsed.frames[1].in_app, "extension frame is not app code");
+        assert!(parsed.frames[2].in_app, "page frame is app code");
+        assert!(
+            !parsed.frames[3].in_app,
+            "node_modules frame is not app code"
+        );
+        let twin = parse_span_error(
+            "rejected: TypeError: boom [at chargeCard (app.js:21:27) <- at fetch (app.js:34:9)]",
+        );
+        assert_eq!(fingerprint(&parsed), fingerprint(&twin));
+    }
+
+    #[tokio::test]
+    async fn ingest_browser_scopes_to_environment_and_counts_live() {
+        let pool = metrics_pool().await;
+        let event = browser_event(
+            "TypeError: boom",
+            "TypeError: boom\n    at chargeCard (https://shop.example.com/app.js:21:27)",
+        );
+        let fps = ingest_browser(&pool, "app-x", "env-1", std::slice::from_ref(&event))
+            .await
+            .expect("ingest");
+        let issue = crate::db::get_error_issue(&pool, "app-x", "env-1", &fps[0])
+            .await
+            .expect("issue read")
+            .expect("issue");
+        assert_eq!(issue.source, "browser");
+        assert_eq!(issue.count, 1);
+        // Production stays clean: env-scoped beacons never pollute it.
+        assert!(crate::db::get_error_issue(&pool, "app-x", "", &fps[0])
+            .await
+            .expect("prod read")
+            .is_none());
+        // A second live occurrence accumulates (no replace-semantics).
+        ingest_browser(&pool, "app-x", "env-1", &[event])
+            .await
+            .expect("ingest again");
+        let issue = crate::db::get_error_issue(&pool, "app-x", "env-1", &fps[0])
+            .await
+            .expect("issue read")
+            .expect("issue");
+        assert_eq!(issue.count, 2);
+    }
+
+    /// Past 200 distinct browser issues in a scope, new fingerprints
+    /// fold into `overflow-browser`; known ones still update in place.
+    #[tokio::test]
+    async fn ingest_browser_folds_new_issues_past_the_cap() {
+        let pool = metrics_pool().await;
+        let mut events = Vec::new();
+        for i in 0..MAX_BROWSER_ERROR_ISSUES {
+            // Alphabetic variants only: message normalization folds
+            // digits/ids, so numbered messages would share a fingerprint.
+            let hi = char::from(b'a' + (i / 26) as u8);
+            let lo = char::from(b'a' + (i % 26) as u8);
+            events.push(browser_event(&format!("unique {hi}{lo}failure alpha"), ""));
+        }
+        let fps = ingest_browser(&pool, "app-x", "", &events)
+            .await
+            .expect("seed");
+        assert_eq!(fps.len(), MAX_BROWSER_ERROR_ISSUES as usize);
+        assert_eq!(
+            crate::db::count_browser_issues(&pool, "app-x", "")
+                .await
+                .expect("count"),
+            MAX_BROWSER_ERROR_ISSUES
+        );
+        // A new distinct failure folds into the overflow issue.
+        let folded = ingest_browser(
+            &pool,
+            "app-x",
+            "",
+            &[browser_event("a brand new failure omega", "")],
+        )
+        .await
+        .expect("fold");
+        assert_eq!(folded, vec![BROWSER_OVERFLOW_FINGERPRINT.to_string()]);
+        let overflow = crate::db::get_error_issue(&pool, "app-x", "", BROWSER_OVERFLOW_FINGERPRINT)
+            .await
+            .expect("overflow read")
+            .expect("overflow issue");
+        assert_eq!(overflow.source, "browser");
+        assert_eq!(
+            crate::db::count_browser_issues(&pool, "app-x", "")
+                .await
+                .expect("count"),
+            MAX_BROWSER_ERROR_ISSUES,
+            "the fold-in itself does not grow the distinct count"
+        );
+        // A known fingerprint still updates its own issue past the cap.
+        let again = ingest_browser(&pool, "app-x", "", &[events[0].clone()])
+            .await
+            .expect("known again");
+        assert_eq!(again, vec![fps[0].clone()]);
     }
 }

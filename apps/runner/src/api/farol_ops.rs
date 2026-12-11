@@ -203,6 +203,9 @@ pub struct ProjectSettings {
     pub project: Project,
     pub domains: Vec<SettingsDomain>,
     pub limits: SettingsLimits,
+    /// Browser-telemetry beacon intake switch: ON unless the project
+    /// explicitly opted out (its own durable table, absent = ON).
+    pub browser_telemetry: bool,
 }
 
 /// `PATCH .../settings` body: every field optional, only present fields
@@ -234,6 +237,11 @@ pub struct PatchSettingsBody {
     pub backups_keep: Option<Option<i64>>,
     #[serde(default, deserialize_with = "opt_opt_string")]
     pub index_policy: Option<Option<String>>,
+    /// Browser-telemetry switch: present sets it, absent leaves it. No
+    /// null-reset — the default (absent row) is ON, so `false` is the
+    /// opt-out and `true` re-enables.
+    #[serde(default)]
+    pub browser_telemetry: Option<bool>,
 }
 
 /// `Option<Option<String>>` for PATCH string fields: JSON `null` resets,
@@ -329,6 +337,8 @@ pub struct ErrorListQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub environment_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// v2 route table for this module. The parent merges it into the combined
@@ -899,11 +909,18 @@ pub async fn error_list(
     project: &str,
     status: Option<&str>,
     environment: Option<&str>,
+    source: Option<&str>,
 ) -> Result<service::errors::ErrorIssueList, ApiError> {
     require_project_read(access, project)?;
-    service::errors::list_for(state, project.trim(), status.unwrap_or("open"), environment)
-        .await
-        .map_err(scrub)
+    service::errors::list_for(
+        state,
+        project.trim(),
+        status.unwrap_or("open"),
+        environment,
+        source,
+    )
+    .await
+    .map_err(scrub)
 }
 
 /// MCP/HTTP shared read: one issue with its occurrences, frames and logs.
@@ -1434,6 +1451,9 @@ pub async fn patch_settings(
         || body.sleep_after_s.is_some()
         || body.log_retention_days.is_some()
         || body.backups_keep.is_some();
+    // The browser-telemetry switch rides the same instance-limits scope
+    // bucket as the quotas (an instance policy knob, like `indexPolicy`).
+    let telemetry_touched = body.browser_telemetry.is_some();
     // The endpoint is a mutation either way: an empty patch still needs a
     // write scope before it reads anything back.
     let project = require_mutation(
@@ -1445,6 +1465,16 @@ pub async fn patch_settings(
     )
     .await?;
     if limits_touched {
+        require_mutation(
+            &state.pool,
+            access,
+            "settings.update",
+            Scope::InstanceLimits,
+            &project,
+        )
+        .await?;
+    }
+    if telemetry_touched {
         require_mutation(
             &state.pool,
             access,
@@ -1469,6 +1499,19 @@ pub async fn patch_settings(
     if limits_touched {
         let outcome = apply_limits_patch(state, &project, &body).await;
         audit_result(&state.pool, access, "settings.limits", &project, outcome).await?;
+    }
+    if let Some(enabled) = body.browser_telemetry {
+        let outcome = service::browser_telemetry::set(state, &project, enabled, "admin")
+            .await
+            .map_err(scrub);
+        audit_result(
+            &state.pool,
+            access,
+            "settings.browser_telemetry",
+            &project,
+            outcome,
+        )
+        .await?;
     }
     get_settings_inner(state, access, &project)
         .await
@@ -1525,6 +1568,9 @@ async fn get_settings_inner(
     let last_request_at = crate::db::last_edge_minute(&state.pool, &app.id)
         .await
         .map_err(|e| scrub(ApiError::internal(format!("activity read failed: {e}"))))?;
+    let browser_telemetry = service::browser_telemetry::get(state, &app.id)
+        .await
+        .map_err(scrub)?;
     Ok(ProjectSettings {
         project: Project {
             id: app.id,
@@ -1543,6 +1589,7 @@ async fn get_settings_inner(
             .map(|row| settings_domain(row, can_manage))
             .collect(),
         limits: settings_limits(&limits),
+        browser_telemetry,
     })
 }
 
@@ -1829,6 +1876,7 @@ async fn error_list_handler(
         &project_id,
         query.status.as_deref(),
         environment,
+        query.source.as_deref(),
     )
     .await
     .map(Json)
@@ -3498,6 +3546,154 @@ mod tests {
                     && domain.verification_token.is_none()),
             "single-tenancy claims are born verified with no token"
         );
+        harness.finish().await;
+    }
+    /// The browser-telemetry switch defaults ON (no row), persists an
+    /// explicit opt-out across reads, re-enables, and rides the
+    /// `instance:limits` scope bucket with its own audit action — a
+    /// deploy-only grant cannot flip it.
+    #[tokio::test]
+    async fn browser_telemetry_setting_defaults_on_persists_and_needs_instance_limits() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = harness.state.pool.clone();
+        let app = harness.seed_app("btelemetry").await;
+        let admin = grant_access(
+            &pool,
+            &[Scope::InstanceAdmin, Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let settings = get_settings(&harness.state, &admin, &app.id)
+            .await
+            .expect("settings read");
+        assert!(settings.browser_telemetry, "absent row means ON");
+        let patched = patch_settings(
+            &harness.state,
+            &admin,
+            &app.id,
+            PatchSettingsBody {
+                browser_telemetry: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("opt out");
+        assert!(!patched.browser_telemetry);
+        assert!(!crate::db::get_browser_telemetry(&pool, &app.id)
+            .await
+            .unwrap());
+        let patched = patch_settings(
+            &harness.state,
+            &admin,
+            &app.id,
+            PatchSettingsBody {
+                desired_state: Some("running".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("unrelated patch");
+        assert!(!patched.browser_telemetry, "absent leaves the switch");
+        let patched = patch_settings(
+            &harness.state,
+            &admin,
+            &app.id,
+            PatchSettingsBody {
+                browser_telemetry: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("re-enable");
+        assert!(patched.browser_telemetry);
+        assert!(crate::db::get_browser_telemetry(&pool, &app.id)
+            .await
+            .unwrap());
+        assert!(
+            outcomes(&pool, "settings.browser_telemetry")
+                .await
+                .iter()
+                .filter(|(outcome, _)| outcome == "ok")
+                .count()
+                >= 2,
+            "each flip audits ok"
+        );
+        let deployer = grant_access(
+            &pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &deployer,
+                &app.id,
+                PatchSettingsBody {
+                    browser_telemetry: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            outcomes(&pool, "settings.update")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "denied"),
+            "the refused flip audits denied"
+        );
+        assert!(crate::db::get_browser_telemetry(&pool, &app.id)
+            .await
+            .unwrap());
+        harness.finish().await;
+    }
+
+    /// `?source=browser` narrows the error list (and its counts) to
+    /// browser-ingested issues; unset means every source.
+    #[tokio::test]
+    async fn error_list_source_filter_is_additive() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = harness.state.pool.clone();
+        let app = harness.seed_app("errsource").await;
+        for (fp, source) in [("fp-browser", "browser"), ("fp-server", "uncaught")] {
+            crate::db::upsert_error_issue(
+                &pool, &app.id, "", fp, "Error", "boom", "", "", source, 1, 100, 100, None,
+            )
+            .await
+            .expect("seed issue");
+        }
+        let reader = grant_access(
+            &pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let all = error_list(&harness.state, &reader, &app.id, None, None, None)
+            .await
+            .expect("list all");
+        assert_eq!(all.issues.len(), 2);
+        assert_eq!(all.counts.open, 2);
+        let browser = error_list(
+            &harness.state,
+            &reader,
+            &app.id,
+            None,
+            None,
+            Some("browser"),
+        )
+        .await
+        .expect("list browser");
+        assert_eq!(browser.issues.len(), 1);
+        assert_eq!(browser.issues[0].issue.fingerprint, "fp-browser");
+        assert_eq!(browser.counts.open, 1, "counts follow the filter");
         harness.finish().await;
     }
 

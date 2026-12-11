@@ -28,6 +28,9 @@ pub async fn require_bearer(state: AppState, req: Request, next: Next) -> Respon
     // shape for the new flow: the one-time code in the query is the
     // credential. None carries the runner token; each verifies its own
     // credential, which is why they are public here.
+    // The beacon intake is the same shape from the other side: only the
+    // loopback edge hand-back may call it, and it refuses every other
+    // peer before reading identity headers (api/edge_beacon.rs).
     if path == "/health"
         || path == "/ready"
         || path.starts_with("/v1/git/")
@@ -37,6 +40,7 @@ pub async fn require_bearer(state: AppState, req: Request, next: Next) -> Respon
         || path == "/v1/edge/env-gate"
         || path == "/v1/edge/env-auth"
         || path == "/v1/edge/preview-auth"
+        || path == "/v1/edge/beacon"
     {
         return next.run(req).await;
     }

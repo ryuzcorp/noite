@@ -6,6 +6,7 @@
 //! in `crate::api` is imported from here.
 
 pub mod apps;
+pub mod browser_telemetry;
 pub mod deploys;
 pub(crate) mod detached;
 pub mod domains;

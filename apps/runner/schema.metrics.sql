@@ -50,6 +50,18 @@ CREATE TABLE IF NOT EXISTS metrics.app_hour_dim (
   requests INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (app_id, environment_id, bucket_hour, kind, value)
 );
+-- DB-backed beacon intake budgets (direct ingress): one counter per
+-- (subject, hour window). Subjects are `beacon-client:<app>:<sha256(ip)>`
+-- (or the per-app `_shared` fallback when the edge attested no client IP)
+-- and `beacon-app:<app>`; raw IPs never reach this table. The metrics
+-- schema only ever creates, applied at boot, so it needs no version bump.
+CREATE TABLE IF NOT EXISTS metrics.beacon_budget (
+  subject TEXT NOT NULL,
+  window_start TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subject, window_start)
+);
+CREATE INDEX IF NOT EXISTS metrics.idx_beacon_budget_window ON beacon_budget(window_start);
 CREATE TABLE IF NOT EXISTS metrics.metric_watermark (
   slug TEXT PRIMARY KEY NOT NULL,
   after_us INTEGER NOT NULL

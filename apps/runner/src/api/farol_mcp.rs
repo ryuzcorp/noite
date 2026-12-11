@@ -524,6 +524,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                         &args.project_id,
                         args.status.as_deref(),
                         args.environment_id.as_deref(),
+                        None,
                     )
                     .await,
                 ),

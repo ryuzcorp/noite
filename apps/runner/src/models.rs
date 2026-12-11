@@ -826,6 +826,20 @@ pub struct ProjectStateRow {
     pub updated_by: String,
 }
 
+/// A project's browser-telemetry switch: one row per project that set the
+/// switch explicitly. Absent means ON (the hosted default), so projects
+/// created before the switch existed report until opted out. Kept off
+/// `project_edge`: that writer deletes default rows, which would silently
+/// reset an explicit opt-out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBrowserTelemetryRow {
+    pub app_id: String,
+    pub enabled: i64,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
 /// A project's edge policy (stack spec §4.5): indexing plus the caps the
 /// limits API sets. Absent means all defaults (`index`, no monthly cap).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromRow)]

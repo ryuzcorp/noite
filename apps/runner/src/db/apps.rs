@@ -327,6 +327,41 @@ pub async fn set_project_state_guarded(
     Ok(done.rows_affected() > 0)
 }
 
+/// One project's browser-telemetry switch; ON when the project never set
+/// one (the hosted default for projects created after this slice and,
+/// deliberately, for older ones too).
+pub async fn get_browser_telemetry(pool: &SqlitePool, app_id: &str) -> sqlx::Result<bool> {
+    let row: Option<crate::models::ProjectBrowserTelemetryRow> = sqlx::query_as(
+        "SELECT app_id, enabled, updated_at, updated_by FROM project_browser_telemetry WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_none_or(|r| r.enabled != 0))
+}
+
+/// Set a project's browser-telemetry switch. An explicit ON stores its row
+/// too: the row is the record of the choice, and absent-means-on stays the
+/// read for projects that never chose.
+pub async fn set_browser_telemetry(
+    pool: &SqlitePool,
+    app_id: &str,
+    enabled: bool,
+    updated_by: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO project_browser_telemetry (app_id, enabled, updated_at, updated_by) VALUES (?, ?, ?, ?) \
+         ON CONFLICT(app_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+    )
+    .bind(app_id)
+    .bind(i64::from(enabled))
+    .bind(now_iso())
+    .bind(updated_by)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Whether the project has no live migration fence (released rows count as
 /// none).
 async fn fence_inactive(pool: &SqlitePool, app_id: &str) -> sqlx::Result<bool> {

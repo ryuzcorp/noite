@@ -744,10 +744,17 @@ mod tests {
     }
 
     async fn open_issues(pool: &sqlx::SqlitePool, app_id: &str) -> usize {
-        crate::db::list_error_issues(pool, app_id, "", crate::models::IssueStatus::Open, 200)
-            .await
-            .expect("list")
-            .len()
+        crate::db::list_error_issues(
+            pool,
+            app_id,
+            "",
+            crate::models::IssueStatus::Open,
+            None,
+            200,
+        )
+        .await
+        .expect("list")
+        .len()
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ pub mod admin;
 pub mod apps;
 pub mod deploys;
 pub mod domains;
+pub mod edge_beacon;
 pub mod env;
 pub mod env_gate;
 pub mod environments;
@@ -54,6 +55,8 @@ pub mod void_platform;
 #[cfg(test)]
 mod cancel_tests;
 
+#[cfg(test)]
+mod edge_beacon_tests;
 #[cfg(test)]
 mod env_gate_tests;
 

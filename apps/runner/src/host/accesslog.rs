@@ -173,7 +173,7 @@ fn split_path(uri: &str) -> &str {
 /// Social networks and search engines served by name; everything else keeps
 /// its bare host (paths and queries never stored — they can carry tokens).
 /// Empty referrer (typed URL, bookmark, in-app navigation) is Direct.
-fn ref_source(referrer: &str) -> String {
+pub(crate) fn ref_source(referrer: &str) -> String {
     let lower = referrer.trim().to_lowercase();
     if lower.is_empty() {
         return "Direct".to_string();

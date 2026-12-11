@@ -179,15 +179,17 @@ pub async fn app_hour_lat(
     .await
 }
 
-/// One breakdown dimension of `app_hour_dim`: the only kinds the access-log
-/// tail writes. A fixed enum, never user input, so the `kind` column carries
-/// no injection surface.
+/// One breakdown dimension of `app_hour_dim`: the access-log tail writes
+/// browser/os/path/referrer; the browser-telemetry beacon writes
+/// browser/os/referrer plus `spa_path` for SPA navigations. A fixed enum,
+/// never user input, so the `kind` column carries no injection surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DimKind {
     Browser,
     Os,
     Path,
     Referrer,
+    SpaPath,
 }
 
 impl DimKind {
@@ -197,6 +199,7 @@ impl DimKind {
             Self::Os => "os",
             Self::Path => "path",
             Self::Referrer => "referrer",
+            Self::SpaPath => "spa_path",
         }
     }
 }
@@ -268,6 +271,34 @@ pub async fn record_hour_dims(
         .await?;
     }
     Ok(())
+}
+
+/// Spend one unit of a DB-backed beacon budget and return the subject's
+/// count for this window (post-increment). The caller compares against its
+/// limit: past it, the beacon is refused 429 — the spent unit stays spent,
+/// so a flooder keeps answering 429 without growing the table. Windows
+/// older than `prune_before` are swept on the way so the table stays
+/// bounded by live subjects.
+pub async fn beacon_budget_hit(
+    pool: &SqlitePool,
+    subject: &str,
+    window_start: &str,
+    prune_before: &str,
+) -> sqlx::Result<i64> {
+    sqlx::query("DELETE FROM metrics.beacon_budget WHERE window_start < ?")
+        .bind(prune_before)
+        .execute(pool)
+        .await?;
+    let row: Option<(i64,)> = sqlx::query_as(
+        "INSERT INTO metrics.beacon_budget (subject, window_start, count) VALUES (?, ?, 1) \
+         ON CONFLICT (subject, window_start) DO UPDATE SET count = count + 1 \
+         RETURNING count",
+    )
+    .bind(subject)
+    .bind(window_start)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map_or(1, |(n,)| n))
 }
 
 /// One fleet's breakdown over the window: per-kind totals sorted by requests

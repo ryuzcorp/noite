@@ -40,13 +40,14 @@ pub use apps::{
     add_domain, advance_month_used, app_ids, clear_app_purges_for_app, count_apps_for_user,
     create_app, create_app_initial, create_app_with_pending, current_month_window, delete_app,
     delete_create_pending, domain_claim, finish_app_import, get_app, get_app_by_domain,
-    get_app_by_slug, get_app_limit, get_create_pending, get_project_edge, get_project_state,
-    insert_look_token, last_edge_minute, last_edge_minutes, list_active_look_tokens, list_all_apps,
-    list_app_domains, list_app_limits, list_apps, list_domains_for, list_project_edges,
-    list_project_states, mark_look_tokens_used, patch_app_desired, patch_app_desired_guarded,
-    pending_purges, purge_app_ids, rebind_local_subdomains, record_edge_minutes, remove_domain,
-    rename_app, rename_app_name, rename_app_slug, set_app_asleep, set_app_awake,
-    set_app_import_source, set_app_limit, set_deployed_config, set_last_sync_sha, set_project_edge,
+    get_app_by_slug, get_app_limit, get_browser_telemetry, get_create_pending, get_project_edge,
+    get_project_state, insert_look_token, last_edge_minute, last_edge_minutes,
+    list_active_look_tokens, list_all_apps, list_app_domains, list_app_limits, list_apps,
+    list_domains_for, list_project_edges, list_project_states, mark_look_tokens_used,
+    patch_app_desired, patch_app_desired_guarded, pending_purges, purge_app_ids,
+    rebind_local_subdomains, record_edge_minutes, remove_domain, rename_app, rename_app_name,
+    rename_app_slug, set_app_asleep, set_app_awake, set_app_import_source, set_app_limit,
+    set_browser_telemetry, set_deployed_config, set_last_sync_sha, set_project_edge,
     set_project_retention, set_project_state, set_project_state_guarded, verified_domain_owner,
     verify_domain, write_app_status, NewApp, NewCreatePending, NewLimits, VerifyOutcome,
     PROJECT_STATES,
@@ -102,9 +103,10 @@ pub use environments::{
     set_environment_public, write_environment_status, EnvironmentRoute, NewEnvironment,
 };
 pub use errors::{
-    count_error_issues, get_error_issue, insert_error_event, list_error_events, list_error_hours,
-    list_error_issues, prune_error_events, prune_errors, refresh_error_issue_count, set_error_hour,
-    set_error_status, upsert_error_issue, ErrorRequest, NewErrorEvent,
+    add_error_hour, count_browser_issues, count_error_issues, error_issue_exists, get_error_issue,
+    insert_error_event, list_error_events, list_error_hours, list_error_issues, prune_error_events,
+    prune_errors, refresh_error_issue_count, set_error_hour, set_error_status, upsert_error_issue,
+    ErrorRequest, NewErrorEvent,
 };
 pub use events::{
     get_app_user_props, inc_app_insight, insert_app_event, list_app_channels, list_app_events,
@@ -117,12 +119,12 @@ pub use instance_setting::{
     UPDATE_CHECK_ENABLED, UPDATE_CHECK_LAST_AT, UPDATE_CHECK_RESULT,
 };
 pub use metrics::{
-    app_hour_lat, backfill_trace_request, clear_telemetry_replay_if, delete_app_telemetry,
-    delete_environment_telemetry, delete_metric_watermarks_for, delete_metric_watermarks_for_slug,
-    get_app_hour, get_metric_watermarks, get_telemetry_replay, last_request_us, list_app_logs,
-    list_app_metrics, list_hour_breakdown, prune_app_hours, prune_app_logs, record_hour_dims,
-    replace_app_hour, replace_app_hour_lat, replace_app_logs, set_metric_watermarks,
-    set_telemetry_replay, AccessTrace, AppHourValues, DimKind,
+    app_hour_lat, backfill_trace_request, beacon_budget_hit, clear_telemetry_replay_if,
+    delete_app_telemetry, delete_environment_telemetry, delete_metric_watermarks_for,
+    delete_metric_watermarks_for_slug, get_app_hour, get_metric_watermarks, get_telemetry_replay,
+    last_request_us, list_app_logs, list_app_metrics, list_hour_breakdown, prune_app_hours,
+    prune_app_logs, record_hour_dims, replace_app_hour, replace_app_hour_lat, replace_app_logs,
+    set_metric_watermarks, set_telemetry_replay, AccessTrace, AppHourValues, DimKind,
 };
 #[cfg(test)]
 pub(crate) use metrics::{count_app_telemetry_rows, count_slug_mark_rows, seed_app_telemetry_rows};

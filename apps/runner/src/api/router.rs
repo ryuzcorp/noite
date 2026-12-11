@@ -43,6 +43,7 @@ pub fn router_with_github(
         .route("/v1/edge/wake", get(host::edge::wake))
         .route("/v1/edge/env-gate", get(host::env_gate::env_gate))
         .route("/v1/edge/env-auth", get(host::env_gate::env_auth))
+        .route("/v1/edge/beacon", post(api::edge_beacon::beacon))
         .route("/v1/admin/stats", get(api::stats))
         .route(
             "/v1/admin/telemetry",

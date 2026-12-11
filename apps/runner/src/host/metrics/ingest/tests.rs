@@ -608,14 +608,14 @@ async fn environment_rows_stay_separate_from_production() {
             "env-sha".to_string()
         )]
     );
-    let prod_issues = db::count_error_issues(&pool, "app1", "")
+    let prod_issues = db::count_error_issues(&pool, "app1", "", None)
         .await
         .expect("prod counts");
     assert!(
         prod_issues.is_empty(),
         "production must stay clean: {prod_issues:?}"
     );
-    let env_issues = db::count_error_issues(&pool, "app1", "env-1")
+    let env_issues = db::count_error_issues(&pool, "app1", "env-1", None)
         .await
         .expect("env counts");
     assert_eq!(env_issues, vec![(crate::models::IssueStatus::Open, 1)]);

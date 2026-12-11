@@ -2594,6 +2594,13 @@
               "null"
             ]
           },
+          "browserTelemetry": {
+            "description": "Browser-telemetry switch: present sets it, absent leaves it. No\nnull-reset — the default (absent row) is ON, so `false` is the\nopt-out and `true` re-enables.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "clientRpm": {
             "format": "int64",
             "type": [
@@ -2916,6 +2923,10 @@
       "ProjectSettings": {
         "description": "Project settings as v2 serves them: safe identity fields plus the\ndomains and limits the settings panel edits. Buckets, prefixes, ports,\nkeys, configs, and import sources are never projected.",
         "properties": {
+          "browserTelemetry": {
+            "description": "Browser-telemetry beacon intake switch: ON unless the project\nexplicitly opted out (its own durable table, absent = ON).",
+            "type": "boolean"
+          },
           "domains": {
             "items": {
               "$ref": "#/components/schemas/SettingsDomain"
@@ -2932,7 +2943,8 @@
         "required": [
           "project",
           "domains",
-          "limits"
+          "limits",
+          "browserTelemetry"
         ],
         "type": "object"
       },
@@ -9345,6 +9357,14 @@
           {
             "in": "query",
             "name": "environmentId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
             "required": false,
             "schema": {
               "type": "string"

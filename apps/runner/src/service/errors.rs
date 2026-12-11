@@ -108,11 +108,13 @@ pub async fn list(
     app_id: &str,
     environment_id: &str,
     status: IssueStatus,
+    source: Option<&str>,
 ) -> sqlx::Result<ErrorIssueList> {
+    let source = source.filter(|s| !s.trim().is_empty());
     let keys = error_hour_keys();
     let (issues, counts, hours) = tokio::try_join!(
-        db::list_error_issues(pool, app_id, environment_id, status, 200),
-        db::count_error_issues(pool, app_id, environment_id),
+        db::list_error_issues(pool, app_id, environment_id, status, source, 200),
+        db::count_error_issues(pool, app_id, environment_id, source),
         db::list_error_hours(pool, app_id, environment_id, &keys[0]),
     )?;
     let mut series = error_series(&keys, &hours);
@@ -154,12 +156,19 @@ pub async fn list_for(
     id: &str,
     status: &str,
     environment: Option<&str>,
+    source: Option<&str>,
 ) -> Result<ErrorIssueList, ApiError> {
     let status = parse_status(status)?;
     let scope = super::observe::telemetry_scope(&state.pool, id, environment).await?;
-    list(&state.pool, &scope.app_id, &scope.environment_id, status)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))
+    list(
+        &state.pool,
+        &scope.app_id,
+        &scope.environment_id,
+        status,
+        source,
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 /// `errors.get`: the issue plus its recent events (frames/logs parsed from

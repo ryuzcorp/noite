@@ -32,7 +32,7 @@ pub async fn list_errors(
     Query(q): Query<ErrorsStreamQuery>,
 ) -> impl IntoResponse {
     let status = q.status.unwrap_or_else(|| "open".into());
-    service::errors::list_for(&state, &id, &status, q.environment_id.as_deref())
+    service::errors::list_for(&state, &id, &status, q.environment_id.as_deref(), None)
         .await
         .map(Json)
 }
@@ -143,7 +143,7 @@ pub async fn list_errors_stream(
         let app_id = scope.app_id.clone();
         let environment_id = scope.environment_id.clone();
         async move {
-            service::errors::list(&pool, &app_id, &environment_id, status)
+            service::errors::list(&pool, &app_id, &environment_id, status, None)
                 .await
                 .ok()
                 .and_then(|list| serde_json::to_string(&list).ok())

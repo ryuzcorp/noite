@@ -123,6 +123,31 @@ pub async fn set_error_hour(
     .await?;
     Ok(())
 }
+/// Add to one hour-bucket of an issue's occurrences. The live ingests
+/// (beacons) have no boundary to recompute from, so unlike
+/// [`set_error_hour`] their buckets accumulate.
+pub async fn add_error_hour(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    fingerprint: &str,
+    bucket_hour: &str,
+    n: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO metrics.app_error_hour (app_id, environment_id, fingerprint, bucket_hour, n)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (app_id, environment_id, fingerprint, bucket_hour) DO UPDATE SET n = n + excluded.n"#,
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(fingerprint)
+    .bind(bucket_hour)
+    .bind(n)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 
 pub struct NewErrorEvent<'a> {
     pub app_id: &'a str,
@@ -271,40 +296,91 @@ pub async fn prune_error_events(
     Ok(res.rows_affected())
 }
 
-/// Issues in one status, most recently seen first.
+/// Issues in one status, most recently seen first. `source` narrows to one
+/// ingest source (`browser`, `sdk`, `uncaught`, `logged`); `None` is every
+/// source (the pre-filter behaviour).
+#[allow(clippy::too_many_arguments)]
 pub async fn list_error_issues(
     pool: &SqlitePool,
     app_id: &str,
     environment_id: &str,
     status: IssueStatus,
+    source: Option<&str>,
     limit: i64,
 ) -> sqlx::Result<Vec<ErrorIssue>> {
     sqlx::query_as::<_, ErrorIssue>(sqlx::AssertSqlSafe(format!(
         "SELECT {ISSUE_COLS} FROM metrics.app_error_issue \
-         WHERE app_id = ? AND environment_id = ? AND status = ? ORDER BY last_seen_us DESC LIMIT ?"
+         WHERE app_id = ? AND environment_id = ? AND status = ? \
+           AND (? IS NULL OR source = ?) ORDER BY last_seen_us DESC LIMIT ?"
     )))
     .bind(app_id)
     .bind(environment_id)
     .bind(status)
+    .bind(source)
+    .bind(source)
     .bind(limit)
     .fetch_all(pool)
     .await
 }
 
-/// Issue counts per status. Decoding the status as [`IssueStatus`] means a
-/// value no writer can produce is a loud error instead of a count that the
-/// caller silently drops.
+/// Issue counts per status, optionally narrowed to one ingest `source`
+/// (same filter as [`list_error_issues`], so counts match the list).
+/// Decoding the status as [`IssueStatus`] means a value no writer can
+/// produce is a loud error instead of a count that the caller silently drops.
 pub async fn count_error_issues(
     pool: &SqlitePool,
     app_id: &str,
     environment_id: &str,
+    source: Option<&str>,
 ) -> sqlx::Result<Vec<(IssueStatus, i64)>> {
     sqlx::query_as(
-        "SELECT status, count(*) FROM metrics.app_error_issue WHERE app_id = ? AND environment_id = ? GROUP BY status",
+        "SELECT status, count(*) FROM metrics.app_error_issue \
+         WHERE app_id = ? AND environment_id = ? AND (? IS NULL OR source = ?) GROUP BY status",
     )
     .bind(app_id)
     .bind(environment_id)
+    .bind(source)
+    .bind(source)
     .fetch_all(pool)
+    .await
+}
+
+/// Whether one fingerprint already has an issue in this scope (any
+/// source). The browser ingest's cap admits known fingerprints always.
+pub async fn error_issue_exists(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    fingerprint: &str,
+) -> sqlx::Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM metrics.app_error_issue \
+         WHERE app_id = ? AND environment_id = ? AND fingerprint = ?",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(fingerprint)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Distinct browser-source issues in this scope, excluding the overflow
+/// fold-in itself. The visitor-writable beacon caps new browser issues at
+/// this count; known fingerprints always update in place.
+pub async fn count_browser_issues(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM metrics.app_error_issue \
+         WHERE app_id = ? AND environment_id = ? AND source = 'browser' \
+           AND fingerprint <> 'overflow-browser'",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .fetch_one(pool)
     .await
 }
 
@@ -633,11 +709,13 @@ mod tests {
         assert_eq!(env.status, IssueStatus::Open);
         assert_eq!(prod.count, 1);
         assert_eq!(env.count, 1);
-        let counts = count_error_issues(&pool, "a", "env-1")
+        let counts = count_error_issues(&pool, "a", "env-1", None)
             .await
             .expect("counts");
         assert_eq!(counts, vec![(IssueStatus::Open, 1)]);
-        let counts = count_error_issues(&pool, "a", "").await.expect("counts");
+        let counts = count_error_issues(&pool, "a", "", None)
+            .await
+            .expect("counts");
         assert_eq!(counts, vec![(IssueStatus::Resolved, 1)]);
     }
 }
