@@ -387,10 +387,13 @@ fn errors_block() -> Vec<String> {
 /// The edge access log: JSON lines with one-time secrets redacted from the
 /// logged URI (Caddy `query` filter, matching the pinned caddy v2.11.9
 /// `QueryFilter` syntax): the `invite` token on registration links
-/// (`/login?invite=…`) and the `code` on preview hand-backs
-/// (`/__noite/preview-auth?code=…`). Both are single-use, but neither must
-/// ever sit in a log file. Path and everything else log as before, so the
-/// access ingest keeps working on the same shape.
+/// (`/login?invite=…`), the `code` on preview hand-backs
+/// (`/__noite/preview-auth?code=…`) and the one-time `noite_look` token
+/// on look links (`?noite_look=…`; the header carrier logs nothing, but
+/// the query carrier must never sit in a log file either). All are
+/// single-use, but none must ever sit in a log file. Path and everything
+/// else log as before, so the access ingest keeps working on the same
+/// shape.
 fn access_log_block(cfg: &Config) -> Vec<String> {
     vec![
         "\tlog {".into(),
@@ -401,6 +404,7 @@ fn access_log_block(cfg: &Config) -> Vec<String> {
         "\t\t\t\trequest>uri query {".into(),
         "\t\t\t\t\tdelete invite".into(),
         "\t\t\t\t\tdelete code".into(),
+        "\t\t\t\t\tdelete noite_look".into(),
         "\t\t\t\t}".into(),
         "\t\t\t}".into(),
         "\t\t}".into(),
@@ -714,6 +718,9 @@ mod tests {
         // (`/__noite/preview-auth?code=…`): it must never sit in the log
         // either, while the path still logs for ingest.
         assert!(out.contains("delete code"), "{out}");
+        // The one-time look token travels as `?noite_look=…` on look links:
+        // it must never sit in the log either.
+        assert!(out.contains("delete noite_look"), "{out}");
         // The filter wraps JSON: the ingest keeps parsing the same lines.
     }
 

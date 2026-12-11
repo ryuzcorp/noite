@@ -1,13 +1,17 @@
-// One-time access tokens for non-active projects (stack spec §4.5).
+// One-time access tokens for project looks (stack spec §4.5).
 //
-// A held project can still be shown to one visitor: the runner mints a
-// token (at most 60 s, single use, project-scoped) and the edge admits the
-// single request presenting it past the state page — preferably as the
-// `X-Noite-Look` header, or as `?noite_look=<raw>` in the query. The table
-// carries only SHA-256 hashes; the raw token lives in the mint response
-// alone. Consumption is an in-memory first-presentation-wins mark,
-// reported to the runner through `/edge/counts` so the next push drops the
-// hash from the table (durable single use). The mark lives in edge memory:
+// A project can still be shown to one visitor: the runner mints a
+// token (at most 60 s, single use, project-scoped) and the edge admits
+// the single request presenting it — past the state page on a held
+// project, and on active or sleeping projects where the admission
+// signs the hook payload's look flag and arms the console recorder —
+// preferably as the `X-Noite-Look` header, or as
+// `?noite_look=<raw>` in the query. Suspended and expired projects
+// never admit. The table carries only SHA-256 hashes; the raw token
+// lives in the mint response alone. Consumption is an in-memory
+// first-presentation-wins mark, reported to the runner through
+// `/edge/counts` so the next push drops the hash from the table
+// (durable single use). The mark lives in edge memory:
 // an edge restart inside the ≤ 60 s TTL window forgets consumed marks, so
 // one replay past the restart is possible, still bounded by the expiry.
 package edge
@@ -87,6 +91,20 @@ func (s *sharedState) admitLookToken(route Route, r *http.Request, now int64) bo
 	}
 	s.consumed[hit] = expires
 	return true
+}
+
+// lookAdmissibleState reports whether a route state may consume a
+// look token at all: active (absent or explicit), sleeping (wakes on
+// request) and held admit one look request; suspended and expired
+// never do, and presenting a token there does not consume it. Shape
+// and path eligibility live in ServeHTTP: only appShape routes, never
+// the hook-owned challenge path or the reserved prefix, consume.
+func lookAdmissibleState(state string) bool {
+	switch state {
+	case "", "active", "sleeping", StateHeld:
+		return true
+	}
+	return false
 }
 
 // consumedSnapshot lists the token hashes consumed since the last prune,

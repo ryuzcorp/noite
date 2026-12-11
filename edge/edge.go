@@ -578,6 +578,12 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// (or the non-serving identity that backfills one) can report.
 	reportRequest := reportPath != "" && mode.Reports() && route.ProjectID != "" &&
 		authz.isReport(r.URL.EscapedPath())
+	// The look credential is stripped before any hook call on an app
+	// route (report included): consumption happens only on the ordinary
+	// app path below, never on the report or challenge dispatches.
+	if mode.appShape() && reportRequest {
+		stripLookCredential(r)
+	}
 	if reportRequest && route.State == StateExpired {
 		writeStatePage(w, route.State)
 		return nil
@@ -589,22 +595,37 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		serveReport(w, r, route, authz)
 		return nil
 	}
-	// A non-active project never reaches the fleet: the edge answers its
-	// state page. "sleeping" is not a page — it wakes on request below.
-	// A one-time look token admits its single request past the page; a
-	// replay, or any other request, still gets the page.
+	// Look admission, widened past the state page: a valid one-time
+	// token (consumed by admitLookToken, first presentation wins) also
+	// admits an active or sleeping app request, where it signs the
+	// hook payload's look flag and arms the recorder below. Only
+	// appShape routes in an admissible state consume — active,
+	// sleeping or held — and never on the hook-owned challenge path
+	// or under the reserved prefix (those dispatches spend no token).
+	// Suspended and expired never admit and never consume. A non-active
+	// project that is not admitted still answers its state page here,
+	// before limits, hook or wake; "sleeping" is not a page — it wakes
+	// on request below.
+	challengePath := authz != nil && mode.appShape() && authz.isChallenge(r.URL.EscapedPath())
 	lookAdmitted := false
-	if nonActive(route.State) {
-		if !shared.admitLookToken(route, r, time.Now().Unix()) {
-			writeStatePage(w, route.State)
-			return nil
-		}
-		lookAdmitted = true
+	if mode.appShape() && !challengePath && !reserved(prefix, r.URL.Path) && lookAdmissibleState(route.State) {
+		lookAdmitted = shared.admitLookToken(route, r, time.Now().Unix())
+	}
+	// The credential never reaches the hook or the fleet on an app
+	// route, admitted or not: this strip covers the challenge dispatch
+	// below (which re-strips after its budget check) and the ordinary
+	// hook authorize call further down.
+	if mode.appShape() {
+		stripLookCredential(r)
+	}
+	if nonActive(route.State) && !lookAdmitted {
+		writeStatePage(w, route.State)
+		return nil
 	}
 	// The hook-owned challenge is one canonical path under the reserved
 	// prefix: exact match only, GET/HEAD/POST only, budgeted before any
 	// dispatch. It never reaches the fleet and never wakes anything.
-	if authz != nil && mode.appShape() && authz.isChallenge(r.URL.EscapedPath()) {
+	if challengePath {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodPost:
 		default:
@@ -678,9 +699,12 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return nil
 	}
 	// The external hook authorizes every app request (tenant, custom,
-	// preview) before any wake or fleet forwarding. A look token is an
-	// operator-granted bypass. A hook answer other than allow is served
-	// with bounded, allowlisted headers; failures fail closed.
+	// preview) before any wake or fleet forwarding. The signed payload
+	// carries look:true only for this request's consumed token (never
+	// on the challenge dispatch above); the hook still decides — the
+	// look flag bypasses its PIN gate only, nothing else. A hook answer
+	// other than allow is served with bounded, allowlisted headers;
+	// failures fail closed.
 	hookActive := authz != nil && mode.appShape()
 	if hookActive {
 		if route.ProjectID == "" {
@@ -690,7 +714,9 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		// A look token bypasses the state page only; the external authority
 		// still decides every app request (a project:read tenant could mint
 		// tokens, so bypassing the hook here would be a tenant authz bypass).
-		out, err := authz.authorize(r.Context(), r, route, nil)
+		// The consumed-token flag rides along signed, for the hook's PIN
+		// gate only.
+		out, err := authz.authorizeLook(r.Context(), r, route, nil, lookAdmitted)
 		if err != nil {
 			failAuthzClosed(w)
 			return nil
@@ -724,6 +750,18 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			}
 		}
 	}
+	// An admitted look GET asks the fleet for an identity body so the
+	// recorder can be injected below, and never lets a conditional
+	// request short-circuit to a cached page without it: the client's
+	// encoding preference is replaced by identity and its validators
+	// are dropped (Outer's look request shaping). Upgrades skip the
+	// recorder entirely and keep their headers untouched.
+	recorder := lookAdmitted && r.Method == http.MethodGet && !isUpgradeRequest(r)
+	if recorder {
+		r.Header.Set("Accept-Encoding", "identity")
+		r.Header.Del("If-None-Match")
+		r.Header.Del("If-Modified-Since")
+	}
 	// Noindex is enforced after the upstream headers land, in the
 	// response writer, so the app can never override it — on isolated
 	// and non-isolated (custom-domain) routes alike. Hook-authorized app
@@ -741,20 +779,36 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		caddyhttp.SetVar(r.Context(), VarHold, "1")
 	}
 	var out http.ResponseWriter = w
+	var lw *lookWriter
+	if recorder {
+		lw = &lookWriter{ResponseWriter: out}
+		out = lw
+	}
 	if hookActive {
-		out = &authzWriter{ResponseWriter: w, reserved: authz.reservedSet()}
+		out = &authzWriter{ResponseWriter: out, reserved: authz.reservedSet()}
 	}
 	if route.Isolate {
 		cw := &cookieWriter{ResponseWriter: out, prefix: cookiePrefix, noindex: route.NoIndex, reserved: authz.reservedSet()}
 		err := next.ServeHTTP(cw, r)
 		cw.finish()
+		if lw != nil {
+			lw.finish()
+		}
 		return err
 	}
 	if route.NoIndex {
 		nw := &noindexWriter{ResponseWriter: out}
-		return next.ServeHTTP(nw, r)
+		err := next.ServeHTTP(nw, r)
+		if lw != nil {
+			lw.finish()
+		}
+		return err
 	}
-	return next.ServeHTTP(out, r)
+	err := next.ServeHTTP(out, r)
+	if lw != nil {
+		lw.finish()
+	}
+	return err
 }
 
 // writeStatePage answers one project state page. It carries no app content,

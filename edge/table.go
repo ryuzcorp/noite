@@ -182,12 +182,14 @@ type Route struct {
 	// Isolate enables cookie isolation on this shared-domain route. The
 	// runner never sets it on custom-domain routes.
 	Isolate bool `json:"isolate,omitempty"`
-	// LookTokens are one-time access tokens (stack spec §4.5) that admit a
-	// single request past a non-active state page: the bearer presents the
-	// raw token as the `X-Noite-Look` header (preferred) or as
-	// `?noite_look=`, the edge hashes it and admits the one request whose
-	// hash matches an unexpired, unconsumed entry. The table carries
-	// hashes, never raw tokens.
+	// LookTokens are one-time access tokens (stack spec §4.5) the edge
+	// consumes on appShape routes in active, sleeping or held state
+	// (never suspended/expired): the bearer presents the raw token as
+	// the `X-Noite-Look` header (preferred) or as `?noite_look=`, the
+	// edge hashes it and admits the one request whose hash matches an
+	// unexpired, unconsumed entry — past the held page, or on an
+	// active/sleeping app where admission signs the hook payload and
+	// arms the recorder. The table carries hashes, never raw tokens.
 	LookTokens []LookToken `json:"look_tokens,omitempty"`
 }
 
