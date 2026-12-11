@@ -27,14 +27,16 @@ import (
 )
 
 // The telemetry script, byte-for-byte Outer's crates/outer/src/http/
-// c_js.js (embedded there via include_str!). Pinned by
-// TestTelemetryScriptPinned: if Outer's script changes, this copy and
-// its hash must change with it in the same slice.
+// c_js.js (embedded there via include_str!), vendored here as c_js.txt
+// so repo JS linting does not grade Outer's minified bytes; the served
+// Content-Type stays JavaScript. Pinned by TestTelemetryScriptPinned:
+// if Outer's script changes, this copy and its hash must change with
+// it in the same slice.
 //
-//go:embed c_js.js
+//go:embed c_js.txt
 var cJSScript []byte
 
-// cJSHash is sha256(c_js.js) hex, first 12 chars — the cache-busting
+// cJSHash is sha256(c_js.txt) hex, first 12 chars — the cache-busting
 // `v` value in the injected tag, exactly Outer's C_JS_HASH.
 var cJSHash = func() string {
 	sum := sha256.Sum256(cJSScript)

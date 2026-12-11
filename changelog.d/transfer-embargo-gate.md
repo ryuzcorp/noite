@@ -2,7 +2,7 @@
 
 - Transfer destinations gain a durable `project_write_embargo` row (schema 305): `quarantine`, `staging`, `staged`, `preparing`, `released`, `aborting` and `aborted` phases with an exact operation/generation binding. Every wired writer gate refuses any phase except `released`; migration `304 -> 305` is additive and probed.
 
-### Operator notes
+### Operator action required
 
 - `/transfer/import` and `/transfer/import/abandon` now require the destination write embargo created by `writeEmbargo`; admin edge-state changes and desired-state patches are refused while an embargo blocks. A pre-launch failure requires an exact generation/operation/claim reset to `quarantine` and never falls back to a clear; an abort over fully acknowledged effects clears and reaches `aborted`; any effect launched without a definitive reply keeps its durable row armed and answers `transfer_claim_unsettled`, blocking reclaim, abort and delete. Abandon also refuses while a detached D1 scratch obligation (cleanup claim, exact cleanup lease or exact scoped credential) is owned; only the same-key import cleanup closes it.
 - D1 scratch ownership is exact across configuration: request cleanup, the stale sweep and the revoking retry validate the persisted row's app, scope-derived operation prefix, normalized scratch endpoint, bucket and provider/store identity before any reap, mark or revoke. A changed prefix, endpoint, bucket or provider keeps the exact row and its bytes and leaves the same-key claim pending (`transfer_d1_cleanup_pending`) until the prior `NOITE_TRANSFER_SCRATCH_*` values are restored; a prior `revoking` row is retried, never silently closed over a changed config, and a mint refuses to replace a drifted row.
