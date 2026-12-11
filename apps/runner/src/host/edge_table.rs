@@ -232,6 +232,12 @@ fn app_zone(slug: &str, scope: &str) -> String {
     format!("app:{slug}:{scope}")
 }
 
+// The project switch controls collection inside a hosted product, not
+// whether an ordinary installation cedes its application paths to us.
+fn telemetry_ingress(cfg: &Config) -> bool {
+    cfg.tenancy.is_hosted() && cfg.external_ingress && cfg.edge_auth.is_some()
+}
+
 fn fleet_route(
     ctx: &AppRoutes,
     kind: EdgeKind,
@@ -272,7 +278,8 @@ fn fleet_route(
     // Telemetry rides serving pages only: tenant/custom/env. A parked
     // env answers the runner fallback page, so it never sets the flag
     // (and never an environment id) — the Go edge refuses both there.
-    let browser_telemetry = matches!(kind, EdgeKind::Tenant | EdgeKind::Custom | EdgeKind::Env)
+    let browser_telemetry = telemetry_ingress(ctx.cfg)
+        && matches!(kind, EdgeKind::Tenant | EdgeKind::Custom | EdgeKind::Env)
         && ctx.telemetry.get(&ctx.app.id).copied().unwrap_or(true);
     let environment_id = if kind == EdgeKind::Env {
         environment_id.to_string()
@@ -818,7 +825,11 @@ pub fn build_table_with(
         wildcards,
         state_prefix: cfg.state_path_prefix.clone(),
         cookie_prefix: cfg.cookie_prefix.clone(),
-        api_upstream: cfg.caddy_api_upstream.clone(),
+        api_upstream: if telemetry_ingress(cfg) {
+            cfg.caddy_api_upstream.clone()
+        } else {
+            String::new()
+        },
         authz: cfg.edge_auth.as_ref().map(|a| EdgeAuthWire {
             socket: a.socket.clone(),
             secret: a.secret.clone(),
@@ -1303,11 +1314,15 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             );
         }
     }
-    let telemetry: std::collections::HashMap<String, bool> = db::list_browser_telemetry(pool)
-        .await?
-        .into_iter()
-        .map(|row| (row.app_id, row.enabled != 0))
-        .collect();
+    let telemetry = if telemetry_ingress(cfg) {
+        db::list_browser_telemetry(pool)
+            .await?
+            .into_iter()
+            .map(|row| (row.app_id, row.enabled != 0))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let mut fresh = build_table_with(
         cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens, &telemetry,
     );
@@ -2228,14 +2243,13 @@ mod tests {
         assert_eq!(raw["exact"]["myapp.localhost"]["kind"], "tenant");
         assert_eq!(raw["exact"]["myapp.localhost"]["project_id"], "app-myapp");
         assert_eq!(raw["generation"], 0);
-        // Browser telemetry defaults ON (no switch row): the tenant route
-        // carries the flag explicitly, platform routes never do, and the
-        // table names the runner API upstream for the beacon hand-back.
-        assert_eq!(raw["exact"]["myapp.localhost"]["browser_telemetry"], true);
+        assert!(raw["exact"]["myapp.localhost"]
+            .get("browser_telemetry")
+            .is_none());
         assert!(raw["exact"]["api.localhost"]
             .get("browser_telemetry")
             .is_none());
-        assert_eq!(raw["api_upstream"], cfg.caddy_api_upstream);
+        assert!(raw.get("api_upstream").is_none());
         // Wildcards serialize nested ({suffix, route}), never flattened:
         // the Go module decodes that exact shape (a flat route would fail
         // validation with an empty kind).
@@ -2247,13 +2261,49 @@ mod tests {
         assert!(suffixes.contains(&".localhost"));
     }
 
+    fn telemetry_config() -> Config {
+        let mut cfg = config_for_tests();
+        cfg.tenancy = crate::config::Tenancy::Hosted;
+        cfg.external_ingress = true;
+        cfg.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            report_path: String::new(),
+            owner_uid: None,
+        });
+        cfg
+    }
+
+    #[test]
+    fn browser_telemetry_requires_hosted_external_authority() {
+        let cfg = telemetry_config();
+        let active = table(&cfg);
+        assert!(active.exact["myapp.localhost"].browser_telemetry);
+        assert_eq!(active.api_upstream, cfg.caddy_api_upstream);
+
+        let mut native = telemetry_config();
+        native.tenancy = crate::config::Tenancy::Multi;
+        let mut internal = telemetry_config();
+        internal.external_ingress = false;
+        let mut unhooked = telemetry_config();
+        unhooked.edge_auth = None;
+        for cfg in [native, internal, unhooked] {
+            let inactive = table(&cfg);
+            assert!(!inactive.exact["myapp.localhost"].browser_telemetry);
+            assert!(inactive.api_upstream.is_empty());
+        }
+    }
+
     #[test]
     fn browser_telemetry_opt_out_and_environment_id_wire() {
         // An explicit opt-out row omits the flag (the Go edge reads the
         // absent field as off), while a live env route still carries its
         // environment id for beacon attribution beside the tenant route.
         // A parked env (no fleet port) carries neither.
-        let cfg = config_for_tests();
+        let cfg = telemetry_config();
         let app = test_app("myapp");
         let mut env = test_env(&app, "feat");
         let telemetry = std::collections::HashMap::from([(app.id.clone(), false)]);

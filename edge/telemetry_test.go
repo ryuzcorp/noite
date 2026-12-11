@@ -106,6 +106,7 @@ func telemetryTable(route Route) *Table {
 		Exact:        map[string]Route{"myapp.example": route},
 		StatePrefix:  "/.noite",
 		CookiePrefix: "__Host-n.",
+		ApiUpstream:  "127.0.0.1:8080",
 	}
 }
 
@@ -157,6 +158,27 @@ func htmlHeaders() map[string]string {
 		"Last-Modified":  "Mon, 07 Dec 2026 00:00:00 GMT",
 		"Cache-Control":  "public, max-age=60",
 		"Content-Length": strconv.Itoa(len(telemetryPage)),
+	}
+}
+
+func TestTelemetryStandalonePreservesAppRoutes(t *testing.T) {
+	tab := telemetryTable(tenantRoute())
+	tab.ApiUpstream = ""
+	h := testHandler(t, tab)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/"},
+		{http.MethodGet, cJSPath},
+		{http.MethodPost, beaconPath},
+	} {
+		next, called := htmlNext(http.StatusOK, htmlHeaders(), telemetryPage, nil)
+		rec := httptest.NewRecorder()
+		req := telemetryReq(tc.method, "myapp.example", tc.path, "", map[string]string{"Accept": "text/html"})
+		if err := h.ServeHTTP(rec, req, next); err != nil {
+			t.Fatal(err)
+		}
+		if !called.Load() || rec.Code != http.StatusOK || rec.Body.String() != telemetryPage {
+			t.Errorf("%s %s: expected unchanged tenant content, got %d %q", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
 	}
 }
 

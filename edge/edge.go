@@ -678,11 +678,15 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// prefix, limits, hook dispatch for ordinary pages, wake and the
 	// fleet. The script is suppressed on a look-admitted render (the
 	// recorder owns that page); the beacon carries its own dispatch.
-	if mode.appShape() && r.URL.EscapedPath() == cJSPath && !lookAdmitted {
+	// A hosted hand-back upstream reserves both paths even after an
+	// opt-out. An inconsistent enabled route without one must still
+	// fail closed in serveBeacon rather than leaking a beacon to a fleet.
+	telemetryPaths := mode.appShape() && (snap.tab.ApiUpstream != "" || route.BrowserTelemetry)
+	if telemetryPaths && r.URL.EscapedPath() == cJSPath && !lookAdmitted {
 		serveCJS(w, r)
 		return nil
 	}
-	if mode.appShape() && r.Method == http.MethodPost && r.URL.EscapedPath() == beaconPath {
+	if telemetryPaths && r.Method == http.MethodPost && r.URL.EscapedPath() == beaconPath {
 		serveBeacon(w, r, route, authz, lookAdmitted, snap.tab.ApiUpstream)
 		return nil
 	}

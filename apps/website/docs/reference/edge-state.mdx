@@ -91,6 +91,22 @@ untouched — the shim is never injected into gzip/br bytes — with only
 their `Set-Cookie` headers rewritten. Custom domains are byte-identical:
 isolation never applies to them.
 
+## Hosted browser telemetry
+
+Only `NOITE_TENANCY=hosted` with `NOITE_INGRESS=external` and the signed
+authorization hook below reserves `GET /_outer/c.js` and `POST /_outer/b`.
+Other installations serve those paths from the application and inject no
+browser telemetry script.
+
+The hosted profile adds the script to eligible HTML navigations by default.
+It reports browser errors and single-page navigations to the same host.
+The edge checks the signed decision before forwarding events to the runner.
+To stop collection, use an `instance:limits` grant to PATCH
+`/v2/projects/{id}/settings` with `{"browserTelemetry":false}`.
+The runner drops new events immediately. After the edge refreshes, new
+pages omit the script. Previously tagged pages can still load the script,
+but their events are discarded.
+
 ## External authorization hook
 
 A hosted install can ask a co-located product service whether one request
