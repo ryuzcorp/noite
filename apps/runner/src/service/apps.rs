@@ -144,7 +144,7 @@ pub async fn create(
     user_id: Option<&str>,
     source: Option<&AppSource>,
 ) -> Result<App, ApiError> {
-    create_with_identity(state, name, slug, user_id, source, None, None, None).await
+    create_with_identity(state, name, slug, user_id, source, None, None, None, None).await
 }
 
 /// [`create`] with the service-plane create identity stored atomically with
@@ -159,6 +159,7 @@ pub async fn create_with_identity(
     identity: Option<CreateIdentity>,
     initial_state: Option<&str>,
     embargo: Option<CreateEmbargo>,
+    initial_limits: Option<&crate::db::NewLimits>,
 ) -> Result<App, ApiError> {
     let name = name.trim().to_string();
     let slug = slug.trim().to_lowercase();
@@ -182,6 +183,7 @@ pub async fn create_with_identity(
     let user_id = user_id.map(str::to_string);
     let source = source.cloned();
     let initial_state = initial_state.map(str::to_string);
+    let initial_limits = initial_limits.cloned();
     super::detached::run(format!("create:{slug}"), async move {
         let out = create_inner(
             &state,
@@ -192,6 +194,7 @@ pub async fn create_with_identity(
             identity.as_ref(),
             initial_state.as_deref(),
             embargo.as_ref(),
+            initial_limits.as_ref(),
         )
         .await;
         if let Err(e) = &out {
@@ -212,6 +215,7 @@ async fn create_inner(
     identity: Option<&CreateIdentity>,
     initial_state: Option<&str>,
     embargo: Option<&CreateEmbargo>,
+    initial_limits: Option<&crate::db::NewLimits>,
 ) -> Result<App, ApiError> {
     // A2/A3: refuse a bad import URL before anything is created — the async
     // task only ever runs a source this validated.
@@ -400,10 +404,10 @@ async fn create_inner(
             subdomain: &subdomain,
             user_id: owner,
         };
-        let stored = match (identity, initial_state, embargo) {
+        let stored = match (identity, initial_state, embargo, initial_limits) {
             // Preserve the legacy/default paths byte for byte.
-            (None, None, None) => db::create_app(&state.pool, &state.config, new).await,
-            (Some(identity), None, None) => {
+            (None, None, None, None) => db::create_app(&state.pool, &state.config, new).await,
+            (Some(identity), None, None, None) => {
                 let pending = db::NewCreatePending {
                     idem_key: &identity.idem_key,
                     principal_id: &identity.principal_id,
@@ -422,13 +426,14 @@ async fn create_inner(
                     operation_key: &embargo.operation_key,
                     generation: &embargo.generation,
                 });
-                db::create_app_with_pending_and_state(
+                db::create_app_initial(
                     &state.pool,
                     &state.config,
                     new,
                     pending.as_ref(),
                     initial_state,
                     new_embargo.as_ref(),
+                    initial_limits,
                 )
                 .await
             }
@@ -3124,12 +3129,14 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         let mut other = Box::pin(create_inner(
             &state,
             "Other",
             "other-slug",
             Some("u2"),
+            None,
             None,
             None,
             None,
