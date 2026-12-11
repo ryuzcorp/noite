@@ -266,23 +266,34 @@ pub async fn set_status(
     status: &str,
     environment: Option<&str>,
 ) -> Result<(), ApiError> {
+    match triage(state, id, &[fingerprint], status, environment).await? {
+        0 => Err(ApiError::not_found("error not found")),
+        _ => Ok(()),
+    }
+}
+
+/// Count distinct matched fingerprints. Unknown issues are not an error
+/// for a bulk request; a single-issue caller translates zero to 404.
+pub(crate) async fn triage(
+    state: &AppState,
+    id: &str,
+    fingerprints: &[&str],
+    status: &str,
+    environment: Option<&str>,
+) -> Result<u64, ApiError> {
     let status = parse_status(status)?;
     let scope = super::observe::telemetry_scope(&state.pool, id, environment).await?;
     let now = crate::host::metrics::now_us();
-    match db::set_error_status(
+    db::set_error_status(
         &state.pool,
         &scope.app_id,
         &scope.environment_id,
-        fingerprint,
+        fingerprints,
         status,
         now,
     )
     .await
-    {
-        Ok(0) => Err(ApiError::not_found("error not found")),
-        Ok(_) => Ok(()),
-        Err(e) => Err(ApiError::internal(e.to_string())),
-    }
+    .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 /// An app's public error-ingest identity: the stable numeric project id in

@@ -5168,6 +5168,41 @@
         ],
         "type": "object"
       },
+      "TriageResult": {
+        "properties": {
+          "updated": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "updated"
+        ],
+        "type": "object"
+      },
+      "TriageSelection": {
+        "additionalProperties": false,
+        "description": "Update one selection within a single telemetry scope.",
+        "properties": {
+          "fingerprints": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprints",
+          "status"
+        ],
+        "type": "object"
+      },
       "TriggerDeploymentBody": {
         "description": "`POST /v2/projects/{id}/deployments` body: which commit to drive on\nthe production target, why, and the key that makes a retry safe.",
         "properties": {
@@ -9381,6 +9416,57 @@
               }
             },
             "description": "One status's error issues with counts"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      },
+      "patch": {
+        "operationId": "triage_selection_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Preview environment id; omit for production",
+            "in": "query",
+            "name": "environmentId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriageSelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriageResult"
+                }
+              }
+            },
+            "description": "Distinct matched issues"
           }
         },
         "security": [

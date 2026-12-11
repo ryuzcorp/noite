@@ -96,7 +96,14 @@ when the edge never counted a request).
 | `PUT` / `DELETE` / `POST` | `/v2/projects/{id}/data/r2/{bucket}/object`, `…/object/raw`, `…/delete` | `project:data:write` |
 | `GET` | `/v2/projects/{id}/logs`, `…/errors…`, `…/metrics…` and streams | `project:read` |
 | `PATCH` | `/v2/projects/{id}/errors/{fingerprint}` (triage) | `project:deploy` |
+| `PATCH` | `/v2/projects/{id}/errors` (bulk triage) | `project:deploy` |
 | `GET` | `/v2/projects/{id}/events`, `/v2/events/stream` | `project:read` |
+
+To triage several issues atomically, PATCH `/v2/projects/{id}/errors` with
+`{"status":"resolved","fingerprints":["abc","def"]}`. Use `open`, `resolved`
+or `ignored` and 1–100 fingerprints of 1–64 bytes each. The response
+`{"updated":2}` counts each matching issue once and skips unknown fingerprints.
+Omit `environmentId` for production or pass it in the query for one preview.
 
 ## Apps
 

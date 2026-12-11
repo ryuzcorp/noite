@@ -438,7 +438,7 @@ pub async fn list_error_hours(
     .await
 }
 
-/// Move an issue to `status` explicitly. `status_at_us` is the point a
+/// Move a selection to `status` in one statement. `status_at_us` is the point a
 /// resolved issue reopens after, and `regressed` is cleared because the flag
 /// only means anything while the issue is `open` — a triage write says the
 /// operator has seen it.
@@ -446,22 +446,26 @@ pub async fn set_error_status(
     pool: &SqlitePool,
     app_id: &str,
     environment_id: &str,
-    fingerprint: &str,
+    fingerprints: &[&str],
     status: IssueStatus,
     at_us: i64,
 ) -> sqlx::Result<u64> {
-    let res = sqlx::query(
-        "UPDATE metrics.app_error_issue SET status = ?, regressed = 0, status_at_us = ? \
-         WHERE app_id = ? AND environment_id = ? AND fingerprint = ?",
-    )
-    .bind(status)
-    .bind(at_us)
-    .bind(app_id)
-    .bind(environment_id)
-    .bind(fingerprint)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected())
+    let mut query = sqlx::QueryBuilder::new("UPDATE metrics.app_error_issue SET status = ");
+    query
+        .push_bind(status)
+        .push(", regressed = 0, status_at_us = ")
+        .push_bind(at_us)
+        .push(" WHERE app_id = ")
+        .push_bind(app_id)
+        .push(" AND environment_id = ")
+        .push_bind(environment_id)
+        .push(" AND fingerprint IN (");
+    let mut ids = query.separated(", ");
+    for &fp in fingerprints {
+        ids.push_bind(fp);
+    }
+    ids.push_unseparated(")");
+    Ok(query.build().execute(pool).await?.rows_affected())
 }
 
 /// Retention: occurrences and hour buckets past the window, and issues not
@@ -567,7 +571,7 @@ mod tests {
         assert_eq!(issue.last_sha.as_deref(), Some("s2"));
         assert_eq!(issue.status, IssueStatus::Open);
 
-        set_error_status(&pool, "a", "", "fp", IssueStatus::Resolved, 300)
+        set_error_status(&pool, "a", "", &["fp"], IssueStatus::Resolved, 300)
             .await
             .expect("resolve");
         // An occurrence from before the resolve (ingest lag) keeps it resolved.
@@ -589,7 +593,7 @@ mod tests {
         assert_eq!((issue.status, issue.regressed), (IssueStatus::Open, true));
 
         // Ignored stays ignored however often it fires.
-        set_error_status(&pool, "a", "", "fp", IssueStatus::Ignored, 500)
+        set_error_status(&pool, "a", "", &["fp"], IssueStatus::Ignored, 500)
             .await
             .expect("ignore");
         up("second", 1, 600, "s3").await;
@@ -694,7 +698,7 @@ mod tests {
                 .await
                 .expect("count");
         }
-        set_error_status(&pool, "a", "", "fp", IssueStatus::Resolved, 200)
+        set_error_status(&pool, "a", "", &["fp"], IssueStatus::Resolved, 200)
             .await
             .expect("resolve production");
         let prod = get_error_issue(&pool, "a", "", "fp")

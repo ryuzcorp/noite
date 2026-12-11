@@ -270,6 +270,20 @@ pub struct TriageErrorBody {
     pub status: String,
 }
 
+/// Update one selection within a single telemetry scope.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TriageSelection {
+    #[schema(min_items = 1, max_items = 100)]
+    fingerprints: Vec<String>,
+    status: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct TriageResult {
+    updated: u64,
+}
+
 /// `POST .../domains` body: which hostname to claim.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -364,7 +378,10 @@ pub fn router() -> Router<AppState> {
             get(metrics_version_handler),
         )
         .route("/v2/projects/{project_id}/logs", get(log_history_handler))
-        .route("/v2/projects/{project_id}/errors", get(error_list_handler))
+        .route(
+            "/v2/projects/{project_id}/errors",
+            get(error_list_handler).patch(triage_selection_handler),
+        )
         .route(
             "/v2/projects/{project_id}/errors/{fingerprint}",
             get(error_detail_handler).patch(triage_error_handler),
@@ -423,6 +440,7 @@ pub fn router() -> Router<AppState> {
         error_list_handler,
         error_detail_handler,
         triage_error_handler,
+        triage_selection_handler,
         list_env_handler,
         set_env_handler,
         delete_env_handler,
@@ -449,6 +467,8 @@ pub fn router() -> Router<AppState> {
         SettingsLimits,
         PatchSettingsBody,
         TriageErrorBody,
+        TriageSelection,
+        TriageResult,
         AddDomainBody,
         PutLimitsBody,
         VerifyDomainBody,
@@ -1923,6 +1943,52 @@ async fn triage_error_handler(
     triage_error(&state, &access, &project_id, &fingerprint, &body.status)
         .await
         .map(|()| Json(serde_json::json!({ "ok": true })))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/v2/projects/{project_id}/errors",
+    params(("project_id" = String, Path, description = "Project id"), ("environmentId" = Option<String>, Query, description = "Preview environment id; omit for production")),
+    request_body = TriageSelection,
+    responses((status = 200, description = "Distinct matched issues", body = TriageResult)),
+    security(("grant" = []))
+)]
+async fn triage_selection_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project): Path<String>,
+    Query(query): Query<ScopeQuery>,
+    Json(body): Json<TriageSelection>,
+) -> Result<Json<TriageResult>, ApiError> {
+    let action = "error.triage";
+    let project =
+        require_mutation(&state.pool, &access, action, Scope::ProjectDeploy, &project).await?;
+    let outcome = if !(1..=100).contains(&body.fingerprints.len())
+        || body
+            .fingerprints
+            .iter()
+            .any(|fp| fp.is_empty() || fp.len() > 64)
+    {
+        Err(ApiError::bad(
+            "expected 1–100 fingerprints of 1–64 bytes each",
+        ))
+    } else {
+        let ids = body
+            .fingerprints
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        service::errors::triage(
+            &state,
+            &project,
+            &ids,
+            body.status.trim(),
+            query.environment_id.as_deref(),
+        )
+        .await
+    };
+    let updated = audit_result(&state.pool, &access, action, &project, outcome).await?;
+    Ok(Json(TriageResult { updated }))
 }
 
 #[utoipa::path(
@@ -4103,6 +4169,89 @@ mod tests {
             "name must match [A-Za-z_][A-Za-z0-9]*"
         );
     }
+
+    #[tokio::test]
+    async fn error_selection_is_atomic_and_scoped() {
+        use crate::authority::Resource;
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use serde_json::json;
+        use tower::ServiceExt;
+        let h = Harness::new().await;
+        let pool = &h.state.pool;
+        let app = h.seed_app("triage").await;
+        let other = h.seed_app("neighbour").await;
+        for (id, env, fp) in [
+            (&app.id, "", "a"),
+            (&app.id, "", "b"),
+            (&other.id, "", "a"),
+            (&app.id, "preview", "a"),
+        ] {
+            sqlx::query("INSERT INTO metrics.app_error_issue (app_id, environment_id, fingerprint, kind, message, first_seen_us, last_seen_us, regressed) VALUES (?, ?, ?, 'Error', 'example', 1, 2, 1)")
+                .bind(id).bind(env).bind(fp).execute(pool).await.unwrap();
+        }
+        let project = Resource::Project {
+            project_id: app.id.clone(),
+        };
+        let (reader, _) = grant_token(pool, &[Scope::ProjectRead], project.clone()).await;
+        let (writer, _) = grant_token(pool, &[Scope::ProjectDeploy], project).await;
+        let patch = |token: &str, id: &str, query: &str, fps: serde_json::Value| {
+            let req = Request::patch(format!("/v2/projects/{id}/errors{query}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"status":"resolved","fingerprints":fps}).to_string(),
+                ))
+                .unwrap();
+            h.router.clone().oneshot(req)
+        };
+        for (token, id) in [(&reader, &app.id), (&writer, &other.id)] {
+            assert_eq!(
+                patch(token, id, "", json!(["a"])).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            patch(&writer, &app.id, "?environmentId=missing", json!(["a"]))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        for bad in [
+            json!([]),
+            json!(["a", ""]),
+            json!(["a", "x".repeat(65)]),
+            json!(vec!["a"; 101]),
+        ] {
+            assert_eq!(
+                patch(&writer, &app.id, "", bad).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let changed = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM metrics.app_error_issue WHERE status != 'open'",
+            )
+            .fetch_one(pool)
+        };
+        assert_eq!(changed().await.unwrap(), 0);
+        let mut ids = vec!["a"; 98];
+        ids.extend(["b", "missing"]);
+        let res = patch(&writer, &app.id, "", json!(ids)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            json!({"updated":2})
+        );
+        assert_eq!(changed().await.unwrap(), 2);
+        let rows: (i64, i64) = sqlx::query_as("SELECT count(*), count(DISTINCT status_at_us) FROM metrics.app_error_issue WHERE app_id = ? AND environment_id = '' AND status = 'resolved' AND regressed = 0")
+            .bind(&app.id).fetch_one(pool).await.unwrap();
+        assert_eq!(rows, (2, 1));
+        h.finish().await;
+    }
+
     /// The settings route is field-scoped over HTTP: an
     /// `instance:limits` service bearer patches telemetry alone (200),
     /// a project deploy bearer is refused the same patch (403, no
