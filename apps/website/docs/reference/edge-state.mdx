@@ -100,7 +100,10 @@ browser telemetry script.
 
 The hosted profile adds the script to eligible HTML navigations by default.
 It reports browser errors and single-page navigations to the same host.
-The edge checks the signed decision before forwarding events to the runner.
+The edge signs `beacon: true` only when it has intercepted the POST for
+the runner. The hook must check that claim as well as the method and path
+before applying any beacon-specific exemption. An ordinary request from
+an older edge can have the same URL. The runner receives only allowed events.
 To stop collection, use an `instance:limits` grant to PATCH
 `/v2/projects/{id}/settings` with `{"browserTelemetry":false}`.
 The runner drops new events immediately. After the edge refreshes, new

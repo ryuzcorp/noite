@@ -111,6 +111,8 @@ type authzPayload struct {
 	// it to bypass its PIN gate only — never age, moderation, host,
 	// generation, ingress or fence checks (Outer-side policy).
 	Look bool `json:"look,omitempty"`
+	// Only the non-forwarding hand-back dispatch may set this claim.
+	Beacon bool `json:"beacon,omitempty"`
 }
 
 // authzRuntime is the compiled hook: the Unix socket, the signing key, the
@@ -377,18 +379,15 @@ type hookAnswer struct {
 	body   []byte
 }
 
+// Edge decisions, never derived from client headers, query or form data.
+type authzClaims struct {
+	look, beacon bool
+}
+
 // call sends the signed v2 identity for one request and returns the
 // verified answer. Both authorization and report dispatch ride this one
 // transport: same resource, headers, payload and response HMAC.
-func (a *authzRuntime) call(ctx context.Context, r *http.Request, route Route, form []byte) (hookAnswer, error) {
-	return a.callLook(ctx, r, route, form, false)
-}
-
-// callLook is call with the consumed-look-token flag: look is true only
-// after admitLookToken consumed a valid token for this exact request,
-// so the signed payload's optional `look:true` can never be asserted
-// by anything but the edge's own consumption.
-func (a *authzRuntime) callLook(ctx context.Context, r *http.Request, route Route, form []byte, look bool) (hookAnswer, error) {
+func (a *authzRuntime) call(ctx context.Context, r *http.Request, route Route, form []byte, claims authzClaims) (hookAnswer, error) {
 	ip := clientIP(r)
 	if ip == "" {
 		return hookAnswer{}, errors.New("edge: authz has no attested client ip")
@@ -409,7 +408,8 @@ func (a *authzRuntime) callLook(ctx context.Context, r *http.Request, route Rout
 		Query:       r.URL.RawQuery,
 		ClientIP:    ip,
 		Cookies:     reservedRequestCookies(r.Header.Get("Cookie"), a.cookies),
-		Look:        look,
+		Look:        claims.look,
+		Beacon:      claims.beacon,
 	}
 	if route.Kind == KindEnv || route.Kind == KindEnvPark {
 		payload.Surface = "preview"
@@ -417,8 +417,6 @@ func (a *authzRuntime) callLook(ctx context.Context, r *http.Request, route Rout
 	if form != nil {
 		payload.Form = base64.StdEncoding.EncodeToString(form)
 	}
-	// The look flag rides only when set (omitempty above); nothing else
-	// about the payload changes for a look request.
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return hookAnswer{}, err
@@ -459,15 +457,8 @@ func (a *authzRuntime) callLook(ctx context.Context, r *http.Request, route Rout
 
 // authorize asks the hook about one request. form is sent only for a
 // challenge POST; every ordinary app check sends no body at all.
-func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Route, form []byte) (authzOutcome, error) {
-	return a.authorizeLook(ctx, r, route, form, false)
-}
-
-// authorizeLook is authorize with the consumed-look-token flag: the
-// ordinary app check passes lookAdmitted, the hook-owned challenge
-// dispatch never does (a challenge request consumes no token).
-func (a *authzRuntime) authorizeLook(ctx context.Context, r *http.Request, route Route, form []byte, look bool) (authzOutcome, error) {
-	answer, err := a.callLook(ctx, r, route, form, look)
+func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Route, form []byte, claims authzClaims) (authzOutcome, error) {
+	answer, err := a.call(ctx, r, route, form, claims)
 	if err != nil {
 		return authzOutcome{}, err
 	}
@@ -494,7 +485,7 @@ func (a *authzRuntime) authorizeLook(ctx context.Context, r *http.Request, route
 // only the signed report statuses. It never allows, redirects or mints a
 // cookie: no other status can become a report answer.
 func (a *authzRuntime) report(ctx context.Context, r *http.Request, route Route, form []byte) (authzOutcome, error) {
-	answer, err := a.call(ctx, r, route, form)
+	answer, err := a.call(ctx, r, route, form, authzClaims{})
 	if err != nil {
 		return authzOutcome{}, err
 	}

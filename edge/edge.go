@@ -658,7 +658,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			failAuthzClosed(w)
 			return nil
 		}
-		out, err := authz.authorize(r.Context(), r, route, form)
+		out, err := authz.authorize(r.Context(), r, route, form, authzClaims{})
 		if err != nil {
 			failAuthzClosed(w)
 			return nil
@@ -736,7 +736,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		// tokens, so bypassing the hook here would be a tenant authz bypass).
 		// The consumed-token flag rides along signed, for the hook's PIN
 		// gate only.
-		out, err := authz.authorizeLook(r.Context(), r, route, nil, lookAdmitted)
+		out, err := authz.authorize(r.Context(), r, route, nil, authzClaims{look: lookAdmitted})
 		if err != nil {
 			failAuthzClosed(w)
 			return nil

@@ -430,8 +430,8 @@ var beaconClient = &http.Client{
 // serveBeacon answers POST /_outer/b on an appShape route. Dispatched
 // after the non-active state page (those serve the page, nothing is
 // recorded) and before the fleet: an opted-out route drops to 204
-// without hook or backend spend; otherwise the signed hook decides by
-// path exactly as for an ordinary request — deny and failure mirror
+// without hook or backend spend; otherwise the signed hook decides with
+// an explicit beacon claim — deny and failure mirror
 // the ordinary hook answers — and an allow hands the beacon to the
 // runner intake. It never spends an edge budget and never wakes.
 func serveBeacon(w http.ResponseWriter, r *http.Request, route Route, authz *authzRuntime, lookAdmitted bool, apiUpstream string) {
@@ -446,12 +446,9 @@ func serveBeacon(w http.ResponseWriter, r *http.Request, route Route, authz *aut
 			failAuthzClosed(w)
 			return
 		}
-		// The existing signed payload only: method, path, reserved
-		// auth cookies and the consumed-look flag. The authority's
-		// beacon decision is expected to allow access-ok/open apps
-		// with no age check (Outer native parity); that policy is the
-		// receiver's to apply, not a new wire field here.
-		out, err := authz.authorizeLook(r.Context(), r, route, nil, lookAdmitted)
+		// Commit to the non-forwarding dispatch in the signed body. A
+		// path alone can also name an app route on an older edge.
+		out, err := authz.authorize(r.Context(), r, route, nil, authzClaims{look: lookAdmitted, beacon: true})
 		if err != nil {
 			failAuthzClosed(w)
 			return

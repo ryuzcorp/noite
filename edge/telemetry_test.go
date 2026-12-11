@@ -640,8 +640,7 @@ func TestBeaconHookGate(t *testing.T) {
 		t.Fatalf("opt-out under hook: status=%d hook=%d backend=%d", rec.Code, hook.calls.Load(), calls.Load())
 	}
 
-	// Hook allow: signed by path (POST /_outer/b, route project), then
-	// the hand-back proceeds.
+	// Only the hand-back lane attests that no fleet can see this POST.
 	h = testHandler(t, beaconTable(route, upstreamOf(srv), authzFor(hook, "/.noite/auth")))
 	rec = httptest.NewRecorder()
 	if err := h.ServeHTTP(rec, telemetryReq(http.MethodPost, "myapp.example", beaconPath, `{}`, map[string]string{"Cookie": "__Host-outer-access=attested"}), next); err != nil {
@@ -651,8 +650,20 @@ func TestBeaconHookGate(t *testing.T) {
 		t.Fatalf("hook allow: status=%d backend=%d", rec.Code, calls.Load())
 	}
 	c := hook.capture(t)
-	if c.body.Method != http.MethodPost || c.body.Path != beaconPath || c.body.ProjectID != "proj-1" {
+	if !c.body.Beacon || c.body.Method != http.MethodPost || c.body.Path != beaconPath || c.body.ProjectID != "proj-1" {
 		t.Fatalf("hook payload = %+v, want POST %s proj-1", c.body, beaconPath)
+	}
+
+	// An authority can also protect a standalone app owning this exact
+	// path. Even a client-supplied claim must not mark that request.
+	ordinary := beaconTable(off, "", authzFor(hook, "/.noite/auth"))
+	rec = httptest.NewRecorder()
+	req := telemetryReq(http.MethodPost, "myapp.example", beaconPath+"?beacon=true", `{"beacon":true}`, map[string]string{"X-Noite-Beacon": "true"})
+	if err := testHandler(t, ordinary).ServeHTTP(rec, req, next); err != nil {
+		t.Fatal(err)
+	}
+	if hook.calls.Load() != 2 || hook.capture(t).body.Beacon || rec.Body.String() != "app" {
+		t.Fatal("ordinary app request acquired a beacon claim or failed to reach the fleet")
 	}
 
 	// Hook deny mirrors the ordinary hook answer; nothing forwarded.
