@@ -220,6 +220,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let mut config = Arc::new(Config::from_env()?);
+    // Hosted project uids must resolve in /etc/passwd before any tenant build
+    // or fleet starts (Node's `os.userInfo()` throws without an entry), and
+    // before the API reports ready. Root only; a non-root dev runner no-ops.
+    host::hosted_uids::materialize_for_boot(&config)?;
     let _volume_lock = schema_version::lock_volume(&config.database_url)?;
     schema_version::check_existing(&config.database_url).await?;
     tokio::fs::create_dir_all(&config.work_dir).await.ok();
