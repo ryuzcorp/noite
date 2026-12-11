@@ -26,9 +26,14 @@
 //!   git history is imported through the runner's Git WAL from the verified
 //!   bundle; D1 bytes ride in their cell objects; secret **names** are
 //!   installed as name-only sealed rows (values never travel);
-//! - on any failure the destination's fleet prefix and git state are cleared,
-//!   the claim is closed `failed`, and the project stays `held`. Nothing is
-//!   ever activated: the owner activates and re-sets secrets afterwards.
+//! - on any failure the destination's fleet prefix and git state are cleared
+//!   with verification, the claim is closed `failed`, and the project stays
+//!   `held`. Nothing is ever activated: the owner activates and re-sets
+//!   secrets afterwards. A clear that cannot be proven leaves the destination
+//!   `aborting` with its one batch intent armed (`transfer_cleanup_pending`);
+//!   repeating `/transfer/import/abandon` is the valid retry, and the guarded
+//!   delete stays closed until the abort settles. A failure before the first
+//!   destination mutation resets the same binding to `quarantine` instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -495,7 +500,7 @@ async fn import_inner(
             audit(state, access, &app.id, "denied").await;
             return Err(ApiError::conflict_code(
                 "transfer_import_failed",
-                "a previous import for this operationKey failed; use a new operationKey",
+                "a previous import for this operationKey failed; retry its cleanup with /transfer/import/abandon, then delete the destination and create it again",
             ));
         }
         Err(ClaimError::NotHeld(state_name)) => {
@@ -555,43 +560,65 @@ async fn import_inner(
     };
 
     // The claim transaction proved the destination is held, empty, unfenced
-    // and has no newer claim. A fresh claim also needs the object store to be
-    // clean; a resume checks it without deleting anything. If it is not
-    // clean, keep every byte and fail closed rather than blanket-clearing a
-    // prefix that a newer writer may own.
+    // and has no newer claim. Everything below runs under the project
+    // lifecycle lock, so the guard row read here is the attempt's exact
+    // binding; a failure must either reset it (no effect was possible) or
+    // carry it into a retryable abort.
+    let embargo_row = crate::db::embargo::get(&state.pool, &app.id)
+        .await
+        .map_err(db_internal)?
+        .ok_or_else(|| {
+            ApiError::internal("the destination write embargo vanished after the claim")
+        })?;
+    let generation = embargo_row.generation.clone();
+
+    // A fresh claim also needs the object store to be clean; a resume checks
+    // it without deleting anything. If it is not clean, keep every byte and
+    // fail closed rather than blanket-clearing a prefix that a newer writer
+    // may own.
     if resume {
         match destination_storage_dirty(state, &app).await {
             Ok(None) => {}
             Ok(Some(_)) => {
-                mark_failed(&state.pool, &app.id, &key, &token).await;
+                let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
                 audit(state, access, &app.id, "failed").await;
-                return Err(ApiError::conflict_code(
-                    "transfer_resume_unproven",
-                    "a stale running claim cannot prove the destination prefix belongs to it; keeping the destination bytes",
+                return Err(pre_install_error(
+                    terminal,
+                    ApiError::conflict_code(
+                        "transfer_resume_unproven",
+                        "a stale running claim cannot prove the destination prefix belongs to it; keeping the destination bytes",
+                    ),
                 ));
             }
             Err(error) => {
-                mark_failed(&state.pool, &app.id, &key, &token).await;
-                return Err(error.into_api());
+                let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
+                audit(state, access, &app.id, "failed").await;
+                return Err(pre_install_error(terminal, error.into_api()));
             }
         }
     } else {
         match destination_storage_dirty(state, &app).await {
             Ok(None) => {}
             Ok(Some(reason)) => {
-                // Leave the key unused: cleanup of foreign rows/objects is the
-                // operator's decision, and the same key may retry afterwards.
-                release_claim(&state.pool, &app.id, &key, &token).await;
+                // No destination write was attempted. Reset the same
+                // generation/operation binding to quarantine (or, if an old
+                // effect is somehow armed, suspend a retryable abort), so the
+                // same key may retry after the operator clears the prefix and
+                // the guarded delete is never a dead end.
+                let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
                 audit(state, access, &app.id, "denied").await;
-                return Err(ApiError::conflict_code(
-                    "transfer_destination_not_empty",
-                    format!("the destination project is not empty: it has {reason}"),
+                return Err(pre_install_error(
+                    terminal,
+                    ApiError::conflict_code(
+                        "transfer_destination_not_empty",
+                        format!("the destination project is not empty: it has {reason}"),
+                    ),
                 ));
             }
             Err(error) => {
-                release_claim(&state.pool, &app.id, &key, &token).await;
+                let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
                 audit(state, access, &app.id, "failed").await;
-                return Err(error.into_api());
+                return Err(pre_install_error(terminal, error.into_api()));
             }
         }
     }
@@ -602,25 +629,36 @@ async fn import_inner(
     sweep_orphaned_spools(&state.config).await;
     let spool_root = exec::work_root(&state.config).join(SPOOL_DIR);
     if let Err(error) = tokio::fs::create_dir_all(&spool_root).await {
-        mark_failed(&state.pool, &app.id, &key, &token).await;
+        let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
         audit(state, access, &app.id, "failed").await;
-        return Err(api_internal(error));
+        return Err(pre_install_error(terminal, api_internal(error)));
     }
     if let Err(error) = ensure_spool_capacity(&spool_root, body.receipt.bytes) {
-        mark_failed(&state.pool, &app.id, &key, &token).await;
+        let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
         audit(state, access, &app.id, "failed").await;
-        return Err(error.into_api());
+        return Err(pre_install_error(terminal, error.into_api()));
     }
     let spool = spool_root.join(format!("import-{}-{}", app.slug, crate::models::new_id()));
     if let Err(error) = tokio::fs::create_dir_all(&spool).await {
-        mark_failed(&state.pool, &app.id, &key, &token).await;
+        let terminal = fail_before_install(state, &app, &key, &token, &generation).await?;
         audit(state, access, &app.id, "failed").await;
-        return Err(api_internal(error));
+        return Err(pre_install_error(terminal, api_internal(error)));
     }
     let deadline = Duration::from_secs(state.config.transfer_import.deadline_secs);
+    let mut launched = false;
     let result = match tokio::time::timeout(
         deadline,
-        install(state, &app, &source, &expected, &key, &spool),
+        install(
+            state,
+            &app,
+            &source,
+            &expected,
+            &key,
+            &spool,
+            &generation,
+            &token,
+            &mut launched,
+        ),
     )
     .await
     {
@@ -648,7 +686,7 @@ async fn import_inner(
                 Err(Failure::Conflict {
                     code: "transfer_import_timeout",
                     message: format!(
-                        "the import exceeded its {} s deadline; the destination was cleared and stays held",
+                        "the import exceeded its {} s deadline",
                         state.config.transfer_import.deadline_secs
                     ),
                 })
@@ -677,36 +715,249 @@ async fn import_inner(
             Err(error.into_api())
         }
         Err(error) => {
-            let cleanup = clear_destination(state, &app).await;
-            mark_failed(&state.pool, &app.id, &key, &token).await;
+            // A failure before the first destination launch resets the
+            // binding; once anything was launched, the abort runs only over
+            // fully acknowledged effects and otherwise reports the armed
+            // rows without deleting anything.
+            let terminal = if launched {
+                settle_attempt(state, &app, &key, &generation, &token).await?
+            } else {
+                fail_before_install(state, &app, &key, &token, &generation).await?
+            };
             audit(state, access, &app.id, "failed").await;
-            match cleanup {
-                Ok(()) => {
-                    // The staged copy is verifiably gone and no unsettled
-                    // effect remains: close the destination so an operator can
-                    // delete it instead of leaving a permanent staging dead end.
-                    let _ = crate::db::embargo::mark_aborted_after_cleanup(
-                        &state.pool,
-                        &app.id,
-                        &key,
-                        &token,
-                    )
-                    .await;
-                }
-                Err(cleanup) => {
-                    tracing::warn!(
-                        error = %format!("{cleanup:#}"),
-                        "transfer import cleanup failed; the destination may hold partial objects"
-                    );
-                }
-            }
-            Err(error.into_api())
+            Err(match terminal {
+                Terminal::Settled => error.into_api(),
+                Terminal::Unsettled(count) => unsettled_error(count),
+                Terminal::Unresolved(reason) => unresolved_error(&reason),
+                Terminal::NotOwner => ApiError::conflict_code(
+                    "transfer_claim_lost",
+                    "the import claim no longer owns this destination; nothing was cleaned",
+                ),
+            })
         }
+    }
+}
+
+/// How one terminal path ended.
+enum Terminal {
+    /// No destination effect is possible: the same binding is back in
+    /// `quarantine` (claim row deleted), or every effect was acknowledged,
+    /// the abort cleared and the embargo reached `aborted`.
+    Settled,
+    /// One or more destination effects were launched without a definitive
+    /// reply. Bytes are retained; no reclaim, abort or delete is authorized.
+    Unsettled(i64),
+    /// The abort could not be proven (clear, settlement or finish failed).
+    /// The phase stays closed to reclaim and delete.
+    Unresolved(String),
+    /// Another attempt owns the row; this caller must not delete anything.
+    NotOwner,
+}
+
+fn unsettled_error(count: i64) -> ApiError {
+    ApiError::conflict_code(
+        "transfer_claim_unsettled",
+        format!(
+            "{count} staging effect(s) still have an unknown outcome; no reclaim, abort or delete is authorized and a lost acknowledgement is never treated as settled"
+        ),
+    )
+}
+
+fn unresolved_error(reason: &str) -> ApiError {
+    ApiError::conflict_code(
+        "transfer_claim_unsettled",
+        format!(
+            "{reason}; the destination bytes and every armed effect are retained. \
+             No automatic reclaim, abort or delete is authorized: preserve the destination \
+             and have an operator inspect the exact transfer attempt"
+        ),
+    )
+}
+
+/// Arm one destination effect immediately before its launch.
+async fn arm_effect(
+    state: &AppState,
+    app: &App,
+    generation: &str,
+    claim_token: &str,
+    effect: &str,
+    operation: crate::db::intent::Operation,
+) -> Result<crate::db::intent::Intent, Failure> {
+    match crate::db::intent::arm_staging(
+        &state.pool,
+        &app.id,
+        generation,
+        claim_token,
+        effect,
+        operation,
+    )
+    .await
+    {
+        Ok(intent) => Ok(intent),
+        Err(crate::db::intent::ArmError::ClaimLost) => Err(Failure::ClaimLost),
+        Err(error) => Err(Failure::Internal(anyhow::anyhow!(
+            "staging intent could not be armed: {error}"
+        ))),
+    }
+}
+
+/// Arm one cleanup effect immediately before its launch under the exact abort.
+async fn arm_cleanup_effect(
+    state: &AppState,
+    app: &App,
+    generation: &str,
+    claim_token: &str,
+    abort_token: &str,
+    effect: &str,
+    operation: crate::db::intent::Operation,
+) -> Result<crate::db::intent::Intent, Failure> {
+    match crate::db::intent::arm_cleanup(
+        &state.pool,
+        &app.id,
+        generation,
+        claim_token,
+        abort_token,
+        effect,
+        operation,
+    )
+    .await
+    {
+        Ok(intent) => Ok(intent),
+        Err(crate::db::intent::ArmError::ClaimLost) => Err(Failure::ClaimLost),
+        Err(error) => Err(Failure::Internal(anyhow::anyhow!(
+            "cleanup intent could not be armed: {error}"
+        ))),
+    }
+}
+
+/// Clear exactly the effect whose backend reply was a success.
+async fn clear_effect(state: &AppState, intent: &crate::db::intent::Intent) -> Result<(), Failure> {
+    crate::db::intent::clear(&state.pool, intent)
+        .await
+        .map_err(|error| {
+            Failure::Internal(anyhow::anyhow!(
+                "the acknowledged staging effect could not be settled: {error}"
+            ))
+        })
+}
+
+/// Map a pre-install failure. A reset means the same key may retry; any
+/// armed effect or unproven abort keeps the destination closed.
+fn pre_install_error(terminal: Terminal, original: ApiError) -> ApiError {
+    match terminal {
+        Terminal::Settled => original,
+        Terminal::Unsettled(count) => unsettled_error(count),
+        Terminal::Unresolved(reason) => unresolved_error(&reason),
+        Terminal::NotOwner => ApiError::conflict_code(
+            "transfer_claim_lost",
+            "the import claim no longer owns this destination; nothing was written",
+        ),
+    }
+}
+
+/// A failure happened before this attempt could write destination bytes.
+///
+/// The reset CAS refuses when any effect row is armed, so success is the proof
+/// that nothing was launched. Otherwise the abort itself refuses on the armed
+/// effects and the caller reports `transfer_claim_unsettled`; bytes stay.
+async fn fail_before_install(
+    state: &AppState,
+    app: &App,
+    key: &str,
+    token: &str,
+    generation: &str,
+) -> Result<Terminal, ApiError> {
+    let reset = crate::db::embargo::reset_staging_without_intent(&state.pool, &app.id, key, token)
+        .await
+        .map_err(db_internal)?;
+    if reset {
+        return Ok(Terminal::Settled);
+    }
+    settle_attempt(state, app, key, generation, token).await
+}
+
+/// Take the exact attempt for abort, clear both destination prefixes with
+/// per-effect acknowledgements, and finish `aborted` only when every effect
+/// was definitively acknowledged.
+///
+/// `begin_abort` refuses while *any* effect row is armed, including this
+/// attempt's own: an empty list or a re-keyed token never stands in for a
+/// lost acknowledgement. A clear whose own delete was not acknowledged leaves
+/// that effect armed, so `finish_abort` cannot commit and the guarded delete
+/// stays closed.
+async fn settle_attempt(
+    state: &AppState,
+    app: &App,
+    key: &str,
+    generation: &str,
+    claim_token: &str,
+) -> Result<Terminal, ApiError> {
+    let abort_token = crate::models::new_id();
+    let outcome = crate::db::embargo::begin_abort(
+        &state.pool,
+        &app.id,
+        generation,
+        key,
+        claim_token,
+        &abort_token,
+    )
+    .await
+    .map_err(db_internal)?;
+    let abort_token = match outcome {
+        crate::db::embargo::AbortOutcome::Aborting(row) => row.abort_token.unwrap_or(abort_token),
+        crate::db::embargo::AbortOutcome::Unsettled(count) => {
+            return Ok(Terminal::Unsettled(count));
+        }
+        crate::db::embargo::AbortOutcome::Missing => return Ok(Terminal::NotOwner),
+        crate::db::embargo::AbortOutcome::Refused => return Ok(Terminal::NotOwner),
+    };
+    // The phase now owns the abort: no `arm_staging` can add another effect.
+    close_claim_after_abort(&state.pool, &app.id, key).await;
+
+    if let Err(error) = clear_destination(state, app, generation, claim_token, &abort_token).await {
+        tracing::warn!(
+            error = %error,
+            "transfer destination clear was not definitively acknowledged"
+        );
+        return Ok(Terminal::Unresolved(
+            "the destination fleet/git clear was not definitively acknowledged".into(),
+        ));
+    }
+    match crate::db::embargo::finish_abort(&state.pool, &app.id, generation).await {
+        Ok(true) => Ok(Terminal::Settled),
+        Ok(false) => Ok(Terminal::Unresolved(
+            "the destination still has an unsettled effect".into(),
+        )),
+        Err(error) => {
+            tracing::warn!(error = %error, "transfer abort finish failed");
+            Ok(Terminal::Unresolved(
+                "the destination abort could not be closed".into(),
+            ))
+        }
+    }
+}
+
+/// Close the claim row once the abort phase owns the destination. An error is
+/// logged: the phase is the durable retry authorization, so a row left
+/// `running`/`cleanup` cannot strand the cleanup.
+async fn close_claim_after_abort(pool: &sqlx::SqlitePool, app_id: &str, key: &str) {
+    if let Err(error) = sqlx::query(
+        "UPDATE transfer_import SET status = 'failed', finished_at = ? \
+         WHERE project_id = ? AND operation_key = ? AND status IN ('running','cleanup')",
+    )
+    .bind(crate::models::now_iso())
+    .bind(app_id)
+    .bind(key)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(error = %error, app_id, "could not close the aborted transfer claim");
     }
 }
 
 /// One install attempt. Every destination write happens here, after the
 /// artifact has been fully spooled and verified.
+#[allow(clippy::too_many_arguments)]
 async fn install(
     state: &AppState,
     app: &App,
@@ -714,6 +965,9 @@ async fn install(
     expected: &ExpectedTransfer,
     key: &str,
     spool_dir: &Path,
+    generation: &str,
+    claim_token: &str,
+    launched: &mut bool,
 ) -> Result<Installed, Failure> {
     let verified = verify_transfer_artifact(source, expected).await?;
     validate_installable(state, &verified).await?;
@@ -775,9 +1029,22 @@ async fn install(
 
     // Objects: cells (including D1 cell bytes), R2 and both KV blob
     // namespaces. Each PUT is read back and checked for size, SHA-256 and the
-    // exact preserved header set.
+    // exact preserved header set. The durable intent is armed immediately
+    // before the one launch and cleared only by that call's successful reply;
+    // an ambiguous reply leaves it armed and blocks every later reclaim,
+    // abort and delete until a human inspects the destination.
     for item in &spooled {
         let headers = header_pairs(&item.entry);
+        *launched = true;
+        let intent = arm_effect(
+            state,
+            app,
+            generation,
+            claim_token,
+            &format!("put:{}", item.key),
+            crate::db::intent::Operation::Put,
+        )
+        .await?;
         storage::put_file(
             &dest_store,
             &dest_keys,
@@ -787,6 +1054,7 @@ async fn install(
             &headers,
         )
         .await?;
+        clear_effect(state, &intent).await?;
         let expected = Fetched {
             size: item.entry.size,
             sha256: item.entry.sha256.clone(),
@@ -830,7 +1098,17 @@ async fn install(
 
     if let Some((entry, path)) = &git_bundle {
         recheck_spool(entry, path).await?;
-        install_git(state, app, &verified.git, path, spool_dir).await?;
+        install_git(
+            state,
+            app,
+            &verified.git,
+            path,
+            spool_dir,
+            generation,
+            claim_token,
+            launched,
+        )
+        .await?;
     } else if verified.git.state != "empty" {
         return Err(Failure::Conflict {
             code: "transfer_git_mismatch",
@@ -840,12 +1118,23 @@ async fn install(
         // An empty artifact carries no history. The destination proved empty
         // above, so any local WAL mirror for this slug is an orphan from a
         // deleted or failed project; clear it instead of leaving git state the
-        // source never had.
+        // source never had. The purge is one acknowledged effect.
+        *launched = true;
+        let intent = arm_effect(
+            state,
+            app,
+            generation,
+            claim_token,
+            "git-empty-purge",
+            crate::db::intent::Operation::Delete,
+        )
+        .await?;
         state
             .wal
             .purge(&app.slug)
             .await
             .map_err(|error| Failure::Internal(error.into()))?;
+        clear_effect(state, &intent).await?;
     }
 
     let receipt = build_receipt(app, expected, &verified, key)?;
@@ -1605,12 +1894,16 @@ fn build_receipt(
 /// Install the verified git bundle through the runner's WAL. The bundle is
 /// already spooled and digest-checked; this proves its ref set and HEAD match
 /// the manifest, imports it, then re-reads the mirror and compares again.
+#[allow(clippy::too_many_arguments)]
 async fn install_git(
     state: &AppState,
     app: &App,
     git: &VerifiedGit,
     bundle: &Path,
     spool_dir: &Path,
+    generation: &str,
+    claim_token: &str,
+    launched: &mut bool,
 ) -> Result<(), Failure> {
     if git.state == "empty" {
         return Ok(());
@@ -1697,9 +1990,20 @@ async fn install_git(
         message: Some("transfer import".into()),
         ..ryuz_git::import::ImportOptions::default()
     };
+    *launched = true;
+    let intent = arm_effect(
+        state,
+        app,
+        generation,
+        claim_token,
+        "git-import",
+        crate::db::intent::Operation::Put,
+    )
+    .await?;
     ryuz_git::import::import_repo(&state.wal, &app.slug, &scratch, &options)
         .await
         .map_err(git_import_failure)?;
+    clear_effect(state, &intent).await?;
 
     let mirror = state
         .wal
@@ -1845,15 +2149,19 @@ async fn head_sha(bare: &Path) -> Result<Option<String>, Failure> {
 
 /// Abandon one stuck import claim (`POST …/transfer/import/abandon`). An
 /// operator uses this when the import process is known to be dead and the
-/// one-hour stale lease is too long to wait: the running claim is closed
-/// `failed` (fenced on its own `started_at` token and the exact staging claim
-/// token, so a concurrent stale reclaim can never be closed by mistake) and
-/// the destination's partial fleet/git state is cleared. The intent count is
-/// checked in the same transaction as the phase CAS: an unsettled remote write
-/// refuses the abort before any delete. On success the embargo becomes
-/// `aborted`; guarded delete is the exit. A live import must not be abandoned:
-/// it will keep writing until its next claim check, so only use this for a
-/// process that is gone.
+/// one-hour stale lease is too long to wait: the destination is moved
+/// `staging -> aborting` under the exact operation/generation/claim token (or
+/// an existing `aborting` abort is resumed), both prefixes are cleared with
+/// verification, the attempt's one batch row is settled, and only then does
+/// the embargo become `aborted`. Guarded delete is the exit.
+///
+/// The other outstanding `project_data_intent` rows are checked in the phase
+/// CAS: they are never proof that the staged copy can be deleted, so their
+/// presence refuses the abort before any clear. A failed clear leaves
+/// `aborting` plus the armed batch row and answers `transfer_cleanup_pending`;
+/// repeating this route is the valid retry. A live import must not be
+/// abandoned: it will keep writing until its next claim check, so only use
+/// this for a process that is gone.
 pub async fn abandon(
     state: &AppState,
     access: &Access,
@@ -1879,6 +2187,10 @@ pub async fn abandon(
     // claim then answers `not running`/`missing` instead of being closed.
     let _lifecycle = project_lock::acquire(&app.id).await;
 
+    // One operation may be retried here after a suspended cleanup: the
+    // `aborting` phase is the durable authorization, so the claim row's
+    // current status never gates this path. A missing row is equally
+    // recoverable when the embargo still stores the exact claim token.
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT status, started_at FROM transfer_import \
          WHERE project_id = ? AND operation_key = ?",
@@ -1888,24 +2200,6 @@ pub async fn abandon(
     .fetch_optional(&state.pool)
     .await
     .map_err(db_internal)?;
-    let Some((status, token)) = row else {
-        audit(state, access, &app.id, "denied").await;
-        return Err(ApiError::conflict_code(
-            "transfer_claim_missing",
-            "no import claim exists for this operationKey",
-        ));
-    };
-    if status != "running" {
-        audit(state, access, &app.id, "denied").await;
-        return Err(ApiError::conflict_code(
-            "transfer_claim_not_running",
-            format!("the import claim is already {status}"),
-        ));
-    }
-    // Abandon is a transfer-destination operation: the exact staging claim
-    // (not age, not held) authorizes closing it. The intent count is checked
-    // in the same transaction as the phase CAS, so an uncertain remote write
-    // never lets this path delete the staged copy.
     let embargo = crate::db::embargo::get(&state.pool, &app.id)
         .await
         .map_err(db_internal)?
@@ -1922,95 +2216,70 @@ pub async fn abandon(
             "the write embargo belongs to another operationKey",
         ));
     }
-    if embargo.phase != "staging" {
+    if embargo.phase == "aborted" {
+        // The cleanup already committed: a lost response must not turn into
+        // "unknown". The phase is the proof; the key is closed.
+        close_claim_after_abort(&state.pool, &app.id, &key).await;
+        audit(state, access, &app.id, "abandoned").await;
+        return Ok(AbandonReceipt {
+            operation_key: key,
+            project_id: app.id,
+            status: "failed".to_string(),
+        });
+    }
+    if !matches!(embargo.phase.as_str(), "staging" | "aborting") {
         audit(state, access, &app.id, "denied").await;
         return Err(ApiError::conflict_code(
-            "transfer_destination_embargoed",
+            "transfer_claim_not_running",
             format!(
-                "the write embargo is {:?}; only staging can be abandoned",
+                "the destination embargo is {:?}; a completed staged copy needs the release path, not abandon",
                 embargo.phase
             ),
         ));
     }
-    let abort_token = crate::models::new_id();
-    match crate::db::embargo::begin_abort(
-        &state.pool,
-        &app.id,
-        &embargo.generation,
-        &token,
-        &abort_token,
-    )
-    .await
-    .map_err(db_internal)?
-    {
-        crate::db::embargo::AbortOutcome::Aborting(_) => {}
-        crate::db::embargo::AbortOutcome::Unsettled(count) => {
-            audit(state, access, &app.id, "denied").await;
-            return Err(ApiError::conflict_code(
-                "transfer_claim_unsettled",
-                format!("{count} staging effects are unsettled; the staged copy cannot be deleted"),
-            ));
-        }
-        crate::db::embargo::AbortOutcome::Missing => {
-            audit(state, access, &app.id, "denied").await;
-            return Err(ApiError::conflict_code(
-                "transfer_destination_embargo_missing",
-                "the write embargo disappeared; no cleanup is authorized",
-            ));
-        }
-        crate::db::embargo::AbortOutcome::Refused => {
-            audit(state, access, &app.id, "denied").await;
-            return Err(ApiError::conflict_code(
-                "transfer_claim_lost",
-                "the staging claim no longer owns the write embargo; nothing was abandoned",
-            ));
-        }
-    }
-    let closed = sqlx::query(
-        "UPDATE transfer_import SET status = 'failed', finished_at = ? \
-         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
-         AND started_at = ?",
-    )
-    .bind(crate::models::now_iso())
-    .bind(&app.id)
-    .bind(&key)
-    .bind(&token)
-    .execute(&state.pool)
-    .await
-    .map_err(db_internal)?;
-    if closed.rows_affected() != 1 {
+    // A retry in `aborting` uses the token the abort already owns; a first
+    // abandon uses the running claim's token (or the token still stored on
+    // the row after a crash between closing the claim and moving the phase).
+    let claim_token = if embargo.phase == "aborting" {
+        embargo.claim_token.clone()
+    } else if let Some((_, token)) = &row {
+        Some(token.clone())
+    } else {
+        embargo.claim_token.clone()
+    };
+    let Some(claim_token) = claim_token else {
         audit(state, access, &app.id, "denied").await;
         return Err(ApiError::conflict_code(
-            "transfer_claim_lost",
-            "another caller closed or reclaimed this import claim; nothing was abandoned",
+            "transfer_claim_missing",
+            "the staging claim token is gone; no abort can be attributed",
         ));
+    };
+    let terminal = settle_attempt(state, &app, &key, &embargo.generation, &claim_token).await?;
+    match terminal {
+        Terminal::Settled => {
+            audit(state, access, &app.id, "abandoned").await;
+            Ok(AbandonReceipt {
+                operation_key: key,
+                project_id: app.id,
+                status: "failed".to_string(),
+            })
+        }
+        Terminal::Unresolved(reason) => {
+            audit(state, access, &app.id, "failed").await;
+            Err(unresolved_error(&reason))
+        }
+        Terminal::Unsettled(count) => {
+            audit(state, access, &app.id, "denied").await;
+            Err(unsettled_error(count))
+        }
+        Terminal::NotOwner => {
+            audit(state, access, &app.id, "denied").await;
+            Err(ApiError::conflict_code(
+                "transfer_claim_lost",
+                "the staging claim no longer owns the write embargo; nothing was abandoned",
+            ))
+        }
     }
-
-    if let Err(error) = clear_destination(state, &app).await {
-        audit(state, access, &app.id, "failed").await;
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "transfer import abandon cleanup failed; the destination may hold partial objects"
-        );
-        return Err(ApiError::internal_fixed(
-            "runner closed the claim but could not clear the destination",
-        ));
-    }
-    let finished =
-        crate::db::embargo::finish_abort(&state.pool, &app.id, &embargo.generation, &abort_token)
-            .await
-            .map_err(db_internal)?;
-    if finished.is_none() {
-        return Err(ApiError::internal_fixed(
-            "runner cleared the destination but could not close its write embargo",
-        ));
-    }
-    audit(state, access, &app.id, "abandoned").await;
-    Ok(AbandonReceipt {
-        operation_key: key,
-        project_id: app.id,
-        status: "failed".to_string(),
-    })
 }
 
 /// The stale-resume proof. It runs inside the claim's `BEGIN IMMEDIATE`
@@ -2061,6 +2330,9 @@ async fn prove_resumable(
         ));
     }
     for (reason, sql) in EMPTY_SQL {
+        // Any armed effect, including this attempt's own, is an unknown
+        // remote outcome. A stale token or a re-keyed row is never proof that
+        // it is safe to reclaim over it; keep every byte.
         let found: Option<i64> = sqlx::query_scalar(*sql)
             .bind(project_id)
             .fetch_optional(&mut **tx)
@@ -2358,40 +2630,16 @@ async fn claim(
     Ok(Claim::Run(token))
 }
 
-/// Leave a freshly claimed key unused (a storage precondition failed before
-/// any destination write), so the same key may retry after the operator
-/// clears the destination.
-async fn release_claim(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
-    let _ = sqlx::query(
-        "DELETE FROM transfer_import WHERE project_id = ? AND operation_key = ? \
-         AND status = 'running' AND started_at = ?",
-    )
-    .bind(project_id)
-    .bind(key)
-    .bind(token)
-    .execute(pool)
-    .await;
-}
-
-/// Close the claim this caller owns. Token-fenced, so an old caller can never
-/// close a newer claim after a stale-lease reclaim.
-async fn mark_failed(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
-    let _ = sqlx::query(
-        "UPDATE transfer_import SET status = 'failed', finished_at = ? \
-         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
-         AND started_at = ?",
-    )
-    .bind(crate::models::now_iso())
-    .bind(project_id)
-    .bind(key)
-    .bind(token)
-    .execute(pool)
-    .await;
-}
-
-/// Settle a `cleanup` claim without installing anything. This path owns only
-/// the exact persisted scratch operation; it never enters `install`, never
-/// touches git/fleet/destination state, and never clears a newer install.
+/// Settle a `cleanup` claim without installing anything.
+///
+/// The dedicated scratch obligation keeps its own durable lease and credential
+/// accounting: it is settled only after the reap reports success *and* the
+/// exact operation prefix has no credential row, with a database error never
+/// read as "empty". Once scratch is settled, a destination that may hold
+/// attempt bytes is resolved through the same abort path as abandon (clear,
+/// settle its one batch row, finish); a failed clear suspends `aborting` and
+/// the explicit abandon retry finishes it. Nothing here revisits a `staged`
+/// copy.
 async fn settle_cleanup_claim(
     state: &AppState,
     access: &Access,
@@ -2412,11 +2660,16 @@ async fn settle_cleanup_claim(
             "detached D1 scratch cleanup is pending but its prefix is unavailable",
         ));
     };
-    // One serialized owner for the bounded network reap.
-    if !crate::db::claim_transfer_cleanup(&state.pool, &scope)
+    // One serialized owner for the bounded network reap. A database failure
+    // is not contention: it must never be mistaken for an owned lease or for
+    // a settled obligation.
+    let owned = crate::db::claim_transfer_cleanup(&state.pool, &scope)
         .await
-        .unwrap_or(false)
-    {
+        .map_err(|error| {
+            tracing::warn!(error = %error, "detached D1 cleanup lease failed");
+            ApiError::internal("detached D1 cleanup state is unavailable")
+        })?;
+    if !owned {
         return Err(ApiError::conflict_code(
             "transfer_d1_cleanup_pending",
             "another cleanup owns this detached D1 scratch operation",
@@ -2442,51 +2695,132 @@ async fn settle_cleanup_claim(
     .await
     .map(|result| result.is_ok())
     .unwrap_or(false);
-    let mut settled = cleaned;
+    let mut scratch_settled = cleaned;
     if cleaned {
-        let _ =
+        // The exact scope release is the first definitive acknowledgement.
+        if let Err(error) =
             crate::host::credentials::release_transfer_scratch(&state.pool, &state.config, &scope)
-                .await;
-        // A row already marked revoking needs the normal sweep; run it now
-        // and require the exact operation prefix to be credential-free.
-        let rows = crate::db::scoped_credentials_for_prefix(&state.pool, &prefix)
-            .await
-            .unwrap_or_default();
-        if !rows.is_empty() {
-            let _ = crate::host::credentials::sweep(&state.pool, &state.config).await;
-            settled = crate::db::scoped_credentials_for_prefix(&state.pool, &prefix)
                 .await
-                .unwrap_or_default()
-                .is_empty();
+        {
+            tracing::warn!(error = %format!("{error:#}"), "transfer scratch key release failed");
+            scratch_settled = false;
+        }
+        if scratch_settled {
+            // A row already marked revoking needs the normal sweep; run it
+            // and then prove the exact operation prefix has no row at all.
+            // `sweep` reports 0 on its own list failure, so its count is not
+            // evidence; the scoped read is.
+            match crate::db::scoped_credentials_for_prefix(&state.pool, &prefix).await {
+                Ok(rows) if rows.is_empty() => {}
+                Ok(_) => {
+                    let _ = crate::host::credentials::sweep(&state.pool, &state.config).await;
+                    scratch_settled = match crate::db::scoped_credentials_for_prefix(
+                        &state.pool,
+                        &prefix,
+                    )
+                    .await
+                    {
+                        Ok(rows) => rows.is_empty(),
+                        Err(error) => {
+                            tracing::warn!(error = %error, "transfer scratch credential read failed");
+                            false
+                        }
+                    };
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "transfer scratch credential read failed");
+                    scratch_settled = false;
+                }
+            }
         }
     }
-    let _ = crate::db::release_transfer_cleanup(&state.pool, &scope).await;
-    if settled {
-        let _ = sqlx::query(
-            "UPDATE transfer_import SET status = 'failed', finished_at = ? \
-             WHERE project_id = ? AND operation_key = ? AND status = 'cleanup'",
-        )
-        .bind(crate::models::now_iso())
-        .bind(&app.id)
-        .bind(key)
-        .execute(&state.pool)
-        .await;
+    if let Err(error) = crate::db::release_transfer_cleanup(&state.pool, &scope).await {
+        // The lease expires on its own; settlement is unaffected.
+        tracing::warn!(error = %error, "detached D1 cleanup lease release failed");
+    }
+    if !scratch_settled {
         audit(state, access, &app.id, "failed").await;
         return Err(ApiError::conflict_code(
-            "transfer_d1_cleanup_settled",
-            "detached D1 scratch cleanup is settled; start a new operationKey for the import",
+            "transfer_d1_cleanup_pending",
+            "detached D1 scratch cleanup is still pending; retry this operationKey after it settles",
         ));
     }
-    audit(state, access, &app.id, "failed").await;
-    Err(ApiError::conflict_code(
-        "transfer_d1_cleanup_pending",
-        "detached D1 scratch cleanup is still pending; retry this operationKey after it settles",
-    ))
+
+    // Scratch is settled. The destination may still hold attempt bytes or an
+    // armed batch row (a cancelled install, or a gate before the first PUT).
+    let embargo = crate::db::embargo::get(&state.pool, &app.id)
+        .await
+        .map_err(db_internal)?
+        .ok_or_else(|| {
+            ApiError::conflict_code(
+                "transfer_destination_embargo_missing",
+                "the destination's write embargo disappeared; no cleanup is authorized",
+            )
+        })?;
+    let destination = match embargo.phase.as_str() {
+        // A staged copy is a completed import; this route only settles its
+        // old scratch and must never delete it.
+        "staged" | "aborted" | "quarantine" => Terminal::Settled,
+        "staging" => {
+            let reset = crate::db::embargo::reset_staging_without_intent(
+                &state.pool,
+                &app.id,
+                key,
+                embargo.claim_token.as_deref().ok_or_else(|| {
+                    ApiError::internal("the staging claim token is gone during cleanup")
+                })?,
+            )
+            .await
+            .map_err(db_internal)?;
+            if reset {
+                Terminal::Settled
+            } else {
+                let token = embargo.claim_token.clone().unwrap_or_default();
+                settle_attempt(state, app, key, &embargo.generation, &token).await?
+            }
+        }
+        "aborting" => {
+            let token = embargo.claim_token.clone().unwrap_or_default();
+            settle_attempt(state, app, key, &embargo.generation, &token).await?
+        }
+        phase => Terminal::Unresolved(format!(
+            "the destination embargo is {phase:?}; its cleanup is not reachable here"
+        )),
+    };
+    if let Terminal::NotOwner = destination {
+        audit(state, access, &app.id, "denied").await;
+        return Err(ApiError::conflict_code(
+            "transfer_claim_lost",
+            "the staging claim no longer owns this destination; nothing was cleared",
+        ));
+    }
+    // The scratch claim is closed either way; anything the destination abort
+    // could not prove stays `unsettled` and is not deletable.
+    close_claim_after_abort(&state.pool, &app.id, key).await;
+    match destination {
+        Terminal::Settled => {
+            audit(state, access, &app.id, "failed").await;
+            Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_settled",
+                "detached D1 scratch and the destination attempt are settled; delete this destination and create it again (its one operationKey cannot be reused)",
+            ))
+        }
+        Terminal::Unresolved(reason) => {
+            audit(state, access, &app.id, "failed").await;
+            Err(unresolved_error(&reason))
+        }
+        Terminal::Unsettled(count) => {
+            audit(state, access, &app.id, "denied").await;
+            Err(unsettled_error(count))
+        }
+        Terminal::NotOwner => unreachable!("not-owner already returned above"),
+    }
 }
 
 /// Keep the operation resumable after a durable cleanup obligation: no
 /// receipt, no permanent failure, and a retry with the same key may finish
-/// the owned scratch cleanup. Token-fenced like [`mark_failed`].
+/// the owned scratch cleanup. Token-fenced, so an old caller never closes a
+/// newer claim.
 async fn mark_cleanup(pool: &sqlx::SqlitePool, project_id: &str, key: &str, token: &str) {
     let _ = sqlx::query(
         "UPDATE transfer_import SET status = 'cleanup', finished_at = NULL \
@@ -2579,7 +2913,27 @@ async fn complete(
                 .into(),
         });
     }
+    // Every destination effect was cleared only by its own successful reply.
+    // Any row still here is an ambiguous outcome: completion must not absorb
+    // it into a committed receipt.
+    let unresolved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_data_intent WHERE app_id = ?")
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| Failure::Internal(error.into()))?;
+    if unresolved > 0 {
+        return Err(Failure::Conflict {
+            code: "transfer_claim_unsettled",
+            message: format!(
+                "{unresolved} destination effect(s) still have an unknown outcome; nothing was committed"
+            ),
+        });
+    }
     for (reason, sql) in EMPTY_SQL {
+        if *reason == "armed data intents" {
+            continue;
+        }
         let found: Option<i64> = sqlx::query_scalar(*sql)
             .bind(project_id)
             .fetch_optional(&mut *tx)
@@ -2714,19 +3068,83 @@ fn clear_was_called_for(app_id: &str) -> bool {
 /// Clear the destination's portable state: its fleet prefix and its git
 /// repository (objects, manifest, local mirror). Used after a failed install
 /// and on abandon; a proven-clean stale resume never calls it.
-async fn clear_destination(state: &AppState, app: &App) -> anyhow::Result<()> {
+///
+/// Each deletion phase is one armed effect, and the row is cleared only after
+/// that phase's own awaited call succeeded and the result was verified. A list,
+/// a timeout or a lost acknowledgement never stands in for the delete reply:
+/// the effect stays armed, `finish_abort` refuses, and the guarded delete stays
+/// closed.
+async fn clear_destination(
+    state: &AppState,
+    app: &App,
+    generation: &str,
+    claim_token: &str,
+    abort_token: &str,
+) -> Result<(), Failure> {
     #[cfg(test)]
     if let Ok(mut ids) = CLEARED_APP_IDS.lock() {
         ids.push(app.id.clone());
     }
-    let (bucket, fleet_prefix) =
-        split_fleet_bucket(&app.fleet_bucket).map_err(|failure| anyhow::anyhow!("{failure}"))?;
+    let (bucket, fleet_prefix) = split_fleet_bucket(&app.fleet_bucket)?;
     let fleet_prefix = fleet_prefix.trim_matches('/');
     if fleet_prefix.is_empty() {
-        anyhow::bail!("the destination fleet bucket names no prefix");
+        return Err(Failure::Internal(anyhow::anyhow!(
+            "the destination fleet bucket names no prefix"
+        )));
     }
-    s3::s3_rm_prefix_verified(&state.config, bucket, &format!("{fleet_prefix}/")).await?;
-    state.wal.purge(&app.slug).await?;
+    let fleet = arm_cleanup_effect(
+        state,
+        app,
+        generation,
+        claim_token,
+        abort_token,
+        "clear-fleet",
+        crate::db::intent::Operation::Delete,
+    )
+    .await?;
+    s3::s3_rm_prefix_verified(&state.config, bucket, &format!("{fleet_prefix}/"))
+        .await
+        .map_err(Failure::Internal)?;
+    clear_effect(state, &fleet).await?;
+
+    let git = arm_cleanup_effect(
+        state,
+        app,
+        generation,
+        claim_token,
+        abort_token,
+        "clear-git",
+        crate::db::intent::Operation::Delete,
+    )
+    .await?;
+    state
+        .wal
+        .purge(&app.slug)
+        .await
+        .map_err(|error| Failure::Internal(error.into()))?;
+    // `purge` lists once and deletes; prove the outcome before acknowledging
+    // the cleanup effect.
+    let store = Store::new(
+        state.config.s3_endpoint.clone(),
+        bucket.to_string(),
+        state.config.aws_region.clone(),
+    );
+    let keys = Keys::runner(&state.config);
+    let git_prefix = format!("{}/", app.git_prefix.trim_matches('/'));
+    let remaining = storage::list(&store, &keys, &git_prefix).await?;
+    if !remaining.is_empty() {
+        return Err(Failure::Internal(anyhow::anyhow!(
+            "the destination git prefix still holds {} object(s)",
+            remaining.len()
+        )));
+    }
+    let mirror = crate::host::git_http::http_bare(&state.config, &app.slug);
+    if mirror.exists() {
+        return Err(Failure::Internal(anyhow::anyhow!(
+            "the destination git mirror was not removed"
+        )));
+    }
+    clear_effect(state, &git).await?;
     Ok(())
 }
 
@@ -4013,14 +4431,20 @@ mod tests {
             "the destination was never contacted"
         );
         assert!(h.state.wal.read_manifest("shop").await.unwrap().is_none());
-        let claim: (String,) = sqlx::query_as(
-            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
-        )
-        .bind(&dest.id)
-        .fetch_one(&h.state.pool)
-        .await
-        .unwrap();
-        assert_eq!(claim.0, "failed");
+        let claims: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM transfer_import WHERE project_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(claims, 0, "a pre-effect failure leaves the key unused");
+        let phase: (String,) =
+            sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "quarantine");
         assert_eq!(
             crate::db::get_project_state(&h.state.pool, &dest.id)
                 .await
@@ -4350,30 +4774,30 @@ mod tests {
                 .unwrap(),
             "held"
         );
-        let status_row: (String,) = sqlx::query_as(
-            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'import-1'",
-        )
-        .bind(&dest.id)
-        .fetch_one(&h.state.pool)
-        .await
-        .unwrap();
-        assert_eq!(status_row.0, "failed");
+        let claims: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM transfer_import WHERE project_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(claims, 0, "a pre-effect failure leaves the key unused");
+        let phase: (String,) =
+            sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "quarantine");
 
-        // The failed key is closed; a new key succeeds once the artifact is
-        // whole again, and nothing from the failed attempt survives.
-        let (status, error) = call_import(&h, &token, &dest, body).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{error}");
-        assert_eq!(error["code"], "transfer_import_failed");
+        // The same key is retryable once the artifact is whole again; the
+        // reset proved that no destination effect was launched.
         seed(
             &artifacts,
             &missing_key,
             &original,
             &[("content-type", "application/octet-stream")],
         );
-        let mut retry = import_body(&endpoint, &receipt);
-        retry["operationKey"] = json!("import-2");
-        reset_quarantine(&h, &dest, "import-2").await;
-        let (status, imported) = call_import(&h, &token, &dest, retry).await;
+        let (status, imported) = call_import(&h, &token, &dest, body).await;
         assert_eq!(status, StatusCode::OK, "{imported}");
         assert_eq!(
             stub_object(&h.s3_objects, "fleets/shop/r2/assets/logo.png").as_deref(),
@@ -5022,10 +5446,26 @@ mod tests {
             "partial mirror cleared"
         );
 
-        // The stuck key is closed; abandoning it again is a typed conflict.
-        let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{error}");
-        assert_eq!(error["code"], "transfer_claim_not_running");
+        // The abort committed; repeating it is a truthful replay, not an
+        // unknown outcome (a lost response must be recoverable).
+        let (status, replay) =
+            post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "failed");
+        let phase: (String,) =
+            sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "aborted");
+        let intents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM project_data_intent WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(intents, 0, "the batch row is settled before aborted");
 
         let (status, error) = post(
             &h,
@@ -5035,7 +5475,163 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
-        assert_eq!(error["code"], "transfer_claim_missing");
+        assert_eq!(error["code"], "transfer_destination_embargoed");
+    }
+
+    #[tokio::test]
+    async fn a_pre_effect_failure_resets_quarantine_and_the_same_key_succeeds() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let body = import_body(&endpoint, &receipt);
+        // A foreign object under the destination fleet prefix makes the fresh
+        // claim fail before any write. Nothing is owned, so the binding must
+        // return to quarantine and the same key must remain usable.
+        seed(
+            &h.s3_objects,
+            "fleets/shop/stray",
+            "foreign",
+            &[("content-type", "application/octet-stream")],
+        );
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_destination_not_empty");
+        let phase: (String, Option<String>) =
+            sqlx::query_as("SELECT phase, claim_token FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "quarantine", "no effect means no abort trap");
+        assert_eq!(phase.1, None);
+        let claims: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM transfer_import WHERE project_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(claims, 0, "the key is unused");
+        let intents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM project_data_intent WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(intents, 0);
+
+        h.s3_objects.lock().unwrap().remove("fleets/shop/stray");
+        let (status, imported) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{imported}");
+        let phase: (String,) =
+            sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "staged");
+        let intents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM project_data_intent WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(intents, 0, "every effect is acknowledged before completion");
+        let (status, replay) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, imported);
+    }
+
+    #[tokio::test]
+    async fn a_resume_over_an_armed_effect_keeps_bytes_and_blocks_abort_and_delete() {
+        let (h, endpoint, artifacts) = artifact_harness().await;
+        let (receipt, dest, _) = export_fixture(&h, &endpoint, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let mut body = import_body(&endpoint, &receipt);
+        body["operationKey"] = json!("stuck");
+        let hash = import_hash(&h, &dest, &body).await;
+        let generation: String =
+            sqlx::query_scalar("SELECT generation FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        let stale = "2020-01-01T00:00:00.000Z";
+        sqlx::query(
+            "UPDATE project_write_embargo SET phase = 'staging', operation_key = 'stuck', \
+             claim_token = ? WHERE app_id = ?",
+        )
+        .bind(stale)
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'stuck', 'test', ?, 'running', NULL, ?, NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .bind(stale)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        // A launched PUT whose reply was lost leaves its effect armed.
+        crate::db::intent::arm_staging(
+            &h.state.pool,
+            &dest.id,
+            &generation,
+            stale,
+            "put:fleets/shop/cells/cell-a/state/dead.sst",
+            crate::db::intent::Operation::Put,
+        )
+        .await
+        .unwrap();
+        seed(
+            &h.s3_objects,
+            "fleets/shop/cells/cell-a/state/dead.sst",
+            "partial",
+            &[("content-type", "application/octet-stream")],
+        );
+
+        // Reclaim must not adopt or re-key an unknown effect.
+        let (status, error) = call_import(&h, &token, &dest, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_resume_unproven");
+        let phase: (String,) =
+            sqlx::query_as("SELECT phase FROM project_write_embargo WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase.0, "staging");
+        let intents: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM project_data_intent WHERE app_id = ?")
+                .bind(&dest.id)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(intents, 1);
+        assert!(
+            stub_object(&h.s3_objects, "fleets/shop/cells/cell-a/state/dead.sst").is_some(),
+            "an ambiguous effect keeps every byte"
+        );
+
+        // The abort refuses before any delete; the typed answer says so.
+        let path = format!("/v2/projects/{}/transfer/import/abandon", dest.id);
+        let (status, error) = post(&h, &path, Some(&token), json!({"operationKey": "stuck"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_claim_unsettled");
+        assert!(
+            stub_object(&h.s3_objects, "fleets/shop/cells/cell-a/state/dead.sst").is_some(),
+            "no delete ran"
+        );
+        assert!(
+            crate::service::fence::require_deletable(&h.state.pool, &dest.id)
+                .await
+                .is_err(),
+            "the generic delete stays closed"
+        );
     }
 
     #[tokio::test]

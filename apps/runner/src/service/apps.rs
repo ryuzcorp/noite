@@ -820,8 +820,9 @@ pub async fn delete(state: &AppState, id: &str) -> Result<Deletion, ApiError> {
         .map_err(|e| delete_read_error(id, e))?;
     // A delete purges the very prefixes a mover copies: a fenced project
     // must be resumed (or the fence abandoned) before it can be destroyed.
-    // A destination embargo allows only its guarded delete phases; an active
-    // staged import must be abandoned first.
+    // A destination embargo allows only its settled delete phases; an active
+    // staged import must be abandoned first. This admission is re-checked
+    // after the deploy claim and the project lifecycle lock below.
     crate::service::fence::require_deletable(&state.pool, &app.id).await?;
     if !DELETIONS.begin(&app.id) {
         return Ok(Deletion::InProgress);
@@ -882,6 +883,14 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
             "delete failed: a deploy is still in flight; retry the delete shortly",
         ));
     };
+    // Serialize the rest with every transfer import/abandon and fence
+    // operation on this app: a transfer that already owns the lock finishes
+    // first, and its settled phase is what the recheck below sees. The order
+    // is deploy claim -> lifecycle lock (transfer paths take the lifecycle
+    // lock only; quiesce takes the deploy claim only), so there is no cycle.
+    // The guard lives until the row is deleted, so no transfer can claim into
+    // these prefixes between the proof and the purge.
+    let _lifecycle = super::project_lock::acquire(&app.id).await;
     // The fence check in `delete` ran before this claim. A quiesce can have
     // certified while the claim was queued behind a deploy; re-check now that
     // no other owner exists, or the purge would destroy the source the fence

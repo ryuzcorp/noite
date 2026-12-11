@@ -158,13 +158,13 @@ async fn import_handler(
     params(("project_id" = String, Path, description = "Destination project id")),
     request_body = AbandonBody,
     responses(
-        (status = 200, description = "The stuck claim is closed failed, the staged copy is cleared, and the embargo is aborted; guarded delete is the exit", body = AbandonReceipt),
+        (status = 200, description = "The exact attempt's abort is settled: every fleet/git delete was acknowledged, and the embargo is aborted (or already was, for an idempotent retry); guarded delete is the exit", body = AbandonReceipt),
         (status = 400, description = "Malformed operation key"),
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not project:deploy for this destination"),
         (status = 404, description = "No such destination project"),
-        (status = 409, description = "No matching embargo, no claim for this key, the claim is not running, an unsettled staging effect, or a concurrent reclaim (typed codes: transfer_destination_embargo_missing, transfer_destination_embargoed, transfer_claim_missing, transfer_claim_not_running, transfer_claim_unsettled, transfer_claim_lost)"),
-        (status = 500, description = "The claim closed but the destination cleanup failed, or a datastore failure")
+        (status = 409, description = "No matching embargo, no attributable claim token, an armed effect without a definitive reply, a completed staged copy, or a concurrent reclaim (typed codes: transfer_destination_embargo_missing, transfer_destination_embargoed, transfer_claim_missing, transfer_claim_unsettled, transfer_claim_lost). An armed effect is never re-keyed or cleared by this route and blocks deletion"),
+        (status = 500, description = "A datastore failure while reading/admitting the abort")
     ),
     security(("grant" = []))
 )]
