@@ -4926,6 +4926,7 @@ mod tests {
                 "NOITE_EDGE_AUTH_TIMEOUT_MS",
                 "NOITE_EDGE_AUTH_COOKIES",
                 "NOITE_EDGE_AUTH_CHALLENGE_PATH",
+                "NOITE_EDGE_AUTH_REPORT_PATH",
                 "NOITE_EDGE_AUTH_OWNER",
                 "NOITE_EXTERNAL_INGRESS_UID",
                 // The canary probe path reads a plain string var; a test-set
