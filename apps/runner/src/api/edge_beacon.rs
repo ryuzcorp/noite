@@ -22,8 +22,8 @@
 //! [`crate::service::browser_telemetry::submit_beacon`].
 
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{FromRequestParts, State};
+use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
 
@@ -31,12 +31,31 @@ use crate::host::env_gate::COOKIE_NAME;
 use crate::service::browser_telemetry::{submit_beacon, BeaconIdentity, BeaconRejection};
 use crate::AppState;
 
-/// Whether the direct TCP peer is loopback — the only hop allowed to
-/// set trusted beacon identity. `ConnectInfo` is present in production
-/// (`into_make_service_with_connect_info`); a missing peer reads as
-/// untrusted, never loopback.
-fn peer_is_loopback(peer: Option<SocketAddr>) -> bool {
-    peer.is_some_and(|addr| addr.ip().to_canonical().is_loopback())
+/// The direct TCP peer, loopback or a 403 rejection — as a
+/// `FromRequestParts` extractor declared BEFORE the body extractor, so
+/// the trust gate runs before a single body byte is buffered: a
+/// non-loopback peer (or none: absent reads untrusted, never loopback)
+/// cannot make the runner spend buffers, budgets, or writes. Parts
+/// extractors run ahead of the consuming `Bytes` extractor in axum.
+pub(crate) struct LoopbackPeer;
+
+impl<S> FromRequestParts<S> for LoopbackPeer
+where
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let loopback = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .is_some_and(|addr| addr.0.ip().to_canonical().is_loopback());
+        if loopback {
+            Ok(LoopbackPeer)
+        } else {
+            Err((StatusCode::FORBIDDEN, "untrusted hop"))
+        }
+    }
 }
 
 /// One header value as trimmed text, when present and valid UTF-8.
@@ -81,18 +100,13 @@ fn refuse(status: StatusCode, text: &'static str) -> Response {
 /// record/drop path; 403 untrusted hop or foreign origin; 404 unknown
 /// project/env; 401 gated preview without the cookie; 413 past the
 /// 16 KiB body cap; 400 bad JSON; 429 past a budget (+ `Retry-After`).
-/// The direct TCP peer, via the shared infallible wrapper (axum 0.8 has
-/// no `Option<T>` extractor): present in production, absent in some
-/// router tests — and absent reads untrusted, never loopback.
+/// Parts extractors (the loopback gate) run before the body is read.
 pub async fn beacon(
     State(state): State<AppState>,
-    peer: crate::api::farol_auth::PeerIp,
+    _peer: LoopbackPeer,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !peer_is_loopback(peer.0) {
-        return refuse(StatusCode::FORBIDDEN, "untrusted hop");
-    }
     let identity = BeaconIdentity {
         project_id: header_str(&headers, "x-noite-beacon-project")
             .unwrap_or_default()

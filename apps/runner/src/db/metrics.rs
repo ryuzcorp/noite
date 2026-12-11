@@ -301,6 +301,46 @@ pub async fn beacon_budget_hit(
     Ok(row.map_or(1, |(n,)| n))
 }
 
+/// The per-client beacon-budget subject: HMAC-SHA256 of the client IP
+/// keyed by the instance master key (the same root every other
+/// sealed/derived secret uses, `Config::require_master_key`),
+/// domain-separated with the app id as associated data — so the raw IP
+/// never reaches the budget table and subjects cannot be enumerated
+/// offline even though the IPv4 space is small. Fail-closed fallback:
+/// with no master key loaded (test configs, a boot that has not set
+/// one) or no attested IP, every client shares the per-project
+/// `_shared` subject — honest degradation, never an unkeyed hash
+/// pretending to be private; the per-project budget still bounds the
+/// flood.
+pub fn client_subject(
+    cfg: &crate::config::Config,
+    app_id: &str,
+    client_ip: Option<&str>,
+) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let shared = || format!("beacon-client:{app_id}:_shared");
+    let Some(ip) = client_ip else {
+        return shared();
+    };
+    let Some(key) = cfg.master_key.as_ref() else {
+        return shared();
+    };
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("hmac accepts any key");
+    mac.update(b"beacon-client-v1\n");
+    mac.update(app_id.as_bytes());
+    mac.update(b"\n");
+    mac.update(ip.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("beacon-client:{app_id}:{hex}")
+}
+
+/// The per-project beacon-budget subject.
+pub fn project_subject(app_id: &str) -> String {
+    format!("beacon-app:{app_id}")
+}
+
 /// One fleet's breakdown over the window: per-kind totals sorted by requests
 /// desc, top 10 with the rest folded into a trailing `(other)`. One grouped
 /// scan serves all four cards, like `list_app_metrics` serves the charts.
@@ -696,11 +736,9 @@ pub async fn delete_environment_telemetry(
 }
 
 /// Drop every telemetry row of one app, across all its environments: the
-/// same tables [`delete_environment_telemetry`] clears per environment.
-/// Runs where the app's own data is wiped (the delete path and the purge
-/// resume pass), so a deleted app's rows never linger until the retention
-/// prune — which keeps hourly rows 720 h and never touches some of these
-/// tables. Idempotent: a second run deletes nothing.
+/// same tables [`delete_environment_telemetry`] clears per environment,
+/// plus the app's beacon-budget counters (keyed by subject, not `app_id`,
+/// so they cannot ride [`APP_ID_TELEMETRY_TABLES`]).
 pub async fn delete_app_telemetry(pool: &SqlitePool, app_id: &str) -> sqlx::Result<u64> {
     let mut n = 0;
     for table in APP_ID_TELEMETRY_TABLES {
@@ -712,6 +750,23 @@ pub async fn delete_app_telemetry(pool: &SqlitePool, app_id: &str) -> sqlx::Resu
         .await?;
         n += res.rows_affected();
     }
+    // Beacon budgets expire hourly and prune on their own writes, but a
+    // deleted app's subjects must not linger for a successor reusing the
+    // id space: drop both subject shapes (`beacon-app:<app>` exact,
+    // `beacon-client:<app>:…` by prefix — `substr`, never `LIKE`, so app
+    // id bytes cannot act as wildcards).
+    let app_subject = project_subject(app_id);
+    let client_prefix = format!("beacon-client:{app_id}:");
+    let res = sqlx::query(
+        "DELETE FROM metrics.beacon_budget \
+         WHERE subject = ? OR substr(subject, 1, ?) = ?",
+    )
+    .bind(&app_subject)
+    .bind(client_prefix.len() as i64)
+    .bind(&client_prefix)
+    .execute(pool)
+    .await?;
+    n += res.rows_affected();
     Ok(n)
 }
 
@@ -1085,6 +1140,43 @@ mod tests {
             .await
             .expect("delete");
         assert!(dim_rows(pool).await.is_empty());
+    }
+
+    /// The app delete also purges the app's beacon-budget subjects
+    /// (both shapes), leaving every other app's counters untouched.
+    #[tokio::test]
+    async fn delete_app_telemetry_purges_beacon_budgets() {
+        let db = FileDb::new().await;
+        let pool = &db.pool;
+        for subject in [
+            project_subject("app"),
+            "beacon-client:app:abc123".to_string(),
+            "beacon-client:app:_shared".to_string(),
+            project_subject("other"),
+            "beacon-client:other:abc123".to_string(),
+        ] {
+            sqlx::query(
+                "INSERT INTO metrics.beacon_budget (subject, window_start, count) \
+                 VALUES (?, '2026-11-13T07:00:00Z', 3)",
+            )
+            .bind(subject)
+            .execute(pool)
+            .await
+            .expect("seed budget");
+        }
+        delete_app_telemetry(pool, "app").await.expect("delete");
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT subject FROM metrics.beacon_budget ORDER BY subject")
+                .fetch_all(pool)
+                .await
+                .expect("remaining");
+        assert_eq!(
+            left,
+            vec![
+                "beacon-app:other".to_string(),
+                "beacon-client:other:abc123".to_string()
+            ]
+        );
     }
 
     /// The app-id purge covers every `app_id`-keyed metrics table: parse the

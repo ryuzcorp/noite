@@ -18,7 +18,6 @@
 //! drops run before budget spends, so bots and opt-outs burn no budget.
 
 use chrono::{DateTime, Utc};
-use sha2::{Digest, Sha256};
 
 use crate::api_error::ApiError;
 use crate::db;
@@ -84,10 +83,11 @@ pub fn is_beacon_bot(user_agent: &str) -> bool {
     matches!(device_classify(ua).0, "Bot" | "CLI")
 }
 
-/// Strip `?...`/`#...` off every URL-looking token (anything holding
-/// `://` or starting with `/`): ids and tokens in messages and stacks
-/// must never carry the query or fragment. Whitespace is preserved —
-/// unlike a split/join port, stack lines stay lines.
+/// Strip `?...`/`#...` off every path-bearing token (anything holding
+/// `/`): ids and tokens in messages and stacks must never carry the
+/// query or fragment, including relative paths like `a/b?x=1` that no
+/// scheme check would catch. Whitespace is preserved — unlike a
+/// split/join port, stack lines stay lines.
 pub fn scrub_url_query(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for chunk in text.split_inclusive(|c: char| c.is_whitespace()) {
@@ -99,7 +99,7 @@ pub fn scrub_url_query(text: &str) -> String {
                 .map(char::len_utf8)
                 .sum::<usize>();
         let (core, tail) = chunk.split_at(core_end);
-        let core = if core.contains("://") || core.starts_with('/') {
+        let core = if core.contains('/') {
             match core.find(['?', '#']) {
                 Some(cut) => &core[..cut],
                 None => core,
@@ -206,26 +206,6 @@ pub enum BeaconOutcome {
     Dropped,
 }
 
-/// The per-client budget subject: hashed so the raw IP never reaches the
-/// budget table, with the per-project shared fallback when the edge
-/// could not attest an IP (one flooder then bounds the project budget,
-/// never evades by spoofing).
-pub(crate) fn client_subject(app_id: &str, client_ip: Option<&str>) -> String {
-    match client_ip {
-        Some(ip) => {
-            let digest = Sha256::digest(ip.as_bytes());
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            format!("beacon-client:{app_id}:{hex}")
-        }
-        None => format!("beacon-client:{app_id}:_shared"),
-    }
-}
-
-/// The per-project budget subject.
-pub(crate) fn project_subject(app_id: &str) -> String {
-    format!("beacon-app:{app_id}")
-}
-
 /// `YYYY-MM-DDTHH:00:00Z` for an epoch-microsecond instant (the
 /// `app_hour_dim` bucket shape).
 fn hour_bucket(us: i64) -> String {
@@ -250,6 +230,11 @@ pub fn same_host_proof(origin: Option<&str>, sec_fetch_site: Option<&str>, host:
     let Some(origin) = origin else { return false };
     let after_scheme = origin.split("://").nth(1).unwrap_or(origin);
     let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    // A userinfo `@` makes the authority ambiguous (`host@evil` parses
+    // as userinfo `host` at real host `evil`): never same-host proof.
+    if authority.contains('@') {
+        return false;
+    }
 
     fn strip_port(a: &str) -> &str {
         // `host:port` — but a bracketed IPv6 literal carries its port
@@ -365,7 +350,7 @@ pub async fn submit_beacon(
     let prune_before = hour_bucket(now - 3_600_000_000);
     let client_count = db::beacon_budget_hit(
         &state.pool,
-        &client_subject(&app.id, identity.client_ip.as_deref()),
+        &db::client_subject(&state.config, &app.id, identity.client_ip.as_deref()),
         &window,
         &prune_before,
     )
@@ -378,7 +363,7 @@ pub async fn submit_beacon(
     }
     let project_count = db::beacon_budget_hit(
         &state.pool,
-        &project_subject(&app.id),
+        &db::project_subject(&app.id),
         &window,
         &prune_before,
     )
@@ -507,6 +492,12 @@ mod tests {
         assert!(scrubbed.contains("https://ex.test/app.js"), "{scrubbed}");
         let msg = scrub_url_query("failed /callback?code=abc123 now");
         assert_eq!(msg, "failed /callback now");
+        // Any token holding `/` scrubs, including relative paths with
+        // no scheme and no leading slash.
+        assert_eq!(
+            scrub_url_query("went a/b?token=secret and x/y#frag done"),
+            "went a/b and x/y done"
+        );
     }
 
     #[test]
@@ -550,6 +541,18 @@ mod tests {
             None,
             "app.example.com"
         ));
+        // A userinfo `@` in the authority is never same-host proof,
+        // whichever side of it the real host sits on.
+        assert!(!same_host_proof(
+            Some("https://app.example.com@evil.example.com/"),
+            None,
+            "app.example.com"
+        ));
+        assert!(!same_host_proof(
+            Some("https://user@app.example.com/"),
+            None,
+            "app.example.com"
+        ));
         assert!(!same_host_proof(
             None,
             Some("cross-site"),
@@ -560,10 +563,32 @@ mod tests {
 
     #[test]
     fn subjects_never_carry_the_raw_ip() {
-        let subject = client_subject("app-1", Some("203.0.113.7"));
+        let cfg = crate::config::config_for_tests();
+        let subject = db::client_subject(&cfg, "app-1", Some("203.0.113.7"));
         assert!(subject.starts_with("beacon-client:app-1:"));
         assert!(!subject.contains("203.0.113.7"), "{subject}");
-        assert_eq!(client_subject("app-1", None), "beacon-client:app-1:_shared");
-        assert_eq!(project_subject("app-1"), "beacon-app:app-1");
+        assert_eq!(
+            db::client_subject(&cfg, "app-1", Some("203.0.113.7")),
+            subject,
+            "the HMAC is deterministic for one key+app+ip"
+        );
+        assert_ne!(
+            db::client_subject(&cfg, "app-2", Some("203.0.113.7")),
+            subject,
+            "the app id is associated data: no cross-app subject reuse"
+        );
+        assert_eq!(
+            db::client_subject(&cfg, "app-1", None),
+            "beacon-client:app-1:_shared"
+        );
+        assert_eq!(db::project_subject("app-1"), "beacon-app:app-1");
+        // No master key: fail closed to the shared subject, never an
+        // unkeyed hash of the IP.
+        let mut keyless = crate::config::config_for_tests();
+        keyless.master_key = None;
+        assert_eq!(
+            db::client_subject(&keyless, "app-1", Some("203.0.113.7")),
+            "beacon-client:app-1:_shared"
+        );
     }
 }

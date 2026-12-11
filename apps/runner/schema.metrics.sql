@@ -51,10 +51,12 @@ CREATE TABLE IF NOT EXISTS metrics.app_hour_dim (
   PRIMARY KEY (app_id, environment_id, bucket_hour, kind, value)
 );
 -- DB-backed beacon intake budgets (direct ingress): one counter per
--- (subject, hour window). Subjects are `beacon-client:<app>:<sha256(ip)>`
--- (or the per-app `_shared` fallback when the edge attested no client IP)
--- and `beacon-app:<app>`; raw IPs never reach this table. The metrics
--- schema only ever creates, applied at boot, so it needs no version bump.
+-- (subject, hour window). Subjects are `beacon-client:<app>:<hmac(ip)>`
+-- (HMAC-SHA256 keyed by the instance master key, app id as associated
+-- data; the per-app `_shared` fallback when no key is loaded or the
+-- edge attested no client IP) and `beacon-app:<app>`; raw IPs never
+-- reach this table. The metrics schema only ever creates, applied at
+-- boot, so it needs no version bump.
 CREATE TABLE IF NOT EXISTS metrics.beacon_budget (
   subject TEXT NOT NULL,
   window_start TEXT NOT NULL,

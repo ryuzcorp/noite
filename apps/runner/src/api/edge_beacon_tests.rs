@@ -118,6 +118,12 @@ async fn beacon_refuses_non_loopback_peers() {
         .collect();
     let (status, _) = beacon(&h, Some(loopback()), &no_project, &error_body("boom")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // The peer gate runs before the body is buffered: an oversize body
+    // from a remote peer answers 403 (untrusted hop), never 413 — the
+    // runner does not spend its buffer on a peer it will refuse.
+    let fat = "x".repeat(17 * 1024);
+    let (status, _) = beacon(&h, Some(remote()), &valid_headers(&app.id, None), &fat).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     h.finish().await;
 }
 
@@ -288,7 +294,7 @@ async fn beacon_budgets_answer_429_with_retry_after() {
         }
     };
     seed(
-        crate::service::browser_telemetry::client_subject(&app.id, Some("203.0.113.9")),
+        crate::db::client_subject(&h.state.config, &app.id, Some("203.0.113.9")),
         600,
     )
     .await;
@@ -307,11 +313,7 @@ async fn beacon_budgets_answer_429_with_retry_after() {
     // Project budget on a fresh app: the per-client budget is untouched
     // yet the project window refuses.
     let app2 = h.seed_app("beacon-budget-app").await;
-    seed(
-        crate::service::browser_telemetry::project_subject(&app2.id),
-        10_000,
-    )
-    .await;
+    seed(crate::db::project_subject(&app2.id), 10_000).await;
     let (status, headers) = beacon(
         &h,
         Some(loopback()),

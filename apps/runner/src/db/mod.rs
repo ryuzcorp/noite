@@ -120,11 +120,12 @@ pub use instance_setting::{
 };
 pub use metrics::{
     app_hour_lat, backfill_trace_request, beacon_budget_hit, clear_telemetry_replay_if,
-    delete_app_telemetry, delete_environment_telemetry, delete_metric_watermarks_for,
-    delete_metric_watermarks_for_slug, get_app_hour, get_metric_watermarks, get_telemetry_replay,
-    last_request_us, list_app_logs, list_app_metrics, list_hour_breakdown, prune_app_hours,
-    prune_app_logs, record_hour_dims, replace_app_hour, replace_app_hour_lat, replace_app_logs,
-    set_metric_watermarks, set_telemetry_replay, AccessTrace, AppHourValues, DimKind,
+    client_subject, delete_app_telemetry, delete_environment_telemetry,
+    delete_metric_watermarks_for, delete_metric_watermarks_for_slug, get_app_hour,
+    get_metric_watermarks, get_telemetry_replay, last_request_us, list_app_logs, list_app_metrics,
+    list_hour_breakdown, project_subject, prune_app_hours, prune_app_logs, record_hour_dims,
+    replace_app_hour, replace_app_hour_lat, replace_app_logs, set_metric_watermarks,
+    set_telemetry_replay, AccessTrace, AppHourValues, DimKind,
 };
 #[cfg(test)]
 pub(crate) use metrics::{count_app_telemetry_rows, count_slug_mark_rows, seed_app_telemetry_rows};
