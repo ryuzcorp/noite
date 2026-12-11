@@ -384,15 +384,17 @@ fn errors_block() -> Vec<String> {
     out
 }
 
-/// The edge access log: JSON lines with one-time secrets redacted from the
-/// logged URI (Caddy `query` filter, matching the pinned caddy v2.11.9
-/// `QueryFilter` syntax): the `invite` token on registration links
-/// (`/login?invite=…`), the `code` on preview hand-backs
-/// (`/__noite/preview-auth?code=…`) and the one-time `noite_look` token
-/// on look links (`?noite_look=…`; the header carrier logs nothing, but
-/// the query carrier must never sit in a log file either). All are
-/// single-use, but none must ever sit in a log file. Path and everything
-/// else log as before, so the access ingest keeps working on the same
+/// The edge access log: JSON lines with one-time secrets redacted
+/// (Caddy `query` and header `delete` filters, matching the pinned
+/// caddy v2.11.9 filter syntax): the `invite` token on registration
+/// links (`/login?invite=…`), the `code` on preview hand-backs
+/// (`/__noite/preview-auth?code=…`) and the one-time `noite_look`
+/// token on look links. Look tokens travel both as `?noite_look=…`
+/// and as the preferred `X-Noite-Look` header, and the access log
+/// records the request headers as received (before any handler
+/// strips them), so both carriers are deleted. All are single-use,
+/// but none must ever sit in a log file. Path and everything else
+/// log as before, so the access ingest keeps working on the same
 /// shape.
 fn access_log_block(cfg: &Config) -> Vec<String> {
     vec![
@@ -406,6 +408,7 @@ fn access_log_block(cfg: &Config) -> Vec<String> {
         "\t\t\t\t\tdelete code".into(),
         "\t\t\t\t\tdelete noite_look".into(),
         "\t\t\t\t}".into(),
+        "\t\t\t\trequest>headers>X-Noite-Look delete".into(),
         "\t\t\t}".into(),
         "\t\t}".into(),
         "\t}".into(),
@@ -721,6 +724,11 @@ mod tests {
         // The one-time look token travels as `?noite_look=…` on look links:
         // it must never sit in the log either.
         assert!(out.contains("delete noite_look"), "{out}");
+        // The preferred look carrier is the `X-Noite-Look` header, and the
+        // access log records the original request headers as received
+        // (before the edge strips the token), so that header is deleted
+        // from the log too — consumed or not.
+        assert!(out.contains("request>headers>X-Noite-Look delete"), "{out}");
         // The filter wraps JSON: the ingest keeps parsing the same lines.
     }
 
