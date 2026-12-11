@@ -29,6 +29,7 @@ pub mod git_http;
 pub mod git_identity;
 pub mod git_policy;
 pub mod git_store;
+pub mod hosted_uids;
 pub mod import;
 pub mod isolation;
 pub mod logs;

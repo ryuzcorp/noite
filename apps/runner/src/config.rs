@@ -1165,6 +1165,11 @@ pub const BUILD_UID_BASE: u32 = 10030;
 pub const APP_UID_BASE: u32 = 200_000;
 /// Projects covered by the hosted uid range (one uid per project).
 pub const APP_UID_RANGE: u32 = 1024;
+/// Lowest hosted project uid: system and container users live below.
+pub const APP_UID_MIN: u32 = 100_000;
+/// Hosted project uids stay below this: container runtimes hand out subuids
+/// from 600000 up. Boot also refuses to materialize an end past it.
+pub const APP_UID_MAX_END: u32 = 600_000;
 /// Apps covered by the build uid range (one uid per app).
 pub const BUILD_UID_RANGE: u32 = 1024;
 
@@ -3405,15 +3410,15 @@ impl Config {
             let end = base.saturating_add(self.app_uid_range);
             // Hostile tenants read numeric ids: stay clear of system users
             // and of the subuid ranges container runtimes hand out below.
-            if base < 100_000 {
-                problems.push(
-                    "RUNNER_APP_UID_BASE must be >= 100000 (system and container users below)"
-                        .into(),
-                );
-            }
-            if end > 600_000 {
+            if base < APP_UID_MIN {
                 problems.push(format!(
-                    "RUNNER_APP_UID_BASE({base}) + RUNNER_APP_UID_RANGE({}) must stay below 600000",
+                    "RUNNER_APP_UID_BASE must be >= {APP_UID_MIN} (system and container users below)"
+                ));
+            }
+            if end > APP_UID_MAX_END {
+                problems.push(format!(
+                    "RUNNER_APP_UID_BASE({base}) + RUNNER_APP_UID_RANGE({}) must stay below \
+                     {APP_UID_MAX_END}",
                     self.app_uid_range
                 ));
             }
