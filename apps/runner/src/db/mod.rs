@@ -34,10 +34,12 @@ mod void_cohost;
 
 #[cfg(test)]
 pub use apps::clear_app_purges;
+#[cfg(test)]
+pub use apps::create_app_with_pending_and_state;
 pub use apps::{
     add_domain, advance_month_used, app_ids, clear_app_purges_for_app, count_apps_for_user,
-    create_app, create_app_with_pending, create_app_with_pending_and_state, current_month_window,
-    delete_app, delete_create_pending, domain_claim, finish_app_import, get_app, get_app_by_domain,
+    create_app, create_app_initial, create_app_with_pending, current_month_window, delete_app,
+    delete_create_pending, domain_claim, finish_app_import, get_app, get_app_by_domain,
     get_app_by_slug, get_app_limit, get_create_pending, get_project_edge, get_project_state,
     insert_look_token, last_edge_minute, last_edge_minutes, list_active_look_tokens, list_all_apps,
     list_app_domains, list_app_limits, list_apps, list_domains_for, list_project_edges,
@@ -45,8 +47,9 @@ pub use apps::{
     pending_purges, purge_app_ids, rebind_local_subdomains, record_edge_minutes, remove_domain,
     rename_app, rename_app_name, rename_app_slug, set_app_asleep, set_app_awake,
     set_app_import_source, set_app_limit, set_deployed_config, set_last_sync_sha, set_project_edge,
-    set_project_state, set_project_state_guarded, verified_domain_owner, verify_domain,
-    write_app_status, NewApp, NewCreatePending, VerifyOutcome, PROJECT_STATES,
+    set_project_retention, set_project_state, set_project_state_guarded, verified_domain_owner,
+    verify_domain, write_app_status, NewApp, NewCreatePending, NewLimits, VerifyOutcome,
+    PROJECT_STATES,
 };
 
 pub use apps::NewWriteEmbargo;

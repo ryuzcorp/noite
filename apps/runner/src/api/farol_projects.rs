@@ -820,12 +820,14 @@ fn idempotency_mismatch() -> ApiError {
 }
 
 /// MCP/HTTP shared mutation: create a project with slug, name, labels, and
-/// an optional initial limits/state policy. The policy is validated before
-/// the app row lands; the requested edge state and its consistent desire
-/// commit in the same transaction as the app row, while initial limits use
-/// the same service as the separate `PUT .../limits` mutation. Neither
-/// widens the create scope: an explicit limits or state needs its own
-/// instance scope.
+/// an optional initial limits/state/embargo policy. Every value is validated
+/// before the app row lands, and the requested edge state, consistent desire,
+/// initial limits, and transfer embargo commit in the same transaction as the
+/// app row. That is what lets a held transfer destination carry an initial
+/// limits policy at all: the ordinary `PUT .../limits` writer correctly
+/// refuses an embargoed project, so a post-create write could never succeed.
+/// Neither narrows nor widens the create scope: an explicit limits/state
+/// needs its own instance scope.
 /// Returns the project and whether this call created it (a repeated
 /// idempotency key returns the first call's project, uncreated).
 pub async fn create_project(
@@ -954,10 +956,30 @@ pub async fn create_project(
     let state = state.clone();
     let access = access.clone();
     let labels = body.labels.clone();
-    let limits = body.limits.clone();
+    let initial_limits = body.limits.as_ref().map(|limits| crate::db::NewLimits {
+        client_rpm: limits.client_rpm,
+        app_rpm: limits.app_rpm,
+        memory_mb: limits.memory_mb,
+        cpu_max_percent: limits.cpu_max_percent,
+        pids_max: limits.pids_max,
+        sleep_after_s: limits.sleep_after_s,
+        monthly_cap: limits.monthly_cap,
+        index_policy: limits
+            .index_policy
+            .as_deref()
+            .unwrap_or("index")
+            .to_string(),
+        log_retention_days: limits.log_retention_days,
+        backups_keep: limits.backups_keep,
+    });
     let initial_state = initial_state.map(str::to_string);
+    // The ordinary limits writer used to push the edge table after its own
+    // commit; an initial policy now commits inside create, so do the same
+    // best-effort push once the create is finished. A non-active create has
+    // already pushed from `service::apps`; a duplicate is harmless.
+    let push_edge = initial_limits.is_some();
     crate::service::detached::run(format!("create-request:{slug}"), async move {
-        create_project_inner(
+        let out = create_project_inner(
             &state,
             &access,
             &slug,
@@ -965,11 +987,21 @@ pub async fn create_project(
             &idem_key,
             &body_hash,
             &labels,
-            limits.as_ref(),
+            initial_limits,
             initial_state.as_deref(),
             embargo,
         )
-        .await
+        .await;
+        if out.is_ok() && push_edge {
+            if let Err(e) = crate::host::edge_table::push_routes(&state.pool, &state.config).await {
+                tracing::warn!(
+                    slug = %slug,
+                    error = %format!("{e:#}"),
+                    "edge push after create with initial limits"
+                );
+            }
+        }
+        out
     })
     .await
 }
@@ -1159,7 +1191,7 @@ async fn create_project_inner(
     idem_key: &str,
     body_hash: &str,
     labels: &BTreeMap<String, String>,
-    limits: Option<&PutLimitsBody>,
+    initial_limits: Option<crate::db::NewLimits>,
     initial_state: Option<&str>,
     embargo: Option<crate::service::apps::CreateEmbargo>,
 ) -> Result<(Project, bool), ApiError> {
@@ -1199,7 +1231,6 @@ async fn create_project_inner(
                 access,
                 &project_id,
                 labels,
-                limits,
                 idem_key,
                 body_hash,
                 false,
@@ -1225,6 +1256,7 @@ async fn create_project_inner(
         Some(identity),
         initial_state,
         embargo.clone(),
+        initial_limits.as_ref(),
     )
     .await
     {
@@ -1255,7 +1287,6 @@ async fn create_project_inner(
                         access,
                         &project_id,
                         labels,
-                        limits,
                         idem_key,
                         body_hash,
                         false,
@@ -1275,25 +1306,21 @@ async fn create_project_inner(
             return Err(e);
         }
     };
-    finalize_create(
-        state, access, &app.id, labels, limits, idem_key, body_hash, true,
-    )
-    .await
+    finalize_create(state, access, &app.id, labels, idem_key, body_hash, true).await
 }
 
-/// Apply the labels and limits to the project this key owns, then record the
+/// Apply the labels to the project this key owns, then record the
 /// receipt and drop the in-flight identity. Shared by a fresh create and by a
 /// retry resuming a project a crash left half-initialized. The requested
-/// initial edge state and its desire were committed with the app row, so this
-/// path never re-writes lifecycle and cannot reopen a concurrently held or
-/// quiesced project.
+/// initial edge state, its desire, and any initial limits were committed with
+/// the app row, so this path never re-writes lifecycle or policy and cannot
+/// reopen a concurrently held or quiesced project.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_create(
     state: &AppState,
     access: &Access,
     app_id: &str,
     labels: &BTreeMap<String, String>,
-    limits: Option<&PutLimitsBody>,
     idem_key: &str,
     body_hash: &str,
     created: bool,
@@ -1315,40 +1342,11 @@ async fn finalize_create(
         )
         .await;
     }
-    // Apply the initial policy through the same services as the separate
-    // mutations (its values were validated before the app row existed). A
-    // failure removes the project, so a retry starts clean instead of
-    // leaving a provisioned project with half its policy.
-    if let Some(limits) = limits {
-        let applied = crate::service::limits::set(
-            state,
-            app_id,
-            limits.client_rpm,
-            limits.app_rpm,
-            limits.memory_mb,
-            limits.cpu_max_percent,
-            limits.pids_max,
-            limits.sleep_after_s,
-            limits.monthly_cap,
-            limits.index_policy.clone(),
-            limits.log_retention_days,
-            limits.backups_keep,
-            Some("admin"),
-        )
-        .await;
-        if let Err(e) = applied {
-            return compensate_failed_finalize(
-                state,
-                access,
-                app_id,
-                idem_key,
-                body_hash,
-                "initial limits",
-                &e.to_string(),
-            )
-            .await;
-        }
-    }
+    // The initial limit policy is already committed with the app row, in the
+    // create transaction that also wrote the state/desire and any embargo.
+    // There is no post-create policy write here: the ordinary limits writer
+    // sits behind the fence and must keep refusing an embargoed destination,
+    // and a resumed create finds the rows its own transaction committed.
     let mut created = created;
     // Record the receipt last, but never overwrite an existing one: a
     // concurrent finalize of the same project leaves this key's receipt
@@ -5436,8 +5434,9 @@ mod tests {
         };
         let policy = normalize_initial_policy(Some("held"), Some(&limits));
         let body_hash = create_body_hash("policy-orphan", "Policy Orphan", &labels, &policy);
-        // The state a crash after the atomic app/state/pending commit leaves.
-        let app = db::create_app_with_pending_and_state(
+        // The state a crash after the atomic app/state/limits/pending commit
+        // leaves: the limit policy is already there, not re-applied on resume.
+        let app = db::create_app_initial(
             pool,
             &harness.state.config,
             db::NewApp {
@@ -5455,9 +5454,29 @@ mod tests {
             }),
             Some("held"),
             None,
+            Some(&db::NewLimits {
+                client_rpm: Some(77),
+                app_rpm: None,
+                memory_mb: None,
+                cpu_max_percent: None,
+                pids_max: None,
+                sleep_after_s: None,
+                monthly_cap: None,
+                index_policy: "noindex".into(),
+                log_retention_days: None,
+                backups_keep: None,
+            }),
         )
         .await
         .expect("seed crashed create");
+        assert_eq!(
+            db::get_app_limit(pool, &app.id)
+                .await
+                .expect("limit row")
+                .client_rpm,
+            Some(77),
+            "the create transaction committed the limit policy with the row"
+        );
         // Another key sees a taken slug, never this key's in-flight project.
         let (status, _, other) = created_project(
             &harness,
@@ -6094,6 +6113,189 @@ mod tests {
             db::get_project_state(pool, &app.id).await.expect("state"),
             "held"
         );
+        harness.finish().await;
+    }
+
+    /// A transfer destination created with initial limits commits the whole
+    /// policy in the create transaction, beside the held state, desired stop,
+    /// embargo, and in-flight identity. The ordinary limits writer stays
+    /// fenced (it must refuse this project), so there is no post-create write
+    /// that could fail; the same key then replays the committed project.
+    #[tokio::test]
+    async fn embargo_create_applies_initial_limits_atomically_and_replays() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+                Scope::ProjectRead,
+            ],
+        )
+        .await;
+        let key = "embargo-limits-1";
+        let gate = test_hooks::install_finalize_gate(key);
+        let body = serde_json::json!({
+            "slug": "embargo-limits",
+            "name": "Embargo Limits",
+            "labels": {"outer.owner": "user-dest"},
+            "limits": {
+                "clientRpm": 120,
+                "appRpm": 80,
+                "memoryMb": 256,
+                "cpuMaxPercent": 50,
+                "pidsMax": 128,
+                "sleepAfterS": 120,
+                "monthlyCap": 100000,
+                "indexPolicy": "noindex",
+                "logRetentionDays": 3,
+                "backupsKeep": 2,
+            },
+            "writeEmbargo": {
+                "kind": "transfer_destination",
+                "operationKey": "op-limits",
+            },
+            "idempotencyKey": key,
+        });
+        let first = post_project(&harness, bearer.clone(), body.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("finalize paused");
+        // Every policy row is visible with the app row, before finalize runs:
+        // a concurrent reader never sees a default-active/default-limits
+        // destination.
+        let app = db::get_app_by_slug(pool, "embargo-limits")
+            .await
+            .expect("lookup")
+            .expect("app row committed");
+        assert_eq!(
+            db::get_project_state(pool, &app.id).await.expect("state"),
+            "held"
+        );
+        assert_eq!(app.desired_state, DesiredState::Stopped);
+        let limit = db::get_app_limit(pool, &app.id).await.expect("limit row");
+        assert_eq!(limit.client_rpm, Some(120));
+        assert_eq!(limit.app_rpm, Some(80));
+        assert_eq!(limit.memory_mb, Some(256));
+        assert_eq!(limit.cpu_max_percent, Some(50));
+        assert_eq!(limit.pids_max, Some(128));
+        assert_eq!(limit.sleep_after_s, Some(120));
+        let edge = db::get_project_edge(pool, &app.id).await.expect("edge row");
+        assert_eq!(edge.index_policy, "noindex");
+        assert_eq!(edge.monthly_cap, Some(100000));
+        let retention = crate::service::limits::get_retention(pool, &app.id).await;
+        assert_eq!(retention.log_retention_days, Some(3));
+        assert_eq!(retention.backups_keep, Some(2));
+        let guard = db::embargo::get(pool, &app.id)
+            .await
+            .expect("guard read")
+            .expect("guard");
+        assert_eq!(guard.phase, "quarantine");
+        assert_eq!(guard.operation_key, "op-limits");
+        gate.release.notify_one();
+        let (status, created) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+            .await
+            .expect("create finished")
+            .expect("create task");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["id"], app.id, "{created}");
+        let (status, limits) = http(
+            &harness,
+            "GET",
+            &format!("/v2/projects/{}/limits", app.id),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{limits}");
+        assert_eq!(limits["clientRpm"], 120, "{limits}");
+        assert_eq!(limits["indexPolicy"], "noindex", "{limits}");
+        assert_eq!(limits["monthlyCap"], 100000, "{limits}");
+        assert_eq!(limits["logRetentionDays"], 3, "{limits}");
+        assert_eq!(limits["backupsKeep"], 2, "{limits}");
+        // A same-key retry neither creates a second project nor rewrites the
+        // committed policy.
+        let (status, replayed) =
+            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed["id"], app.id, "{replayed}");
+        let projects: (i64,) = sqlx::query_as("SELECT count(*) FROM app WHERE slug = ?")
+            .bind("embargo-limits")
+            .fetch_one(pool)
+            .await
+            .expect("app count");
+        assert_eq!(projects.0, 1, "one live project");
+        let receipts: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?")
+                .bind(key)
+                .fetch_one(pool)
+                .await
+                .expect("receipt count");
+        assert_eq!(receipts.0, 1, "exactly one receipt");
+        let limit = db::get_app_limit(pool, &app.id).await.expect("limit row");
+        assert_eq!(limit.client_rpm, Some(120), "replay left limits alone");
+        harness.finish().await;
+    }
+
+    /// An embargo create whose initial limits fail validation is refused
+    /// before any row: no project, acknowledgement, receipt, pending
+    /// identity, or embargo is left behind.
+    #[tokio::test]
+    async fn embargo_create_with_invalid_limits_leaves_nothing() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let bearer = scope_bearer(
+            pool,
+            &[
+                Scope::InstanceProjects,
+                Scope::InstanceLimits,
+                Scope::InstanceState,
+            ],
+        )
+        .await;
+        let key = "embargo-bad-limits-1";
+        let body = serde_json::json!({
+            "slug": "embargo-bad-limits",
+            "name": "Embargo Bad Limits",
+            "labels": {},
+            "limits": {"memoryMb": 1},
+            "writeEmbargo": {
+                "kind": "transfer_destination",
+                "operationKey": "op-bad",
+            },
+            "idempotencyKey": key,
+        });
+        let (status, refused) =
+            http(&harness, "POST", "/v2/projects", Some(&bearer), Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(
+            db::get_app_by_slug(pool, "embargo-bad-limits")
+                .await
+                .expect("slug lookup")
+                .is_none(),
+            "invalid limits must not create a project"
+        );
+        let pending: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_pending WHERE idem_key = ?")
+                .bind(key)
+                .fetch_one(pool)
+                .await
+                .expect("pending count");
+        assert_eq!(pending.0, 0, "no in-flight identity");
+        let receipts: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM project_create_idempotency WHERE idem_key = ?")
+                .bind(key)
+                .fetch_one(pool)
+                .await
+                .expect("receipt count");
+        assert_eq!(receipts.0, 0, "no receipt");
+        let guards: (i64,) = sqlx::query_as("SELECT count(*) FROM project_write_embargo")
+            .fetch_one(pool)
+            .await
+            .expect("embargo count");
+        assert_eq!(guards.0, 0, "no embargo row without a project");
         harness.finish().await;
     }
 }

@@ -402,6 +402,33 @@ where
     Ok(())
 }
 
+/// Replace a project's retention overrides. `None` columns mean the platform
+/// defaults. Generic over the executor so the create transaction and the
+/// ordinary `PUT .../limits` writer persist the same row shape.
+pub async fn set_project_retention<'e, E>(
+    db: E,
+    app_id: &str,
+    log_retention_days: Option<i64>,
+    backups_keep: Option<i64>,
+) -> sqlx::Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query(
+        "INSERT INTO project_retention (app_id, log_retention_days, backups_keep, updated_at) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT (app_id) DO UPDATE SET log_retention_days = excluded.log_retention_days, \
+         backups_keep = excluded.backups_keep, updated_at = excluded.updated_at",
+    )
+    .bind(app_id)
+    .bind(log_retention_days)
+    .bind(backups_keep)
+    .bind(now_iso())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Advance only the derived monthly counter of one project's edge policy, and
 /// only within the stored window: `MAX` keeps a retried or out-of-order pull
 /// from moving the baseline backwards, and the statement never touches
@@ -719,6 +746,26 @@ pub struct NewWriteEmbargo<'a> {
     pub generation: &'a str,
 }
 
+/// The initial per-app limits a create asks for, validated by
+/// `service::limits::validate_set` before any row exists. Persisted in the
+/// same transaction as the app row: a transfer-destination create commits
+/// held/stopped, its embargo, and this policy together, so it never has to
+/// pass the ordinary limits fence (which correctly refuses an embargoed
+/// project). The index policy is normalized to `index`/`noindex`.
+#[derive(Debug, Clone)]
+pub struct NewLimits {
+    pub client_rpm: Option<i64>,
+    pub app_rpm: Option<i64>,
+    pub memory_mb: Option<i64>,
+    pub cpu_max_percent: Option<i64>,
+    pub pids_max: Option<i64>,
+    pub sleep_after_s: Option<i64>,
+    pub monthly_cap: Option<i64>,
+    pub index_policy: String,
+    pub log_retention_days: Option<i64>,
+    pub backups_keep: Option<i64>,
+}
+
 /// Like [`create_app`], but when `pending` is set the app row and its
 /// in-flight create identity commit together, so the row can never exist
 /// without a name a retry can reconcile against.
@@ -753,6 +800,23 @@ pub async fn create_app_with_pending_and_state(
     pending: Option<&NewCreatePending<'_>>,
     initial_state: Option<&str>,
     embargo: Option<&NewWriteEmbargo<'_>>,
+) -> sqlx::Result<App> {
+    create_app_initial(pool, cfg, new, pending, initial_state, embargo, None).await
+}
+
+/// [`create_app_with_pending_and_state`] with the create body's initial
+/// limits written in the same transaction. The app row, its edge state, its
+/// transfer embargo, the in-flight create identity, and the limit/edge/
+/// retention rows commit or roll back together, so an observer can never see
+/// a project with only part of the policy it was created with.
+pub async fn create_app_initial(
+    pool: &SqlitePool,
+    cfg: &crate::config::Config,
+    new: NewApp<'_>,
+    pending: Option<&NewCreatePending<'_>>,
+    initial_state: Option<&str>,
+    embargo: Option<&NewWriteEmbargo<'_>>,
+    initial_limits: Option<&NewLimits>,
 ) -> sqlx::Result<App> {
     let id = new_id();
     let ts = now_iso();
@@ -818,6 +882,44 @@ pub async fn create_app_with_pending_and_state(
         .bind(pending.body_hash)
         .bind(&ts)
         .execute(&mut *tx)
+        .await?;
+    }
+    // The create body's initial limit policy lands with the app row. This is
+    // the only policy write a create makes: the ordinary `limits::set` path
+    // stays behind the fence, so an embargoed destination could never apply
+    // its limits after the fact.
+    if let Some(limits) = initial_limits {
+        set_app_limit(
+            &mut *tx,
+            &AppLimit {
+                app_id: id.clone(),
+                client_rpm: limits.client_rpm,
+                app_rpm: limits.app_rpm,
+                memory_mb: limits.memory_mb,
+                cpu_max_percent: limits.cpu_max_percent,
+                pids_max: limits.pids_max,
+                sleep_after_s: limits.sleep_after_s,
+            },
+        )
+        .await?;
+        set_project_edge(
+            &mut *tx,
+            &ProjectEdge {
+                app_id: id.clone(),
+                index_policy: limits.index_policy.clone(),
+                monthly_cap: limits.monthly_cap,
+                month_used: 0,
+                month_window: current_month_window(),
+                updated_at: ts.clone(),
+            },
+        )
+        .await?;
+        set_project_retention(
+            &mut *tx,
+            &id,
+            limits.log_retention_days,
+            limits.backups_keep,
+        )
         .await?;
     }
     tx.commit().await?;
