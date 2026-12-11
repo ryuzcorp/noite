@@ -1431,12 +1431,16 @@ fn can_manage_domains(access: &Access, project: &str) -> bool {
     access.allows(Scope::InstanceDomains, Some(project), None)
 }
 
-/// MCP/HTTP shared mutation: apply the present settings fields. The
-/// desired-state flip needs `project:deploy`; limit overrides are quotas
-/// (§4.2) and need `instance:limits`. Each applied step audits under its own
-/// action word, so a limits failure after a desired-state flip still leaves
-/// both rows. An explicit JSON `null` resets a limit to the platform
-/// default; an absent field leaves it alone.
+/// MCP/HTTP shared mutation: apply the present settings fields, gated
+/// per field class — the desired-state flip needs `project:deploy`;
+/// limit overrides (quotas, §4.2), the index policy and the
+/// browser-telemetry switch need `instance:limits`. A patch spanning
+/// both classes needs both scopes, and every scope check runs before
+/// any write, so a denied second check applies nothing. An empty patch
+/// keeps the `project:deploy` gate. Each applied step audits under its
+/// own action word, so a limits failure after a desired-state flip
+/// still leaves both rows. An explicit JSON `null` resets a limit to
+/// the platform default; an absent field leaves it alone.
 pub async fn patch_settings(
     state: &AppState,
     access: &Access,
@@ -1449,32 +1453,33 @@ pub async fn patch_settings(
         || body.cpu_max_percent.is_some()
         || body.pids_max.is_some()
         || body.sleep_after_s.is_some()
+        || body.monthly_cap.is_some()
+        || body.index_policy.is_some()
         || body.log_retention_days.is_some()
         || body.backups_keep.is_some();
     // The browser-telemetry switch rides the same instance-limits scope
     // bucket as the quotas (an instance policy knob, like `indexPolicy`).
     let telemetry_touched = body.browser_telemetry.is_some();
-    // The endpoint is a mutation either way: an empty patch still needs a
-    // write scope before it reads anything back.
-    let project = require_mutation(
-        &state.pool,
-        access,
-        "settings.update",
-        Scope::ProjectDeploy,
-        project,
-    )
-    .await?;
-    if limits_touched {
+    let instance_touched = limits_touched || telemetry_touched;
+    // Field-scoped baseline: `desired_state` alone (and, unchanged, an
+    // empty patch) needs only `project:deploy`; limits/telemetry alone
+    // need only `instance:limits`, so a service bearer holding
+    // `instance:limits` but not `project:deploy` can reach them. A patch
+    // spanning both classes requires both scopes. All checks run before
+    // any write, under the one `settings.update` denial word.
+    let project = if body.desired_state.is_some() || !instance_touched {
         require_mutation(
             &state.pool,
             access,
             "settings.update",
-            Scope::InstanceLimits,
-            &project,
+            Scope::ProjectDeploy,
+            project,
         )
-        .await?;
-    }
-    if telemetry_touched {
+        .await?
+    } else {
+        project.trim().to_string()
+    };
+    if instance_touched {
         require_mutation(
             &state.pool,
             access,
@@ -3652,6 +3657,203 @@ mod tests {
             .unwrap());
         harness.finish().await;
     }
+    /// Field-scoped settings gates: `instance:limits` alone reaches
+    /// telemetry/limits patches, `project:deploy` alone reaches only
+    /// the desired-state flip, a mixed patch needs both scopes and a
+    /// denied check writes nothing, and an empty patch keeps the
+    /// `project:deploy` gate.
+    #[tokio::test]
+    async fn settings_patch_gates_are_field_scoped() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("fieldgate").await;
+        let service = grant_access(pool, &[Scope::InstanceLimits], Resource::Instance).await;
+        let deployer = grant_access(
+            pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let before = crate::db::get_app(pool, &app.id).await.unwrap().unwrap();
+        // Telemetry-only and limits-only patches ride `instance:limits`
+        // alone: a service bearer without `project:deploy` reaches them.
+        let patched = patch_settings(
+            &harness.state,
+            &service,
+            &app.id,
+            PatchSettingsBody {
+                browser_telemetry: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("service telemetry-only patch");
+        assert!(!patched.browser_telemetry);
+        assert!(!crate::db::get_browser_telemetry(pool, &app.id)
+            .await
+            .unwrap());
+        let patched = patch_settings(
+            &harness.state,
+            &service,
+            &app.id,
+            PatchSettingsBody {
+                client_rpm: Some(Some(33)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("service limits-only patch");
+        assert_eq!(patched.limits.client_rpm, Some(33));
+        // The project grant is refused before any write on the same
+        // fields, and the refusal audits denied as `settings.update`.
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &deployer,
+                &app.id,
+                PatchSettingsBody {
+                    browser_telemetry: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(!crate::db::get_browser_telemetry(pool, &app.id)
+            .await
+            .unwrap());
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &deployer,
+                &app.id,
+                PatchSettingsBody {
+                    client_rpm: Some(Some(99)),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert_eq!(
+            service::limits::get(&harness.state, &app.id)
+                .await
+                .unwrap()
+                .client_rpm,
+            Some(33)
+        );
+        assert!(
+            outcomes(pool, "settings.update")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "denied"),
+            "refused field patches audit denied"
+        );
+        // A mixed patch missing either scope writes nothing: the deploy
+        // grant fails the `instance:limits` check after passing the
+        // desired-state check, and the service grant fails the deploy
+        // check first. Neither flips desired state or telemetry.
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &deployer,
+                &app.id,
+                PatchSettingsBody {
+                    desired_state: Some("stopped".into()),
+                    browser_telemetry: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &service,
+                &app.id,
+                PatchSettingsBody {
+                    desired_state: Some("stopped".into()),
+                    client_rpm: Some(Some(99)),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let after = crate::db::get_app(pool, &app.id).await.unwrap().unwrap();
+        assert_eq!(after.desired_state, before.desired_state);
+        assert!(!crate::db::get_browser_telemetry(pool, &app.id)
+            .await
+            .unwrap());
+        assert_eq!(
+            service::limits::get(&harness.state, &app.id)
+                .await
+                .unwrap()
+                .client_rpm,
+            Some(33)
+        );
+        // Desired-state-only is unchanged for the deploy grant.
+        let patched = patch_settings(
+            &harness.state,
+            &deployer,
+            &app.id,
+            PatchSettingsBody {
+                desired_state: Some("stopped".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy desired-state-only patch");
+        assert_eq!(patched.project.desired_state, "stopped");
+        assert!(!patched.browser_telemetry, "absent leaves the switch");
+        // An empty patch keeps the `project:deploy` gate: the service
+        // bearer is refused, the deploy grant reads back unchanged.
+        assert!(matches!(
+            patch_settings(
+                &harness.state,
+                &service,
+                &app.id,
+                PatchSettingsBody::default()
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let patched = patch_settings(
+            &harness.state,
+            &deployer,
+            &app.id,
+            PatchSettingsBody::default(),
+        )
+        .await
+        .expect("deploy empty patch");
+        assert_eq!(patched.project.desired_state, "stopped");
+        // Holding both scopes, the mixed patch applies in full.
+        let both = grant_access(
+            pool,
+            &[Scope::InstanceLimits, Scope::ProjectDeploy],
+            Resource::Instance,
+        )
+        .await;
+        let patched = patch_settings(
+            &harness.state,
+            &both,
+            &app.id,
+            PatchSettingsBody {
+                desired_state: Some("running".into()),
+                browser_telemetry: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("both-scopes mixed patch");
+        assert_eq!(patched.project.desired_state, "running");
+        assert!(patched.browser_telemetry);
+        harness.finish().await;
+    }
 
     /// `?source=browser` narrows the error list (and its counts) to
     /// browser-ingested issues; unset means every source.
@@ -3900,6 +4102,119 @@ mod tests {
             passthrough.to_string(),
             "name must match [A-Za-z_][A-Za-z0-9]*"
         );
+    }
+    /// The settings route is field-scoped over HTTP: an
+    /// `instance:limits` service bearer patches telemetry alone (200),
+    /// a project deploy bearer is refused the same patch (403, no
+    /// write), a mixed patch missing a scope writes nothing, and a
+    /// desired-state-only patch still rides `project:deploy`.
+    #[tokio::test]
+    async fn settings_patch_router_is_field_scoped() {
+        use crate::authority::Resource;
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("routergate").await;
+        let (service_bearer, _) =
+            grant_token(pool, &[Scope::InstanceLimits], Resource::Instance).await;
+        let (deployer_bearer, _) = grant_token(
+            pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let patch = |bearer: &str, body: serde_json::Value| {
+            Request::patch(format!("/v2/projects/{}/settings", app.id))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let before = crate::db::get_app(pool, &app.id).await.unwrap().unwrap();
+        // Service telemetry-only: 200, switch persisted off.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(patch(
+                &service_bearer,
+                serde_json::json!({"browserTelemetry": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["browserTelemetry"], false);
+        assert!(!crate::db::get_browser_telemetry(pool, &app.id)
+            .await
+            .unwrap());
+        // Project grant telemetry-only: 403 before the write, switch
+        // stays off and a denied `settings.update` row is left.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(patch(
+                &deployer_bearer,
+                serde_json::json!({"browserTelemetry": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!crate::db::get_browser_telemetry(pool, &app.id)
+            .await
+            .unwrap());
+        assert!(
+            outcomes(pool, "settings.update")
+                .await
+                .iter()
+                .any(|(outcome, _)| outcome == "denied"),
+            "refused router patch audits denied"
+        );
+        // Mixed patch from the service bearer (no `project:deploy`):
+        // 403 and nothing written — desired state and limits unchanged.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(patch(
+                &service_bearer,
+                serde_json::json!({"desiredState": "stopped", "clientRpm": 9}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let after = crate::db::get_app(pool, &app.id).await.unwrap().unwrap();
+        assert_eq!(after.desired_state, before.desired_state);
+        assert_eq!(
+            service::limits::get(&harness.state, &app.id)
+                .await
+                .unwrap()
+                .client_rpm,
+            None
+        );
+        // Desired-state-only rides the deploy grant unchanged: 200.
+        let response = harness
+            .router
+            .clone()
+            .oneshot(patch(
+                &deployer_bearer,
+                serde_json::json!({"desiredState": "stopped"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["project"]["desiredState"], "stopped");
+        assert_eq!(value["browserTelemetry"], false);
+        harness.finish().await;
     }
 
     #[tokio::test]
