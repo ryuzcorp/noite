@@ -143,7 +143,7 @@ pub async fn list_errors_stream(
         let app_id = scope.app_id.clone();
         let environment_id = scope.environment_id.clone();
         async move {
-            service::errors::list(&pool, &app_id, &environment_id, status, None)
+            service::errors::list(&pool, &app_id, &environment_id, Some(status), None)
                 .await
                 .ok()
                 .and_then(|list| serde_json::to_string(&list).ok())

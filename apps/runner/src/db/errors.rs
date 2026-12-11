@@ -296,27 +296,26 @@ pub async fn prune_error_events(
     Ok(res.rows_affected())
 }
 
-/// Issues in one status, most recently seen first. `source` narrows to one
-/// ingest source (`browser`, `sdk`, `uncaught`, `logged`); `None` is every
-/// source (the pre-filter behaviour).
+/// Newest first, across all statuses when unset. `server` groups the
+/// non-browser ingest sources without discarding the exact-source filters.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_error_issues(
     pool: &SqlitePool,
     app_id: &str,
     environment_id: &str,
-    status: IssueStatus,
+    status: Option<IssueStatus>,
     source: Option<&str>,
     limit: i64,
 ) -> sqlx::Result<Vec<ErrorIssue>> {
     sqlx::query_as::<_, ErrorIssue>(sqlx::AssertSqlSafe(format!(
         "SELECT {ISSUE_COLS} FROM metrics.app_error_issue \
-         WHERE app_id = ? AND environment_id = ? AND status = ? \
-           AND (? IS NULL OR source = ?) ORDER BY last_seen_us DESC LIMIT ?"
+         WHERE app_id = ?1 AND environment_id = ?2 AND (?3 IS NULL OR status = ?3) \
+           AND (?4 IS NULL OR source = ?4 OR (?4 = 'server' AND source <> 'browser')) \
+         ORDER BY last_seen_us DESC, fingerprint ASC LIMIT ?5"
     )))
     .bind(app_id)
     .bind(environment_id)
     .bind(status)
-    .bind(source)
     .bind(source)
     .bind(limit)
     .fetch_all(pool)
@@ -335,11 +334,11 @@ pub async fn count_error_issues(
 ) -> sqlx::Result<Vec<(IssueStatus, i64)>> {
     sqlx::query_as(
         "SELECT status, count(*) FROM metrics.app_error_issue \
-         WHERE app_id = ? AND environment_id = ? AND (? IS NULL OR source = ?) GROUP BY status",
+         WHERE app_id = ?1 AND environment_id = ?2 AND \
+           (?3 IS NULL OR source = ?3 OR (?3 = 'server' AND source <> 'browser')) GROUP BY status",
     )
     .bind(app_id)
     .bind(environment_id)
-    .bind(source)
     .bind(source)
     .fetch_all(pool)
     .await

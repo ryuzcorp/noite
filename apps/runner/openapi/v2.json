@@ -9382,6 +9382,7 @@
             }
           },
           {
+            "description": "open (default), resolved, ignored, or all.",
             "in": "query",
             "name": "status",
             "required": false,
@@ -9398,6 +9399,7 @@
             }
           },
           {
+            "description": "browser, server (all non-browser sources), or an exact ingest source.",
             "in": "query",
             "name": "source",
             "required": false,
@@ -9415,7 +9417,7 @@
                 }
               }
             },
-            "description": "One status's error issues with counts"
+            "description": "Error issues, status counts and trailing-hour fleet 5xx"
           }
         },
         "security": [

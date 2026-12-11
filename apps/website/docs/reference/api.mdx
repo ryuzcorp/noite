@@ -99,6 +99,14 @@ when the edge never counted a request).
 | `PATCH` | `/v2/projects/{id}/errors` (bulk triage) | `project:deploy` |
 | `GET` | `/v2/projects/{id}/events`, `/v2/events/stream` | `project:read` |
 
+`GET /v2/projects/{id}/errors` defaults to open issues. Use `status=all` to
+include resolved and ignored issues. `source=server` groups all non-browser
+sources. With a source filter, `counts` follows it and `totalCounts` covers
+all sources. `s5xxLastHour` counts fleet-served 5xx responses from the cutoff
+minute through the current minute, independent of filters. Collection starts
+at upgrade. Issue detail returns `hourlyStartMs`, the UTC start of the first
+hourly bucket in Unix milliseconds.
+
 To triage several issues atomically, PATCH `/v2/projects/{id}/errors` with
 `{"status":"resolved","fingerprints":["abc","def"]}`. Use `open`, `resolved`
 or `ignored` and 1–100 fingerprints of 1–64 bytes each. The response

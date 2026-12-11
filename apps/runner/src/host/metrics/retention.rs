@@ -111,6 +111,7 @@ async fn sweep_one(
         };
     }
     prune_us!("metrics.app_log", "ts_us");
+    prune_us!("metrics.app_5xx_minute", "minute_us");
     prune_us!("metrics.app_error_event", "ts_us");
     prune_us!("metrics.app_error_issue", "last_seen_us");
     prune_hour!("metrics.app_hour");

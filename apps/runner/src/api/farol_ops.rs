@@ -347,10 +347,12 @@ pub struct ScopeQuery {
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorListQuery {
+    /// open (default), resolved, ignored, or all.
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub environment_id: Option<String>,
+    /// browser, server (all non-browser sources), or an exact ingest source.
     #[serde(default)]
     pub source: Option<String>,
 }
@@ -921,7 +923,7 @@ pub async fn app_log_history(
     })
 }
 
-/// MCP/HTTP shared read: one status's error issues with counts. `status`
+/// MCP/HTTP shared read: filtered issues with counts. `status`
 /// defaults to `open`, like the v1 read.
 pub async fn error_list(
     state: &AppState,
@@ -930,9 +932,9 @@ pub async fn error_list(
     status: Option<&str>,
     environment: Option<&str>,
     source: Option<&str>,
-) -> Result<service::errors::ErrorIssueList, ApiError> {
+) -> Result<service::errors::ErrorOverview, ApiError> {
     require_project_read(access, project)?;
-    service::errors::list_for(
+    service::errors::overview(
         state,
         project.trim(),
         status.unwrap_or("open"),
@@ -1885,7 +1887,7 @@ async fn log_history_handler(
     get,
     path = "/v2/projects/{project_id}/errors",
     params(("project_id" = String, Path, description = "Project id"), ErrorListQuery),
-    responses((status = 200, description = "One status's error issues with counts", body = Object)),
+    responses((status = 200, description = "Error issues, status counts and trailing-hour fleet 5xx", body = Object)),
     security(("grant" = []))
 )]
 async fn error_list_handler(
@@ -1893,7 +1895,7 @@ async fn error_list_handler(
     Extension(access): Extension<Access>,
     Path(project_id): Path<String>,
     Query(query): Query<ErrorListQuery>,
-) -> Result<Json<service::errors::ErrorIssueList>, ApiError> {
+) -> Result<Json<service::errors::ErrorOverview>, ApiError> {
     let environment = query.environment_id.as_deref().filter(|s| !s.is_empty());
     error_list(
         &state,
@@ -3947,8 +3949,8 @@ mod tests {
         let all = error_list(&harness.state, &reader, &app.id, None, None, None)
             .await
             .expect("list all");
-        assert_eq!(all.issues.len(), 2);
-        assert_eq!(all.counts.open, 2);
+        assert_eq!(all.list.issues.len(), 2);
+        assert_eq!(all.list.counts.open, 2);
         let browser = error_list(
             &harness.state,
             &reader,
@@ -3959,9 +3961,56 @@ mod tests {
         )
         .await
         .expect("list browser");
-        assert_eq!(browser.issues.len(), 1);
-        assert_eq!(browser.issues[0].issue.fingerprint, "fp-browser");
-        assert_eq!(browser.counts.open, 1, "counts follow the filter");
+        assert_eq!(browser.list.issues.len(), 1);
+        assert_eq!(browser.list.issues[0].issue.fingerprint, "fp-browser");
+        assert_eq!(browser.list.counts.open, 1, "counts follow the filter");
+        assert_eq!(browser.total_counts.unwrap().open, 2);
+        crate::db::set_error_status(
+            &pool,
+            &app.id,
+            "",
+            &["fp-server"],
+            crate::models::IssueStatus::Resolved,
+            120,
+        )
+        .await
+        .unwrap();
+        for (fp, source) in [("fp-logged", "logged"), ("fp-sdk", "sdk")] {
+            crate::db::upsert_error_issue(
+                &pool, &app.id, "", fp, "Error", "boom", "", "", source, 1, 100, 100, None,
+            )
+            .await
+            .unwrap();
+        }
+        let server = error_list(
+            &harness.state,
+            &reader,
+            &app.id,
+            Some("all"),
+            None,
+            Some("server"),
+        )
+        .await
+        .unwrap();
+        let fps: Vec<_> = server
+            .list
+            .issues
+            .iter()
+            .map(|view| view.issue.fingerprint.as_str())
+            .collect();
+        assert_eq!(fps, ["fp-logged", "fp-sdk", "fp-server"]);
+        assert_eq!(server.list.counts.open, 2);
+        assert_eq!(server.list.counts.resolved, 1);
+        assert_eq!(server.total_counts.unwrap().open, 3);
+        let default = error_list(&harness.state, &reader, &app.id, None, None, None)
+            .await
+            .unwrap();
+        assert!(default
+            .list
+            .issues
+            .iter()
+            .all(|view| view.issue.fingerprint != "fp-server"));
+        assert_eq!(default.list.issues.len(), 3);
         harness.finish().await;
     }
 

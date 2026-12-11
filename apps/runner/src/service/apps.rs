@@ -3546,7 +3546,7 @@ mod tests {
     }
 
     /// Deleting an app drops every metrics row keyed to it — production and
-    /// environment rows in all eight telemetry tables, plus the slug's fleet
+    /// environment rows in every telemetry table, plus the slug's fleet
     /// marks — while a sibling app's rows survive untouched. Fails before the
     /// app-telemetry wipe: the rows stay until retention prunes them.
     #[tokio::test]
@@ -3605,7 +3605,7 @@ mod tests {
         );
         assert_eq!(
             crate::db::count_app_telemetry_rows(&state.pool, &keeper.id).await,
-            16,
+            18,
             "the surviving app keeps every seeded row"
         );
         assert_eq!(

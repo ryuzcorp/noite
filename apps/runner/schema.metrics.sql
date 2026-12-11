@@ -20,6 +20,15 @@ CREATE TABLE IF NOT EXISTS metrics.app_hour (
   cpu_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (app_id, environment_id, bucket_hour)
 );
+-- Sparse fleet failures only. UTC hours cannot answer a trailing-hour
+-- query at e.g. 10:37; no path, visitor or request identity is retained.
+CREATE TABLE IF NOT EXISTS metrics.app_5xx_minute (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  minute_us INTEGER NOT NULL,
+  n INTEGER NOT NULL,
+  PRIMARY KEY (app_id, environment_id, minute_us)
+);
 -- Fixed log-scale latency histogram behind the two percentiles: bucket 0 is
 -- `< 1 ms`, bucket k is `[2^(k-1), 2^k)` ms, and the top bucket absorbs the
 -- rest. One row per bucket actually hit bounds an hour to `LAT_BUCKETS` rows

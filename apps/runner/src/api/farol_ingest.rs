@@ -748,7 +748,7 @@ mod tests {
             pool,
             app_id,
             "",
-            crate::models::IssueStatus::Open,
+            Some(crate::models::IssueStatus::Open),
             None,
             200,
         )

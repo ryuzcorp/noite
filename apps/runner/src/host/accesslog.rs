@@ -692,6 +692,9 @@ async fn apply_line(tail: &mut Tail<'_>, l: &Line) -> anyhow::Result<()> {
             l.error,
         )
         .await?;
+        if l.error {
+            db::record_fleet_failure(&mut tx, &l.app_id, &l.environment_id, l.ts_us).await?;
+        }
         // An empty OS is a real slice of traffic (`Other`, `Bot`, `CLI`);
         // the classifier reports it empty, and the breakdown names it.
         let os = if l.os.is_empty() { "Other" } else { l.os };
@@ -1003,6 +1006,14 @@ mod tests {
             // A fleet that is down still leaves its upstream in the
             // placeholder; `handle_errors` marks the page it rendered.
             served_line("blog.localhost", 503, ts, Some(fleet), Some(fleet), true),
+            served_line(
+                "blog.localhost",
+                503,
+                ts + 1.0,
+                Some(fleet),
+                Some(fleet),
+                false,
+            ),
             // The `fallback`/`env-parked` route proxies to the runner's own
             // endpoint, and the table publishes the same address as the
             // route's upstream: both fields agree, yet no fleet answered.
@@ -1051,15 +1062,22 @@ mod tests {
             .await
             .expect("read hour")
             .expect("the served lines created the hour");
-        assert_eq!(row.requests, 2, "only the two fleet-served lines count");
+        assert_eq!(row.requests, 3, "only the fleet-served lines count");
         assert_eq!(
-            row.errors, 0,
+            row.errors, 1,
             "the edge's starting page is not an app error"
         );
         assert_eq!(
             row.last_request_us,
             (ts + 20.0) as i64 * 1_000_000,
             "the idle clock only sees a fleet-served request"
+        );
+        drop(conn);
+        assert_eq!(
+            crate::db::fleet_failures_last_hour(&pool, "app-id", "", ts as i64 * 1_000_000)
+                .await
+                .unwrap(),
+            1
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

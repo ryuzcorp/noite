@@ -80,7 +80,7 @@ async fn browser_issues(h: &Harness, app: &App, env: &str) -> usize {
         &h.state.pool,
         &app.id,
         env,
-        crate::models::IssueStatus::Open,
+        Some(crate::models::IssueStatus::Open),
         Some("browser"),
         200,
     )
@@ -368,7 +368,7 @@ async fn beacon_error_is_scrubbed_before_storage() {
         &h.state.pool,
         &app.id,
         "",
-        crate::models::IssueStatus::Open,
+        Some(crate::models::IssueStatus::Open),
         Some("browser"),
         200,
     )

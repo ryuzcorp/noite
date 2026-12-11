@@ -35,6 +35,18 @@ pub struct ErrorIssueList {
     pub counts: ErrorCounts,
 }
 
+/// Project reads also expose unfiltered tab totals and the fleet failure
+/// count. Keep the stream's two-second poll free of these extra queries.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorOverview {
+    #[serde(flatten)]
+    pub list: ErrorIssueList,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_counts: Option<ErrorCounts>,
+    pub s5xx_last_hour: i64,
+}
+
 /// One stored occurrence with its frames/logs parsed from their JSON text.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,11 +79,12 @@ pub struct ErrorEventView {
 pub struct ErrorIssueDetail {
     pub issue: ErrorIssueView,
     pub events: Vec<ErrorEventView>,
+    #[serde(rename = "hourlyStartMs")]
+    pub hourly_start_ms: i64,
 }
 
 /// The last 24 UTC hour buckets, oldest first (`app_error_hour` keys).
-fn error_hour_keys() -> Vec<String> {
-    let now = chrono::Utc::now();
+fn error_hour_keys(now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
     (0..24)
         .rev()
         .map(|h| {
@@ -100,18 +113,18 @@ fn with_hourly(issue: ErrorIssue, hourly: Vec<i64>) -> ErrorIssueView {
     ErrorIssueView { issue, hourly }
 }
 
-/// One status's issues (newest first, each with its 24 h series) plus the
+/// Selected issues (newest first, each with its 24 h series) plus the
 /// per-status counts: the `errors.list` result and the errors stream frame.
 /// Takes the pool so the SSE poller can call it without an `AppState`.
 pub async fn list(
     pool: &sqlx::SqlitePool,
     app_id: &str,
     environment_id: &str,
-    status: IssueStatus,
+    status: Option<IssueStatus>,
     source: Option<&str>,
 ) -> sqlx::Result<ErrorIssueList> {
     let source = source.filter(|s| !s.trim().is_empty());
-    let keys = error_hour_keys();
+    let keys = error_hour_keys(chrono::Utc::now());
     let (issues, counts, hours) = tokio::try_join!(
         db::list_error_issues(pool, app_id, environment_id, status, source, 200),
         db::count_error_issues(pool, app_id, environment_id, source),
@@ -127,19 +140,57 @@ pub async fn list(
             with_hourly(issue, hourly)
         })
         .collect();
+    Ok(ErrorIssueList {
+        issues,
+        counts: error_counts(&counts),
+    })
+}
+
+fn error_counts(counts: &[(IssueStatus, i64)]) -> ErrorCounts {
     let count = |wanted: IssueStatus| {
         counts
             .iter()
             .find(|(status, _)| *status == wanted)
             .map_or(0, |(_, n)| *n)
     };
-    Ok(ErrorIssueList {
-        issues,
-        counts: ErrorCounts {
-            open: count(IssueStatus::Open),
-            resolved: count(IssueStatus::Resolved),
-            ignored: count(IssueStatus::Ignored),
+    ErrorCounts {
+        open: count(IssueStatus::Open),
+        resolved: count(IssueStatus::Resolved),
+        ignored: count(IssueStatus::Ignored),
+    }
+}
+
+pub async fn overview(
+    state: &AppState,
+    id: &str,
+    status: &str,
+    environment: Option<&str>,
+    source: Option<&str>,
+) -> Result<ErrorOverview, ApiError> {
+    let status = match status {
+        "all" => None,
+        other => Some(parse_status(other)?),
+    };
+    let scope = super::observe::telemetry_scope(&state.pool, id, environment).await?;
+    let app = &scope.app_id;
+    let env = &scope.environment_id;
+    let source = source.filter(|s| !s.trim().is_empty());
+    let (list, total_counts, s5xx_last_hour) = tokio::try_join!(
+        list(&state.pool, app, env, status, source),
+        async {
+            if source.is_none() {
+                return Ok(None);
+            }
+            let rows = db::count_error_issues(&state.pool, app, env, None).await?;
+            Ok(Some(error_counts(&rows)))
         },
+        db::fleet_failures_last_hour(&state.pool, app, env, chrono::Utc::now().timestamp_micros()),
+    )
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(ErrorOverview {
+        list,
+        total_counts,
+        s5xx_last_hour,
     })
 }
 
@@ -164,7 +215,7 @@ pub async fn list_for(
         &state.pool,
         &scope.app_id,
         &scope.environment_id,
-        status,
+        Some(status),
         source,
     )
     .await
@@ -192,7 +243,8 @@ pub async fn get(
         Ok(None) => return Err(ApiError::not_found("error not found")),
         Err(e) => return Err(ApiError::internal(e.to_string())),
     };
-    let keys = error_hour_keys();
+    let now = chrono::Utc::now();
+    let keys = error_hour_keys(now);
     let (events, hours) = tokio::try_join!(
         db::list_error_events(
             &state.pool,
@@ -255,6 +307,7 @@ pub async fn get(
     Ok(ErrorIssueDetail {
         issue: with_hourly(issue, hourly),
         events,
+        hourly_start_ms: (now.timestamp().div_euclid(3600) - 23) * 3_600_000,
     })
 }
 

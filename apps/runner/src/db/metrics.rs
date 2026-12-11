@@ -402,6 +402,47 @@ fn fold_top_ten(mut entries: Vec<(String, i64)>) -> Vec<(String, i64)> {
     top
 }
 
+const MINUTE_US: i64 = 60_000_000;
+
+pub async fn record_fleet_failure(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    environment_id: &str,
+    ts_us: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO metrics.app_5xx_minute (app_id, environment_id, minute_us, n) \
+                 VALUES (?, ?, ?, 1) ON CONFLICT(app_id, environment_id, minute_us) \
+                 DO UPDATE SET n = n + 1",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(ts_us / MINUTE_US * MINUTE_US)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Include the cutoff minute and the current partial minute.
+pub async fn fleet_failures_last_hour(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    now_us: i64,
+) -> sqlx::Result<i64> {
+    let minute = now_us / MINUTE_US * MINUTE_US;
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(n), 0) FROM metrics.app_5xx_minute \
+        WHERE app_id = ? AND environment_id = ? AND minute_us BETWEEN ? AND ?",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(minute - 60 * MINUTE_US)
+    .bind(minute)
+    .fetch_one(pool)
+    .await
+}
+
 /// Drop hourly counters past retention: the rows, every histogram bucket
 /// that fed them, and the breakdown that rode the same lines.
 pub async fn prune_app_hours(pool: &SqlitePool, older_than_hour: &str) -> sqlx::Result<u64> {
@@ -416,6 +457,11 @@ pub async fn prune_app_hours(pool: &SqlitePool, older_than_hour: &str) -> sqlx::
         .await?
         .rows_affected();
     n += sqlx::query("DELETE FROM metrics.app_hour_dim WHERE bucket_hour < ?")
+        .bind(older_than_hour)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    n += sqlx::query("DELETE FROM metrics.app_5xx_minute WHERE minute_us < unixepoch(?) * 1000000")
         .bind(older_than_hour)
         .execute(pool)
         .await?
@@ -705,6 +751,7 @@ const APP_ID_TELEMETRY_TABLES: &[&str] = &[
     "metrics.app_hour",
     "metrics.app_hour_lat",
     "metrics.app_hour_dim",
+    "metrics.app_5xx_minute",
     "metrics.app_log",
     "metrics.app_error_issue",
     "metrics.app_error_event",
@@ -773,7 +820,7 @@ pub async fn delete_app_telemetry(pool: &SqlitePool, app_id: &str) -> sqlx::Resu
 /// Seed one telemetry row per (table, environment) for tests that prove a
 /// delete drops exactly its app's rows: production (`""`) plus `env_id` in
 /// every [`APP_ID_TELEMETRY_TABLES`] table, plus the slug's own and the
-/// `env_label` fleet's marks — 16 app rows and 4 mark rows.
+/// `env_label` fleet's marks.
 #[cfg(test)]
 pub(crate) async fn seed_app_telemetry_rows(
     pool: &SqlitePool,
@@ -814,6 +861,14 @@ pub(crate) async fn seed_app_telemetry_rows(
         .execute(pool)
         .await
         .expect("seed app_hour_dim");
+        record_fleet_failure(
+            &mut pool.acquire().await.expect("connection"),
+            app_id,
+            env,
+            1,
+        )
+        .await
+        .expect("seed minute");
         sqlx::query(
             "INSERT INTO metrics.app_log (app_id, environment_id, ts_us, body) VALUES (?, ?, 1, 'line')",
         )
@@ -922,6 +977,49 @@ pub(crate) async fn count_slug_mark_rows(pool: &SqlitePool, slug: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failures_cross_hour_boundaries_but_never_fleets() {
+        let db = FileDb::new().await;
+        let pool = &db.pool;
+        let now = 97 * MINUTE_US + 12_345;
+        let mut conn = pool.acquire().await.unwrap();
+        for (app, env, ago) in [
+            ("a", "", 61),
+            ("a", "", 60),
+            ("a", "", 1),
+            ("a", "", 1),
+            ("a", "", 0),
+            ("a", "", -1),
+            ("a", "other", 1),
+            ("b", "", 1),
+        ] {
+            record_fleet_failure(&mut conn, app, env, now - ago * MINUTE_US)
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        assert_eq!(
+            fleet_failures_last_hour(pool, "a", "", now).await.unwrap(),
+            4
+        );
+        prune_app_hours(pool, "1970-01-01T01:00:00Z").await.unwrap();
+        assert_eq!(
+            fleet_failures_last_hour(pool, "a", "", now).await.unwrap(),
+            3
+        );
+        delete_environment_telemetry(pool, "a", "").await.unwrap();
+        assert_eq!(
+            fleet_failures_last_hour(pool, "a", "", now).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            fleet_failures_last_hour(pool, "a", "other", now)
+                .await
+                .unwrap(),
+            1
+        );
+    }
 
     /// P1: a replay queued while the tick was reading the row must not be
     /// deleted by the tick's later clear. The old unconditional `DELETE` did
