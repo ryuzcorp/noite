@@ -2337,14 +2337,76 @@ mod tests {
     use crate::api::tests::Harness;
     use crate::config::{config_for_tests, TransferScratch};
     use crate::host::credentials::{
-        release_transfer_scratch, transfer_scratch_credentials, Credentials, ProviderSetting,
-        StoreAccess,
+        release_transfer_scratch, transfer_scratch_credentials, CredentialProvider, Credentials,
+        MintedKey, ProviderSetting, StoreAccess,
     };
     use crate::service::transfer::{
         destination_key, CellView, Counts, D1View, DestinationView, ExportReceipt, GitView,
         Manifest, ObjectEntry, ProjectDoc, ProjectHead, SecretsView, SnapshotView, SourceView,
         WakeView, EXCLUDED, MANIFEST_FORMAT, PROJECT_FORMAT, SNAPSHOT_DETAIL,
     };
+    use futures::future::BoxFuture;
+    use std::sync::Mutex;
+
+    /// One production mint observed by the delegating test provider. It keeps
+    /// only the issued key material so the fixture can reuse the real
+    /// production key; the store, provider and acknowledgements are the real
+    /// ones.
+    struct ObservedMint {
+        bucket: String,
+        prefix: String,
+        access_key: String,
+        secret_key: String,
+        session_token: Option<String>,
+    }
+
+    /// Delegates every credential operation to the installed provider and
+    /// records only successful mints in memory. Never prints or mocks a
+    /// store/ack.
+    struct ObservingProvider {
+        inner: Arc<dyn CredentialProvider>,
+        mints: Arc<Mutex<Vec<ObservedMint>>>,
+    }
+
+    impl CredentialProvider for ObservingProvider {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn install_tag(&self) -> &str {
+            self.inner.install_tag()
+        }
+
+        fn mint<'a>(
+            &'a self,
+            bucket: &'a str,
+            prefix: &'a str,
+        ) -> BoxFuture<'a, anyhow::Result<MintedKey>> {
+            Box::pin(async move {
+                let minted = self.inner.mint(bucket, prefix).await?;
+                self.mints.lock().unwrap().push(ObservedMint {
+                    bucket: bucket.to_string(),
+                    prefix: prefix.to_string(),
+                    access_key: minted.access_key.clone(),
+                    secret_key: minted.secret_key.clone(),
+                    session_token: minted.session_token.clone(),
+                });
+                Ok(minted)
+            })
+        }
+
+        fn revoke<'a>(&'a self, handle: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+            self.inner.revoke(handle)
+        }
+
+        fn manages(&self, handle: &str) -> bool {
+            self.inner.manages(handle)
+        }
+
+        fn list_managed<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+            self.inner.list_managed()
+        }
+    }
 
     fn object(key: &str, bytes: &[u8]) -> VerifiedObject {
         VerifiedObject {
@@ -3876,6 +3938,8 @@ mod tests {
         let secret_c = secret.clone();
         let region_c = region.clone();
         let cello_c = cello_bin.clone();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_c = observed.clone();
         let h = Harness::with_config(move |cfg| {
             cfg.s3_endpoint = ep.clone();
             cfg.s3_endpoint_as_configured = ep.clone();
@@ -3884,7 +3948,7 @@ mod tests {
             cfg.aws_access_key_id = access_c.clone();
             cfg.aws_secret_access_key = secret_c.clone();
             cfg.aws_region = region_c.clone();
-            cfg.credentials = Credentials::configure(
+            let inner = match Credentials::configure(
                 ProviderSetting::Rustfs,
                 &StoreAccess {
                     endpoint: ep2.clone(),
@@ -3894,7 +3958,14 @@ mod tests {
                     secret_key: secret_c,
                 },
                 &dest_bucket_c,
-            );
+            ) {
+                Credentials::Scoped(provider) => provider,
+                _ => panic!("the fixture needs the installed scoped provider"),
+            };
+            cfg.credentials = Credentials::Scoped(Arc::new(ObservingProvider {
+                inner,
+                mints: observed_c,
+            }));
             cfg.transfer_scratch = Some(TransferScratch {
                 endpoint: ep,
                 bucket: scratch_bucket_c,
@@ -4056,28 +4127,12 @@ mod tests {
             secrets: secrets.clone(),
         };
 
-        // Mimic the production gate's one-operation mint for the exact
-        // scope/prefix it will derive, so the key can be probed after the
-        // importer releases it (install reuses this live row).
+        // The production import derives this scope/prefix and mints the
+        // one-operation key itself; the delegating provider records that
+        // actual mint so the fixture can probe the issued key below.
         let operation_id = fixture_operation_id(&dest.id, "import-1");
         let scope = format!("transfer:{}:{}", dest.id, operation_id);
         let scratch_prefix = format!("scratch/d1-verify/{operation_id}/");
-        let child = transfer_scratch_credentials(
-            &h.state.pool,
-            &h.state.config,
-            &dest.id,
-            &scope,
-            &scratch_bucket,
-            &scratch_prefix,
-        )
-        .await
-        .expect("mint the operation scratch key");
-        assert_ne!(child.access_key, access, "the child is not the root key");
-        let child_keys = transfer::Keys {
-            access_key_id: child.access_key,
-            secret_access_key: child.secret_key,
-            session_token: child.session_token,
-        };
 
         let body = serde_json::json!({
             "operationKey": "import-1",
@@ -4232,6 +4287,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // The delegating provider observed the real production mint for this
+        // exact operation (not a fixture-issued key).
+        let child_keys = {
+            let observed = observed.lock().unwrap();
+            let matching: Vec<&ObservedMint> = observed
+                .iter()
+                .filter(|mint| mint.bucket == scratch_bucket && mint.prefix == scratch_prefix)
+                .collect();
+            assert_eq!(matching.len(), 1, "one production scratch mint");
+            assert_ne!(
+                matching[0].access_key, access,
+                "the child is not the root key"
+            );
+            transfer::Keys {
+                access_key_id: matching[0].access_key.clone(),
+                secret_access_key: matching[0].secret_key.clone(),
+                session_token: matching[0].session_token.clone(),
+            }
+        };
         let probe_spool = transfer::spool_path(&fixture_dir, "revoked-probe");
         let refused = transfer::put_bytes(
             &scratch_store,
