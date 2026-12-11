@@ -1489,6 +1489,209 @@ func TestAuthzReportIsNotMetered(t *testing.T) {
 	}
 }
 
+// TestAuthzReportUnknownAndExpiredNoFleetStayReserved pins the two hosts
+// that must not get an identity: an unknown host and an expired app row
+// removed from the report backfill. Both keep the reserved-prefix 404 and
+// never reach the product handler.
+func TestAuthzReportUnknownAndExpiredNoFleetStayReserved(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusOK, nil, "report")
+	})
+	handler := testHandler(t, &Table{
+		Generation: 1,
+		Exact:      map[string]Route{},
+		Wildcards: []Wildcard{{
+			Suffix: ".example",
+			Route:  Route{Kind: KindFallback, Upstream: "127.0.0.1:8080"},
+		}},
+		StatePrefix: "/.noite",
+		Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+	})
+	for _, host := range []string{"expired.example", "unknown.example"} {
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, host, "/.noite/report"), next); err != nil {
+			t.Fatalf("serve %s: %v", host, err)
+		}
+		if called.Load() || h.calls.Load() != 0 || rec.Code != http.StatusNotFound {
+			t.Fatalf("%s report = %d calls=%d next=%v", host, rec.Code, h.calls.Load(), called.Load())
+		}
+	}
+}
+
+// TestAuthzHeldReportIdentityKeepsFallbackForOrdinaryRequests models the
+// table while a deploy hold removed an app row: the retained report
+// identity carries the held tenant and verified custom hosts for the report
+// path only. Ordinary requests still resolve through the wildcard fallback
+// (no fleet), and expired or unknown hosts stay reserved.
+func TestAuthzHeldReportIdentityKeepsFallbackForOrdinaryRequests(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusOK, nil, "report")
+	})
+	handler := testHandler(t, &Table{
+		Generation: 1,
+		Exact: map[string]Route{
+			"held.example": {Kind: KindReport, ProjectID: "proj-held"},
+			"custom.test":  {Kind: KindReport, ProjectID: "proj-held"},
+		},
+		Wildcards: []Wildcard{{
+			Suffix: ".example",
+			Route:  Route{Kind: KindFallback, Upstream: "127.0.0.1:8080"},
+		}},
+		StatePrefix: "/.noite",
+		Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+	})
+	// Ordinary traffic on the held tenant host keeps the pre-identity
+	// fallback route and never reaches the product handler.
+	next, _ := nextOK(map[string]string{
+		VarRoute:    KindFallback,
+		VarUpstream: "127.0.0.1:8080",
+	})
+	rec := httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "held.example", "/app"), next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if rec.Code != http.StatusOK || h.calls.Load() != 0 {
+		t.Fatalf("ordinary held request = %d calls=%d", rec.Code, h.calls.Load())
+	}
+	// The report path still reaches the authority on the held tenant and
+	// verified custom hosts.
+	for _, host := range []string{"held.example", "custom.test"} {
+		next, called := servingNext("app")
+		rec = httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, host, "/.noite/report"), next); err != nil {
+			t.Fatalf("serve %s: %v", host, err)
+		}
+		if called.Load() || rec.Code != http.StatusOK || rec.Body.String() != "report" {
+			t.Fatalf("%s report = %d %q next=%v", host, rec.Code, rec.Body.String(), called.Load())
+		}
+		if got := h.capture(t).body.ProjectID; got != "proj-held" {
+			t.Fatalf("%s project = %q", host, got)
+		}
+	}
+	before := h.calls.Load()
+	// Expired (identity skipped) and unknown hosts never report.
+	for _, host := range []string{"expired.example", "unknown.example"} {
+		next, called := servingNext("app")
+		rec = httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, host, "/.noite/report"), next); err != nil {
+			t.Fatalf("serve %s: %v", host, err)
+		}
+		if called.Load() || rec.Code != http.StatusNotFound || h.calls.Load() != before {
+			t.Fatalf("%s report = %d calls=%d next=%v", host, rec.Code, h.calls.Load(), called.Load())
+		}
+	}
+}
+
+// TestReportRetryAfterIsStrictAndBounded pins the one header a report 429
+// may carry: one strict positive decimal within the report window, no
+// duplicates or malformed shapes.
+func TestReportRetryAfterIsStrictAndBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"valid", []string{"120"}, "120"},
+		{"leading zeros canonicalized", []string{"0007"}, "7"},
+		{"window max", []string{"3600"}, "3600"},
+		{"zero", []string{"0"}, ""},
+		{"over window", []string{"3601"}, ""},
+		{"overflow", []string{"99999999999999999999"}, ""},
+		{"decimal", []string{"1.5"}, ""},
+		{"negative", []string{"-5"}, ""},
+		{"plus", []string{"+5"}, ""},
+		{"leading space", []string{" 5"}, ""},
+		{"trailing space", []string{"5 "}, ""},
+		{"empty", []string{""}, ""},
+		{"duplicate", []string{"5", "5"}, ""},
+		{"comma combined", []string{"5, 5"}, ""},
+		{"http date", []string{"Wed, 21 Oct 2015 07:28:00 GMT"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			for _, value := range tc.values {
+				header.Add("Retry-After", value)
+			}
+			if got := reportRetryAfter(header); got != tc.want {
+				t.Fatalf("reportRetryAfter = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAuthzReport429KeepsOnlyBoundedRetryAfter pins report-header parity:
+// a verified 429 keeps one bounded Retry-After and a text content type,
+// while cookies, redirects, arbitrary headers and a hook-supplied cache or
+// robots policy are dropped; every response is fixed no-store and
+// noindex.
+func TestAuthzReport429KeepsOnlyBoundedRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		retryAfter []string
+		wantDelay  string
+	}{
+		{"valid 429", http.StatusTooManyRequests, []string{"120"}, "120"},
+		{"duplicate 429", http.StatusTooManyRequests, []string{"120", "60"}, ""},
+		{"malformed 429", http.StatusTooManyRequests, []string{"soon"}, ""},
+		{"over window 429", http.StatusTooManyRequests, []string{"3601"}, ""},
+		{"200 never keeps it", http.StatusOK, []string{"120"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+				headers := map[string][]string{
+					"Content-Type":  {"text/html"},
+					"Location":      {"/evil"},
+					"Set-Cookie":    {"__Host-outer-access=forged; Path=/"},
+					"Cache-Control": {"public, max-age=600"},
+					"X-Robots-Tag":  {"index, follow"},
+					"X-Other":       {"dropped"},
+				}
+				if len(tc.retryAfter) > 0 {
+					headers["Retry-After"] = tc.retryAfter
+				}
+				reply(t, w, "hook-secret", p.RequestID, tc.status, headers, "answer")
+			})
+			handler := testHandler(t, &Table{
+				Generation:  1,
+				Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+				StatePrefix: "/.noite",
+				Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+			})
+			next, called := servingNext("app")
+			rec := httptest.NewRecorder()
+			if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/.noite/report"), next); err != nil {
+				t.Fatalf("serve: %v", err)
+			}
+			if called.Load() || rec.Code != tc.status {
+				t.Fatalf("report = %d next=%v", rec.Code, called.Load())
+			}
+			delays := rec.Header().Values("Retry-After")
+			if tc.wantDelay == "" {
+				if len(delays) != 0 {
+					t.Fatalf("retry-after = %v, want none", delays)
+				}
+			} else if len(delays) != 1 || delays[0] != tc.wantDelay {
+				t.Fatalf("retry-after = %v, want %q", delays, tc.wantDelay)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("cache-control = %q", got)
+			}
+			if got := rec.Header().Get("X-Robots-Tag"); got != noindexValue {
+				t.Fatalf("x-robots-tag = %q", got)
+			}
+			if rec.Header().Get("Location") != "" || len(rec.Header().Values("Set-Cookie")) != 0 ||
+				rec.Header().Get("X-Other") != "" {
+				t.Fatalf("report forwarded a dropped header: %v", rec.Header())
+			}
+			if got := rec.Header().Get("Content-Type"); got != "text/html" {
+				t.Fatalf("content-type = %q", got)
+			}
+		})
+	}
+}
+
 // TestAuthzReportCoversTenantAndCustomNotPreviews pins the host surface the
 // report path serves: verified custom domains report beside tenant hosts,
 // while preview routes keep the reserved-prefix 404 (only tenant and

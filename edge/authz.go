@@ -55,6 +55,9 @@ const (
 	// is larger than a challenge form but still leaves the base64 payload
 	// under maxAuthzRequest.
 	maxReportForm = 16 * 1024
+	// maxReportRetryAfter bounds a report 429's Retry-After to Outer's
+	// one-hour report window.
+	maxReportRetryAfter = 3600
 	// maxAuthzRequest matches the authority's 32 KiB request cap: a larger
 	// identity fails closed here instead of becoming an unsigned 413.
 	maxAuthzRequest = 32 * 1024
@@ -476,7 +479,7 @@ func (a *authzRuntime) report(ctx context.Context, r *http.Request, route Route,
 		http.StatusRequestEntityTooLarge, http.StatusTooManyRequests:
 		return authzOutcome{
 			status: answer.status,
-			header: sanitizeReportHeaders(answer.header),
+			header: sanitizeReportHeaders(answer.header, answer.status),
 			body:   answer.body,
 		}, nil
 	default:
@@ -688,18 +691,53 @@ func writeAuthzOutcome(w http.ResponseWriter, out authzOutcome) {
 	}
 }
 
-// sanitizeReportHeaders keeps only a harmless text content type from a
-// report answer: never Location, cookies or any other header.
-func sanitizeReportHeaders(h http.Header) http.Header {
+// sanitizeReportHeaders keeps only a harmless text content type and, on a
+// report 429, one bounded strict Retry-After: never Location, cookies or
+// any other header.
+func sanitizeReportHeaders(h http.Header, status int) http.Header {
 	out := http.Header{}
 	if ct := h.Get("Content-Type"); allowedAuthzContentType(ct) {
 		out.Set("Content-Type", ct)
 	}
+	if status == http.StatusTooManyRequests {
+		if delay := reportRetryAfter(h); delay != "" {
+			out.Set("Retry-After", delay)
+		}
+	}
 	return out
 }
 
+// reportRetryAfter keeps one strict positive decimal delay within the
+// report window. Duplicate values, malformed digits and overflow are
+// dropped; a valid value is re-emitted canonically.
+func reportRetryAfter(h http.Header) string {
+	values := h.Values("Retry-After")
+	if len(values) != 1 {
+		return ""
+	}
+	raw := values[0]
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return ""
+	}
+	n := 0
+	for i := range len(raw) {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			return ""
+		}
+		n = n*10 + int(c-'0')
+		if n > maxReportRetryAfter {
+			return ""
+		}
+	}
+	if n <= 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
 // writeReportOutcome serves a report answer: bounded body, no cookies, no
-// redirect and no shared caching.
+// redirect, always unindexable and never shared-cached.
 func writeReportOutcome(w http.ResponseWriter, out authzOutcome) {
 	h := w.Header()
 	for name, values := range out.header {
@@ -708,6 +746,7 @@ func writeReportOutcome(w http.ResponseWriter, out authzOutcome) {
 		}
 	}
 	h.Set("Cache-Control", "no-store")
+	h.Set("X-Robots-Tag", noindexValue)
 	w.WriteHeader(out.status)
 	if len(out.body) > 0 {
 		_, _ = w.Write(out.body)

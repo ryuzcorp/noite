@@ -424,7 +424,7 @@ func (t *Table) Lookup(host string) (Route, bool) {
 	if r, ok := t.Exact[host]; ok {
 		return r, true
 	}
-	return t.LookupWildcard(host)
+	return t.lookupWildcard(host)
 }
 
 // LookupWildcard resolves host through the wildcard rules only, ignoring
@@ -434,7 +434,12 @@ func (t *Table) LookupWildcard(host string) (Route, bool) {
 	if t == nil {
 		return Route{}, false
 	}
-	host = normalizeHost(host)
+	return t.lookupWildcard(normalizeHost(host))
+}
+
+// lookupWildcard matches an already-normalized host against the wildcard
+// rules, so the public entries normalize exactly once.
+func (t *Table) lookupWildcard(host string) (Route, bool) {
 	var best Route
 	bestLen := -1
 	for _, w := range t.Wildcards {

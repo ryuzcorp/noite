@@ -356,6 +356,66 @@ fn insert_report_route(
     exact.insert(host, route);
 }
 
+/// Whether a known host may keep a report identity: an expired project
+/// stays unrouted exactly as it is today.
+fn report_eligible(states: &std::collections::HashMap<String, String>, app_id: &str) -> bool {
+    states.get(app_id).is_none_or(|state| state != "expired")
+}
+
+/// Add report-only identities for app rows a deploy hold removed from the
+/// push. The held hosts are still known (tenant and verified custom), so
+/// their report path stays attributable while ordinary requests keep
+/// resolving through the edge fallback. Expired projects stay unrouted,
+/// platform hosts and existing routes keep precedence, and an unset report
+/// path changes nothing.
+pub(crate) fn add_held_report_identities(
+    cfg: &Config,
+    table: &mut EdgeTable,
+    held_apps: &[(String, String)],
+    domains: &[AppDomain],
+    states: &std::collections::HashMap<String, String>,
+) {
+    if held_apps.is_empty()
+        || !cfg
+            .edge_auth
+            .as_ref()
+            .is_some_and(|a| !a.report_path.is_empty())
+    {
+        return;
+    }
+    let platform: HashMap<String, EdgeRoute> = platform_routes(cfg).into_iter().collect();
+    for base in cfg.tenant_bases() {
+        for (app_id, slug) in held_apps {
+            if !report_eligible(states, app_id) {
+                continue;
+            }
+            insert_report_route(
+                &mut table.exact,
+                &platform,
+                format!("{slug}.{base}").to_lowercase(),
+                report_route(app_id),
+            );
+        }
+    }
+    for domain in domains {
+        if !domain.is_verified() {
+            continue;
+        }
+        let Some((app_id, _)) = held_apps.iter().find(|entry| entry.0 == domain.app_id) else {
+            continue;
+        };
+        if !report_eligible(states, app_id) {
+            continue;
+        }
+        insert_report_route(
+            &mut table.exact,
+            &platform,
+            domain.hostname.to_lowercase(),
+            report_route(app_id),
+        );
+    }
+}
+
 /// Whether an app serves traffic on its own hosts (mirrors the old
 /// tenant-site gate: stopped or never-deployed apps fall through to the
 /// wildcard fallback page instead of a dead upstream).
@@ -681,6 +741,9 @@ pub fn build_table_with(
     {
         for base in cfg.tenant_bases() {
             for app in apps {
+                if !report_eligible(states, &app.id) {
+                    continue;
+                }
                 insert_report_route(
                     &mut exact,
                     &platform,
@@ -696,6 +759,9 @@ pub fn build_table_with(
             let Some(app) = apps.iter().find(|a| a.id == domain.app_id) else {
                 continue;
             };
+            if !report_eligible(states, &app.id) {
+                continue;
+            }
             insert_report_route(
                 &mut exact,
                 &platform,
@@ -1152,6 +1218,23 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    // A held app row is removed from the table below, so its hosts would
+    // lose their report identity too. Keep only (id, slug) while report
+    // routing is armed: the hold must not turn a known host into an
+    // unknown one, and the helper only adds report-only routes (never an
+    // upstream or an ordinary path change). Disabled costs nothing.
+    let report_enabled = cfg
+        .edge_auth
+        .as_ref()
+        .is_some_and(|a| !a.report_path.is_empty());
+    let held_apps: Vec<(String, String)> = if report_enabled {
+        apps.iter()
+            .filter(|app| held.contains(&HeldTarget::App(app.id.clone())))
+            .map(|app| (app.id.clone(), app.slug.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     apply_hold(&mut apps, &mut envs, &held);
     warn_if_blind(cfg, &limits);
     let now_iso = crate::models::now_iso();
@@ -1176,9 +1259,10 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             );
         }
     }
-    let fresh = build_table_with(
+    let mut fresh = build_table_with(
         cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens,
     );
+    add_held_report_identities(cfg, &mut fresh, &held_apps, &domains, &states);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<EdgeTable>(&raw).ok());
@@ -1583,6 +1667,128 @@ mod tests {
             off["authz"].get("report_path").is_none(),
             "a disabled report path must not reach the wire: {off}"
         );
+    }
+
+    #[test]
+    fn expired_apps_get_no_report_identity() {
+        let mut cfg = config_for_tests();
+        cfg.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            report_path: "/.noite/report".into(),
+            owner_uid: None,
+        });
+        let mut expired = test_app("expired");
+        expired.desired_state = DesiredState::Stopped;
+        let verified = AppDomain {
+            app_id: expired.id.clone(),
+            hostname: "expired.example".into(),
+            status: DomainStatus::Verified,
+            token: "t".into(),
+            verified_at: Some("t".into()),
+            created_at: "t".into(),
+        };
+        let states = std::collections::HashMap::from([(expired.id.clone(), "expired".to_string())]);
+        let t = build_table_with(
+            &cfg,
+            &[expired],
+            &[verified],
+            &[],
+            &[],
+            &states,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+        assert!(!t.exact.contains_key("expired.localhost"));
+        assert!(!t.exact.contains_key("expired.example"));
+    }
+
+    /// A deploy hold drops the app row (and its serving routes) from the
+    /// push, but the hosts stay known: with the report path armed their
+    /// tenant and verified custom identities survive for the report path
+    /// alone. Expired projects and unverified claims stay unrouted, an
+    /// existing platform route keeps its host, and a disabled report path
+    /// adds nothing.
+    #[test]
+    fn held_apps_keep_only_their_report_identities() {
+        let mut cfg = config_for_tests();
+        cfg.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            report_path: "/.noite/report".into(),
+            owner_uid: None,
+        });
+        let mut held = test_app("held");
+        held.desired_state = DesiredState::Stopped;
+        let verified = AppDomain {
+            app_id: held.id.clone(),
+            hostname: "held.example".into(),
+            status: DomainStatus::Verified,
+            token: "t".into(),
+            verified_at: Some("t".into()),
+            created_at: "t".into(),
+        };
+        let pending = AppDomain {
+            hostname: "pending.example".into(),
+            status: DomainStatus::Pending,
+            ..verified.clone()
+        };
+        // The hold already removed the app row: no tenant/custom route.
+        let mut t = build_table(&cfg, &[], &[verified.clone(), pending.clone()], &[], &[]);
+        assert!(!t.exact.contains_key("held.localhost"));
+        assert!(!t.exact.contains_key("held.example"));
+        add_held_report_identities(
+            &cfg,
+            &mut t,
+            &[
+                (held.id.clone(), held.slug.clone()),
+                // A held slug spelling a platform host never takes it.
+                ("app-api".into(), "api".into()),
+            ],
+            &[verified.clone(), pending.clone()],
+            &std::collections::HashMap::new(),
+        );
+        let tenant = t.exact.get("held.localhost").expect("held tenant identity");
+        assert_eq!(tenant.kind, EdgeKind::Report);
+        assert_eq!(tenant.project_id, held.id);
+        assert!(tenant.upstream.is_empty() && !tenant.asleep);
+        let custom = t.exact.get("held.example").expect("held custom identity");
+        assert_eq!(custom.kind, EdgeKind::Report);
+        assert_eq!(custom.project_id, held.id);
+        assert!(!t.exact.contains_key("pending.example"));
+        assert_eq!(t.exact["api.localhost"].kind, EdgeKind::Api);
+
+        // Expired projects stay unrouted, exactly as today.
+        let states = std::collections::HashMap::from([(held.id.clone(), "expired".to_string())]);
+        let mut t = build_table(&cfg, &[], std::slice::from_ref(&verified), &[], &[]);
+        add_held_report_identities(
+            &cfg,
+            &mut t,
+            &[(held.id.clone(), held.slug.clone())],
+            std::slice::from_ref(&verified),
+            &states,
+        );
+        assert!(!t.exact.contains_key("held.localhost"));
+        assert!(!t.exact.contains_key("held.example"));
+
+        // Disabled report path: a held row adds nothing.
+        cfg.edge_auth.as_mut().expect("authz").report_path = String::new();
+        let mut t = build_table(&cfg, &[], std::slice::from_ref(&verified), &[], &[]);
+        add_held_report_identities(
+            &cfg,
+            &mut t,
+            &[(held.id.clone(), held.slug.clone())],
+            std::slice::from_ref(&verified),
+            &std::collections::HashMap::new(),
+        );
+        assert!(!t.exact.contains_key("held.localhost"));
+        assert!(!t.exact.contains_key("held.example"));
     }
 
     #[test]

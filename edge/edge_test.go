@@ -124,6 +124,9 @@ func TestLookup(t *testing.T) {
 		// Deeper preview labels match the deny suffix before the app one.
 		{"x.preview.myapp.noite.localhost", KindDeny, true},
 		{"unknown.noite.localhost", KindFallback, true},
+		// One trailing dot normalizes away exactly once; two do not.
+		{"unknown.noite.localhost.", KindFallback, true},
+		{"unknown.noite.localhost..", "", false},
 		{"other.example.com", "", false},
 		// Suffixes match exactly one label: multi-label hosts fall through.
 		{"a.b.noite.localhost", "", false},
