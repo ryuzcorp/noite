@@ -128,6 +128,110 @@ pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(
     }
 }
 
+/// Admission for a full project delete. A fence still owns the source (the
+/// same rule as [`require_writable`]); an embargo allows only phases whose
+/// destination bytes are settled: `quarantine` (never imported), `aborted`
+/// (the abort cleared every effect), `aborting` (an interrupted abort whose
+/// effects were all acknowledged), and `released` (ordinary project).
+/// `staging`/`staged`/`preparing` still need the explicit abandon/release path
+/// first. The phase alone is never proof: every admitted phase also requires
+/// zero armed data intents and no owned detached-D1 scratch obligation, and
+/// the caller holds the delivery claim plus the project lifecycle lock. A
+/// lost acknowledgement, a live task or a suspended cleanup is never proof
+/// that the prefixes hold nothing the tenant still owns; no row is cleared to
+/// make a delete pass.
+pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
+    match fence_db::active(pool, app_id).await {
+        Ok(Some(row)) => return Err(quiesced_error(&row)),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "fence admission read failed");
+            return Err(ApiError::internal("project fence state is unavailable"));
+        }
+    }
+    match transfer_scratch_obligation(pool, app_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_pending",
+                "an owned detached D1 scratch obligation (cleanup claim, lease or scoped credential) is still present; retry the same-key import cleanup before deleting",
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "delete scratch admission read failed");
+            return Err(ApiError::internal(
+                "detached D1 cleanup state is unavailable",
+            ));
+        }
+    }
+    match crate::db::embargo::get(pool, app_id).await {
+        Ok(None) => {}
+        // An interrupted abort is deletable once no effect or scratch row is
+        // owned; the zero-intent gate below is the proof. The phase does not
+        // by itself report success, and no intent/scratch row is cleared here.
+        Ok(Some(row))
+            if matches!(
+                row.phase.as_str(),
+                "quarantine" | "aborted" | "aborting" | "released"
+            ) => {}
+        Ok(Some(row)) => return Err(embargoed_error(&row)),
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "embargo admission read failed");
+            return Err(ApiError::internal(
+                "project write embargo state is unavailable",
+            ));
+        }
+    }
+    match crate::db::intent::unsettled(pool, app_id).await {
+        Ok(0) => Ok(()),
+        Ok(count) => Err(ApiError::conflict_code(
+            "transfer_claim_unsettled",
+            format!(
+                "{count} project data effect(s) still have an unsettled outcome; settle them before deleting"
+            ),
+        )),
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "delete intent admission read failed");
+            Err(ApiError::internal(
+                "project data intent state is unavailable",
+            ))
+        }
+    }
+}
+
+/// Whether any durable detached-D1 obligation names this app: a cleanup
+/// claim, the exact transfer cleanup lease scope, or a transfer-scoped
+/// credential row. A query error is an error, never "no obligation".
+async fn transfer_scratch_obligation(pool: &sqlx::SqlitePool, app_id: &str) -> sqlx::Result<bool> {
+    let cleanup: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_import WHERE project_id = ? AND status = 'cleanup' LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    if cleanup.is_some() {
+        return Ok(true);
+    }
+    let lease: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_scratch_cleanup \
+         WHERE scope LIKE 'transfer:' || ? || ':%' LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    if lease.is_some() {
+        return Ok(true);
+    }
+    let credential: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM main.scoped_credential \
+         WHERE scope LIKE 'transfer:' || ? || ':%' LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(credential.is_some())
+}
+
 /// The typed `409 project_quiesced` the fence routes and the guarded settings
 /// writers share.
 fn quiesced_error(row: &fence_db::FenceRow) -> ApiError {
@@ -316,6 +420,28 @@ pub async fn quiesce(
         return Err(ApiError::conflict(
             "the project is being deleted; a fence cannot own its source",
         ));
+    }
+    // A destination that is still scratch (quarantine/staging/staged/aborting)
+    // is not a consistent reverse source. Only a prepared or released
+    // destination may request the certified source quiesce; `held` or a
+    // missing scratch phase is never that proof.
+    match crate::db::embargo::reverse_ineligible(&state.pool, &app.id).await {
+        Ok(None) => {}
+        Ok(Some(phase)) => {
+            audit(state, access, "fence.quiesce", &app.id, "denied").await;
+            return Err(ApiError::conflict_code(
+                "project_embargo_not_reverse_eligible",
+                format!(
+                    "project embargo is {phase}; only a prepared or released destination may request a source quiesce for reverse"
+                ),
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(app_id = %app.id, error = %e, "embargo eligibility read failed");
+            return Err(ApiError::internal(
+                "project write embargo state is unavailable",
+            ));
+        }
     }
     let outcome = quiesce_inner(state, access, &app, key).await;
     let word = match &outcome {
@@ -927,5 +1053,117 @@ mod tests {
                 .unwrap()
         );
         assert!(require_writable(&pool, "a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_admission_needs_settled_bytes_and_no_armed_effect() {
+        let guard = crate::testutil::TempDir::new("noite-fence-delete");
+        let url = format!("sqlite:{}/noite.sqlite?mode=rwc", guard.path().display());
+        let pool = crate::db::connect(&url).await.expect("connect");
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('d', 'd', 'd', 'd.localhost', 'git/d', 's3://noite/fleets/d', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed");
+        let set_phase = |phase: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO project_write_embargo \
+                     (app_id, kind, generation, operation_key, phase, created_at, updated_at) \
+                     VALUES ('d', 'transfer_destination', 'gen-1', 'op-1', ?, 't', 't') \
+                     ON CONFLICT (app_id) DO UPDATE SET phase = excluded.phase",
+                )
+                .bind(phase)
+                .execute(&pool)
+                .await
+                .expect("embargo");
+            }
+        };
+        for phase in ["quarantine", "aborted", "aborting", "released"] {
+            set_phase(phase).await;
+            require_deletable(&pool, "d").await.unwrap_or_else(|error| {
+                panic!("{phase} with no obligation is deletable: {error:?}")
+            });
+        }
+        for phase in ["staging", "staged", "preparing"] {
+            set_phase(phase).await;
+            assert!(
+                require_deletable(&pool, "d").await.is_err(),
+                "{phase} must not take the generic delete"
+            );
+        }
+
+        // An armed remote outcome refuses at any admitted phase.
+        set_phase("aborting").await;
+        sqlx::query(
+            "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
+             VALUES ('i-1', 'd', 'put', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("effect");
+        match require_deletable(&pool, "d").await.expect_err("unsettled") {
+            ApiError::ConflictCode { code, .. } => assert_eq!(code, "transfer_claim_unsettled"),
+            other => panic!("an interrupted abort with an armed row must refuse: {other:?}"),
+        }
+        sqlx::query("DELETE FROM project_data_intent WHERE app_id = 'd'")
+            .execute(&pool)
+            .await
+            .expect("clear test effect");
+
+        // A detached scratch obligation refuses the aborting delete and is
+        // not cleared by the admission check itself.
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES ('d', 'op-1', 'p', 'h', 'cleanup', NULL, 't', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("scratch claim");
+        match require_deletable(&pool, "d").await.expect_err("scratch") {
+            ApiError::ConflictCode { code, .. } => assert_eq!(code, "transfer_d1_cleanup_pending"),
+            other => panic!("a scratch obligation must refuse: {other:?}"),
+        }
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transfer_import WHERE project_id = 'd' AND status = 'cleanup'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, 1, "the admission never clears the obligation");
+        assert_eq!(
+            crate::db::embargo::get(&pool, "d")
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            "aborting",
+            "the phase is unchanged by the refusal"
+        );
+        sqlx::query("DELETE FROM transfer_import WHERE project_id = 'd'")
+            .execute(&pool)
+            .await
+            .expect("clear test scratch");
+        require_deletable(&pool, "d")
+            .await
+            .expect("an interrupted abort with neither obligation is deletable");
+
+        // A settled phase with an armed effect still refuses.
+        set_phase("aborted").await;
+        sqlx::query(
+            "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
+             VALUES ('i-2', 'd', 'put', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("effect");
+        match require_deletable(&pool, "d").await.expect_err("unsettled") {
+            ApiError::ConflictCode { code, .. } => assert_eq!(code, "transfer_claim_unsettled"),
+            other => panic!("a settled phase with an armed row must refuse: {other:?}"),
+        }
     }
 }

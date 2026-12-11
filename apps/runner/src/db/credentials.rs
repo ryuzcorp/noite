@@ -130,6 +130,22 @@ pub async fn live_scoped_credential(
     Ok(row.map(ScopedCredential::from_row))
 }
 
+/// The exact `scope` row, in either state. Transfer cleanup checks this
+/// row's persisted identity before it reaps or revokes anything.
+pub async fn scoped_credential(
+    pool: &SqlitePool,
+    scope: &str,
+) -> sqlx::Result<Option<ScopedCredential>> {
+    let row: Option<ScopedRow> = sqlx::query_as(
+        "SELECT scope, app_id, handle, prefix, store, state, nonce, ciphertext \
+             FROM main.scoped_credential WHERE scope = ?",
+    )
+    .bind(scope)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(ScopedCredential::from_row))
+}
+
 pub async fn insert_scoped_credential(
     pool: &SqlitePool,
     row: &NewScopedCredential<'_>,

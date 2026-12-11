@@ -3289,6 +3289,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_embargo_refuses_edge_state_and_desired_state_bypasses() {
+        use crate::authority::Resource;
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("embargo-state").await;
+        crate::db::set_project_state(pool, &app.id, "held", "test")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO project_write_embargo \
+             (app_id, kind, generation, operation_key, phase, created_at, updated_at) \
+             VALUES (?, 'transfer_destination', 'gen-1', 'import-1', 'quarantine', 't', 't')",
+        )
+        .bind(&app.id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let before = crate::db::get_app(pool, &app.id).await.unwrap().unwrap();
+
+        let instance = grant_access(pool, &[Scope::InstanceState], Resource::Instance).await;
+        let err = put_state_v2(
+            &harness.state,
+            &instance,
+            &app.id,
+            PutStateBody {
+                state: "active".into(),
+            },
+        )
+        .await
+        .expect_err("an embargoed project must not accept an edge-state flip");
+        assert!(matches!(
+            err,
+            ApiError::ConflictCode { ref code, .. } if code == "project_write_embargoed"
+        ));
+        assert_eq!(
+            crate::db::get_project_state(pool, &app.id).await.unwrap(),
+            "held",
+            "the refused state write left the held state in place"
+        );
+
+        let deployer = grant_access(
+            pool,
+            &[Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        let err = patch_settings(
+            &harness.state,
+            &deployer,
+            &app.id,
+            PatchSettingsBody {
+                desired_state: Some("running".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("an embargoed project must not move its desired state");
+        assert!(matches!(
+            err,
+            ApiError::ConflictCode { ref code, .. } if code == "project_write_embargoed"
+        ));
+        assert_eq!(
+            crate::db::get_app(pool, &app.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .desired_state,
+            before.desired_state,
+            "the refused patch left the desired state in place"
+        );
+    }
+
+    #[tokio::test]
     async fn quotas_and_ingress_need_instance_admin() {
         use crate::authority::Resource;
         let harness = Harness::new().await;

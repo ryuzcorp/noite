@@ -75,6 +75,9 @@ pub async fn set(
     require(role, "admin")?;
     validate_state(next)?;
     let app = app_or_404(state, id.trim()).await?;
+    // A live fence or transfer embargo owns the lifecycle. An ordinary state
+    // write must not bypass either one (release uses its own guarded path).
+    crate::service::fence::require_writable(&state.pool, &app.id).await?;
     // A live migration fence owns the lifecycle: its hold is the agreed
     // state and resume restores it, so a public flip while fenced is a 409
     // (the same statement decides it, so a racing quiesce cannot be

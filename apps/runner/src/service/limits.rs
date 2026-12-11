@@ -458,16 +458,9 @@ pub async fn set(
     db::set_project_edge(&mut *tx, &edge)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    sqlx::query(
-        "INSERT INTO project_retention (app_id, log_retention_days, backups_keep, updated_at)          VALUES (?, ?, ?, ?)          ON CONFLICT (app_id) DO UPDATE SET log_retention_days = excluded.log_retention_days,          backups_keep = excluded.backups_keep, updated_at = excluded.updated_at",
-    )
-    .bind(&app.id)
-    .bind(log_retention_days)
-    .bind(backups_keep)
-    .bind(crate::models::now_iso())
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    db::set_project_retention(&mut *tx, &app.id, log_retention_days, backups_keep)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1081,6 +1074,77 @@ mod tests {
         .await
         .expect("resume releases the barrier");
         assert_eq!(view.client_rpm, Some(50));
+    }
+
+    /// A transfer destination cannot be changed through the ordinary limits
+    /// writer while its embargo is live: the fence refuses it and stores
+    /// nothing. Create is the only path that writes a destination's initial
+    /// limits, and it does so in the create transaction.
+    #[tokio::test]
+    async fn limits_write_refuses_a_live_transfer_embargo() {
+        let (state, _guard) = test_state(Tenancy::Single).await;
+        let app = seed_app(&state, "embargo-limits").await;
+        set(
+            &state,
+            &app.id,
+            Some(25),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ADMIN,
+        )
+        .await
+        .expect("admitted before the embargo");
+        sqlx::query(
+            "INSERT INTO project_write_embargo \
+             (app_id, kind, generation, operation_key, phase, created_at, updated_at) \
+             VALUES (?, 'transfer_destination', 'gen-1', 'op-1', 'quarantine', 't', 't')",
+        )
+        .bind(&app.id)
+        .execute(&state.pool)
+        .await
+        .expect("seed embargo");
+        let refused = match set(
+            &state,
+            &app.id,
+            Some(50),
+            None,
+            Some(512),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(30),
+            Some(4),
+            ADMIN,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an embargoed limits write must refuse"),
+        };
+        match &refused {
+            ApiError::ConflictCode { code, .. } => {
+                assert_eq!(code.as_str(), "project_write_embargoed")
+            }
+            other => panic!("expected the typed embargo conflict, got {other:?}"),
+        }
+        let view = get(&state, &app.id).await.expect("get");
+        assert_eq!(
+            view.client_rpm,
+            Some(25),
+            "the refused write stored nothing"
+        );
+        assert_eq!(view.memory_mb, None);
+        assert_eq!(view.log_retention_days, None);
+        assert_eq!(view.backups_keep, None);
     }
 
     /// The edge-policy merge must read the row *inside* the write transaction.

@@ -39,6 +39,9 @@ pub fn error(e: anyhow::Error) -> ApiError {
             crate::db::intent::ArmError::Embargoed => {
                 ApiError::conflict_code("project_write_embargoed", refusal.to_string())
             }
+            crate::db::intent::ArmError::ClaimLost => {
+                ApiError::conflict_code("transfer_claim_lost", refusal.to_string())
+            }
             crate::db::intent::ArmError::Unavailable(error) => {
                 tracing::warn!(%error, "project data intent write failed");
                 ApiError::internal("project data intent state is unavailable")

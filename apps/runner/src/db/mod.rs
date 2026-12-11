@@ -34,10 +34,12 @@ mod void_cohost;
 
 #[cfg(test)]
 pub use apps::clear_app_purges;
+#[cfg(test)]
+pub use apps::create_app_with_pending_and_state;
 pub use apps::{
     add_domain, advance_month_used, app_ids, clear_app_purges_for_app, count_apps_for_user,
-    create_app, create_app_with_pending, create_app_with_pending_and_state, current_month_window,
-    delete_app, delete_create_pending, domain_claim, finish_app_import, get_app, get_app_by_domain,
+    create_app, create_app_initial, create_app_with_pending, current_month_window, delete_app,
+    delete_create_pending, domain_claim, finish_app_import, get_app, get_app_by_domain,
     get_app_by_slug, get_app_limit, get_create_pending, get_project_edge, get_project_state,
     insert_look_token, last_edge_minute, last_edge_minutes, list_active_look_tokens, list_all_apps,
     list_app_domains, list_app_limits, list_apps, list_domains_for, list_project_edges,
@@ -45,11 +47,11 @@ pub use apps::{
     pending_purges, purge_app_ids, rebind_local_subdomains, record_edge_minutes, remove_domain,
     rename_app, rename_app_name, rename_app_slug, set_app_asleep, set_app_awake,
     set_app_import_source, set_app_limit, set_deployed_config, set_last_sync_sha, set_project_edge,
-    set_project_state, set_project_state_guarded, verified_domain_owner, verify_domain,
-    write_app_status, NewApp, NewCreatePending, VerifyOutcome, PROJECT_STATES,
+    set_project_retention, set_project_state, set_project_state_guarded, verified_domain_owner,
+    verify_domain, write_app_status, NewApp, NewCreatePending, NewLimits, VerifyOutcome,
+    PROJECT_STATES,
 };
 
-#[cfg(test)]
 pub use apps::NewWriteEmbargo;
 
 pub use compaction::{
@@ -63,9 +65,10 @@ pub use credentials::{
     mark_scoped_credential_revoking, mark_transfer_revoking_if_stale,
     operator_token_scopes_for_app, orphan_operator_token_scopes, orphan_scoped_credentials,
     reap_stale_transfer_cleanups, release_transfer_cleanup, remove_app_operator_token_rows,
-    remove_operator_token_row, revoking_scoped_credentials, scoped_credential_handle_exists,
-    scoped_credentials_for_prefix, stale_live_transfer_credentials, touch_scoped_credential,
-    transfer_cleanup_claimed, NewScopedCredential, ScopedCredential, ScopedCredentialState,
+    remove_operator_token_row, revoking_scoped_credentials, scoped_credential,
+    scoped_credential_handle_exists, scoped_credentials_for_prefix,
+    stale_live_transfer_credentials, touch_scoped_credential, transfer_cleanup_claimed,
+    NewScopedCredential, ScopedCredential, ScopedCredentialState,
 };
 pub use deploys::{
     auto_deploy_rows, fail_stuck_deploys, get_deploy, get_deploy_log, get_success_branch_deploy,

@@ -195,12 +195,33 @@ Both operator copy paths exist:
   fence cannot reach the backend after it (the mutation guard plus the durable
   intent), but a write whose acknowledgement was lost stays ambiguous as
   above, so re-verify the destination before cutover.
-- `POST /v2/projects/{id}/transfer/import` is the destination half. It claims
-  the operation after proving the database held and empty, spools and verifies
+- `POST /v2/projects/{id}/transfer/import` is the destination half. It requires
+  the create's `writeEmbargo` for this exact `operationKey`, then claims the
+  operation after proving the database held and empty, spools and verifies
   every artifact object, installs it with preserved headers and read-back
   verification, imports the git bundle, installs secret **names** without
   values, and leaves the project `held` for the owner to activate. A failed or
-  crashed import clears its partial state; a stale claim resumes.
+  crashed import aborts only over fully acknowledged effects: each fleet/git
+  deletion is armed and cleared by its own successful reply, then the embargo
+  is `aborted`. An effect without a definitive reply leaves its durable intent
+  armed, keeps every byte and refuses reclaim, abort and generic delete with
+  `transfer_claim_unsettled` — no list, timeout or re-keyed token stands in
+  for the acknowledgement, and no public route resolves it. A detached D1
+  scratch obligation (cleanup claim, exact cleanup lease, or exact scoped
+  credential) refuses abandon before any phase move; only the same-key import
+  cleanup owns it. That cleanup closes only its exact claim and leaves the
+  destination phase untouched: after it, `staging`/`staged` still need
+  `abandon` (or release) before the guarded delete, and a generic delete
+  refuses while any scratch claim, lease or credential remains. A pre-launch
+  failure requires an exact
+  generation/operation/claim reset to `quarantine` and never falls back to a
+  clear. A full delete of the destination is serialized with imports/abandons
+  by the delivery claim and the project lifecycle lock, and is admitted from
+  `quarantine`, `aborted`, an interrupted `aborting`, or `released` only when
+  zero data intents are armed and no detached D1 scratch obligation exists;
+  `staging`/`staged`/`preparing` still take the explicit abandon/release path.
+  `aborting` is not proof of success and no intent or scratch row is cleared
+  to let a delete through.
 
 :::caution[The destination reuses the source slug]
 The artifact's fleet prefix is `fleets/{slug}/` and the importer binds the
