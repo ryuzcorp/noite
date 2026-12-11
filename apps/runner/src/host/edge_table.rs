@@ -88,6 +88,18 @@ pub struct EdgeRoute {
     /// non-active state page (mirrors `edge.LookToken`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub look_tokens: Vec<EdgeLookToken>,
+    /// Browser-telemetry tag injection + beacon hand-back switch
+    /// (mirrors `edge.Route.BrowserTelemetry`): from the project's
+    /// `project_browser_telemetry` row, absent = ON, so the wire carries
+    /// it explicitly on serving routes. Parked/api/git/fallback/report/
+    /// deny routes never set it (the Go edge refuses those shapes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_telemetry: bool,
+    /// Preview environment id on live env routes (mirrors
+    /// `edge.Route.EnvironmentID`): stamped on beacon hand-backs so
+    /// previews record into their own scope.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment_id: String,
 }
 
 /// One one-time admission hash (mirrors `edge.LookToken`): the SHA-256
@@ -155,6 +167,9 @@ pub struct EdgeTable {
     /// Cookie isolation prefix (`__Host-`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cookie_prefix: String,
+    /// Runner loopback API upstream (`POST /v1/edge/beacon` hand-back).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_upstream: String,
     /// External authorization hook; absent leaves native routing unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authz: Option<EdgeAuthWire>,
@@ -198,6 +213,9 @@ struct AppRoutes<'a> {
     policies: &'a std::collections::HashMap<String, crate::models::ProjectEdge>,
     /// `app_id -> live look tokens` (`look_tokens`; absent = none).
     tokens: &'a std::collections::HashMap<String, Vec<EdgeLookToken>>,
+    /// `app_id -> browser-telemetry switch` (`project_browser_telemetry`;
+    /// absent = ON).
+    telemetry: &'a std::collections::HashMap<String, bool>,
 }
 
 /// The per-visitor zone name of a platform host. Platform zones live under
@@ -221,6 +239,7 @@ fn fleet_route(
     rewrite: Option<String>,
     asleep: bool,
     gated: bool,
+    environment_id: &str,
 ) -> EdgeRoute {
     let (client_rpm, app_rpm) = app_zones(ctx.cfg, ctx.app, ctx.limits);
     let state = ctx
@@ -250,6 +269,16 @@ fn fleet_route(
     // sites and never rewrite cookies.
     let isolate = ctx.cfg.cookie_isolation
         && matches!(kind, EdgeKind::Tenant | EdgeKind::Env | EdgeKind::EnvParked);
+    // Telemetry rides serving pages only: tenant/custom/env. A parked
+    // env answers the runner fallback page, so it never sets the flag
+    // (and never an environment id) — the Go edge refuses both there.
+    let browser_telemetry = matches!(kind, EdgeKind::Tenant | EdgeKind::Custom | EdgeKind::Env)
+        && ctx.telemetry.get(&ctx.app.id).copied().unwrap_or(true);
+    let environment_id = if kind == EdgeKind::Env {
+        environment_id.to_string()
+    } else {
+        String::new()
+    };
     EdgeRoute {
         kind,
         project_id: ctx.app.id.clone(),
@@ -276,6 +305,8 @@ fn fleet_route(
         month_window,
         isolate,
         look_tokens: ctx.tokens.get(&ctx.app.id).cloned().unwrap_or_default(),
+        browser_telemetry,
+        environment_id,
     }
 }
 
@@ -299,6 +330,8 @@ fn client_zoned(cfg: &Config, kind: EdgeKind, upstream: String, zone: &str, rpm:
         month_window: String::new(),
         isolate: false,
         look_tokens: Vec::new(),
+        browser_telemetry: false,
+        environment_id: String::new(),
     }
 }
 
@@ -338,6 +371,8 @@ fn report_route(project_id: &str) -> EdgeRoute {
         month_window: String::new(),
         isolate: false,
         look_tokens: Vec::new(),
+        browser_telemetry: false,
+        environment_id: String::new(),
     }
 }
 
@@ -553,6 +588,7 @@ pub fn build_table_with(
     states: &std::collections::HashMap<String, String>,
     policies: &std::collections::HashMap<String, crate::models::ProjectEdge>,
     tokens: &std::collections::HashMap<String, Vec<EdgeLookToken>>,
+    telemetry: &std::collections::HashMap<String, bool>,
 ) -> EdgeTable {
     // First-wins: `platform_routes` are inserted before any app route, so a
     // tenant slug or custom claim that spells one is dropped below instead
@@ -582,6 +618,7 @@ pub fn build_table_with(
                 states,
                 policies,
                 tokens,
+                telemetry,
             };
             insert_app_route(
                 &mut exact,
@@ -594,6 +631,7 @@ pub fn build_table_with(
                     None,
                     app.is_asleep(),
                     false,
+                    "",
                 ),
                 "tenant",
             );
@@ -619,6 +657,7 @@ pub fn build_table_with(
             states,
             policies,
             tokens,
+            telemetry,
         };
         insert_app_route(
             &mut exact,
@@ -631,6 +670,7 @@ pub fn build_table_with(
                 None,
                 app.is_asleep(),
                 false,
+                "",
             ),
             "custom domain",
         );
@@ -662,6 +702,7 @@ pub fn build_table_with(
                 states,
                 policies,
                 tokens,
+                telemetry,
             };
             let route = if edge::env_live(env) {
                 // A gate that admits an asleep environment wakes it, so a
@@ -683,7 +724,7 @@ pub fn build_table_with(
                         Some("/v1/edge/fallback".into()),
                     ),
                 };
-                fleet_route(&ctx, kind, up, rewrite, asleep, gated)
+                fleet_route(&ctx, kind, up, rewrite, asleep, gated, &env.id)
             } else {
                 fleet_route(
                     &ctx,
@@ -692,6 +733,7 @@ pub fn build_table_with(
                     Some("/v1/edge/fallback".into()),
                     false,
                     false,
+                    &env.id,
                 )
             };
             insert_env_route(
@@ -776,6 +818,7 @@ pub fn build_table_with(
         wildcards,
         state_prefix: cfg.state_path_prefix.clone(),
         cookie_prefix: cfg.cookie_prefix.clone(),
+        api_upstream: cfg.caddy_api_upstream.clone(),
         authz: cfg.edge_auth.as_ref().map(|a| EdgeAuthWire {
             socket: a.socket.clone(),
             secret: a.secret.clone(),
@@ -804,6 +847,7 @@ pub fn build_table(
         domains,
         limits,
         envs,
+        &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
@@ -1259,8 +1303,13 @@ async fn push_routes_inner(pool: &sqlx::SqlitePool, cfg: &Config) -> anyhow::Res
             );
         }
     }
+    let telemetry: std::collections::HashMap<String, bool> = db::list_browser_telemetry(pool)
+        .await?
+        .into_iter()
+        .map(|row| (row.app_id, row.enabled != 0))
+        .collect();
     let mut fresh = build_table_with(
-        cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens,
+        cfg, &apps, &domains, &limits, &envs, &states, &policies, &tokens, &telemetry,
     );
     add_held_report_identities(cfg, &mut fresh, &held_apps, &domains, &states);
     let prev_table = std::fs::read_to_string(&cfg.routes_path)
@@ -1699,6 +1748,7 @@ mod tests {
             &[],
             &[],
             &states,
+            &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
         );
@@ -2178,6 +2228,14 @@ mod tests {
         assert_eq!(raw["exact"]["myapp.localhost"]["kind"], "tenant");
         assert_eq!(raw["exact"]["myapp.localhost"]["project_id"], "app-myapp");
         assert_eq!(raw["generation"], 0);
+        // Browser telemetry defaults ON (no switch row): the tenant route
+        // carries the flag explicitly, platform routes never do, and the
+        // table names the runner API upstream for the beacon hand-back.
+        assert_eq!(raw["exact"]["myapp.localhost"]["browser_telemetry"], true);
+        assert!(raw["exact"]["api.localhost"]
+            .get("browser_telemetry")
+            .is_none());
+        assert_eq!(raw["api_upstream"], cfg.caddy_api_upstream);
         // Wildcards serialize nested ({suffix, route}), never flattened:
         // the Go module decodes that exact shape (a flat route would fail
         // validation with an empty kind).
@@ -2187,6 +2245,55 @@ mod tests {
         // Longest-suffix wins on the Go side too; order here is stable.
         let suffixes: Vec<&str> = t.wildcards.iter().map(|w| w.suffix.as_str()).collect();
         assert!(suffixes.contains(&".localhost"));
+    }
+
+    #[test]
+    fn browser_telemetry_opt_out_and_environment_id_wire() {
+        // An explicit opt-out row omits the flag (the Go edge reads the
+        // absent field as off), while a live env route still carries its
+        // environment id for beacon attribution beside the tenant route.
+        // A parked env (no fleet port) carries neither.
+        let cfg = config_for_tests();
+        let app = test_app("myapp");
+        let mut env = test_env(&app, "feat");
+        let telemetry = std::collections::HashMap::from([(app.id.clone(), false)]);
+        let t = build_table_with(
+            &cfg,
+            std::slice::from_ref(&app),
+            &[],
+            &[],
+            std::slice::from_ref(&env),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &telemetry,
+        );
+        let tenant = &t.exact["myapp.localhost"];
+        assert!(!tenant.browser_telemetry);
+        assert!(tenant.environment_id.is_empty());
+        let raw = serde_json::to_value(&t).expect("table serializes");
+        assert!(raw["exact"]["myapp.localhost"]
+            .get("browser_telemetry")
+            .is_none());
+        let live = &t.exact["feat.myapp.localhost"];
+        assert_eq!(live.kind, EdgeKind::Env);
+        assert_eq!(live.environment_id, env.id);
+        assert!(!live.browser_telemetry, "opted out");
+        env.listen_port = None;
+        let t = build_table_with(
+            &cfg,
+            std::slice::from_ref(&app),
+            &[],
+            &[],
+            std::slice::from_ref(&env),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+        let parked = &t.exact["feat.myapp.localhost"];
+        assert_eq!(parked.kind, EdgeKind::EnvParked);
+        assert!(!parked.browser_telemetry && parked.environment_id.is_empty());
     }
 
     #[test]

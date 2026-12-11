@@ -191,6 +191,16 @@ type Route struct {
 	// active/sleeping app where admission signs the hook payload and
 	// arms the recorder. The table carries hashes, never raw tokens.
 	LookTokens []LookToken `json:"look_tokens,omitempty"`
+	// BrowserTelemetry arms the browser-error telemetry tag injection and
+	// the /_outer/b beacon hand-back on this route. The runner sets it
+	// from the project's browser-telemetry switch (absent row = ON), so a
+	// route from an older runner without the field reads as opted out.
+	// Only fleet (tenant/custom) and live env shapes may carry it.
+	BrowserTelemetry bool `json:"browser_telemetry,omitempty"`
+	// EnvironmentID is the preview environment this env route serves,
+	// stamped onto the beacon hand-back so previews record into their own
+	// scope. Env shape only; absent on older tables.
+	EnvironmentID string `json:"environment_id,omitempty"`
 }
 
 // LookToken is one one-time admission hash: the SHA-256 hex of the raw
@@ -219,6 +229,10 @@ type Table struct {
 	// Authz arms the external loopback authorization hook; absent leaves
 	// native routing unchanged.
 	Authz *Authz `json:"authz,omitempty"`
+	// ApiUpstream is the runner's loopback API upstream the beacon
+	// hand-back targets (POST /v1/edge/beacon). Boot-constant like every
+	// route upstream; absent leaves beacon hand-back unavailable.
+	ApiUpstream string `json:"api_upstream,omitempty"`
 	// auth is the compiled hook, built by Validate so requests never parse
 	// config or construct a client.
 	auth *authzRuntime
@@ -260,6 +274,9 @@ func rewritesKind(kind string) bool {
 func (t *Table) Validate() error {
 	if err := t.compileAuthz(); err != nil {
 		return err
+	}
+	if t.ApiUpstream != "" && !validUpstream(t.ApiUpstream) {
+		return fmt.Errorf("edge: api_upstream %q must be 127.0.0.1:<port>", t.ApiUpstream)
 	}
 	for host, r := range t.Exact {
 		if strings.TrimSpace(host) == "" {
@@ -321,8 +338,8 @@ func (r Route) validate() error {
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("deny route must not set look tokens")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" {
-			return fmt.Errorf("deny route must not set state, indexing, caps, isolation or a project id")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" || r.BrowserTelemetry || r.EnvironmentID != "" {
+			return fmt.Errorf("deny route must not set state, indexing, caps, isolation, telemetry or a project id")
 		}
 		return nil
 	}
@@ -339,8 +356,8 @@ func (r Route) validate() error {
 		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" {
 			return fmt.Errorf("report route must not set rate limits")
 		}
-		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate {
-			return fmt.Errorf("report route must not set state, indexing, caps or isolation")
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.BrowserTelemetry || r.EnvironmentID != "" {
+			return fmt.Errorf("report route must not set state, indexing, caps, isolation or telemetry")
 		}
 		if len(r.LookTokens) > 0 {
 			return fmt.Errorf("report route must not set look tokens")
@@ -367,6 +384,19 @@ func (r Route) validate() error {
 	}
 	if r.Gated && !(shape == ShapeEnv || shape == ShapeParked) {
 		return fmt.Errorf("kind %q must not be gated", r.Kind)
+	}
+	// Browser telemetry belongs to a serving app page: fleet and live env
+	// routes only. Parked envs answer the runner fallback page and have
+	// nothing to tag or attribute, so they refuse it like the proxy and
+	// fallback shapes.
+	if r.BrowserTelemetry && !(shape == ShapeFleet || shape == ShapeEnv) {
+		return fmt.Errorf("kind %q must not set browser_telemetry", r.Kind)
+	}
+	if r.EnvironmentID != "" && shape != ShapeEnv {
+		return fmt.Errorf("kind %q must not set environment_id", r.Kind)
+	}
+	if strings.ContainsAny(r.EnvironmentID, " \t\r\n") {
+		return fmt.Errorf("environment_id must not contain whitespace")
 	}
 	if r.Rewrite != "" && !rewritesKind(r.Kind) {
 		return fmt.Errorf("kind %q must not set rewrite", r.Kind)

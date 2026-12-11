@@ -351,14 +351,16 @@ func routesEqual(a, b Route) bool {
 		a.MonthlyCap == b.MonthlyCap &&
 		a.MonthUsed == b.MonthUsed &&
 		a.MonthWindow == b.MonthWindow &&
-		a.Isolate == b.Isolate
+		a.Isolate == b.Isolate &&
+		a.BrowserTelemetry == b.BrowserTelemetry &&
+		a.EnvironmentID == b.EnvironmentID
 }
 
 // sameRoutes compares two tables' routes. Map iteration order and the JSON
 // key order the runner's HashMap serializes with are irrelevant, so equal
 // content compares equal however it was decoded.
 func sameRoutes(a, b *Table) bool {
-	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || !authzEqual(a.Authz, b.Authz) {
+	if a.StatePrefix != b.StatePrefix || a.CookiePrefix != b.CookiePrefix || a.ApiUpstream != b.ApiUpstream || !authzEqual(a.Authz, b.Authz) {
 		return false
 	}
 	if len(a.Exact) != len(b.Exact) || len(a.Wildcards) != len(b.Wildcards) {
@@ -670,6 +672,20 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		writeAuthzOutcome(w, out)
 		return nil
 	}
+	// Browser telemetry script and beacon, answered by the edge itself
+	// on appShape routes: after the non-active state page above (a held,
+	// suspended or expired project records nothing), before the reserved
+	// prefix, limits, hook dispatch for ordinary pages, wake and the
+	// fleet. The script is suppressed on a look-admitted render (the
+	// recorder owns that page); the beacon carries its own dispatch.
+	if mode.appShape() && r.URL.EscapedPath() == cJSPath && !lookAdmitted {
+		serveCJS(w, r)
+		return nil
+	}
+	if mode.appShape() && r.Method == http.MethodPost && r.URL.EscapedPath() == beaconPath {
+		serveBeacon(w, r, route, authz, lookAdmitted, snap.tab.ApiUpstream)
+		return nil
+	}
 	// The reserved prefix is the edge's own: it answers there on every
 	// route and an app never serves it.
 	if reserved(prefix, r.URL.Path) {
@@ -762,6 +778,18 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		r.Header.Del("If-None-Match")
 		r.Header.Del("If-Modified-Since")
 	}
+	// Browser telemetry (post hook-allow by construction: this point is
+	// past the hook) shapes the request like the recorder — identity
+	// body, no conditionals — because the tag changes the body under
+	// any client-held validator and an encoded body cannot be tagged
+	// (Outer's telemetry request shaping). Eligibility itself excludes
+	// look-admitted renders, upgrades and non-HTML navigations.
+	telemetry := telemetryEligible(route, r, lookAdmitted)
+	if telemetry {
+		r.Header.Set("Accept-Encoding", "identity")
+		r.Header.Del("If-None-Match")
+		r.Header.Del("If-Modified-Since")
+	}
 	// Noindex is enforced after the upstream headers land, in the
 	// response writer, so the app can never override it — on isolated
 	// and non-isolated (custom-domain) routes alike. Hook-authorized app
@@ -789,7 +817,16 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	if route.Isolate {
 		cw := &cookieWriter{ResponseWriter: out, prefix: cookiePrefix, noindex: route.NoIndex, reserved: authz.reservedSet()}
-		err := next.ServeHTTP(cw, r)
+		head := http.ResponseWriter(cw)
+		var tw *telemetryWriter
+		if telemetry {
+			tw = &telemetryWriter{ResponseWriter: cw}
+			head = tw
+		}
+		err := next.ServeHTTP(head, r)
+		if tw != nil {
+			tw.finish()
+		}
 		cw.finish()
 		if lw != nil {
 			lw.finish()
@@ -798,7 +835,25 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	}
 	if route.NoIndex {
 		nw := &noindexWriter{ResponseWriter: out}
-		err := next.ServeHTTP(nw, r)
+		head := http.ResponseWriter(nw)
+		var tw *telemetryWriter
+		if telemetry {
+			tw = &telemetryWriter{ResponseWriter: nw}
+			head = tw
+		}
+		err := next.ServeHTTP(head, r)
+		if tw != nil {
+			tw.finish()
+		}
+		if lw != nil {
+			lw.finish()
+		}
+		return err
+	}
+	if telemetry {
+		tw := &telemetryWriter{ResponseWriter: out}
+		err := next.ServeHTTP(tw, r)
+		tw.finish()
 		if lw != nil {
 			lw.finish()
 		}

@@ -1,0 +1,3 @@
+### Added
+
+- Browser telemetry at the edge for direct ingress: the per-project switch now rides the pushed route table (`browser_telemetry`, plus `environment_id` on preview routes), eligible page responses carry the telemetry script tag (CSP-aware, suppressed on look renders), `GET /_outer/c.js` serves the embedded script immutably on app hosts, and `POST /_outer/b` beacons are dropped when opted out, authorized through the external hook by path when armed, and otherwise handed back to the runner's loopback beacon intake with edge-overwritten project/env/client-IP identity headers. Script and beacon answers never reach the fleet, wake an app, or spend edge budgets.

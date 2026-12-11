@@ -340,6 +340,17 @@ pub async fn get_browser_telemetry(pool: &SqlitePool, app_id: &str) -> sqlx::Res
     Ok(row.is_none_or(|r| r.enabled != 0))
 }
 
+/// Every explicit browser-telemetry switch row, for the route-table
+/// push: projects absent here are ON by the `get_browser_telemetry`
+/// default.
+pub async fn list_browser_telemetry(
+    pool: &SqlitePool,
+) -> sqlx::Result<Vec<crate::models::ProjectBrowserTelemetryRow>> {
+    sqlx::query_as("SELECT app_id, enabled, updated_at, updated_by FROM project_browser_telemetry")
+        .fetch_all(pool)
+        .await
+}
+
 /// Set a project's browser-telemetry switch. An explicit ON stores its row
 /// too: the row is the record of the choice, and absent-means-on stays the
 /// read for projects that never chose.
