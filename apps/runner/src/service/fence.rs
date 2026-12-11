@@ -134,8 +134,8 @@ pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(
 /// (the abort cleared and settled every attempt), and `released` (ordinary
 /// project). `staging`/`staged`/`preparing` need the explicit abandon/release
 /// path first, and `aborting` is *not* a generic delete: its cleanup is owned
-/// by the transfer abort, which must clear, settle the exact batch row and
-/// finish before the guard opens. Any armed data intent also refuses: a lost
+/// by the transfer abort, which must clear and finish with every effect row
+/// settled before the guard opens. Any armed data intent also refuses: a lost
 /// acknowledgement or a suspended cleanup is never proof that the prefixes
 /// hold nothing the tenant still owns.
 pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
@@ -145,6 +145,21 @@ pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<
         Err(e) => {
             tracing::warn!(app_id, error = %e, "fence admission read failed");
             return Err(ApiError::internal("project fence state is unavailable"));
+        }
+    }
+    match transfer_scratch_obligation(pool, app_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_pending",
+                "an owned detached D1 scratch obligation (cleanup claim, lease or scoped credential) is still present; retry the same-key import cleanup before deleting",
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "delete scratch admission read failed");
+            return Err(ApiError::internal(
+                "detached D1 cleanup state is unavailable",
+            ));
         }
     }
     match crate::db::embargo::get(pool, app_id).await {
@@ -179,6 +194,39 @@ pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<
             ))
         }
     }
+}
+
+/// Whether any durable detached-D1 obligation names this app: a cleanup
+/// claim, the exact transfer cleanup lease scope, or a transfer-scoped
+/// credential row. A query error is an error, never "no obligation".
+async fn transfer_scratch_obligation(pool: &sqlx::SqlitePool, app_id: &str) -> sqlx::Result<bool> {
+    let cleanup: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_import WHERE project_id = ? AND status = 'cleanup' LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    if cleanup.is_some() {
+        return Ok(true);
+    }
+    let lease: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM transfer_scratch_cleanup \
+         WHERE scope LIKE 'transfer:' || ? || ':%' LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    if lease.is_some() {
+        return Ok(true);
+    }
+    let credential: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM main.scoped_credential \
+         WHERE scope LIKE 'transfer:' || ? || ':%' LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(credential.is_some())
 }
 
 /// The typed `409 project_quiesced` the fence routes and the guarded settings

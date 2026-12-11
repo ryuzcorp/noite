@@ -112,13 +112,13 @@ pub(crate) async fn begin_prepare(
 }
 
 /// What a begin-abort found. `Unsettled` is a deliberate refusal, not a
-/// cleanup permission: only this exact staging attempt's own batch row may be
-/// carried into the abort; any other armed effect means the caller has no
-/// proof that the destination is quiescent.
+/// cleanup permission: every armed staging effect row, including the
+/// caller's own, means the abort has no proof that the destination is
+/// quiescent.
 #[derive(Debug)]
 pub(crate) enum AbortOutcome {
     Aborting(Row),
-    /// Stage effects other than this attempt's exact batch row are unsettled.
+    /// One or more staging effect rows are still armed.
     Unsettled(i64),
     /// No embargo row exists; a deleted/missing row is never proof.
     Missing,
@@ -132,9 +132,9 @@ pub(crate) enum AbortOutcome {
 /// One immediate transaction moves `staging -> aborting` under the exact
 /// operation, generation and claim token. That CAS is what stops any further
 /// staging effect: [`crate::db::intent::arm_staging`] requires `staging` and
-/// the same token, so a later write refuses. The attempt's own batch row is
-/// *not* an unsettled effect — it is the obligation this abort now owns, and
-/// the caller settles it only after a verified clear. Any other row refuses.
+/// the same token, so a later write refuses. Any armed row — including this
+/// attempt's own — refuses the abort before any delete; every row must have
+/// been cleared by its own successful backend reply.
 /// A retry while already `aborting` is idempotent; it names the same attempt
 /// and never reopens staging.
 pub(crate) async fn begin_abort(
@@ -177,9 +177,37 @@ pub(crate) async fn begin_abort(
         tx.rollback().await?;
         return Ok(AbortOutcome::Unsettled(unsettled));
     }
+    let now = crate::models::now_iso();
     if phase == "aborting" {
-        // Already owned by an abort of this exact generation: the caller is
-        // retrying a cleanup whose effects were all acknowledged.
+        // A retry of this exact abort. The claim row must already be closed
+        // `failed` under this token, or be closed here in the same immediate
+        // transaction; a missing/different row is not write authority.
+        let closed = sqlx::query(
+            "UPDATE transfer_import SET status = 'failed', finished_at = ? \
+             WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+             AND started_at = ?",
+        )
+        .bind(&now)
+        .bind(app_id)
+        .bind(operation_key)
+        .bind(claim_token)
+        .execute(&mut *tx)
+        .await?;
+        if closed.rows_affected() == 0 {
+            let claim: Option<(String, String)> = sqlx::query_as(
+                "SELECT status, started_at FROM transfer_import \
+                 WHERE project_id = ? AND operation_key = ?",
+            )
+            .bind(app_id)
+            .bind(operation_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if !matches!(&claim, Some((status, token)) if status == "failed" && token == claim_token)
+            {
+                tx.rollback().await?;
+                return Ok(AbortOutcome::Refused);
+            }
+        }
         let row = sqlx::query_as::<_, Row>(SELECT)
             .bind(app_id)
             .fetch_one(&mut *tx)
@@ -191,7 +219,37 @@ pub(crate) async fn begin_abort(
         tx.rollback().await?;
         return Ok(AbortOutcome::Refused);
     }
-    let now = crate::models::now_iso();
+    // First abort: the phase CAS and running -> failed share this immediate
+    // transaction. A claim row that is not the exact running token refuses
+    // before any phase move.
+    let closed = sqlx::query(
+        "UPDATE transfer_import SET status = 'failed', finished_at = ? \
+         WHERE project_id = ? AND operation_key = ? AND status = 'running' \
+         AND started_at = ?",
+    )
+    .bind(&now)
+    .bind(app_id)
+    .bind(operation_key)
+    .bind(claim_token)
+    .execute(&mut *tx)
+    .await?;
+    if closed.rows_affected() != 1 {
+        // The scratch owner may already have closed this exact attempt. A
+        // failed row under this token is closed authority, not absence; any
+        // other status/token refuses before the phase CAS.
+        let claim: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, started_at FROM transfer_import \
+             WHERE project_id = ? AND operation_key = ?",
+        )
+        .bind(app_id)
+        .bind(operation_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !matches!(&claim, Some((status, token)) if status == "failed" && token == claim_token) {
+            tx.rollback().await?;
+            return Ok(AbortOutcome::Refused);
+        }
+    }
     let row = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "UPDATE project_write_embargo SET phase = 'aborting', abort_token = ?, updated_at = ? \
          WHERE app_id = ? AND generation = ? AND operation_key = ? \
@@ -325,7 +383,7 @@ pub(crate) async fn mark_staged_tx(
 }
 
 /// Finish the deletion only after the caller proved the staged copy empty and
-/// settled this attempt's batch row.
+/// settled every effect row.
 ///
 /// The abort itself is the phase authorization; the zero-intent guard is the
 /// proof. A retry after an already-committed finish is idempotent, but a row
@@ -398,6 +456,22 @@ mod tests {
         .execute(pool)
         .await
         .expect("seed app");
+    }
+
+    async fn seed_claim(pool: &SqlitePool, app_id: &str, key: &str, token: &str) {
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, ?, 'test', 'h', 'running', NULL, ?, NULL) \
+             ON CONFLICT (project_id, operation_key) DO UPDATE SET \
+             status = 'running', started_at = excluded.started_at, finished_at = NULL, receipt = NULL",
+        )
+        .bind(app_id)
+        .bind(key)
+        .bind(token)
+        .execute(pool)
+        .await
+        .expect("seed claim");
     }
 
     async fn seed_embargo(pool: &SqlitePool, app_id: &str, phase: &str) {
@@ -613,6 +687,7 @@ mod tests {
         seed_app(&pool, "destination").await;
         seed_embargo(&pool, "destination", "staging").await;
         claim_token(&pool, "destination", "claim-1").await;
+        seed_claim(&pool, "destination", "op-1", "claim-1").await;
 
         for (generation, operation, token) in [
             ("gen-wrong", "op-1", "claim-1"),
@@ -695,6 +770,7 @@ mod tests {
         seed_app(&pool, "destination").await;
         seed_embargo(&pool, "destination", "staging").await;
         claim_token(&pool, "destination", "claim-1").await;
+        seed_claim(&pool, "destination", "op-1", "claim-1").await;
         let own = crate::db::intent::arm_staging(
             &pool,
             "destination",
@@ -735,6 +811,7 @@ mod tests {
             .expect("reset");
         seed_embargo(&pool, "destination", "staging").await;
         claim_token(&pool, "destination", "claim-2").await;
+        seed_claim(&pool, "destination", "op-1", "claim-2").await;
         sqlx::query(
             "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
              VALUES ('foreign-intent', 'destination', 'put', 't')",
@@ -830,6 +907,7 @@ mod tests {
             .expect("prepare")
             .expect("preparing");
         assert_eq!(prepared.phase, "preparing");
+        seed_claim(&pool, "destination", "op-1", "claim-1").await;
         assert!(matches!(
             begin_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
                 .await
@@ -1024,6 +1102,7 @@ mod tests {
         seed_app(&pool, "destination").await;
         seed_embargo(&pool, "destination", "staging").await;
         claim_token(&pool, "destination", "claim-1").await;
+        seed_claim(&pool, "destination", "op-1", "claim-1").await;
         assert!(matches!(
             begin_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
                 .await
@@ -1068,14 +1147,7 @@ mod tests {
             .expect("reset");
         seed_embargo(&pool, "destination", "staging").await;
         claim_token(&pool, "destination", "claim-1").await;
-        sqlx::query(
-            "INSERT INTO transfer_import \
-             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
-             VALUES ('destination', 'op-1', 'test', 'h', 'running', NULL, 'claim-1', NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("claim row");
+        seed_claim(&pool, "destination", "op-1", "claim-1").await;
         assert!(
             !reset_staging_without_intent(&pool, "destination", "gen-wrong", "op-1", "claim-1")
                 .await

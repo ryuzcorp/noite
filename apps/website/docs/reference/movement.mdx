@@ -209,7 +209,11 @@ Both operator copy paths exist:
   for the acknowledgement, and no public route resolves it. A detached D1
   scratch obligation (cleanup claim, exact cleanup lease, or exact scoped
   credential) refuses abandon before any phase move; only the same-key import
-  cleanup owns it. A pre-launch failure requires an exact
+  cleanup owns it. That cleanup closes only its exact claim and leaves the
+  destination phase untouched: after it, `staging`/`staged` still need
+  `abandon` (or release) before the guarded delete, and a generic delete
+  refuses while any scratch claim, lease or credential remains. A pre-launch
+  failure requires an exact
   generation/operation/claim reset to `quarantine` and never falls back to a
   clear. A delete of the destination is serialized with imports/abandons by
   the project lifecycle lock and admitted only from a settled phase with no
