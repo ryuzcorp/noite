@@ -146,16 +146,21 @@ pub(crate) async fn begin_abort(
     abort_token: &str,
 ) -> sqlx::Result<AbortOutcome> {
     let mut tx = crate::authority::begin_immediate(pool).await?;
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT phase, generation FROM project_write_embargo WHERE app_id = ?")
-            .bind(app_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((phase, row_generation)) = row else {
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT phase, generation, operation_key, claim_token \
+         FROM project_write_embargo WHERE app_id = ?",
+    )
+    .bind(app_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((phase, row_generation, row_operation, row_claim)) = row else {
         tx.rollback().await?;
         return Ok(AbortOutcome::Missing);
     };
-    if row_generation != generation {
+    if row_generation != generation
+        || row_operation != operation_key
+        || row_claim.as_deref() != Some(claim_token)
+    {
         tx.rollback().await?;
         return Ok(AbortOutcome::Refused);
     }
@@ -214,16 +219,18 @@ pub(crate) async fn begin_abort(
     }
 }
 
-/// Reset a staging attempt that provably performed no destination effect.
+/// Reset a staging attempt only on the exact pre-effect path.
 ///
-/// The phase CAS and the claim-row deletion share one immediate transaction,
-/// and the `NOT EXISTS` guard is the proof: an armed batch row means this
-/// attempt (or a resumed one) may have written, so the reset refuses and the
-/// caller must abort instead. On success the same `(generation, operation)`
-/// row is back in `quarantine` with no token, and the key is unused again.
+/// The caller's admission path (no `install` launch, or a pre-install check
+/// before the first arm) is what proves nothing was launched; the zero-intent
+/// guard here is a consistency check, not that proof. The phase CAS and the
+/// claim-row deletion share one immediate transaction and both must match the
+/// exact generation/operation/claim. If the claim row is already gone, the
+/// reset refuses instead of silently leaving the phase moved.
 pub(crate) async fn reset_staging_without_intent(
     pool: &SqlitePool,
     app_id: &str,
+    generation: &str,
     operation_key: &str,
     claim_token: &str,
 ) -> sqlx::Result<bool> {
@@ -232,11 +239,13 @@ pub(crate) async fn reset_staging_without_intent(
     let reset = sqlx::query(
         "UPDATE project_write_embargo SET phase = 'quarantine', claim_token = NULL, \
          abort_token = NULL, updated_at = ? \
-         WHERE app_id = ? AND operation_key = ? AND phase = 'staging' AND claim_token = ? \
+         WHERE app_id = ? AND generation = ? AND operation_key = ? \
+         AND phase = 'staging' AND claim_token = ? \
          AND NOT EXISTS (SELECT 1 FROM project_data_intent WHERE app_id = ?)",
     )
     .bind(&now)
     .bind(app_id)
+    .bind(generation)
     .bind(operation_key)
     .bind(claim_token)
     .bind(app_id)
@@ -246,7 +255,7 @@ pub(crate) async fn reset_staging_without_intent(
         tx.rollback().await?;
         return Ok(false);
     }
-    sqlx::query(
+    let claimed = sqlx::query(
         "DELETE FROM transfer_import WHERE project_id = ? AND operation_key = ? \
          AND status = 'running' AND started_at = ?",
     )
@@ -255,6 +264,10 @@ pub(crate) async fn reset_staging_without_intent(
     .bind(claim_token)
     .execute(&mut *tx)
     .await?;
+    if claimed.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -321,31 +334,43 @@ pub(crate) async fn finish_abort(
     pool: &SqlitePool,
     app_id: &str,
     generation: &str,
+    operation_key: &str,
+    claim_token: &str,
+    abort_token: &str,
 ) -> sqlx::Result<bool> {
     let now = crate::models::now_iso();
     let done = sqlx::query(
         "UPDATE project_write_embargo SET phase = 'aborted', aborted_at = ?, updated_at = ? \
-         WHERE app_id = ? AND generation = ? AND phase = 'aborting' \
+         WHERE app_id = ? AND generation = ? AND operation_key = ? \
+         AND phase = 'aborting' AND claim_token = ? AND abort_token = ? \
          AND NOT EXISTS (SELECT 1 FROM project_data_intent WHERE project_data_intent.app_id = ?)",
     )
     .bind(&now)
     .bind(&now)
     .bind(app_id)
     .bind(generation)
+    .bind(operation_key)
+    .bind(claim_token)
+    .bind(abort_token)
     .bind(app_id)
     .execute(pool)
     .await?;
     if done.rows_affected() == 1 {
         return Ok(true);
     }
-    let phase: Option<(String,)> = sqlx::query_as(
-        "SELECT phase FROM project_write_embargo WHERE app_id = ? AND generation = ?",
+    let aborted: Option<(String,)> = sqlx::query_as(
+        "SELECT phase FROM project_write_embargo \
+         WHERE app_id = ? AND generation = ? AND operation_key = ? \
+         AND phase = 'aborted' AND claim_token = ? AND abort_token = ?",
     )
     .bind(app_id)
     .bind(generation)
+    .bind(operation_key)
+    .bind(claim_token)
+    .bind(abort_token)
     .fetch_optional(pool)
     .await?;
-    Ok(phase.as_ref().map(|(phase,)| phase.as_str()) == Some("aborted"))
+    Ok(aborted.is_some())
 }
 
 #[cfg(test)]
@@ -621,20 +646,28 @@ mod tests {
             panic!("the exact staging claim owns the abort");
         };
         assert_eq!(row.phase, "aborting");
-        // A retry in the same generation is idempotent and never reopens
-        // staging; the exact token is no longer required to resume.
+        // A retry is idempotent only for the same exact operation/generation/
+        // claim; another claim token does not own this abort.
         assert!(matches!(
             begin_abort(&pool, "destination", "gen-1", "op-1", "other", "abort-2")
+                .await
+                .expect("wrong claim retry"),
+            AbortOutcome::Refused
+        ));
+        assert!(matches!(
+            begin_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-2")
                 .await
                 .expect("retry"),
             AbortOutcome::Aborting(_)
         ));
-        assert!(finish_abort(&pool, "destination", "gen-1")
-            .await
-            .expect("finish"));
+        assert!(
+            finish_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
+                .await
+                .expect("finish")
+        );
         assert_eq!(phase(&pool, "destination").await, "aborted");
         assert!(
-            finish_abort(&pool, "destination", "gen-1")
+            finish_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
                 .await
                 .expect("finish replay"),
             "an already committed finish is idempotent"
@@ -688,9 +721,11 @@ mod tests {
                 .expect("abort"),
             AbortOutcome::Aborting(_)
         ));
-        assert!(finish_abort(&pool, "destination", "gen-1")
-            .await
-            .expect("finish settled"));
+        assert!(
+            finish_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
+                .await
+                .expect("finish settled")
+        );
 
         // A row not acknowledged by this caller is equally not proof.
         sqlx::query("DELETE FROM project_write_embargo WHERE app_id = ?")
@@ -742,7 +777,7 @@ mod tests {
         .await
         .expect("own effect row");
         assert!(
-            !reset_staging_without_intent(&pool, "destination", "op-1", "claim-1")
+            !reset_staging_without_intent(&pool, "destination", "gen-1", "op-1", "claim-1")
                 .await
                 .expect("reset"),
             "an armed effect forbids the reset"
@@ -751,13 +786,13 @@ mod tests {
             .await
             .expect("acknowledged effect settles");
         assert!(
-            !reset_staging_without_intent(&pool, "destination", "op-1", "wrong")
+            !reset_staging_without_intent(&pool, "destination", "gen-1", "op-1", "wrong")
                 .await
                 .expect("wrong token"),
             "only the exact claim resets"
         );
         assert!(
-            reset_staging_without_intent(&pool, "destination", "op-1", "claim-1")
+            reset_staging_without_intent(&pool, "destination", "gen-1", "op-1", "claim-1")
                 .await
                 .expect("reset")
         );
@@ -981,6 +1016,84 @@ mod tests {
             .await,
             Err(crate::db::intent::ArmError::ClaimLost)
         ));
+    }
+
+    #[tokio::test]
+    async fn finish_and_reset_require_the_exact_identity() {
+        let (pool, _guard) = pool().await;
+        seed_app(&pool, "destination").await;
+        seed_embargo(&pool, "destination", "staging").await;
+        claim_token(&pool, "destination", "claim-1").await;
+        assert!(matches!(
+            begin_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
+                .await
+                .expect("abort"),
+            AbortOutcome::Aborting(_)
+        ));
+        assert!(
+            !finish_abort(&pool, "destination", "gen-1", "op-2", "claim-1", "abort-1")
+                .await
+                .expect("wrong op"),
+            "another operation cannot finish this abort"
+        );
+        assert!(
+            !finish_abort(&pool, "destination", "gen-1", "op-1", "claim-2", "abort-1")
+                .await
+                .expect("wrong claim"),
+            "another claim cannot finish this abort"
+        );
+        assert!(
+            !finish_abort(
+                &pool,
+                "destination",
+                "gen-1",
+                "op-1",
+                "claim-1",
+                "abort-other"
+            )
+            .await
+            .expect("wrong abort token"),
+            "the stored abort token is the CAS"
+        );
+        assert!(
+            finish_abort(&pool, "destination", "gen-1", "op-1", "claim-1", "abort-1")
+                .await
+                .expect("exact finish")
+        );
+
+        sqlx::query("DELETE FROM project_write_embargo WHERE app_id = ?")
+            .bind("destination")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        seed_embargo(&pool, "destination", "staging").await;
+        claim_token(&pool, "destination", "claim-1").await;
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES ('destination', 'op-1', 'test', 'h', 'running', NULL, 'claim-1', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("claim row");
+        assert!(
+            !reset_staging_without_intent(&pool, "destination", "gen-wrong", "op-1", "claim-1")
+                .await
+                .expect("wrong generation"),
+            "the generation is part of the reset CAS"
+        );
+        assert_eq!(phase(&pool, "destination").await, "staging");
+        sqlx::query("DELETE FROM transfer_import WHERE project_id = 'destination'")
+            .execute(&pool)
+            .await
+            .expect("missing claim");
+        assert!(
+            !reset_staging_without_intent(&pool, "destination", "gen-1", "op-1", "claim-1")
+                .await
+                .expect("missing claim"),
+            "a reset with no running claim row is refused"
+        );
+        assert_eq!(phase(&pool, "destination").await, "staging");
     }
 
     #[tokio::test]

@@ -206,10 +206,14 @@ Both operator copy paths exist:
   is `aborted`. An effect without a definitive reply leaves its durable intent
   armed, keeps every byte and refuses reclaim, abort and generic delete with
   `transfer_claim_unsettled` — no list, timeout or re-keyed token stands in
-  for the acknowledgement, and no public route resolves it. A failure before
-  the first destination mutation resets the binding to `quarantine`. A delete
-  of the destination is serialized with imports/abandons by the project
-  lifecycle lock and admitted only from a settled phase with no armed intent.
+  for the acknowledgement, and no public route resolves it. A detached D1
+  scratch obligation (cleanup claim, exact cleanup lease, or exact scoped
+  credential) refuses abandon before any phase move; only the same-key import
+  cleanup owns it. A pre-launch failure requires an exact
+  generation/operation/claim reset to `quarantine` and never falls back to a
+  clear. A delete of the destination is serialized with imports/abandons by
+  the project lifecycle lock and admitted only from a settled phase with no
+  armed intent.
 
 :::caution[The destination reuses the source slug]
 The artifact's fleet prefix is `fleets/{slug}/` and the importer binds the

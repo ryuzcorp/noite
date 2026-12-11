@@ -163,7 +163,7 @@ async fn import_handler(
         (status = 401, description = "No valid runner grant"),
         (status = 403, description = "Grant is not project:deploy for this destination"),
         (status = 404, description = "No such destination project"),
-        (status = 409, description = "No matching embargo, no attributable claim token, an armed effect without a definitive reply, a completed staged copy, or a concurrent reclaim (typed codes: transfer_destination_embargo_missing, transfer_destination_embargoed, transfer_claim_missing, transfer_claim_unsettled, transfer_claim_lost). An armed effect is never re-keyed or cleared by this route and blocks deletion"),
+        (status = 409, description = "No matching embargo, no attributable claim token, an armed effect without a definitive reply, an owned detached D1 scratch obligation (cleanup claim, exact cleanup lease, or exact scoped credential), a completed staged copy, or a concurrent reclaim (typed codes: transfer_destination_embargo_missing, transfer_destination_embargoed, transfer_claim_missing, transfer_claim_unsettled, transfer_d1_cleanup_pending, transfer_claim_lost). An armed effect or scratch obligation is never re-keyed, revoked or cleared by this route and blocks deletion"),
         (status = 500, description = "A datastore failure while reading/admitting the abort")
     ),
     security(("grant" = []))
