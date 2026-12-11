@@ -592,13 +592,19 @@ fn static_caddyfile(cfg: &Config) -> String {
     // inbound port is required. With `tailscale-only` (the default) the
     // `api`/`git` routes answer 404 here, so the runner API, MCP and Git
     // stay off the public tunnel; `grants` serves the same table as the
-    // public sites.
+    // public sites, but only on a Noite-managed tunnel whose ingress this
+    // render owns.
     let edge = parse_edge_bind(Some(&cfg.tunnel_edge_bind))
         .expect("Config::tunnel_edge_bind is validated at boot");
-    // The guard is a property of the public tunnel, not the loopback sidecar
-    // path: with the tunnel off the listener is not publicly reachable.
-    let tunnel_api_guard =
-        cfg.tunnel_ingress && matches!(cfg.tunnel_public_api, PublicApiMode::TailscaleOnly);
+    // The guard is a property of the loopback edge, not of its `grants`
+    // policy alone. With the tunnel off and no external ingress the
+    // listener is not publicly reachable and keeps the full table. External
+    // ingress (stack spec §4.1) is different: the co-located product owns
+    // the public tunnel and may publish any host it forwards, so `api`/`git`
+    // always answer 404 there — `NOITE_TUNNEL_PUBLIC_API=grants` only lifts
+    // the guard on a Noite-supervised tunnel, whose ingress Noite renders.
+    let tunnel_api_guard = cfg.external_ingress
+        || (cfg.tunnel_ingress && matches!(cfg.tunnel_public_api, PublicApiMode::TailscaleOnly));
     lines.push(String::new());
     lines.extend(serving_site(
         &format!("http://:{}", edge.port),
@@ -1135,6 +1141,50 @@ mod tests {
         // would let any local process spoof a visitor address.
         assert_eq!(out.matches("trusted_proxies static").count(), 1, "{out}");
     }
+
+    #[test]
+    fn external_ingress_denies_api_and_git_in_every_public_api_mode() {
+        // Stack spec §4.1: in external mode the co-located product owns the
+        // public tunnel, so its ingress is not ours to audit. The loopback
+        // edge therefore denies the control hosts in every
+        // `NOITE_TUNNEL_PUBLIC_API` mode; `grants` only lifts the guard on a
+        // Noite-managed tunnel, whose ingress this render owns.
+        for mode in [PublicApiMode::TailscaleOnly, PublicApiMode::GrantsViaTunnel] {
+            let mut cfg = prod_config();
+            cfg.external_ingress = true;
+            cfg.tunnel_public_api = mode;
+            let out = static_caddyfile(&cfg);
+            for fragment in [
+                "@tunnel_noapi {",
+                "{http.vars.edge_route} == 'api' || {http.vars.edge_route} == 'git'",
+                "\thandle @tunnel_noapi {",
+                "\t\trespond 404",
+            ] {
+                assert!(
+                    out.contains(fragment),
+                    "{mode:?}: {fragment} missing:\n{out}"
+                );
+            }
+            // External mode renders no public listener, so there is no
+            // second site where the control hosts could leak.
+            assert!(!out.contains(":80 {"), "{mode:?}:\n{out}");
+            assert!(!out.contains(":443"), "{mode:?}:\n{out}");
+        }
+        // Standalone (direct/off) and Noite-managed `grants` behavior is
+        // unchanged: no guard is rendered there.
+        for cfg in [prod_config(), {
+            let mut managed = prod_config();
+            managed.tunnel_ingress = true;
+            managed.tunnel_public_api = PublicApiMode::GrantsViaTunnel;
+            managed
+        }] {
+            assert!(
+                !static_caddyfile(&cfg).contains("@tunnel_noapi"),
+                "guard rendered outside external ingress:\n{cfg:?}"
+            );
+        }
+    }
+
     /// The `caddy` binary that can adapt the rendered Caddyfile:
     /// `NOITE_CADDY_BIN` first, then `caddy` on PATH. The binary must be
     /// the image-built one (`docker/Dockerfile` caddy-build stage): stock
@@ -1189,6 +1239,63 @@ mod tests {
             serde_json::Value::Array(items) => {
                 for item in items {
                     host_matchers(item, into);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every route object (an object with a `handle` list) below `value`,
+    /// depth-first in config order. Handler objects carry `handler`, not
+    /// `handle`, so they are not collected.
+    fn collect_route_objects<'a>(
+        value: &'a serde_json::Value,
+        out: &mut Vec<&'a serde_json::Value>,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("handle") {
+                    out.push(value);
+                }
+                for child in map.values() {
+                    collect_route_objects(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_route_objects(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn json_has_handler(value: &serde_json::Value, name: &str) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.get("handler").and_then(|v| v.as_str()) == Some(name)
+                    || map.values().any(|child| json_has_handler(child, name))
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| json_has_handler(item, name))
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_expressions<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(expr) = map.get("expression").and_then(|v| v.as_str()) {
+                    out.push(expr);
+                }
+                for child in map.values() {
+                    collect_expressions(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_expressions(item, out);
                 }
             }
             _ => {}
@@ -1340,5 +1447,99 @@ mod tests {
         cfg.tunnel_edge_bind = "127.0.0.1:18091".into();
         let json = adapt_caddyfile(&cfg, "custom-port");
         assert_tunnel_server(&json, "127.0.0.1:18091");
+    }
+
+    #[test]
+    fn external_ingress_guard_follows_dispatch_and_matches_only_control_routes() {
+        // The generated routing outcome, not just the Caddyfile text: on the
+        // loopback server the `edge_routes` dispatch runs first, then a
+        // static-404 guard whose expression names only the `api`/`git`
+        // routes, then the fleet proxy. No Host matcher exists, so app
+        // wildcards and confirmed custom hosts still dispatch through the
+        // table; only the two control routes stop. This holds in both
+        // `NOITE_TUNNEL_PUBLIC_API` modes in external ingress.
+        if adapt_gate().is_none() {
+            return;
+        }
+        for mode in [PublicApiMode::TailscaleOnly, PublicApiMode::GrantsViaTunnel] {
+            let mut cfg = prod_config();
+            cfg.external_ingress = true;
+            cfg.tunnel_public_api = mode;
+            let json = adapt_caddyfile(&cfg, &format!("external-{mode:?}"));
+            assert_tunnel_server(&json, &cfg.tunnel_edge_bind);
+            let server = json
+                .pointer("/apps/http/servers")
+                .and_then(|servers| servers.as_object())
+                .and_then(|servers| {
+                    servers.values().find(|server| {
+                        server["listen"] == serde_json::json!([cfg.tunnel_edge_bind])
+                    })
+                })
+                .unwrap_or_else(|| panic!("{mode:?}: no loopback server:\n{json:#}"));
+            let mut routes = Vec::new();
+            collect_route_objects(&server["routes"], &mut routes);
+            // Direct handlers, not recursive: the outer subroute wrapper
+            // contains every sibling and would otherwise match both.
+            let dispatch = routes
+                .iter()
+                .position(|route| {
+                    route["handle"].as_array().is_some_and(|handles| {
+                        handles
+                            .iter()
+                            .any(|handle| handle["handler"] == "edge_routes")
+                    })
+                })
+                .unwrap_or_else(|| panic!("{mode:?}: no edge_routes dispatch:\n{json:#}"));
+            let guard = routes
+                .iter()
+                .position(|route| {
+                    route["match"].as_array().is_some_and(|matchers| {
+                        matchers.iter().any(|matcher| {
+                            matcher["expression"]
+                                .as_str()
+                                .is_some_and(|expr| expr.contains("'api'"))
+                        })
+                    })
+                })
+                .unwrap_or_else(|| panic!("{mode:?}: no api/git guard route:\n{json:#}"));
+            assert!(
+                guard > dispatch,
+                "{mode:?}: guard must run after edge_routes sets the route:\n{json:#}"
+            );
+            let mut expressions = Vec::new();
+            collect_expressions(routes[guard], &mut expressions);
+            assert_eq!(
+                expressions,
+                ["{http.vars.edge_route} == 'api' || {http.vars.edge_route} == 'git'"],
+                "{mode:?}: the guard must match only the control routes:\n{json:#}"
+            );
+            // A refusal the edge answers itself, never a proxy: the control
+            // hosts cannot be reached through the tunnel even when the
+            // external ingress maps one of them.
+            assert!(
+                json_has_handler(routes[guard], "static_response"),
+                "{mode:?}: guard is not a static response:\n{json:#}"
+            );
+            assert!(
+                !json_has_handler(routes[guard], "reverse_proxy"),
+                "{mode:?}: guard proxies the control hosts:\n{json:#}"
+            );
+            // Tenant and custom hosts still dispatch: no Host matcher pins
+            // the loopback server (every Host reaches edge_routes), and the
+            // fleet proxy remains behind the guard.
+            let mut hosts = Vec::new();
+            host_matchers(&server["routes"], &mut hosts);
+            assert!(
+                hosts.is_empty(),
+                "{mode:?}: a host matcher would pin dispatch: {hosts:?}"
+            );
+            assert!(
+                routes
+                    .iter()
+                    .skip(guard)
+                    .any(|route| json_has_handler(route, "reverse_proxy")),
+                "{mode:?}: fleet proxy must remain reachable after the guard:\n{json:#}"
+            );
+        }
     }
 }

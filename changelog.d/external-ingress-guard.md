@@ -1,0 +1,3 @@
+### Security
+
+- External ingress (`NOITE_INGRESS=external`) always answers 404 for the platform `api`/`git` routes on its loopback edge, whatever `NOITE_TUNNEL_PUBLIC_API` says. The co-located product owns the public tunnel, so Noite cannot audit which hosts it publishes; `grants` only lifts the guard on a Noite-managed tunnel. Why: an external tunnel that maps an `api.`/`git.` host must not reach the control plane through Noite. Operator action: none — `tunnel` and direct installs render byte-identical output, and an external install calls the runner API on its loopback bind, never through the edge.

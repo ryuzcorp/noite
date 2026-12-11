@@ -168,6 +168,12 @@ listener the edge trusts `X-Forwarded-For` / `CF-Connecting-IP` from the
 loopback peer for client keying (per-client rate zones stay armed), and
 trusts nothing else anywhere: no non-loopback peer can reach the bind.
 
+The co-located product also owns the public tunnel, so Noite cannot audit
+which hosts it publishes. The loopback edge therefore always answers 404
+for the platform `api`/`git` routes, whatever `NOITE_TUNNEL_PUBLIC_API`
+says: tenants reach their apps, never the control plane. `grants` only
+lifts that guard on a Noite-managed `tunnel`, whose ingress Noite renders.
+
 The loopback peer set is not the tenant set. Require
 `NOITE_EXTERNAL_INGRESS_UID` (the authority's uid, outside the
 `RUNNER_BUILD_UID_BASE` and `RUNNER_APP_UID_BASE` ranges and not the fleet uid) and run external ingress
