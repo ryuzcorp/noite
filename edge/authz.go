@@ -51,6 +51,10 @@ const (
 	maxAuthzResponse = 8 * 1024
 	// maxAuthzForm bounds a challenge form the edge forwards.
 	maxAuthzForm = 8 * 1024
+	// maxReportForm bounds an abuse-report POST body the edge forwards. It
+	// is larger than a challenge form but still leaves the base64 payload
+	// under maxAuthzRequest.
+	maxReportForm = 16 * 1024
 	// maxAuthzRequest matches the authority's 32 KiB request cap: a larger
 	// identity fails closed here instead of becoming an unsigned 413.
 	maxAuthzRequest = 32 * 1024
@@ -73,6 +77,10 @@ type Authz struct {
 	TimeoutMS     int      `json:"timeout_ms,omitempty"`
 	Cookies       []string `json:"cookies,omitempty"`
 	ChallengePath string   `json:"challenge_path,omitempty"`
+	// ReportPath is the optional canonical operator path whose GET/POST is
+	// carried to the authority as an abuse report. Empty disables report
+	// routing and leaves the table (and ordinary behavior) unchanged.
+	ReportPath string `json:"report_path,omitempty"`
 	// OwnerUID is the configured trusted owner of the socket parent (0 =
 	// unset: root or this process only).
 	OwnerUID uint32 `json:"owner_uid,omitempty"`
@@ -100,13 +108,14 @@ type authzPayload struct {
 // reserved cookie set and a client that never follows redirects and never
 // consults proxy environment variables.
 type authzRuntime struct {
-	socket    string
-	secret    string
-	timeout   time.Duration
-	cookies   map[string]bool
-	challenge string
-	ownerUID  uint32
-	client    *http.Client
+	socket     string
+	secret     string
+	timeout    time.Duration
+	cookies    map[string]bool
+	challenge  string
+	reportPath string
+	ownerUID   uint32
+	client     *http.Client
 }
 
 // authzOutcome is one hook answer that may be forwarded to the visitor.
@@ -150,16 +159,30 @@ func (t *Table) compileAuthz() error {
 		}
 		cookies[name] = true
 	}
+	prefix := strings.TrimRight(t.StatePrefix, "/")
+	if prefix == "" {
+		prefix = "/.noite"
+	}
 	if a.ChallengePath != "" {
 		if !validChallengePath(a.ChallengePath) {
 			return fmt.Errorf("edge: authz challenge path is not canonical")
 		}
-		prefix := strings.TrimRight(t.StatePrefix, "/")
-		if prefix == "" {
-			prefix = "/.noite"
-		}
 		if a.ChallengePath != prefix && !strings.HasPrefix(a.ChallengePath, prefix+"/") {
 			return fmt.Errorf("edge: authz challenge path must sit under the state prefix")
+		}
+	}
+	if a.ReportPath != "" {
+		// The report is a strict subpath of the reserved prefix: exact
+		// match only, so no prefix, encoded alias or dot segment widens it,
+		// and it can never collide with the challenge.
+		if !validChallengePath(a.ReportPath) {
+			return fmt.Errorf("edge: authz report path is not canonical")
+		}
+		if !strings.HasPrefix(a.ReportPath, prefix+"/") {
+			return fmt.Errorf("edge: authz report path must sit under the state prefix")
+		}
+		if a.ChallengePath != "" && a.ReportPath == a.ChallengePath {
+			return fmt.Errorf("edge: authz report path must differ from the challenge path")
 		}
 	}
 	sock := socket
@@ -178,12 +201,13 @@ func (t *Table) compileAuthz() error {
 		},
 	}
 	t.auth = &authzRuntime{
-		socket:    socket,
-		secret:    a.Secret,
-		timeout:   timeout,
-		cookies:   cookies,
-		challenge: a.ChallengePath,
-		ownerUID:  ownerUID,
+		socket:     socket,
+		secret:     a.Secret,
+		timeout:    timeout,
+		cookies:    cookies,
+		challenge:  a.ChallengePath,
+		reportPath: a.ReportPath,
+		ownerUID:   ownerUID,
 		client: &http.Client{
 			Timeout: timeout,
 			// Never follow: a redirect is a decision, not an instruction.
@@ -321,6 +345,12 @@ func (a *authzRuntime) isChallenge(path string) bool {
 	return a != nil && a.challenge != "" && path == a.challenge
 }
 
+// isReport reports whether a request path is the configured operator
+// report path (exact match, never a prefix).
+func (a *authzRuntime) isReport(path string) bool {
+	return a != nil && a.reportPath != "" && path == a.reportPath
+}
+
 // reservedSet returns the configured cookie names (nil-safe: native routes
 // have no hook).
 func (a *authzRuntime) reservedSet() map[string]bool {
@@ -330,16 +360,25 @@ func (a *authzRuntime) reservedSet() map[string]bool {
 	return a.cookies
 }
 
-// authorize asks the hook about one request. form is sent only for a
-// challenge POST; every ordinary app check sends no body at all.
-func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Route, form []byte) (authzOutcome, error) {
+// hookAnswer is one response from the authority after its signature was
+// verified. Callers only interpret the status.
+type hookAnswer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+// call sends the signed v2 identity for one request and returns the
+// verified answer. Both authorization and report dispatch ride this one
+// transport: same resource, headers, payload and response HMAC.
+func (a *authzRuntime) call(ctx context.Context, r *http.Request, route Route, form []byte) (hookAnswer, error) {
 	ip := clientIP(r)
 	if ip == "" {
-		return authzOutcome{}, errors.New("edge: authz has no attested client ip")
+		return hookAnswer{}, errors.New("edge: authz has no attested client ip")
 	}
 	requestID, err := newRequestID()
 	if err != nil {
-		return authzOutcome{}, err
+		return hookAnswer{}, err
 	}
 	payload := authzPayload{
 		Version:     2,
@@ -362,17 +401,17 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return authzOutcome{}, err
+		return hookAnswer{}, err
 	}
 	if len(body) > maxAuthzRequest {
-		return authzOutcome{}, errors.New("edge: authz request too large")
+		return hookAnswer{}, errors.New("edge: authz request too large")
 	}
 	timestamp := fmt.Sprintf("%d", time.Now().Unix())
 	sig := signAuthz(a.secret, timestamp, body)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+authzResource, bytes.NewReader(body))
 	if err != nil {
-		return authzOutcome{}, err
+		return hookAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "noite-edge-auth/2")
@@ -382,20 +421,30 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return authzOutcome{}, err
+		return hookAnswer{}, err
 	}
 	defer resp.Body.Close()
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthzResponse+1))
 	if err != nil {
-		return authzOutcome{}, err
+		return hookAnswer{}, err
 	}
 	if len(answer) > maxAuthzResponse {
-		return authzOutcome{}, errors.New("edge: authz response too large")
+		return hookAnswer{}, errors.New("edge: authz response too large")
 	}
 	if !verifyAuthzResponse(a.secret, requestID, resp.StatusCode, resp.Header, answer) {
-		return authzOutcome{}, errors.New("edge: authz response signature missing or invalid")
+		return hookAnswer{}, errors.New("edge: authz response signature missing or invalid")
 	}
-	switch resp.StatusCode {
+	return hookAnswer{status: resp.StatusCode, header: resp.Header, body: answer}, nil
+}
+
+// authorize asks the hook about one request. form is sent only for a
+// challenge POST; every ordinary app check sends no body at all.
+func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Route, form []byte) (authzOutcome, error) {
+	answer, err := a.call(ctx, r, route, form)
+	if err != nil {
+		return authzOutcome{}, err
+	}
+	switch answer.status {
 	case http.StatusNoContent:
 		return authzOutcome{allow: true}, nil
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
@@ -403,14 +452,35 @@ func (a *authzRuntime) authorize(ctx context.Context, r *http.Request, route Rou
 		http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
 		http.StatusTooManyRequests, http.StatusUnavailableForLegalReasons:
 		return authzOutcome{
-			status: resp.StatusCode,
-			header: sanitizeAuthzHeaders(resp.Header, a.cookies),
-			body:   answer,
+			status: answer.status,
+			header: sanitizeAuthzHeaders(answer.header, a.cookies),
+			body:   answer.body,
 		}, nil
 	default:
 		// Missing or invalid decision: fail closed, never forward the
 		// hook's status or body.
 		return authzOutcome{}, errors.New("edge: authz decision is not allow/control")
+	}
+}
+
+// report carries one abuse-report GET/POST to the authority and accepts
+// only the signed report statuses. It never allows, redirects or mints a
+// cookie: no other status can become a report answer.
+func (a *authzRuntime) report(ctx context.Context, r *http.Request, route Route, form []byte) (authzOutcome, error) {
+	answer, err := a.call(ctx, r, route, form)
+	if err != nil {
+		return authzOutcome{}, err
+	}
+	switch answer.status {
+	case http.StatusOK, http.StatusBadRequest, http.StatusNotFound,
+		http.StatusRequestEntityTooLarge, http.StatusTooManyRequests:
+		return authzOutcome{
+			status: answer.status,
+			header: sanitizeReportHeaders(answer.header),
+			body:   answer.body,
+		}, nil
+	default:
+		return authzOutcome{}, errors.New("edge: report decision is not a report status")
 	}
 }
 
@@ -612,6 +682,32 @@ func writeAuthzOutcome(w http.ResponseWriter, out authzOutcome) {
 	}
 	h.Set("Cache-Control", "no-store")
 	h.Set("Vary", "Cookie")
+	w.WriteHeader(out.status)
+	if len(out.body) > 0 {
+		_, _ = w.Write(out.body)
+	}
+}
+
+// sanitizeReportHeaders keeps only a harmless text content type from a
+// report answer: never Location, cookies or any other header.
+func sanitizeReportHeaders(h http.Header) http.Header {
+	out := http.Header{}
+	if ct := h.Get("Content-Type"); allowedAuthzContentType(ct) {
+		out.Set("Content-Type", ct)
+	}
+	return out
+}
+
+// writeReportOutcome serves a report answer: bounded body, no cookies, no
+// redirect and no shared caching.
+func writeReportOutcome(w http.ResponseWriter, out authzOutcome) {
+	h := w.Header()
+	for name, values := range out.header {
+		for _, value := range values {
+			h.Add(name, value)
+		}
+	}
+	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(out.status)
 	if len(out.body) > 0 {
 		_, _ = w.Write(out.body)

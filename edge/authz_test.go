@@ -914,6 +914,16 @@ func TestAuthzWireValidation(t *testing.T) {
 		"challenge traversal": func(tb *Table) { tb.Authz.ChallengePath = "/.noite/../auth" },
 		"challenge encoded":   func(tb *Table) { tb.Authz.ChallengePath = "/.noite/%2f/auth" },
 		"challenge space":     func(tb *Table) { tb.Authz.ChallengePath = "/.noite/a b" },
+		"report outside prefix": func(tb *Table) {
+			tb.Authz.ReportPath = "/report"
+		},
+		"report at prefix root": func(tb *Table) { tb.Authz.ReportPath = "/.noite" },
+		"report traversal":      func(tb *Table) { tb.Authz.ReportPath = "/.noite/../report" },
+		"report encoded":        func(tb *Table) { tb.Authz.ReportPath = "/.noite/%72eport" },
+		"report equals challenge": func(tb *Table) {
+			tb.Authz.ChallengePath = "/.noite/auth"
+			tb.Authz.ReportPath = "/.noite/auth"
+		},
 		"missing project": func(tb *Table) {
 			tb.Exact["myapp.example"] = Route{Kind: KindTenant, Upstream: "127.0.0.1:20011"}
 		},
@@ -932,6 +942,14 @@ func TestAuthzWireValidation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("report path arms validation", func(t *testing.T) {
+		tb := base()
+		tb.Authz.ReportPath = "/.noite/report"
+		tb.Exact["fresh.example"] = Route{Kind: KindReport, ProjectID: "p"}
+		if err := tb.Validate(); err != nil {
+			t.Fatalf("valid report config refused: %v", err)
+		}
+	})
 	t.Run("insecure parent arms the table but fails every request closed", func(t *testing.T) {
 		dir := authzTempDir(t)
 		if err := os.Chmod(dir, 0o777); err != nil {
@@ -1083,5 +1101,435 @@ func TestAuthzMintsAFreshRequestID(t *testing.T) {
 	}
 	if d := time.Since(time.Unix(when, 0)); d < -5*time.Second || d > 65*time.Second {
 		t.Fatalf("timestamp %q is %v old", ts, d)
+	}
+}
+
+// authzWithReport arms the hook with both operator paths.
+func authzWithReport(h *authzHook, challenge, report string) *Authz {
+	a := authzFor(h, challenge)
+	a.ReportPath = report
+	return a
+}
+
+// TestAuthzReportIsExactBoundedAndSigned pins the report contract: the
+// configured path is exact (encoded aliases and subpaths are not it), GET
+// carries no form and POST a bounded standard-base64 form, the request is
+// signed with the v2 identity, and only a signed 200/400/404/413/429 comes
+// back — with no cookie, redirect or arbitrary header.
+func TestAuthzReportIsExactBoundedAndSigned(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusOK, map[string][]string{
+			"Content-Type": {"text/html; charset=utf-8"},
+			"Location":     {"/evil"},
+			"Set-Cookie":   {"__Host-outer-access=forged; Path=/"},
+			"X-Report":     {"dropped"},
+		}, "<form>report</form>")
+	})
+	handler := testHandler(t, &Table{
+		Generation:   1,
+		Exact:        map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+		StatePrefix:  "/.noite",
+		CookiePrefix: "__Host-n.",
+		Authz:        authzWithReport(h, "/.noite/auth", "/.noite/report"),
+	})
+	next, called := servingNext("app")
+
+	// GET: the signed identity carries the method, project, host, decoded
+	// path, escaped path and query; the look credential never reaches the
+	// hook or app.
+	r := authzRequest(http.MethodGet, "myapp.example", "/.noite/report?a=1&b=2")
+	r.Header.Set("X-Noite-Look", "look-secret")
+	rec := httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if called.Load() {
+		t.Fatal("report reached the app")
+	}
+	if rec.Code != http.StatusOK || rec.Body.String() != "<form>report</form>" {
+		t.Fatalf("report response = %d %q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Fatalf("report content-type = %q", got)
+	}
+	if rec.Header().Get("Location") != "" {
+		t.Fatal("report followable redirect was forwarded")
+	}
+	if cookies := rec.Header().Values("Set-Cookie"); len(cookies) != 0 {
+		t.Fatalf("report forwarded cookies: %v", cookies)
+	}
+	if rec.Header().Get("X-Report") != "" {
+		t.Fatal("report forwarded an arbitrary header")
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("report cache-control = %q", rec.Header().Get("Cache-Control"))
+	}
+	c := h.capture(t)
+	if c.body.Version != 2 || c.body.Method != http.MethodGet || c.body.ProjectID != "proj-1" ||
+		c.body.Host != "myapp.example" || c.body.Path != "/.noite/report" ||
+		c.body.EscapedPath != "/.noite/report" || c.body.Query != "a=1&b=2" ||
+		c.body.ClientIP != "203.0.113.9" {
+		t.Fatalf("report identity = %+v", c.body)
+	}
+	if c.body.Form != "" {
+		t.Fatalf("GET report carried a form: %q", c.body.Form)
+	}
+	if strings.Contains(string(c.raw), "look-secret") {
+		t.Fatalf("report hook saw the look credential: %s", c.raw)
+	}
+	if v, _ := caddyhttp.GetVar(r.Context(), VarWake).(string); v != "" {
+		t.Fatalf("report published wake: %q", v)
+	}
+	if v, _ := caddyhttp.GetVar(r.Context(), VarUpstream).(string); v != "" {
+		t.Fatalf("report published an upstream: %q", v)
+	}
+
+	// POST: the form body is forwarded standard base64, not a challenge
+	// form and not a raw passthrough.
+	before := h.calls.Load()
+	body := "email=a%40b.example&reason=spam"
+	r = authzRequest(http.MethodPost, "myapp.example", "/.noite/report")
+	r.Body = io.NopCloser(strings.NewReader(body))
+	rec = httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if rec.Code != http.StatusOK || h.calls.Load() != before+1 {
+		t.Fatalf("POST report = %d calls=%d", rec.Code, h.calls.Load())
+	}
+	c = h.capture(t)
+	raw, err := base64.StdEncoding.DecodeString(c.body.Form)
+	if err != nil || string(raw) != body {
+		t.Fatalf("report form = %q (%v)", c.body.Form, err)
+	}
+
+	// GET with a body never turns it into a form.
+	r = authzRequest(http.MethodGet, "myapp.example", "/.noite/report")
+	r.Body = io.NopCloser(strings.NewReader("ignored"))
+	rec = httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if h.capture(t).body.Form != "" {
+		t.Fatal("GET report forwarded its body as a form")
+	}
+
+	// Oversized POST is refused locally, before the hook.
+	before = h.calls.Load()
+	big := strings.Repeat("x", maxReportForm+1)
+	r = authzRequest(http.MethodPost, "myapp.example", "/.noite/report")
+	r.Body = io.NopCloser(strings.NewReader(big))
+	rec = httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge || h.calls.Load() != before {
+		t.Fatalf("oversized report = %d calls=%d", rec.Code, h.calls.Load())
+	}
+
+	// Only GET and POST exist; subpaths and encoded aliases stay reserved.
+	before = h.calls.Load()
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodPut, "/.noite/report", http.StatusMethodNotAllowed},
+		{http.MethodHead, "/.noite/report", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/.noite/report/extra", http.StatusNotFound},
+		{http.MethodGet, "/.noite/report/", http.StatusNotFound},
+		{http.MethodGet, "/.noite/%72eport", http.StatusNotFound},
+		{http.MethodGet, "/.noite/REPORT", http.StatusNotFound},
+		{http.MethodGet, "/.noite/repor", http.StatusNotFound},
+	} {
+		rec = httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(tc.method, "myapp.example", tc.path), next); err != nil {
+			t.Fatalf("serve %s: %v", tc.path, err)
+		}
+		if rec.Code != tc.want || h.calls.Load() != before {
+			t.Fatalf("%s %s = %d calls=%d", tc.method, tc.path, rec.Code, h.calls.Load())
+		}
+	}
+}
+
+// TestAuthzReportStatusesAreNarrow pins the accepted report answers: only
+// signed 200/400/404/413/429; an allow, a redirect, a cookie answer or any
+// other status fails closed.
+func TestAuthzReportStatusesAreNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		ok     bool
+	}{
+		{http.StatusOK, true},
+		{http.StatusBadRequest, true},
+		{http.StatusNotFound, true},
+		{http.StatusRequestEntityTooLarge, true},
+		{http.StatusTooManyRequests, true},
+		{http.StatusNoContent, false},
+		{http.StatusFound, false},
+		{http.StatusSeeOther, false},
+		{http.StatusCreated, false},
+		{http.StatusInternalServerError, false},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+				reply(t, w, "hook-secret", p.RequestID, tc.status, nil, "answer")
+			})
+			handler := testHandler(t, &Table{
+				Generation:  1,
+				Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+				StatePrefix: "/.noite",
+				Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+			})
+			next, called := servingNext("app")
+			rec := httptest.NewRecorder()
+			if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/.noite/report"), next); err != nil {
+				t.Fatalf("serve: %v", err)
+			}
+			if called.Load() {
+				t.Fatal("report reached the app")
+			}
+			if tc.ok {
+				if rec.Code != tc.status || rec.Body.String() != "answer" {
+					t.Fatalf("report = %d %q", rec.Code, rec.Body.String())
+				}
+			} else if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("invalid report status %d served as %d", tc.status, rec.Code)
+			}
+		})
+	}
+	t.Run("unsigned answer fails closed", func(t *testing.T) {
+		h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, _ authzPayload) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("forged"))
+		})
+		handler := testHandler(t, &Table{
+			Generation:  1,
+			Exact:       map[string]Route{"myapp.example": {Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011"}},
+			StatePrefix: "/.noite",
+			Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+		})
+		next, called := servingNext("app")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/.noite/report"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unsigned report = %d next=%v", rec.Code, called.Load())
+		}
+	})
+}
+
+// TestAuthzReportOutranksStateButNotExpiry pins ordering: a known held,
+// suspended or sleeping host reaches the product report handler before the
+// state page or wake, while expired stays blocked exactly as today.
+func TestAuthzReportOutranksStateButNotExpiry(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusOK, map[string][]string{
+			"Content-Type": {"text/plain"},
+		}, "report")
+	})
+	for _, state := range []string{"", "active", "sleeping", StateHeld, StateSuspended} {
+		t.Run("state="+state, func(t *testing.T) {
+			handler := testHandler(t, &Table{
+				Generation: 1,
+				Exact: map[string]Route{"myapp.example": {
+					Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011", State: state,
+					Asleep: state == "sleeping",
+					Gated:  false,
+				}},
+				StatePrefix: "/.noite",
+				Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+			})
+			next, called := servingNext("app")
+			r := authzRequest(http.MethodGet, "myapp.example", "/.noite/report")
+			rec := httptest.NewRecorder()
+			if err := handler.ServeHTTP(rec, r, next); err != nil {
+				t.Fatalf("serve: %v", err)
+			}
+			if called.Load() || rec.Code != http.StatusOK || rec.Body.String() != "report" {
+				t.Fatalf("state %q report = %d %q next=%v", state, rec.Code, rec.Body.String(), called.Load())
+			}
+			if v, _ := caddyhttp.GetVar(r.Context(), VarWake).(string); v != "" {
+				t.Fatalf("state %q report published wake: %q", state, v)
+			}
+		})
+	}
+	t.Run("expired", func(t *testing.T) {
+		h.calls.Store(0)
+		handler := testHandler(t, &Table{
+			Generation: 1,
+			Exact: map[string]Route{"myapp.example": {
+				Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011", State: StateExpired,
+				// Even a valid look token cannot open the report path on an
+				// expired project.
+				LookTokens: []LookToken{{Hash: hashLookToken("look"), Expires: time.Now().Unix() + 60}},
+			}},
+			StatePrefix: "/.noite",
+			Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+		})
+		next, called := servingNext("app")
+		r := authzRequest(http.MethodGet, "myapp.example", "/.noite/report")
+		r.Header.Set("X-Noite-Look", "look")
+		rec := httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, r, next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if called.Load() || h.calls.Load() != 0 {
+			t.Fatalf("expired report reached next=%v hook=%d", called.Load(), h.calls.Load())
+		}
+		if rec.Code != http.StatusGone {
+			t.Fatalf("expired report = %d", rec.Code)
+		}
+	})
+}
+
+// TestAuthzReportIdentityPreservesOrdinaryRouting pins the non-serving
+// identity: an exact KindReport route carries only the report path and
+// every ordinary request still resolves through the wildcard fallback it
+// had before (no fake upstream, no wake, no budget spend, no shadow).
+func TestAuthzReportIdentityPreservesOrdinaryRouting(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		reply(t, w, "hook-secret", p.RequestID, http.StatusOK, nil, "report")
+	})
+	table := &Table{
+		Generation: 1,
+		Exact:      map[string]Route{"fresh.example": {Kind: KindReport, ProjectID: "proj-fresh"}},
+		Wildcards: []Wildcard{{
+			Suffix: ".example",
+			Route:  Route{Kind: KindFallback, Upstream: "127.0.0.1:8080"},
+		}},
+		StatePrefix: "/.noite",
+		Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+	}
+	handler := testHandler(t, table)
+
+	// Ordinary request: the wildcard fallback serves it exactly as it did
+	// before the identity existed, and the hook is not consulted.
+	next, called := servingNext("fallback")
+	rec := httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "fresh.example", "/"), next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if !called.Load() || rec.Code != http.StatusOK || rec.Body.String() != "fallback" {
+		t.Fatalf("ordinary = %d %q next=%v", rec.Code, rec.Body.String(), called.Load())
+	}
+	if h.calls.Load() != 0 {
+		t.Fatal("ordinary fallback request reached the hook")
+	}
+
+	// Report: the identity carries its project id to the authority even
+	// though no fleet exists.
+	next, called = servingNext("app")
+	rec = httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "fresh.example", "/.noite/report"), next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if called.Load() || rec.Code != http.StatusOK || rec.Body.String() != "report" {
+		t.Fatalf("report = %d %q next=%v", rec.Code, rec.Body.String(), called.Load())
+	}
+	if got := h.capture(t).body.ProjectID; got != "proj-fresh" {
+		t.Fatalf("report project = %q", got)
+	}
+
+	// An unknown host (no exact identity) never reports.
+	next, called = servingNext("app")
+	rec = httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "unknown.example", "/.noite/report"), next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if called.Load() || h.calls.Load() != 1 || rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown report = %d calls=%d next=%v", rec.Code, h.calls.Load(), called.Load())
+	}
+}
+
+// TestAuthzReportIsNotMetered pins that report requests spend no app or
+// client budget: a host already over its rate limit still reports, and the
+// report itself consumes nothing.
+func TestAuthzReportIsNotMetered(t *testing.T) {
+	h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+		if p.Path == "/.noite/report" {
+			reply(t, w, "hook-secret", p.RequestID, http.StatusOK, nil, "report")
+			return
+		}
+		reply(t, w, "hook-secret", p.RequestID, http.StatusNoContent, nil, "")
+	})
+	handler := testHandler(t, &Table{
+		Generation: 1,
+		Exact: map[string]Route{"myapp.example": {
+			Kind: KindTenant, ProjectID: "proj-1", Upstream: "127.0.0.1:20011",
+			ClientRPM: 1, ClientZone: "z",
+		}},
+		StatePrefix: "/.noite",
+		Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+	})
+	next, _ := servingNext("app")
+	rec := httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first request = %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/"), next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request = %d, want 429", rec.Code)
+	}
+	for range 3 {
+		rec = httptest.NewRecorder()
+		if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/.noite/report"), next); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report while over budget = %d", rec.Code)
+		}
+	}
+}
+
+// TestAuthzReportCoversTenantAndCustomNotPreviews pins the host surface the
+// report path serves: verified custom domains report beside tenant hosts,
+// while preview routes keep the reserved-prefix 404 (only tenant and
+// verified custom hosts reach the product handler).
+func TestAuthzReportCoversTenantAndCustomNotPreviews(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind string
+		want int
+	}{
+		{"custom", KindCustom, http.StatusOK},
+		{"tenant", KindTenant, http.StatusOK},
+		{"preview", KindEnv, http.StatusNotFound},
+		{"parked-preview", KindEnvPark, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAuthzHook(t, "hook-secret", func(w http.ResponseWriter, _ *http.Request, p authzPayload) {
+				reply(t, w, "hook-secret", p.RequestID, http.StatusOK, nil, "report")
+			})
+			handler := testHandler(t, &Table{
+				Generation: 1,
+				Exact: map[string]Route{"myapp.example": {
+					Kind: tc.kind, ProjectID: "proj-1", Upstream: "127.0.0.1:20011",
+				}},
+				StatePrefix: "/.noite",
+				Authz:       authzWithReport(h, "/.noite/auth", "/.noite/report"),
+			})
+			next, called := servingNext("app")
+			rec := httptest.NewRecorder()
+			if err := handler.ServeHTTP(rec, authzRequest(http.MethodGet, "myapp.example", "/.noite/report"), next); err != nil {
+				t.Fatalf("serve: %v", err)
+			}
+			if called.Load() {
+				t.Fatal("report reached the app")
+			}
+			if rec.Code != tc.want {
+				t.Fatalf("report = %d, want %d", rec.Code, tc.want)
+			}
+			if tc.want == http.StatusNotFound && h.calls.Load() != 0 {
+				t.Fatal("a preview route reached the product report handler")
+			}
+		})
 	}
 }

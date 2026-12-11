@@ -24,6 +24,11 @@ const (
 	KindEnvPark  = "env-parked"
 	KindFallback = "fallback"
 	KindDeny     = "deny"
+	// KindReport is a non-serving identity for a host the runner knows
+	// (tenant or verified custom) but has no fleet route for. It claims
+	// only the operator report path; every other request resolves through
+	// the wildcard fallback exactly as if the host had no exact route.
+	KindReport = "report"
 )
 
 // Shape is the closed set of routing behaviors a wire kind has.
@@ -50,6 +55,9 @@ const (
 	ShapeParked
 	// ShapeFallback is the per-app and per-base wildcard fallback page.
 	ShapeFallback
+	// ShapeReport is a non-serving identity that carries only a project id
+	// for the operator report path. It never proxies, wakes or gates.
+	ShapeReport
 )
 
 // shapeOf maps a wire kind to its shape; ok is false for a kind this build
@@ -68,6 +76,8 @@ func shapeOf(kind string) (Shape, bool) {
 		return ShapeFallback, true
 	case KindDeny:
 		return ShapeDeny, true
+	case KindReport:
+		return ShapeReport, true
 	}
 	return ShapeDeny, false
 }
@@ -120,6 +130,16 @@ func (m Mode) Hold() bool {
 
 // Wake reports whether the static config must run the wake hop.
 func (m Mode) Wake() bool { return m.asleep }
+
+// ReportOnly reports whether this route exists only to carry a project
+// identity for the operator report path. Ordinary requests resolve through
+// the wildcard fallback instead.
+func (m Mode) ReportOnly() bool { return m.shape == ShapeReport }
+
+// Reports reports whether the operator report path can reach the product
+// authority on this route: tenant and verified custom hosts (including the
+// non-serving report identity). Previews and platform routes never report.
+func (m Mode) Reports() bool { return m.shape == ShapeFleet || m.shape == ShapeReport }
 
 // Gate reports whether the static config must run the env gate.
 func (m Mode) Gate() bool { return m.gated }
@@ -249,6 +269,9 @@ func (t *Table) Validate() error {
 		if err := r.validate(); err != nil {
 			return fmt.Errorf("edge: host %q: %w", host, err)
 		}
+		if r.mode().ReportOnly() && (t.auth == nil || t.auth.reportPath == "") {
+			return fmt.Errorf("edge: host %q: report route needs an armed report path", host)
+		}
 		if t.auth != nil && r.mode().appShape() && r.ProjectID == "" {
 			return fmt.Errorf("edge: host %q: app route needs a project_id while authz is armed", host)
 		}
@@ -262,6 +285,9 @@ func (t *Table) Validate() error {
 		}
 		if err := w.Route.validate(); err != nil {
 			return fmt.Errorf("edge: wildcard %q: %w", w.Suffix, err)
+		}
+		if w.Route.mode().ReportOnly() {
+			return fmt.Errorf("edge: wildcard %q: report route must be exact", w.Suffix)
 		}
 		if t.auth != nil && w.Route.mode().appShape() && w.Route.ProjectID == "" {
 			return fmt.Errorf("edge: wildcard %q: app route needs a project_id while authz is armed", w.Suffix)
@@ -295,6 +321,30 @@ func (r Route) validate() error {
 		}
 		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate || r.ProjectID != "" {
 			return fmt.Errorf("deny route must not set state, indexing, caps, isolation or a project id")
+		}
+		return nil
+	}
+	if shape == ShapeReport {
+		// A report-only identity carries exactly one thing: the project id
+		// the report path signs for. Anything that could serve, wake, gate,
+		// rewrite, budget or index belongs on a real route.
+		if r.Upstream != "" || r.Rewrite != "" {
+			return fmt.Errorf("report route must not set upstream or rewrite")
+		}
+		if r.Asleep || r.Gated {
+			return fmt.Errorf("report route must not sleep or gate")
+		}
+		if r.ClientRPM > 0 || r.ClientZone != "" || r.AppRPM > 0 || r.AppZone != "" {
+			return fmt.Errorf("report route must not set rate limits")
+		}
+		if r.State != "" || r.NoIndex || r.MonthlyCap > 0 || r.MonthUsed > 0 || r.MonthWindow != "" || r.Isolate {
+			return fmt.Errorf("report route must not set state, indexing, caps or isolation")
+		}
+		if len(r.LookTokens) > 0 {
+			return fmt.Errorf("report route must not set look tokens")
+		}
+		if r.ProjectID == "" {
+			return fmt.Errorf("report route needs a project id")
 		}
 		return nil
 	}
@@ -374,6 +424,17 @@ func (t *Table) Lookup(host string) (Route, bool) {
 	if r, ok := t.Exact[host]; ok {
 		return r, true
 	}
+	return t.LookupWildcard(host)
+}
+
+// LookupWildcard resolves host through the wildcard rules only, ignoring
+// exact routes. A report-only identity uses it to hand every ordinary
+// request back the routing it had before the identity was added.
+func (t *Table) LookupWildcard(host string) (Route, bool) {
+	if t == nil {
+		return Route{}, false
+	}
+	host = normalizeHost(host)
 	var best Route
 	bestLen := -1
 	for _, w := range t.Wildcards {

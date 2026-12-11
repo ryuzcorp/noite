@@ -39,6 +39,7 @@ pub enum EdgeKind {
     EnvParked,
     Fallback,
     Deny,
+    Report,
 }
 
 /// One host's edge behavior (mirrors `edge.Route`).
@@ -119,6 +120,11 @@ pub struct EdgeAuthWire {
     pub cookies: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub challenge_path: String,
+    /// Optional operator report path (strict subpath under the state
+    /// prefix, distinct from the challenge). Empty leaves the table and
+    /// routing unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub report_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_uid: Option<u32>,
 }
@@ -131,6 +137,7 @@ impl std::fmt::Debug for EdgeAuthWire {
             .field("timeout_ms", &self.timeout_ms)
             .field("cookies", &self.cookies)
             .field("challenge_path", &self.challenge_path)
+            .field("report_path", &self.report_path)
             .field("owner_uid", &self.owner_uid)
             .finish()
     }
@@ -306,6 +313,47 @@ fn fallback_route(cfg: &Config) -> EdgeRoute {
             cfg.edge.client_rpm,
         )
     }
+}
+
+/// A non-serving identity for a known host with no fleet route: it carries
+/// only the project id the operator report path signs for. It never
+/// proxies, wakes, gates or meters; the Go edge resolves every ordinary
+/// request on it through the wildcard fallback it had before.
+fn report_route(project_id: &str) -> EdgeRoute {
+    EdgeRoute {
+        kind: EdgeKind::Report,
+        project_id: project_id.to_string(),
+        upstream: String::new(),
+        rewrite: None,
+        client_rpm: 0,
+        client_zone: String::new(),
+        app_rpm: 0,
+        app_zone: String::new(),
+        asleep: false,
+        gated: false,
+        state: String::new(),
+        noindex: false,
+        monthly_cap: 0,
+        month_used: 0,
+        month_window: String::new(),
+        isolate: false,
+        look_tokens: Vec::new(),
+    }
+}
+
+/// Backfill a report-only identity only where normal route precedence left
+/// the host unclaimed: the platform keeps its own hosts, and any existing
+/// exact route (serving tenant, verified custom domain, preview) wins.
+fn insert_report_route(
+    exact: &mut HashMap<String, EdgeRoute>,
+    platform: &HashMap<String, EdgeRoute>,
+    host: String,
+    route: EdgeRoute,
+) {
+    if platform.contains_key(&host) || exact.contains_key(&host) {
+        return;
+    }
+    exact.insert(host, route);
 }
 
 /// Whether an app serves traffic on its own hosts (mirrors the old
@@ -619,6 +667,43 @@ pub fn build_table_with(
             route: fallback_route(cfg),
         });
     }
+    // With the operator report path armed, a host the platform knows but
+    // has no fleet route for (pre-first-deploy, stopped, undeployed) keeps
+    // an exact identity so its report GET/POST reaches the product
+    // authority. It is inserted last: platform hosts and every normal route
+    // keep precedence, and every ordinary request on the identity resolves
+    // through the same wildcard fallback as before. Disabled leaves the
+    // generated table byte-identical.
+    if cfg
+        .edge_auth
+        .as_ref()
+        .is_some_and(|a| !a.report_path.is_empty())
+    {
+        for base in cfg.tenant_bases() {
+            for app in apps {
+                insert_report_route(
+                    &mut exact,
+                    &platform,
+                    format!("{}.{}", app.slug, base).to_lowercase(),
+                    report_route(&app.id),
+                );
+            }
+        }
+        for domain in domains {
+            if !domain.is_verified() {
+                continue;
+            }
+            let Some(app) = apps.iter().find(|a| a.id == domain.app_id) else {
+                continue;
+            };
+            insert_report_route(
+                &mut exact,
+                &platform,
+                domain.hostname.to_lowercase(),
+                report_route(&app.id),
+            );
+        }
+    }
     EdgeTable {
         generation: 0,
         exact,
@@ -631,6 +716,7 @@ pub fn build_table_with(
             timeout_ms: a.timeout_ms,
             cookies: a.cookies.clone(),
             challenge_path: a.challenge_path.clone(),
+            report_path: a.report_path.clone(),
             owner_uid: a.owner_uid,
         }),
     }
@@ -1380,6 +1466,125 @@ mod tests {
         assert!(!t.exact.contains_key("fresh.localhost"));
     }
 
+    /// With the operator report path armed, a known host with no fleet
+    /// route keeps a non-serving identity so its report GET/POST reaches
+    /// the product authority. It never shadows a real route, a platform
+    /// host or an unverified claim, and an unset path leaves the table
+    /// exactly as it was.
+    #[test]
+    fn report_identity_backfills_unclaimed_known_hosts_only() {
+        let mut cfg = config_for_tests();
+        cfg.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            report_path: "/.noite/report".into(),
+            owner_uid: None,
+        });
+        let serving = test_app("myapp");
+        let mut stopped = test_app("parked");
+        stopped.desired_state = DesiredState::Stopped;
+        let mut fresh = test_app("fresh");
+        fresh.status = AppStatus::Provisioned;
+        fresh.last_deploy_sha = None;
+        // A slug that spells a platform host must never take it.
+        let api = test_app("api");
+        let verified = AppDomain {
+            app_id: stopped.id.clone(),
+            hostname: "Example.COM".into(),
+            status: DomainStatus::Verified,
+            token: "t".into(),
+            verified_at: Some("t".into()),
+            created_at: "t".into(),
+        };
+        let pending = AppDomain {
+            hostname: "pending.example.com".into(),
+            status: DomainStatus::Pending,
+            ..verified.clone()
+        };
+        let t = build_table(
+            &cfg,
+            &[serving, stopped, fresh, api],
+            &[verified, pending],
+            &[],
+            &[],
+        );
+
+        // A serving tenant keeps its real route.
+        assert_eq!(t.exact["myapp.localhost"].kind, EdgeKind::Tenant);
+
+        let parked = t.exact.get("parked.localhost").expect("report identity");
+        assert_eq!(parked.kind, EdgeKind::Report);
+        assert_eq!(parked.project_id, "app-parked");
+        assert!(parked.upstream.is_empty());
+        assert!(!parked.asleep && !parked.gated && parked.state.is_empty());
+        assert!(parked.client_zone.is_empty() && parked.app_zone.is_empty());
+        assert!(parked.rewrite.is_none() && !parked.noindex && !parked.isolate);
+
+        let fresh_route = t.exact.get("fresh.localhost").expect("report identity");
+        assert_eq!(fresh_route.kind, EdgeKind::Report);
+
+        let custom = t
+            .exact
+            .get("example.com")
+            .expect("verified custom report identity");
+        assert_eq!(custom.kind, EdgeKind::Report);
+        assert_eq!(custom.project_id, "app-parked");
+        assert!(!t.exact.contains_key("pending.example.com"));
+
+        // The platform keeps its host even when an app slug spells it.
+        assert_eq!(t.exact["api.localhost"].kind, EdgeKind::Api);
+        assert_eq!(
+            t.authz.as_ref().expect("authz config").report_path,
+            "/.noite/report"
+        );
+
+        // Empty report path: no backfill, no wire field.
+        cfg.edge_auth.as_mut().expect("authz").report_path = String::new();
+        let mut parked = test_app("parked");
+        parked.desired_state = DesiredState::Stopped;
+        let off = build_table(&cfg, &[parked], &[], &[], &[]);
+        assert!(!off.exact.contains_key("parked.localhost"));
+        assert_eq!(off.authz.expect("authz config").report_path, "");
+    }
+
+    #[test]
+    fn report_identity_wire_shape_matches_the_go_module() {
+        let mut cfg = config_for_tests();
+        cfg.edge_auth = Some(EdgeAuthConfig {
+            socket: "/run/noite-auth/edge.sock".into(),
+            secret: "hook-secret".into(),
+            timeout_ms: 2000,
+            cookies: Vec::new(),
+            challenge_path: "/.noite/auth".into(),
+            report_path: "/.noite/report".into(),
+            owner_uid: None,
+        });
+        let mut stopped = test_app("parked");
+        stopped.desired_state = DesiredState::Stopped;
+        let t = build_table(&cfg, &[stopped], &[], &[], &[]);
+        let raw = serde_json::to_value(&t).expect("table serializes");
+        assert_eq!(raw["exact"]["parked.localhost"]["kind"], "report");
+        assert_eq!(raw["exact"]["parked.localhost"]["project_id"], "app-parked");
+        assert!(
+            raw["exact"]["parked.localhost"].get("upstream").is_none(),
+            "a report identity never carries an upstream: {raw}"
+        );
+        assert_eq!(raw["authz"]["report_path"], "/.noite/report");
+
+        cfg.edge_auth.as_mut().expect("authz").report_path = String::new();
+        let mut parked = test_app("parked");
+        parked.desired_state = DesiredState::Stopped;
+        let off = serde_json::to_value(build_table(&cfg, &[parked], &[], &[], &[]))
+            .expect("table serializes");
+        assert!(
+            off["authz"].get("report_path").is_none(),
+            "a disabled report path must not reach the wire: {off}"
+        );
+    }
+
     #[test]
     fn custom_domains_need_verification_and_a_live_app() {
         let cfg = config_for_tests();
@@ -1562,6 +1767,7 @@ mod tests {
             timeout_ms: 2000,
             cookies: vec!["__Host-outer-access".into()],
             challenge_path: "/.noite/auth".into(),
+            report_path: String::new(),
             owner_uid: None,
         });
         let app = test_app("myapp");
@@ -1746,6 +1952,7 @@ mod tests {
             timeout_ms: 2000,
             cookies: Vec::new(),
             challenge_path: "/.noite/auth".into(),
+            report_path: String::new(),
             owner_uid: None,
         });
         let (next, changed) = apply_table(

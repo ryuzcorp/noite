@@ -139,6 +139,14 @@ func TestLookup(t *testing.T) {
 
 // TestValidate refuses malformed tables and accepts a complete one.
 func TestValidate(t *testing.T) {
+	reportAuthz := func() *Authz {
+		return &Authz{
+			Socket:        "/run/noite-auth/edge.sock",
+			Secret:        "s",
+			ChallengePath: "/.noite/auth",
+			ReportPath:    "/.noite/report",
+		}
+	}
 	bad := []*Table{
 		{Exact: map[string]Route{"": {Kind: KindTenant, Upstream: "127.0.0.1:1"}}},
 		{Exact: map[string]Route{"a": {Kind: "nope"}}},
@@ -152,6 +160,29 @@ func TestValidate(t *testing.T) {
 		{Exact: map[string]Route{"a": {Kind: KindTenant, Upstream: "127.0.0.1"}}},
 		{Wildcards: []Wildcard{{Suffix: "nodot", Route: Route{Kind: KindDeny}}}},
 		{Wildcards: []Wildcard{{Suffix: ".B.test", Route: Route{Kind: KindDeny}}}},
+		// A report identity needs an armed report path, a project id and no
+		// serving/gating/budget/index fields; it is never a wildcard.
+		{Exact: map[string]Route{"a": {Kind: KindReport, ProjectID: "p"}}},
+		{
+			Exact:       map[string]Route{"a": {Kind: KindReport, ProjectID: "p", Upstream: "127.0.0.1:1"}},
+			StatePrefix: "/.noite",
+			Authz:       reportAuthz(),
+		},
+		{
+			Exact:       map[string]Route{"a": {Kind: KindReport, ProjectID: "p", State: StateHeld}},
+			StatePrefix: "/.noite",
+			Authz:       reportAuthz(),
+		},
+		{
+			Exact:       map[string]Route{"a": {Kind: KindReport}},
+			StatePrefix: "/.noite",
+			Authz:       reportAuthz(),
+		},
+		{
+			Wildcards:   []Wildcard{{Suffix: ".b", Route: Route{Kind: KindReport, ProjectID: "p"}}},
+			StatePrefix: "/.noite",
+			Authz:       reportAuthz(),
+		},
 	}
 	for i, tbl := range bad {
 		if err := tbl.Validate(); err == nil {
@@ -163,6 +194,14 @@ func TestValidate(t *testing.T) {
 	}, Wildcards: []Wildcard{{Suffix: ".b", Route: Route{Kind: KindDeny}}}}
 	if err := good.Validate(); err != nil {
 		t.Errorf("good table rejected: %v", err)
+	}
+	reportGood := &Table{
+		Exact:       map[string]Route{"fresh.test": {Kind: KindReport, ProjectID: "p"}},
+		StatePrefix: "/.noite",
+		Authz:       reportAuthz(),
+	}
+	if err := reportGood.Validate(); err != nil {
+		t.Errorf("report identity rejected: %v", err)
 	}
 }
 

@@ -210,6 +210,10 @@ pub struct EdgeAuthConfig {
     pub cookies: Vec<String>,
     /// Canonical hook-owned challenge path under the state prefix.
     pub challenge_path: String,
+    /// Optional canonical report path under the state prefix (strict
+    /// subpath, distinct from the challenge). Empty disables report routing
+    /// and leaves the generated table unchanged.
+    pub report_path: String,
     /// Operator-pinned owner uid of the socket parent (the authority's
     /// user), when it is not root or the runner.
     pub owner_uid: Option<u32>,
@@ -223,6 +227,7 @@ impl std::fmt::Debug for EdgeAuthConfig {
             .field("timeout_ms", &self.timeout_ms)
             .field("cookies", &self.cookies)
             .field("challenge_path", &self.challenge_path)
+            .field("report_path", &self.report_path)
             .field("owner_uid", &self.owner_uid)
             .finish()
     }
@@ -244,6 +249,32 @@ fn valid_edge_auth_cookie_name(name: &str) -> bool {
 #[cfg(unix)]
 fn trusted_socket_owner(owner: u32, euid: u32, configured: Option<u32>) -> bool {
     owner == 0 || owner == euid || configured == Some(owner)
+}
+
+/// Whether `path` is one canonical ASCII path under `prefix`, shared by the
+/// hook-owned challenge and report paths. `strict` requires a real subpath
+/// (so the prefix root itself never becomes a report path). No `%`, `//`,
+/// dot segments, query or fragment: the edge compares the escaped path
+/// byte for byte.
+fn canonical_edge_auth_path(path: &str, prefix: &str, strict: bool) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    let inside = if strict {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    } else {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    inside
+        && path.starts_with('/')
+        && path != "/"
+        && !path.contains("//")
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/".contains(c))
 }
 
 /// Parse `NOITE_EDGE_AUTH_*`. The socket and the secret are a pair; the
@@ -282,11 +313,19 @@ fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Optio
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    let report_raw = env::var("NOITE_EDGE_AUTH_REPORT_PATH")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     match (socket, secret) {
         (None, None) => {
-            if !cookies.is_empty() || challenge_raw.is_some() || owner_uid.is_some() {
+            if !cookies.is_empty()
+                || challenge_raw.is_some()
+                || report_raw.is_some()
+                || owner_uid.is_some()
+            {
                 problems.push(
-                    "NOITE_EDGE_AUTH_COOKIES / NOITE_EDGE_AUTH_CHALLENGE_PATH / NOITE_EDGE_AUTH_OWNER need NOITE_EDGE_AUTH_SOCKET and NOITE_EDGE_AUTH_SECRET (the hook is inert without its endpoint)".into(),
+                    "NOITE_EDGE_AUTH_COOKIES / NOITE_EDGE_AUTH_CHALLENGE_PATH / NOITE_EDGE_AUTH_REPORT_PATH / NOITE_EDGE_AUTH_OWNER need NOITE_EDGE_AUTH_SOCKET and NOITE_EDGE_AUTH_SECRET (the hook is inert without its endpoint)".into(),
                 );
             }
             None
@@ -379,23 +418,23 @@ fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Optio
             };
             let prefix = state_path_prefix.trim_end_matches('/');
             let challenge_path = challenge_raw.unwrap_or_else(|| format!("{prefix}/auth"));
-            let inside_prefix = challenge_path == prefix
-                || challenge_path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/'));
-            let clean = challenge_path.starts_with('/')
-                && challenge_path != "/"
-                && !challenge_path.contains("//")
-                && !challenge_path
-                    .split('/')
-                    .any(|seg| seg == "." || seg == "..")
-                && challenge_path
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/".contains(c));
-            if !clean || !inside_prefix {
+            if !canonical_edge_auth_path(&challenge_path, prefix, false) {
                 problems.push(
                     "NOITE_EDGE_AUTH_CHALLENGE_PATH must be a canonical ASCII path under NOITE_STATE_PATH_PREFIX (no `%`, `//`, dot segments, query or fragment)".into(),
                 );
+            }
+            let report_path = report_raw.unwrap_or_default();
+            if !report_path.is_empty() {
+                if !canonical_edge_auth_path(&report_path, prefix, true) {
+                    problems.push(
+                        "NOITE_EDGE_AUTH_REPORT_PATH must be a canonical ASCII subpath under NOITE_STATE_PATH_PREFIX (no `%`, `//`, dot segments, query or fragment)".into(),
+                    );
+                }
+                if report_path == challenge_path {
+                    problems.push(
+                        "NOITE_EDGE_AUTH_REPORT_PATH must differ from NOITE_EDGE_AUTH_CHALLENGE_PATH".into(),
+                    );
+                }
             }
             Some(EdgeAuthConfig {
                 socket,
@@ -403,6 +442,7 @@ fn parse_edge_auth(state_path_prefix: &str, problems: &mut Vec<String>) -> Optio
                 timeout_ms,
                 cookies,
                 challenge_path,
+                report_path,
                 owner_uid,
             })
         }
@@ -3976,6 +4016,7 @@ mod tests {
                 assert_eq!(cfg.socket, "/run/noite-auth/edge.sock");
                 assert_eq!(cfg.timeout_ms, 2_000);
                 assert_eq!(cfg.challenge_path, "/.noite/auth");
+                assert!(cfg.report_path.is_empty());
                 assert!(cfg.cookies.is_empty());
                 // Debug never renders the secret or the socket path.
                 let debug = format!("{cfg:?}");
@@ -4009,6 +4050,79 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn edge_auth_report_path_is_an_optional_canonical_subpath() {
+        let base = [
+            ("NOITE_EDGE_AUTH_SOCKET", "/run/noite-auth/edge.sock"),
+            ("NOITE_EDGE_AUTH_SECRET", "hook-secret"),
+        ];
+        with_env(
+            &[
+                base[0],
+                base[1],
+                ("NOITE_EDGE_AUTH_REPORT_PATH", "/.noite/report"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let cfg = parse_edge_auth("/.noite", &mut problems).expect("hook config");
+                assert!(problems.is_empty(), "{problems:?}");
+                assert_eq!(cfg.report_path, "/.noite/report");
+                assert_eq!(cfg.challenge_path, "/.noite/auth");
+            },
+        );
+        for (name, path) in [
+            ("outside prefix", "/report"),
+            ("prefix root", "/.noite"),
+            ("parent", "/.noite/../report"),
+            ("encoded", "/.noite/%72eport"),
+            ("double slash", "/.noite//report"),
+            ("query", "/.noite/report?x=1"),
+            ("dot", "/.noite/./report"),
+            ("space", "/.noite/a b"),
+        ] {
+            with_env(
+                &[base[0], base[1], ("NOITE_EDGE_AUTH_REPORT_PATH", path)],
+                || {
+                    let mut problems = Vec::new();
+                    let _ = parse_edge_auth("/.noite", &mut problems);
+                    assert!(
+                        problems
+                            .iter()
+                            .any(|p| p.contains("NOITE_EDGE_AUTH_REPORT_PATH")),
+                        "{name}: {problems:?}"
+                    );
+                },
+            );
+        }
+        with_env(
+            &[
+                base[0],
+                base[1],
+                ("NOITE_EDGE_AUTH_CHALLENGE_PATH", "/.noite/auth"),
+                ("NOITE_EDGE_AUTH_REPORT_PATH", "/.noite/auth"),
+            ],
+            || {
+                let mut problems = Vec::new();
+                let _ = parse_edge_auth("/.noite", &mut problems);
+                assert!(
+                    problems.iter().any(|p| p.contains("must differ")),
+                    "{problems:?}"
+                );
+            },
+        );
+        // Inert without the socket/secret pair, and never silently dropped.
+        with_env(&[("NOITE_EDGE_AUTH_REPORT_PATH", "/.noite/report")], || {
+            let mut problems = Vec::new();
+            assert!(parse_edge_auth("/.noite", &mut problems).is_none());
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("NOITE_EDGE_AUTH_REPORT_PATH")),
+                "{problems:?}"
+            );
+        });
     }
 
     #[test]
@@ -4070,6 +4184,7 @@ mod tests {
             timeout_ms: 2000,
             cookies: Vec::new(),
             challenge_path: "/.noite/auth".into(),
+            report_path: String::new(),
             owner_uid: Some(owner),
         };
         let mut cfg = config_for_tests();

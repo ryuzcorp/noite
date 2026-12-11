@@ -389,6 +389,7 @@ func authzEqual(a, b *Authz) bool {
 		a.Secret == b.Secret &&
 		a.TimeoutMS == b.TimeoutMS &&
 		a.ChallengePath == b.ChallengePath &&
+		a.ReportPath == b.ReportPath &&
 		a.OwnerUID == b.OwnerUID &&
 		slices.Equal(a.Cookies, b.Cookies)
 }
@@ -541,6 +542,24 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return nil
 	}
 	mode := route.mode()
+	authz := snap.tab.auth
+	reportPath := ""
+	if authz != nil {
+		reportPath = authz.reportPath
+	}
+	// A report-only identity claims exactly one thing: the operator report
+	// path. Every other request resolves as if the identity were absent —
+	// through the wildcard fallback it had before — never through a fake
+	// upstream, a wake or a shadowed route.
+	if mode.ReportOnly() && !(reportPath != "" && authz.isReport(r.URL.EscapedPath())) {
+		fallback, found := snap.tab.LookupWildcard(r.Host)
+		if !found {
+			http.Error(w, "not found", http.StatusNotFound)
+			return nil
+		}
+		route = fallback
+		mode = route.mode()
+	}
 	if mode.Deny() {
 		http.Error(w, "not found", http.StatusNotFound)
 		return nil
@@ -549,11 +568,27 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if prefix == "" {
 		prefix = "/.noite"
 	}
-	authz := snap.tab.auth
 	// Merge duplicate Cookie headers before any reader sees them: Go's
 	// Header.Get returns only the first value, which would let a second
 	// `Cookie:` line smuggle a reserved auth cookie past the strip.
 	mergeCookieHeaders(r)
+	// The report path is carried to the product authority before any state
+	// page, wake, budget or fleet forwarding. An expired project stays
+	// blocked exactly as it is today. Only tenant and verified custom hosts
+	// (or the non-serving identity that backfills one) can report.
+	reportRequest := reportPath != "" && mode.Reports() && route.ProjectID != "" &&
+		authz.isReport(r.URL.EscapedPath())
+	if reportRequest && route.State == StateExpired {
+		writeStatePage(w, route.State)
+		return nil
+	}
+	// The report path never reaches the fleet, wakes anything or spends an
+	// app budget, and it consumes no look token: the authority answers it
+	// directly with a signed report status, no cookie and no redirect.
+	if reportRequest {
+		serveReport(w, r, route, authz)
+		return nil
+	}
 	// A non-active project never reaches the fleet: the edge answers its
 	// state page. "sleeping" is not a page — it wakes on request below.
 	// A one-time look token admits its single request past the page; a
@@ -561,15 +596,7 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	lookAdmitted := false
 	if nonActive(route.State) {
 		if !shared.admitLookToken(route, r, time.Now().Unix()) {
-			status, body := statePage(route.State)
-			if route.State == StateHeld {
-				w.Header().Set("Retry-After", "30")
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "private, no-store")
-			w.Header().Set("X-Robots-Tag", noindexValue)
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte(body))
+			writeStatePage(w, route.State)
 			return nil
 		}
 		lookAdmitted = true
@@ -728,6 +755,56 @@ func (e *EdgeRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return next.ServeHTTP(nw, r)
 	}
 	return next.ServeHTTP(out, r)
+}
+
+// writeStatePage answers one project state page. It carries no app content,
+// cookies or store access and always stays private/no-store.
+func writeStatePage(w http.ResponseWriter, state string) {
+	status, body := statePage(state)
+	if state == StateHeld {
+		w.Header().Set("Retry-After", "30")
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Robots-Tag", noindexValue)
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+// serveReport carries one operator report GET/POST to the authority. It
+// refuses a malformed method or oversized body locally, never proxies,
+// never wakes, never spends an app budget and never accepts a cookie or
+// redirect from the answer.
+func serveReport(w http.ResponseWriter, r *http.Request, route Route, authz *authzRuntime) {
+	switch r.Method {
+	case http.MethodGet, http.MethodPost:
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	stripLookCredential(r)
+	var form []byte
+	if r.Method == http.MethodPost {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxReportForm+1))
+		if err != nil {
+			failAuthzClosed(w)
+			return
+		}
+		if len(body) > maxReportForm {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		form = body
+	}
+	out, err := authz.report(r.Context(), r, route, form)
+	if err != nil {
+		failAuthzClosed(w)
+		return
+	}
+	writeReportOutcome(w, out)
 }
 
 // admitLimits applies the per-client and per-app minute budgets and the
