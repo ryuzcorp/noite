@@ -1159,8 +1159,9 @@ pub const BUILD_UID_BASE: u32 = 10030;
 /// First uid of the reserved per-project range for hosted tenancy (stack
 /// spec §4.4). One uid per project covers its fleets AND its builds — the
 /// shared fleet uid plus cgroup attribution is not enough against hostile
-/// tenants. Must not overlap the build range or a system user, and is baked
-/// into the image's `/etc/passwd` like the build range (Node's
+/// tenants. Must not overlap the build range or a system user; unlike the
+/// baked build range it is operator-configured, so `host::hosted_uids`
+/// materializes it into `/etc/passwd`/`/etc/group` at boot (Node's
 /// `os.userInfo()` throws for a uid with no passwd entry).
 pub const APP_UID_BASE: u32 = 200_000;
 /// Projects covered by the hosted uid range (one uid per project).

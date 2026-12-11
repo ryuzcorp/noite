@@ -98,8 +98,8 @@ pub fn materialize_range(passwd: &Path, group: &Path, base: u32, range: u32) -> 
     let (mut passwd_file, passwd_text) = open_locked(passwd)?;
     let (mut group_file, group_text) = open_locked(group)?;
 
-    let have_uids = ids_in(&passwd_text);
-    let have_gids = ids_in(&group_text);
+    let have_uids = ids_in(&passwd_text, 7);
+    let have_gids = ids_in(&group_text, 4);
     let mut new_passwd = String::new();
     let mut new_group = String::new();
     let mut added = 0usize;
@@ -177,11 +177,19 @@ fn append_lines(file: &mut File, existing: &str, lines: &str) -> io::Result<()> 
     file.sync_all()
 }
 
-/// Numeric ids in column 3 of passwd/group lines (uid and gid alike).
-fn ids_in(text: &str) -> HashSet<u32> {
+/// Numeric ids in column 3 of complete passwd (7 fields) or group (4 fields)
+/// lines. A torn trailing line from a crashed append is not a record: treating
+/// it as present would skip the uid forever, so it is ignored (and then
+/// terminated by the newline before the complete record is appended).
+fn ids_in(text: &str, expected_fields: usize) -> HashSet<u32> {
     text.lines()
-        .filter_map(|line| line.split(':').nth(2))
-        .filter_map(|id| id.trim().parse().ok())
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() != expected_fields {
+                return None;
+            }
+            fields[2].trim().parse().ok()
+        })
         .collect()
 }
 
@@ -305,6 +313,43 @@ mod tests {
             std::fs::read_to_string(&group).unwrap(),
             "root:x:0:\nnoite-hosted-300000:x:300000:\n"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn completes_a_torn_passwd_fragment_instead_of_trusting_it() {
+        let dir = temp_dir();
+        let passwd = dir.join("passwd");
+        let group = dir.join("group");
+        // A crash mid-append left the last passwd record unterminated and
+        // short; it is not a usable record, so the uid must still be added.
+        let torn = concat!(
+            "root:x:0:0:root:/root:/bin/bash\n",
+            "noite-hosted-300001:x:300001:",
+        );
+        std::fs::write(&passwd, torn).unwrap();
+        // The group record is complete (4 fields), so it is not re-added;
+        // only the missing second uid is appended there.
+        std::fs::write(&group, "root:x:0:\nnoite-hosted-300001:x:300001:\n").unwrap();
+
+        let added = materialize_range(&passwd, &group, BASE + 1, 2).expect("materialize");
+        assert_eq!(added, 2, "torn fragment does not count as present");
+        assert_eq!(
+            std::fs::read_to_string(&passwd).unwrap(),
+            concat!(
+                "root:x:0:0:root:/root:/bin/bash\n",
+                "noite-hosted-300001:x:300001:\n",
+                "noite-hosted-300001:x:300001:300001::/data/runner:/bin/sh\n",
+                "noite-hosted-300002:x:300002:300002::/data/runner:/bin/sh\n",
+            )
+        );
+        let group_text = std::fs::read_to_string(&group).unwrap();
+        assert_eq!(
+            group_text.matches("noite-hosted-300001:").count(),
+            1,
+            "the complete group record is not duplicated"
+        );
+        assert!(group_text.ends_with("noite-hosted-300002:x:300002:\n"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
