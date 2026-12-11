@@ -862,7 +862,7 @@ async fn transfer_scratch_refuses_a_changed_prefix_without_revoking_the_live_row
         .await
         .expect_err("drift is not a replacement");
     assert!(
-        format!("{error:#}").contains("is not today's exact operation prefix"),
+        format!("{error:#}").contains("operation prefix does not match today's exact derivation"),
         "{error:#}"
     );
     let row = db::scoped_credential(&pool, scope)
@@ -878,7 +878,7 @@ async fn transfer_scratch_refuses_a_changed_prefix_without_revoking_the_live_row
         .await
         .expect_err("release must wait for the prior config");
     assert!(
-        format!("{error:#}").contains("is not today's exact operation prefix"),
+        format!("{error:#}").contains("operation prefix does not match today's exact derivation"),
         "{error:#}"
     );
     assert_eq!(
@@ -937,7 +937,7 @@ async fn transfer_scratch_identity_keeps_endpoint_and_store_drift() {
         .await
         .expect_err("store drift");
     assert!(
-        format!("{error:#}").contains("was minted in store"),
+        format!("{error:#}").contains("different provider, endpoint or bucket"),
         "{error:#}"
     );
     assert_eq!(
@@ -976,7 +976,7 @@ async fn transfer_scratch_release_retries_a_prior_revoking_row_after_restore() {
         .await
         .expect_err("a drifting retry keeps the revoking row");
     assert!(
-        format!("{error:#}").contains("is not today's exact operation prefix"),
+        format!("{error:#}").contains("operation prefix does not match today's exact derivation"),
         "{error:#}"
     );
     assert_eq!(

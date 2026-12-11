@@ -677,53 +677,44 @@ pub(crate) enum ScratchIdentityError {
     /// The row's `transfer:<app>:<operation>` scope is malformed.
     MalformedScope,
     /// The row names a different app than its scope.
-    AppMismatch { expected: String, stored: String },
+    AppMismatch,
     /// The row's exact prefix is not today's derived operation prefix.
-    PrefixMismatch { expected: String, stored: String },
+    PrefixMismatch,
     /// The row was minted in another provider/endpoint/bucket.
-    StoreMismatch { expected: String, stored: String },
+    StoreMismatch,
     /// `NOITE_TRANSFER_SCRATCH_ENDPOINT` no longer matches the scoped
     /// provider's actual endpoint.
-    EndpointMismatch { scratch: String, provider: String },
+    EndpointMismatch,
 }
 
 impl std::fmt::Display for ScratchIdentityError {
+    /// Deliberately reason-only: persisted stores and configured endpoints can
+    /// carry legacy userinfo, so no expected/stored value is ever formatted.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingScratch => {
-                f.write_str("no dedicated D1 scratch store is configured")
+        f.write_str(match self {
+            Self::MissingScratch => "no dedicated D1 scratch store is configured",
+            Self::NotScoped => "the runner is not on a scoped credential provider",
+            Self::MalformedScope => "the transfer scratch scope is malformed",
+            Self::AppMismatch => "the scratch row's app does not match its scope",
+            Self::PrefixMismatch => {
+                "the scratch row's operation prefix does not match today's exact derivation"
             }
-            Self::NotScoped => {
-                f.write_str("the runner is not on a scoped credential provider")
+            Self::StoreMismatch => {
+                "the scratch row was minted in a different provider, endpoint or bucket"
             }
-            Self::MalformedScope => {
-                f.write_str("the transfer scratch scope is malformed")
+            Self::EndpointMismatch => {
+                "NOITE_TRANSFER_SCRATCH_ENDPOINT does not match the scoped provider's endpoint"
             }
-            Self::AppMismatch { expected, stored } => write!(
-                f,
-                "the scratch row names app {stored:?}, but its scope names {expected:?}"
-            ),
-            Self::PrefixMismatch { expected, stored } => write!(
-                f,
-                "the scratch row's prefix {stored:?} is not today's exact operation prefix {expected:?}"
-            ),
-            Self::StoreMismatch { expected, stored } => write!(
-                f,
-                "the scratch row was minted in store {stored:?}, not today's {expected:?}"
-            ),
-            Self::EndpointMismatch { scratch, provider } => write!(
-                f,
-                "NOITE_TRANSFER_SCRATCH_ENDPOINT {scratch:?} does not match the scoped provider's endpoint {provider:?}"
-            ),
-        }
+        })
     }
 }
 
 impl std::error::Error for ScratchIdentityError {}
 
 /// The exact identity a `transfer:<app>:<operation>` scope must have under
-/// the current configuration. No row is read here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// the current configuration. No row is read here. Deliberately not `Debug`:
+/// `store` may carry legacy endpoint userinfo and must never be printed.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ScratchIdentity {
     pub(crate) operation_id: String,
     pub(crate) app_id: String,
@@ -745,10 +736,7 @@ pub(crate) fn expected_transfer_scratch(
     let scratch_endpoint = normalized_endpoint(&scratch.endpoint);
     let provider_endpoint = normalized_endpoint(&cfg.s3_endpoint);
     if scratch_endpoint != provider_endpoint {
-        return Err(ScratchIdentityError::EndpointMismatch {
-            scratch: scratch_endpoint,
-            provider: provider_endpoint,
-        });
+        return Err(ScratchIdentityError::EndpointMismatch);
     }
     let rest = scope
         .strip_prefix("transfer:")
@@ -785,22 +773,13 @@ pub(crate) fn transfer_scratch_identity(
 ) -> Result<ScratchIdentity, ScratchIdentityError> {
     let expected = expected_transfer_scratch(cfg, &row.scope)?;
     if row.app_id != expected.app_id {
-        return Err(ScratchIdentityError::AppMismatch {
-            expected: expected.app_id,
-            stored: row.app_id.clone(),
-        });
+        return Err(ScratchIdentityError::AppMismatch);
     }
     if row.prefix != expected.prefix {
-        return Err(ScratchIdentityError::PrefixMismatch {
-            expected: expected.prefix,
-            stored: row.prefix.clone(),
-        });
+        return Err(ScratchIdentityError::PrefixMismatch);
     }
     if row.store != expected.store {
-        return Err(ScratchIdentityError::StoreMismatch {
-            expected: expected.store,
-            stored: row.store.clone(),
-        });
+        return Err(ScratchIdentityError::StoreMismatch);
     }
     Ok(expected)
 }
@@ -904,10 +883,7 @@ pub async fn transfer_scratch_credentials(
     let expected = expected_transfer_scratch(cfg, scope_key)?;
     if expected.app_id != app_id || expected.prefix != prefix || expected.store != store {
         anyhow::bail!(
-            "the requested scratch grant ({app_id:?}, {prefix:?}, {store:?}) is not today's exact identity ({:?}, {:?}, {:?}); restore the prior scratch configuration",
-            expected.app_id,
-            expected.prefix,
-            expected.store
+            "the requested scratch grant is not today's exact identity for this scope; restore the prior NOITE_TRANSFER_SCRATCH_* values"
         );
     }
     let _guard = db::mutate_fence().await;
@@ -1617,8 +1593,6 @@ async fn claim_stale_transfer_cleanups(
             Err(error) => {
                 tracing::warn!(
                     scope = %row.scope,
-                    stored_prefix = %row.prefix,
-                    stored_store = %row.store,
                     error = %error,
                     "stale transfer scratch row does not match today's exact identity; keeping the key"
                 );
@@ -1763,9 +1737,7 @@ pub async fn sweep(pool: &sqlx::SqlitePool, cfg: &Config) -> usize {
             if let Err(error) = transfer_scratch_identity(cfg, &row) {
                 left += 1;
                 tracing::warn!(
-                    handle = %row.handle,
-                    stored_prefix = %row.prefix,
-                    store = %row.store,
+                    scope = %row.scope,
                     error = %error,
                     "transfer scratch identity no longer matches; keeping the revoking row"
                 );

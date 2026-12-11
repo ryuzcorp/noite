@@ -2828,10 +2828,7 @@ async fn settle_cleanup_claim(
             audit(state, access, &app.id, "failed").await;
             return Err(ApiError::conflict_code(
                 "transfer_d1_cleanup_pending",
-                format!(
-                    "another transfer scratch scope {:?} reaches this operation prefix; keeping both",
-                    row.scope
-                ),
+                "another transfer scratch scope reaches this operation prefix; keeping both; restore the prior NOITE_TRANSFER_SCRATCH_* values before retrying",
             ));
         }
         if let Err(error) = crate::host::credentials::transfer_scratch_identity(&state.config, &row)
@@ -6120,7 +6117,7 @@ mod tests {
             error["message"]
                 .as_str()
                 .unwrap()
-                .contains("exact operation prefix"),
+                .contains("operation prefix"),
             "{error}"
         );
         assert!(provider.revoked().is_empty());
@@ -6178,7 +6175,7 @@ mod tests {
             },
             expires_at: None,
         };
-        let parsed: ImportBody = serde_json::from_value(body).unwrap();
+        let parsed: ImportBody = serde_json::from_value(body.clone()).unwrap();
         let error = import_inner(&old_state, &access, &dest.id, parsed)
             .await
             .expect_err("cleanup still answers a typed 409");
@@ -6202,6 +6199,77 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(claim.0, "failed");
+
+        // A legacy/synthetic userinfo endpoint in the *persisted* store is
+        // compared raw but never formatted into the tenant-facing refusal.
+        let current_prefix = format!("d1/d1-verify/{operation_id}/");
+        let leaked_store = "test|http://legacy-user:legacy-secret@rustfs:9000|scratch".to_string();
+        sqlx::query(
+            "INSERT INTO main.scoped_credential \
+             (scope, app_id, handle, prefix, store, state, nonce, ciphertext, updated_at) \
+             VALUES (?, ?, 'scratch-leak', ?, ?, 'live', ?, ?, 't')",
+        )
+        .bind(&scope)
+        .bind(&dest.id)
+        .bind(&current_prefix)
+        .bind(&leaked_store)
+        .bind(Vec::<u8>::new())
+        .bind(Vec::<u8>::new())
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE transfer_import SET status = 'cleanup', finished_at = NULL, started_at = 't2' \
+             WHERE project_id = ? AND operation_key = 'stuck'",
+        )
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending", "{error}");
+        let message = error["message"].as_str().unwrap();
+        for secret in ["legacy-user", "legacy-secret", "http://", "rustfs", "test|"] {
+            assert!(
+                !message.contains(secret),
+                "the cleanup refusal leaked {secret:?}: {message}"
+            );
+        }
+        assert!(message.contains("restore the prior NOITE_TRANSFER_SCRATCH_*"));
+        assert_eq!(provider.revoked(), vec!["scratch-old".to_string()]);
+
+        // The same holds when the *configured* endpoint carries legacy
+        // userinfo: only the generic reason reaches the caller.
+        sqlx::query("UPDATE main.scoped_credential SET prefix = ?, store = ? WHERE scope = ?")
+            .bind(&current_prefix)
+            .bind(&store)
+            .bind(&scope)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        let mut leak_state = h.state.clone();
+        let mut leak_cfg = (*h.state.config).clone();
+        leak_cfg.s3_endpoint_as_configured = "http://cfg-user:cfg-secret@rustfs:9000".into();
+        leak_state.config = Arc::new(leak_cfg);
+        let parsed: ImportBody = serde_json::from_value(body).unwrap();
+        let error = import_inner(&leak_state, &access, &dest.id, parsed)
+            .await
+            .expect_err("configured userinfo drift still refuses");
+        match &error {
+            ApiError::ConflictCode { code, message } => {
+                assert_eq!(code, "transfer_d1_cleanup_pending");
+                for secret in ["cfg-user", "cfg-secret", "http://", "rustfs", "test|"] {
+                    assert!(
+                        !message.contains(secret),
+                        "the cleanup refusal leaked {secret:?}: {message}"
+                    );
+                }
+                assert!(message.contains("restore the prior NOITE_TRANSFER_SCRATCH_*"));
+            }
+            other => panic!("expected a typed cleanup refusal: {other:?}"),
+        }
+        assert_eq!(provider.revoked(), vec!["scratch-old".to_string()]);
     }
 
     #[tokio::test]
