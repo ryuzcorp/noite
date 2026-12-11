@@ -215,9 +215,13 @@ Both operator copy paths exist:
   refuses while any scratch claim, lease or credential remains. A pre-launch
   failure requires an exact
   generation/operation/claim reset to `quarantine` and never falls back to a
-  clear. A delete of the destination is serialized with imports/abandons by
-  the project lifecycle lock and admitted only from a settled phase with no
-  armed intent.
+  clear. A full delete of the destination is serialized with imports/abandons
+  by the delivery claim and the project lifecycle lock, and is admitted from
+  `quarantine`, `aborted`, an interrupted `aborting`, or `released` only when
+  zero data intents are armed and no detached D1 scratch obligation exists;
+  `staging`/`staged`/`preparing` still take the explicit abandon/release path.
+  `aborting` is not proof of success and no intent or scratch row is cleared
+  to let a delete through.
 
 :::caution[The destination reuses the source slug]
 The artifact's fleet prefix is `fleets/{slug}/` and the importer binds the

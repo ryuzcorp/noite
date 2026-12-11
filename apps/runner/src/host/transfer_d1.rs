@@ -622,7 +622,7 @@ impl Layout {
     }
 }
 
-fn validate_operation_id(id: &str) -> Result<(), D1VerifyError> {
+pub(crate) fn validate_operation_id(id: &str) -> Result<(), D1VerifyError> {
     let bytes = id.as_bytes();
     if bytes.is_empty()
         || bytes.len() > 64
@@ -3481,7 +3481,7 @@ mod tests {
             region: region.clone(),
         });
         let pool = mint_pool().await;
-        let operation_scope = format!("transfer:seed-app:{nonce}");
+        let operation_scope = "transfer:seed-app:import-verify".to_string();
         let minted_prefix = format!("{target_prefix}/d1-verify/import-verify/");
         let child = transfer_scratch_credentials(
             &pool,

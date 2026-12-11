@@ -65,9 +65,10 @@ pub use credentials::{
     mark_scoped_credential_revoking, mark_transfer_revoking_if_stale,
     operator_token_scopes_for_app, orphan_operator_token_scopes, orphan_scoped_credentials,
     reap_stale_transfer_cleanups, release_transfer_cleanup, remove_app_operator_token_rows,
-    remove_operator_token_row, revoking_scoped_credentials, scoped_credential_handle_exists,
-    scoped_credentials_for_prefix, stale_live_transfer_credentials, touch_scoped_credential,
-    transfer_cleanup_claimed, NewScopedCredential, ScopedCredential, ScopedCredentialState,
+    remove_operator_token_row, revoking_scoped_credentials, scoped_credential,
+    scoped_credential_handle_exists, scoped_credentials_for_prefix,
+    stale_live_transfer_credentials, touch_scoped_credential, transfer_cleanup_claimed,
+    NewScopedCredential, ScopedCredential, ScopedCredentialState,
 };
 pub use deploys::{
     auto_deploy_rows, fail_stuck_deploys, get_deploy, get_deploy_log, get_success_branch_deploy,

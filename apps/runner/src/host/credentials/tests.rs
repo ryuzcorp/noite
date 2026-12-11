@@ -845,35 +845,212 @@ async fn transfer_revocation_routes_by_scratch_store_and_keeps_a_mismatch() {
 }
 
 #[tokio::test]
-async fn transfer_scratch_refuses_a_live_key_on_the_same_prefix() {
-    let (cfg, provider) = test_config(FakeProvider::new());
+async fn transfer_scratch_refuses_a_changed_prefix_without_revoking_the_live_row() {
+    let (mut cfg, provider) = test_config(FakeProvider::new());
     let pool = memory_db().await;
-    let prefix = "d1/d1-verify/d1-shared/";
-    transfer_scratch_credentials(
-        &pool,
-        &cfg,
-        "app-1",
-        "transfer:app-1:d1-shared",
-        "scratch",
-        prefix,
-    )
-    .await
-    .expect("first key");
-    let error = transfer_scratch_credentials(
-        &pool,
-        &cfg,
-        "app-1",
-        "transfer:app-1:d1-other",
-        "scratch",
-        prefix,
-    )
-    .await
-    .expect_err("a live key on the prefix is not revoked under a running operation");
+    let scope = "transfer:app-1:d1-shared";
+    let old_prefix = "d1/d1-verify/d1-shared/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", old_prefix)
+        .await
+        .expect("first key");
+
+    // A changed scratch prefix must not mark or revoke the row that still
+    // names the old bytes; the same-key mint refuses instead.
+    cfg.transfer_scratch.as_mut().unwrap().prefix = "other".into();
+    let new_prefix = "other/d1-verify/d1-shared/";
+    let error = transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", new_prefix)
+        .await
+        .expect_err("drift is not a replacement");
     assert!(
-        format!("{error:#}").contains("live scoped key already reaches"),
+        format!("{error:#}").contains("is not today's exact operation prefix"),
         "{error:#}"
     );
+    let row = db::scoped_credential(&pool, scope)
+        .await
+        .unwrap()
+        .expect("the old row is kept");
+    assert_eq!(row.prefix, old_prefix);
+    assert_eq!(row.state, db::ScopedCredentialState::Live);
+    assert!(provider.revoked().is_empty());
     assert_eq!(provider.mint_count(), 1);
+
+    let error = release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect_err("release must wait for the prior config");
+    assert!(
+        format!("{error:#}").contains("is not today's exact operation prefix"),
+        "{error:#}"
+    );
+    assert_eq!(
+        db::scoped_credential(&pool, scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        db::ScopedCredentialState::Live,
+        "a failed identity check never marks the row revoking"
+    );
+    assert!(provider.revoked().is_empty());
+
+    cfg.transfer_scratch.as_mut().unwrap().prefix = "d1".into();
+    release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect("restored config releases");
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(db::scoped_credential(&pool, scope).await.unwrap().is_none());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_scratch_identity_keeps_endpoint_and_store_drift() {
+    let (mut cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-drift";
+    let prefix = "d1/d1-verify/d1-drift/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint");
+
+    // The scratch endpoint must still be the scoped provider's endpoint.
+    cfg.transfer_scratch.as_mut().unwrap().endpoint = "https://other.example".into();
+    let error = release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect_err("endpoint drift");
+    assert!(
+        format!("{error:#}").contains("does not match the scoped provider's endpoint"),
+        "{error:#}"
+    );
+    assert_eq!(
+        db::scoped_credential(&pool, scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        db::ScopedCredentialState::Live
+    );
+    cfg.transfer_scratch.as_mut().unwrap().endpoint = cfg.s3_endpoint.clone();
+
+    // The provider/store identity includes the configured endpoint, so a
+    // real endpoint change keeps the row (and its bytes) for the old config.
+    cfg.s3_endpoint_as_configured = "http://other.example:9000".into();
+    let error = release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect_err("store drift");
+    assert!(
+        format!("{error:#}").contains("was minted in store"),
+        "{error:#}"
+    );
+    assert_eq!(
+        db::scoped_credential(&pool, scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        db::ScopedCredentialState::Live
+    );
+    assert!(provider.revoked().is_empty());
+
+    cfg.s3_endpoint_as_configured = "http://rustfs:9000".into();
+    release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect("restored store releases");
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_scratch_release_retries_a_prior_revoking_row_after_restore() {
+    let (mut cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-revoking";
+    let prefix = "d1/d1-verify/d1-revoking/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint");
+    db::mark_scoped_credential_revoking(&pool, "user-1")
+        .await
+        .unwrap();
+
+    cfg.transfer_scratch.as_mut().unwrap().prefix = "other".into();
+    let error = release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect_err("a drifting retry keeps the revoking row");
+    assert!(
+        format!("{error:#}").contains("is not today's exact operation prefix"),
+        "{error:#}"
+    );
+    assert_eq!(
+        db::scoped_credential(&pool, scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        db::ScopedCredentialState::Revoking
+    );
+    assert!(provider.revoked().is_empty());
+
+    cfg.transfer_scratch.as_mut().unwrap().prefix = "d1".into();
+    release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect("restored config retries the revoke");
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(db::scoped_credential(&pool, scope).await.unwrap().is_none());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn transfer_scratch_mint_waits_for_a_prior_revoking_row() {
+    let (cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-pending";
+    let prefix = "d1/d1-verify/d1-pending/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint");
+    db::mark_scoped_credential_revoking(&pool, "user-1")
+        .await
+        .unwrap();
+    let error = transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect_err("a prior revoke cannot be replaced by a second key");
+    assert!(format!("{error:#}").contains("still revoking"), "{error:#}");
+    assert_eq!(provider.mint_count(), 1, "no second key was minted");
+    assert!(provider.revoked().is_empty());
+    release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect("the release retries the revoke");
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn stale_sweep_keeps_a_changed_prefix_key() {
+    let (mut cfg, provider) = test_config(FakeProvider::new());
+    let pool = memory_db().await;
+    let scope = "transfer:app-1:d1-stale";
+    let prefix = "d1/d1-verify/d1-stale/";
+    transfer_scratch_credentials(&pool, &cfg, "app-1", scope, "scratch", prefix)
+        .await
+        .expect("mint");
+    sqlx::query(
+        "UPDATE scoped_credential SET updated_at = datetime('now', '-2 hours') WHERE scope = ?",
+    )
+    .bind(scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    cfg.transfer_scratch.as_mut().unwrap().prefix = "other".into();
+    assert_eq!(sweep(&pool, &cfg).await, 0);
+    assert!(provider.revoked().is_empty(), "the old key is kept");
+    assert!(db::scoped_credential(&pool, scope).await.unwrap().is_some());
+
+    cfg.transfer_scratch.as_mut().unwrap().prefix = "d1".into();
+    release_transfer_scratch(&pool, &cfg, scope)
+        .await
+        .expect("restored config releases");
+    assert_eq!(provider.revoked(), vec!["user-1".to_string()]);
+    assert!(db::scoped_credential(&pool, scope).await.unwrap().is_none());
     pool.close().await;
 }
 

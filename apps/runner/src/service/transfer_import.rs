@@ -1664,8 +1664,18 @@ async fn reap_cancelled_d1(
         // cleanup rather than settling an obligation we cannot prove gone.
         return true;
     };
-    match crate::db::live_scoped_credential(&state.pool, &scope).await {
-        Ok(Some(_)) => {}
+    match crate::db::scoped_credential(&state.pool, &scope).await {
+        Ok(Some(row)) => {
+            if let Err(error) =
+                crate::host::credentials::transfer_scratch_identity(&state.config, &row)
+            {
+                // The row still names an old prefix/store; reaping today's
+                // derivation would touch the wrong place and revoke the only
+                // key for the old bytes.
+                tracing::warn!(error = %error, operation_id, "cancelled D1 scratch identity changed; keeping the key");
+                return true;
+            }
+        }
         Ok(None) => return false,
         Err(error) => {
             // A read error is not "no credential": keep the cleanup
@@ -2792,6 +2802,47 @@ async fn settle_cleanup_claim(
             "detached D1 scratch cleanup is pending but its prefix is unavailable",
         ));
     };
+    // The persisted row must name today's exact scope-derived prefix and
+    // store before any lease, reap, mark or revoke. A changed scratch prefix
+    // or endpoint is drift, not an empty prefix: keep the row and its bytes.
+    let existing = crate::db::scoped_credential(&state.pool, &scope)
+        .await
+        .map_err(db_internal)?;
+    if let Some(row) = &existing {
+        if let Err(error) = crate::host::credentials::transfer_scratch_identity(&state.config, row)
+        {
+            audit(state, access, &app.id, "failed").await;
+            return Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_pending",
+                format!(
+                    "detached D1 scratch identity does not match today's configuration: {error}; restore the prior NOITE_TRANSFER_SCRATCH_* values and retry this operationKey"
+                ),
+            ));
+        }
+    }
+    for row in crate::db::scoped_credentials_for_prefix(&state.pool, &prefix)
+        .await
+        .map_err(db_internal)?
+    {
+        if row.scope != scope {
+            audit(state, access, &app.id, "failed").await;
+            return Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_pending",
+                format!(
+                    "another transfer scratch scope {:?} reaches this operation prefix; keeping both",
+                    row.scope
+                ),
+            ));
+        }
+        if let Err(error) = crate::host::credentials::transfer_scratch_identity(&state.config, &row)
+        {
+            audit(state, access, &app.id, "failed").await;
+            return Err(ApiError::conflict_code(
+                "transfer_d1_cleanup_pending",
+                format!("detached D1 scratch identity does not match today's configuration: {error}; restore the prior NOITE_TRANSFER_SCRATCH_* values and retry this operationKey"),
+            ));
+        }
+    }
     // One serialized owner for the bounded network reap. A database failure
     // is not contention: it must never be mistaken for an owned lease or for
     // a settled obligation.
@@ -2842,18 +2893,29 @@ async fn settle_cleanup_claim(
             // and then prove the exact operation prefix has no row at all.
             // `sweep` reports 0 on its own list failure, so its count is not
             // evidence; the scoped read is.
+            // Both the exact scope and the exact prefix must be row-free.
+            // A read error is never "empty".
             match crate::db::scoped_credentials_for_prefix(&state.pool, &prefix).await {
-                Ok(rows) if rows.is_empty() => {}
+                Ok(rows) if rows.is_empty() => {
+                    scratch_settled = match crate::db::scoped_credential(&state.pool, &scope).await
+                    {
+                        Ok(None) => true,
+                        Ok(Some(_)) => false,
+                        Err(error) => {
+                            tracing::warn!(error = %error, "transfer scratch credential read failed");
+                            false
+                        }
+                    };
+                }
                 Ok(_) => {
                     let _ = crate::host::credentials::sweep(&state.pool, &state.config).await;
-                    scratch_settled = match crate::db::scoped_credentials_for_prefix(
-                        &state.pool,
-                        &prefix,
-                    )
-                    .await
-                    {
-                        Ok(rows) => rows.is_empty(),
-                        Err(error) => {
+                    scratch_settled = match (
+                        crate::db::scoped_credentials_for_prefix(&state.pool, &prefix).await,
+                        crate::db::scoped_credential(&state.pool, &scope).await,
+                    ) {
+                        (Ok(rows), Ok(None)) => rows.is_empty(),
+                        (Ok(_), Ok(Some(_))) => false,
+                        (Err(error), _) | (_, Err(error)) => {
                             tracing::warn!(error = %error, "transfer scratch credential read failed");
                             false
                         }
@@ -2965,18 +3027,28 @@ async fn settle_cleanup_claim(
         ));
     }
     match destination {
-        Terminal::Settled if phase == "aborting" => {
-            audit(state, access, &app.id, "failed").await;
-            Err(ApiError::conflict_code(
-                "transfer_d1_cleanup_settled",
-                "detached D1 scratch and the destination abort are settled; delete this destination and create it again",
-            ))
-        }
         Terminal::Settled => {
             audit(state, access, &app.id, "failed").await;
+            let message = match phase.as_str() {
+                "aborting" | "aborted" => {
+                    "detached D1 scratch and the destination abort are settled; delete this destination through the guarded exit and create it again"
+                }
+                "quarantine" => {
+                    "detached D1 scratch is settled; the destination attempt was reset before any effect and can be deleted through the guarded exit"
+                }
+                "staging" => {
+                    "detached D1 scratch is settled; the destination is still staging and must be resolved with /transfer/import/abandon before deletion"
+                }
+                "staged" => {
+                    "detached D1 scratch is settled; the staged import is a completed copy and is not cleared automatically; use the release path, not the generic delete"
+                }
+                _ => {
+                    "detached D1 scratch is settled; the destination phase is unchanged and this route will not dispose of it"
+                }
+            };
             Err(ApiError::conflict_code(
                 "transfer_d1_cleanup_settled",
-                "detached D1 scratch is settled; the destination attempt is untouched and must be resolved with /transfer/import/abandon before it can be deleted",
+                message,
             ))
         }
         Terminal::Unresolved(reason) => {
@@ -3726,6 +3798,7 @@ mod tests {
 
     use super::*;
     use crate::api::tests::Harness;
+    use crate::authority::Resource;
     use crate::config::{TransferDestination, TransferScratch, TransferSourceHost};
     use crate::host::credentials::{CredentialProvider, Credentials, MintedKey};
     use crate::models::{AppStatus, EnvSource};
@@ -5960,6 +6033,175 @@ mod tests {
                 .unwrap();
         assert_eq!(phase.0, "staging", "no phase move and no delete");
         assert!(fleet_keys(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_refuses_a_drifted_scratch_identity_before_reaping() {
+        let (endpoint, artifacts) = spawn_stateful_s3_stub().await;
+        let ep = endpoint.clone();
+        let provider = TestProvider::default();
+        let provider_cfg = provider.clone();
+        let h = Harness::with_config(move |cfg| {
+            cfg.s3_endpoint = ep.clone();
+            cfg.s3_public_endpoint = ep.clone();
+            cfg.transfer_destination = Some(TransferDestination {
+                endpoint: ep.clone(),
+                access_key_id: "dest-key".into(),
+                secret_access_key: "dest-secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            });
+            cfg.credentials = Credentials::Scoped(Arc::new(provider_cfg));
+            cfg.transfer_scratch = Some(TransferScratch {
+                endpoint: ep,
+                bucket: "scratch".into(),
+                prefix: "d1".into(),
+                region: "us-east-1".into(),
+            });
+        })
+        .await;
+        let (receipt, dest, _) = export_fixture_on(&h, &endpoint, &artifacts, &artifacts).await;
+        let token = grant(&h, &["project:deploy"], "project", Some(&dest.id)).await;
+        let mut body = import_body(&endpoint, &receipt);
+        body["operationKey"] = json!("stuck");
+        let hash = import_hash(&h, &dest, &body).await;
+        let stale = "2020-01-01T00:00:00.000Z";
+        sqlx::query(
+            "UPDATE project_write_embargo SET phase = 'staging', operation_key = 'stuck', \
+             claim_token = ? WHERE app_id = ?",
+        )
+        .bind(stale)
+        .bind(&dest.id)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES (?, 'stuck', 'test', ?, 'cleanup', NULL, ?, NULL)",
+        )
+        .bind(&dest.id)
+        .bind(&hash)
+        .bind(stale)
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+        let operation_id = d1_operation_id(&dest.id, "stuck");
+        let scope = d1_scratch_scope(&dest.id, &operation_id);
+        let old_prefix = format!("old/d1-verify/{operation_id}/");
+        let store = format!(
+            "test|{}|scratch",
+            h.state
+                .config
+                .s3_endpoint_as_configured
+                .trim_end_matches('/')
+        );
+        sqlx::query(
+            "INSERT INTO main.scoped_credential \
+             (scope, app_id, handle, prefix, store, state, nonce, ciphertext, updated_at) \
+             VALUES (?, ?, 'scratch-old', ?, ?, 'live', ?, ?, 't')",
+        )
+        .bind(&scope)
+        .bind(&dest.id)
+        .bind(&old_prefix)
+        .bind(&store)
+        .bind(Vec::<u8>::new())
+        .bind(Vec::<u8>::new())
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+
+        // The persisted row names an old prefix. The cleanup must not claim
+        // a lease for, reap, or revoke anything derived from today's config.
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("exact operation prefix"),
+            "{error}"
+        );
+        assert!(provider.revoked().is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM transfer_scratch_cleanup WHERE scope = ?"
+            )
+            .bind(&scope)
+            .fetch_one(&h.state.pool)
+            .await
+            .unwrap(),
+            0,
+            "no cleanup lease before identity matches"
+        );
+        let row: (String, String) =
+            sqlx::query_as("SELECT state, prefix FROM main.scoped_credential WHERE scope = ?")
+                .bind(&scope)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, ("live".to_string(), old_prefix.clone()));
+
+        // The same holds for a prior `revoking` row: it is not silently
+        // deleted against the drifted config.
+        sqlx::query("UPDATE main.scoped_credential SET state = 'revoking' WHERE scope = ?")
+            .bind(&scope)
+            .execute(&h.state.pool)
+            .await
+            .unwrap();
+        let (status, error) = call_import(&h, &token, &dest, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "transfer_d1_cleanup_pending");
+        assert!(provider.revoked().is_empty());
+        let row: (String, String) =
+            sqlx::query_as("SELECT state, prefix FROM main.scoped_credential WHERE scope = ?")
+                .bind(&scope)
+                .fetch_one(&h.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, ("revoking".to_string(), old_prefix));
+
+        // Restoring the prior scratch prefix lets the real same-key retry
+        // settle: the exact row is reaped/revoked, the claim closes, and the
+        // destination phase is left truthful (staging -> abandon).
+        let mut old_state = h.state.clone();
+        let mut old_cfg = (*h.state.config).clone();
+        old_cfg.transfer_scratch.as_mut().unwrap().prefix = "old".into();
+        old_state.config = Arc::new(old_cfg);
+        let access = Access {
+            grant_id: "test-grant".into(),
+            principal_id: "test".into(),
+            scopes: vec![Scope::ProjectDeploy],
+            resource: Resource::Project {
+                project_id: dest.id.clone(),
+            },
+            expires_at: None,
+        };
+        let parsed: ImportBody = serde_json::from_value(body).unwrap();
+        let error = import_inner(&old_state, &access, &dest.id, parsed)
+            .await
+            .expect_err("cleanup still answers a typed 409");
+        match &error {
+            ApiError::ConflictCode { code, message } => {
+                assert_eq!(code, "transfer_d1_cleanup_settled");
+                assert!(message.contains("abandon"), "{message}");
+            }
+            other => panic!("expected cleanup settled: {other:?}"),
+        }
+        assert_eq!(provider.revoked(), vec!["scratch-old".to_string()]);
+        assert!(crate::db::scoped_credential(&h.state.pool, &scope)
+            .await
+            .unwrap()
+            .is_none());
+        let claim: (String,) = sqlx::query_as(
+            "SELECT status FROM transfer_import WHERE project_id = ? AND operation_key = 'stuck'",
+        )
+        .bind(&dest.id)
+        .fetch_one(&h.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim.0, "failed");
     }
 
     #[tokio::test]

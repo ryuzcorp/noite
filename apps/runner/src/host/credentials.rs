@@ -615,14 +615,7 @@ fn decrypt(
 /// point the install back or delete them at the store by hand.
 pub fn install_tag(endpoint: &str, bucket: &str, region: &str) -> String {
     use sha2::Digest;
-    let lowered = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
-    let normalized = if let Some(host) = lowered.strip_prefix("http://") {
-        format!("http://{}", host.strip_suffix(":80").unwrap_or(host))
-    } else if let Some(host) = lowered.strip_prefix("https://") {
-        format!("https://{}", host.strip_suffix(":443").unwrap_or(host))
-    } else {
-        lowered
-    };
+    let normalized = normalized_endpoint(endpoint);
     let mut hasher = Sha256::new();
     hasher.update(normalized.as_bytes());
     hasher.update(b"|");
@@ -656,6 +649,160 @@ fn scratch_store_id(cfg: &Config, provider: &dyn CredentialProvider, bucket: &st
         cfg.s3_endpoint_as_configured.trim_end_matches('/'),
         bucket
     )
+}
+
+/// Endpoint spelling normalized the same way for install tags and scratch
+/// identity: whitespace, case, a trailing slash and an HTTP(S) default port
+/// do not change the store.
+fn normalized_endpoint(endpoint: &str) -> String {
+    let lowered = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    if let Some(host) = lowered.strip_prefix("http://") {
+        format!("http://{}", host.strip_suffix(":80").unwrap_or(host))
+    } else if let Some(host) = lowered.strip_prefix("https://") {
+        format!("https://{}", host.strip_suffix(":443").unwrap_or(host))
+    } else {
+        lowered
+    }
+}
+
+/// Why a stored transfer scratch row cannot be trusted against today's
+/// configuration. Every field is derived from the row's own `scope` plus the
+/// configured scratch store; a mismatch must keep the row and its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScratchIdentityError {
+    /// No dedicated scratch store is configured.
+    MissingScratch,
+    /// The runner is not on a scoped credential provider.
+    NotScoped,
+    /// The row's `transfer:<app>:<operation>` scope is malformed.
+    MalformedScope,
+    /// The row names a different app than its scope.
+    AppMismatch { expected: String, stored: String },
+    /// The row's exact prefix is not today's derived operation prefix.
+    PrefixMismatch { expected: String, stored: String },
+    /// The row was minted in another provider/endpoint/bucket.
+    StoreMismatch { expected: String, stored: String },
+    /// `NOITE_TRANSFER_SCRATCH_ENDPOINT` no longer matches the scoped
+    /// provider's actual endpoint.
+    EndpointMismatch { scratch: String, provider: String },
+}
+
+impl std::fmt::Display for ScratchIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingScratch => {
+                f.write_str("no dedicated D1 scratch store is configured")
+            }
+            Self::NotScoped => {
+                f.write_str("the runner is not on a scoped credential provider")
+            }
+            Self::MalformedScope => {
+                f.write_str("the transfer scratch scope is malformed")
+            }
+            Self::AppMismatch { expected, stored } => write!(
+                f,
+                "the scratch row names app {stored:?}, but its scope names {expected:?}"
+            ),
+            Self::PrefixMismatch { expected, stored } => write!(
+                f,
+                "the scratch row's prefix {stored:?} is not today's exact operation prefix {expected:?}"
+            ),
+            Self::StoreMismatch { expected, stored } => write!(
+                f,
+                "the scratch row was minted in store {stored:?}, not today's {expected:?}"
+            ),
+            Self::EndpointMismatch { scratch, provider } => write!(
+                f,
+                "NOITE_TRANSFER_SCRATCH_ENDPOINT {scratch:?} does not match the scoped provider's endpoint {provider:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScratchIdentityError {}
+
+/// The exact identity a `transfer:<app>:<operation>` scope must have under
+/// the current configuration. No row is read here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScratchIdentity {
+    pub(crate) operation_id: String,
+    pub(crate) app_id: String,
+    pub(crate) prefix: String,
+    pub(crate) store: String,
+}
+
+pub(crate) fn expected_transfer_scratch(
+    cfg: &Config,
+    scope: &str,
+) -> Result<ScratchIdentity, ScratchIdentityError> {
+    let scratch = cfg
+        .transfer_scratch
+        .as_ref()
+        .ok_or(ScratchIdentityError::MissingScratch)?;
+    let Credentials::Scoped(provider) = &cfg.credentials else {
+        return Err(ScratchIdentityError::NotScoped);
+    };
+    let scratch_endpoint = normalized_endpoint(&scratch.endpoint);
+    let provider_endpoint = normalized_endpoint(&cfg.s3_endpoint);
+    if scratch_endpoint != provider_endpoint {
+        return Err(ScratchIdentityError::EndpointMismatch {
+            scratch: scratch_endpoint,
+            provider: provider_endpoint,
+        });
+    }
+    let rest = scope
+        .strip_prefix("transfer:")
+        .ok_or(ScratchIdentityError::MalformedScope)?;
+    let (app_id, operation_id) = rest
+        .split_once(':')
+        .filter(|(app, operation)| {
+            !app.is_empty() && !operation.is_empty() && !operation.contains(':')
+        })
+        .ok_or(ScratchIdentityError::MalformedScope)?;
+    if crate::host::transfer_d1::validate_operation_id(operation_id).is_err() {
+        return Err(ScratchIdentityError::MalformedScope);
+    }
+    let prefix = format!(
+        "{}/d1-verify/{operation_id}/",
+        scratch.prefix.trim_end_matches('/')
+    );
+    let store = scratch_store_id(cfg, provider.as_ref(), &scratch.bucket);
+    Ok(ScratchIdentity {
+        operation_id: operation_id.to_string(),
+        app_id: app_id.to_string(),
+        prefix,
+        store,
+    })
+}
+
+/// Validate one persisted transfer scratch row against today's exact
+/// configuration. This is the one check request cleanup, the stale sweep and
+/// the revoking retry share before any reap, mark or revoke. Ordinary tenant
+/// rows never pass through it.
+pub(crate) fn transfer_scratch_identity(
+    cfg: &Config,
+    row: &db::ScopedCredential,
+) -> Result<ScratchIdentity, ScratchIdentityError> {
+    let expected = expected_transfer_scratch(cfg, &row.scope)?;
+    if row.app_id != expected.app_id {
+        return Err(ScratchIdentityError::AppMismatch {
+            expected: expected.app_id,
+            stored: row.app_id.clone(),
+        });
+    }
+    if row.prefix != expected.prefix {
+        return Err(ScratchIdentityError::PrefixMismatch {
+            expected: expected.prefix,
+            stored: row.prefix.clone(),
+        });
+    }
+    if row.store != expected.store {
+        return Err(ScratchIdentityError::StoreMismatch {
+            expected: expected.store,
+            stored: row.store.clone(),
+        });
+    }
+    Ok(expected)
 }
 
 fn root_keys(cfg: &Config) -> AppCredentials {
@@ -718,8 +865,10 @@ pub async fn tenant_process_credentials(
 /// they never reach the child.
 ///
 /// The row is recorded before the credentials are returned, so a crash can
-/// leave no key the orphan sweep would consider foreign; a retry with the same
-/// scope reuses the live row only when app, store and exact prefix all match.
+/// leave no key the orphan sweep would consider foreign. A retry with the same
+/// scope reuses the live row only when its persisted app/prefix/store equal
+/// today's exact derivation; a changed scratch configuration refuses the mint
+/// and keeps the old row (and its bytes) instead of revoking it.
 pub async fn transfer_scratch_credentials(
     pool: &sqlx::SqlitePool,
     cfg: &Config,
@@ -749,48 +898,72 @@ pub async fn transfer_scratch_credentials(
         );
     }
     let store = scratch_store_id(cfg, provider.as_ref(), bucket);
+    // The requested grant must be today's exact identity for this scope.
+    // A changed prefix/endpoint/bucket is never a reason to revoke the row
+    // that still names the old location.
+    let expected = expected_transfer_scratch(cfg, scope_key)?;
+    if expected.app_id != app_id || expected.prefix != prefix || expected.store != store {
+        anyhow::bail!(
+            "the requested scratch grant ({app_id:?}, {prefix:?}, {store:?}) is not today's exact identity ({:?}, {:?}, {:?}); restore the prior scratch configuration",
+            expected.app_id,
+            expected.prefix,
+            expected.store
+        );
+    }
     let _guard = db::mutate_fence().await;
     if db::transfer_cleanup_claimed(pool, scope_key).await? {
         anyhow::bail!("an operator cleanup owns {prefix}; retry after it settles");
     }
 
-    if let Some(row) = db::live_scoped_credential(pool, scope_key).await? {
-        if row.app_id == app_id && row.prefix == prefix && row.store == store {
-            // A retry of the same operation: reuse only when the live row
-            // still names exactly this prefix and store.
-            let master = cfg.require_master_key()?;
-            match decrypt(master, SCOPED_CTX, scope_key, &row.nonce, &row.ciphertext)
-                .and_then(|json| Ok(serde_json::from_str::<StoredKey>(&json)?))
-            {
-                Ok(key) => {
-                    // The durable owner check doubles as the lease refresh:
-                    // a retry adopting an old row is no longer stale.
-                    db::touch_scoped_credential(pool, scope_key).await?;
-                    return Ok(AppCredentials {
-                        access_key: key.access_key,
-                        secret_key: key.secret_key,
-                        session_token: key.session_token,
-                    });
-                }
-                Err(_) => {
-                    return Err(CredentialError::NeedsReissue {
-                        scope: scope_key.to_string(),
+    if let Some(row) = db::scoped_credential(pool, scope_key).await? {
+        // A row whose persisted identity does not match today's exact grant is
+        // drift, not a stale key to replace: keep it (and its bytes) until
+        // the operator restores the prior scratch config.
+        transfer_scratch_identity(cfg, &row)?;
+        match row.state {
+            db::ScopedCredentialState::Live => {
+                // A retry of the same operation: reuse only when the live
+                // row still names exactly this prefix and store.
+                let master = cfg.require_master_key()?;
+                match decrypt(master, SCOPED_CTX, scope_key, &row.nonce, &row.ciphertext)
+                    .and_then(|json| Ok(serde_json::from_str::<StoredKey>(&json)?))
+                {
+                    Ok(key) => {
+                        // The durable owner check doubles as the lease
+                        // refresh: a retry adopting an old row is no longer
+                        // stale.
+                        db::touch_scoped_credential(pool, scope_key).await?;
+                        return Ok(AppCredentials {
+                            access_key: key.access_key,
+                            secret_key: key.secret_key,
+                            session_token: key.session_token,
+                        });
                     }
-                    .into())
+                    Err(_) => {
+                        return Err(CredentialError::NeedsReissue {
+                            scope: scope_key.to_string(),
+                        }
+                        .into())
+                    }
                 }
             }
+            db::ScopedCredentialState::Revoking => anyhow::bail!(
+                "a prior transfer scratch key for this scope is still revoking; retry after its cleanup settles"
+            ),
         }
-        db::mark_scoped_credential_revoking(pool, &row.handle).await?;
     }
 
     // No key may still reach this exact prefix. A revoking row is a teardown
     // this runner already owns: finish it before minting. A live row under a
     // different scope is another attempt's work; refuse rather than revoke it
-    // out from under a running verifier.
+    // out from under a running verifier. Every row must also prove its own
+    // scope + today's exact prefix before any revoke.
     for row in db::scoped_credentials_for_prefix(pool, prefix).await? {
-        if row.store != store {
-            continue;
-        }
+        transfer_scratch_identity(cfg, &row).map_err(|error| {
+            anyhow::anyhow!(
+                "a transfer scratch row reaching {prefix} does not match its exact scope ({error}); keep it and restore the prior scratch configuration"
+            )
+        })?;
         if row.state == db::ScopedCredentialState::Live {
             anyhow::bail!(
                 "a live scoped key already reaches {prefix}; refusing to mint a second one"
@@ -845,37 +1018,33 @@ pub async fn transfer_scratch_credentials(
     })
 }
 
-/// Revoke a transfer scratch key after verification or cleanup. Marks the
-/// row first so the existing sweep retries a store failure; returns the
-/// store error for the caller's log when the immediate delete failed.
+/// Revoke a transfer scratch key after verification or cleanup. The exact
+/// scope row (live or already `revoking`) must still match today's app,
+/// operation prefix, endpoint and store before it is marked; a mismatch keeps
+/// the row and its bytes for the prior configuration. Marks the row first so
+/// the existing sweep retries a store failure.
 pub async fn release_transfer_scratch(
     pool: &sqlx::SqlitePool,
     cfg: &Config,
     scope_key: &str,
 ) -> anyhow::Result<()> {
-    let Some(row) = db::live_scoped_credential(pool, scope_key).await? else {
+    // Holding the mint fence from the exact-row read through the store delete
+    // keeps a retry from re-minting this scope between our identity check and
+    // the revoke. The row may already be `revoking`: that is the same
+    // obligation, and an identity mismatch keeps it for the old config.
+    let _guard = db::mutate_fence().await;
+    let Some(row) = db::scoped_credential(pool, scope_key).await? else {
         return Ok(());
     };
-    let _guard = db::mutate_fence().await;
-    db::mark_scoped_credential_revoking(pool, &row.handle).await?;
+    transfer_scratch_identity(cfg, &row)?;
     let Credentials::Scoped(provider) = &cfg.credentials else {
         anyhow::bail!(
-            "transfer scratch key {} is marked for revocation but no scoped provider is configured",
+            "transfer scratch key {} has a valid identity but no scoped provider is configured",
             row.handle
         );
     };
-    let Some(scratch) = cfg.transfer_scratch.as_ref() else {
-        anyhow::bail!(
-            "transfer scratch key {} is marked for revocation but the scratch store is unconfigured",
-            row.handle
-        );
-    };
-    let store = scratch_store_id(cfg, provider.as_ref(), &scratch.bucket);
-    if row.store != store {
-        anyhow::bail!(
-            "transfer scratch key {} was minted in another store; delete it there by hand",
-            row.handle
-        );
+    if row.state == db::ScopedCredentialState::Live {
+        db::mark_scoped_credential_revoking(pool, &row.handle).await?;
     }
     revoke_row(pool, provider.as_ref(), &row).await
 }
@@ -1428,13 +1597,12 @@ async fn claim_stale_transfer_cleanups(
     if let Err(error) = db::reap_stale_transfer_cleanups(pool).await {
         tracing::warn!(error = %error, "reap expired transfer cleanup markers");
     }
-    let Some(scratch_cfg) = cfg.transfer_scratch.as_ref() else {
+    if cfg.transfer_scratch.is_none() {
         return Vec::new();
-    };
-    let Credentials::Scoped(provider) = &cfg.credentials else {
+    }
+    if !matches!(&cfg.credentials, Credentials::Scoped(_)) {
         return Vec::new();
-    };
-    let expected_store = scratch_store_id(cfg, provider.as_ref(), &scratch_cfg.bucket);
+    }
     let rows = match db::stale_live_transfer_credentials(pool, TRANSFER_SCRATCH_LEASE_SECS).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -1444,8 +1612,18 @@ async fn claim_stale_transfer_cleanups(
     };
     let mut claimed = Vec::new();
     for row in rows {
-        if row.store != expected_store {
-            continue;
+        match transfer_scratch_identity(cfg, &row) {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    scope = %row.scope,
+                    stored_prefix = %row.prefix,
+                    stored_store = %row.store,
+                    error = %error,
+                    "stale transfer scratch row does not match today's exact identity; keeping the key"
+                );
+                continue;
+            }
         }
         match db::claim_transfer_cleanup(pool, &row.scope).await {
             Ok(true) => claimed.push(row),
@@ -1472,14 +1650,22 @@ async fn settle_transfer_cleanup(
     let Credentials::Scoped(provider) = &cfg.credentials else {
         return;
     };
-    let Some((_app, operation_id)) = row
-        .scope
-        .strip_prefix("transfer:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
-        let _ = db::release_transfer_cleanup(pool, &row.scope).await;
-        return;
+    // Re-check the exact identity after claiming: a config reload between
+    // listing and this bounded reap must not redirect it to a new prefix or
+    // store. A mismatch keeps the live/revoking row and releases the marker.
+    let identity = match transfer_scratch_identity(cfg, row) {
+        Ok(identity) => identity,
+        Err(error) => {
+            tracing::warn!(
+                scope = %row.scope,
+                error = %error,
+                "transfer scratch identity changed before cleanup; keeping the key"
+            );
+            let _ = db::release_transfer_cleanup(pool, &row.scope).await;
+            return;
+        }
     };
+    let operation_id = identity.operation_id.as_str();
     let scratch = crate::host::transfer_d1::ScratchGrant {
         store: crate::host::transfer::Store::new(
             scratch_cfg.endpoint.clone(),
@@ -1567,32 +1753,21 @@ pub async fn sweep(pool: &sqlx::SqlitePool, cfg: &Config) -> usize {
         return pending.len();
     };
     let tenant_store = store_id(cfg, provider.as_ref());
-    let scratch_store = cfg
-        .transfer_scratch
-        .as_ref()
-        .map(|scratch| scratch_store_id(cfg, provider.as_ref(), &scratch.bucket));
     let mut left = 0;
     for row in pending {
         if row.scope.starts_with("transfer:") {
-            // A one-operation scratch key is routed by its durable scratch
-            // identity, never the fleet identity. If the configured scratch
-            // store no longer matches, keep the row/obligation: dropping it
-            // would strand the tenant's copied D1 bytes without a key.
-            let Some(expected) = scratch_store.as_deref() else {
+            // A one-operation scratch key is routed by its durable exact
+            // identity, never the fleet identity. A changed prefix, endpoint,
+            // bucket or provider keeps the row/obligation: dropping it would
+            // strand the tenant's copied D1 bytes without a key.
+            if let Err(error) = transfer_scratch_identity(cfg, &row) {
                 left += 1;
                 tracing::warn!(
                     handle = %row.handle,
+                    stored_prefix = %row.prefix,
                     store = %row.store,
-                    "transfer scratch key is revoking but the scratch store is unconfigured; keeping the row"
-                );
-                continue;
-            };
-            if row.store != expected {
-                left += 1;
-                tracing::warn!(
-                    handle = %row.handle,
-                    store = %row.store,
-                    "transfer scratch key was minted in another configured scratch store; keeping the row"
+                    error = %error,
+                    "transfer scratch identity no longer matches; keeping the revoking row"
                 );
                 continue;
             }

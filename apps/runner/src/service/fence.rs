@@ -131,13 +131,15 @@ pub async fn require_writable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(
 /// Admission for a full project delete. A fence still owns the source (the
 /// same rule as [`require_writable`]); an embargo allows only phases whose
 /// destination bytes are settled: `quarantine` (never imported), `aborted`
-/// (the abort cleared and settled every attempt), and `released` (ordinary
-/// project). `staging`/`staged`/`preparing` need the explicit abandon/release
-/// path first, and `aborting` is *not* a generic delete: its cleanup is owned
-/// by the transfer abort, which must clear and finish with every effect row
-/// settled before the guard opens. Any armed data intent also refuses: a lost
-/// acknowledgement or a suspended cleanup is never proof that the prefixes
-/// hold nothing the tenant still owns.
+/// (the abort cleared every effect), `aborting` (an interrupted abort whose
+/// effects were all acknowledged), and `released` (ordinary project).
+/// `staging`/`staged`/`preparing` still need the explicit abandon/release path
+/// first. The phase alone is never proof: every admitted phase also requires
+/// zero armed data intents and no owned detached-D1 scratch obligation, and
+/// the caller holds the delivery claim plus the project lifecycle lock. A
+/// lost acknowledgement, a live task or a suspended cleanup is never proof
+/// that the prefixes hold nothing the tenant still owns; no row is cleared to
+/// make a delete pass.
 pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<(), ApiError> {
     match fence_db::active(pool, app_id).await {
         Ok(Some(row)) => return Err(quiesced_error(&row)),
@@ -164,13 +166,14 @@ pub async fn require_deletable(pool: &sqlx::SqlitePool, app_id: &str) -> Result<
     }
     match crate::db::embargo::get(pool, app_id).await {
         Ok(None) => {}
-        Ok(Some(row)) if row.phase == "aborting" => {
-            return Err(ApiError::conflict_code(
-                "transfer_cleanup_pending",
-                "the destination abort cleanup is unresolved; retry /transfer/import/abandon before deleting it",
-            ));
-        }
-        Ok(Some(row)) if matches!(row.phase.as_str(), "quarantine" | "aborted" | "released") => {}
+        // An interrupted abort is deletable once no effect or scratch row is
+        // owned; the zero-intent gate below is the proof. The phase does not
+        // by itself report success, and no intent/scratch row is cleared here.
+        Ok(Some(row))
+            if matches!(
+                row.phase.as_str(),
+                "quarantine" | "aborted" | "aborting" | "released"
+            ) => {}
         Ok(Some(row)) => return Err(embargoed_error(&row)),
         Err(e) => {
             tracing::warn!(app_id, error = %e, "embargo admission read failed");
@@ -1079,23 +1082,81 @@ mod tests {
                 .expect("embargo");
             }
         };
-        for phase in ["quarantine", "aborted", "released"] {
+        for phase in ["quarantine", "aborted", "aborting", "released"] {
             set_phase(phase).await;
-            require_deletable(&pool, "d")
-                .await
-                .unwrap_or_else(|error| panic!("{phase} is a settled delete: {error:?}"));
+            require_deletable(&pool, "d").await.unwrap_or_else(|error| {
+                panic!("{phase} with no obligation is deletable: {error:?}")
+            });
         }
-        for phase in ["staging", "staged", "preparing", "aborting"] {
+        for phase in ["staging", "staged", "preparing"] {
             set_phase(phase).await;
             assert!(
                 require_deletable(&pool, "d").await.is_err(),
                 "{phase} must not take the generic delete"
             );
         }
-        set_phase("aborted").await;
+
+        // An armed remote outcome refuses at any admitted phase.
+        set_phase("aborting").await;
         sqlx::query(
             "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
              VALUES ('i-1', 'd', 'put', 't')",
+        )
+        .execute(&pool)
+        .await
+        .expect("effect");
+        match require_deletable(&pool, "d").await.expect_err("unsettled") {
+            ApiError::ConflictCode { code, .. } => assert_eq!(code, "transfer_claim_unsettled"),
+            other => panic!("an interrupted abort with an armed row must refuse: {other:?}"),
+        }
+        sqlx::query("DELETE FROM project_data_intent WHERE app_id = 'd'")
+            .execute(&pool)
+            .await
+            .expect("clear test effect");
+
+        // A detached scratch obligation refuses the aborting delete and is
+        // not cleared by the admission check itself.
+        sqlx::query(
+            "INSERT INTO transfer_import \
+             (project_id, operation_key, principal_id, body_hash, status, receipt, started_at, finished_at) \
+             VALUES ('d', 'op-1', 'p', 'h', 'cleanup', NULL, 't', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("scratch claim");
+        match require_deletable(&pool, "d").await.expect_err("scratch") {
+            ApiError::ConflictCode { code, .. } => assert_eq!(code, "transfer_d1_cleanup_pending"),
+            other => panic!("a scratch obligation must refuse: {other:?}"),
+        }
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transfer_import WHERE project_id = 'd' AND status = 'cleanup'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, 1, "the admission never clears the obligation");
+        assert_eq!(
+            crate::db::embargo::get(&pool, "d")
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            "aborting",
+            "the phase is unchanged by the refusal"
+        );
+        sqlx::query("DELETE FROM transfer_import WHERE project_id = 'd'")
+            .execute(&pool)
+            .await
+            .expect("clear test scratch");
+        require_deletable(&pool, "d")
+            .await
+            .expect("an interrupted abort with neither obligation is deletable");
+
+        // A settled phase with an armed effect still refuses.
+        set_phase("aborted").await;
+        sqlx::query(
+            "INSERT INTO project_data_intent (intent_id, app_id, operation, armed_at) \
+             VALUES ('i-2', 'd', 'put', 't')",
         )
         .execute(&pool)
         .await
