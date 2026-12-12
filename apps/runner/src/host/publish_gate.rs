@@ -155,7 +155,22 @@ pub fn build_text_manifest(root: &Path) -> anyhow::Result<TextManifest> {
 /// here instead of travelling truncated or unnamed.
 const MAX_COMPLETE_FILES: usize = 3000;
 /// Per-file cap for reviewable content (the receiver's bound).
-const MAX_REVIEWABLE_FILE_BYTES: u64 = 256 * 1024;
+///
+/// 1 MiB, not the old 256 KiB: legitimate framework bundles exceed
+/// 256 KiB in a single chunk (void-debug's `virtual_void-routes`
+/// chunk is 877,901 B, and manual chunk splitting breaks cyclic
+/// framework graphs at boot), so a 256 KiB cap refused
+/// real apps outright. Measured on those trees the rest stays far
+/// inside the unchanged totals: ~2.1 MiB of reviewable text across
+/// 63–134 files (largest other chunk 208,455 B), serializing to
+/// ~2.1–2.2 MiB — well under the 8 MiB total cap and the 16 MiB
+/// serialized request cap (the receiver's body bound), so only the
+/// per-file bound moves. This value is kept in lockstep with the
+/// receiver's per-file bound (Outer `moderation::extract::MAX_FILE_BYTES`):
+/// the receiver rejects over-cap manifests fail-closed, so a sender cap
+/// above the receiver's could never bypass review — it would only fail
+/// the deploy at the hook instead of here.
+const MAX_REVIEWABLE_FILE_BYTES: u64 = 1024 * 1024;
 /// Total cap across all reviewable text in one manifest.
 const MAX_REVIEWABLE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 /// Longest accepted manifest path, in bytes (the receiver's bound).
@@ -1283,6 +1298,37 @@ mod tests {
     }
 
     #[test]
+    fn complete_manifest_carries_a_chunky_framework_file_in_full() {
+        // void-debug's `virtual_void-routes` chunk (877,901 B) sits
+        // between the old 256 KiB per-file cap and the 1 MiB cap: it
+        // must travel in full, never refused or truncated. A file at
+        // exactly the cap travels too.
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-chunky");
+        write_under(
+            dir.path(),
+            "assets/virtual_void-routes.js",
+            vec![b'a'; 877_901],
+        );
+        write_under(
+            dir.path(),
+            "assets/at-cap.js",
+            vec![b'b'; MAX_REVIEWABLE_FILE_BYTES as usize],
+        );
+        let manifest = build_complete_text_manifest(dir.path())
+            .expect("a chunky framework file at or under the cap must travel in full");
+        assert_eq!(
+            manifest.text["assets/virtual_void-routes.js"].len(),
+            877_901,
+            "the 877,901 B chunk travels untruncated"
+        );
+        assert_eq!(
+            manifest.text["assets/at-cap.js"].len() as u64,
+            MAX_REVIEWABLE_FILE_BYTES,
+            "a file at exactly the per-file cap travels untruncated"
+        );
+    }
+
+    #[test]
     fn complete_manifest_fails_over_reviewable_caps() {
         let dir = crate::testutil::TempDir::new("noite-gate-complete-bigfile");
         write_under(
@@ -1299,7 +1345,8 @@ mod tests {
 
         let dir = crate::testutil::TempDir::new("noite-gate-complete-bigtext");
         let chunk = vec![b'b'; MAX_REVIEWABLE_FILE_BYTES as usize];
-        for i in 0..33 {
+        let files = MAX_REVIEWABLE_TEXT_BYTES / MAX_REVIEWABLE_FILE_BYTES + 1;
+        for i in 0..files {
             write_under(dir.path(), &format!("page{i:02}.html"), &chunk);
         }
         let err = build_complete_text_manifest(dir.path())
