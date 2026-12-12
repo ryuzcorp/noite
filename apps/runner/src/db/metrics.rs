@@ -751,8 +751,7 @@ async fn otel_window_totals(
     from_us: i64,
     to_us: i64,
     rows: &[(i64, String)],
-    lo_us: i64,
-    hi_us: i64,
+    (lo_us, hi_us): (i64, i64),
 ) -> sqlx::Result<BTreeMap<String, i64>> {
     // LENGTH over a BLOB cast is the UTF-8 byte count; LENGTH of the TEXT
     // itself would count characters and undercount multibyte lines.
@@ -838,16 +837,15 @@ pub async fn replace_app_logs(
     let mut tx = pool.begin().await?;
     let range = log_window_range(from_us, to_us, rows);
     let totals = match range {
-        Some((lo_us, hi_us)) => Some(
+        Some(bounds) => Some(
             otel_window_totals(
-                &mut *tx,
+                &mut tx,
                 app_id,
                 environment_id,
                 from_us,
                 to_us,
                 rows,
-                lo_us,
-                hi_us,
+                bounds,
             )
             .await?,
         ),
@@ -874,7 +872,7 @@ pub async fn replace_app_logs(
         .await?;
     }
     if let (Some((lo_us, hi_us)), Some(totals)) = (range, totals) {
-        store_otel_log_bytes(&mut *tx, app_id, environment_id, lo_us, hi_us, &totals).await?;
+        store_otel_log_bytes(&mut tx, app_id, environment_id, lo_us, hi_us, &totals).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -899,17 +897,16 @@ pub async fn meter_app_log_window(
     };
     let mut tx = pool.begin().await?;
     let totals = otel_window_totals(
-        &mut *tx,
+        &mut tx,
         app_id,
         environment_id,
         from_us,
         to_us,
         rows,
-        lo_us,
-        hi_us,
+        (lo_us, hi_us),
     )
     .await?;
-    store_otel_log_bytes(&mut *tx, app_id, environment_id, lo_us, hi_us, &totals).await?;
+    store_otel_log_bytes(&mut tx, app_id, environment_id, lo_us, hi_us, &totals).await?;
     tx.commit().await?;
     Ok(())
 }

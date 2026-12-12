@@ -321,7 +321,7 @@ pub async fn insert_lines(
             .or_default() += body.len() as i64;
     }
     super::metrics::add_log_bytes(
-        &mut *tx,
+        &mut tx,
         app_id,
         environment_id,
         super::metrics::LOG_BYTES_JOURNAL,

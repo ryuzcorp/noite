@@ -110,6 +110,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "label": {
+            "description": "Label of the grant named by `grant_id`, when that grant row is\nknown and labeled: for a minted project grant, the label passed\nat mint (e.g. `mcp:commit`); for the mint row itself, the minted\ngrant's label. Omitted when the grant is unknown (deleted, or a\nnon-grant id such as an OAuth client) or carries no label. Never\na bearer or digest.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "outcome": {
             "description": "Fixed-word outcome (`ok`, `denied`, `failed`, `accepted`).",
             "type": "string"
@@ -2471,7 +2478,7 @@
             "type": "string"
           },
           "scopes": {
-            "description": "Project scopes for the minted grant: a subset of\n[`Scope::MINTABLE_PROJECT_SCOPES`] the caller could use there.\n`project:sandbox` is never mintable.",
+            "description": "Project scopes for the minted grant: any of\n[`Scope::MINTABLE_PROJECT_SCOPES`] when the caller holds the\nminting privilege (`instance:grants`/`instance:admin`); see the\nmodule doc for the ceiling semantics. `project:sandbox` and every\n`instance:*` scope are never mintable.",
             "items": {
               "type": "string"
             },
@@ -4094,8 +4101,17 @@
         "type": "object"
       },
       "SettingsDomain": {
-        "description": "One custom domain as settings serve it: the claim state, plus the\nverification token on `pending` claims for grants that can manage\ndomains (the token proves this app's own claim; rival claims get a\ndifferent one). Verified rows and readers never carry it.",
+        "description": "One custom domain as settings serve it: the claim state, the DNS\ntargets the operator must publish, plus the verification token on\n`pending` claims for grants that can manage domains (the token proves\nthis app's own claim; rival claims get a different one). Verified rows\nand readers never carry the token. `challengeName` is the exact TXT\nname `verify` looks up (`dns::challenge_name`); it is not secret, so\nevery reader who can list the claim sees it. `cnameTarget` is the\nconfigured `NOITE_CF_FALLBACK_HOST` and is absent when unset — never\nderived from another setting.",
         "properties": {
+          "challengeName": {
+            "type": "string"
+          },
+          "cnameTarget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "hostname": {
             "type": "string"
           },
@@ -4117,7 +4133,8 @@
         },
         "required": [
           "hostname",
-          "status"
+          "status",
+          "challengeName"
         ],
         "type": "object"
       },
@@ -9095,7 +9112,7 @@
                 }
               }
             },
-            "description": "Domain claims (pending tokens only for domain managers)"
+            "description": "Domain claims with DNS targets (pending tokens only for domain managers; reads need project:read or instance:domains)"
           }
         },
         "security": [
