@@ -14,7 +14,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Operator action required
 
-- Upgrade from 0.3.0-beta.1 in place by re-running the installer: `.env` and data volumes stay — no wipe/reinstall and no credential reissue (the wipe-and-reinstall path applies only from published 0.2.x, per the 0.3.0-beta.1 notes). The runner and every tenant fleet cold-boot behind the edge on restart, so expect a brief boot window. Tunnel installs: a hand-placed `compose.tunnel.yaml` overlay in the install directory is now preserved and layered automatically on upgrade (alongside `compose.multi.yaml` when present), so the Cloudflare credentials mount survives; no action is needed when the overlay is already in place.
+- Upgrade from 0.3.0-beta.1 in place by re-running the installer: `.env` and data volumes stay — no wipe/reinstall and no credential reissue (the wipe-and-reinstall path applies only from published 0.2.x, per the 0.3.0-beta.1 notes). The runner and every tenant fleet cold-boot behind the edge on restart, so expect a brief boot window. Tunnel installs: when you re-run the installer, leave a hand-placed `compose.tunnel.yaml` overlay in the install directory where it is — upgrades now preserve and layer it automatically (alongside `compose.multi.yaml` when present), so the Cloudflare credentials mount survives the restart of the runner.
 
 ### Fixed
 
