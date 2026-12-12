@@ -134,6 +134,13 @@ pub(crate) const PROJECT_FORMAT: &str = "noite-transfer-project-v1";
 /// The spool lives on the runner's work volume, never the OS temp dir: a
 /// D1 dump can be large and the container's `/tmp` is a small tmpfs.
 const SPOOL_DIR: &str = "transfer";
+/// Prefix for export spool directories under `SPOOL_DIR` so they never
+/// collide with `transfer_import`'s `import-*` directories (even when an
+/// app slug starts with `import-`).
+const EXPORT_SPOOL_PREFIX: &str = "export-";
+/// Export spool directories older than this have no live owner (matches the
+/// import spool horizon and exceeds the 3600 s stale-claim lease).
+const ORPHAN_EXPORT_SPOOL_SECS: u64 = 3600 + 300;
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1254,6 +1261,76 @@ fn ascii_meta(value: &str) -> Option<String> {
     }
 }
 
+/// Remove orphaned export spool directories on runner boot before any HTTP
+/// requests are admitted. Because no export can be in flight during boot,
+/// every non-`import-*` spool directory under `<work_root>/transfer/` (both
+/// `export-*` and any pre-prefix `<slug>-<id>` crash leftovers, which may
+/// contain plaintext env in `project.json`) is reaped immediately.
+pub async fn sweep_orphaned_spools_on_boot(config: &crate::config::Config) -> usize {
+    let root = exec::work_root(config).join(SPOOL_DIR);
+    sweep_export_spools_in(
+        &root,
+        std::time::SystemTime::now(),
+        std::time::Duration::ZERO,
+        true,
+    )
+    .await
+}
+
+/// Remove stale `export-*` spool directories older than
+/// `ORPHAN_EXPORT_SPOOL_SECS` before starting a new export.
+async fn sweep_stale_export_spools(config: &crate::config::Config) -> usize {
+    let root = exec::work_root(config).join(SPOOL_DIR);
+    sweep_export_spools_in(
+        &root,
+        std::time::SystemTime::now(),
+        std::time::Duration::from_secs(ORPHAN_EXPORT_SPOOL_SECS),
+        false,
+    )
+    .await
+}
+
+async fn sweep_export_spools_in(
+    root: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+    include_legacy_unprefixed: bool,
+) -> usize {
+    let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+        return 0;
+    };
+    let mut swept = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("import-") {
+            continue;
+        }
+        if !include_legacy_unprefixed && !name.starts_with(EXPORT_SPOOL_PREFIX) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata().await else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let expired = if max_age.is_zero() {
+            true
+        } else {
+            metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > max_age)
+        };
+        if expired && tokio::fs::remove_dir_all(entry.path()).await.is_ok() {
+            swept += 1;
+        }
+    }
+    swept
+}
+
 async fn run(
     state: &AppState,
     app: &App,
@@ -1262,8 +1339,9 @@ async fn run(
     fence_id: &str,
     operation_key: &str,
 ) -> Result<ExportReceipt, Failure> {
+    let _ = sweep_stale_export_spools(&state.config).await;
     let spool_dir = exec::work_root(&state.config).join(SPOOL_DIR).join(format!(
-        "{}-{}",
+        "{EXPORT_SPOOL_PREFIX}{}-{}",
         app.slug,
         crate::models::new_id()
     ));
@@ -2164,5 +2242,81 @@ mod tests {
         complete(&pool, "p", "k", &new, &sample_receipt())
             .await
             .unwrap();
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_work_dir() -> TempDirGuard {
+        let dir = std::env::temp_dir().join(format!(
+            "noite-export-spool-test-{}",
+            crate::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    #[tokio::test]
+    async fn boot_sweep_reaps_orphaned_export_spools_and_preserves_imports() {
+        let work = temp_work_dir();
+        let transfer_root = work.0.join(SPOOL_DIR);
+        let export_spool = transfer_root.join(format!("{EXPORT_SPOOL_PREFIX}shop-abc"));
+        let legacy_spool = transfer_root.join("shop-legacy-123");
+        let import_spool = transfer_root.join("import-dest-999");
+        let sibling_dir = work.0.join("unrelated");
+        for dir in [&export_spool, &legacy_spool, &import_spool, &sibling_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(export_spool.join("project.json"), r#"{"env":{"A":"1"}}"#).unwrap();
+        std::fs::write(legacy_spool.join("project.json"), r#"{"env":{"B":"2"}}"#).unwrap();
+        std::fs::write(import_spool.join("keep.txt"), "import").unwrap();
+        std::fs::write(sibling_dir.join("keep.txt"), "sibling").unwrap();
+
+        let swept = sweep_export_spools_in(
+            &transfer_root,
+            std::time::SystemTime::now(),
+            std::time::Duration::ZERO,
+            true,
+        )
+        .await;
+        assert_eq!(swept, 2);
+        assert!(!export_spool.exists(), "export spool must be reaped");
+        assert!(!legacy_spool.exists(), "legacy export spool must be reaped");
+        assert!(import_spool.exists(), "import spool must stay untouched");
+        assert!(sibling_dir.exists(), "sibling dir must stay untouched");
+    }
+
+    #[tokio::test]
+    async fn runtime_sweep_only_reaps_expired_export_spools() {
+        let work = temp_work_dir();
+        let transfer_root = work.0.join(SPOOL_DIR);
+        let active = transfer_root.join(format!("{EXPORT_SPOOL_PREFIX}live-1"));
+        let import_spool = transfer_root.join("import-1");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&import_spool).unwrap();
+
+        let max_age = std::time::Duration::from_secs(ORPHAN_EXPORT_SPOOL_SECS);
+        let mtime = std::fs::metadata(&active).unwrap().modified().unwrap();
+
+        // While younger than the horizon, an in-flight export spool stays intact.
+        let young_now = mtime + std::time::Duration::from_secs(60);
+        assert_eq!(
+            sweep_export_spools_in(&transfer_root, young_now, max_age, false).await,
+            0
+        );
+        assert!(active.exists());
+
+        // Past the horizon, the orphaned export spool is removed; imports remain untouched.
+        let expired_now = mtime + max_age + std::time::Duration::from_secs(10);
+        assert_eq!(
+            sweep_export_spools_in(&transfer_root, expired_now, max_age, false).await,
+            1
+        );
+        assert!(!active.exists());
+        assert!(import_spool.exists());
     }
 }

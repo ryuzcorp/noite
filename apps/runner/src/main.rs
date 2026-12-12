@@ -241,6 +241,13 @@ async fn main() -> anyhow::Result<()> {
     if swept > 0 {
         tracing::info!(swept, "swept orphaned transfer-import spools on boot");
     }
+    // A killed transfer export leaves its spool directory (including plaintext
+    // `project.json` env) behind; clear orphaned export spools immediately at
+    // boot before admitting any requests.
+    let swept = crate::service::transfer::sweep_orphaned_spools_on_boot(&config).await;
+    if swept > 0 {
+        tracing::info!(swept, "swept orphaned transfer-export spools on boot");
+    }
     // Config strips `S3_ENDPOINT` userinfo; say so rather than drop it
     // silently (the store authenticates with the access keys).
     if config.s3_endpoint_as_configured != config.s3_endpoint {
