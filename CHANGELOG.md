@@ -10,6 +10,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.2] - 2026-12-12
+
+### Operator action required
+
+- Upgrade from 0.3.0-beta.1 in place by re-running the installer: `.env` and data volumes stay — no wipe/reinstall and no credential reissue (the wipe-and-reinstall path applies only from published 0.2.x, per the 0.3.0-beta.1 notes). The runner and every tenant fleet cold-boot behind the edge on restart, so expect a brief boot window. Tunnel installs: a hand-placed `compose.tunnel.yaml` overlay in the install directory is now preserved and layered automatically on upgrade (alongside `compose.multi.yaml` when present), so the Cloudflare credentials mount survives; no action is needed when the overlay is already in place.
+
+### Fixed
+
+- Installer upgrades preserve a hand-placed `compose.tunnel.yaml` overlay: the installer's compose invocation (and the operator commands it prints) now layers the tunnel overlay on whenever the file exists in the install directory, alongside the existing multi-tenant overlay. Previously an upgrade recreated the runner without the overlay, so a tunnel install lost its Cloudflare credentials mount and crash-looped at boot on the missing credentials file.
+
 ## [0.3.0-beta.1] - 2026-12-12
 
 ### Operator action required
