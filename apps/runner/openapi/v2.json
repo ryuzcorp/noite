@@ -2355,6 +2355,40 @@
         ],
         "type": "object"
       },
+      "LogEntry": {
+        "description": "One journal line as returned by [`page`]: exactly these fields.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stream": {
+            "$ref": "#/components/schemas/LogStream"
+          },
+          "tsUs": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "tsUs",
+          "stream",
+          "body"
+        ],
+        "type": "object"
+      },
+      "LogStream": {
+        "description": "One captured fleet stream. Fleet output has exactly these two.",
+        "enum": [
+          "stdout",
+          "stderr"
+        ],
+        "type": "string"
+      },
       "LookTokenMintView": {
         "description": "A minted one-time look token as `/v2` serves it. `token` is the raw\nbearer: it appears here once and is never stored — the database holds\nonly its SHA-256 hash.",
         "properties": {
@@ -9971,6 +10005,128 @@
         "tags": []
       }
     },
+    "/v2/projects/{project_id}/logs/entries": {
+      "get": {
+        "operationId": "log_entries_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Preview environment scope as requested on the wire. The API layer\nresolves this (see `telemetry_scope`) and passes the resolved\nenvironment id to [`page`] separately; `page` keys on that argument,\nnever on this field, so an unresolved label can never widen scope.",
+            "in": "query",
+            "name": "environmentId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exclusive lower cursor: lines with `seq > since_seq`, oldest first.",
+            "in": "query",
+            "name": "sinceSeq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Exclusive upper cursor: lines with `seq < before_seq`, newest\n`limit` lines back, returned chronologically.",
+            "in": "query",
+            "name": "beforeSeq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Case-insensitive substring match on the line body.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "stream",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "level",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive millisecond bounds on the line's capture time.",
+            "in": "query",
+            "name": "fromMs",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "toMs",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page size, 1..=500; absent means [`DEFAULT_LIMIT`].",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LogEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Fleet stdout and stderr, oldest first; exclusive cursors"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/v2/projects/{project_id}/logs/stream": {
       "get": {
         "operationId": "logs_stream",
@@ -10169,6 +10325,59 @@
               }
             },
             "description": "Per-kind top values over one window"
+          }
+        },
+        "security": [
+          {
+            "grant": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/v2/projects/{project_id}/metrics/summary": {
+      "get": {
+        "operationId": "metrics_summary_handler",
+        "parameters": [
+          {
+            "description": "Project id",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Preview environment id; defaults to production",
+            "in": "query",
+            "name": "environmentId",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "24 (default), 168 or 720",
+            "in": "query",
+            "name": "hours",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Window totals, latency percentiles, hourly status counts, top paths and traffic"
           }
         },
         "security": [

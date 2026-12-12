@@ -11,7 +11,11 @@ The **Metrics** and **Errors** tabs scope to one environment with a picker: **Pr
 
 The Deployments tab shows the app's runtime logs, live over SSE, and follows the tail while pinned; scroll up to hold still. It holds the last 24 hours of logs ingested from Cello's telemetry (up to 500 lines, about 40 s behind live traffic) followed by the fleet's live stdout/stderr, which lives in memory and resets when the runner restarts. Each deploy's build log is on its own row in the same tab. A deploy row inside a [preview environment](/apps/environments)'s group shows that environment's own fleet instead: its ingested telemetry plus its live stdout/stderr, never production's lines.
 
+For a resumable feed of fleet stdout and stderr, use `GET /v2/projects/{id}/logs/entries` with `project:read`. Each entry has `seq`, `tsUs` (Unix microseconds), `stream` and `body`. The newest page is returned oldest first; pass its last `seq` as `sinceSeq` to follow, or the first as `beforeSeq` to page back. Cursors are exclusive and may have gaps. Set `limit` (1–500, default 100), `q`, `stream`, `level`, inclusive `fromMs` and `toMs`, or `environmentId` for a preview. This bounded journal survives runner restarts. It does not duplicate the separate OpenTelemetry history.
+
 ## Metrics
+
+`GET /v2/projects/{id}/metrics/summary?hours=24` returns a window of 24, 168 or 720 hours with request totals, hourly 4xx and 5xx counts, top paths and traffic. The window p50 and p95 use the combined latency histogram, not an average of hourly percentiles. Use `project:read` and pass `environmentId` for a preview.
 
 The **Metrics** tab covers the last 24 hours, 7 days or 30 days (the range picker; `?r=` keeps it across reloads): stat tiles for requests, error rate, p50/p95 latency, peak memory and CPU, then one chart per hour for requests, errors, p50 and p95 latency, peak memory and CPU. The Overview tab shows the same numbers in a smaller card (`View All` lands on this tab). The environment picker scopes every chart to one environment; without it the tab is production only.
 

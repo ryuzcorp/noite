@@ -50,6 +50,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
+use crate::db::log_journal::{LogEntry, LogQuery};
 use crate::deployment_target::{PinReason, TargetKind};
 use crate::service;
 use crate::AppState;
@@ -376,10 +377,18 @@ pub fn router() -> Router<AppState> {
             get(breakdown_handler),
         )
         .route(
+            "/v2/projects/{project_id}/metrics/summary",
+            get(metrics_summary_handler),
+        )
+        .route(
             "/v2/projects/{project_id}/metrics/version",
             get(metrics_version_handler),
         )
         .route("/v2/projects/{project_id}/logs", get(log_history_handler))
+        .route(
+            "/v2/projects/{project_id}/logs/entries",
+            get(log_entries_handler),
+        )
         .route(
             "/v2/projects/{project_id}/errors",
             get(error_list_handler).patch(triage_selection_handler),
@@ -437,8 +446,10 @@ pub fn router() -> Router<AppState> {
         list_targets_handler,
         metrics_handler,
         breakdown_handler,
+        metrics_summary_handler,
         metrics_version_handler,
         log_history_handler,
+        log_entries_handler,
         error_list_handler,
         error_detail_handler,
         triage_error_handler,
@@ -1847,6 +1858,35 @@ async fn breakdown_handler(
 
 #[utoipa::path(
     get,
+    path = "/v2/projects/{project_id}/metrics/summary",
+    params(
+        ("project_id" = String, Path, description = "Project id"),
+        ("environmentId" = Option<String>, Query, description = "Preview environment id; defaults to production"),
+        ("hours" = Option<i64>, Query, description = "24 (default), 168 or 720")
+    ),
+    responses((status = 200, description = "Window totals, latency percentiles, hourly status counts, top paths and traffic", body = Object)),
+    security(("grant" = []))
+)]
+async fn metrics_summary_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<ScopeQuery>,
+) -> Result<Json<crate::db::traffic::Summary>, ApiError> {
+    require_project_read(&access, &project_id)?;
+    service::observe::metrics_summary(
+        &state,
+        project_id.trim(),
+        query.hours.unwrap_or(24),
+        query.environment_id.as_deref(),
+    )
+    .await
+    .map(Json)
+    .map_err(scrub)
+}
+
+#[utoipa::path(
+    get,
     path = "/v2/projects/{project_id}/metrics/version",
     params(("project_id" = String, Path, description = "Project id"), ScopeQuery),
     responses((status = 200, description = "Metrics version for window-query polling", body = Object)),
@@ -1881,6 +1921,26 @@ async fn log_history_handler(
     app_log_history(&state, &access, &project_id, environment, query.limit)
         .await
         .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/projects/{project_id}/logs/entries",
+    params(("project_id" = String, Path, description = "Project id"), LogQuery),
+    responses((status = 200, description = "Fleet stdout and stderr, oldest first; exclusive cursors", body = Vec<LogEntry>)),
+    security(("grant" = []))
+)]
+async fn log_entries_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(project_id): Path<String>,
+    Query(query): Query<LogQuery>,
+) -> Result<Json<Vec<LogEntry>>, ApiError> {
+    require_project_read(&access, &project_id)?;
+    service::observe::log_entries(&state, project_id.trim(), &query)
+        .await
+        .map(Json)
+        .map_err(scrub)
 }
 
 #[utoipa::path(
@@ -2509,6 +2569,92 @@ mod tests {
             .expect("seed attempt");
         }
         target_id
+    }
+
+    #[tokio::test]
+    async fn journal_pages_are_authorized_and_scoped_before_filtering() {
+        use crate::authority::Resource;
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let h = Harness::new().await;
+        let app = h.seed_app("journal").await;
+        let other = h.seed_app("foreign").await;
+        let pool = &h.state.pool;
+        let project = Resource::Project {
+            project_id: app.id.clone(),
+        };
+        let (reader, _) = grant_token(pool, &[Scope::ProjectRead], project.clone()).await;
+        let (writer, _) = grant_token(pool, &[Scope::ProjectDeploy], project).await;
+        for (id, env, body) in [
+            (&app.id, "", "WARN event=\"http_connection_failures\""),
+            (&app.id, "", "visible"),
+            (&app.id, "preview", "private preview"),
+            (&other.id, "", "private project"),
+        ] {
+            sqlx::query("INSERT INTO metrics.app_log_journal (app_id, environment_id, ts_us, stream, body) VALUES (?, ?, 1234567, 'stderr', ?)")
+                .bind(id).bind(env).bind(body).execute(pool).await.unwrap();
+        }
+        let get = |token: &str, id: &str, path: &str| {
+            let req = Request::get(format!("/v2/projects/{id}/{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            h.router.clone().oneshot(req)
+        };
+        for path in ["logs/entries", "metrics/summary"] {
+            for (token, id) in [(&writer, &app.id), (&reader, &other.id)] {
+                assert_eq!(
+                    get(token, id, path).await.unwrap().status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert_eq!(
+                get(&reader, &app.id, &format!("{path}?environmentId=missing"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            get(&reader, &app.id, "metrics/summary?hours=25")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(&reader, &app.id, "metrics/summary?hours=24")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let page = get(
+            &reader,
+            &app.id,
+            "logs/entries?sinceSeq=0&fromMs=1234&toMs=1234&stream=stderr&limit=1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 4096).await.unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["body"], "visible");
+        assert_eq!(rows[0]["tsUs"], 1234567);
+        assert_eq!(rows[0]["stream"], "stderr");
+        assert!(rows[0]["seq"].as_i64().unwrap() > 0);
+        assert_eq!(
+            get(&reader, &app.id, "logs/entries?sinceSeq=1&beforeSeq=3")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        h.finish().await;
     }
 
     #[tokio::test]

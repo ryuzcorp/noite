@@ -94,7 +94,7 @@ when the edge never counted a request).
 | `POST` | `/v2/projects/{id}/data/d1/{db}/snapshots/{snapshot_id}/restore` | `project:data:write` |
 | `GET` | `/v2/projects/{id}/data/do…`, `/v2/projects/{id}/data/r2…` (buckets, objects, download) | `project:data:read` |
 | `PUT` / `DELETE` / `POST` | `/v2/projects/{id}/data/r2/{bucket}/object`, `…/object/raw`, `…/delete` | `project:data:write` |
-| `GET` | `/v2/projects/{id}/logs`, `…/errors…`, `…/metrics…` and streams | `project:read` |
+| `GET` | `/v2/projects/{id}/logs`, `…/logs/entries`, `…/errors…`, `…/metrics…` (including `…/metrics/summary`) and streams | `project:read` |
 | `PATCH` | `/v2/projects/{id}/errors/{fingerprint}` (triage) | `project:deploy` |
 | `PATCH` | `/v2/projects/{id}/errors` (bulk triage) | `project:deploy` |
 | `GET` | `/v2/projects/{id}/events`, `/v2/events/stream` | `project:read` |

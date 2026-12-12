@@ -152,3 +152,97 @@ CREATE TABLE IF NOT EXISTS metrics.app_error_hour (
   PRIMARY KEY (app_id, environment_id, fingerprint, bucket_hour)
 );
 CREATE INDEX IF NOT EXISTS metrics.idx_app_error_hour_app_hour ON app_error_hour(app_id, environment_id, bucket_hour);
+
+-- Persistent fleet stdout/stderr journal (db/log_journal.rs): one row per
+-- captured fleet line, scoped by the ids the fleet spawned with ('' =
+-- production). seq is AUTOINCREMENT so cursors stay monotone and survive
+-- pruning; level is the level embedded in the line ('' when it has none).
+CREATE TABLE IF NOT EXISTS metrics.app_log_journal (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  ts_us INTEGER NOT NULL,
+  stream TEXT NOT NULL CHECK (stream IN ('stdout', 'stderr')),
+  level TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS metrics.idx_app_log_journal_scope_seq ON app_log_journal(app_id, environment_id, seq DESC);
+CREATE INDEX IF NOT EXISTS metrics.idx_app_log_journal_ts ON app_log_journal(ts_us);
+
+-- Per-project traffic summary (db/traffic.rs): the additive tables behind
+-- db::traffic::summary. Requests, 5xx and the latency histogram stay in
+-- app_hour/app_hour_lat; these carry only what those counters cannot
+-- answer. Written in the access-log line's own transaction:
+--   traffic_hour_status  the 4xx split, one row per (app, environment, hour)
+--   traffic_path_hour    top paths on normalized paths with per-path 5xx,
+--                        <= 200 distinct paths per hour else `(other)`
+--   traffic_pageview_hour  hourly pageview counts per dimension
+--                        (total/page/referrer/utm_source/country/device/
+--                        browser), <= 100 keys per (app, env, day, dim);
+--                        `day` is the UTC epoch day of `bucket_hour`, kept
+--                        so the daily cap and retention prune by day while
+--                        reads window by the hour like requests.
+--   traffic_visitor      distinct-visitor hashes: HMAC-SHA256 keyed by the
+--                        instance master key over (app, environment, day,
+--                        verified client_ip) — irreversible, unlinkable
+--                        across projects/days; raw IPs never stored.
+--                        scope 'request' (Summary.visitors) and 'pageview'
+--                        (per dim/key). day is the UTC epoch day;
+--                        last_seen_hour is the latest bucket_hour the hash
+--                        was served in that day (MAX on conflict), so a
+--                        window read clips the boundary day by
+--                        last_seen_hour instead of counting its whole day.
+--   traffic_visitor_counter  maintained distinct counts per visitor cell
+--                        plus scope '__total__' for the whole day, so cap
+--                        checks are PK probes, never COUNT(*) scans; the
+--                        day total bounds every cell combined. Whole days
+--                        inside a read window sum these counters; only the
+--                        boundary day is scanned by last_seen_hour.
+CREATE TABLE IF NOT EXISTS metrics.traffic_hour_status (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  bucket_hour TEXT NOT NULL,
+  s4xx INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, environment_id, bucket_hour)
+);
+CREATE TABLE IF NOT EXISTS metrics.traffic_path_hour (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  bucket_hour TEXT NOT NULL,
+  path TEXT NOT NULL DEFAULT '',
+  requests INTEGER NOT NULL DEFAULT 0,
+  s5xx INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, environment_id, bucket_hour, path)
+);
+CREATE TABLE IF NOT EXISTS metrics.traffic_pageview_hour (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  day INTEGER NOT NULL,
+  bucket_hour TEXT NOT NULL,
+  dim TEXT NOT NULL,
+  key TEXT NOT NULL DEFAULT '',
+  pageviews INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, environment_id, bucket_hour, dim, key)
+);
+CREATE INDEX IF NOT EXISTS metrics.idx_traffic_pageview_hour_day_dim ON traffic_pageview_hour(app_id, environment_id, day, dim, key);
+CREATE TABLE IF NOT EXISTS metrics.traffic_visitor (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  day INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  dim TEXT NOT NULL DEFAULT '',
+  key TEXT NOT NULL DEFAULT '',
+  visitor_hash TEXT NOT NULL,
+  last_seen_hour TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (app_id, environment_id, day, scope, dim, key, visitor_hash)
+);
+CREATE TABLE IF NOT EXISTS metrics.traffic_visitor_counter (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  day INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  dim TEXT NOT NULL DEFAULT '',
+  key TEXT NOT NULL DEFAULT '',
+  n INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, environment_id, day, scope, dim, key)
+);

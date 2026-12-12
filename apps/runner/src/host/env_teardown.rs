@@ -89,6 +89,7 @@ pub async fn teardown(
     // frees the ports. Event-driven on the claim completion, not a settle
     // sleep.
     supervisor::wait_for_inflight_spawns(&supervisor::env_fleet_key(env.app_slug, env.label)).await;
+    crate::host::logs::tombstone_scope(env.app_id, env.id).await;
     // Brief settle, same as purge: don't clear a dying node's prefix.
     tokio::time::sleep(Duration::from_millis(500)).await;
     crate::host::logs::clear(

@@ -72,10 +72,9 @@ async fn sweep_one(
     let cutoff_hour = (chrono::Utc::now() - chrono::Duration::days(days))
         .format("%Y-%m-%dT%H:00:00Z")
         .to_string();
-    // Literal statements only: the repo lints dynamic SQL, and these seven
-    // tables are the whole per-project surface.
-    macro_rules! prune_us {
-        ($table:literal, $column:literal) => {
+    // Keep table names literal; no SQL identifiers come from the request.
+    macro_rules! prune {
+        ($table:literal, $column:literal, $cutoff:expr) => {
             match sqlx::query(concat!(
                 "DELETE FROM ",
                 $table,
@@ -84,7 +83,7 @@ async fn sweep_one(
                 " < ?"
             ))
             .bind(app_id)
-            .bind(cutoff_us)
+            .bind($cutoff)
             .execute(pool)
             .await
             {
@@ -93,31 +92,21 @@ async fn sweep_one(
             }
         };
     }
-    macro_rules! prune_hour {
-        ($table:literal) => {
-            match sqlx::query(concat!(
-                "DELETE FROM ",
-                $table,
-                " WHERE app_id = ? AND bucket_hour < ?"
-            ))
-            .bind(app_id)
-            .bind(&cutoff_hour)
-            .execute(pool)
-            .await
-            {
-                Ok(done) => logs += done.rows_affected(),
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), app_id, table = $table, "retention sweep: prune failed"),
-            }
-        };
-    }
-    prune_us!("metrics.app_log", "ts_us");
-    prune_us!("metrics.app_5xx_minute", "minute_us");
-    prune_us!("metrics.app_error_event", "ts_us");
-    prune_us!("metrics.app_error_issue", "last_seen_us");
-    prune_hour!("metrics.app_hour");
-    prune_hour!("metrics.app_hour_lat");
-    prune_hour!("metrics.app_hour_dim");
-    prune_hour!("metrics.app_error_hour");
+    let cutoff_day = cutoff_us.div_euclid(86_400_000_000);
+    prune!("metrics.app_log", "ts_us", cutoff_us);
+    prune!("metrics.app_log_journal", "ts_us", cutoff_us);
+    prune!("metrics.app_5xx_minute", "minute_us", cutoff_us);
+    prune!("metrics.app_error_event", "ts_us", cutoff_us);
+    prune!("metrics.app_error_issue", "last_seen_us", cutoff_us);
+    prune!("metrics.app_hour", "bucket_hour", &cutoff_hour);
+    prune!("metrics.app_hour_lat", "bucket_hour", &cutoff_hour);
+    prune!("metrics.app_hour_dim", "bucket_hour", &cutoff_hour);
+    prune!("metrics.app_error_hour", "bucket_hour", &cutoff_hour);
+    prune!("metrics.traffic_hour_status", "bucket_hour", &cutoff_hour);
+    prune!("metrics.traffic_path_hour", "bucket_hour", &cutoff_hour);
+    prune!("metrics.traffic_pageview_hour", "bucket_hour", &cutoff_hour);
+    prune!("metrics.traffic_visitor", "day", cutoff_day);
+    prune!("metrics.traffic_visitor_counter", "day", cutoff_day);
     // Survivors' issue counts re-derive from the retained hour buckets, like
     // the global error prune: a pruned lifetime count never outlives the
     // series it was derived from.

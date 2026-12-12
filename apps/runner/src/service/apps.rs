@@ -1021,6 +1021,7 @@ async fn delete_inner(state: &AppState, id: &str) -> Result<(), ApiError> {
     // them). Keyed by the never-reused app id, so a re-created slug is
     // unaffected. Best-effort: the purge resume pass retries whatever a crash
     // leaves behind.
+    crate::host::logs::tombstone_app(&app.id).await;
     if let Err(e) = db::delete_app_telemetry(&state.pool, &app.id).await {
         tracing::warn!(app_id = %app.id, error = %e, "app deleted but its metrics rows remain; the purge resume pass retries");
     }
@@ -3605,7 +3606,7 @@ mod tests {
         );
         assert_eq!(
             crate::db::count_app_telemetry_rows(&state.pool, &keeper.id).await,
-            18,
+            20,
             "the surviving app keeps every seeded row"
         );
         assert_eq!(

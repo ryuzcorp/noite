@@ -542,6 +542,13 @@ async fn prune_step(pool: &SqlitePool, cfg: &Config, state: &mut MetricsState) {
         }
     }
     let cutoff_us = now_us() - cfg.telemetry_retention_days * 86_400_000_000;
+    if let Err(e) = sqlx::query("DELETE FROM metrics.app_log_journal WHERE ts_us < ?")
+        .bind(cutoff_us)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(error = %e, "fleet log journal retention failed");
+    }
     if let Ok(n) = db::prune_errors(pool, cutoff_us, &hour_cutoff).await {
         if n > 0 {
             tracing::info!(pruned = n, "pruned old errors");

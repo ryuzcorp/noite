@@ -466,6 +466,19 @@ pub async fn prune_app_hours(pool: &SqlitePool, older_than_hour: &str) -> sqlx::
         .execute(pool)
         .await?
         .rows_affected();
+    for statement in [
+        "DELETE FROM metrics.traffic_hour_status WHERE bucket_hour < ?",
+        "DELETE FROM metrics.traffic_path_hour WHERE bucket_hour < ?",
+        "DELETE FROM metrics.traffic_pageview_hour WHERE bucket_hour < ?",
+        "DELETE FROM metrics.traffic_visitor WHERE day < unixepoch(?) / 86400",
+        "DELETE FROM metrics.traffic_visitor_counter WHERE day < unixepoch(?) / 86400",
+    ] {
+        n += sqlx::query(statement)
+            .bind(older_than_hour)
+            .execute(pool)
+            .await?
+            .rows_affected();
+    }
     Ok(n)
 }
 
@@ -753,6 +766,12 @@ const APP_ID_TELEMETRY_TABLES: &[&str] = &[
     "metrics.app_hour_dim",
     "metrics.app_5xx_minute",
     "metrics.app_log",
+    "metrics.app_log_journal",
+    "metrics.traffic_hour_status",
+    "metrics.traffic_path_hour",
+    "metrics.traffic_pageview_hour",
+    "metrics.traffic_visitor",
+    "metrics.traffic_visitor_counter",
     "metrics.app_error_issue",
     "metrics.app_error_event",
     "metrics.app_error_hour",
@@ -878,6 +897,15 @@ pub(crate) async fn seed_app_telemetry_rows(
         .await
         .expect("seed app_log");
         sqlx::query(
+            "INSERT INTO metrics.app_log_journal (app_id, environment_id, ts_us, stream, body) \
+             VALUES (?, ?, 1, 'stderr', 'line')",
+        )
+        .bind(app_id)
+        .bind(env)
+        .execute(pool)
+        .await
+        .expect("seed log journal");
+        sqlx::query(
             "INSERT INTO metrics.app_error_issue \
              (app_id, environment_id, fingerprint, kind, message, first_seen_us, last_seen_us) \
              VALUES (?, ?, 'fp', 'TypeError', 'boom', 1, 2)",
@@ -975,7 +1003,7 @@ pub(crate) async fn count_slug_mark_rows(pool: &SqlitePool, slug: &str) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -1080,8 +1108,8 @@ mod tests {
     /// A file-backed database: the metrics tables live in the ATTACHed
     /// sibling file, which an in-memory pool would give a private copy of to
     /// each connection.
-    struct FileDb {
-        pool: SqlitePool,
+    pub(in crate::db) struct FileDb {
+        pub(in crate::db) pool: SqlitePool,
         dir: std::path::PathBuf,
     }
 
@@ -1092,7 +1120,7 @@ mod tests {
     }
 
     impl FileDb {
-        async fn new() -> Self {
+        pub(in crate::db) async fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("noite-dims-{}", crate::models::new_id()));
             std::fs::create_dir_all(&dir).expect("temp dir");
             let pool = crate::db::connect(&format!(

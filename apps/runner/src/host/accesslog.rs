@@ -18,13 +18,20 @@
 //!
 //! The same line carries the trace → request join the error ingest backfills
 //! with: a classified (browser, os) pair, the query-less path, method and
-//! status. Privacy: raw user-agents and client IPs never leave this module
-//! (neither is parsed), and the persisted breakdown keeps only classified
-//! values — a coarse browser/OS name (an empty OS reads as `Other`), the
-//! query-less path, and the referrer's bare host (named social/search
-//! sources by name, empty as `Direct`); referrer paths and queries are never
-//! stored, and each (app, environment, hour, kind) keeps at most 50 distinct
-//! values before overflow counts under `(other)`.
+//! status. Privacy: raw user-agents never leave this module (only the
+//! classified pair is parsed out), and the persisted breakdown keeps only
+//! classified values — a coarse browser/OS name (an empty OS reads as
+//! `Other`), the query-less path, and the referrer's bare host (named
+//! social/search sources by name, empty as `Direct`); referrer paths and
+//! queries are never stored, and each (app, environment, hour, kind) keeps
+//! at most 50 distinct values before overflow counts under `(other)`.
+//! The one raw identity read here is Caddy's `client_ip` (resolved against
+//! configured trusted proxies — never `remote_ip`, never a spoofable
+//! header): it is HMACed in `db::traffic::visitor_hash` inside the line's
+//! transaction and never persisted, logged or copied anywhere else.
+//! Traffic rows ride the same transaction (`db::traffic::record_served`,
+//! `db::traffic::record_pageview`), so the summary counts exactly the
+//! fleet-served population.
 //!
 //! Offset tracking survives restarts via a sidecar file next to the log
 //! (`access-log.offset`, holding `ino:off`). Caddy opens the log O_APPEND,
@@ -262,6 +269,17 @@ struct Line {
     duration_ms: Option<i64>,
     /// The edge's status class: 5xx is the error count the counters carry.
     error: bool,
+    /// Full upstream status, for the traffic tables' 4xx split, per-path
+    /// 5xx and the pageview 2xx gate.
+    status: i64,
+    /// Caddy's verified `client_ip` for this request, transient: hashed
+    /// by `db::traffic::visitor_hash` and discarded. `None` when the log
+    /// carries none — the visitor is then skipped, never approximated.
+    client_ip: Option<String>,
+    /// Script-free pageview dimensions when the request classifies as
+    /// one (`db::traffic::classify_pageview`); the 2xx gate is already
+    /// applied there.
+    pageview: Option<db::traffic::PageviewDims>,
     /// Whether the fleet's own `reverse_proxy` answered. Only these lines
     /// enter the hourly counters and the breakdown — see [`served_by_fleet`].
     served: bool,
@@ -347,18 +365,58 @@ fn parse_line(
         .map(|secs| (secs * 1_000.0).round().max(0.0) as i64);
     let (browser, os) = device_classify(ua);
     let served = served_by_fleet(&v, cfg);
+    // Traffic identity and pageview inputs, all transient: the verified
+    // `client_ip` only (Caddy resolves it against configured trusted
+    // proxies; `remote_ip` behind the local proxy hop and spoofable
+    // forwarding headers never count as identity), plus the navigation
+    // headers the classifier reads. Nothing raw is persisted — the
+    // classifier keeps only bounded, classified keys.
+    let method = v
+        .pointer("/request/method")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let client_ip = v
+        .pointer("/request/client_ip")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let header_opt = |name: &str| {
+        let value = first_header(&v, name);
+        if value.is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    };
+    // A public peer may send arbitrary CF-* headers. Only attribute the
+    // country on the loopback forwarding path or from a trusted CF proxy.
+    let country = v
+        .pointer("/request/remote_ip")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| raw.parse::<std::net::IpAddr>().ok())
+        .filter(|peer| {
+            ((cfg.tunnel_ingress || cfg.external_ingress) && peer.is_loopback())
+                || (cfg.edge.trusted_proxies.cloudflare && cfg.edge.trusted_proxies.trusts(*peer))
+        })
+        .and_then(|_| header_opt("Cf-Ipcountry"));
+    let pageview = db::traffic::classify_pageview(
+        method,
+        uri,
+        host,
+        status,
+        header_opt("Sec-Fetch-Dest"),
+        header_opt("Accept"),
+        header_opt("Referer"),
+        if ua.is_empty() { None } else { Some(ua) },
+        country,
+    );
     let trace = v
         .pointer("/traceID")
         .and_then(|x| x.as_str())
         .filter(|t| !t.is_empty())
         .map(|t| {
-            let method = v
-                .pointer("/request/method")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(16)
-                .collect();
+            let method: String = method.chars().take(16).collect();
             (
                 t.to_string(),
                 RequestCtx {
@@ -381,8 +439,11 @@ fn parse_line(
         ts_us,
         duration_ms,
         error: status >= 500,
-        served,
+        status,
+        client_ip,
+        pageview,
         trace,
+        served,
     })
 }
 
@@ -711,6 +772,42 @@ async fn apply_line(tail: &mut Tail<'_>, l: &Line) -> anyhow::Result<()> {
             ],
         )
         .await?;
+        // Traffic summary rows ride the same transaction: the 4xx split,
+        // the normalized top-path row, the all-request visitor hash and,
+        // for a classified pageview, its per-dimension counts. The raw
+        // client IP is hashed here and nowhere else; no verified
+        // identity (or loopback/malformed) simply records no visitor.
+        let day = db::traffic::day_of_us(l.ts_us);
+        let visitor = db::traffic::visitor_hash(
+            tail.cfg,
+            &l.app_id,
+            &l.environment_id,
+            day,
+            l.client_ip.as_deref(),
+        );
+        db::traffic::record_served(
+            &mut tx,
+            &l.app_id,
+            &l.environment_id,
+            &l.bucket,
+            day,
+            l.status,
+            &db::traffic::normalize_path(&l.path),
+            visitor.as_deref(),
+        )
+        .await?;
+        if let Some(dims) = &l.pageview {
+            db::traffic::record_pageview(
+                &mut tx,
+                &l.app_id,
+                &l.environment_id,
+                &l.bucket,
+                day,
+                dims,
+                visitor.as_deref(),
+            )
+            .await?;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -2088,6 +2185,96 @@ mod tests {
             super::ref_source("https://user:pass@internal.example.org:8443/a?b=c#d"),
             "internal.example.org"
         );
+    }
+
+    /// Traffic rows ride the served line's transaction: a verified
+    /// `client_ip` becomes exactly one visitor hash (never the raw IP),
+    /// a loopback `client_ip` records the pageview but no visitor, and
+    /// a rerun tick consumes nothing twice.
+    #[tokio::test]
+    async fn served_lines_record_traffic_visitors_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "noite-accesslog-traffic-{}",
+            crate::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (cfg, pool) = dim_test_pool(&dir).await;
+        let line = |client_ip: &str, uri: &str, ts: f64| {
+            let v = serde_json::json!({
+                "request": {
+                    "host": "blog.localhost",
+                    "uri": uri,
+                    "method": "GET",
+                    "client_ip": client_ip,
+                    "headers": {
+                        "User-Agent": ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"],
+                        "Referer": ["https://www.google.com/search?q=noite"],
+                        "Sec-Fetch-Dest": ["document"],
+                        "Cf-Ipcountry": ["DE"],
+                    },
+                },
+                "status": 200,
+                "ts": ts,
+                "duration": 0.012,
+                "noite_upstream": "127.0.0.1:9001",
+                "noite_edge_upstream": "127.0.0.1:9001",
+            });
+            format!("{v}\n")
+        };
+        std::fs::write(
+            dir.join("access.log"),
+            format!(
+                "{}{}",
+                line("203.0.113.9", "/pricing?utm_source=Spring", 1_767_225_600.0),
+                line("127.0.0.1", "/pricing", 1_767_225_605.0),
+            ),
+        )
+        .expect("write log");
+        tick_one(&pool, &cfg).await;
+        tick_one(&pool, &cfg).await;
+        let (pageviews,): (i64,) = sqlx::query_as(
+            "SELECT SUM(pageviews) FROM metrics.traffic_pageview_hour \
+             WHERE app_id = 'app-id' AND dim = 'total'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("traffic total");
+        assert_eq!(
+            pageviews, 2,
+            "both document GETs are pageviews, rerun adds none"
+        );
+        let visitors: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT scope, COUNT(DISTINCT visitor_hash) FROM metrics.traffic_visitor \
+             WHERE app_id = 'app-id' GROUP BY scope ORDER BY scope",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("visitors");
+        assert_eq!(
+            visitors,
+            vec![("pageview".to_string(), 1), ("request".to_string(), 1)],
+            "only the verified public client_ip becomes a visitor hash"
+        );
+        let (raw_ip_rows,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM metrics.traffic_visitor \
+             WHERE visitor_hash LIKE '%203.0.113.9%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("no raw ip");
+        assert_eq!(raw_ip_rows, 0, "the raw IP is never persisted");
+        let country: String = sqlx::query_scalar(
+            "SELECT key FROM metrics.traffic_pageview_hour WHERE app_id='app-id' AND dim='country' LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("country");
+        assert_eq!(
+            country,
+            crate::db::traffic::UNKNOWN_COUNTRY,
+            "an untrusted header cannot attest country"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

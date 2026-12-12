@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use futures::stream::StreamExt;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{watch, Mutex, RwLock};
 
@@ -2487,26 +2486,33 @@ async fn spawn_fleet_inner(
     }
 
     // Capture the fleet's stdout+stderr into the shared per-fleet log buffer
-    // (was Stdio::inherit, which lost it to the runner's console).
+    // (was Stdio::inherit, which lost it to the runner's console), and into
+    // the persistent journal scoped by this spec's owned ids — app_id plus
+    // env_id ('' for production), never a slug lookup, so a reused slug can
+    // never mix another project's lines in. Readers drain the pipes
+    // regardless of the database; see host::logs.
+    let journal = logs::spawn_journal(
+        pool.clone(),
+        spec.app_id.clone(),
+        spec.env_id.clone().unwrap_or_default(),
+    );
     if let Some(out) = child.stdout.take() {
-        let state = logs.clone();
-        let ring = key.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                logs::append(&state, &ring, line).await;
-            }
-        });
+        logs::spawn_reader(
+            out,
+            logs.clone(),
+            key.clone(),
+            journal.clone(),
+            crate::db::log_journal::LogStream::Stdout,
+        );
     }
     if let Some(err) = child.stderr.take() {
-        let state = logs.clone();
-        let ring = key.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                logs::append(&state, &ring, line).await;
-            }
-        });
+        logs::spawn_reader(
+            err,
+            logs.clone(),
+            key.clone(),
+            journal,
+            crate::db::log_journal::LogStream::Stderr,
+        );
     }
 
     // Adopt the child only if the fleet is still wanted. A stop or a park that

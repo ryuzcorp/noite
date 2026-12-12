@@ -142,6 +142,35 @@ pub async fn breakdown(
     }
 }
 
+pub async fn metrics_summary(
+    state: &AppState,
+    project: &str,
+    hours: i64,
+    environment: Option<&str>,
+) -> Result<db::traffic::Summary, ApiError> {
+    if !matches!(hours, 24 | 168 | 720) {
+        return Err(ApiError::bad("hours must be 24, 168 or 720"));
+    }
+    let scope = telemetry_scope(&state.pool, project, environment).await?;
+    db::traffic::summary(&state.pool, &scope.app_id, &scope.environment_id, hours)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Read a stable cursor page from a fleet's process streams. The OTel
+/// replay ring has no stream identity and must not be spliced in here.
+pub async fn log_entries(
+    state: &AppState,
+    project: &str,
+    query: &db::log_journal::LogQuery,
+) -> Result<Vec<db::log_journal::LogEntry>, ApiError> {
+    query.validate().map_err(|e| ApiError::bad(e.to_string()))?;
+    let scope = telemetry_scope(&state.pool, project, query.environment_id.as_deref()).await?;
+    db::log_journal::page(&state.pool, &scope.app_id, &scope.environment_id, query)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
 /// Per-app-and-environment metrics version (spec T3.6): dashboard polls fetch
 /// this first and skip their window queries when it hasn't moved. Each tab
 /// (production, each environment) has its own version.

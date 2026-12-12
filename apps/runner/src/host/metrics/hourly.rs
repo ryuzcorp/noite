@@ -44,7 +44,7 @@ fn lat_ceiling(bucket: usize) -> i64 {
 
 /// The `p` quantile of a histogram, as the ceiling of the bucket its rank lands
 /// in. An empty histogram is 0.
-fn percentile(hist: &[i64; LAT_BUCKETS], p: f64) -> i64 {
+pub(crate) fn percentile(hist: &[i64; LAT_BUCKETS], p: f64) -> i64 {
     let total: i64 = hist.iter().sum();
     if total <= 0 {
         return 0;

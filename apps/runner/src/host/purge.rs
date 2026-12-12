@@ -338,6 +338,7 @@ pub(crate) async fn delete_tombstoned_telemetry(
         .await
         .with_context(|| format!("list the tombstoned app ids of {slug}"))?
     {
+        crate::host::logs::tombstone_app(&app_id).await;
         crate::db::delete_app_telemetry(pool, &app_id)
             .await
             .with_context(|| format!("drop the telemetry rows of deleted app {app_id}"))?;

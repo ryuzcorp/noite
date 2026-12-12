@@ -29,7 +29,9 @@ mod ingest_keys;
 mod instance_setting;
 pub mod intent;
 pub mod labels;
+pub mod log_journal;
 mod metrics;
+pub mod traffic;
 mod void_cohost;
 
 #[cfg(test)]
