@@ -23,9 +23,11 @@
 //!   may read/manage its own preview's overrides with the same scopes; a
 //!   preview grant without read scope still sees nothing.
 //! - settings (safe project fields + domains + limits) read/update, plus
-//!   granular domain and limit routes: reads `project:read`. Quotas and
-//!   ingress are narrow instance scopes per §4.2 (limit writes need
-//!   `instance:limits`, domain add/verify/remove need `instance:domains`);
+//!   granular domain and limit routes: settings reads `project:read`;
+//!   the domain list reads `project:read` or `instance:domains` (tokens
+//!   only ever ride to domain managers). Quotas and ingress are narrow
+//!   instance scopes per §4.2 (limit writes need `instance:limits`,
+//!   domain add/verify/remove need `instance:domains`);
 //!   `project:deploy`. Instance-only surfaces (telemetry toggles, update
 //!   status, ingest keys, backups) stay out.
 //!
@@ -159,10 +161,15 @@ pub struct SetEnvBody {
     pub secret: bool,
 }
 
-/// One custom domain as settings serve it: the claim state, plus the
-/// verification token on `pending` claims for grants that can manage
-/// domains (the token proves this app's own claim; rival claims get a
-/// different one). Verified rows and readers never carry it.
+/// One custom domain as settings serve it: the claim state, the DNS
+/// targets the operator must publish, plus the verification token on
+/// `pending` claims for grants that can manage domains (the token proves
+/// this app's own claim; rival claims get a different one). Verified rows
+/// and readers never carry the token. `challengeName` is the exact TXT
+/// name `verify` looks up (`dns::challenge_name`); it is not secret, so
+/// every reader who can list the claim sees it. `cnameTarget` is the
+/// configured `NOITE_CF_FALLBACK_HOST` and is absent when unset — never
+/// derived from another setting.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDomain {
@@ -172,6 +179,9 @@ pub struct SettingsDomain {
     pub verified_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_token: Option<String>,
+    pub challenge_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cname_target: Option<String>,
 }
 
 /// The app's own limit overrides (`None` = platform default).
@@ -1410,8 +1420,14 @@ pub async fn delete_env_var(
 }
 
 /// Project one domain row, revealing the verification token only on
-/// `pending` claims to callers that can manage domains.
-fn settings_domain(row: &crate::models::AppDomain, can_manage: bool) -> SettingsDomain {
+/// `pending` claims to callers that can manage domains. The challenge
+/// name is the exact name `verify` looks up; the CNAME target rides only
+/// when the instance configured `NOITE_CF_FALLBACK_HOST`.
+fn settings_domain(
+    row: &crate::models::AppDomain,
+    can_manage: bool,
+    cname_target: Option<&str>,
+) -> SettingsDomain {
     SettingsDomain {
         hostname: row.hostname.clone(),
         status: if row.is_verified() {
@@ -1425,6 +1441,8 @@ fn settings_domain(row: &crate::models::AppDomain, can_manage: bool) -> Settings
         } else {
             None
         },
+        challenge_name: crate::dns::challenge_name(&row.hostname),
+        cname_target: cname_target.map(str::to_string),
     }
 }
 
@@ -1624,28 +1642,36 @@ async fn get_settings_inner(
         },
         domains: domains
             .iter()
-            .map(|row| settings_domain(row, can_manage))
+            .map(|row| settings_domain(row, can_manage, state.config.cf_fallback_host.as_deref()))
             .collect(),
         limits: settings_limits(&limits),
         browser_telemetry,
     })
 }
 
-/// MCP/HTTP shared read: the project's domain claims (pending-claim
-/// tokens only reach grants that can manage domains).
+/// MCP/HTTP shared read: the project's domain claims. Either
+/// `project:read` or `instance:domains` may list — the service plane
+/// reads its claims back with the same scope it manages them under —
+/// but pending-claim tokens only reach grants that can manage domains.
+/// The gate runs before any lookup, so a caller with neither scope gets
+/// 403 whether or not the project exists.
 pub async fn list_domains_v2(
     state: &AppState,
     access: &Access,
     project: &str,
 ) -> Result<Vec<SettingsDomain>, ApiError> {
-    require_project_read(access, project)?;
     let project = project.trim();
+    if !access.allows(Scope::ProjectRead, Some(project), None)
+        && !access.allows(Scope::InstanceDomains, Some(project), None)
+    {
+        return Err(ApiError::forbidden("grant does not allow this operation"));
+    }
     let can_manage = can_manage_domains(access, project);
     Ok(service::domains::list(state, project, Some("view"))
         .await
         .map_err(scrub)?
         .iter()
-        .map(|row| settings_domain(row, can_manage))
+        .map(|row| settings_domain(row, can_manage, state.config.cf_fallback_host.as_deref()))
         .collect())
 }
 
@@ -1672,7 +1698,7 @@ pub async fn add_domain_v2(
         .map(|domains| {
             domains
                 .iter()
-                .map(|row| settings_domain(row, true))
+                .map(|row| settings_domain(row, true, state.config.cf_fallback_host.as_deref()))
                 .collect()
         })
 }
@@ -1701,7 +1727,7 @@ pub async fn verify_domain_v2(
         .map(|domains| {
             domains
                 .iter()
-                .map(|row| settings_domain(row, true))
+                .map(|row| settings_domain(row, true, state.config.cf_fallback_host.as_deref()))
                 .collect()
         })
 }
@@ -1728,7 +1754,7 @@ pub async fn remove_domain_v2(
         .map(|domains| {
             domains
                 .iter()
-                .map(|row| settings_domain(row, true))
+                .map(|row| settings_domain(row, true, state.config.cf_fallback_host.as_deref()))
                 .collect()
         })
 }
@@ -2155,7 +2181,7 @@ async fn patch_settings_handler(
     get,
     path = "/v2/projects/{project_id}/domains",
     params(("project_id" = String, Path, description = "Project id")),
-    responses((status = 200, description = "Domain claims (pending tokens only for domain managers)", body = Vec<SettingsDomain>)),
+    responses((status = 200, description = "Domain claims with DNS targets (pending tokens only for domain managers; reads need project:read or instance:domains)", body = Vec<SettingsDomain>)),
     security(("grant" = []))
 )]
 async fn list_domains_handler(
@@ -4195,6 +4221,83 @@ mod tests {
             .find(|domain| domain.hostname == "pending.example.com")
             .expect("pending claim");
         assert_eq!(row.verification_token.as_deref(), Some("tok-pending-1"));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn instance_domains_scope_lists_claims_and_sees_tokens() {
+        use crate::authority::Resource;
+        let mut harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("domainread").await;
+        seed_pending_claim(pool, &app.id, "read.example.com", "tok-read-1").await;
+        let domains = grant_access(pool, &[Scope::InstanceDomains], Resource::Instance).await;
+        let limits = grant_access(pool, &[Scope::InstanceLimits], Resource::Instance).await;
+        let reader = grant_access(
+            pool,
+            &[Scope::ProjectRead],
+            Resource::Project {
+                project_id: app.id.clone(),
+            },
+        )
+        .await;
+        // The domains manager lists with its own scope (no project:read)
+        // and sees the token plus the exact TXT name verify looks up. No
+        // fallback host is configured, so no CNAME target is invented.
+        let listed = list_domains_v2(&harness.state, &domains, &app.id)
+            .await
+            .expect("instance:domains lists claims");
+        let row = listed
+            .iter()
+            .find(|domain| domain.hostname == "read.example.com")
+            .expect("pending claim");
+        assert_eq!(row.verification_token.as_deref(), Some("tok-read-1"));
+        assert_eq!(row.challenge_name, "_noite-challenge.read.example.com");
+        assert_eq!(row.cname_target, None);
+        // A project reader still lists, sees the challenge name, never
+        // the token.
+        let listed = list_domains_v2(&harness.state, &reader, &app.id)
+            .await
+            .expect("project:read lists claims");
+        let row = listed
+            .iter()
+            .find(|domain| domain.hostname == "read.example.com")
+            .expect("pending claim");
+        assert_eq!(row.verification_token, None);
+        assert_eq!(row.challenge_name, "_noite-challenge.read.example.com");
+        // Neither scope: 403.
+        assert!(matches!(
+            list_domains_v2(&harness.state, &limits, &app.id).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // A project grant smuggling `instance:domains` (unmintable hand-built
+        // Access) still lists nothing.
+        let smuggled = Access {
+            grant_id: "smuggled".to_string(),
+            principal_id: "smuggled".to_string(),
+            scopes: vec![Scope::InstanceDomains],
+            resource: Resource::Project {
+                project_id: app.id.clone(),
+            },
+            expires_at: None,
+        };
+        assert!(matches!(
+            list_domains_v2(&harness.state, &smuggled, &app.id).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        // With a fallback host configured, every row carries it as the
+        // CNAME target.
+        let mut cfg = crate::config::config_for_tests();
+        cfg.cf_fallback_host = Some("fallback.example.com".to_string());
+        harness.state.config = std::sync::Arc::new(cfg);
+        let listed = list_domains_v2(&harness.state, &domains, &app.id)
+            .await
+            .expect("instance:domains lists claims");
+        let row = listed
+            .iter()
+            .find(|domain| domain.hostname == "read.example.com")
+            .expect("pending claim");
+        assert_eq!(row.cname_target.as_deref(), Some("fallback.example.com"));
         harness.finish().await;
     }
 

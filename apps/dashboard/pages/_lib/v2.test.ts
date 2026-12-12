@@ -265,7 +265,14 @@ describe("schemas the dashboard reads", () => {
     expectFields("EnvVarView", ["name", "value", "secret", "updatedAt"]);
     expectFields("SetEnvBody", ["name", "value"]);
     expectFields("ProjectSettings", ["project", "domains", "limits"]);
-    expectFields("SettingsDomain", ["hostname", "status", "verificationToken", "verifiedAt"]);
+    expectFields("SettingsDomain", [
+      "hostname",
+      "status",
+      "verificationToken",
+      "verifiedAt",
+      "challengeName",
+      "cnameTarget",
+    ]);
     expectFields("SettingsLimits", [
       "clientRpm",
       "appRpm",

@@ -55,6 +55,26 @@ fn bare_host_ok(host: &str) -> bool {
     })
 }
 
+/// `NOITE_CF_FALLBACK_HOST`: the configured fallback-origin hostname custom
+/// hostnames CNAME to. Normalizes like every configured host; a settled
+/// value that is not a DNS hostname is a boot problem, never a guess the
+/// domain rows could serve as a target.
+fn parse_cf_fallback_host(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let host = normalize_host(raw);
+    if host.is_empty() {
+        return Ok(None);
+    }
+    if !crate::lifecycle::hostname_ok(&host) {
+        return Err(format!(
+            "NOITE_CF_FALLBACK_HOST={raw:?} must be a DNS hostname (e.g. fallback.example.com)"
+        ));
+    }
+    Ok(Some(host))
+}
+
 fn parse_auto_https(raw: Option<&str>, base_domain: &str) -> bool {
     // An empty value means "not configured" (compose renders
     // `CADDY_AUTO_HTTPS: ""` when the operator leaves it unset), so trim and
@@ -2464,6 +2484,11 @@ pub struct Config {
     /// Cloudflare API base (`NOITE_CF_API_BASE`, default
     /// `https://api.cloudflare.com`): a test seam, never operator config.
     pub cf_api_base: String,
+    /// Cloudflare for SaaS fallback origin hostname
+    /// (`NOITE_CF_FALLBACK_HOST`, absent = unset): the DNS name custom
+    /// hostnames CNAME to. Served on domain rows as `cnameTarget` only
+    /// when configured — never fabricated from another setting.
+    pub cf_fallback_host: Option<String>,
     /// Instance accepted wrangler config keys (stack spec §4.6,
     /// `NOITE_ACCEPTED_CONFIG_KEYS`, comma-separated): a deploy whose
     /// wrangler config uses a key outside this list fails before staging.
@@ -2754,6 +2779,14 @@ impl Config {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "https://api.cloudflare.com".into());
+        let cf_fallback_host =
+            match parse_cf_fallback_host(env::var("NOITE_CF_FALLBACK_HOST").ok().as_deref()) {
+                Ok(host) => host,
+                Err(problem) => {
+                    env_problems.push(problem);
+                    None
+                }
+            };
         let accepted_config_keys: Vec<String> = match env::var("NOITE_ACCEPTED_CONFIG_KEYS") {
             Ok(raw) if !raw.trim().is_empty() => raw
                 .split(',')
@@ -3104,6 +3137,7 @@ impl Config {
             cf_api_token,
             cf_zone_id,
             cf_api_base,
+            cf_fallback_host,
             accepted_config_keys,
             publish_gate_url,
             publish_gate_secret,
@@ -3919,6 +3953,7 @@ pub(crate) fn config_for_tests() -> Config {
         cf_api_token: None,
         cf_zone_id: None,
         cf_api_base: "https://api.cloudflare.com".into(),
+        cf_fallback_host: None,
         accepted_config_keys: DEFAULT_ACCEPTED_CONFIG_KEYS
             .iter()
             .map(|k| k.to_string())
@@ -4081,6 +4116,30 @@ mod tests {
                         "{name}: {problems:?}"
                     );
                 },
+            );
+        }
+    }
+
+    #[test]
+    fn cf_fallback_host_parses_as_a_dns_hostname() {
+        assert_eq!(parse_cf_fallback_host(None).unwrap(), None);
+        assert_eq!(parse_cf_fallback_host(Some("")).unwrap(), None);
+        assert_eq!(parse_cf_fallback_host(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_cf_fallback_host(Some(" Fallback.Example.COM. ")).unwrap(),
+            Some("fallback.example.com".to_string())
+        );
+        for bad in [
+            "not a host",
+            "https://fallback.example.com",
+            "fallback.example.com:443",
+            "-bad.example.com",
+            "192.0.2.1",
+            "localhost",
+        ] {
+            assert!(
+                parse_cf_fallback_host(Some(bad)).is_err(),
+                "{bad:?} must refuse"
             );
         }
     }

@@ -445,6 +445,10 @@ export interface SettingsDomain {
   verifiedAt?: string | null;
   /** Present only on `pending` claims for domain managers: the TXT value. */
   verificationToken?: string | null;
+  /** The exact TXT name verification looks up (`_noite-challenge.<hostname>`). */
+  challengeName: string;
+  /** Configured `NOITE_CF_FALLBACK_HOST`; absent when unset. */
+  cnameTarget?: string | null;
 }
 
 // --- Farol data (D1 / Durable Objects / R2) ---------------------------------
