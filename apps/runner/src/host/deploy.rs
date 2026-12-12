@@ -2818,10 +2818,17 @@ async fn deploy_inner_stages(
     // moderation/quota) is consulted synchronously after the build and
     // before anything stages. A refusal fails the deploy here — like the
     // required-checks gate above, the live version is untouched. Unset
-    // means no hook: the consultation is a no-op.
+    // means no hook: the consultation is a no-op. Hosted tenancy sends
+    // the complete manifest and fails closed over its caps (the error
+    // below propagates before staging); other tenancies keep the
+    // sampled manifest.
     if super::publish_gate::is_configured(cfg) {
-        let manifest = super::publish_gate::build_text_manifest(&deploy_root)
-            .map_err(|e| anyhow::anyhow!("publish-gate manifest failed: {e:#}"))?;
+        let manifest = if super::publish_gate::uses_complete_manifest(cfg) {
+            super::publish_gate::build_complete_text_manifest(&deploy_root)
+        } else {
+            super::publish_gate::build_text_manifest(&deploy_root)
+        }
+        .map_err(|e| anyhow::anyhow!("publish-gate manifest failed: {e:#}"))?;
         let target_label = match target.environment() {
             Some(env) => env.id.clone(),
             None => "production".to_string(),

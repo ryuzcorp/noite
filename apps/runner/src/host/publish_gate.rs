@@ -4,9 +4,12 @@
 //! The service (Outer moderation/quota) runs the hook on loopback; Noite
 //! owns the call and the fail-closed policy. The request carries the deploy
 //! coordinates plus an extracted text manifest of the built tree — paths,
-//! sizes, content hashes and bounded excerpts, never live secrets (sealed
-//! env values are injected after activation, so they cannot appear here).
-//! The hook answers `allow | deny | hold` with an optional human reason.
+//! sizes and content hashes for every file, plus content for reviewable
+//! files, never live secrets (sealed env values are injected after
+//! activation, so they cannot appear here). Hosted tenancy sends the
+//! complete manifest ([`build_complete_text_manifest`]); other tenancies
+//! keep the sampled excerpts. The hook answers `allow | deny | hold`
+//! with an optional human reason.
 //!
 //! - Signed: HMAC-SHA256 over `<timestamp>.<body>` with
 //!   `NOITE_PUBLISH_GATE_SECRET`, sent as
@@ -22,7 +25,7 @@
 //! `hold` parks like `deny`: the pipeline has no resume lane, so a held
 //! deploy fails with its reason and the operator retriggers after approval.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -145,6 +148,282 @@ pub fn build_text_manifest(root: &Path) -> anyhow::Result<TextManifest> {
     Ok(manifest)
 }
 
+/// Hosted-profile manifest caps: the complete-manifest sibling of the
+/// sampled builder above. The hosted receiver reviews only what it is
+/// sent, so completeness is a sender obligation: every reviewable file
+/// travels in full, and anything the caps cannot carry fails the deploy
+/// here instead of travelling truncated or unnamed.
+const MAX_COMPLETE_FILES: usize = 3000;
+/// Per-file cap for reviewable content (the receiver's bound).
+const MAX_REVIEWABLE_FILE_BYTES: u64 = 256 * 1024;
+/// Total cap across all reviewable text in one manifest.
+const MAX_REVIEWABLE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+/// Longest accepted manifest path, in bytes (the receiver's bound).
+const MAX_COMPLETE_PATH_BYTES: usize = 1024;
+/// Largest serialized hosted gate request: the receiver's body bound.
+/// Escaping can expand in-caps text past it, so the serialized length is
+/// checked before sending (see `consult_inner`).
+const MAX_HOSTED_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Script extensions that can carry visitor-visible copy (mirrors the
+/// receiver's hosted classification exactly).
+const SCRIPT_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
+
+/// Whether the complete (hosted-profile) manifest applies: the gate is
+/// configured and the instance runs hosted tenancy. Every other tenancy
+/// keeps the sampled builder above, and an unconfigured gate builds no
+/// manifest at all — disclosure never widens outside the hosted profile.
+pub fn uses_complete_manifest(cfg: &Config) -> bool {
+    is_configured(cfg) && cfg.tenancy.is_hosted()
+}
+
+/// Credential-shaped paths whose content never travels, whatever the
+/// extension would otherwise classify as: environment files, private
+/// keys and credential stores are not reviewable copy. Their
+/// coordinates still travel like every other file; only the content is
+/// withheld.
+fn is_credential_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    for segment in lower.split('/') {
+        if matches!(
+            segment,
+            ".env"
+                | ".envrc"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | "credentials"
+                | "credentials.json"
+        ) || segment.starts_with(".env.")
+            || segment.ends_with(".env")
+            || segment.starts_with("id_rsa")
+            || segment.starts_with("id_ed25519")
+            || segment.starts_with("id_dsa")
+            || segment.starts_with("id_ecdsa")
+        {
+            return true;
+        }
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
+        .iter()
+        .any(|ext| base.ends_with(ext))
+}
+
+/// Test files never carry reviewable copy (mirrors the receiver).
+fn is_test_file(lower: &str) -> bool {
+    lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.split('/').any(|c| {
+            matches!(c, "test" | "tests" | "__tests__" | "__test__") || c.starts_with("test_")
+        })
+        || file_stem(lower).ends_with("_test")
+}
+
+fn file_stem(lower: &str) -> &str {
+    lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(lower)
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(lower)
+}
+
+/// Whether `rel` carries reviewable copy in a built tree. This mirrors
+/// the receiver's hosted classification verbatim — dot-segments and
+/// `node_modules` segments are unreviewable, an exact
+/// `manifest.webmanifest` basename is JSON, `.svg`/`.sql`/`.html`/
+/// `.md`/`.txt`/`.json` anywhere in the built tree (any `dist/` prefix
+/// included, built JSON anywhere) are reviewable, as are script
+/// extensions outside test files — preceded by the credential exclusion
+/// above, which the receiver applies identically. Any delta between
+/// the two sides rejects the whole manifest, so the rules are kept in
+/// lockstep, not approximated.
+fn is_reviewable_path(rel: &str) -> bool {
+    if is_credential_path(rel) {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    if lower
+        .split('/')
+        .any(|segment| segment.starts_with('.') || segment == "node_modules")
+    {
+        return false;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == "manifest.webmanifest" {
+        return true;
+    }
+    if lower.ends_with(".svg")
+        || lower.ends_with(".sql")
+        || lower.ends_with(".html")
+        || lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".json")
+    {
+        return true;
+    }
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    SCRIPT_EXTS.contains(&ext) && !is_test_file(&lower)
+}
+
+/// Whether reviewable bytes are binary (mirrors the receiver): any C0
+/// control other than tab/newline/carriage-return, or DEL.
+fn is_binary_text(content: &[u8]) -> bool {
+    content
+        .iter()
+        .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
+}
+
+/// Repo-relative, `/`-separated, no traversal and no absolute form (the
+/// receiver's path rules, enforced sender-side before anything is read).
+fn is_valid_manifest_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel.len() <= MAX_COMPLETE_PATH_BYTES
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && rel
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Walk `root` into a complete [`TextManifest`] for the hosted profile.
+/// Deterministic: files sort by relative path. Fail-closed throughout —
+/// over the file cap, a reviewable file over its cap or the total text
+/// cap, binary or non-UTF-8 reviewable content, a symlink or unsupported
+/// entry, and duplicate or invalid paths all error instead of travelling
+/// partial. Non-reviewable files are hashed by streaming, so memory
+/// stays bounded whatever their size; reviewable files are read through
+/// a `take(cap + 1)` bound. Vendored directories ([`SKIPPED_DIRS`]) at
+/// any depth travel neither as coordinates nor as text, matching the
+/// receiver's exclusion. Errors name the kind (and the app's own path),
+/// never content.
+pub fn build_complete_text_manifest(root: &Path) -> anyhow::Result<TextManifest> {
+    use sha2::Digest;
+    use std::io::Read as _;
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| anyhow::anyhow!("gate manifest cannot read a directory: {e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| anyhow::anyhow!("gate manifest entry failed: {e}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| anyhow::anyhow!("gate manifest stat failed: {e}"))?;
+            let skipped_name = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| SKIPPED_DIRS.contains(&name));
+            if file_type.is_symlink() {
+                if skipped_name {
+                    continue;
+                }
+                anyhow::bail!("gate manifest contains a symlink; refusing to guess its target");
+            }
+            if file_type.is_dir() {
+                if skipped_name {
+                    continue;
+                }
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                paths.push(entry.path());
+                if paths.len() > MAX_COMPLETE_FILES {
+                    anyhow::bail!(
+                        "gate manifest over the {MAX_COMPLETE_FILES}-file cap; refusing to truncate the file list"
+                    );
+                }
+            } else {
+                anyhow::bail!("gate manifest contains an unsupported entry; refusing to skip it");
+            }
+        }
+    }
+    paths.sort();
+    let mut manifest = TextManifest::default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut total_text: u64 = 0;
+    for path in paths {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| anyhow::anyhow!("gate manifest escaped its root"))?;
+        let mut rel_parts = Vec::new();
+        for component in rel.components() {
+            rel_parts.push(
+                component
+                    .as_os_str()
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("gate manifest path is not valid UTF-8"))?,
+            );
+        }
+        let rel = rel_parts.join("/");
+        if !is_valid_manifest_path(&rel) {
+            anyhow::bail!("gate manifest path is invalid; refusing to send it");
+        }
+        if !seen.insert(rel.clone()) {
+            anyhow::bail!("gate manifest path is duplicated; refusing to send it");
+        }
+        let (bytes, sha256) = if is_reviewable_path(&rel) {
+            let mut file = std::fs::File::open(&path)
+                .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+            let mut content = Vec::new();
+            file.by_ref()
+                .take(MAX_REVIEWABLE_FILE_BYTES + 1)
+                .read_to_end(&mut content)
+                .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+            if content.len() as u64 > MAX_REVIEWABLE_FILE_BYTES {
+                anyhow::bail!(
+                    "gate manifest reviewable file {rel} over the {} KiB per-file cap",
+                    MAX_REVIEWABLE_FILE_BYTES / 1024
+                );
+            }
+            if is_binary_text(&content) {
+                anyhow::bail!("gate manifest reviewable file {rel} is binary; refusing to send it");
+            }
+            let text = std::str::from_utf8(&content).map_err(|_| {
+                anyhow::anyhow!("gate manifest reviewable file {rel} is not valid UTF-8")
+            })?;
+            total_text = total_text.saturating_add(content.len() as u64);
+            if total_text > MAX_REVIEWABLE_TEXT_BYTES {
+                anyhow::bail!(
+                    "gate manifest reviewable text over the {} MiB total cap",
+                    MAX_REVIEWABLE_TEXT_BYTES / (1024 * 1024)
+                );
+            }
+            let sha256 = hex_bytes(&Sha256::digest(&content));
+            manifest.text.insert(rel.clone(), text.to_string());
+            (content.len() as u64, sha256)
+        } else {
+            let mut file = std::fs::File::open(&path)
+                .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 8192];
+            let mut bytes: u64 = 0;
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| anyhow::anyhow!("gate manifest cannot read {rel}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                bytes = bytes.saturating_add(n as u64);
+            }
+            (bytes, hex_bytes(&hasher.finalize()))
+        };
+        manifest.files.push(GateFile {
+            path: rel,
+            bytes,
+            sha256,
+        });
+    }
+    Ok(manifest)
+}
+
 /// Lowercase hex of raw bytes (no extra dep for one encoding).
 fn hex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -241,6 +520,7 @@ pub async fn consult(cfg: &Config, request: &GateRequest) -> GateVerdict {
         cfg.publish_gate_timeout_secs,
         cfg.publish_gate_on_error,
         request,
+        uses_complete_manifest(cfg),
     )
     .await;
     let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -262,6 +542,7 @@ async fn consult_inner(
     timeout_secs: u64,
     on_error: PublishGateOnError,
     request: &GateRequest,
+    fail_closed_on_oversize: bool,
 ) -> GateVerdict {
     let body = match serde_json::to_vec(request) {
         Ok(body) => body,
@@ -269,6 +550,22 @@ async fn consult_inner(
             return error_verdict(on_error, format!("gate request does not serialize: {e}"));
         }
     };
+    // Hosted profile: the serialized request must fit the receiver's
+    // body cap before anything is sent. This refuses regardless of the
+    // on_error policy — escaping can push an in-caps manifest past the
+    // receiver bound, and an allow-on-error must never wave content
+    // through unreviewed.
+    if fail_closed_on_oversize && body.len() as u64 > MAX_HOSTED_REQUEST_BYTES {
+        return GateVerdict {
+            proceed: false,
+            decision: "error-deny".to_string(),
+            log_line: format!(
+                "publish gate: gate request over the {} MiB cap (failing closed)",
+                MAX_HOSTED_REQUEST_BYTES / (1024 * 1024)
+            ),
+            latency_ms: 0,
+        };
+    }
     let timestamp = crate::models::now_iso();
     let sig = signature(secret, &timestamp, &body);
     // The client never follows redirects: the signed manifest is POSTed to
@@ -783,6 +1080,313 @@ mod tests {
         assert_eq!(
             manifest.text.get("index.html").map(String::as_str),
             Some("<h1>hi</h1>")
+        );
+    }
+
+    fn write_under(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, content).unwrap();
+    }
+
+    #[test]
+    fn complete_manifest_is_hosted_only() {
+        let mut cfg = crate::config::config_for_tests();
+        assert!(
+            !uses_complete_manifest(&cfg),
+            "an unconfigured gate builds no manifest in any tenancy"
+        );
+        cfg.publish_gate_url = Some("http://127.0.0.1:9/gate".into());
+        cfg.publish_gate_secret = Some("test-secret".into());
+        assert!(
+            !uses_complete_manifest(&cfg),
+            "single tenancy keeps the sampled manifest"
+        );
+        cfg.tenancy = crate::config::Tenancy::Hosted;
+        assert!(
+            uses_complete_manifest(&cfg),
+            "hosted tenancy with a configured gate sends the complete manifest"
+        );
+    }
+
+    #[test]
+    fn sampled_manifest_behavior_is_unchanged() {
+        let dir = crate::testutil::TempDir::new("noite-gate-sampled-stays");
+        let root = dir.path();
+        write_under(root, "a.html", "a".repeat(10_000));
+        for i in 0..2005 {
+            write_under(root, &format!("f{i:04}.bin"), b"");
+        }
+        let manifest = build_text_manifest(root).expect("sampled manifest builds");
+        assert_eq!(
+            manifest.files.len(),
+            MAX_MANIFEST_FILES,
+            "sampled builder still truncates its file list"
+        );
+        assert_eq!(
+            manifest.text.get("a.html").map(String::len),
+            Some(EXCERPT_CAP),
+            "sampled builder still excerpts instead of sending full text"
+        );
+    }
+
+    #[test]
+    fn complete_manifest_sends_full_reviewable_text() {
+        use sha2::Digest;
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-full");
+        let root = dir.path();
+        let html = "a".repeat(10_000);
+        let js = "b".repeat(100_000);
+        write_under(root, "index.html", &html);
+        write_under(root, "assets/app.js", &js);
+        write_under(root, "empty.txt", b"");
+        let bin = [0u8, 1, 255, 7];
+        write_under(root, "data.bin", bin);
+        let manifest = build_complete_text_manifest(root).expect("complete manifest builds");
+        assert_eq!(
+            manifest.text.get("index.html").map(String::as_str),
+            Some(html.as_str()),
+            "reviewable HTML travels in full, not excerpted"
+        );
+        assert_eq!(
+            manifest.text.get("assets/app.js").map(String::as_str),
+            Some(js.as_str()),
+            "built JS travels in full"
+        );
+        assert_eq!(
+            manifest.text.get("empty.txt").map(String::as_str),
+            Some(""),
+            "an empty reviewable file still carries an entry"
+        );
+        assert!(
+            !manifest.text.contains_key("data.bin"),
+            "non-reviewable content never travels as text"
+        );
+        let bin_file = manifest
+            .files
+            .iter()
+            .find(|f| f.path == "data.bin")
+            .expect("binary coordinates travel");
+        assert_eq!(bin_file.bytes, bin.len() as u64);
+        assert_eq!(bin_file.sha256, hex_bytes(&Sha256::digest(bin)));
+    }
+
+    #[test]
+    fn complete_manifest_classification_matches_a_built_tree() {
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-classes");
+        let root = dir.path();
+        for rel in [
+            "index.html",
+            "assets/app.js",
+            "assets/data.json",
+            "data.json",
+            "manifest.webmanifest",
+            "dist/client/page.html",
+            "dist/server/app.js",
+            "dist/data.json",
+            "dist/page.html",
+            "src/worker.ts",
+            "notes.md",
+            "query.sql",
+            "icon.svg",
+        ] {
+            write_under(root, rel, "copy");
+        }
+        for rel in [
+            "src/app.test.js",
+            "style.css",
+            "image.png",
+            ".well-known/assetlinks.json",
+            ".hidden/app.js",
+            "dir/.cache/x.ts",
+            "page.htm",
+            "notes.markdown",
+            "app.mts",
+            "assets/other.webmanifest",
+        ] {
+            write_under(root, rel, "copy");
+        }
+        let manifest = build_complete_text_manifest(root).expect("complete manifest builds");
+        let text_paths: Vec<&str> = manifest.text.keys().map(String::as_str).collect();
+        assert_eq!(
+            text_paths,
+            vec![
+                "assets/app.js",
+                "assets/data.json",
+                "data.json",
+                "dist/client/page.html",
+                "dist/data.json",
+                "dist/page.html",
+                "dist/server/app.js",
+                "icon.svg",
+                "index.html",
+                "manifest.webmanifest",
+                "notes.md",
+                "query.sql",
+                "src/worker.ts",
+            ],
+            "mirrors the receiver's hosted classification: built JSON and any dist/ class are reviewable; dot-segments, test scripts and non-class extensions are not"
+        );
+        assert_eq!(
+            manifest.files.len(),
+            23,
+            "every file still carries coordinates"
+        );
+    }
+
+    #[test]
+    fn complete_manifest_never_sends_credential_files() {
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-creds");
+        let root = dir.path();
+        write_under(root, "index.html", "<h1>hi</h1>");
+        write_under(root, ".env", "SECRET=hunter2");
+        write_under(root, "prod.env", "SECRET=hunter2");
+        write_under(root, "config/credentials.json", "{\"token\":\"hunter2\"}");
+        write_under(root, "tls/server.pem", "hunter2");
+        let manifest = build_complete_text_manifest(root).expect("complete manifest builds");
+        for rel in [
+            ".env",
+            "prod.env",
+            "config/credentials.json",
+            "tls/server.pem",
+        ] {
+            assert!(
+                manifest.files.iter().any(|f| f.path == rel),
+                "{rel} keeps its coordinates"
+            );
+            assert!(
+                !manifest.text.contains_key(rel),
+                "{rel} content never travels"
+            );
+        }
+        assert!(
+            manifest.text.values().all(|v| !v.contains("hunter2")),
+            "no credential value leaks into any text entry"
+        );
+    }
+
+    #[test]
+    fn complete_manifest_fails_over_the_file_cap() {
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-files");
+        let root = dir.path();
+        for i in 0..=MAX_COMPLETE_FILES {
+            write_under(root, &format!("f{i:04}.txt"), "x");
+        }
+        let err = build_complete_text_manifest(root)
+            .expect_err("over the file cap must refuse, never truncate");
+        assert!(
+            err.to_string().contains("file cap"),
+            "error names the cap: {err:#}"
+        );
+    }
+
+    #[test]
+    fn complete_manifest_fails_over_reviewable_caps() {
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-bigfile");
+        write_under(
+            dir.path(),
+            "index.html",
+            vec![b'a'; (MAX_REVIEWABLE_FILE_BYTES + 1) as usize],
+        );
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("one reviewable file over its cap must refuse");
+        assert!(
+            err.to_string().contains("per-file cap"),
+            "error names the per-file cap: {err:#}"
+        );
+
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-bigtext");
+        let chunk = vec![b'b'; MAX_REVIEWABLE_FILE_BYTES as usize];
+        for i in 0..33 {
+            write_under(dir.path(), &format!("page{i:02}.html"), &chunk);
+        }
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("reviewable text over the total cap must refuse");
+        assert!(
+            err.to_string().contains("total cap"),
+            "error names the total cap: {err:#}"
+        );
+    }
+
+    #[test]
+    fn complete_manifest_rejects_binary_or_non_utf8_reviewable_text() {
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-binary");
+        write_under(dir.path(), "index.html", [b'<', 0, b'h', 0xFF]);
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("binary reviewable content must refuse");
+        assert!(
+            err.to_string().contains("binary"),
+            "error names the binary kind: {err:#}"
+        );
+
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-c0");
+        write_under(dir.path(), "app.js", [b'a', 0x0c, b'b', 0x7f]);
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("C0/DEL controls in reviewable content must refuse");
+        assert!(
+            err.to_string().contains("binary"),
+            "error names the binary kind: {err:#}"
+        );
+
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-utf8");
+        write_under(dir.path(), "app.js", [0xFF, b'a']);
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("non-UTF-8 reviewable content must refuse");
+        assert!(
+            err.to_string().contains("UTF-8"),
+            "error names the encoding kind: {err:#}"
+        );
+    }
+
+    #[test]
+    fn complete_manifest_rejects_symlinks_and_invalid_paths() {
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-symlink");
+        write_under(dir.path(), "index.html", "hi");
+        std::os::unix::fs::symlink(dir.path().join("index.html"), dir.path().join("link.html"))
+            .unwrap();
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("a symlink must refuse instead of silently dropping a file");
+        assert!(
+            err.to_string().contains("symlink"),
+            "error names the symlink kind: {err:#}"
+        );
+
+        let dir = crate::testutil::TempDir::new("noite-gate-complete-badpath");
+        write_under(dir.path(), "bad\\name.html", "hi");
+        let err = build_complete_text_manifest(dir.path())
+            .expect_err("a backslash path is invalid on the wire and must refuse");
+        assert!(
+            err.to_string().contains("invalid"),
+            "error names the invalid path kind: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_oversize_request_is_refused_before_http_even_on_allow() {
+        let stub = gate_stub("allow").await;
+        let mut cfg = gated_cfg(&stub);
+        cfg.tenancy = crate::config::Tenancy::Hosted;
+        cfg.publish_gate_on_error = PublishGateOnError::Allow;
+        let mut request = test_request();
+        // 8 MiB of quotes serializes past 16 MiB (each quote escapes).
+        request.text = BTreeMap::from([("index.html".to_string(), "\"".repeat(8 * 1024 * 1024))]);
+        let verdict = consult(&cfg, &request).await;
+        assert!(
+            !verdict.proceed,
+            "a hosted oversize request refuses even under on_error=allow: {}",
+            verdict.log_line
+        );
+        assert_eq!(verdict.decision, "error-deny");
+        assert!(
+            verdict.log_line.contains("16 MiB"),
+            "log line names the cap: {}",
+            verdict.log_line
+        );
+        assert!(
+            stub.seen.lock().unwrap().is_empty(),
+            "no request reaches the hook"
         );
     }
 }
