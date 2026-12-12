@@ -19,7 +19,13 @@
 //! - `memory_bytes`: peak fleet memory per project-hour (the max of the
 //!   hourly peaks across environments).
 //! - `log_bytes`: ingested log bytes per project-hour, summed over the
-//!   project's environments.
+//!   project's environments and both sources — the OTel `app_log` lines
+//!   and the fleet stdout/stderr journal — from the durable hourly
+//!   aggregates (`metrics.app_log_bytes_hour`), never re-derived from the
+//!   raw rings, so ring retention (24 h / 2,000 lines, project log
+//!   retention) cannot un-count a metered line. Counts are UTF-8 bytes of
+//!   the stored bodies. The aggregates prune with the other hourly
+//!   counters (`telemetry_retention_days`, per-project retention aside).
 //! - `d1_bytes`: the authoritative D1 byte gauge for a project, read from the
 //!   durable row the bounded background sampler writes (`host::d1_usage`),
 //!   never measured on this request. Window and `sampledAt` name the last
@@ -404,7 +410,18 @@ pub async fn read_usage(
         );
     }
     if kinds.contains(&"log_bytes") {
-        merged.extend(logs_after(&state.pool, project, &since, &cursor.window, want).await?);
+        merged.extend(
+            logs_after(
+                &state.pool,
+                project,
+                &since,
+                &cursor.window,
+                &cursor.project,
+                &cursor.kind,
+                want,
+            )
+            .await?,
+        );
     }
     if kinds.contains(&"d1_bytes") {
         merged.extend(d1_gauges(state, project, &since, &cursor.window).await);
@@ -811,31 +828,65 @@ async fn hourly_after(
     Ok(records)
 }
 
-/// Log bytes per project-hour, summed across environments.
+/// Log bytes per project-hour, summed across environments and both
+/// sources (`otel` + `journal`) from the durable hourly aggregates.
+/// Bounded in SQL, oldest first: the `since`/`floor` bound and the full
+/// `(window, project, kind)` keyset both live in the `WHERE`, so a page
+/// is the smallest `want` groups strictly past the cursor — never the
+/// newest rows of the raw rings, which skipped whole windows (and
+/// undercounted the survivors) once a project logged more than the row
+/// cap. The kind segment matters: a cursor ending on `cpu_ms` for this
+/// very (hour, project) still admits its `log_bytes` (`log_bytes` sorts
+/// after), while a `requests` cursor has already passed it. An empty
+/// floor binds `""`, which sorts before every real bucket and project,
+/// so the same predicate serves the first page.
 async fn logs_after(
     pool: &sqlx::SqlitePool,
     project: Option<&str>,
     since: &str,
     floor: &str,
+    floor_project: &str,
+    floor_kind: &str,
     want: usize,
 ) -> Result<Vec<UsageRecord>, ApiError> {
-    // `app_log` rows are raw per-line bytes; the hour grouping happens here
-    // (the table has no hour column), bounded to the newest `want` groups.
-    let rows: Vec<(String, i64, i64)> = if let Some(project) = project {
+    let at = since.max(floor);
+    let rows: Vec<(String, String, i64)> = if let Some(project) = project {
         sqlx::query_as(
-            "SELECT app_id, ts_us, LENGTH(body) FROM metrics.app_log \
-             WHERE app_id = ? ORDER BY ts_us DESC LIMIT ?",
+            "SELECT app_id, bucket_hour, SUM(bytes) \
+             FROM metrics.app_log_bytes_hour \
+             WHERE app_id = ? AND bucket_hour >= ? \
+               AND (bucket_hour > ? OR (bucket_hour = ? \
+                 AND (app_id > ? OR (app_id = ? AND ? < 'log_bytes')))) \
+             GROUP BY app_id, bucket_hour \
+             ORDER BY bucket_hour ASC, app_id ASC LIMIT ?",
         )
         .bind(project)
-        .bind((want * 200) as i64)
+        .bind(at)
+        .bind(floor)
+        .bind(floor)
+        .bind(floor_project)
+        .bind(floor_project)
+        .bind(floor_kind)
+        .bind(want as i64)
         .fetch_all(pool)
         .await
     } else {
         sqlx::query_as(
-            "SELECT app_id, ts_us, LENGTH(body) FROM metrics.app_log \
-             ORDER BY ts_us DESC LIMIT ?",
+            "SELECT app_id, bucket_hour, SUM(bytes) \
+             FROM metrics.app_log_bytes_hour \
+             WHERE bucket_hour >= ? \
+               AND (bucket_hour > ? OR (bucket_hour = ? \
+                 AND (app_id > ? OR (app_id = ? AND ? < 'log_bytes')))) \
+             GROUP BY app_id, bucket_hour \
+             ORDER BY bucket_hour ASC, app_id ASC LIMIT ?",
         )
-        .bind((want * 200) as i64)
+        .bind(at)
+        .bind(floor)
+        .bind(floor)
+        .bind(floor_project)
+        .bind(floor_project)
+        .bind(floor_kind)
+        .bind(want as i64)
         .fetch_all(pool)
         .await
     }
@@ -843,26 +894,14 @@ async fn logs_after(
         tracing::warn!(error = %format!("{e:#}"), "usage logs read failed");
         ApiError::internal("internal error")
     })?;
-    use std::collections::BTreeMap;
-    let mut hours: BTreeMap<(String, String), i64> = BTreeMap::new();
-    for (project, ts_us, bytes) in rows {
-        let window = hour_of_ts(ts_us);
-        if window.as_str() < since || window.as_str() < floor {
-            continue;
-        }
-        *hours.entry((project, window)).or_default() += bytes.max(0);
-        if hours.len() >= want {
-            break;
-        }
-    }
-    Ok(hours
+    Ok(rows
         .into_iter()
-        .map(|((project, window), value)| UsageRecord {
+        .map(|(project, window, value)| UsageRecord {
             record_id: cell_id("log_bytes", &project, &window),
             project,
             kind: "log_bytes".to_string(),
             window,
-            value,
+            value: value.max(0),
             pos: String::new(),
             sampled_at: None,
             source: None,
@@ -870,15 +909,6 @@ async fn logs_after(
             builder_ms: None,
         })
         .collect())
-}
-
-/// Microsecond epoch → UTC hour (`…T07:00:00Z`). Out-of-range stamps map to
-/// the epoch hour rather than panicking the page.
-fn hour_of_ts(ts_us: i64) -> String {
-    match chrono::DateTime::from_timestamp_micros(ts_us) {
-        Some(ts) => ts.format("%Y-%m-%dT%H:00:00Z").to_string(),
-        None => "1970-01-01T00:00:00Z".to_string(),
-    }
 }
 
 /// Authoritative `d1_bytes` gauges from the durable sampler rows. Only a
@@ -1570,12 +1600,17 @@ mod tests {
         .await
         .expect("seed hour");
         let now = chrono::Utc::now().timestamp_micros();
-        sqlx::query(
-            "INSERT INTO metrics.app_log (app_id, environment_id, ts_us, body) VALUES (?, '', ?, 'hello')",
+        let hour_start = now - now.rem_euclid(3_600_000_000);
+        // Seed through the ingest writer: raw ring inserts bypass the
+        // durable aggregates the feed now reads.
+        crate::db::replace_app_logs(
+            &h.state.pool,
+            &app.id,
+            "",
+            hour_start,
+            hour_start + 3_600_000_000,
+            &[(now, "hello".to_string())],
         )
-        .bind(&app.id)
-        .bind(now)
-        .execute(&h.state.pool)
         .await
         .expect("seed log");
         let (status, page) = http(
@@ -1624,6 +1659,204 @@ mod tests {
         h.finish().await;
     }
 
+    /// `log_bytes` counts UTF-8 bytes from BOTH sources (OTel ring and the
+    /// fleet journal, prod and env scopes) into one project-hour, and the
+    /// total survives the raw rings being pruned past retention.
+    #[tokio::test]
+    async fn usage_log_bytes_both_sources_utf8_and_prune_survival() {
+        use crate::db::log_journal::{insert_lines, LogStream, NewLogLine};
+        let h = Harness::new().await;
+        let app = h.seed_app("usage-logsrc").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let now = chrono::Utc::now().timestamp_micros();
+        let hour_us = 3_600_000_000_i64;
+        let h0 = now - now.rem_euclid(hour_us) - 2 * hour_us;
+        let bucket = chrono::DateTime::from_timestamp_micros(h0)
+            .expect("valid")
+            .format("%Y-%m-%dT%H:00:00Z")
+            .to_string();
+        let otel_prod = "héllo→";
+        let otel_env = "env-line";
+        let journal_prod = "boot ✓";
+        let journal_env = "panic→×";
+        crate::db::replace_app_logs(
+            &h.state.pool,
+            &app.id,
+            "",
+            h0,
+            h0 + hour_us,
+            &[(h0 + 1_000, otel_prod.to_string())],
+        )
+        .await
+        .expect("seed otel prod");
+        crate::db::replace_app_logs(
+            &h.state.pool,
+            &app.id,
+            "env-1",
+            h0,
+            h0 + hour_us,
+            &[(h0 + 1_500, otel_env.to_string())],
+        )
+        .await
+        .expect("seed otel env");
+        insert_lines(
+            &h.state.pool,
+            &app.id,
+            "",
+            &[NewLogLine {
+                ts_us: h0 + 2_000,
+                stream: LogStream::Stdout,
+                body: journal_prod.to_string(),
+            }],
+        )
+        .await
+        .expect("seed journal prod");
+        insert_lines(
+            &h.state.pool,
+            &app.id,
+            "env-1",
+            &[NewLogLine {
+                ts_us: h0 + 3_000,
+                stream: LogStream::Stderr,
+                body: journal_env.to_string(),
+            }],
+        )
+        .await
+        .expect("seed journal env");
+        let expected =
+            (otel_prod.len() + otel_env.len() + journal_prod.len() + journal_env.len()) as i64;
+        let uri = format!("/v2/usage?project={}&kind=log_bytes&since={bucket}", app.id);
+        let (status, page) = http(&h, &uri, Some(&service)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
+        assert_eq!(records.len(), 1, "one project-hour across sources and envs");
+        assert_eq!(
+            records[0].get("window").and_then(|v| v.as_str()),
+            Some(bucket.as_str())
+        );
+        assert_eq!(
+            records[0].get("value").and_then(|v| v.as_i64()),
+            Some(expected),
+            "UTF-8 bytes, not characters"
+        );
+        // Retention prunes both raw rings (the journal writer-side bound
+        // and the OTel tick prune); the durable totals must not move.
+        for env in ["", "env-1"] {
+            crate::db::prune_app_logs(&h.state.pool, &app.id, env, now, 2_000)
+                .await
+                .expect("prune otel ring");
+            crate::db::log_journal::prune_scope(&h.state.pool, &app.id, env, now, 0)
+                .await
+                .expect("prune journal");
+        }
+        let (status, page) = http(&h, &uri, Some(&service)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let records = page
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("records");
+        assert_eq!(records.len(), 1, "the hour still reports after ring prune");
+        assert_eq!(
+            records[0].get("value").and_then(|v| v.as_i64()),
+            Some(expected)
+        );
+        h.finish().await;
+    }
+
+    /// Paging `log_bytes` walks oldest first across projects and hours with
+    /// every group exactly once — the old newest-first row cap dropped the
+    /// oldest windows entirely once the newest hour held enough lines.
+    #[tokio::test]
+    async fn usage_log_bytes_walk_oldest_first_exact() {
+        use crate::db::log_journal::{insert_lines, LogStream, NewLogLine};
+        let h = Harness::new().await;
+        let app_a = h.seed_app("usage-log-a").await;
+        let app_b = h.seed_app("usage-log-b").await;
+        let (_, service) = instance_grant(&h.state.pool, &[Scope::InstanceUsage]).await;
+        let now = chrono::Utc::now().timestamp_micros();
+        let hour_us = 3_600_000_000_i64;
+        let h0 = now - now.rem_euclid(hour_us) - 3 * hour_us;
+        let bucket = |off: i64| {
+            chrono::DateTime::from_timestamp_micros(h0 + off * hour_us)
+                .expect("valid")
+                .format("%Y-%m-%dT%H:00:00Z")
+                .to_string()
+        };
+        let mut expected: Vec<(String, String, i64)> = Vec::new();
+        for (app, tag) in [(&app_a, 0_i64), (&app_b, 100)] {
+            for idx in 0..3_i64 {
+                let body = "x".repeat((10 * (idx + 1) + tag) as usize);
+                let mut value = body.len() as i64;
+                let mut lines = vec![NewLogLine {
+                    ts_us: h0 + idx * hour_us + 1_234,
+                    stream: LogStream::Stdout,
+                    body,
+                }];
+                if app.id == app_a.id && idx == 2 {
+                    // Enough newest-hour lines to blow the old row cap.
+                    for i in 0..250_i64 {
+                        lines.push(NewLogLine {
+                            ts_us: h0 + idx * hour_us + 2_000 + i,
+                            stream: LogStream::Stderr,
+                            body: "y".to_string(),
+                        });
+                        value += 1;
+                    }
+                }
+                insert_lines(&h.state.pool, &app.id, "", &lines)
+                    .await
+                    .expect("seed journal");
+                expected.push((bucket(idx), app.id.clone(), value));
+            }
+        }
+        expected.sort();
+        let since = bucket(0);
+        let mut seen: Vec<(String, String, i64)> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let uri = match &cursor {
+                None => format!("/v2/usage?kind=log_bytes&limit=2&since={since}"),
+                Some(c) => format!("/v2/usage?kind=log_bytes&limit=2&since={since}&cursor={c}"),
+            };
+            let (status, page) = http(&h, &uri, Some(&service)).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            for record in page
+                .get("records")
+                .and_then(|v| v.as_array())
+                .expect("records")
+            {
+                seen.push((
+                    record
+                        .get("window")
+                        .and_then(|v| v.as_str())
+                        .expect("window")
+                        .to_string(),
+                    record
+                        .get("project")
+                        .and_then(|v| v.as_str())
+                        .expect("project")
+                        .to_string(),
+                    record.get("value").and_then(|v| v.as_i64()).expect("value"),
+                ));
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "every project-hour exactly once, oldest first"
+        );
+        assert!(cursor.is_none(), "the walk terminates");
+        h.finish().await;
+    }
     /// The schema-303 builder measurement rides the existing `build_ms`
     /// attempt record: a stored positive (including a failed attempt) and a
     /// stored zero both surface as `builderMs`, an unmeasured receipt omits

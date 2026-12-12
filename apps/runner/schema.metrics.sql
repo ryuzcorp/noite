@@ -168,6 +168,27 @@ CREATE TABLE IF NOT EXISTS metrics.app_log_journal (
 );
 CREATE INDEX IF NOT EXISTS metrics.idx_app_log_journal_scope_seq ON app_log_journal(app_id, environment_id, seq DESC);
 CREATE INDEX IF NOT EXISTS metrics.idx_app_log_journal_ts ON app_log_journal(ts_us);
+-- Durable per-(app, environment, hour, source) log byte aggregates behind
+-- the usage feed's `log_bytes` (db::metrics, db::log_journal). Only byte
+-- counts land here, never bodies: `otel` totals are recomputed for every
+-- replaced ingest window (replay-safe) and `journal` totals accumulate
+-- fleet stdout/stderr lines as they are captured, so pruning either raw
+-- ring (24 h / 2,000 lines, project retention days) never un-counts a
+-- line already metered. `log_bytes_backfill` marks the one-time boot
+-- backfill of rows that predate this table. The metrics schema only ever
+-- creates, so it needs no version bump.
+CREATE TABLE IF NOT EXISTS metrics.app_log_bytes_hour (
+  app_id TEXT NOT NULL,
+  environment_id TEXT NOT NULL DEFAULT '',
+  bucket_hour TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('otel', 'journal')),
+  bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, environment_id, bucket_hour, source)
+);
+CREATE INDEX IF NOT EXISTS metrics.idx_app_log_bytes_hour_bucket ON app_log_bytes_hour(bucket_hour, app_id);
+CREATE TABLE IF NOT EXISTS metrics.log_bytes_backfill (
+  source TEXT PRIMARY KEY NOT NULL
+);
 
 -- Per-project traffic summary (db/traffic.rs): the additive tables behind
 -- db::traffic::summary. Requests, 5xx and the latency histogram stay in

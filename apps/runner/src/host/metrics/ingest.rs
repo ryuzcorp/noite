@@ -100,8 +100,11 @@ async fn write_ingest_rows(
             continue;
         }
         // A window entirely older than the 24 h ring would be written only to
-        // be pruned in the same pass (a deep catch-up or replay); skip it.
+        // be pruned in the same pass (a deep catch-up or replay); skip the
+        // ring write, but still meter its bytes durably — the lines were
+        // ingested, and usage billing must not lose the window.
         if *until <= prune_logs_before_us {
+            db::meter_app_log_window(pool, id, env_id, *from, *until, &log_rows).await?;
             continue;
         }
         db::replace_app_logs(pool, id, env_id, *from, *until, &log_rows).await?;

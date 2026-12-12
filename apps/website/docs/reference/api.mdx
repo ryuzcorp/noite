@@ -247,7 +247,7 @@ Per-project data, metering and the event feed behind scoped grants (`project:dat
 | `build_ms` | Completion minute | Wall time per terminal deploy (success, failed, cancelled, stalled all count) |
 | `cpu_ms` | Project-hour | Fleet CPU summed over the project's environments from the hourly rollups |
 | `memory_bytes` | Project-hour | Peak fleet memory: the max of the hourly peaks across environments |
-| `log_bytes` | Project-hour | Ingested log bytes summed over the project's environments |
+| `log_bytes` | Project-hour | Ingested log bytes (UTF-8) summed over the project's environments and both sources — OTel log lines and the fleet stdout/stderr journal — from durable hourly aggregates, so ring/log retention pruning never un-counts a metered line |
 | `durable_bytes` | Current hour | Storage gauge measured live from the bucket: every byte under the fleet prefix that is not an R2 object — the D1 files and journals plus the co-located Cello engine state (DO snapshots, lease and fence artefacts) sharing the prefix. Backups under `backups/` are outside the fleet prefix and never counted. No per-database split, no separate DO kind |
 | `r2_bytes` | Current hour | Storage gauge: the fleet prefix's `r2/` segment |
 

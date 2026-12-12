@@ -15,6 +15,8 @@
 //! keep their separate home in `metrics.app_log` (window-replaced by the
 //! metrics tick); nothing here reads or writes that table.
 
+use std::collections::BTreeMap;
+
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::Sqlite;
@@ -294,6 +296,11 @@ pub async fn insert_lines(
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
+    // The durable `journal` byte totals ride the same transaction: a
+    // batch that fails to commit counts nothing, and pruning this journal
+    // later never un-counts a captured line. `body.len()` is the stored
+    // line's UTF-8 byte count (after the same bound the INSERT applies).
+    let mut hours: BTreeMap<String, i64> = BTreeMap::new();
     for line in lines {
         let body = bound_line(&line.body);
         sqlx::query(
@@ -309,7 +316,18 @@ pub async fn insert_lines(
         .bind(body)
         .execute(&mut *tx)
         .await?;
+        *hours
+            .entry(super::metrics::log_hour_bucket(line.ts_us))
+            .or_default() += body.len() as i64;
     }
+    super::metrics::add_log_bytes(
+        &mut *tx,
+        app_id,
+        environment_id,
+        super::metrics::LOG_BYTES_JOURNAL,
+        &hours,
+    )
+    .await?;
     tx.commit().await?;
     Ok(lines.len())
 }
@@ -866,5 +884,70 @@ mod tests {
             .expect("page");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body.len(), MAX_LINE_BYTES);
+    }
+    /// Captured lines meter their stored UTF-8 bytes into the durable
+    /// hourly aggregates in the insert transaction, per stream-agnostic
+    /// project-hour, and pruning the journal afterwards never un-counts.
+    #[tokio::test]
+    async fn insert_lines_aggregates_utf8_bytes_beyond_prune() {
+        let pool = test_pool().await;
+        insert_lines(
+            &pool,
+            "app-a",
+            "",
+            &[
+                line(1_000_000, LogStream::Stdout, "héllo✓"),
+                line(2_000_000, LogStream::Stderr, "boom→"),
+                // Next UTC hour: 3_601_000_000 µs = 01:00:01.
+                line(3_601_000_000, LogStream::Stdout, "next"),
+            ],
+        )
+        .await
+        .expect("insert");
+        insert_lines(
+            &pool,
+            "app-a",
+            "env-1",
+            &[line(1_500_000, LogStream::Stdout, "env")],
+        )
+        .await
+        .expect("insert env");
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT bucket_hour, environment_id, bytes FROM metrics.app_log_bytes_hour \
+             WHERE app_id = 'app-a' AND source = 'journal' \
+             ORDER BY bucket_hour, environment_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read aggregates");
+        assert_eq!(
+            rows,
+            vec![
+                // héllo✓ = 9 bytes, boom→ = 7 bytes (chars would say 6+5).
+                ("1970-01-01T00:00:00Z".to_string(), String::new(), 16),
+                ("1970-01-01T00:00:00Z".to_string(), "env-1".to_string(), 3),
+                ("1970-01-01T01:00:00Z".to_string(), String::new(), 4),
+            ]
+        );
+        // Pruning every journal line leaves the durable totals untouched.
+        prune_scope(&pool, "app-a", "", 4_000_000_000, 0)
+            .await
+            .expect("prune by cutoff");
+        prune_scope(&pool, "app-a", "env-1", 4_000_000_000, 0)
+            .await
+            .expect("prune env by cutoff");
+        assert!(page(&pool, "app-a", "", &LogQuery::default())
+            .await
+            .expect("page")
+            .is_empty());
+        let after: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT bucket_hour, environment_id, bytes FROM metrics.app_log_bytes_hour \
+             WHERE app_id = 'app-a' AND source = 'journal' \
+             ORDER BY bucket_hour, environment_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read aggregates after prune");
+        assert_eq!(after, rows, "retention must not un-count metered bytes");
     }
 }

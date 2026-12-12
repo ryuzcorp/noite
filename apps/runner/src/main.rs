@@ -363,6 +363,11 @@ async fn main() -> anyhow::Result<()> {
     // owns. Idempotent CREATEs, like the schemas above; entry points also
     // re-apply it so no request depends on boot order.
     host::sandbox_mgr::ensure_schema(&pool).await?;
+    // One-time durable `log_bytes` aggregates from the surviving log rings
+    // (rows captured before the aggregate table existed). Runs before any
+    // fleet log reader or metrics tick spawns, so no writer can interleave
+    // with the snapshot; the marker makes later boots no-ops.
+    db::backfill_log_bytes(&pool).await?;
     // Where tenant keys come from (SPEC, Scoped credentials): `auto` probes
     // an unknown store now that the bucket answers, before any fleet spawns.
     // A store that cannot answer fails the boot rather than guess, because

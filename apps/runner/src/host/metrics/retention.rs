@@ -102,6 +102,7 @@ async fn sweep_one(
     prune!("metrics.app_hour_lat", "bucket_hour", &cutoff_hour);
     prune!("metrics.app_hour_dim", "bucket_hour", &cutoff_hour);
     prune!("metrics.app_error_hour", "bucket_hour", &cutoff_hour);
+    prune!("metrics.app_log_bytes_hour", "bucket_hour", &cutoff_hour);
     prune!("metrics.traffic_hour_status", "bucket_hour", &cutoff_hour);
     prune!("metrics.traffic_path_hour", "bucket_hour", &cutoff_hour);
     prune!("metrics.traffic_pageview_hour", "bucket_hour", &cutoff_hour);

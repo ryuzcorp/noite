@@ -6,6 +6,8 @@
 //! `environment_id` is `''` for production (the brief's NULL/none is `''`:
 //! SQLite allows duplicate NULLs in PKs, so NULL cannot be the none value).
 
+use std::collections::BTreeMap;
+
 use sqlx::{Sqlite, SqliteConnection, SqlitePool};
 
 use crate::models::{new_id, now_iso, AppMetric};
@@ -461,6 +463,11 @@ pub async fn prune_app_hours(pool: &SqlitePool, older_than_hour: &str) -> sqlx::
         .execute(pool)
         .await?
         .rows_affected();
+    n += sqlx::query("DELETE FROM metrics.app_log_bytes_hour WHERE bucket_hour < ?")
+        .bind(older_than_hour)
+        .execute(pool)
+        .await?
+        .rows_affected();
     n += sqlx::query("DELETE FROM metrics.app_5xx_minute WHERE minute_us < unixepoch(?) * 1000000")
         .bind(older_than_hour)
         .execute(pool)
@@ -661,11 +668,165 @@ pub async fn backfill_trace_request(
     Ok(())
 }
 
+/// `source` values of `metrics.app_log_bytes_hour`: ingested OTel lines
+/// (the `app_log` ring) and captured fleet stdout/stderr (the journal).
+pub(crate) const LOG_BYTES_OTEL: &str = "otel";
+pub(crate) const LOG_BYTES_JOURNAL: &str = "journal";
+const LOG_HOUR_US: i64 = 3_600_000_000;
+
+/// Epoch microseconds → UTC hour bucket (`…T07:00:00Z`), the window shape
+/// the usage feed serves. Out-of-range stamps map to the epoch hour.
+pub(crate) fn log_hour_bucket(ts_us: i64) -> String {
+    match chrono::DateTime::from_timestamp_micros(ts_us) {
+        Some(ts) => ts.format("%Y-%m-%dT%H:00:00Z").to_string(),
+        None => "1970-01-01T00:00:00Z".to_string(),
+    }
+}
+
+fn log_hour_start_us(ts_us: i64) -> i64 {
+    ts_us.div_euclid(LOG_HOUR_US) * LOG_HOUR_US
+}
+
+/// The hour-aligned range covering `[from_us, to_us)` and every row stamp,
+/// or `None` for an empty window with no rows (nothing to meter).
+fn log_window_range(from_us: i64, to_us: i64, rows: &[(i64, String)]) -> Option<(i64, i64)> {
+    let mut lo: Option<i64> = None;
+    let mut hi: Option<i64> = None;
+    if to_us > from_us {
+        lo = Some(log_hour_start_us(from_us));
+        hi = Some(log_hour_start_us(to_us - 1) + LOG_HOUR_US);
+    }
+    for (ts_us, _) in rows {
+        let start = log_hour_start_us(*ts_us);
+        lo = Some(lo.map_or(start, |lo: i64| lo.min(start)));
+        hi = Some(hi.map_or(start + LOG_HOUR_US, |hi: i64| hi.max(start + LOG_HOUR_US)));
+    }
+    match (lo, hi) {
+        (Some(lo), Some(hi)) => Some((lo, hi)),
+        _ => None,
+    }
+}
+
+/// Add per-hour byte totals to the durable aggregates on this connection
+/// (a writer's transaction, so the counted lines and their bytes commit
+/// together or not at all). Counts only — bodies never land here.
+pub(crate) async fn add_log_bytes(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    environment_id: &str,
+    source: &str,
+    hours: &BTreeMap<String, i64>,
+) -> sqlx::Result<()> {
+    for (bucket, bytes) in hours {
+        sqlx::query(
+            "INSERT INTO metrics.app_log_bytes_hour \
+             (app_id, environment_id, bucket_hour, source, bytes) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(app_id, environment_id, bucket_hour, source) \
+             DO UPDATE SET bytes = bytes + excluded.bytes",
+        )
+        .bind(app_id)
+        .bind(environment_id)
+        .bind(bucket)
+        .bind(source)
+        .bind(bytes)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The `otel` totals of one ingest window: the supplied rows' UTF-8 byte
+/// counts plus whatever the ring still holds for the same hours outside
+/// the window. Ingest windows start hour-aligned (whole hour chunks plus
+/// the trailing partial hour), so the outside share is the previous
+/// chunk's tail of a boundary hour — and because the supplied rows are
+/// re-derived from the source objects on every pass, a replay recomputes
+/// the same totals instead of counting the window twice. Must be read
+/// before the ring window is replaced.
+async fn otel_window_totals(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    environment_id: &str,
+    from_us: i64,
+    to_us: i64,
+    rows: &[(i64, String)],
+    lo_us: i64,
+    hi_us: i64,
+) -> sqlx::Result<BTreeMap<String, i64>> {
+    // LENGTH over a BLOB cast is the UTF-8 byte count; LENGTH of the TEXT
+    // itself would count characters and undercount multibyte lines.
+    let existing: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT ts_us, LENGTH(CAST(body AS BLOB)) FROM metrics.app_log \
+         WHERE app_id = ? AND environment_id = ? AND ts_us >= ? AND ts_us < ?",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(lo_us)
+    .bind(hi_us)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+    for (ts_us, bytes) in existing {
+        if ts_us < from_us || ts_us >= to_us {
+            *totals.entry(log_hour_bucket(ts_us)).or_default() += bytes.max(0);
+        }
+    }
+    for (ts_us, body) in rows {
+        *totals.entry(log_hour_bucket(*ts_us)).or_default() += body.len() as i64;
+    }
+    Ok(totals)
+}
+
+/// Rewrite the `otel` aggregate rows covering `[lo_us, hi_us)` to exactly
+/// `totals` (the range delete first, so an hour the window emptied stops
+/// reporting instead of keeping its stale bytes).
+async fn store_otel_log_bytes(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    environment_id: &str,
+    lo_us: i64,
+    hi_us: i64,
+    totals: &BTreeMap<String, i64>,
+) -> sqlx::Result<()> {
+    if hi_us <= lo_us {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM metrics.app_log_bytes_hour \
+         WHERE app_id = ? AND environment_id = ? AND source = ? \
+           AND bucket_hour >= ? AND bucket_hour <= ?",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(LOG_BYTES_OTEL)
+    .bind(log_hour_bucket(lo_us))
+    .bind(log_hour_bucket(hi_us - 1))
+    .execute(&mut *conn)
+    .await?;
+    for (bucket, bytes) in totals {
+        sqlx::query(
+            "INSERT INTO metrics.app_log_bytes_hour \
+             (app_id, environment_id, bucket_hour, source, bytes) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(app_id)
+        .bind(environment_id)
+        .bind(bucket)
+        .bind(LOG_BYTES_OTEL)
+        .bind(bytes)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// REPLACE the ingested OTel log rows of one `[from_us, to_us)` window in the
-/// per-app ring (spec T3.3). The tick recomputes a whole hour-chunk each pass,
-/// so it deletes the window before inserting: a re-read or a replay leaves the
-/// same lines instead of appending duplicates. `rows` must lie inside the
-/// window.
+/// per-app ring (spec T3.3), and rewrite the window's durable `otel` log
+/// bytes to match (see [`otel_window_totals`]). The tick recomputes a whole
+/// hour-chunk each pass, so it deletes the window before inserting: a
+/// re-read or a replay leaves the same lines — and the same byte totals —
+/// instead of appending duplicates. `rows` must lie inside the window.
 pub async fn replace_app_logs(
     pool: &SqlitePool,
     app_id: &str,
@@ -675,6 +836,23 @@ pub async fn replace_app_logs(
     rows: &[(i64, String)],
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    let range = log_window_range(from_us, to_us, rows);
+    let totals = match range {
+        Some((lo_us, hi_us)) => Some(
+            otel_window_totals(
+                &mut *tx,
+                app_id,
+                environment_id,
+                from_us,
+                to_us,
+                rows,
+                lo_us,
+                hi_us,
+            )
+            .await?,
+        ),
+        None => None,
+    };
     sqlx::query(
         "DELETE FROM metrics.app_log WHERE app_id = ? AND environment_id = ? AND ts_us >= ? AND ts_us < ?",
     )
@@ -695,7 +873,105 @@ pub async fn replace_app_logs(
         .execute(&mut *tx)
         .await?;
     }
+    if let (Some((lo_us, hi_us)), Some(totals)) = (range, totals) {
+        store_otel_log_bytes(&mut *tx, app_id, environment_id, lo_us, hi_us, &totals).await?;
+    }
     tx.commit().await?;
+    Ok(())
+}
+
+/// Meter one ingest window's `otel` log bytes without writing the ring:
+/// the deep-replay path skips windows the 24 h ring would prune in the
+/// same pass, but their bytes were still ingested and must still meter.
+/// Same replace semantics as [`replace_app_logs`] — the totals are
+/// recomputed from the supplied rows plus the ring's surviving rows for
+/// the same hours outside the window, never accumulated.
+pub async fn meter_app_log_window(
+    pool: &SqlitePool,
+    app_id: &str,
+    environment_id: &str,
+    from_us: i64,
+    to_us: i64,
+    rows: &[(i64, String)],
+) -> sqlx::Result<()> {
+    let Some((lo_us, hi_us)) = log_window_range(from_us, to_us, rows) else {
+        return Ok(());
+    };
+    let mut tx = pool.begin().await?;
+    let totals = otel_window_totals(
+        &mut *tx,
+        app_id,
+        environment_id,
+        from_us,
+        to_us,
+        rows,
+        lo_us,
+        hi_us,
+    )
+    .await?;
+    store_otel_log_bytes(&mut *tx, app_id, environment_id, lo_us, hi_us, &totals).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// One-time backfill of the durable log-byte aggregates from the raw rows
+/// that predate them (the upgrade boot): every surviving `app_log` and
+/// `app_log_journal` line is counted once, per source, and the marker row
+/// commits in the same transaction, so a crash re-runs the whole source
+/// and a second boot adds nothing. Bytes already pruned from the rings
+/// before the upgrade cannot be recovered and stay uncounted.
+///
+/// Boot calls this right after `db::connect`, before the fleet log readers
+/// and the metrics tick spawn: no writer can interleave, so the snapshot
+/// and the marker are exact. Later calls no-op on the marker.
+pub async fn backfill_log_bytes(pool: &SqlitePool) -> sqlx::Result<()> {
+    for (source, table) in [
+        (LOG_BYTES_OTEL, "metrics.app_log"),
+        (LOG_BYTES_JOURNAL, "metrics.app_log_journal"),
+    ] {
+        let done: Option<String> =
+            sqlx::query_scalar("SELECT source FROM metrics.log_bytes_backfill WHERE source = ?")
+                .bind(source)
+                .fetch_optional(pool)
+                .await?;
+        if done.is_some() {
+            continue;
+        }
+        let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT app_id, environment_id, ts_us, LENGTH(CAST(body AS BLOB)) \
+                 FROM {table}"
+        )))
+        .fetch_all(pool)
+        .await?;
+        let mut grouped: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+        for (app_id, environment_id, ts_us, bytes) in rows {
+            *grouped
+                .entry((app_id, environment_id, log_hour_bucket(ts_us)))
+                .or_default() += bytes.max(0);
+        }
+        let mut tx = pool.begin().await?;
+        for ((app_id, environment_id, bucket), bytes) in &grouped {
+            sqlx::query(
+                "INSERT INTO metrics.app_log_bytes_hour \
+                 (app_id, environment_id, bucket_hour, source, bytes) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT(app_id, environment_id, bucket_hour, source) \
+                 DO UPDATE SET bytes = bytes + excluded.bytes",
+            )
+            .bind(app_id)
+            .bind(environment_id)
+            .bind(bucket)
+            .bind(source)
+            .bind(bytes)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("INSERT INTO metrics.log_bytes_backfill (source) VALUES (?)")
+            .bind(source)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
     Ok(())
 }
 
@@ -767,6 +1043,7 @@ const APP_ID_TELEMETRY_TABLES: &[&str] = &[
     "metrics.app_5xx_minute",
     "metrics.app_log",
     "metrics.app_log_journal",
+    "metrics.app_log_bytes_hour",
     "metrics.traffic_hour_status",
     "metrics.traffic_path_hour",
     "metrics.traffic_pageview_hour",
@@ -1266,6 +1543,120 @@ pub(super) mod tests {
             .await
             .expect("delete");
         assert!(dim_rows(pool).await.is_empty());
+    }
+    async fn log_byte_rows(pool: &SqlitePool, app_id: &str) -> Vec<(String, String, String, i64)> {
+        sqlx::query_as(
+            "SELECT bucket_hour, environment_id, source, bytes \
+             FROM metrics.app_log_bytes_hour WHERE app_id = ? \
+             ORDER BY bucket_hour, environment_id, source",
+        )
+        .bind(app_id)
+        .fetch_all(pool)
+        .await
+        .expect("read log bytes")
+    }
+
+    /// The durable `otel` totals follow the ring's replace semantics: a
+    /// replayed window recounts nothing, a rewritten window replaces, a
+    /// meter-only deep window counts without touching the ring, and the
+    /// one-time backfill counts surviving raw rows exactly once. Hourly
+    /// retention prunes the aggregates with `app_hour`.
+    #[tokio::test]
+    async fn log_bytes_replay_meter_backfill_and_prune_are_exact() {
+        let db = FileDb::new().await;
+        let pool = &db.pool;
+        let hour_us = 3_600_000_000_i64;
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-01-05T07:00:00Z")
+            .expect("valid")
+            .timestamp_micros();
+        let rows = vec![(ts + 1, "héllo".to_string()), (ts + 2, "x".to_string())];
+        replace_app_logs(pool, "app", "", ts, ts + hour_us, &rows)
+            .await
+            .expect("replace");
+        replace_app_logs(pool, "app", "", ts, ts + hour_us, &rows)
+            .await
+            .expect("replay");
+        assert_eq!(
+            log_byte_rows(pool, "app").await,
+            vec![(
+                "2026-01-05T07:00:00Z".to_string(),
+                String::new(),
+                "otel".to_string(),
+                7
+            )],
+            "replay must not double count (héllo is 6 UTF-8 bytes)"
+        );
+        // A rewritten window replaces the hour wholesale.
+        replace_app_logs(
+            pool,
+            "app",
+            "",
+            ts,
+            ts + hour_us,
+            &[(ts + 1, "ab".to_string())],
+        )
+        .await
+        .expect("rewrite");
+        assert_eq!(
+            log_byte_rows(pool, "app").await[0].3,
+            2,
+            "the rewrite replaces, never accumulates"
+        );
+        // Meter-only (deep replay): counts the old hour, twice is still once.
+        let old = vec![(ts - hour_us + 5, "old!".to_string())];
+        meter_app_log_window(pool, "app", "", ts - hour_us, ts, &old)
+            .await
+            .expect("meter");
+        meter_app_log_window(pool, "app", "", ts - hour_us, ts, &old)
+            .await
+            .expect("meter replay");
+        let got = log_byte_rows(pool, "app").await;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, "2026-01-05T06:00:00Z");
+        assert_eq!(got[0].3, 4);
+        // Raw rows written before the aggregates existed (direct inserts,
+        // as an older binary left them) backfill exactly once.
+        sqlx::query(
+            "INSERT INTO metrics.app_log (app_id, environment_id, ts_us, body) VALUES ('legacy', '', ?, 'raw→')",
+        )
+        .bind(ts + 9)
+        .execute(pool)
+        .await
+        .expect("seed legacy otel");
+        sqlx::query(
+            "INSERT INTO metrics.app_log_journal (app_id, environment_id, ts_us, stream, body) VALUES ('legacy', '', ?, 'stderr', 'jä')",
+        )
+        .bind(ts + 9)
+        .execute(pool)
+        .await
+        .expect("seed legacy journal");
+        backfill_log_bytes(pool).await.expect("backfill");
+        backfill_log_bytes(pool).await.expect("backfill again");
+        assert_eq!(
+            log_byte_rows(pool, "legacy").await,
+            vec![
+                (
+                    "2026-01-05T07:00:00Z".to_string(),
+                    String::new(),
+                    "journal".to_string(),
+                    3
+                ),
+                (
+                    "2026-01-05T07:00:00Z".to_string(),
+                    String::new(),
+                    "otel".to_string(),
+                    6
+                ),
+            ],
+            "raw→ is 6 UTF-8 bytes, jä is 3; counted once each"
+        );
+        // Hourly retention prunes aggregates with the counters they ride.
+        prune_app_hours(pool, "2026-01-05T07:00:00Z")
+            .await
+            .expect("prune hours");
+        let got = log_byte_rows(pool, "app").await;
+        assert_eq!(got.len(), 1, "the 06:00 aggregate prunes with its hour");
+        assert_eq!(got[0].0, "2026-01-05T07:00:00Z");
     }
 
     /// The app delete also purges the app's beacon-budget subjects

@@ -1,0 +1,8 @@
+### Operator action required
+
+- Usage consumers (e.g. Outer billing): `log_bytes` values are corrected by this release — fleet journal bytes are now counted, multibyte lines count UTF-8 bytes instead of characters, and hours previously truncated by the read cap report their full totals. The corrections reuse the same `recordId`s with larger values, so a consumer that dedupes on `(project, kind, window, recordId)` must accept a changed value for an existing `log_bytes` record from a pre-upgrade read (re-reading the affected hours and replacing the stored totals), or the correction will be dropped as a duplicate. No runner configuration changes are needed; on the first boot the runner backfills the durable aggregates once from the log lines still retained in its rings.
+
+### Fixed
+
+- Usage metering: `GET /v2/usage` `log_bytes` now counts every ingested log byte per project-hour — both the OTel `app_log` lines and the fleet stdout/stderr journal — instead of only the OTel ring. Totals come from durable hourly aggregates written with the lines themselves, so pruning either raw ring (24 h / 2,000 lines, or a project's log retention) no longer un-counts metered bytes, replayed ingest windows never double count, and deep-replay windows older than the ring still meter. Counts are UTF-8 bytes of the stored bodies (multibyte lines were previously undercounted by character count).
+- Usage paging: `log_bytes` pages are now bounded oldest-first in SQL by `since`, the cursor floor and the full `(window, project, kind)` keyset. The previous read scanned only the newest rows of the OTel ring, so a busy project's oldest hours in a window could be skipped entirely and its newest hour reported partial.
