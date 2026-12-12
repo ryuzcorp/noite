@@ -2,8 +2,13 @@
 //!
 //! Rows are served exactly as stored — secret-free by construction (the
 //! writers record who, what, where, and a fixed-word outcome, never a
-//! bearer, key, datum, or caller message). Callers need `instance:audit`
-//! (or `instance:admin`). The read itself is audited (`audit.read`).
+//! bearer, key, datum, or caller message) — plus each row's `label`: the
+//! label of the grant named by `grant_id`, resolved by a `LEFT JOIN` on
+//! `grant` at read time (for a minted project grant, the label Outer
+//! passed at mint, e.g. `mcp:commit`). Only the label is joined; the
+//! grant's digest never leaves the database. Callers need
+//! `instance:audit` (or `instance:admin`). The read itself is audited
+//! (`audit.read`).
 
 use axum::{
     extract::{Query, State},
@@ -33,6 +38,14 @@ pub struct AuditEntryView {
     pub actor_id: String,
     /// Grant used (empty for admin-socket rows).
     pub grant_id: String,
+    /// Label of the grant named by `grant_id`, when that grant row is
+    /// known and labeled: for a minted project grant, the label passed
+    /// at mint (e.g. `mcp:commit`); for the mint row itself, the minted
+    /// grant's label. Omitted when the grant is unknown (deleted, or a
+    /// non-grant id such as an OAuth client) or carries no label. Never
+    /// a bearer or digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// What happened (`grant.mint`, `project.create`, …).
     pub action: String,
     /// Project the mutation acted on, if any.
@@ -122,8 +135,10 @@ pub async fn read_audit(
     let project = query.project.as_deref().filter(|p| !p.is_empty());
     let rows: Vec<StoredAudit> = if let Some(project) = project {
         sqlx::query_as(
-            "SELECT id, ts, actor_id, grant_id, action, project_id, target_id, sha, scopes, outcome \
-             FROM audit_log WHERE id > ? AND project_id = ? ORDER BY id ASC LIMIT ?",
+            "SELECT a.id, a.ts, a.actor_id, a.grant_id, g.label AS grant_label, a.action, \
+             a.project_id, a.target_id, a.sha, a.scopes, a.outcome \
+             FROM audit_log a LEFT JOIN grant g ON g.id = a.grant_id \
+             WHERE a.id > ? AND a.project_id = ? ORDER BY a.id ASC LIMIT ?",
         )
         .bind(cursor)
         .bind(project)
@@ -132,8 +147,10 @@ pub async fn read_audit(
         .await
     } else {
         sqlx::query_as(
-            "SELECT id, ts, actor_id, grant_id, action, project_id, target_id, sha, scopes, outcome \
-             FROM audit_log WHERE id > ? ORDER BY id ASC LIMIT ?",
+            "SELECT a.id, a.ts, a.actor_id, a.grant_id, g.label AS grant_label, a.action, \
+             a.project_id, a.target_id, a.sha, a.scopes, a.outcome \
+             FROM audit_log a LEFT JOIN grant g ON g.id = a.grant_id \
+             WHERE a.id > ? ORDER BY a.id ASC LIMIT ?",
         )
         .bind(cursor)
         .bind(limit + 1)
@@ -196,6 +213,7 @@ struct StoredAudit {
     ts: String,
     actor_id: String,
     grant_id: String,
+    grant_label: Option<String>,
     action: String,
     project_id: Option<String>,
     target_id: Option<String>,
@@ -212,6 +230,7 @@ impl From<StoredAudit> for AuditEntryView {
             ts: row.ts,
             actor_id: row.actor_id,
             grant_id: row.grant_id,
+            label: row.grant_label.filter(|s| !s.is_empty()),
             action: row.action,
             project_id: row.project_id.filter(|s| !s.is_empty()),
             target_id: row.target_id.filter(|s| !s.is_empty()),
@@ -301,6 +320,161 @@ mod tests {
         .await;
         let denied = read_audit(&harness.state, &reader, AuditQuery::default()).await;
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        harness.finish().await;
+    }
+
+    /// The resource half of the gate: even a grant carrying
+    /// `instance:audit` reads nothing when it is project-scoped — the
+    /// audit trail is the service/admin plane only.
+    #[tokio::test]
+    async fn audit_read_needs_instance_resource_even_with_scope() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("audit-resource").await;
+        let project_grant = Access {
+            grant_id: "g-project".to_string(),
+            principal_id: new_id(),
+            scopes: vec![Scope::InstanceAudit],
+            resource: Resource::Project {
+                project_id: app.id.clone(),
+            },
+            expires_at: None,
+        };
+        let denied = read_audit(&harness.state, &project_grant, AuditQuery::default()).await;
+        assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+        harness.finish().await;
+    }
+
+    /// `GET /v2/audit` exposes the label of the grant each row names:
+    /// the mint row carries the minted grant's label, and a later
+    /// project action made with that grant carries the same label, so
+    /// Outer can attribute every action to the operation it minted for.
+    /// Unknown grants and unlabeled grants omit `label`, and neither
+    /// the bearer nor its digest ever appears.
+    #[tokio::test]
+    async fn audit_entries_carry_the_grant_label_without_secrets() {
+        let harness = Harness::new().await;
+        let pool = &harness.state.pool;
+        let app = harness.seed_app("audit-label").await;
+        let (scopes, resource) = (Scope::SERVICE_INSTANCE_SCOPES.to_vec(), Resource::Instance);
+        let service = grant_access(pool, &scopes, resource).await;
+        let minted = crate::api::farol_grants::mint_grant(
+            &harness.state,
+            &service,
+            crate::api::farol_grants::MintGrantBody {
+                project_id: app.id.clone(),
+                scopes: vec!["project:read".to_string()],
+                ttl_secs: None,
+                label: "mcp:commit".to_string(),
+            },
+        )
+        .await
+        .expect("mint");
+        // A project action with the minted grant, written the way the
+        // mutation paths write it (actor/grant/scopes from `Access`).
+        let minted_access = authority::authenticate(pool, &minted.bearer)
+            .await
+            .expect("db")
+            .expect("minted grant authenticates");
+        authority::write_audit(
+            pool,
+            &authority::AuditEntry {
+                actor_id: minted_access.principal_id.clone(),
+                grant_id: minted_access.grant_id.clone(),
+                action: "commit.create".to_string(),
+                project_id: Some(app.id.clone()),
+                target_id: None,
+                sha: None,
+                scopes: minted_access.scopes.clone(),
+                outcome: "ok".to_string(),
+            },
+        )
+        .await
+        .expect("seed project action");
+        // Rows naming no real grant, and a real grant with no label.
+        seed_rows(pool, "op-1", "g-unknown", 1).await;
+        let principal = new_id();
+        authority::create_principal(pool, &principal, "operator", "test")
+            .await
+            .expect("seed principal");
+        let (unlabeled_meta, _) = grants::create_grant(
+            pool,
+            &NewGrant {
+                principal_id: principal,
+                label: String::new(),
+                scopes: vec![Scope::ProjectRead],
+                resource: Resource::Project {
+                    project_id: app.id.clone(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint unlabeled grant");
+        authority::write_audit(
+            pool,
+            &authority::AuditEntry {
+                actor_id: "op-1".to_string(),
+                grant_id: unlabeled_meta.id.clone(),
+                action: "project.read".to_string(),
+                project_id: Some(app.id.clone()),
+                target_id: None,
+                sha: None,
+                scopes: vec![Scope::ProjectRead],
+                outcome: "ok".to_string(),
+            },
+        )
+        .await
+        .expect("seed unlabeled action");
+        let page = read_audit(
+            &harness.state,
+            &service,
+            AuditQuery {
+                project: Some(app.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reads");
+        let mint_row = page
+            .entries
+            .iter()
+            .find(|e| e.action == "grant.mint" && e.outcome == "ok")
+            .expect("mint row");
+        assert_eq!(mint_row.grant_id, minted.grant_id);
+        assert_eq!(mint_row.label.as_deref(), Some("mcp:commit"));
+        let action_row = page
+            .entries
+            .iter()
+            .find(|e| e.action == "commit.create")
+            .expect("project action row");
+        assert_eq!(action_row.label.as_deref(), Some("mcp:commit"));
+        let unlabeled_row = page
+            .entries
+            .iter()
+            .find(|e| e.grant_id == unlabeled_meta.id)
+            .expect("unlabeled row");
+        assert_eq!(unlabeled_row.label, None);
+        let text = serde_json::to_string(&page).expect("serializes");
+        assert!(!text.contains(&minted.bearer), "audit leaks the bearer");
+        assert!(
+            !text.contains(&authority::bearer_digest(&minted.bearer)),
+            "audit leaks the token digest"
+        );
+        // The unknown-grant row (unfiltered) omits `label` entirely.
+        let all = read_audit(&harness.state, &service, AuditQuery::default())
+            .await
+            .expect("reads all");
+        let unknown = all
+            .entries
+            .iter()
+            .find(|e| e.grant_id == "g-unknown")
+            .expect("unknown-grant row");
+        assert_eq!(unknown.label, None);
+        let unknown_json = serde_json::to_value(unknown).expect("serializes");
+        assert!(
+            unknown_json.get("label").is_none(),
+            "label omitted, not empty"
+        );
         harness.finish().await;
     }
 
@@ -496,6 +670,14 @@ mod tests {
         assert!(filtered_entries
             .iter()
             .all(|e| { e.get("projectId").and_then(|v| v.as_str()) == Some(app.id.as_str()) }));
+        // The mint rows carry the labels Outer passed at mint.
+        let mint_labels: Vec<&str> = filtered_entries
+            .iter()
+            .filter(|e| e.get("action").and_then(|v| v.as_str()) == Some("grant.mint"))
+            .filter_map(|e| e.get("label").and_then(|v| v.as_str()))
+            .collect();
+        assert!(mint_labels.contains(&"mcp:commit"), "{mint_labels:?}");
+        assert!(mint_labels.contains(&"mcp:ship"), "{mint_labels:?}");
         // A grant without the audit scope learns nothing; no bearer is 401.
         let narrow_principal = new_id();
         authority::create_principal(pool, &narrow_principal, "service", "test")

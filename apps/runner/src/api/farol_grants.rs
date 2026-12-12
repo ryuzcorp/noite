@@ -3,11 +3,21 @@
 //!
 //! A caller holding `instance:grants` (or `instance:admin`) on an instance
 //! grant mints a project-scoped bearer for **its own principal**: TTL at
-//! most 15 minutes (default 15), scopes a subset of the mintable project
-//! scopes the caller itself could use on that project, never
-//! `project:sandbox`, with a required human-meaningful label (for example
-//! `mcp:commit`). The bearer is shown once, at mint; the mint is audited,
-//! and every later use is audited by the mutation paths themselves.
+//! most 15 minutes (default 15), scopes capped at
+//! [`Scope::MINTABLE_PROJECT_SCOPES`], never `project:sandbox`, with a
+//! required human-meaningful label (for example `mcp:commit`). The bearer
+//! is shown once, at mint; the mint is audited, and every later use is
+//! audited by the mutation paths themselves.
+//!
+//! Scope ceiling (stack spec §4.3, "scopes are a subset of the caller's"):
+//! the minting privilege *is* the delegation. The service principal holds
+//! only `instance:*` scopes and no project scopes at all, so a literal
+//! subset-of-held-scopes reading would make service grant issuance
+//! impossible; instead a holder of `instance:grants`/`instance:admin` may
+//! mint any mintable project scope — the ceiling is the mintable set
+//! itself, which excludes `project:sandbox` and every `instance:*` scope
+//! for every caller, admins included. A caller without the minting
+//! privilege mints nothing, even for a project scope it holds itself.
 //!
 //! The caller's minting privilege is checked before the project lookup, so
 //! a caller that cannot mint learns nothing about whether the project
@@ -44,9 +54,11 @@ static GRANT_MINT_LIMITER: LazyLock<KeyRateLimiter> =
 pub struct MintGrantBody {
     /// Project the minted grant is scoped to.
     pub project_id: String,
-    /// Project scopes for the minted grant: a subset of
-    /// [`Scope::MINTABLE_PROJECT_SCOPES`] the caller could use there.
-    /// `project:sandbox` is never mintable.
+    /// Project scopes for the minted grant: any of
+    /// [`Scope::MINTABLE_PROJECT_SCOPES`] when the caller holds the
+    /// minting privilege (`instance:grants`/`instance:admin`); see the
+    /// module doc for the ceiling semantics. `project:sandbox` and every
+    /// `instance:*` scope are never mintable.
     pub scopes: Vec<String>,
     /// Lifetime in seconds (default 900, capped at 900 and at the caller's
     /// remaining lifetime).
@@ -392,6 +404,86 @@ mod tests {
         let expires = crate::models::parse_time(&minted.expires_at).expect("expires_at parses");
         let skew = (expires - chrono::Utc::now()).num_seconds();
         assert!(skew > 800 && skew <= 900, "ttl capped at 900s, got {skew}");
+        harness.finish().await;
+    }
+
+    /// The scope ceiling is the mintable set, delegated by the minting
+    /// privilege — not the caller's held project scopes. A service
+    /// grant holding only `instance:grants` (no project scope at all)
+    /// mints every mintable scope Outer needs, and even `instance:admin`
+    /// cannot mint `project:sandbox` or any `instance:*` scope.
+    #[tokio::test]
+    async fn mint_ceiling_is_the_mintable_set_for_a_grants_holder() {
+        let harness = Harness::new().await;
+        let app = harness.seed_app("mint-ceiling").await;
+        let minter = grant_access(
+            &harness.state.pool,
+            "service",
+            &[Scope::InstanceGrants],
+            Resource::Instance,
+            None,
+        )
+        .await;
+        for scope in Scope::MINTABLE_PROJECT_SCOPES {
+            assert!(
+                !minter.allows(*scope, Some(&app.id), None),
+                "minter itself holds no project scopes"
+            );
+            mint_grant(
+                &harness.state,
+                &minter,
+                MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: vec![scope.as_str().to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("mintable scope {} mints", scope.as_str()));
+        }
+        for bad in ["project:sandbox", "instance:audit", "instance:admin"] {
+            let denied = mint_grant(
+                &harness.state,
+                &minter,
+                MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: vec![bad.to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(denied, Err(ApiError::BadRequest(_))),
+                "{bad} refused for a grants holder"
+            );
+        }
+        let admin = grant_access(
+            &harness.state.pool,
+            "operator",
+            &[Scope::InstanceAdmin],
+            Resource::Instance,
+            None,
+        )
+        .await;
+        for bad in ["project:sandbox", "instance:grants"] {
+            let denied = mint_grant(
+                &harness.state,
+                &admin,
+                MintGrantBody {
+                    project_id: app.id.clone(),
+                    scopes: vec![bad.to_string()],
+                    ttl_secs: None,
+                    label: "mcp:commit".to_string(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(denied, Err(ApiError::BadRequest(_))),
+                "{bad} refused even for instance:admin"
+            );
+        }
         harness.finish().await;
     }
 
