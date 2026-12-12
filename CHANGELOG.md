@@ -10,6 +10,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 <!-- Pending release notes live in ## [Unreleased] directly; new notes go in changelog.d/<topic>.md and the release PR assembles both with `bun docker/changelog-release.ts`. -->
 
+## [0.3.0-beta.3] - 2026-12-12
+
+### Operator action required
+
+- Upgrade from 0.3.0-beta.2 in place by re-running the installer: `.env` and data volumes stay — no wipe/reinstall and no credential reissue (the wipe-and-reinstall path applies only from published 0.2.x, per the 0.3.0-beta.1 notes). The runner and every tenant fleet cold-boot behind the edge on restart, so expect a brief boot window. Tunnel installs: leave a hand-placed `compose.tunnel.yaml` overlay in the install directory where it is — since 0.3.0-beta.2 upgrades preserve and layer it automatically (alongside `compose.multi.yaml` when present), so the Cloudflare credentials mount survives the restart of the runner; no action is needed when the overlay is already in place.
+- Hosted publish gate: no configuration change is required, but note the behaviour change — the per-reviewable-file cap is now 1 MiB (was 256 KiB), with the 8 MiB total-reviewable-text and 16 MiB serialized-request caps unchanged, so chunky framework bundles deploy under full review instead of being refused at the gate.
+
+### Fixed
+
+- Hosted publish gate: deploys of apps with large framework chunks no longer refused at the publish gate when the complete manifest fits the raised caps — the per-reviewable-file cap is 1 MiB (was 256 KiB), with the 8 MiB total-reviewable-text and 16 MiB serialized-request caps unchanged, so chunky bundles travel in full for review instead of being refused or truncated.
+
 ## [0.3.0-beta.2] - 2026-12-12
 
 ### Operator action required
