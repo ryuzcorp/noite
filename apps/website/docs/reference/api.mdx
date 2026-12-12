@@ -44,8 +44,8 @@ That closed scope set is the whole service privilege: project lifecycle, limits,
 | `GET` | `/v2/projects?label=k=v` | List, optionally narrowed to projects carrying the label entry |
 | `GET` / `DELETE` | `/v2/projects/{id}` | One project; delete purges git, fleets, data, domains, and cache (`204` done, `202` still purging — `GET` reads `404` once the purge lands) |
 | `PATCH` | `/v2/projects/{id}/labels` | `set` upserts entries, `unset` removes them; at most 16 entries, keys `[a-z0-9.-]{1,64}`, values ≤ 128 bytes |
-| `POST` | `/v2/grants` | Mint a project-scoped bearer for one action: `projectId`, `scopes` (a subset of what the caller holds there, never `project:sandbox`), a required `label` (e.g. `mcp:commit`), and `ttlSecs` (default and ceiling 900 s, never outliving the caller's own grant). The bearer is shown once; the mint and every refusal are audited |
-| `GET` | `/v2/audit` | The audit trail, cursor-paged (`cursor`, `limit`, `project`). Rows are served exactly as written — who, what, where, outcome — never a bearer or secret; the read itself is audited |
+| `POST` | `/v2/grants` | `instance:grants` delegates project scopes without requiring the caller to hold them directly. Pass `projectId`, `scopes` (never `project:sandbox` or instance scopes), a required `label` (e.g. `mcp:commit`), and `ttlSecs` (default and ceiling 900 s, never outliving the caller's grant). The bearer is shown once; the mint and every refusal are audited |
+| `GET` | `/v2/audit` | Cursor-paged (`cursor`, `limit`, `project`). Includes the grant `label` when available, never the bearer or its digest. The read itself is audited |
 
 ## Scopes
 
@@ -75,7 +75,7 @@ when the edge never counted a request).
 | `PUT` | `/v2/projects/{id}/limits` | `instance:limits` |
 | `GET` | `/v2/projects/{id}/state` | `project:read` |
 | `PUT` | `/v2/projects/{id}/state` | `instance:state` |
-| `GET` | `/v2/projects/{id}/domains` | `project:read` (`verificationToken` only for domain managers) |
+| `GET` | `/v2/projects/{id}/domains` | `project:read` or `instance:domains`. Lists the TXT `challengeName` and, when `NOITE_CF_FALLBACK_HOST` is configured, `cnameTarget`. Only domain managers see the pending `verificationToken` |
 | `POST` / `POST …/verify` / `DELETE …/{host}` | `/v2/projects/{id}/domains…` | `instance:domains` |
 | `GET` | `/v2/projects/{id}/deployments`, `…/deployments/{deployment_id}`, `…/log`, `…/sync-status` | `project:read` |
 | `POST` | `/v2/projects/{id}/deployments`, `…/rollback` | `project:deploy` |
