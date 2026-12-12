@@ -289,12 +289,21 @@ ensure_swap() {
 }
 
 compose() {
+  local compose_files=(-f "$NOITE_DIR/compose.yaml")
   if is_multi_tenancy && [ -f "$NOITE_DIR/compose.multi.yaml" ]; then
-    docker compose -f "$NOITE_DIR/compose.yaml" -f "$NOITE_DIR/compose.multi.yaml" "$@"
-  else
-    docker compose -f "$NOITE_DIR/compose.yaml" "$@"
+    compose_files+=(-f "$NOITE_DIR/compose.multi.yaml")
   fi
+  if [ -f "$NOITE_DIR/compose.tunnel.yaml" ]; then
+    compose_files+=(-f "$NOITE_DIR/compose.tunnel.yaml")
+  fi
+  docker compose "${compose_files[@]}" "$@"
 }
+
+# Operator overlays preserved across upgrades: the multi-tenant cgroup
+# grant, and a hand-placed tunnel overlay that mounts the Cloudflare
+# credentials the runner needs when NOITE_INGRESS=tunnel. Dropping either
+# on upgrade recreates the container without them (503s, or a runner that
+# exits at boot on the missing credentials file).
 
 # Mirror the runner's parse_tenancy (and docker/lib.sh is_multi_tenancy):
 # explicit NOITE_TENANCY wins (blank = unset); otherwise a localhost-family
@@ -316,11 +325,22 @@ is_multi_tenancy() {
 }
 
 # The `-f` flags an operator must pass to reproduce `compose` above outside
-# the installer (empty on single installs, which get nothing new).
+# the installer (empty on single installs without a tunnel overlay).
 compose_hint() {
-  if is_multi_tenancy; then
-    printf '%s' "-f compose.yaml -f compose.multi.yaml"
+  local hint=""
+  if is_multi_tenancy && [ -f "$NOITE_DIR/compose.multi.yaml" ]; then
+    hint="-f compose.yaml -f compose.multi.yaml"
   fi
+  if [ -f "$NOITE_DIR/compose.tunnel.yaml" ]; then
+    if [ -n "$hint" ]; then
+      hint="$hint -f compose.tunnel.yaml"
+    elif is_multi_tenancy; then
+      hint="-f compose.yaml -f compose.tunnel.yaml"
+    else
+      hint="-f compose.tunnel.yaml"
+    fi
+  fi
+  printf '%s' "$hint"
 }
 
 check_ports() {
