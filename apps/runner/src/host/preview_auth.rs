@@ -41,7 +41,7 @@ use axum::{
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-use crate::api::farol_auth::{self, AuthLimits};
+use crate::api::v2::auth::{self, AuthLimits};
 use crate::authority::{self, Access, Scope};
 use crate::config::is_localhost_domain;
 use crate::models::{new_id, now_iso};
@@ -430,7 +430,7 @@ fn signin_bounce(host: &str, ret: &str) -> Response {
 }
 
 fn auth_unavailable() -> Response {
-    farol_auth::deny(
+    auth::deny(
         StatusCode::SERVICE_UNAVAILABLE,
         "authority_unavailable",
         "Runner authority unavailable",
@@ -462,7 +462,7 @@ async fn preview_auth(
     if host.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let token = match farol_auth::session_token_from(&headers) {
+    let token = match auth::session_token_from(&headers) {
         Some(token) => token,
         None => return signin_bounce(&host, &q.ret),
     };
@@ -904,8 +904,8 @@ async fn backstop(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
-    let key = farol_auth::client_ip(req.headers(), peer);
-    if let Some(denied) = farol_auth::limited(&limits, &key).await {
+    let key = auth::client_ip(req.headers(), peer);
+    if let Some(denied) = auth::limited(&limits, &key).await {
         return denied;
     }
     next.run(req).await
@@ -951,7 +951,7 @@ pub async fn preview_host_shadowed(
 /// with the visitor's passkey session and one-time codes, and a browser
 /// following the gate redirect carries no bearer.
 pub fn router(state: &AppState) -> axum::Router<AppState> {
-    let limits = farol_auth::limits_for(state);
+    let limits = auth::limits_for(state);
     axum::Router::new()
         .route(PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
         .route(PREVIEW_EXCHANGE_PATH, axum::routing::get(preview_exchange))

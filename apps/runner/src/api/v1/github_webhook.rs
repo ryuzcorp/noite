@@ -64,7 +64,7 @@ const MAX_EVENT_LEN: usize = 64;
 
 /// The delivery-log shape for fresh databases and tests. The parent applies
 /// it at boot; statements are idempotent CREATEs.
-pub const DELIVERY_SCHEMA: &str = include_str!("../../schema.github.sql");
+pub const DELIVERY_SCHEMA: &str = include_str!("../../../schema.github.sql");
 
 /// Apply [`DELIVERY_SCHEMA`] on a pool. Idempotent; safe to run on every boot
 /// next to `schema.sql`.

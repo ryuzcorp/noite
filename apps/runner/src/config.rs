@@ -2150,7 +2150,7 @@ const TRANSFER_IMPORT_MAX_BYTES_CEILING: u64 = 100 * 1024 * 1024 * 1024 * 1024;
 pub struct Config {
     pub bind: String,
     pub runner_token: String,
-    pub(crate) dashboard_origins: crate::api::farol::DashboardOrigins,
+    pub(crate) dashboard_origins: crate::api::v2::DashboardOrigins,
     /// Instance KEK root for sealed rows (SPEC-V2 §2, §4.2). `None` until
     /// boot loads it (`master_key::load_or_init`, then set here before any
     /// bucket mutation). [`MasterKey`]'s `Debug` redacts, so this field never
@@ -2849,7 +2849,7 @@ impl Config {
         let cfg = Self {
             bind: env_or(&["RUNNER_BIND"], "0.0.0.0:8080"),
             runner_token,
-            dashboard_origins: crate::api::farol::DashboardOrigins::parse(
+            dashboard_origins: crate::api::v2::DashboardOrigins::parse(
                 env::var("NOITE_DASHBOARD_ORIGINS").ok().as_deref(),
             )?,
             database_url,
@@ -3859,7 +3859,7 @@ pub(crate) fn config_for_tests() -> Config {
     Config {
         bind: "127.0.0.1:0".into(),
         runner_token: "test-token".into(),
-        dashboard_origins: crate::api::farol::DashboardOrigins::default(),
+        dashboard_origins: crate::api::v2::DashboardOrigins::default(),
         master_key: Some(crate::host::master_key::test_key()),
         github_api_base: "https://api.github.com".into(),
         database_url: "sqlite::memory:".into(),

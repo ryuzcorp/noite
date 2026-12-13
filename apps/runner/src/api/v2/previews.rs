@@ -24,8 +24,8 @@ use crate::authority::{Access, Scope};
 use crate::deployment_target::{AdvanceOutcome, TargetIntent};
 use crate::AppState;
 
-use super::farol_ops::TargetSummary;
-use super::farol_projects::TargetAttempt;
+use super::ops::TargetSummary;
+use super::projects::TargetAttempt;
 
 /// POST body: what to preview — a branch as `refs/heads/<branch>` or a bare
 /// branch name (`main` for `refs/heads/main`), or a draft as
@@ -540,7 +540,7 @@ pub async fn list_previews(
     access: &Access,
     project: &str,
 ) -> Result<Vec<TargetSummary>, ApiError> {
-    let targets = super::farol_ops::list_targets(state, access, project).await?;
+    let targets = super::ops::list_targets(state, access, project).await?;
     Ok(targets
         .into_iter()
         .filter(|t| t.kind == "preview")

@@ -36,7 +36,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::farol_ingest::KeyRateLimiter;
+use super::ingest::KeyRateLimiter;
 use crate::api_error::ApiError;
 use crate::authority::{self, Access, Scope};
 use crate::host::{builds, forge};

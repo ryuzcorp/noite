@@ -57,7 +57,7 @@ use crate::deployment_target::{PinReason, TargetKind};
 use crate::service;
 use crate::AppState;
 
-use super::farol_projects::{Project, TargetAttempt};
+use super::projects::{Project, TargetAttempt};
 
 /// Default page size for `GET .../deployments`.
 const DEFAULT_LIMIT: u16 = 50;
@@ -533,7 +533,7 @@ async fn require_mutation(
             crate::authority::Resource::Project { project_id } => project_id == project,
             crate::authority::Resource::Target { project_id, .. } => project_id == project,
         };
-        if own && super::farol_data::auditable_id(project) {
+        if own && super::data::auditable_id(project) {
             audit_mutation(pool, access, action, project, None, None, "denied").await;
         }
         return Err(ApiError::forbidden("grant does not allow this operation"));
@@ -1072,8 +1072,8 @@ async fn resolve_env_address(
             crate::authority::Resource::Target { project_id, .. } => project_id == project,
         };
         if own
-            && super::farol_data::auditable_id(project)
-            && !target.is_some_and(|t| !super::farol_data::auditable_id(t))
+            && super::data::auditable_id(project)
+            && !target.is_some_and(|t| !super::data::auditable_id(t))
         {
             audit_mutation(&state.pool, access, action, project, target, None, "denied").await;
         }

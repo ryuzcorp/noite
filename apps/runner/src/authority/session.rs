@@ -34,7 +34,7 @@ pub const INVITE_TTL_SECS: i64 = 7 * 86400;
 pub const CHALLENGE_TTL_SECS: i64 = 300;
 
 /// The session cookie name. `__Host-` requires Secure + Path=/ + no Domain,
-/// which the setter in `api::farol_auth` always sends together.
+/// which the setter in `api::v2::auth` always sends together.
 pub const SESSION_COOKIE: &str = "__Host-noite_session";
 
 // ---------------------------------------------------------------------------

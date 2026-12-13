@@ -2,7 +2,7 @@
 //! tail, and one deployment-scoped build stream. Mounted by the parent
 //! `farol` router behind its grant middleware: handlers consume the
 //! middleware's `Extension<Access>` at open (scope before existence), capture
-//! the bearer via the shared `super::farol::bearer` helper, and re-check it
+//! the bearer via the shared `super::bearer` helper, and re-check it
 //! twice per delivery — once per producer tick (prompt termination, also on
 //! idle heartbeats with nothing to emit) and once per frame at the yield
 //! boundary (backlog buffered before a revocation is discarded, never
@@ -384,7 +384,7 @@ async fn events_stream(
         Ok(app) => app,
         Err(e) => return e.into_response(),
     };
-    let Some(token) = super::farol::bearer(&headers).map(str::to_string) else {
+    let Some(token) = super::bearer(&headers).map(str::to_string) else {
         return unauthorized();
     };
     // The query param wins; the header lets standard `EventSource`
@@ -672,7 +672,7 @@ async fn logs_stream(
         Ok(source) => source,
         Err(e) => return e.into_response(),
     };
-    let Some(token) = super::farol::bearer(&headers).map(str::to_string) else {
+    let Some(token) = super::bearer(&headers).map(str::to_string) else {
         return unauthorized();
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, anyhow::Error>>(16);
@@ -843,7 +843,7 @@ pub async fn deployment_stream(
     ) {
         return ApiError::forbidden("grant does not allow this deployment").into_response();
     }
-    let Some(token) = super::farol::bearer(&headers).map(str::to_string) else {
+    let Some(token) = super::bearer(&headers).map(str::to_string) else {
         return unauthorized();
     };
     let pool = state.pool.clone();
@@ -961,7 +961,7 @@ mod tests {
     /// The real combined v2 router: the parent's grant middleware manages the
     /// `Extension<Access>`, so these tests exercise the production auth path.
     fn combined(state: &AppState) -> axum::Router {
-        super::super::farol::router(state, Default::default()).with_state(state.clone())
+        super::super::router(state, Default::default()).with_state(state.clone())
     }
 
     async fn status(router: &axum::Router, req: Request<Body>) -> (StatusCode, String) {

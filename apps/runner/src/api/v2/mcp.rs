@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use crate::{api_error::ApiError, authority::Access, replay_scenario::service as replay, AppState};
 
-use super::farol_projects::PageRequest;
-use super::{farol_data, farol_ops, farol_previews, farol_projects, farol_sandbox};
+use super::projects::PageRequest;
+use super::{data, ops, previews, projects, sandbox};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -327,13 +327,13 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             let Ok(page) = serde_json::from_value::<PageRequest>(arguments) else {
                 return rpc_error(id, -32602, "Invalid pagination parameters");
             };
-            call_result(farol_projects::list_projects(state, access, page).await)
+            call_result(projects::list_projects(state, access, page).await)
         }
         "get_project" => {
             let Ok(args) = serde_json::from_value::<ProjectArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId");
             };
-            call_result(farol_projects::get_project(state, access, &args.project_id).await)
+            call_result(projects::get_project(state, access, &args.project_id).await)
         }
         "deploy_status" | "deploy_log" => {
             let Ok(args) = serde_json::from_value::<DeployArgs>(arguments) else {
@@ -341,7 +341,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             };
             if name == "deploy_status" {
                 call_result(
-                    farol_projects::deployment_status(
+                    projects::deployment_status(
                         state,
                         access,
                         &args.project_id,
@@ -351,13 +351,8 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 )
             } else {
                 call_result(
-                    farol_projects::deployment_log(
-                        state,
-                        access,
-                        &args.project_id,
-                        &args.deployment_id,
-                    )
-                    .await,
+                    projects::deployment_log(state, access, &args.project_id, &args.deployment_id)
+                        .await,
                 )
             }
         }
@@ -366,11 +361,11 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId and sha");
             };
             call_result(
-                farol_projects::trigger_deployment(
+                projects::trigger_deployment(
                     state,
                     access,
                     &args.project_id,
-                    farol_projects::TriggerDeploymentBody {
+                    projects::TriggerDeploymentBody {
                         sha: args.sha,
                         intent: None,
                         idempotency_key: args.idempotency_key,
@@ -384,11 +379,11 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId and sha");
             };
             call_result(
-                farol_projects::rollback_target(
+                projects::rollback_target(
                     state,
                     access,
                     &args.project_id,
-                    farol_projects::TriggerRollbackBody { sha: args.sha },
+                    projects::TriggerRollbackBody { sha: args.sha },
                 )
                 .await,
             )
@@ -397,21 +392,20 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             let Ok(args) = serde_json::from_value::<SyncStatusArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId");
             };
-            call_result(farol_projects::project_sync_status(state, access, &args.project_id).await)
+            call_result(projects::project_sync_status(state, access, &args.project_id).await)
         }
         "list_previews" => {
             let Ok(args) = serde_json::from_value::<SyncStatusArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId");
             };
-            call_result(farol_previews::list_previews(state, access, &args.project_id).await)
+            call_result(previews::list_previews(state, access, &args.project_id).await)
         }
         "create_preview" => {
             let Ok(args) = serde_json::from_value::<CreatePreviewArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId and sourceRef");
             };
             call_result(
-                farol_previews::create_preview(state, access, &args.project_id, &args.source_ref)
-                    .await,
+                previews::create_preview(state, access, &args.project_id, &args.source_ref).await,
             )
         }
         "delete_preview" => {
@@ -419,8 +413,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId and targetId");
             };
             call_result(
-                farol_previews::delete_preview(state, access, &args.project_id, &args.target_id)
-                    .await,
+                previews::delete_preview(state, access, &args.project_id, &args.target_id).await,
             )
         }
         "get_preview_url" => {
@@ -428,7 +421,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId and targetId");
             };
             call_result(
-                farol_previews::get_preview(state, access, &args.project_id, &args.target_id).await,
+                previews::get_preview(state, access, &args.project_id, &args.target_id).await,
             )
         }
         "replay_run" => {
@@ -469,30 +462,29 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             )
         }
         "sandbox_open" => {
-            let Ok(args) = serde_json::from_value::<farol_sandbox::mcp::OpenArgs>(arguments) else {
+            let Ok(args) = serde_json::from_value::<sandbox::mcp::OpenArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId, sha and image");
             };
-            call_result(farol_sandbox::mcp::sandbox_open(state, access, args).await)
+            call_result(sandbox::mcp::sandbox_open(state, access, args).await)
         }
         "sandbox_exec" => {
-            let Ok(args) = serde_json::from_value::<farol_sandbox::mcp::ExecArgs>(arguments) else {
+            let Ok(args) = serde_json::from_value::<sandbox::mcp::ExecArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId, sandboxId and op");
             };
-            call_result(farol_sandbox::mcp::sandbox_exec(state, access, args).await)
+            call_result(sandbox::mcp::sandbox_exec(state, access, args).await)
         }
         "sandbox_ports" => {
-            let Ok(args) = serde_json::from_value::<farol_sandbox::mcp::PortsArgs>(arguments)
-            else {
+            let Ok(args) = serde_json::from_value::<sandbox::mcp::PortsArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId, sandboxId and op");
             };
-            call_result(farol_sandbox::mcp::sandbox_ports(state, access, args).await)
+            call_result(sandbox::mcp::sandbox_ports(state, access, args).await)
         }
         "app_logs" => {
             let Ok(args) = serde_json::from_value::<AppLogsArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId");
             };
             call_result(
-                farol_ops::app_log_history(
+                ops::app_log_history(
                     state,
                     access,
                     &args.project_id,
@@ -508,7 +500,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             };
             match args.fingerprint {
                 Some(fingerprint) => call_result(
-                    farol_ops::error_detail(
+                    ops::error_detail(
                         state,
                         access,
                         &args.project_id,
@@ -518,7 +510,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                     .await,
                 ),
                 None => call_result(
-                    farol_ops::error_list(
+                    ops::error_list(
                         state,
                         access,
                         &args.project_id,
@@ -535,13 +527,8 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId");
             };
             call_result(
-                farol_ops::list_env_masked(
-                    state,
-                    access,
-                    &args.project_id,
-                    args.target_id.as_deref(),
-                )
-                .await,
+                ops::list_env_masked(state, access, &args.project_id, args.target_id.as_deref())
+                    .await,
             )
         }
         "env_set" => {
@@ -549,7 +536,7 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
                 return rpc_error(id, -32602, "Expected projectId, name and value");
             };
             call_result(
-                farol_ops::set_env_var(
+                ops::set_env_var(
                     state,
                     access,
                     &args.project_id,
@@ -562,10 +549,10 @@ async fn call(state: &AppState, access: &Access, id: Value, params: Value) -> Re
             )
         }
         "d1_query" => {
-            let Ok(args) = serde_json::from_value::<farol_data::mcp::D1QueryArgs>(arguments) else {
+            let Ok(args) = serde_json::from_value::<data::mcp::D1QueryArgs>(arguments) else {
                 return rpc_error(id, -32602, "Expected projectId, database and sql");
             };
-            call_result(farol_data::mcp::d1_query(state, access, args).await)
+            call_result(data::mcp::d1_query(state, access, args).await)
         }
         _ => return rpc_error(id, -32602, "Unknown tool"),
     };

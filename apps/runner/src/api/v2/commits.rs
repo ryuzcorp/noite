@@ -49,7 +49,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::farol_ingest::KeyRateLimiter;
+use super::ingest::KeyRateLimiter;
 use crate::api_error::ApiError;
 use crate::authority::{Access, Scope};
 use crate::host::{exec, forge, git_http, git_identity, source, web_commit};
@@ -518,7 +518,7 @@ pub fn router() -> Router<AppState> {
 /// 25 MiB-decoded body budget instead of the 64 KiB one. Mounted beside the
 /// `/v2` router, never inside it.
 pub fn commit_router(state: &AppState) -> Router<AppState> {
-    use crate::api::farol::{check_origin, grant, response_policy, DashboardOrigins};
+    use crate::api::v2::{check_origin, grant, response_policy, DashboardOrigins};
     let origins: DashboardOrigins = state.config.dashboard_origins.clone();
     Router::new()
         .route(
@@ -528,7 +528,7 @@ pub fn commit_router(state: &AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
         .layer(DefaultBodyLimit::max(web_commit::MAX_COMMIT_BODY_BYTES))
         .layer(middleware::from_fn(response_policy))
-        .layer(crate::api::farol::dashboard_cors(&origins))
+        .layer(crate::api::v2::dashboard_cors(&origins))
         .layer(middleware::from_fn_with_state(origins, check_origin))
 }
 

@@ -50,7 +50,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::farol_ingest::KeyRateLimiter;
+use super::ingest::KeyRateLimiter;
 use crate::authority::webauthn::{self, Rp};
 use crate::authority::{
     self, bearer_digest, create_entitlement, held_access, list_credentials, mint_token,

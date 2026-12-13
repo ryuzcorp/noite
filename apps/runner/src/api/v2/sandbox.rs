@@ -1085,7 +1085,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("memory pool");
-        sqlx::raw_sql(include_str!("../../schema.sql"))
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
             .execute(&pool)
             .await
             .expect("base schema");
@@ -1143,7 +1143,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("memory pool");
-        sqlx::raw_sql(include_str!("../../schema.sql"))
+        sqlx::raw_sql(include_str!("../../../schema.sql"))
             .execute(&pool)
             .await
             .expect("base schema");

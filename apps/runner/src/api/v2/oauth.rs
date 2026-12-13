@@ -32,7 +32,7 @@ use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::api::farol_auth::{
+use crate::api::v2::auth::{
     client_ip, db_unavailable, deny, limited, limits_for, no_store, page, page_with_form_action,
     parse_scope_list, resource_from_wire, same_origin, session_token_from, AuthError, AuthLimits,
     PeerIp, SessionAccess, AUTH_BODY_MAX,
@@ -43,7 +43,7 @@ use crate::authority::{
     write_audit, Access, AuditEntry, NewGrant, Resource, Scope,
 };
 
-use super::farol_ingest::KeyRateLimiter;
+use super::ingest::KeyRateLimiter;
 use crate::AppState;
 
 /// The native dashboard's fixed client id, and its exact redirect allow-list.

@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::LazyLock, time::Duration, time::Instant};
 
 use crate::{
-    api::farol_ingest::KeyRateLimiter,
+    api::v2::ingest::KeyRateLimiter,
     authority::{self, Access, Resource, Scope},
     models::now_iso,
     AppState,
@@ -347,7 +347,7 @@ fn enc(value: &str) -> String {
 /// disabled-principal sessions all read as `None` — the page falls back to
 /// the headless instructions instead of distinguishing session failures.
 async fn browser_session(state: &AppState, headers: &HeaderMap) -> Option<(String, String)> {
-    let token = crate::api::farol_auth::session_token_from(headers)?;
+    let token = crate::api::v2::auth::session_token_from(headers)?;
     let info = crate::authority::load_session(&state.pool, &token)
         .await
         .ok()??;
@@ -1018,7 +1018,7 @@ pub async fn login_decision_handler(
     headers: HeaderMap,
     Form(form): Form<DecisionBody>,
 ) -> impl IntoResponse {
-    if !crate::api::farol_auth::same_origin(&state, &headers) {
+    if !crate::api::v2::auth::same_origin(&state, &headers) {
         return err(
             StatusCode::FORBIDDEN,
             "forbidden",

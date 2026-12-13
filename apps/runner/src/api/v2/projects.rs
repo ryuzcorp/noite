@@ -53,7 +53,7 @@ use crate::deployment_target::TargetDeployStatus;
 use crate::models::{AppStatus, DesiredState};
 use crate::AppState;
 
-use super::farol_ops::PutLimitsBody;
+use super::ops::PutLimitsBody;
 
 /// Default page size for `GET /v2/projects`.
 const DEFAULT_LIMIT: u16 = 50;

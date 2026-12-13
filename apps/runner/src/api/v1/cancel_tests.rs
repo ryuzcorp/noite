@@ -5,7 +5,7 @@
 
 use axum::http::StatusCode;
 
-use super::tests::Harness;
+use crate::api::tests::Harness;
 
 /// Pre-create an in-flight deploy row, the way callers do before spawning the
 /// pipeline (`upsert_deploy` is the one writer).

@@ -1,5 +1,30 @@
 //! Public control-plane boundary. Runner grants never pass through the
 //! previous control worker, and the runner master key is not a bearer token.
+pub(crate) mod audit;
+pub(crate) mod auth;
+pub(crate) mod builds;
+pub(crate) mod commits;
+pub(crate) mod data;
+pub(crate) mod fence;
+pub(crate) mod grants;
+pub(crate) mod hosted;
+pub(crate) mod ingest;
+mod mcp;
+pub(crate) mod oauth;
+mod ops;
+mod pairing;
+mod previews;
+pub(crate) mod projects;
+mod replay;
+mod sandbox;
+mod snapshots;
+mod streams;
+mod transfer;
+mod usage;
+mod workflows;
+
+pub(crate) use data::auditable_id;
+
 use std::sync::Arc;
 
 use axum::{
@@ -19,12 +44,6 @@ use utoipa::{
 };
 
 use crate::{authority, AppState};
-
-use super::{
-    farol_audit, farol_builds, farol_commits, farol_data, farol_fence, farol_grants, farol_hosted,
-    farol_mcp, farol_ops, farol_pairing, farol_previews, farol_projects, farol_replay,
-    farol_sandbox, farol_snapshots, farol_streams, farol_transfer, farol_usage, farol_workflows,
-};
 
 #[derive(Serialize, ToSchema)]
 struct ErrorBody {
@@ -120,7 +139,7 @@ pub(crate) async fn response_policy(req: Request, next: Next) -> Response {
     // whose backends legitimately run longer (streaming R2 bodies, D1/R2
     // mutations). The budget bounds the client's wait; spawned mutation
     // tasks always run to completion and audit.
-    let budget = farol_data::route_budget(req.method(), req.uri().path());
+    let budget = data::route_budget(req.method(), req.uri().path());
     let mut res = match tokio::time::timeout(budget, next.run(req)).await {
         Ok(res) if !res.status().is_client_error() && !res.status().is_server_error() => res,
         Ok(res)
@@ -237,25 +256,25 @@ static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::ne
 
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
-    api.merge(farol_projects::ProjectApi::openapi());
-    api.merge(farol_audit::AuditApi::openapi());
-    api.merge(farol_grants::GrantsApi::openapi());
-    api.merge(farol_ops::OpsApi::openapi());
-    api.merge(farol_builds::BuildsApi::openapi());
-    api.merge(farol_commits::CommitsApi::openapi());
-    api.merge(farol_fence::FenceApi::openapi());
-    api.merge(farol_pairing::PairingApi::openapi());
-    api.merge(farol_replay::ReplayApi::openapi());
-    api.merge(farol_previews::PreviewApi::openapi());
-    api.merge(farol_sandbox::SandboxApi::openapi());
-    api.merge(farol_snapshots::SnapshotApi::openapi());
-    api.merge(farol_streams::StreamsApi::openapi());
-    api.merge(farol_transfer::TransferApi::openapi());
-    api.merge(farol_usage::UsageApi::openapi());
-    api.merge(farol_workflows::WorkflowsApi::openapi());
-    api.merge(farol_data::DataApi::openapi());
-    api.merge(super::farol_auth::AuthApi::openapi());
-    api.merge(super::farol_oauth::OAuthApi::openapi());
+    api.merge(projects::ProjectApi::openapi());
+    api.merge(audit::AuditApi::openapi());
+    api.merge(grants::GrantsApi::openapi());
+    api.merge(ops::OpsApi::openapi());
+    api.merge(builds::BuildsApi::openapi());
+    api.merge(commits::CommitsApi::openapi());
+    api.merge(fence::FenceApi::openapi());
+    api.merge(pairing::PairingApi::openapi());
+    api.merge(replay::ReplayApi::openapi());
+    api.merge(previews::PreviewApi::openapi());
+    api.merge(sandbox::SandboxApi::openapi());
+    api.merge(snapshots::SnapshotApi::openapi());
+    api.merge(streams::StreamsApi::openapi());
+    api.merge(transfer::TransferApi::openapi());
+    api.merge(usage::UsageApi::openapi());
+    api.merge(workflows::WorkflowsApi::openapi());
+    api.merge(data::DataApi::openapi());
+    api.merge(auth::AuthApi::openapi());
+    api.merge(oauth::OAuthApi::openapi());
     api.components
         .get_or_insert_with(Default::default)
         .add_security_scheme(
@@ -306,39 +325,42 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
     // the refusal is mechanical at the router and covered by
     // `farol_hosted` tests. The guard layers sit inside the scoped-grant
     // layer, so unauthenticated callers still read 401 first.
-    let refuse = || middleware::from_fn_with_state(state.clone(), farol_hosted::refuse_hosted);
+    let refuse = || middleware::from_fn_with_state(state.clone(), hosted::refuse_hosted);
     Router::new()
-        .merge(farol_projects::router())
-        .merge(farol_audit::router())
-        .merge(farol_builds::router())
-        .merge(farol_commits::router())
-        .merge(farol_fence::router())
-        .merge(farol_grants::router())
-        .merge(farol_previews::router())
-        .merge(farol_ops::router())
-        .merge(farol_replay::router().route_layer(refuse()))
-        .merge(farol_sandbox::router().route_layer(refuse()))
-        .merge(farol_snapshots::router())
-        .merge(farol_streams::router())
-        .merge(farol_transfer::router())
-        .merge(farol_usage::router())
-        .merge(farol_workflows::router())
-        .merge(farol_data::router())
-        .merge(farol_pairing::authenticated_router().route_layer(refuse()))
+        .merge(projects::router())
+        .merge(audit::router())
+        .merge(builds::router())
+        .merge(commits::router())
+        .merge(fence::router())
+        .merge(grants::router())
+        .merge(previews::router())
+        .merge(ops::router())
+        .merge(replay::router().route_layer(refuse()))
+        .merge(sandbox::router().route_layer(refuse()))
+        .merge(snapshots::router())
+        .merge(streams::router())
+        .merge(transfer::router())
+        .merge(usage::router())
+        .merge(workflows::router())
+        .merge(data::router())
+        .merge(pairing::authenticated_router().route_layer(refuse()))
         // Invites mint human access: operator-only over loopback on hosted
         // installs, untouched elsewhere.
-        .merge(super::farol_auth::authenticated_router().route_layer(
-            middleware::from_fn_with_state(state.clone(), farol_hosted::loopback_only),
-        ))
-        .merge(super::farol_oauth::authenticated_router().route_layer(refuse()))
+        .merge(
+            auth::authenticated_router().route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                hosted::loopback_only,
+            )),
+        )
+        .merge(oauth::authenticated_router().route_layer(refuse()))
         .merge(
             Router::new()
-                .route("/v2/mcp", post(farol_mcp::handle))
+                .route("/v2/mcp", post(mcp::handle))
                 .route_layer(refuse()),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
-        .merge(farol_pairing::router().route_layer(refuse()))
-        .merge(farol_replay::public_router().route_layer(refuse()))
+        .merge(pairing::router().route_layer(refuse()))
+        .merge(replay::public_router().route_layer(refuse()))
         // The OpenAPI document is static — the same bytes as the committed
         // snapshot — so third-party clients fetch it before pairing. Still
         // behind the origin allowlist and CORS below, just not the grant.

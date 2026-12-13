@@ -357,10 +357,10 @@ mod tests {
         let app = harness.seed_app("audit-label").await;
         let (scopes, resource) = (Scope::SERVICE_INSTANCE_SCOPES.to_vec(), Resource::Instance);
         let service = grant_access(pool, &scopes, resource).await;
-        let minted = crate::api::farol_grants::mint_grant(
+        let minted = crate::api::v2::grants::mint_grant(
             &harness.state,
             &service,
-            crate::api::farol_grants::MintGrantBody {
+            crate::api::v2::grants::MintGrantBody {
                 project_id: app.id.clone(),
                 scopes: vec!["project:read".to_string()],
                 ttl_secs: None,
@@ -597,13 +597,13 @@ mod tests {
         // audited reads below.
         let app = harness.seed_app("audit-http").await;
         for label in ["mcp:commit", "mcp:ship"] {
-            crate::api::farol_grants::mint_grant(
+            crate::api::v2::grants::mint_grant(
                 &harness.state,
                 &authority::authenticate(pool, &service)
                     .await
                     .expect("db")
                     .expect("service authenticates"),
-                crate::api::farol_grants::MintGrantBody {
+                crate::api::v2::grants::MintGrantBody {
                     project_id: app.id.clone(),
                     scopes: vec!["project:read".to_string()],
                     ttl_secs: None,

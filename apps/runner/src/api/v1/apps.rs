@@ -162,7 +162,7 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
         "tenancy": state.config.tenancy.as_str(),
         // Stack spec §4.10: the hosted profile serves strangers through the
         // service principal only, so the human/developer surfaces refuse.
-        "hosted": crate::api::farol_hosted::ready_surface(state.config.tenancy.is_hosted()),
+        "hosted": crate::api::v2::hosted::ready_surface(state.config.tenancy.is_hosted()),
         // Shared-domain cookie isolation: on by default in hosted, so off
         // there means an explicit opt-out (warned at boot). Informational
         // only — never fails the gate — but visible next to the tenancy.

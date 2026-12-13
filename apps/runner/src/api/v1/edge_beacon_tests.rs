@@ -13,7 +13,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, StatusCode};
 use tower::ServiceExt;
 
-use super::tests::Harness;
+use crate::api::tests::Harness;
 use crate::models::{App, EnvironmentKind};
 
 const UA: &str =

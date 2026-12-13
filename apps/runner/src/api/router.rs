@@ -267,15 +267,15 @@ pub fn router_with_github(
         ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .merge(api::farol::router(
+        .merge(api::v2::router(
             &state,
             state.config.dashboard_origins.clone(),
         ))
         // The large-body v2 commits route carries its own middleware stack
         // (scoped grant, response policy, dashboard CORS + origin check)
         // with a 25 MiB-decoded body budget instead of the `/v2` 64 KiB one.
-        .merge(api::farol_commits::commit_router(&state))
-        .merge(api::farol_ingest::router().layer(CorsLayer::permissive()))
+        .merge(api::v2::commits::commit_router(&state))
+        .merge(api::v2::ingest::router().layer(CorsLayer::permissive()))
         // Stock-`void`-CLI compatibility (SPEC-V2 §13, spike): Void platform
         // paths live where the CLI expects them, outside the v1 bearer and
         // the v2 grant middleware — the module enforces runner grants itself.
@@ -286,7 +286,7 @@ pub fn router_with_github(
         // the v1 bearer middleware, same posture as the ingest routes.
         .merge(
             api::github_webhook::router(webhook_secret, reconcile_waker).route_layer(
-                middleware::from_fn_with_state(state.clone(), api::farol_hosted::refuse_hosted),
+                middleware::from_fn_with_state(state.clone(), api::v2::hosted::refuse_hosted),
             ),
         )
         .merge(crate::host::preview_auth::router(&state))
@@ -301,19 +301,19 @@ pub fn router_with_github(
         // allowlist would 403 exactly the navigations it should carry.
         // Stack spec §4.10: operator-only over loopback on hosted installs.
         .merge(
-            api::farol_auth::public_router(api::farol_auth::limits_for(&state))
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
+            api::v2::auth::public_router(api::v2::auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::v2::auth::AUTH_BODY_MAX))
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
-                    api::farol_hosted::loopback_only,
+                    api::v2::hosted::loopback_only,
                 )),
         )
         .merge(
-            api::farol_auth::session_router(&state, api::farol_auth::limits_for(&state))
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
+            api::v2::auth::session_router(&state, api::v2::auth::limits_for(&state))
+                .layer(DefaultBodyLimit::max(api::v2::auth::AUTH_BODY_MAX))
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
-                    api::farol_hosted::loopback_only,
+                    api::v2::hosted::loopback_only,
                 )),
         )
         // OAuth 2.1 fetch surface (SPEC-V2 §4.4): metadata, registration,
@@ -325,24 +325,24 @@ pub fn router_with_github(
         // unlayered per above. Stack spec §4.10: operator-only over
         // loopback on hosted installs.
         .merge(
-            api::farol_oauth::public_oauth_router(state.clone())
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
-                .layer(api::farol::dashboard_cors(&state.config.dashboard_origins))
+            api::v2::oauth::public_oauth_router(state.clone())
+                .layer(DefaultBodyLimit::max(api::v2::auth::AUTH_BODY_MAX))
+                .layer(api::v2::dashboard_cors(&state.config.dashboard_origins))
                 .layer(middleware::from_fn_with_state(
                     state.config.dashboard_origins.clone(),
-                    api::farol::check_origin,
+                    api::v2::check_origin,
                 ))
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
-                    api::farol_hosted::loopback_only,
+                    api::v2::hosted::loopback_only,
                 )),
         )
         .merge(
-            api::farol_oauth::oauth_session_router(state.clone())
-                .layer(DefaultBodyLimit::max(api::farol_auth::AUTH_BODY_MAX))
+            api::v2::oauth::oauth_session_router(state.clone())
+                .layer(DefaultBodyLimit::max(api::v2::auth::AUTH_BODY_MAX))
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
-                    api::farol_hosted::loopback_only,
+                    api::v2::hosted::loopback_only,
                 )),
         )
         .with_state(state)
