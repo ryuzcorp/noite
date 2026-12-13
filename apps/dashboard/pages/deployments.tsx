@@ -27,10 +27,19 @@ import {
   RunnerError,
 } from "./_lib/runner.ts";
 import { readActiveProject, readSession } from "./_lib/store.ts";
-import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
+import { ProjectWorkspaceHeader, shortSha } from "./_project-chrome.tsx";
 import { sessionGrantLabel } from "./_lib/session.ts";
 import type { DeploymentPage, TargetAttempt, TargetSummary } from "./_lib/v2.ts";
-import { Mono, NeedsScope, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
+import {
+  CopyChip,
+  Mono,
+  NeedsScope,
+  PageHeader,
+  Row,
+  StatusBadge,
+  Subtle,
+  Unpaired,
+} from "./_ui.tsx";
 
 const styles = stylex.create({
   stack: {
@@ -236,7 +245,16 @@ function HistoryPanel({
                       <tr key={target.id} class={tableRow()}>
                         <td class={tableCell()}>{target.kind}</td>
                         <td class={tableCell()}>{target.sourceRef}</td>
-                        <td class={tableCell()}>{target.servingSha ?? "—"}</td>
+                        <td class={tableCell()}>
+                          {shortSha(target.servingSha) === null ? (
+                            "—"
+                          ) : (
+                            <CopyChip
+                              value={target.servingSha ?? ""}
+                              display={shortSha(target.servingSha) ?? ""}
+                            />
+                          )}
+                        </td>
                         <td class={tableCell()}>
                           {target.lastStatus === undefined || target.lastStatus === null ? (
                             "—"
@@ -279,13 +297,16 @@ function HistoryPanel({
                     {rows.map((attempt) => (
                       <tr key={attempt.id} class={tableRow()}>
                         <td class={tableCell()}>
-                          {attempt.id.length > 12 ? `${attempt.id.slice(0, 12)}…` : attempt.id}
+                          <CopyChip value={attempt.id} display={attempt.id.slice(0, 8)} />
                         </td>
                         <td class={tableCell()}>
                           <StatusBadge status={attempt.status} />
                         </td>
                         <td class={tableCell()}>
-                          {attempt.sha.length > 12 ? `${attempt.sha.slice(0, 12)}…` : attempt.sha}
+                          <CopyChip
+                            value={attempt.sha}
+                            display={shortSha(attempt.sha) ?? attempt.sha}
+                          />
                         </td>
                         <td class={tableCell()}>
                           <button

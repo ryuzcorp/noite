@@ -20,7 +20,7 @@ import {
   tableRow,
 } from "coatx/table";
 import { textarea } from "coatx/textarea";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   rowEditCancelled,
@@ -154,6 +154,9 @@ export function D1Panel({
   // Set on the first successful list: an empty target then renders an
   // explicit empty state instead of the pristine Load button again.
   const loaded = atom(false);
+  watch.once(() => {
+    void loadDatabases();
+  });
 
   const canWrite = hasScope("project:data:write");
 

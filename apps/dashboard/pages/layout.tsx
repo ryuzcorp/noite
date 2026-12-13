@@ -359,7 +359,7 @@ export default function Layout({ children }: { children?: View }) {
       const targetUrl = current.runnerUrl;
       void listProjects(targetUrl, undefined, 50)
         .then((page) => {
-          if (getSession()?.runnerUrl === targetUrl) {
+          if (getSession() === current) {
             setSidebarProjects(page.projects, targetUrl);
           }
         })

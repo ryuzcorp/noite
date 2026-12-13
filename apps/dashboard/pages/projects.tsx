@@ -634,14 +634,14 @@ export default function Projects() {
 
   watch.once(() => {
     const fromQuery = queryProjectId();
-    if (fromQuery !== null && getActiveProject() === null) {
+    if (fromQuery !== null && /^[A-Za-z0-9_-]+$/u.test(fromQuery) && getActiveProject() === null) {
       const match = getSidebarProjects().find((item) => item.id === fromQuery);
       setActiveProject(
         match ?? {
           id: fromQuery,
-          name: fromQuery,
-          slug: fromQuery,
-          status: "loading",
+          name: "Loading project…",
+          slug: fromQuery.slice(0, 12),
+          status: "pending",
         },
       );
     }

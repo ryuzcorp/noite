@@ -20,7 +20,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   opsCancelled,
@@ -125,6 +125,9 @@ export function R2Panel({
   // Set on the first successful list: an empty target then renders an
   // explicit empty state instead of the pristine Load button again.
   const loaded = atom(false);
+  watch.once(() => {
+    void loadBuckets();
+  });
 
   const canWrite = hasScope("project:data:write");
 

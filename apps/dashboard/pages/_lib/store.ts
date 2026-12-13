@@ -46,13 +46,13 @@ export function readSession(): Session | null {
   return getSession();
 }
 
-/** Wake every mounted `readSession` reader. Call after sign-in/exchange/sign-out. */
-let lastSessionRunnerUrl: string | null = null;
+let lastSessionRef: Session | null = null;
 
+/** Wake every mounted `readSession` reader. Call after sign-in/exchange/sign-out. */
 export function bumpSession(): void {
-  const currentUrl = getSession()?.runnerUrl ?? null;
-  if (currentUrl === null || currentUrl !== lastSessionRunnerUrl) {
-    lastSessionRunnerUrl = currentUrl;
+  const current = getSession();
+  if (current === null || current !== lastSessionRef) {
+    lastSessionRef = current;
     activeProject = null;
     sidebarProjects = [];
     sidebarLoadedFor = null;

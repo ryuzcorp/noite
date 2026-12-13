@@ -16,7 +16,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import { inspectDoClass, listDoClasses, RunnerError } from "./_lib/runner.ts";
 import { hasScope } from "./_lib/session.ts";
@@ -63,6 +63,9 @@ export function DoPanel({
   // Set on the first successful list: an empty target then renders an
   // explicit empty state instead of the pristine Load button again.
   const loaded = atom(false);
+  watch.once(() => {
+    void loadClasses();
+  });
 
   const canRead = hasScope("project:data:read");
 
