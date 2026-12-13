@@ -13,9 +13,9 @@ test("the sign-in page explains the trust model", async () => {
   // The token lives in memory only: no persistence copy anywhere in markup.
   expect(html).not.toContain("localStorage");
   expect(html).not.toContain("sessionStorage");
-  // The headless and hosted loopback paths stay discoverable behind collapsed sections.
+  // The headless and hosted operator paths stay discoverable behind collapsed sections.
   expect(html).toContain("headless break-glass pairing");
-  expect(html).toContain("operator loopback grant");
+  expect(html).toContain("operator bearer grant");
 });
 
 afterEach(() => {
@@ -61,7 +61,7 @@ test("an instance resource leaves the Project field empty", async () => {
   ui.unmount();
 });
 
-test("disconnecting an operator loopback session clears RAM without calling /v2/pairing/revoke", async () => {
+test("disconnecting an operator bearer session clears RAM without calling /v2/pairing/revoke", async () => {
   const realFetch = globalThis.fetch;
   let called = false;
   globalThis.fetch = (async () => {
@@ -72,19 +72,19 @@ test("disconnecting an operator loopback session clears RAM without calling /v2/
     {
       expiresAt: null,
       grantId: "",
-      kind: "operator-loopback",
+      kind: "operator-bearer",
       principalId: "",
       resource: null,
-      runnerUrl: "http://localhost:8080",
+      runnerUrl: "https://noite-admin.outer.now",
       scope: "runner-enforced scopes",
       scopes: ["project:read", "instance:admin"],
     },
-    "nt_loopback_secret",
+    "nt_operator_secret",
   );
   try {
     const ui = render(Home);
     await ui.settled();
-    expect(ui.text()).toContain("Connected to http://localhost:8080");
+    expect(ui.text()).toContain("Connected to https://noite-admin.outer.now");
     expect(ui.text()).toContain("Disconnect (clear token)");
     expect(ui.text()).not.toContain("Manage passkeys");
     await ui.click("section[aria-label='Signed in'] button");

@@ -6,7 +6,7 @@
 // bearer by accident (there is no getter for the raw token outside runner
 // calls).
 
-export type SessionKind = "oauth" | "pairing" | "operator-loopback";
+export type SessionKind = "oauth" | "pairing" | "operator-bearer";
 
 export interface Session {
   runnerUrl: string;
@@ -52,11 +52,11 @@ export function hasScope(scope: string): boolean {
 }
 
 /** Human-readable credential note for page headers: pairing shows the grant,
- * loopback operator shows the tunnel mode, OAuth shows the sign-in (its bearer
- * is opaque, no id on the wire). */
+ * direct operator bearer shows the grant mode, OAuth shows the sign-in (its
+ * bearer is opaque, no id on the wire). */
 export function sessionGrantLabel(session: Session): string {
-  if (session.kind === "operator-loopback") {
-    return "operator loopback grant";
+  if (session.kind === "operator-bearer") {
+    return "operator bearer grant";
   }
   return session.kind === "pairing" && session.grantId !== ""
     ? `grant ${session.grantId}`

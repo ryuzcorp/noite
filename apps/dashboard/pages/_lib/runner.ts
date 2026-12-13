@@ -128,21 +128,6 @@ export function runnerUrlError(raw: string): string | null {
   return "Runner URL must be https (plain http is loopback-only).";
 }
 
-/** Why a runner URL cannot be used for direct operator bearer sign-in, or
- * `null` when it is a loopback-only origin. Remote origins are refused so a
- * pasted operator grant can never be sent off-host. */
-export function loopbackRunnerUrlError(raw: string): string | null {
-  const problem = runnerUrlError(raw);
-  if (problem !== null) {
-    return problem;
-  }
-  const url = new URL(raw.trim());
-  if (!isLoopbackHost(url.hostname)) {
-    return "Operator bearer sign-in is loopback-only (localhost, *.localhost, 127.0.0.1, ::1).";
-  }
-  return null;
-}
-
 /** Validated by `runnerUrlError` first; strips the trailing slash. */
 export function normalizeApiBase(raw: string): string {
   const problem = runnerUrlError(raw);
@@ -388,7 +373,7 @@ export async function exchangeCode(input: ExchangeInput): Promise<void> {
 /** Visible ASCII only: prevents whitespace or header-control injection. */
 const BEARER_TOKEN_RE = /^[\x21-\x7E]+$/u;
 
-export interface LoopbackGrantInput {
+export interface OperatorGrantInput {
   runnerUrl: string;
   grant: string;
   /** Optional UI scope hints; the runner still enforces the minted grant's
@@ -397,23 +382,20 @@ export interface LoopbackGrantInput {
 }
 
 /**
- * Connect directly to a loopback-only runner (e.g. an SSH tunnel to a hosted
- * `NOITE_TENANCY=hosted` instance where pairing is disabled and WebAuthn
- * origins are pinned to the public domain) using a short-lived bearer minted
- * via `noite-runner admin grant create`.
+ * Connect directly to a runner (e.g. a hosted `NOITE_TENANCY=hosted` instance
+ * reached over a `/v2`-only HTTPS tunnel or an SSH loopback tunnel where
+ * pairing is disabled) using an operator bearer minted via
+ * `noite-runner admin grant create`.
  *
  * Security invariants:
- * - Refuses any non-loopback origin before issuing a request.
+ * - Enforces canonical HTTPS origins (or plain HTTP on loopback only).
  * - Verifies the bearer live against `GET /v2/projects?limit=1` with
  *   `redirect: "error"`, `credentials: "omit"`, `cache: "no-store"`.
  * - Keeps the bearer strictly in memory (`setSession`) and never writes
- *   anything (not even the loopback URL) to browser storage.
+ *   anything to browser storage.
  */
-export async function connectLoopbackGrant(input: LoopbackGrantInput): Promise<void> {
-  const urlProblem = loopbackRunnerUrlError(input.runnerUrl);
-  if (urlProblem !== null) {
-    throw new RunnerError(400, "loopback_only", urlProblem);
-  }
+export async function connectOperatorGrant(input: OperatorGrantInput): Promise<void> {
+  const runnerUrl = normalizeApiBase(input.runnerUrl);
   const token = input.grant.trim();
   if (token === "") {
     throw new RunnerError(400, "invalid_grant", "Paste an operator bearer token.");
@@ -425,7 +407,6 @@ export async function connectLoopbackGrant(input: LoopbackGrantInput): Promise<v
       "Operator bearer token must not contain spaces or control characters.",
     );
   }
-  const runnerUrl = new URL(input.runnerUrl.trim()).origin;
   let res: Response;
   try {
     res = await fetch(`${runnerUrl}/v2/projects?limit=1`, {
@@ -443,8 +424,8 @@ export async function connectLoopbackGrant(input: LoopbackGrantInput): Promise<v
       0,
       "network_error",
       error instanceof Error
-        ? `Cannot reach the loopback runner: ${error.message}. Is the SSH tunnel running?`
-        : "Cannot reach the loopback runner.",
+        ? `Cannot reach the runner: ${error.message}. Is the URL right and this origin allowed?`
+        : "Cannot reach the runner.",
     );
   }
   if (!res.ok) {
@@ -460,7 +441,7 @@ export async function connectLoopbackGrant(input: LoopbackGrantInput): Promise<v
     throw new RunnerError(
       502,
       "unexpected_response",
-      "The loopback endpoint did not answer like a Noite runner (/v2/projects).",
+      "The endpoint did not answer like a Noite runner (/v2/projects).",
     );
   }
   const uiScopes =
@@ -469,7 +450,7 @@ export async function connectLoopbackGrant(input: LoopbackGrantInput): Promise<v
       : SCOPES.map((option) => option.scope);
   setSession(
     {
-      kind: "operator-loopback",
+      kind: "operator-bearer",
       expiresAt: null,
       grantId: "",
       principalId: "",

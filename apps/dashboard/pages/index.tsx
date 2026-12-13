@@ -40,9 +40,8 @@ import {
 } from "./_lib/remembered.ts";
 import {
   approveCommand,
-  connectLoopbackGrant,
+  connectOperatorGrant,
   exchangeCode,
-  loopbackRunnerUrlError,
   normalizeApiBase,
   runnerUrlError,
   RunnerError,
@@ -182,8 +181,8 @@ function SignInFlow() {
     try {
       if (session.kind === "oauth" && env !== null) {
         await signOut(env);
-      } else if (session.kind === "operator-loopback") {
-        // Loopback operator grants are not pairing tokens: drop from RAM
+      } else if (session.kind === "operator-bearer") {
+        // Direct operator grants are not pairing tokens: drop from RAM
         // without calling `/v2/pairing/revoke` (which 404s on hosted runners).
         clearSession();
       } else {
@@ -202,20 +201,20 @@ function SignInFlow() {
   const session = readSession();
 
   if (session !== null) {
-    const isLoopbackOperator = session.kind === "operator-loopback";
+    const isOperatorBearer = session.kind === "operator-bearer";
     const pageTitle =
       session.kind === "oauth"
         ? "Signed in"
-        : isLoopbackOperator
-          ? "Connected over loopback"
+        : isOperatorBearer
+          ? "Connected with operator grant"
           : "Paired with a runner";
     const cardHeading =
       session.kind === "oauth"
         ? `Signed in to ${session.runnerUrl}`
-        : isLoopbackOperator
+        : isOperatorBearer
           ? `Connected to ${session.runnerUrl}`
           : `Paired with ${session.runnerUrl}`;
-    const leaveLabel = isLoopbackOperator
+    const leaveLabel = isOperatorBearer
       ? working()
         ? "Disconnecting…"
         : "Disconnect (clear token)"
@@ -244,7 +243,7 @@ function SignInFlow() {
               <Row>
                 <StatusBadge status={session.scope === "" ? "no scopes" : "signed in"} />
                 <Subtle>
-                  {isLoopbackOperator
+                  {isOperatorBearer
                     ? "The operator bearer lives in memory only and is never persisted — reloading clears it. Revoke the grant on the runner host when finished."
                     : "The access token lives in memory only — a reload signs back in silently, and only the runner URL is remembered on this device."}
                 </Subtle>
@@ -262,7 +261,7 @@ function SignInFlow() {
                   {leaveLabel}
                 </button>
               </Row>
-              {isLoopbackOperator ? null : (
+              {isOperatorBearer ? null : (
                 <Row>
                   <a href={`${session.runnerUrl}/auth/account`}>Manage passkeys on the runner</a>
                 </Row>
@@ -400,33 +399,30 @@ function SignInFlow() {
 
       <details class={stylex.attrs(styles.details).class}>
         <summary class={stylex.attrs(styles.summary).class}>
-          Advanced: operator loopback grant (hosted SSH tunnel)
+          Advanced: operator bearer grant (hosted / tunnel)
         </summary>
-        <LoopbackGrant />
+        <OperatorGrant />
       </details>
     </div>
   );
 }
 
-const LOOPBACK_MINT_SNIPPET = [
-  "# 1. Forward the hosted runner's loopback API over SSH:",
-  "ssh -N -L 8080:127.0.0.1:8080 <host>",
-  "",
-  "# 2. Mint a short-lived operator grant on the runner host:",
+const OPERATOR_MINT_SNIPPET = [
+  "# Mint a scoped operator grant on the runner host:",
   "noite-runner admin grant create --principal <id> \\",
   "  --scope project:read --scope project:deploy --scope project:data:read \\",
   "  --scope instance:admin --instance --ttl-secs 3600",
 ].join("\n");
 
-function LoopbackGrant() {
-  const urlInput = atom("http://localhost:8080");
+function OperatorGrant() {
+  const urlInput = atom("");
   const urlProblem = atom<string | null>(null);
   const tokenInput = atom("");
   const notice = atom<string | null>(null);
   const working = atom(false);
 
   async function connect(): Promise<void> {
-    const problem = loopbackRunnerUrlError(urlInput());
+    const problem = runnerUrlError(urlInput());
     urlProblem.set(problem);
     if (problem !== null) {
       return;
@@ -439,7 +435,7 @@ function LoopbackGrant() {
     notice.set(null);
     working.set(true);
     try {
-      await connectLoopbackGrant({
+      await connectOperatorGrant({
         grant: token,
         runnerUrl: urlInput(),
       });
@@ -459,36 +455,42 @@ function LoopbackGrant() {
   }
 
   return (
-    <div class={stylex.attrs(styles.stack).class}>
+    <form
+      class={stylex.attrs(styles.stack).class}
+      onsubmit={(event) => {
+        event.preventDefault();
+        void connect();
+      }}
+    >
       <Subtle>
-        Connect to a loopback-only runner (such as a hosted instance reached over an SSH tunnel
-        where pairing is disabled). Refuses non-loopback URLs; the token stays in memory only and is
-        never persisted.
+        Connect to a hosted runner (over a `/v2`-only HTTPS tunnel or SSH loopback tunnel where
+        pairing is disabled) with a minted operator grant. HTTPS required (plain HTTP is
+        loopback-only); the token stays in memory only and is never persisted.
       </Subtle>
-      <Mono label="SSH tunnel & short-lived grant" text={LOOPBACK_MINT_SNIPPET} />
-      <label class={label()} for="loopback-url">
-        Loopback runner URL
+      <Mono label="Mint an operator grant" text={OPERATOR_MINT_SNIPPET} />
+      <label class={label()} for="operator-url">
+        Runner API base URL
       </label>
       <input
-        id="loopback-url"
+        id="operator-url"
         class={input()}
         type="text"
-        placeholder="http://localhost:8080"
+        placeholder="https://noite-admin.example.com"
         autocomplete="off"
         spellcheck={false}
         value={urlInput()}
         oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
       />
       {urlProblem() === null ? null : (
-        <Note tone="destructive" title="Loopback URL required">
+        <Note tone="destructive" title="Unusable runner URL">
           {urlProblem()}
         </Note>
       )}
-      <label class={label()} for="loopback-grant">
+      <label class={label()} for="operator-grant">
         Operator bearer token
       </label>
       <input
-        id="loopback-grant"
+        id="operator-grant"
         class={input()}
         type="password"
         placeholder="nt_…"
@@ -503,11 +505,11 @@ function LoopbackGrant() {
         </Note>
       )}
       <Row>
-        <button type="button" class={button()} disabled={working()} onclick={() => void connect()}>
-          {working() ? "Verifying grant…" : "Connect over loopback"}
+        <button type="submit" class={button()} disabled={working()}>
+          {working() ? "Verifying grant…" : "Connect with grant"}
         </button>
       </Row>
-    </div>
+    </form>
   );
 }
 

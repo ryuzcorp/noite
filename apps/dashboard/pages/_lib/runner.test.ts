@@ -6,9 +6,8 @@ import { describe, expect, test } from "bun:test";
 import { newVerifier, s256Challenge } from "./oauth.ts";
 import {
   approveCommand,
-  connectLoopbackGrant,
+  connectOperatorGrant,
   exchangeCode,
-  loopbackRunnerUrlError,
   newIdempotencyKey,
   normalizeApiBase,
   RunnerError,
@@ -147,30 +146,8 @@ describe("exchangeCode", () => {
   });
 });
 
-describe("loopbackRunnerUrlError", () => {
-  const cases: Array<[string, boolean]> = [
-    ["http://localhost:8080", true],
-    ["http://127.0.0.1:8080", true],
-    ["http://[::1]:8080", true],
-    ["http://api.noite.localhost:9080", true],
-    ["https://localhost:8443", true],
-    ["https://api.noite.now", false],
-    ["https://runner.example", false],
-    ["https://attacker.localhost.example.com", false],
-    ["http://10.0.0.1:8080", false],
-    ["http://localhost:8080/api", false],
-    ["http://user@localhost:8080", false],
-  ];
-  for (const [raw, allowed] of cases) {
-    test(JSON.stringify(raw), () => {
-      const problem = loopbackRunnerUrlError(raw);
-      expect(problem === null).toBe(allowed);
-    });
-  }
-});
-
-describe("connectLoopbackGrant", () => {
-  test("refuses non-loopback URLs without touching fetch", async () => {
+describe("connectOperatorGrant", () => {
+  test("refuses plain HTTP non-loopback or invalid URLs without touching fetch", async () => {
     const realFetch = globalThis.fetch;
     let called = false;
     globalThis.fetch = (async () => {
@@ -178,15 +155,22 @@ describe("connectLoopbackGrant", () => {
       return new Response("{}", { status: 200 });
     }) as unknown as typeof fetch;
     try {
-      const error = await connectLoopbackGrant({
-        grant: "nt_secret_loopback",
-        runnerUrl: "https://api.noite.now",
-      }).catch((e: unknown) => e);
-      expect(called).toBe(false);
-      expect(error).toBeInstanceOf(RunnerError);
-      if (error instanceof RunnerError) {
-        expect(error.status).toBe(400);
-        expect(error.code).toBe("loopback_only");
+      for (const badUrl of [
+        "http://noite-admin.outer.now",
+        "http://10.0.0.1:8080",
+        "https://noite-admin.outer.now/api",
+        "https://user@noite-admin.outer.now",
+      ]) {
+        const error = await connectOperatorGrant({
+          grant: "nt_secret_operator",
+          runnerUrl: badUrl,
+        }).catch((e: unknown) => e);
+        expect(called).toBe(false);
+        expect(error).toBeInstanceOf(RunnerError);
+        if (error instanceof RunnerError) {
+          expect(error.status).toBe(400);
+          expect(error.code).toBe("invalid_runner_url");
+        }
       }
       expect(getSession()).toBeNull();
     } finally {
@@ -204,9 +188,9 @@ describe("connectLoopbackGrant", () => {
     }) as unknown as typeof fetch;
     try {
       for (const bad of ["", "   ", "nt_bad token", "nt_bad\r\nX-Inject: 1"]) {
-        const error = await connectLoopbackGrant({
+        const error = await connectOperatorGrant({
           grant: bad,
-          runnerUrl: "http://localhost:8080",
+          runnerUrl: "https://noite-admin.outer.now",
         }).catch((e: unknown) => e);
         expect(called).toBe(false);
         expect(error).toBeInstanceOf(RunnerError);
@@ -228,9 +212,9 @@ describe("connectLoopbackGrant", () => {
         new Response(JSON.stringify({ code: "unauthorized", message: "bad token" }), {
           status: 401,
         })) as unknown as typeof fetch;
-      const unauth = await connectLoopbackGrant({
+      const unauth = await connectOperatorGrant({
         grant: "nt_wrong",
-        runnerUrl: "http://localhost:8080",
+        runnerUrl: "https://noite-admin.outer.now",
       }).catch((e: unknown) => e);
       expect(unauth).toBeInstanceOf(RunnerError);
       if (unauth instanceof RunnerError) {
@@ -243,9 +227,9 @@ describe("connectLoopbackGrant", () => {
         new Response(JSON.stringify({ hello: "world" }), {
           status: 200,
         })) as unknown as typeof fetch;
-      const badShape = await connectLoopbackGrant({
+      const badShape = await connectOperatorGrant({
         grant: "nt_wrong",
-        runnerUrl: "http://localhost:8080",
+        runnerUrl: "http://localhost:18080",
       }).catch((e: unknown) => e);
       expect(badShape).toBeInstanceOf(RunnerError);
       if (badShape instanceof RunnerError) {
@@ -259,43 +243,50 @@ describe("connectLoopbackGrant", () => {
     }
   });
 
-  test("verifies live against /v2/projects?limit=1 and stores bearer in memory only", async () => {
+  test("verifies HTTPS and loopback origins live against /v2/projects?limit=1 in memory only", async () => {
     const realFetch = globalThis.fetch;
-    let seenUrl = "";
-    let seenInit: RequestInit | undefined;
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      seenUrl = String(url);
-      seenInit = init;
-      return new Response(JSON.stringify({ projects: [] }), { status: 200 });
-    }) as unknown as typeof fetch;
-    globalThis.localStorage.clear();
-    globalThis.sessionStorage.clear();
-    try {
-      await connectLoopbackGrant({
-        grant: "  nt_secret_loopback  ",
-        runnerUrl: "http://localhost:8080/",
-      });
-      expect(seenUrl).toBe("http://localhost:8080/v2/projects?limit=1");
-      expect(seenInit?.method).toBe("GET");
-      expect(new Headers(seenInit?.headers).get("authorization")).toBe("Bearer nt_secret_loopback");
-      expect(seenInit?.redirect).toBe("error");
-      expect(seenInit?.credentials).toBe("omit");
-      expect(seenInit?.cache).toBe("no-store");
-
-      const session = getSession();
-      expect(session?.kind).toBe("operator-loopback");
-      expect(session?.runnerUrl).toBe("http://localhost:8080");
-      expect(session === null ? "" : sessionGrantLabel(session)).toBe("operator loopback grant");
-      expect(getGrant()).toBe("nt_secret_loopback");
-
-      // Neither the bearer nor the ephemeral loopback URL touches browser storage.
-      expect(globalThis.localStorage.length).toBe(0);
-      expect(globalThis.sessionStorage.length).toBe(0);
-    } finally {
-      globalThis.fetch = realFetch;
-      clearSession();
+    for (const [rawUrl, expectedOrigin] of [
+      ["https://noite-admin.outer.now/", "https://noite-admin.outer.now"],
+      ["http://localhost:18080/", "http://localhost:18080"],
+    ] as const) {
+      let seenUrl = "";
+      let seenInit: RequestInit | undefined;
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        seenUrl = String(url);
+        seenInit = init;
+        return new Response(JSON.stringify({ projects: [] }), { status: 200 });
+      }) as unknown as typeof fetch;
       globalThis.localStorage.clear();
       globalThis.sessionStorage.clear();
+      try {
+        await connectOperatorGrant({
+          grant: "  nt_secret_operator  ",
+          runnerUrl: rawUrl,
+        });
+        expect(seenUrl).toBe(`${expectedOrigin}/v2/projects?limit=1`);
+        expect(seenInit?.method).toBe("GET");
+        expect(new Headers(seenInit?.headers).get("authorization")).toBe(
+          "Bearer nt_secret_operator",
+        );
+        expect(seenInit?.redirect).toBe("error");
+        expect(seenInit?.credentials).toBe("omit");
+        expect(seenInit?.cache).toBe("no-store");
+
+        const session = getSession();
+        expect(session?.kind).toBe("operator-bearer");
+        expect(session?.runnerUrl).toBe(expectedOrigin);
+        expect(session === null ? "" : sessionGrantLabel(session)).toBe("operator bearer grant");
+        expect(getGrant()).toBe("nt_secret_operator");
+
+        // Neither the bearer nor the URL touches browser storage.
+        expect(globalThis.localStorage.length).toBe(0);
+        expect(globalThis.sessionStorage.length).toBe(0);
+      } finally {
+        globalThis.fetch = realFetch;
+        clearSession();
+        globalThis.localStorage.clear();
+        globalThis.sessionStorage.clear();
+      }
     }
   });
 });
