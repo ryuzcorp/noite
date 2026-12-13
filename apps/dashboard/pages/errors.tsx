@@ -16,7 +16,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   opsCancelled,
@@ -29,7 +29,8 @@ import {
 } from "./_lib/machines.ts";
 import { getErrorDetail, listErrors, RunnerError, triageError } from "./_lib/runner.ts";
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { ErrorIssueDetail, ErrorIssueList } from "./_lib/v2.ts";
 import { Mono, NeedsScope, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -49,8 +50,19 @@ interface Failure {
   message: string;
 }
 
-function ErrorsPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function ErrorsPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void load();
+    }
+  });
   const statusFilter = atom("open");
   const overview = atom<ErrorIssueList | null>(null);
   const detail = atom<ErrorIssueDetail | null>(null);
@@ -366,6 +378,7 @@ function ErrorsPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function Errors() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -376,11 +389,18 @@ export default function Errors() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Errors"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/errors" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Errors"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <ErrorsPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <ErrorsPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

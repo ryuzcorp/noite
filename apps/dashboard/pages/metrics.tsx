@@ -10,7 +10,7 @@ import { chartContainer, chartLegend, chartLegendItem, chartLegendSwatch } from 
 import { input } from "coatx/input";
 import { label } from "coatx/label";
 import { colors } from "coatx/tokens.stylex";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   getBreakdown,
@@ -19,7 +19,8 @@ import {
   getMetricsVersion,
   RunnerError,
 } from "./_lib/runner.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import { sessionGrantLabel } from "./_lib/session.ts";
 import type { AppMetric, MetricsBreakdown } from "./_lib/v2.ts";
 import { Mono, NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
@@ -92,8 +93,19 @@ interface Failure {
   message: string;
 }
 
-function MetricsPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function MetricsPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void load();
+    }
+  });
   const hours = atom(24);
   const logLimit = atom("100");
   const data = atom<AppMetric[]>([]);
@@ -367,6 +379,7 @@ function MetricsPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function Metrics() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -377,11 +390,18 @@ export default function Metrics() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Metrics"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/metrics" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Metrics"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <MetricsPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <MetricsPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

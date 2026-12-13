@@ -21,7 +21,8 @@ import {
   startReplay,
 } from "./_lib/runner.ts";
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { ReplayDiff, ReplayDisplay, ReplayRunSummary, SchemaDump } from "./_lib/v2.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -33,8 +34,14 @@ const styles = stylex.create({
   },
 });
 
-function ReplayPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function ReplayPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
   const baseInput = atom("");
   const headInput = atom("");
   const scenarioInput = atom("");
@@ -358,6 +365,7 @@ function ReplayPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function Replay() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -368,11 +376,18 @@ export default function Replay() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Replay"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/replay" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Replay"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <ReplayPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <ReplayPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

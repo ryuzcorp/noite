@@ -8,13 +8,14 @@ import { card, cardContent } from "coatx/card";
 import { input } from "coatx/input";
 import { label } from "coatx/label";
 import { nativeSelect } from "coatx/native-select";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import { DoPanel } from "./_data-do.tsx";
 import { D1Panel } from "./_data-d1.tsx";
 import { R2Panel } from "./_data-r2.tsx";
 import { listTargets, RunnerError } from "./_lib/runner.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import { sessionGrantLabel } from "./_lib/session.ts";
 import type { TargetSummary } from "./_lib/v2.ts";
 import { Note, PageHeader, Subtle, Unpaired } from "./_ui.tsx";
@@ -31,8 +32,19 @@ function targetLabel(target: TargetSummary): string {
   return target.kind === "production" ? "production" : target.sourceRef;
 }
 
-function DataPanels({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function DataPanels({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void loadTargets();
+    }
+  });
   const targets = atom<TargetSummary[]>([]);
   const targetInput = atom("");
   const failure = atom<string | null>(null);
@@ -154,6 +166,7 @@ function DataPanels({ runnerUrl }: { runnerUrl: string }) {
 
 export default function DataPage() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -167,11 +180,18 @@ export default function DataPage() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Data"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/data" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Data"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <DataPanels
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <DataPanels key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

@@ -18,7 +18,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   opsCancelled,
@@ -31,7 +31,8 @@ import {
 } from "./_lib/machines.ts";
 import { deleteEnv, listEnv, listTargets, RunnerError, setEnv } from "./_lib/runner.ts";
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { EnvVarView, TargetSummary } from "./_lib/v2.ts";
 import { NeedsScope, Note, PageHeader, Row, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -68,8 +69,19 @@ export function targetDisplayName(targets: TargetSummary[], targetId: string | u
   return known.kind === "production" ? "production (project-level rows)" : known.sourceRef;
 }
 
-function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function EnvPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void load();
+    }
+  });
   const targets = atom<TargetSummary[]>([]);
   const targetInput = atom("");
   // The target the visible rows were loaded with: every row action binds to
@@ -392,6 +404,7 @@ function EnvPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function Env() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -402,11 +415,18 @@ export default function Env() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Env vars"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/env" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Env vars"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <EnvPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <EnvPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

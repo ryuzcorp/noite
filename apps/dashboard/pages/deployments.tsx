@@ -17,7 +17,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   deploymentLog,
@@ -26,7 +26,8 @@ import {
   listTargets,
   RunnerError,
 } from "./_lib/runner.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import { sessionGrantLabel } from "./_lib/session.ts";
 import type { DeploymentPage, TargetAttempt, TargetSummary } from "./_lib/v2.ts";
 import { Mono, NeedsScope, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
@@ -47,8 +48,19 @@ interface Failure {
   message: string;
 }
 
-function HistoryPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function HistoryPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void load();
+    }
+  });
   const statusFilter = atom("");
   const targetFilter = atom("");
   const page = atom<DeploymentPage | null>(null);
@@ -321,6 +333,7 @@ function HistoryPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function Deployments() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -331,11 +344,18 @@ export default function Deployments() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Deployments"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/deployments" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Deployments"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <HistoryPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <HistoryPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

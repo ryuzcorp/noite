@@ -17,7 +17,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   opsCancelled,
@@ -39,7 +39,8 @@ import {
 } from "./_lib/runner.ts";
 import { challengeName } from "./_lib/data.ts";
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { ProjectSettings, SettingsDomain } from "./_lib/v2.ts";
 import { NeedsScope, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -80,8 +81,19 @@ const LIMIT_FIELDS = [
   { key: "sleepAfterS", label: "Sleep after seconds (empty = default)" },
 ] as const;
 
-function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function SettingsPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void load();
+    }
+  });
   const settings = atom<ProjectSettings | null>(null);
   const domainInput = atom("");
   const clientRpm = atom("");
@@ -533,6 +545,7 @@ function SettingsPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function ProjectSettingsPage() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -543,11 +556,18 @@ export default function ProjectSettingsPage() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Project"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/project-settings" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Project"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <SettingsPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <SettingsPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

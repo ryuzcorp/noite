@@ -16,7 +16,7 @@ import {
   tableHeader,
   tableRow,
 } from "coatx/table";
-import { atom } from "ilha";
+import { atom, watch } from "ilha";
 
 import {
   cancelCiRun,
@@ -29,7 +29,8 @@ import {
   shaError,
 } from "./_lib/runner.ts";
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { CiRun, CiRunLog } from "./_lib/v2.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -45,8 +46,19 @@ function short(id: string): string {
   return id.length > 12 ? `${id.slice(0, 12)}…` : id;
 }
 
-function CiPanel({ runnerUrl }: { runnerUrl: string }) {
-  const projectInput = atom("");
+function CiPanel({
+  runnerUrl,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
+  watch.once(() => {
+    if (initialProjectId !== "") {
+      void list();
+    }
+  });
   const shaInput = atom("");
   const runs = atom<CiRun[]>([]);
   const cursor = atom<string | null>(null);
@@ -343,6 +355,7 @@ function CiPanel({ runnerUrl }: { runnerUrl: string }) {
 
 export default function Ci() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -353,11 +366,18 @@ export default function Ci() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="CI runs"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+      <ProjectWorkspaceHeader activeHref="/ci" />
+      {active !== null ? null : (
+        <PageHeader
+          title="CI runs"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
+      <CiPanel
+        key={`${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        initialProjectId={active?.id ?? ""}
       />
-      <CiPanel key={session.grantId} runnerUrl={session.runnerUrl} />
     </div>
   );
 }

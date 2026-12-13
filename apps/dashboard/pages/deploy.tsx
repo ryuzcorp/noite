@@ -30,7 +30,8 @@ import {
   triggerDeployment,
 } from "./_lib/runner.ts";
 import { hasScope, sessionGrantLabel } from "./_lib/session.ts";
-import { readSession } from "./_lib/store.ts";
+import { readActiveProject, readSession } from "./_lib/store.ts";
+import { ProjectWorkspaceHeader } from "./_project-chrome.tsx";
 import type { Project, TargetAttempt } from "./_lib/v2.ts";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle, Unpaired } from "./_ui.tsx";
 
@@ -44,8 +45,16 @@ const styles = stylex.create({
 
 const TAIL_LIMIT = 300;
 
-function DeployPanel({ runnerUrl, kind }: { runnerUrl: string; kind: "deploy" | "rollback" }) {
-  const projectInput = atom("");
+function DeployPanel({
+  runnerUrl,
+  kind,
+  initialProjectId = "",
+}: {
+  runnerUrl: string;
+  kind: "deploy" | "rollback";
+  initialProjectId?: string;
+}) {
+  const projectInput = atom(initialProjectId);
   const shaInput = atom("");
   const request = atom<DeployRequest>({ _tag: "Idle" });
   const attempt = atom<TargetAttempt | null>(null);
@@ -351,6 +360,7 @@ function DeployPanel({ runnerUrl, kind }: { runnerUrl: string; kind: "deploy" | 
 
 export default function Deploy() {
   const session = readSession();
+  const active = readActiveProject();
   if (session === null) {
     return (
       <div class={stylex.attrs(styles.stack).class}>
@@ -361,15 +371,24 @@ export default function Deploy() {
   }
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <PageHeader
-        title="Deploy"
-        description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
-      />
-      <DeployPanel key={`deploy-${session.grantId}`} runnerUrl={session.runnerUrl} kind="deploy" />
+      <ProjectWorkspaceHeader activeHref="/deploy" />
+      {active !== null ? null : (
+        <PageHeader
+          title="Deploy"
+          description={`Runner ${session.runnerUrl} · ${sessionGrantLabel(session)}`}
+        />
+      )}
       <DeployPanel
-        key={`rollback-${session.grantId}`}
+        key={`deploy-${session.runnerUrl}:${active?.id ?? ""}`}
+        runnerUrl={session.runnerUrl}
+        kind="deploy"
+        initialProjectId={active?.id ?? ""}
+      />
+      <DeployPanel
+        key={`rollback-${session.runnerUrl}:${active?.id ?? ""}`}
         runnerUrl={session.runnerUrl}
         kind="rollback"
+        initialProjectId={active?.id ?? ""}
       />
     </div>
   );
