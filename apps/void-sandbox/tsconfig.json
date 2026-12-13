@@ -28,6 +28,7 @@
     "bridge.test.ts",
     "lease.test.ts",
     "protocol.test.ts",
-    "build.test.ts"
+    "build.test.ts",
+    "cloudflare-workers-stub.ts"
   ]
 }

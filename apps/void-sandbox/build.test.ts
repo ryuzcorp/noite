@@ -1,9 +1,10 @@
-// Bundle: the fixed single-file build keeps platform imports external,
-// ships both DO classes, leaks no test code, and records an integral meta.
-import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+
+// Bundle: the fixed single-file build keeps platform imports external,
+// ships both DO classes, leaks no test code, and records an integral meta.
+import { describe, expect, test } from "vite-plus/test";
 
 import { buildControllerBundle, writeControllerBundle } from "./build.ts";
 import type { BundleMeta } from "./build.ts";
@@ -42,7 +43,12 @@ describe("writeControllerBundle", () => {
   test("writes worker.js and an integral meta.json", async () => {
     // Test I/O stays on the repo filesystem (`dist/` is gitignored and never
     // enters the image context): the shared tmpfs is quota-tight.
-    const outdir = path.join(import.meta.dir, "dist", `test-${process.pid}`);
+    const outdir = path.join(
+      import.meta.dirname,
+      "dist",
+      `test-${process.pid}`
+    );
+
     rmSync(outdir, { force: true, recursive: true });
 
     try {

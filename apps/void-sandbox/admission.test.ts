@@ -1,5 +1,5 @@
 // Fleet-local admission: cap, generation fencing, stopped-always-succeeds.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { NoiteSandboxAdmission, readAdmissionCap } from "./src/admission.ts";
 import { DEFAULT_MAX_CONCURRENT } from "./src/meta.ts";

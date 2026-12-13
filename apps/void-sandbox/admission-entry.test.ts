@@ -1,6 +1,6 @@
 // The admission entry machine: state derivation, storage compatibility and
 // every refused transition.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import type { AdmissionEvent } from "./src/admission-entry.ts";
 import { applyEntry, decodeEntry, encodeEntry } from "./src/admission-entry.ts";

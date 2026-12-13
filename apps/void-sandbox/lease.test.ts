@@ -1,5 +1,5 @@
 // The lease machine: one transition function, the durable shape unchanged.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import type { Lease, LeaseEffect, StoredLease } from "./src/lease.ts";
 import { decodeLease, encodeLease, stepLease } from "./src/lease.ts";

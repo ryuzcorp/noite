@@ -1,11 +1,10 @@
+import { DurableObject } from "cloudflare:workers";
 // Controller: the DO-stub service shape, the tenant-reachable method gate,
 // the Cello start/exec adaptation, signal passthrough, the shim probe, fetch
 // activity, and the admission wiring. The classes under test are the real
 // bundle classes over the real `void/_sandbox-container` base.
 /* oxlint-disable anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-known-value-widening -- tests narrow unknown RPC results and reach white-box seams; every cast is asserted immediately. */
-import { describe, expect, test } from "bun:test";
-
-import { DurableObject } from "cloudflare:workers";
+import { describe, expect, test } from "vite-plus/test";
 import {
   DEFAULT_SANDBOX_INACTIVITY_TIMEOUT_MS,
   SANDBOX_PORT_HEADER,

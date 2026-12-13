@@ -1,5 +1,5 @@
 // The activity machine: the idle check, the reap lock and the count.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { decodeActivity, stepActivity } from "./src/activity.ts";
 import type { Activity } from "./src/activity.ts";

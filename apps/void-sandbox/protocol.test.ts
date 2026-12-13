@@ -1,8 +1,9 @@
-// App/controller protocol compatibility: the major rule, the exact refusal,
-// and the pin agreement between package.json, the lockfile and meta.ts.
-import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+
+// App/controller protocol compatibility: the major rule, the exact refusal,
+// and the pin agreement between package.json, the lockfile and meta.ts.
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   CONTROLLER_PROTOCOL,
@@ -80,7 +81,7 @@ describe("bundle identity", () => {
   });
 
   test("package.json pins the exact void and sandbox versions meta reports", () => {
-    const root = import.meta.dir;
+    const root = import.meta.dirname;
 
     // SAFETY: this package's own manifest; the dependency fields below are
     // asserted key by key.

@@ -1,5 +1,5 @@
 // Stream bridges: the one-shot close and the writable latch.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { closeWrite, StreamBridge } from "./src/bridge.ts";
 import { Deferred } from "./test-helpers.ts";
