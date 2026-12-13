@@ -90,12 +90,13 @@ pub fn oauth_session_router(state: AppState) -> Router<AppState> {
 /// Bearer-gated GitHub OIDC trust management (`instance:admin`). Mounted
 /// inside the grant middleware like the other `/v2/*` routes.
 pub(crate) fn authenticated_router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/oidc-trust",
+        .farol_route(
+            "/oidc-trust",
             post(create_trust_policy).get(list_trust_policies),
         )
-        .route("/v2/oidc-trust/{id}", delete(delete_trust_policy))
+        .farol_route("/oidc-trust/{id}", delete(delete_trust_policy))
 }
 
 /// The session behind the cookie, if it is live. Unknown, revoked, expired,

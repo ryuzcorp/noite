@@ -35,45 +35,46 @@ use crate::AppState;
 /// `/v2` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/sandbox-policy",
+        .farol_route(
+            "/projects/{project_id}/sandbox-policy",
             put(set_policy_handler).get(get_policy_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes",
+        .farol_route(
+            "/projects/{project_id}/sandboxes",
             post(open_handler).get(list_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}",
             get(status_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/close",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/close",
             post(close_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/exec",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/exec",
             post(exec_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}",
             get(poll_exec_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}/cancel",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}/cancel",
             post(cancel_exec_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/files",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/files",
             put(write_file_handler).get(read_file_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/ports",
             post(grant_port_handler).get(list_ports_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports/{port}",
+        .farol_route(
+            "/projects/{project_id}/sandboxes/{sandbox_id}/ports/{port}",
             delete(revoke_port_handler),
         )
 }

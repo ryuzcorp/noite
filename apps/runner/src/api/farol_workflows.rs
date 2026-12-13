@@ -72,39 +72,37 @@ async fn audit(
 /// v2 route table for this module. The parent merges it into the combined
 /// `/v2` router under the scoped-grant middleware.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/ci/runs",
+        .farol_route(
+            "/projects/{project_id}/ci/runs",
             post(queue_run_handler).get(list_runs_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/runs/{run_id}",
+        .farol_route(
+            "/projects/{project_id}/ci/runs/{run_id}",
             get(run_status_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/runs/{run_id}/log",
+        .farol_route(
+            "/projects/{project_id}/ci/runs/{run_id}/log",
             get(run_log_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/runs/{run_id}/rerun",
+        .farol_route(
+            "/projects/{project_id}/ci/runs/{run_id}/rerun",
             post(rerun_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/runs/{run_id}/cancel",
+        .farol_route(
+            "/projects/{project_id}/ci/runs/{run_id}/cancel",
             post(cancel_run_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/runs/{run_id}/statuses",
+        .farol_route(
+            "/projects/{project_id}/ci/runs/{run_id}/statuses",
             get(run_statuses_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/required-checks",
+        .farol_route(
+            "/projects/{project_id}/ci/required-checks",
             get(get_checks_handler).post(set_checks_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/ci/migrate",
-            post(migrate_handler),
-        )
+        .farol_route("/projects/{project_id}/ci/migrate", post(migrate_handler))
 }
 
 /// OpenAPI surface of this module.

@@ -495,22 +495,20 @@ pub struct Archive {
 /// `/v2` router under the scoped-grant middleware and its 64 KiB body limit,
 /// so the large commit body rides the dedicated `commit_router` below.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/projects/{project_id}/promote", post(promote_handler))
-        .route(
-            "/v2/projects/{project_id}/drafts/{draft_id}",
+        .farol_route("/projects/{project_id}/promote", post(promote_handler))
+        .farol_route(
+            "/projects/{project_id}/drafts/{draft_id}",
             delete(delete_draft_handler),
         )
-        .route("/v2/projects/{project_id}/tree", get(tree_handler))
-        .route("/v2/projects/{project_id}/files/{*path}", get(file_handler))
-        .route("/v2/projects/{project_id}/search", get(search_handler))
-        .route("/v2/projects/{project_id}/history", get(history_handler))
-        .route(
-            "/v2/projects/{project_id}/commits/{sha}",
-            get(commit_handler),
-        )
-        .route("/v2/projects/{project_id}/diff", get(diff_handler))
-        .route("/v2/projects/{project_id}/archives", post(archive_handler))
+        .farol_route("/projects/{project_id}/tree", get(tree_handler))
+        .farol_route("/projects/{project_id}/files/{*path}", get(file_handler))
+        .farol_route("/projects/{project_id}/search", get(search_handler))
+        .farol_route("/projects/{project_id}/history", get(history_handler))
+        .farol_route("/projects/{project_id}/commits/{sha}", get(commit_handler))
+        .farol_route("/projects/{project_id}/diff", get(diff_handler))
+        .farol_route("/projects/{project_id}/archives", post(archive_handler))
 }
 
 /// The large-body commit route with the same middleware stack as `/v2`
@@ -518,11 +516,13 @@ pub fn router() -> Router<AppState> {
 /// 25 MiB-decoded body budget instead of the 64 KiB one. Mounted beside the
 /// `/v2` router, never inside it.
 pub fn commit_router(state: &AppState) -> Router<AppState> {
-    use crate::api::farol::{check_origin, grant, response_policy, DashboardOrigins};
+    use crate::api::farol::{
+        check_origin, grant, response_policy, DashboardOrigins, FarolRouteExt,
+    };
     let origins: DashboardOrigins = state.config.dashboard_origins.clone();
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/commits",
+        .farol_route(
+            "/projects/{project_id}/commits",
             post(create_commit_handler),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))

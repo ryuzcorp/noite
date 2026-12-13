@@ -153,17 +153,15 @@ pub struct BuildLogQuery {
 /// v2 route table for this module (parent merges it under the scoped-grant
 /// middleware).
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/builds",
-            post(start_build_handler),
-        )
-        .route(
-            "/v2/projects/{project_id}/builds/{build_id}",
+        .farol_route("/projects/{project_id}/builds", post(start_build_handler))
+        .farol_route(
+            "/projects/{project_id}/builds/{build_id}",
             get(build_status_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/builds/{build_id}/log",
+        .farol_route(
+            "/projects/{project_id}/builds/{build_id}/log",
             get(build_log_handler),
         )
 }

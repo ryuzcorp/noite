@@ -435,7 +435,10 @@ pub struct DataError {
 /// Pure so the mapping stays unit-testable.
 pub(crate) fn route_budget(method: &Method, path: &str) -> Duration {
     const DEFAULT: Duration = Duration::from_secs(15);
-    let Some(rest) = path.strip_prefix("/v2/projects/") else {
+    let Some(rest) = path
+        .strip_prefix("/v1/projects/")
+        .or_else(|| path.strip_prefix("/v2/projects/"))
+    else {
         return DEFAULT;
     };
     // `{project}/data/...`: path params never carry a raw `/`, so the
@@ -550,63 +553,58 @@ fn content_disposition(filename: &str) -> String {
 /// `/v2` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/data/d1",
+        .farol_route(
+            "/projects/{project_id}/data/d1",
             get(list_databases_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/tables",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/tables",
             get(list_tables_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
             get(table_schema_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
             post(table_rows_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/write",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/write",
             post(d1_write_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/delete-rows",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/delete-rows",
             post(d1_delete_rows_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/query",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/query",
             post(d1_query_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/do",
-            get(list_classes_handler),
-        )
-        .route(
-            "/v2/projects/{project_id}/data/do/{class}",
+        .farol_route("/projects/{project_id}/data/do", get(list_classes_handler))
+        .farol_route(
+            "/projects/{project_id}/data/do/{class}",
             get(inspect_class_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/r2",
-            get(list_buckets_handler),
-        )
-        .route(
-            "/v2/projects/{project_id}/data/r2/{bucket}",
+        .farol_route("/projects/{project_id}/data/r2", get(list_buckets_handler))
+        .farol_route(
+            "/projects/{project_id}/data/r2/{bucket}",
             get(list_objects_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/r2/{bucket}/object",
+        .farol_route(
+            "/projects/{project_id}/data/r2/{bucket}/object",
             get(get_object_handler)
                 .put(upload_handler)
                 .delete(delete_object_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/r2/{bucket}/object/raw",
+        .farol_route(
+            "/projects/{project_id}/data/r2/{bucket}/object/raw",
             get(download_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/r2/{bucket}/delete",
+        .farol_route(
+            "/projects/{project_id}/data/r2/{bucket}/delete",
             post(delete_many_handler),
         )
 }
@@ -3925,37 +3923,60 @@ mod tests {
     #[test]
     fn route_budgets_cover_slow_backends() {
         use axum::http::Method;
-        // Slow bodies and mutations get budgets above the 15 s default …
-        assert_eq!(
-            route_budget(&Method::PUT, "/v2/projects/p/data/r2/b/object"),
-            UPLOAD_BUDGET
-        );
+        // Slow bodies and mutations get budgets above the 15 s default on both /v1 and /v2 …
+        for prefix in ["/v1", "/v2"] {
+            assert_eq!(
+                route_budget(
+                    &Method::PUT,
+                    &format!("{prefix}/projects/p/data/r2/b/object")
+                ),
+                UPLOAD_BUDGET
+            );
+            assert_eq!(
+                route_budget(
+                    &Method::GET,
+                    &format!("{prefix}/projects/p/data/r2/b/object/raw")
+                ),
+                DOWNLOAD_BUDGET
+            );
+            assert_eq!(
+                route_budget(
+                    &Method::POST,
+                    &format!("{prefix}/projects/p/data/d1/db/write")
+                ),
+                D1_MUTATION_BUDGET
+            );
+            assert_eq!(
+                route_budget(
+                    &Method::POST,
+                    &format!("{prefix}/projects/p/data/d1/db/delete-rows")
+                ),
+                D1_MUTATION_BUDGET
+            );
+            assert_eq!(
+                route_budget(
+                    &Method::POST,
+                    &format!("{prefix}/projects/p/data/d1/db/query")
+                ),
+                D1_MUTATION_BUDGET
+            );
+            assert_eq!(
+                route_budget(
+                    &Method::DELETE,
+                    &format!("{prefix}/projects/p/data/r2/b/object")
+                ),
+                R2_DELETE_BUDGET
+            );
+            assert_eq!(
+                route_budget(
+                    &Method::POST,
+                    &format!("{prefix}/projects/p/data/r2/b/delete")
+                ),
+                R2_DELETE_BUDGET
+            );
+        }
         assert!(UPLOAD_BUDGET.as_secs() > 15);
-        assert_eq!(
-            route_budget(&Method::GET, "/v2/projects/p/data/r2/b/object/raw"),
-            DOWNLOAD_BUDGET
-        );
         assert!(DOWNLOAD_BUDGET.as_secs() > 15);
-        assert_eq!(
-            route_budget(&Method::POST, "/v2/projects/p/data/d1/db/write"),
-            D1_MUTATION_BUDGET
-        );
-        assert_eq!(
-            route_budget(&Method::POST, "/v2/projects/p/data/d1/db/delete-rows"),
-            D1_MUTATION_BUDGET
-        );
-        assert_eq!(
-            route_budget(&Method::POST, "/v2/projects/p/data/d1/db/query"),
-            D1_MUTATION_BUDGET
-        );
-        assert_eq!(
-            route_budget(&Method::DELETE, "/v2/projects/p/data/r2/b/object"),
-            R2_DELETE_BUDGET
-        );
-        assert_eq!(
-            route_budget(&Method::POST, "/v2/projects/p/data/r2/b/delete"),
-            R2_DELETE_BUDGET
-        );
         // … everything else keeps the 15 s edge default.
         assert_eq!(
             route_budget(&Method::GET, "/v2/projects/p/data/d1"),

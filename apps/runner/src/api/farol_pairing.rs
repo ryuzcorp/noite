@@ -84,16 +84,18 @@ const MAX_BODY_BYTES: usize = 8 * 1024;
 /// `POST /v2/pairing/token` (public). Parent mounts this outside the bearer
 /// middleware but inside the central exact-origin layers.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/pairing/token", post(token_handler))
+        .farol_route("/pairing/token", post(token_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 /// `POST /v2/pairing/revoke` (authenticated). Parent mounts this inside the
 /// scoped-grant middleware, where `Extension<Access>` is present.
 pub fn authenticated_router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/pairing/revoke", post(revoke_handler))
+        .farol_route("/pairing/revoke", post(revoke_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 

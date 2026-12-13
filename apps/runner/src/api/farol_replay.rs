@@ -27,28 +27,27 @@ use crate::AppState;
 /// `/v2` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/replays", post(start_run_handler))
-        .route("/v2/replays/{replay_id}", get(run_status_handler))
-        .route("/v2/replays/{replay_id}/diff", get(run_diff_handler))
-        .route("/v2/replays/{replay_id}/cancel", post(cancel_run_handler))
-        .route("/v2/replays/{replay_id}/links", post(issue_link_handler))
-        .route(
-            "/v2/replays/{replay_id}/links/{link_id}",
+        .farol_route("/replays", post(start_run_handler))
+        .farol_route("/replays/{replay_id}", get(run_status_handler))
+        .farol_route("/replays/{replay_id}/diff", get(run_diff_handler))
+        .farol_route("/replays/{replay_id}/cancel", post(cancel_run_handler))
+        .farol_route("/replays/{replay_id}/links", post(issue_link_handler))
+        .farol_route(
+            "/replays/{replay_id}/links/{link_id}",
             delete(revoke_link_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/d1/schema",
-            get(dump_schema_handler),
-        )
-        .route("/v2/replays/{replay_id}/display", get(display_handler))
+        .farol_route("/projects/{project_id}/d1/schema", get(dump_schema_handler))
+        .farol_route("/replays/{replay_id}/display", get(display_handler))
 }
 
 /// Public route table: report-link bearers only, no grant. Merged past the
 /// grant middleware so readers without runner credentials can open a
 /// linked diff.
 pub fn public_router() -> Router<AppState> {
-    Router::new().route("/v2/replay-links/{token}", get(link_diff_handler))
+    use super::farol::FarolRouteExt;
+    Router::new().farol_route("/replay-links/{token}", get(link_diff_handler))
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
