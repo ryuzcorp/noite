@@ -1,4 +1,3 @@
-import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -6,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { Effect } from "effect";
+import { describe, expect, test } from "vite-plus/test";
 
 import { remoteUrlOf } from "./deploy.js";
 import {

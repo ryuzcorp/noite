@@ -1,8 +1,8 @@
-import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { rm, stat, writeFile } from "node:fs/promises";
 
 import { Effect, Exit } from "effect";
+import { describe, expect, test } from "vite-plus/test";
 
 import { cleanupOf, withTempDir } from "./temp.js";
 

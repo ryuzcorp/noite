@@ -1,9 +1,16 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { Effect } from "effect";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from "vite-plus/test";
 
 import {
   commentPr,
@@ -159,7 +166,7 @@ describe("writeOutputs", () => {
   });
 
   test("warns instead of failing after a live deploy", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const dir = await mkdtemp(path.join(tmpdir(), "noite-out-"));
 
     try {
@@ -202,7 +209,7 @@ describe("commentPr", () => {
   });
 
   test("a non-zero create exit is reported and stays soft", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const outcome = await Effect.runPromise(
       commentPr(commentArgs, queue([proc(1, "", "HTTP 403")]))
@@ -246,7 +253,7 @@ describe("commentPr", () => {
   });
 
   test("a non-zero patch exit is reported", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const listed = JSON.stringify([
       { body: `old\n\n${COMMENT_MARKER}`, id: 42 },
@@ -269,7 +276,7 @@ describe("commentPr", () => {
   });
 
   test("a non-zero list exit is reported", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const outcome = await Effect.runPromise(
       commentPr(

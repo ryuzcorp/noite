@@ -262,4 +262,4 @@ jobs:
         run: bunx tsc --noEmit -p packages/cli
       - name: unit tests
         working-directory: packages/cli
-        run: bun test
+        run: bun run test

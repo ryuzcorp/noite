@@ -1,6 +1,5 @@
-import { describe, expect, test } from "bun:test";
-
 import { Effect } from "effect";
+import { describe, expect, test } from "vite-plus/test";
 
 import type { FetchFn } from "./farol-projects.js";
 import { v2Delete } from "./farol-projects.js";
