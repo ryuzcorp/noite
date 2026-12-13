@@ -40,9 +40,9 @@ function escapeXml(text) {
 }
 
 export function faviconSvg(brand) {
-  const bg = escapeXml(brand.accent);
   const fg = onAccent(brand.accent);
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="${bg}"/><g transform="translate(94 110) scale(0.9)"><path d="M20.13 0C8.88 0 0 8.88 0 20.13v56.25c0 11.84 9.47 21.32 21.32 21.32h61.58c8.29 0 15.99 4.74 20.13 11.84l113.09 201.91c3.55 7.1 11.25 11.84 19.54 11.84h103.03c11.84 0 21.32-9.47 21.32-21.32v-54.47c0-11.84-9.47-21.32-21.32-21.32h-54.47c-8.29 0-15.99-4.74-20.13-11.84L149.8 12.43C145.66 4.74 137.96 0 129.08 0H20.13Z" fill="${fg}"/><rect rx="36" ry="36" x="0" y="202.5" width="97.11" height="121.38" fill="${fg}"/></g></svg>\n`;
+  const size = brand.shortName.length > 2 ? 200 : 256;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="${escapeXml(brand.accent)}"/><text x="256" y="256" dy="0.36em" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif" font-weight="700" font-size="${size}" fill="${fg}">${escapeXml(initials(brand.name))}</text></svg>\n`;
 }
 
 // Importing this module (vite.config.ts does) must not run the CLI: under
