@@ -2,7 +2,7 @@
 // validation, authorize building, callback validation, and the no-loop
 // guards. No DOM, no fetch, no atoms: every test builds its inputs inline.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   buildAuthorizeUrl,

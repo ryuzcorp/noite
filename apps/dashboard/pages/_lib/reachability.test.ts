@@ -1,7 +1,7 @@
 // Table tests for the reachability core: every row is one classification
 // or backoff step, so runner outages, shed load, and refusals stay pinned.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 import { classifyStatus, nextAttempt, type ProbeOutcome, retryDelayMs } from "./reachability.ts";
 
 describe("classifyStatus", () => {

@@ -7,10 +7,12 @@
 // (`cargo test --locked openapi_snapshot` in apps/runner) and update
 // `v2.ts` to match — this test fails otherwise.
 
-import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, test } from "vite-plus/test";
 
-const snapshotUrl = new URL("../../../runner/openapi/v2.json", import.meta.url);
-const snapshot = (await Bun.file(snapshotUrl).json()) as {
+const snapshotPath = path.resolve(import.meta.dirname, "../../../runner/openapi/v2.json");
+const snapshot = JSON.parse(readFileSync(snapshotPath, "utf-8")) as {
   paths: Record<string, Record<string, PathOperation>>;
   components: {
     schemas: Record<

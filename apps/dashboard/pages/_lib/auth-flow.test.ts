@@ -3,7 +3,7 @@
 // Pure validation lives in `oauth.test.ts`; here the env stands in for
 // `location`, storage, and `fetch`.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import {
   finishCallback,

@@ -1,7 +1,7 @@
 // Unit tests for the runner transport rules: URL fencing, SHA validation,
 // the approve command shape, and the committed OpenAPI contract pin.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { newVerifier, s256Challenge } from "./oauth.ts";
 import {

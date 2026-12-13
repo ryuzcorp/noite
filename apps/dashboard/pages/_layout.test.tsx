@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { expect, test } from "bun:test";
+import { expect, test } from "vite-plus/test";
 
 import { renderHtml } from "ilha/test";
 
@@ -49,12 +49,12 @@ test("the layout renders every nav list with unique keys", async () => {
 // router by design.
 test("in-app navigation uses the router Link, never a raw anchor", () => {
   const offenders: string[] = [];
-  for (const entry of readdirSync(import.meta.dir)) {
+  for (const entry of readdirSync(import.meta.dirname)) {
     if (!entry.endsWith(".tsx")) {
       continue;
     }
     // Comments explain intent; only markup navigates.
-    const source = readFileSync(join(import.meta.dir, entry), "utf8")
+    const source = readFileSync(join(import.meta.dirname, entry), "utf8")
       .split("\n")
       .map((line) => line.slice(0, line.indexOf("//") === -1 ? undefined : line.indexOf("//")))
       .join("\n");

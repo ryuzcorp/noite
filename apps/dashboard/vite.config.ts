@@ -3,8 +3,8 @@ import path from "node:path";
 import { voidIlha } from "@ilha/void/plugin";
 import stylex from "@stylexjs/unplugin";
 import { VitePWA } from "vite-plugin-pwa";
-import { defineConfig } from "vite";
-import type { Plugin } from "vite";
+import { defineConfig } from "vite-plus";
+import type { Plugin } from "vite-plus";
 import { voidPlugin } from "void";
 
 import { faviconSvg } from "./scripts/brand.mjs";
@@ -155,7 +155,52 @@ const emitCelloConfig = (): Plugin => ({
   name: "cello-config",
 });
 
+const IS_TEST = Boolean(process.env["VITEST"]);
+
+/** Stub Vite-only virtual modules during `vp test` (build plugins are off). */
+const testVirtualStubs = (): Plugin => ({
+  name: "test-virtual-stubs",
+  resolveId(id) {
+    if (id === "virtual:stylex:runtime" || id === "virtual:pwa-register") {
+      return `\0${id}`;
+    }
+    return undefined;
+  },
+  load(id) {
+    if (id === "\0virtual:stylex:runtime") return "export {};";
+    if (id === "\0virtual:pwa-register") return "export function registerSW() {}";
+    return undefined;
+  },
+});
+
 export default defineConfig({
+  fmt: {
+    ignorePatterns: ["dist", ".cloudflare", ".void", ".wrangler"],
+  },
+  lint: {
+    jsPlugins: ["ilha/oxlint"],
+    ignorePatterns: ["dist", ".cloudflare", ".void", ".wrangler"],
+    rules: {
+      "oxlint-plugin-ilha/function-in-atom": "error",
+      "oxlint-plugin-ilha/no-conditional-primitive": "error",
+      "oxlint-plugin-ilha/no-instruction-outside-generator": "error",
+      "oxlint-plugin-ilha/no-primitive-outside-component": "error",
+      "oxlint-plugin-ilha/no-react-props": "error",
+      "oxlint-plugin-ilha/require-key-in-map": "error",
+    },
+  },
+  staged: {
+    "*": "vp check --fix",
+  },
+  test: {
+    environment: "happy-dom",
+    environmentOptions: {
+      happyDOM: {
+        url: "http://localhost/",
+      },
+    },
+    setupFiles: ["./test-setup.ts"],
+  },
   build: {
     // No sourcemaps for the worker/SSR build. Vite's own default is already
     // `false`, but @cloudflare/vite-plugin emits worker sourcemaps by
@@ -172,66 +217,68 @@ export default defineConfig({
     // them.
     client: { build: { sourcemap: "hidden" } },
   },
-  plugins: [
-    voidPlugin(),
-    voidIlha(),
-    // StyleX (@stylexjs/unplugin): compiles `stylex.create()` in app code.
-    // `useCSSLayers` joins coatx's pre-compiled `priority1..7` layers, so
-    // StyleX shorthand/longhand ordering holds across both stylesheets and
-    // the app wins ties by loading after coatx (see `layout.tsx` import
-    // order). In dev the atoms are served from `/virtual:stylex.css` and
-    // pulled in by the plugin's own `virtual:stylex:runtime` module
-    // (`devMode: "full"`, imported dev-only in `layout.tsx`);
-    // `devPersistToDisk` shares the collected rules across Void's client +
-    // SSR environments. Production appends the atoms into the client's CSS
-    // asset — one stylesheet, linked through Void's document head.
-    stylex.vite({ useCSSLayers: true, devMode: "full", devPersistToDisk: true }),
-    // PWA: https://vite-pwa-org.netlify.app/guide/ — manifest, service
-    // worker and icons are owned here; the SSR app has no index.html, so
-    // registration is manual (see pages/_pwa.ts).
-    VitePWA({
-      // /guide/auto-update: a new SW takes control and reloads open tabs.
-      // (clientsClaim + skipWaiting are forced by the plugin for autoUpdate.)
-      registerType: "autoUpdate",
-      // /guide/register-service-worker (Manual Registration): the SSR app
-      // has no index.html for auto/script injection; pages/_pwa.ts
-      // registers the SW on the client instead.
-      injectRegister: null,
-      // No service worker in `vite dev`.
-      devOptions: { enabled: false },
-      // /guide/pwa-minimal-requirements: the plugin generates
-      // dist/client/manifest.webmanifest from this. Icons are injected by
-      // pwaAssets (the plugin fills them in when the manifest omits them).
-      manifest: {
-        name: brand.name,
-        short_name: brand.shortName,
-        description: brand.description,
-        start_url: "/",
-        scope: "/",
-        display: "standalone",
-        theme_color: brand.accent,
-        background_color: brand.accent,
-      },
-      // /assets-generator/integrations: build-time icons from the single
-      // source public/favicon.svg (minimal-2023 preset by default).
-      pwaAssets: { image: "public/favicon.svg" },
-      workbox: {
-        // No navigation fallback: pages are server-rendered and data is
-        // live (the plugin defaults this to index.html, an SPA shell that
-        // does not exist here). Navigations always go to the network, so a
-        // reload always shows fresh D1 data and POSTs are never cached.
-        navigateFallback: null,
-        // /guide/static-assets (globPatterns): precache only the client
-        // build's hashed assets plus generated icons/fonts — never HTML.
-        // manifest.webmanifest is precached automatically (see
-        // includeManifestIcons) and needs no pattern here.
-        globPatterns: ["**/*.{js,css,png,svg,ico}"],
-        // The service worker gets no sourcemap (the plugin would follow the
-        // client's `sourcemap` setting and add a `sourceMappingURL`); only
-        // the app's own bundles need maps for error symbolication.
-        sourcemap: false,
-      },
-    }),
-    emitCelloConfig(),
-  ],
+  plugins: IS_TEST
+    ? [testVirtualStubs()]
+    : [
+        voidPlugin(),
+        voidIlha(),
+        // StyleX (@stylexjs/unplugin): compiles `stylex.create()` in app code.
+        // `useCSSLayers` joins coatx's pre-compiled `priority1..7` layers, so
+        // StyleX shorthand/longhand ordering holds across both stylesheets and
+        // the app wins ties by loading after coatx (see `layout.tsx` import
+        // order). In dev the atoms are served from `/virtual:stylex.css` and
+        // pulled in by the plugin's own `virtual:stylex:runtime` module
+        // (`devMode: "full"`, imported dev-only in `layout.tsx`);
+        // `devPersistToDisk` shares the collected rules across Void's client +
+        // SSR environments. Production appends the atoms into the client's CSS
+        // asset — one stylesheet, linked through Void's document head.
+        stylex.vite({ useCSSLayers: true, devMode: "full", devPersistToDisk: true }),
+        // PWA: https://vite-pwa-org.netlify.app/guide/ — manifest, service
+        // worker and icons are owned here; the SSR app has no index.html, so
+        // registration is manual (see pages/_pwa.ts).
+        VitePWA({
+          // /guide/auto-update: a new SW takes control and reloads open tabs.
+          // (clientsClaim + skipWaiting are forced by the plugin for autoUpdate.)
+          registerType: "autoUpdate",
+          // /guide/register-service-worker (Manual Registration): the SSR app
+          // has no index.html for auto/script injection; pages/_pwa.ts
+          // registers the SW on the client instead.
+          injectRegister: null,
+          // No service worker in `vite dev`.
+          devOptions: { enabled: false },
+          // /guide/pwa-minimal-requirements: the plugin generates
+          // dist/client/manifest.webmanifest from this. Icons are injected by
+          // pwaAssets (the plugin fills them in when the manifest omits them).
+          manifest: {
+            name: brand.name,
+            short_name: brand.shortName,
+            description: brand.description,
+            start_url: "/",
+            scope: "/",
+            display: "standalone",
+            theme_color: brand.accent,
+            background_color: brand.accent,
+          },
+          // /assets-generator/integrations: build-time icons from the single
+          // source public/favicon.svg (minimal-2023 preset by default).
+          pwaAssets: { image: "public/favicon.svg" },
+          workbox: {
+            // No navigation fallback: pages are server-rendered and data is
+            // live (the plugin defaults this to index.html, an SPA shell that
+            // does not exist here). Navigations always go to the network, so a
+            // reload always shows fresh D1 data and POSTs are never cached.
+            navigateFallback: null,
+            // /guide/static-assets (globPatterns): precache only the client
+            // build's hashed assets plus generated icons/fonts — never HTML.
+            // manifest.webmanifest is precached automatically (see
+            // includeManifestIcons) and needs no pattern here.
+            globPatterns: ["**/*.{js,css,png,svg,ico}"],
+            // The service worker gets no sourcemap (the plugin would follow the
+            // client's `sourcemap` setting and add a `sourceMappingURL`); only
+            // the app's own bundles need maps for error symbolication.
+            sourcemap: false,
+          },
+        }),
+        emitCelloConfig(),
+      ],
 });

@@ -1,7 +1,7 @@
 // Table tests for the closed lifecycle machines: every row is one
 // transition, so adding a variant updates its table here first.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   Connection,
@@ -24,7 +24,6 @@ import {
   opsFailed,
   opsStarted,
   opsSucceeded,
-  RowEdit,
   rowEditCancelled,
   rowEditConfirmed,
   rowEditDismissed,

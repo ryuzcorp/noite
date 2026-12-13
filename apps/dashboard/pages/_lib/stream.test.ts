@@ -2,7 +2,7 @@
 // instead of growing the line buffer without bound, a reconnect starts with
 // empty framing state, and aborting releases the reader.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "vite-plus/test";
 
 import { readStream, RunnerError, STREAM_MAX_LINE_BYTES } from "./runner.ts";
 import { clearSession, setSession } from "./session.ts";

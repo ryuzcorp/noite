@@ -2,7 +2,7 @@
 // grant; only a 401 ends the session. The loop test below takes ~1 s of
 // real backoff — it is the one place the retry delay is observed live.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "vite-plus/test";
 import { render } from "ilha/test";
 
 import {

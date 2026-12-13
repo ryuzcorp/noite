@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "vite-plus/test";
 
 import { targetDisplayName } from "./env.tsx";
 import type { TargetSummary } from "./_lib/v2.ts";

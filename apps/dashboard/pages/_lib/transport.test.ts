@@ -4,7 +4,7 @@
 // fetch-layer verification that stands in for a live runner until the
 // Farol dev path (`make dev` + `NOITE_DASHBOARD_ORIGINS`) is up.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "vite-plus/test";
 import {
   d1DeleteRows,
   d1Query,
@@ -23,7 +23,6 @@ import {
   listEnv,
   listObjects,
   listProjects,
-  listTables,
   listTargets,
   objectPreview,
   putLimits,

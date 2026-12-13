@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "vite-plus/test";
 import { renderHtml } from "ilha/test";
 
 import { PROJECT_TABS } from "./_nav.ts";

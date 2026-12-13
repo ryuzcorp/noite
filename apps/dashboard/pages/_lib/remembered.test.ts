@@ -1,7 +1,7 @@
 // The remembered runner URL is origin-only convenience state: it must
 // round-trip through storage, and storage failures must read as empty.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   forgetRunner,

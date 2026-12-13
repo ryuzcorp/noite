@@ -4,15 +4,15 @@
   "license": "MIT-0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
-    "typecheck": "vite build && tsc --noEmit",
-    "lint": "oxlint",
-    "fmt": "oxfmt",
-    "fmt:check": "oxfmt --check",
-    "test": "bun test",
-    "check": "bun run typecheck && bun run lint && bun run fmt:check && bun run test"
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview",
+    "typecheck": "vp build && tsc --noEmit",
+    "lint": "vp lint",
+    "fmt": "vp fmt",
+    "fmt:check": "vp fmt --check",
+    "test": "vp test run",
+    "check": "vp check && vp test run && vp build && tsc --noEmit"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -27,16 +27,14 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5",
-    "@happy-dom/global-registrator": "^21.0.4",
     "@ilha/void": "^0.1.9",
     "@stylexjs/unplugin": "^0.19.2",
     "@types/bun": "^1.4.5",
     "@vite-pwa/assets-generator": "^2.0.0",
-    "oxfmt": "^0.80.0",
-    "oxlint": "^1.95.0",
+    "happy-dom": "^21.0.4",
     "typescript": "^7",
-    "vite": "^8",
     "vite-plugin-pwa": "^2.0.0",
+    "vite-plus": "^1.10.0",
     "void": "^1.13.1",
     "workbox-window": "^7.4.1"
   },

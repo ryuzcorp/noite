@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test } from "vite-plus/test";
 
 import { renderHtml } from "ilha/test";
 import { DataDenied, NeedsScope } from "./_ui.tsx";

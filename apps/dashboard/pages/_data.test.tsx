@@ -1,7 +1,7 @@
 // Data page regressions: touching Target must never reset the project
 // form, and every Load button must render loading/error/empty states.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "vite-plus/test";
 import { render } from "ilha/test";
 
 import { clearSession, setSession, type Session } from "./_lib/session.ts";
