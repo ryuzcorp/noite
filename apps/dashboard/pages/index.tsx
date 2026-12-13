@@ -1,21 +1,22 @@
-// Home: connect to a Noite runner via OAuth 2.1 Passkey, direct Operator Grant
-// (for hosted /v2-only HTTPS or SSH tunnels), or headless Break-Glass pairing.
-// Credentials live in module closure RAM only — never persisted to disk.
+// Home: sign in to a runner with OAuth 2.1 (SPEC-V2 §4.3–4.4). The operator
+// enters the runner API URL — remembered on this device, never the token.
+// Sign-in discovers the runner's authorization server, stashes a PKCE
+// round-trip in sessionStorage for the redirect, and navigates top-level to
+// the runner's authorize page, where the passkey session approves (or
+// silently re-approves) the scopes. The callback exchanges the code for a
+// 15-minute bearer that lives in memory only. A reload re-authorizes
+// silently; sign-out revokes the bearer.
+//
+// The collapsed Advanced section keeps the headless break-glass pairing
+// (host-approved challenge + one-use code, SPEC-V2 §4.2): the only path
+// when no browser can reach the runner's passkey pages.
 
 import { Link } from "@ilha/void";
-import { Tabs, TabsList, TabsPanel, TabsTab } from "@ilha/ui-sdk/tabs";
 import * as stylex from "@stylexjs/stylex";
 import { button } from "coatx/button";
 import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
-import {
-  collapsible,
-  collapsibleChevron,
-  collapsibleContent,
-  collapsibleTrigger,
-} from "coatx/collapsible";
 import { input } from "coatx/input";
 import { label } from "coatx/label";
-import { tabs, tabsList, tabsPanel, tabsTab } from "coatx/tabs";
 import { colors } from "coatx/tokens.stylex";
 import { atom, watch } from "ilha";
 
@@ -49,45 +50,13 @@ import {
 import { SCOPES } from "./_lib/scopes.ts";
 import { clearSession, getSession, sessionGrantLabel } from "./_lib/session.ts";
 import { bumpSession, readSession } from "./_lib/store.ts";
-import { BrandMark } from "./layout.tsx";
 import { Mono, Note, PageHeader, Row, StatusBadge, Subtle } from "./_ui.tsx";
 
 const styles = stylex.create({
-  shell: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "1.25rem",
-    maxWidth: "38rem",
-    marginInlineStart: "auto",
-    marginInlineEnd: "auto",
-    paddingBlockStart: "1rem",
-  },
-  hero: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-  },
-  heroTitleRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.75rem",
-  },
-  heroTitle: {
-    margin: 0,
-    fontSize: "1.5rem",
-    fontWeight: 600,
-    letterSpacing: "-0.02em",
-    color: colors.foreground,
-  },
   stack: {
     display: "flex",
     flexDirection: "column",
-    gap: "0.875rem",
-  },
-  field: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
+    gap: "1rem",
   },
   list: {
     display: "flex",
@@ -103,63 +72,40 @@ const styles = stylex.create({
     gap: "0.5rem",
   },
   scopeName: {
-    fontFamily: "var(--font-mono)",
+    fontFamily: "ui-monospace, monospace",
     fontSize: "0.8125rem",
     color: colors.foreground,
   },
   check: {
-    width: "1rem",
-    height: "1rem",
-    marginTop: "0.18rem",
+    width: "1.1rem",
+    height: "1.1rem",
+    marginTop: "0.15rem",
     flexShrink: 0,
     accentColor: colors.primary,
   },
-  detailsCard: {
+  textInput: {
+    width: "100%",
+  },
+  details: {
     borderWidth: 1,
     borderStyle: "solid",
     borderColor: colors.border,
     borderRadius: "0.5rem",
-    padding: "0.625rem 0.75rem",
-    backgroundColor: colors.background,
+    padding: "0.75rem 1rem",
   },
-  summaryRow: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    listStyle: "none",
+  summary: {
     cursor: "pointer",
-    fontSize: "0.875rem",
-    fontWeight: 500,
-  },
-  metaGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(12rem, 1fr))",
-    gap: "0.75rem",
-    padding: "0.75rem",
-    borderRadius: "0.5rem",
-    backgroundColor: colors.muted,
-  },
-  metaLabel: {
-    fontSize: "0.75rem",
-    color: colors.mutedForeground,
-  },
-  metaValue: {
-    fontSize: "0.875rem",
-    fontWeight: 500,
-    color: colors.foreground,
-    wordBreak: "break-word",
+    fontWeight: 600,
   },
 });
 
+/** `noite:instance`, or `noite:project:<id>` when a project is picked. */
 function resourceFor(projectId: string): string {
   const trimmed = projectId.trim();
   return trimmed === "" ? "noite:instance" : `noite:project:${trimmed}`;
 }
 
-type AuthTab = "passkey" | "operator" | "breakglass";
-
 function SignInFlow() {
-  const activeTab = atom<AuthTab>("passkey");
   const rememberedUrl = atom<string | null>(null);
   const urlInput = atom("");
   const urlProblem = atom<string | null>(null);
@@ -168,6 +114,11 @@ function SignInFlow() {
   const working = atom(false);
   const notice = atom<string | null>(null);
 
+  // Prefill runs on every mount, signed in or not: after a reload the
+  // session is gone from memory but the atoms are fresh, and a later
+  // sign-out must still show the remembered URL and project. Storage is
+  // the source of truth and this runs once, so user edits are never
+  // clobbered.
   watch.once(() => {
     const remembered = loadRememberedRunner();
     if (remembered !== null) {
@@ -179,6 +130,9 @@ function SignInFlow() {
       if (scopes.length > 0) {
         picked.set([...new Set(["project:read", ...scopes])]);
       }
+      // A project-scoped teammate returns to a project-scoped sign-in: the
+      // remembered resource restores the Project field (an id, not a
+      // credential). Empty for instance sign-ins.
       projectId.set(projectIdFromResource(loadRememberedResource()));
     }
   });
@@ -206,6 +160,8 @@ function SignInFlow() {
     notice.set(null);
     working.set(true);
     try {
+      // Remember the origin and resource (never the token) before leaving:
+      // a reload mid-flow still returns to this runner and project.
       const resource = resourceFor(projectId());
       rememberPairing(runnerUrl, scopes, resource);
       await startInteractiveSignIn(env, { runnerUrl, scopes, resource });
@@ -226,6 +182,8 @@ function SignInFlow() {
       if (session.kind === "oauth" && env !== null) {
         await signOut(env);
       } else if (session.kind === "operator-bearer") {
+        // Direct operator grants are not pairing tokens: drop from RAM
+        // without calling `/v2/pairing/revoke` (which 404s on hosted runners).
         clearSession();
       } else {
         try {
@@ -246,7 +204,7 @@ function SignInFlow() {
     const isOperatorBearer = session.kind === "operator-bearer";
     const pageTitle =
       session.kind === "oauth"
-        ? "Runner connected"
+        ? "Signed in"
         : isOperatorBearer
           ? "Connected with operator grant"
           : "Paired with a runner";
@@ -263,45 +221,33 @@ function SignInFlow() {
       : working()
         ? "Signing out…"
         : "Sign out (revoke token)";
-
     return (
-      <div class={stylex.attrs(styles.shell).class}>
+      <div class={stylex.attrs(styles.stack).class}>
         <PageHeader
           title={pageTitle}
-          description="Browser-direct connection to the runner's /v2 API — no proxy, no standing credentials."
+          description="The browser talks straight to the runner's /v2 API — no proxy, no standing credentials."
         />
         <section aria-label="Signed in" class={card()}>
           <div class={cardHeader()}>
-            <Row>
-              <h2 class={cardTitle()}>{cardHeading}</h2>
-              <StatusBadge status={session.scope === "" ? "no scopes" : "signed in"} />
-            </Row>
+            <h2 class={cardTitle()}>{cardHeading}</h2>
             <p class={cardDescription()}>
               {sessionGrantLabel(session)}
+              {session.scope === "" ? " · no scopes" : ` · ${session.scope}`}
               {session.expiresAt === null
-                ? " · no expiry metadata"
+                ? " · no expiry"
                 : ` · expires ${new Date(session.expiresAt).toLocaleString()}`}
             </p>
           </div>
           <div class={cardContent()}>
             <div class={stylex.attrs(styles.stack).class}>
-              <div class={stylex.attrs(styles.metaGrid).class}>
-                <div>
-                  <div class={stylex.attrs(styles.metaLabel).class}>Runner origin</div>
-                  <div class={stylex.attrs(styles.metaValue).class}>{session.runnerUrl}</div>
-                </div>
-                <div>
-                  <div class={stylex.attrs(styles.metaLabel).class}>Scopes</div>
-                  <div class={stylex.attrs(styles.metaValue).class}>
-                    {session.scope === "" ? "no scopes" : session.scope}
-                  </div>
-                </div>
-              </div>
-              <Subtle>
-                {isOperatorBearer
-                  ? "The operator bearer lives in memory only and is never persisted — reloading clears it. Revoke the grant on the runner host when finished."
-                  : "The access token lives in memory only — a reload signs back in silently, and only the runner URL is remembered on this device."}
-              </Subtle>
+              <Row>
+                <StatusBadge status={session.scope === "" ? "no scopes" : "signed in"} />
+                <Subtle>
+                  {isOperatorBearer
+                    ? "The operator bearer lives in memory only and is never persisted — reloading clears it. Revoke the grant on the runner host when finished."
+                    : "The access token lives in memory only — a reload signs back in silently, and only the runner URL is remembered on this device."}
+                </Subtle>
+              </Row>
               <Row>
                 <Link href="/projects" class={button()}>
                   Open projects
@@ -320,11 +266,11 @@ function SignInFlow() {
                   <a href={`${session.runnerUrl}/auth/account`}>Manage passkeys on the runner</a>
                 </Row>
               )}
-              {rememberedUrl() === null && loadRememberedRunner() === null ? null : (
-                <Row>
+              <Row>
+                {rememberedUrl() === null && loadRememberedRunner() === null ? null : (
                   <button
                     type="button"
-                    class={button({ variant: "ghost", size: "sm" })}
+                    class={button({ variant: "ghost" })}
                     onclick={() => {
                       forgetRunner();
                       rememberedUrl.set(null);
@@ -332,8 +278,8 @@ function SignInFlow() {
                   >
                     Forget remembered URL
                   </button>
-                </Row>
-              )}
+                )}
+              </Row>
             </div>
           </div>
         </section>
@@ -342,190 +288,121 @@ function SignInFlow() {
   }
 
   return (
-    <div class={stylex.attrs(styles.shell).class}>
-      <div class={stylex.attrs(styles.hero).class}>
-        <div class={stylex.attrs(styles.heroTitleRow).class}>
-          <BrandMark />
-          <h1 class={stylex.attrs(styles.heroTitle).class}>Connect to a Noite runner</h1>
+    <div class={stylex.attrs(styles.stack).class}>
+      <PageHeader
+        title="Sign in"
+        description="The browser talks straight to the runner's /v2 API — no proxy, no standing credentials. The token lives in memory only, so a reload re-signs silently; this device remembers only the runner URL and project."
+      />
+
+      <section aria-label="Sign in" class={card()}>
+        <div class={cardHeader()}>
+          <h2 class={cardTitle()}>1. Runner API origin</h2>
+          <p class={cardDescription()}>
+            HTTPS required. Plain HTTP is accepted only for loopback (localhost, *.localhost,
+            127.0.0.1, ::1).
+          </p>
         </div>
-        <Subtle>
-          Browser-direct control plane for Noite. Your token lives in memory only — no proxy, no
-          standing credentials on this host.
-        </Subtle>
-      </div>
-
-      <Tabs
-        value={activeTab()}
-        onValueChange={(next) => {
-          if (next === "passkey" || next === "operator" || next === "breakglass") {
-            activeTab.set(next);
-          }
-        }}
-        class={tabs()}
-      >
-        <TabsList aria-label="Sign-in method" class={tabsList({ variant: "line" })}>
-          <TabsTab
-            value="passkey"
-            class={(state) => tabsTab({ selected: state.selected, variant: "line" })}
-          >
-            Passkey
-          </TabsTab>
-          <TabsTab
-            value="operator"
-            class={(state) => tabsTab({ selected: state.selected, variant: "line" })}
-          >
-            Operator grant
-          </TabsTab>
-          <TabsTab
-            value="breakglass"
-            class={(state) => tabsTab({ selected: state.selected, variant: "line" })}
-          >
-            Break-glass
-          </TabsTab>
-        </TabsList>
-
-        <TabsPanel value="passkey" class={tabsPanel()}>
-          <section aria-label="Sign in" class={card()}>
-            <div class={cardHeader()}>
-              <h2 class={cardTitle()}>Runner API origin</h2>
-              <p class={cardDescription()}>
-                HTTPS required (plain HTTP is loopback-only). Uses OAuth 2.1 PKCE with passkeys on
-                your runner.
-              </p>
-            </div>
-            <div class={cardContent()}>
-              <div class={stylex.attrs(styles.stack).class}>
-                <div class={stylex.attrs(styles.field).class}>
-                  <label class={label()} for="runner-url">
-                    Runner API base URL
-                  </label>
+        <div class={cardContent()}>
+          <div class={stylex.attrs(styles.stack).class}>
+            <label class={label()} for="runner-url">
+              Runner API base URL
+            </label>
+            <input
+              id="runner-url"
+              class={input()}
+              type="text"
+              placeholder="https://api.example.com"
+              autocomplete="off"
+              spellcheck={false}
+              value={urlInput()}
+              oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
+            />
+            {urlProblem() === null ? null : (
+              <Note tone="destructive" title="Unusable runner URL">
+                {urlProblem()}
+              </Note>
+            )}
+            <ul class={stylex.attrs(styles.list).class}>
+              {SCOPES.map((option) => (
+                <li key={option.scope} class={stylex.attrs(styles.scopeRow).class}>
                   <input
-                    id="runner-url"
-                    class={input()}
-                    type="text"
-                    placeholder="https://api.noite.now"
-                    autocomplete="off"
-                    spellcheck={false}
-                    value={urlInput()}
-                    oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
+                    id={`scope-${option.scope}`}
+                    type="checkbox"
+                    class={stylex.attrs(styles.check).class}
+                    checked={picked().includes(option.scope)}
+                    disabled={option.locked === true}
+                    onchange={(event) =>
+                      toggleScope(option.scope, (event.target as HTMLInputElement).checked)
+                    }
                   />
-                </div>
-                {urlProblem() === null ? null : (
-                  <Note tone="destructive" title="Unusable runner URL">
-                    {urlProblem()}
-                  </Note>
-                )}
+                  <label for={`scope-${option.scope}`}>
+                    <span class={stylex.attrs(styles.scopeName).class}>{option.scope}</span>
+                    <Subtle>{option.blurb}</Subtle>
+                  </label>
+                </li>
+              ))}
+            </ul>
+            <label class={label()} for="signin-project">
+              Project (optional — leave empty for an instance-wide sign-in)
+            </label>
+            <input
+              id="signin-project"
+              class={input()}
+              type="text"
+              placeholder="project id"
+              autocomplete="off"
+              spellcheck={false}
+              value={projectId()}
+              oninput={(event) => projectId.set((event.target as HTMLInputElement).value)}
+            />
+            {notice() === null ? null : (
+              <Note tone="destructive" title="Cannot reach the runner">
+                {notice()}
+              </Note>
+            )}
+            <Row>
+              <button
+                type="button"
+                class={button()}
+                disabled={working()}
+                onclick={() => void signIn()}
+              >
+                {working() ? "Contacting the runner…" : "Sign in with a passkey"}
+              </button>
+              {rememberedUrl() === null ? null : (
+                <button
+                  type="button"
+                  class={button({ variant: "ghost" })}
+                  onclick={() => {
+                    forgetRunner();
+                    rememberedUrl.set(null);
+                  }}
+                >
+                  Forget remembered URL
+                </button>
+              )}
+            </Row>
+            <Subtle>
+              The runner approves the scopes on its own page (or silently, when it already has). The
+              consent it records is the intersection of what you pick and what you hold.
+            </Subtle>
+          </div>
+        </div>
+      </section>
 
-                <details class={`${collapsible()} ${stylex.attrs(styles.detailsCard).class}`}>
-                  <summary
-                    class={`${collapsibleTrigger()} ${stylex.attrs(styles.summaryRow).class}`}
-                  >
-                    <span>Scopes &amp; project scope ({picked().length} selected)</span>
-                    <span class={collapsibleChevron()} aria-hidden="true">
-                      ▾
-                    </span>
-                  </summary>
-                  <div class={`${collapsibleContent()} ${stylex.attrs(styles.stack).class}`}>
-                    <ul class={stylex.attrs(styles.list).class}>
-                      {SCOPES.map((option) => (
-                        <li key={option.scope} class={stylex.attrs(styles.scopeRow).class}>
-                          <input
-                            id={`scope-${option.scope}`}
-                            type="checkbox"
-                            class={stylex.attrs(styles.check).class}
-                            checked={picked().includes(option.scope)}
-                            disabled={option.locked === true}
-                            onchange={(event) =>
-                              toggleScope(option.scope, (event.target as HTMLInputElement).checked)
-                            }
-                          />
-                          <label for={`scope-${option.scope}`}>
-                            <span class={stylex.attrs(styles.scopeName).class}>{option.scope}</span>
-                            <Subtle>{option.blurb}</Subtle>
-                          </label>
-                        </li>
-                      ))}
-                    </ul>
-                    <div class={stylex.attrs(styles.field).class}>
-                      <label class={label()} for="signin-project">
-                        Project (optional — leave empty for instance-wide)
-                      </label>
-                      <input
-                        id="signin-project"
-                        class={input()}
-                        type="text"
-                        placeholder="project id"
-                        autocomplete="off"
-                        spellcheck={false}
-                        value={projectId()}
-                        oninput={(event) => projectId.set((event.target as HTMLInputElement).value)}
-                      />
-                    </div>
-                  </div>
-                </details>
+      <details class={stylex.attrs(styles.details).class}>
+        <summary class={stylex.attrs(styles.summary).class}>
+          Advanced: headless break-glass pairing
+        </summary>
+        <BreakGlass runnerUrl={urlInput()} />
+      </details>
 
-                {notice() === null ? null : (
-                  <Note tone="destructive" title="Cannot reach the runner">
-                    {notice()}
-                  </Note>
-                )}
-                <Row>
-                  <button
-                    type="button"
-                    class={button()}
-                    disabled={working()}
-                    onclick={() => void signIn()}
-                  >
-                    {working() ? "Contacting the runner…" : "Sign in with a passkey"}
-                  </button>
-                  {rememberedUrl() === null ? null : (
-                    <button
-                      type="button"
-                      class={button({ variant: "ghost" })}
-                      onclick={() => {
-                        forgetRunner();
-                        rememberedUrl.set(null);
-                      }}
-                    >
-                      Forget remembered URL
-                    </button>
-                  )}
-                </Row>
-              </div>
-            </div>
-          </section>
-        </TabsPanel>
-
-        <TabsPanel value="operator" class={tabsPanel()}>
-          <section aria-label="Operator bearer grant" class={card()}>
-            <div class={cardHeader()}>
-              <h2 class={cardTitle()}>Operator bearer grant</h2>
-              <p class={cardDescription()}>
-                Connect to a hosted runner over a /v2-only HTTPS tunnel or SSH loopback tunnel with
-                a minted operator grant.
-              </p>
-            </div>
-            <div class={cardContent()}>
-              <OperatorGrant />
-            </div>
-          </section>
-        </TabsPanel>
-
-        <TabsPanel value="breakglass" class={tabsPanel()}>
-          <section aria-label="Headless break-glass pairing" class={card()}>
-            <div class={cardHeader()}>
-              <h2 class={cardTitle()}>Headless break-glass pairing</h2>
-              <p class={cardDescription()}>
-                Host-approved PKCE challenge + one-use code when browser passkey pages are
-                unreachable.
-              </p>
-            </div>
-            <div class={cardContent()}>
-              <BreakGlass runnerUrl={urlInput()} />
-            </div>
-          </section>
-        </TabsPanel>
-      </Tabs>
+      <details class={stylex.attrs(styles.details).class}>
+        <summary class={stylex.attrs(styles.summary).class}>
+          Advanced: operator bearer grant (hosted / tunnel)
+        </summary>
+        <OperatorGrant />
+      </details>
     </div>
   );
 }
@@ -585,41 +462,43 @@ function OperatorGrant() {
         void connect();
       }}
     >
-      <div class={stylex.attrs(styles.field).class}>
-        <label class={label()} for="operator-url">
-          Runner API base URL
-        </label>
-        <input
-          id="operator-url"
-          class={input()}
-          type="text"
-          placeholder="https://noite-admin.outer.now"
-          autocomplete="off"
-          spellcheck={false}
-          value={urlInput()}
-          oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
-        />
-      </div>
+      <Subtle>
+        Connect to a hosted runner (over a `/v2`-only HTTPS tunnel or SSH loopback tunnel where
+        pairing is disabled) with a minted operator grant. HTTPS required (plain HTTP is
+        loopback-only); the token stays in memory only and is never persisted.
+      </Subtle>
+      <Mono label="Mint an operator grant" text={OPERATOR_MINT_SNIPPET} />
+      <label class={label()} for="operator-url">
+        Runner API base URL
+      </label>
+      <input
+        id="operator-url"
+        class={input()}
+        type="text"
+        placeholder="https://noite-admin.example.com"
+        autocomplete="off"
+        spellcheck={false}
+        value={urlInput()}
+        oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
+      />
       {urlProblem() === null ? null : (
         <Note tone="destructive" title="Unusable runner URL">
           {urlProblem()}
         </Note>
       )}
-      <div class={stylex.attrs(styles.field).class}>
-        <label class={label()} for="operator-grant">
-          Operator bearer token
-        </label>
-        <input
-          id="operator-grant"
-          class={input()}
-          type="password"
-          placeholder="nt_…"
-          autocomplete="off"
-          spellcheck={false}
-          value={tokenInput()}
-          oninput={(event) => tokenInput.set((event.target as HTMLInputElement).value)}
-        />
-      </div>
+      <label class={label()} for="operator-grant">
+        Operator bearer token
+      </label>
+      <input
+        id="operator-grant"
+        class={input()}
+        type="password"
+        placeholder="nt_…"
+        autocomplete="off"
+        spellcheck={false}
+        value={tokenInput()}
+        oninput={(event) => tokenInput.set((event.target as HTMLInputElement).value)}
+      />
       {notice() === null ? null : (
         <Note tone="destructive" title="Cannot connect">
           {notice()}
@@ -630,17 +509,6 @@ function OperatorGrant() {
           {working() ? "Verifying grant…" : "Connect with grant"}
         </button>
       </Row>
-      <details class={`${collapsible()} ${stylex.attrs(styles.detailsCard).class}`}>
-        <summary class={`${collapsibleTrigger()} ${stylex.attrs(styles.summaryRow).class}`}>
-          <span>How to mint an operator grant</span>
-          <span class={collapsibleChevron()} aria-hidden="true">
-            ▾
-          </span>
-        </summary>
-        <div class={collapsibleContent()}>
-          <Mono label="Mint an operator grant" text={OPERATOR_MINT_SNIPPET} />
-        </div>
-      </details>
     </form>
   );
 }
@@ -725,21 +593,24 @@ function BreakGlass({ runnerUrl }: { runnerUrl: string }) {
   const state = connection();
   return (
     <div class={stylex.attrs(styles.stack).class}>
-      <div class={stylex.attrs(styles.field).class}>
-        <label class={label()} for="breakglass-url">
-          Runner API base URL
-        </label>
-        <input
-          id="breakglass-url"
-          class={input()}
-          type="text"
-          placeholder="https://api.noite.now"
-          autocomplete="off"
-          spellcheck={false}
-          value={urlInput()}
-          oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
-        />
-      </div>
+      <Subtle>
+        No browser can reach the runner's passkey pages (bootstrap, recovery, headless shells): run
+        the approve command on the runner host, then paste the one-use code here. The grant still
+        lives in memory only.
+      </Subtle>
+      <label class={label()} for="breakglass-url">
+        Runner API base URL
+      </label>
+      <input
+        id="breakglass-url"
+        class={input()}
+        type="text"
+        placeholder="https://api.example.com"
+        autocomplete="off"
+        spellcheck={false}
+        value={urlInput()}
+        oninput={(event) => urlInput.set((event.target as HTMLInputElement).value)}
+      />
       {urlProblem() === null ? null : (
         <Note tone="destructive" title="Unusable runner URL">
           {urlProblem()}
@@ -754,26 +625,25 @@ function BreakGlass({ runnerUrl }: { runnerUrl: string }) {
       {state._tag === "Challenged" ? (
         <div class={stylex.attrs(styles.stack).class}>
           <Subtle>
-            Run this on the runner host (admin socket), then paste the one-use code below.
+            Run this on the runner host (admin socket), then paste the one-use code below. Scopes
+            are pinned by the approve command — redemption cannot widen them.
           </Subtle>
           <Mono
             label="Approve command"
             text={approveCommand(state.challenge, ["project:read"], undefined)}
           />
-          <div class={stylex.attrs(styles.field).class}>
-            <label class={label()} for="pair-code">
-              One-use pairing code
-            </label>
-            <input
-              id="pair-code"
-              class={input()}
-              type="password"
-              autocomplete="off"
-              spellcheck={false}
-              value={codeInput()}
-              oninput={(event) => codeInput.set((event.target as HTMLInputElement).value)}
-            />
-          </div>
+          <label class={label()} for="pair-code">
+            One-use pairing code
+          </label>
+          <input
+            id="pair-code"
+            class={input()}
+            type="password"
+            autocomplete="off"
+            spellcheck={false}
+            value={codeInput()}
+            oninput={(event) => codeInput.set((event.target as HTMLInputElement).value)}
+          />
           {notice() === null ? null : (
             <Note tone="destructive" title="Cannot exchange">
               {notice()}
