@@ -81,7 +81,7 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) trait FarolRouteExt {
-    /// Mount a Farol route at canonical `/v1{path}` AND temporary `/v2{path}`
+    /// Mount a Farol route at canonical `/api/v1{path}` AND temporary `/v2{path}`
     /// compatibility alias during the v2 → v1 cutover.
     fn farol_route(self, path: &str, method_router: axum::routing::MethodRouter<AppState>) -> Self;
 }
@@ -89,14 +89,14 @@ pub(crate) trait FarolRouteExt {
 impl FarolRouteExt for Router<AppState> {
     fn farol_route(self, path: &str, method_router: axum::routing::MethodRouter<AppState>) -> Self {
         debug_assert!(path.starts_with('/'));
-        self.route(&format!("/v1{path}"), method_router.clone())
+        self.route(&format!("/api/v1{path}"), method_router.clone())
             .route(&format!("/v2{path}"), method_router)
     }
 }
 
 pub(crate) async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     // MCP clients learn the authorization server from the challenge.
-    let mcp = matches!(req.uri().path(), "/v1/mcp" | "/v2/mcp");
+    let mcp = matches!(req.uri().path(), "/api/v1/mcp" | "/v2/mcp");
     let Some(token) = bearer(req.headers()) else {
         return if mcp {
             mcp_unauthorized(&state)
@@ -263,7 +263,7 @@ fn build_openapi_v1() -> utoipa::openapi::OpenApi {
         .map(|(path, item)| {
             let rewritten = path
                 .strip_prefix("/v2/")
-                .map(|rest| format!("/v1/{rest}"))
+                .map(|rest| format!("/api/v1/{rest}"))
                 .unwrap_or(path);
             (rewritten, item)
         })
@@ -386,7 +386,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         // The OpenAPI document is static — the same bytes as the committed
         // snapshot — so third-party clients fetch it before pairing. Still
         // behind the origin allowlist and CORS below, just not the grant.
-        .route("/v1/openapi.json", get(openapi_v1))
+        .route("/api/v1/openapi.json", get(openapi_v1))
         .route("/v2/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(response_policy))
@@ -766,7 +766,7 @@ mod tests {
         // OpenAPI v1 serves version "1" with /v1/ paths only; v2 remains live during transition.
         let (st, doc) = request(
             &h,
-            Request::get("/v1/openapi.json")
+            Request::get("/api/v1/openapi.json")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -774,14 +774,14 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(doc["info"]["version"], "1");
         let paths = doc["paths"].as_object().expect("paths object");
-        assert!(paths.contains_key("/v1/projects/{project_id}/data/d1"));
+        assert!(paths.contains_key("/api/v1/projects/{project_id}/data/d1"));
         assert!(!paths.keys().any(|k| k.starts_with("/v2/")));
 
         // /v1/mcp advertises RFC 9728 resource_metadata; /v1/projects keeps plain realm.
         let res = h
             .router
             .clone()
-            .oneshot(Request::post("/v1/mcp").body(Body::empty()).unwrap())
+            .oneshot(Request::post("/api/v1/mcp").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
@@ -793,7 +793,7 @@ mod tests {
         let res = h
             .router
             .clone()
-            .oneshot(Request::get("/v1/projects").body(Body::empty()).unwrap())
+            .oneshot(Request::get("/api/v1/projects").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
@@ -805,7 +805,7 @@ mod tests {
         // Scoped grant authorization and cross-project isolation apply identically on /v1/*.
         let (st, body) = request(
             &h,
-            Request::get(format!("/v1/projects/{}", allowed.id))
+            Request::get(format!("/api/v1/projects/{}", allowed.id))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -816,7 +816,7 @@ mod tests {
 
         let (st, _) = request(
             &h,
-            Request::get(format!("/v1/projects/{}", unrelated.id))
+            Request::get(format!("/api/v1/projects/{}", unrelated.id))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -827,7 +827,7 @@ mod tests {
         // /v1/projects/{id}/commits sits on commit_router (grant-protected, large-body budget).
         let (st, _) = request(
             &h,
-            Request::post(format!("/v1/projects/{}/commits", allowed.id))
+            Request::post(format!("/api/v1/projects/{}/commits", allowed.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -871,11 +871,11 @@ mod tests {
         let app = h.seed_app("v1-hosted").await;
         let token = project_reader(&h, &app.id).await;
         for (method, path) in [
-            ("POST", "/v1/mcp"),
-            ("GET", "/v1/replays"),
-            ("POST", "/v1/pairing/token"),
-            ("POST", "/v1/pairing/revoke"),
-            ("GET", "/v1/oidc-trust"),
+            ("POST", "/api/v1/mcp"),
+            ("GET", "/api/v1/replays"),
+            ("POST", "/api/v1/pairing/token"),
+            ("POST", "/api/v1/pairing/revoke"),
+            ("GET", "/api/v1/oidc-trust"),
         ] {
             let res = h
                 .router

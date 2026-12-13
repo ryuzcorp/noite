@@ -436,7 +436,8 @@ pub struct DataError {
 pub(crate) fn route_budget(method: &Method, path: &str) -> Duration {
     const DEFAULT: Duration = Duration::from_secs(15);
     let Some(rest) = path
-        .strip_prefix("/v1/projects/")
+        .strip_prefix("/api/v1/projects/")
+        .or_else(|| path.strip_prefix("/v1/projects/"))
         .or_else(|| path.strip_prefix("/v2/projects/"))
     else {
         return DEFAULT;
