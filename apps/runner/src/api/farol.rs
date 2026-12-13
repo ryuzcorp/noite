@@ -793,7 +793,11 @@ mod tests {
         let res = h
             .router
             .clone()
-            .oneshot(Request::get("/api/v1/projects").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/v1/projects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);

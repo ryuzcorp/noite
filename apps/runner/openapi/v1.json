@@ -10,9 +10,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "operationKey"
-        ],
+        "required": ["operationKey"],
         "type": "object"
       },
       "AbandonReceipt": {
@@ -28,11 +26,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "operationKey",
-          "projectId",
-          "status"
-        ],
+        "required": ["operationKey", "projectId", "status"],
         "type": "object"
       },
       "AddDomainBody": {
@@ -42,9 +36,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "hostname"
-        ],
+        "required": ["hostname"],
         "type": "object"
       },
       "Archive": {
@@ -69,12 +61,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "sha",
-          "sizeBytes",
-          "url",
-          "expiresAt"
-        ],
+        "required": ["sha", "sizeBytes", "url", "expiresAt"],
         "type": "object"
       },
       "ArchiveBody": {
@@ -82,10 +69,7 @@
         "properties": {
           "ref": {
             "description": "Branch, tag, `refs/drafts/<id>` or sha (default: `main`'s tip).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -112,10 +96,7 @@
           },
           "label": {
             "description": "Label of the grant named by `grant_id`, when that grant row is\nknown and labeled: for a minted project grant, the label passed\nat mint (e.g. `mcp:commit`); for the mint row itself, the minted\ngrant's label. Omitted when the grant is unknown (deleted, or a\nnon-grant id such as an OAuth client) or carries no label. Never\na bearer or digest.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "outcome": {
             "description": "Fixed-word outcome (`ok`, `denied`, `failed`, `accepted`).",
@@ -123,10 +104,7 @@
           },
           "projectId": {
             "description": "Project the mutation acted on, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "scopes": {
             "description": "Scopes the grant carried.",
@@ -137,17 +115,11 @@
           },
           "sha": {
             "description": "Commit the mutation pinned, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "targetId": {
             "description": "Target the mutation acted on, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "ts": {
             "description": "When the row was written (ISO-8601 UTC).",
@@ -178,15 +150,10 @@
           "nextCursor": {
             "description": "Cursor for the next page, if more entries remain.",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "entries"
-        ],
+        "required": ["entries"],
         "type": "object"
       },
       "AuthError": {
@@ -199,10 +166,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "error",
-          "error_description"
-        ],
+        "required": ["error", "error_description"],
         "type": "object"
       },
       "BlobResponse": {
@@ -252,16 +216,10 @@
           },
           "error": {
             "description": "One-line failure reason for `failed`/`stale` receipts.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "finishedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "description": "Stable build id.",
@@ -277,10 +235,7 @@
           },
           "receiptExpiresAt": {
             "description": "End of the documented receipt read horizon (terminal rows only).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "ref": {
             "description": "The draft ref that was built (`refs/drafts/<id>`).",
@@ -291,10 +246,7 @@
             "type": "string"
           },
           "startedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "status": {
             "description": "`queued`, `running`, `success`, `failed` or `stale`. `stale` is a\nterminal outcome of unknown result (runner restart, lifetime cut,\npinned input unavailable); newer code was never substituted.",
@@ -369,10 +321,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "runId",
-          "status"
-        ],
+        "required": ["runId", "status"],
         "type": "object"
       },
       "CellView": {
@@ -391,21 +340,14 @@
             "type": "string"
           }
         },
-        "required": [
-          "cell",
-          "node",
-          "epoch"
-        ],
+        "required": ["cell", "node", "epoch"],
         "type": "object"
       },
       "CloseBody": {
         "description": "`POST .../close`.",
         "properties": {
           "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -422,10 +364,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "name",
-          "email"
-        ],
+        "required": ["name", "email"],
         "type": "object"
       },
       "CommitCreated": {
@@ -440,10 +379,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "sha",
-          "ref"
-        ],
+        "required": ["sha", "ref"],
         "type": "object"
       },
       "CommitPut": {
@@ -451,33 +387,22 @@
         "properties": {
           "content": {
             "description": "UTF-8 content (exactly one of `content`, `contentBase64`).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "contentBase64": {
             "description": "Raw bytes, base64-encoded (exactly one of `content`, `contentBase64`).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "expectBlob": {
             "description": "Per-file compare-and-swap: the blob id the file read reported. A\nstale blob fails the whole commit with 409 `blob_conflict`, naming\nthe current blob; unrelated files never conflict.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "path": {
             "description": "Repo-relative path.",
             "type": "string"
           }
         },
-        "required": [
-          "path"
-        ],
+        "required": ["path"],
         "type": "object"
       },
       "CommitRename": {
@@ -492,10 +417,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "from",
-          "to"
-        ],
+        "required": ["from", "to"],
         "type": "object"
       },
       "CommitStatusView": {
@@ -515,18 +437,10 @@
             "type": "string"
           },
           "targetUrl": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "state",
-          "context",
-          "description",
-          "sha"
-        ],
+        "required": ["state", "context", "description", "sha"],
         "type": "object"
       },
       "CreateCommitBody": {
@@ -538,10 +452,7 @@
           },
           "copyTreeFrom": {
             "description": "Copy another commit's whole tree instead of applying changes (rollback\nin one commit): the commit's tree, parented on the target's tip.\nNever mixed with puts, deletes, renames or blob pins.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "deletes": {
             "description": "Paths to delete.",
@@ -552,17 +463,11 @@
           },
           "draft": {
             "description": "Draft id for `mode: \"draft\"` (`[A-Za-z0-9._-]{1,64}`).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "idempotencyKey": {
             "description": "Idempotency key (at most 128 bytes): the same key + principal + body\nreplays the first call's sha (`200`); the same key with a different\nbody is a 409.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "message": {
             "description": "Commit message, 1–500 bytes.",
@@ -570,17 +475,11 @@
           },
           "mode": {
             "description": "`\"direct\"` (default) or `\"draft\"`. Draft mode writes\n`refs/drafts/<draft>`; the `draft` id is required and `ref` refused.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "parent": {
             "description": "Expected parent (compare-and-swap): the sha the target ref must still\nbe at. A moved ref is refused with 409 `tip_moved`. Absent keeps\nread-then-write (the ref's current tip, or `main`'s tip for a new\nref, or a root commit).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "puts": {
             "description": "Full-file writes (new files or replacements).",
@@ -591,10 +490,7 @@
           },
           "ref": {
             "description": "Target ref for `mode: \"direct\"` (default `refs/heads/main`; must be\n`refs/heads/<branch>`). Absent with `mode: \"draft\"`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "renames": {
             "description": "File renames.",
@@ -604,10 +500,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "message",
-          "author"
-        ],
+        "required": ["message", "author"],
         "type": "object"
       },
       "CreatePreviewBody": {
@@ -617,9 +510,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "sourceRef"
-        ],
+        "required": ["sourceRef"],
         "type": "object"
       },
       "CreateProjectBody": {
@@ -660,10 +551,7 @@
           },
           "state": {
             "description": "Initial edge state (`active | sleeping | held | suspended |\nexpired`). Omitted means `active`; an explicit value needs\n`instance:state` exactly as the separate mutation does.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "writeEmbargo": {
             "oneOf": [
@@ -677,11 +565,7 @@
             ]
           }
         },
-        "required": [
-          "slug",
-          "name",
-          "idempotencyKey"
-        ],
+        "required": ["slug", "name", "idempotencyKey"],
         "type": "object"
       },
       "CreateSnapshotBody": {
@@ -689,10 +573,7 @@
         "properties": {
           "note": {
             "description": "Human note stored beside the dump (at most 280 chars).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -703,31 +584,20 @@
             "type": "string"
           },
           "databaseId": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "databaseName": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "binding"
-        ],
+        "required": ["binding"],
         "type": "object"
       },
       "D1Column": {
         "properties": {
           "defaultValue": {
             "description": "DDL default expression text; null when none.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "name": {
             "type": "string"
@@ -745,12 +615,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "name",
-          "type",
-          "notNull",
-          "pk"
-        ],
+        "required": ["name", "type", "notNull", "pk"],
         "type": "object"
       },
       "D1Databases": {
@@ -763,9 +628,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "databases"
-        ],
+        "required": ["databases"],
         "type": "object"
       },
       "D1DeleteRowsBody": {
@@ -773,10 +636,7 @@
           "keys": {
             "items": {
               "additionalProperties": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "propertyNames": {
                 "type": "string"
@@ -789,10 +649,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "table",
-          "keys"
-        ],
+        "required": ["table", "keys"],
         "type": "object"
       },
       "D1Filter": {
@@ -808,10 +665,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "column",
-          "op"
-        ],
+        "required": ["column", "op"],
         "type": "object"
       },
       "D1FilterOp": {
@@ -840,11 +694,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "from",
-          "table",
-          "to"
-        ],
+        "required": ["from", "table", "to"],
         "type": "object"
       },
       "D1Index": {
@@ -862,11 +712,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "name",
-          "unique",
-          "columns"
-        ],
+        "required": ["name", "unique", "columns"],
         "type": "object"
       },
       "D1QueryBody": {
@@ -875,18 +721,13 @@
           "maxRows": {
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "sql": {
             "type": "string"
           }
         },
-        "required": [
-          "sql"
-        ],
+        "required": ["sql"],
         "type": "object"
       },
       "D1Rows": {
@@ -909,10 +750,7 @@
           "rows": {
             "items": {
               "items": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "type": "array"
             },
@@ -927,14 +765,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "table",
-          "columns",
-          "rows",
-          "total",
-          "page",
-          "pageSize"
-        ],
+        "required": ["table", "columns", "rows", "total", "page", "pageSize"],
         "type": "object"
       },
       "D1RowsBody": {
@@ -979,9 +810,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "column"
-        ],
+        "required": ["column"],
         "type": "object"
       },
       "D1TableInfo": {
@@ -994,10 +823,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "name",
-          "rowCount"
-        ],
+        "required": ["name", "rowCount"],
         "type": "object"
       },
       "D1TableSchemaRaw": {
@@ -1021,21 +847,13 @@
             "type": "array"
           },
           "sql": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "table": {
             "type": "string"
           }
         },
-        "required": [
-          "table",
-          "columns",
-          "foreignKeys",
-          "indexes"
-        ],
+        "required": ["table", "columns", "foreignKeys", "indexes"],
         "type": "object"
       },
       "D1Tables": {
@@ -1050,20 +868,14 @@
             "type": "array"
           }
         },
-        "required": [
-          "databaseId",
-          "tables"
-        ],
+        "required": ["databaseId", "tables"],
         "type": "object"
       },
       "D1View": {
         "properties": {
           "binding": {
             "description": "Configured binding name (`binding`), when the deployed config declares\none: what the app's code binds, which may differ from the display name.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "cell": {
             "description": "Portable cell the database's bytes live at:\n`__D1Database:<hex>` from Cello's `d1_cell_scope(identity)`.",
@@ -1099,10 +911,7 @@
         "properties": {
           "key": {
             "additionalProperties": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             },
             "description": "update/delete row identity.",
             "propertyNames": {
@@ -1118,10 +927,7 @@
           },
           "values": {
             "additionalProperties": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             },
             "description": "insert/update; null = SQL NULL, \"\" = empty string.",
             "propertyNames": {
@@ -1130,18 +936,11 @@
             "type": "object"
           }
         },
-        "required": [
-          "op",
-          "table"
-        ],
+        "required": ["op", "table"],
         "type": "object"
       },
       "D1WriteOp": {
-        "enum": [
-          "insert",
-          "update",
-          "delete"
-        ],
+        "enum": ["insert", "update", "delete"],
         "type": "string"
       },
       "DataError": {
@@ -1154,10 +953,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "code",
-          "message"
-        ],
+        "required": ["code", "message"],
         "type": "object"
       },
       "DeploymentLog": {
@@ -1180,12 +976,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId",
-          "deploymentId",
-          "status",
-          "log"
-        ],
+        "required": ["projectId", "deploymentId", "status", "log"],
         "type": "object"
       },
       "DeploymentPage": {
@@ -1198,15 +989,10 @@
             "type": "array"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "deployments"
-        ],
+        "required": ["deployments"],
         "type": "object"
       },
       "DestinationView": {
@@ -1221,19 +1007,12 @@
             "type": "string"
           }
         },
-        "required": [
-          "endpoint",
-          "bucket",
-          "prefix"
-        ],
+        "required": ["endpoint", "bucket", "prefix"],
         "type": "object"
       },
       "DiffMode": {
         "description": "How `GET /v2/projects/{project_id}/diff` compares the two revisions.",
-        "enum": [
-          "three-dot",
-          "two-dot"
-        ],
+        "enum": ["three-dot", "two-dot"],
         "type": "string"
       },
       "DiffView": {
@@ -1297,10 +1076,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "kind",
-          "message"
-        ],
+        "required": ["kind", "message"],
         "type": "object"
       },
       "DoClasses": {
@@ -1313,9 +1089,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "classes"
-        ],
+        "required": ["classes"],
         "type": "object"
       },
       "DoInspect": {
@@ -1334,11 +1108,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "className",
-          "instances",
-          "truncated"
-        ],
+        "required": ["className", "instances", "truncated"],
         "type": "object"
       },
       "DoInstance": {
@@ -1348,19 +1118,13 @@
           },
           "preview": {
             "description": "JSON the object's own handler returned for a `?read=1` probe on the\nfleet's /do/ route (the read contract is the app's, not Cello's —\nthere is no generic storage read route for a Durable Object).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "scope": {
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "scope"
-        ],
+        "required": ["id", "scope"],
         "type": "object"
       },
       "DurableObjectBinding": {
@@ -1372,16 +1136,10 @@
             "type": "string"
           },
           "scriptName": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "name",
-          "className"
-        ],
+        "required": ["name", "className"],
         "type": "object"
       },
       "EnvVarView": {
@@ -1400,12 +1158,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "name",
-          "value",
-          "secret",
-          "updatedAt"
-        ],
+        "required": ["name", "value", "secret", "updatedAt"],
         "type": "object"
       },
       "ErrorBody": {
@@ -1417,10 +1170,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "code",
-          "message"
-        ],
+        "required": ["code", "message"],
         "type": "object"
       },
       "EventPage": {
@@ -1435,15 +1185,10 @@
           },
           "nextCursor": {
             "description": "Cursor for the next page, if more rows remain.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "events"
-        ],
+        "required": ["events"],
         "type": "object"
       },
       "EventRecord": {
@@ -1457,10 +1202,7 @@
             "description": "The tenant event (same shape as the stream's `replay` frames)."
           }
         },
-        "required": [
-          "cursor",
-          "event"
-        ],
+        "required": ["cursor", "event"],
         "type": "object"
       },
       "ExecBody": {
@@ -1470,15 +1212,10 @@
             "type": "string"
           },
           "pty": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": ["boolean", "null"]
           }
         },
-        "required": [
-          "command"
-        ],
+        "required": ["command"],
         "type": "object"
       },
       "ExecStatus": {
@@ -1495,10 +1232,7 @@
           },
           "exitCode": {
             "format": "int32",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "generation": {
             "format": "int64",
@@ -1544,11 +1278,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "operationKey",
-          "fenceId",
-          "destination"
-        ],
+        "required": ["operationKey", "fenceId", "destination"],
         "type": "object"
       },
       "ExportDestination": {
@@ -1564,16 +1294,10 @@
           },
           "prefix": {
             "description": "Key prefix under the bucket; empty means the bucket root.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "endpoint",
-          "bucket"
-        ],
+        "required": ["endpoint", "bucket"],
         "type": "object"
       },
       "ExportReceipt": {
@@ -1654,10 +1378,7 @@
         "properties": {
           "code": {
             "description": "A machine code for a non-200 answer (`fence_incomplete`,\n`fence_pending`); absent on a certified receipt.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "detail": {
             "description": "The precise reason the fence is not certified, or the stop story.",
@@ -1694,16 +1415,10 @@
             "type": "string"
           },
           "quiescedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "resumedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "retryable": {
             "description": "Whether a retry with the same idempotency key can change the answer.",
@@ -1759,13 +1474,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "commit",
-          "body",
-          "files",
-          "patch",
-          "truncated"
-        ],
+        "required": ["commit", "body", "files", "patch", "truncated"],
         "type": "object"
       },
       "GitCommitSummary": {
@@ -1860,10 +1569,7 @@
             "type": "string"
           },
           "mergeBase": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "mergeable": {
             "type": "boolean"
@@ -1896,23 +1602,14 @@
         "properties": {
           "additions": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "deletions": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "oldPath": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "path": {
             "type": "string"
@@ -1921,20 +1618,12 @@
             "$ref": "#/components/schemas/GitFileStatus"
           }
         },
-        "required": [
-          "path",
-          "status"
-        ],
+        "required": ["path", "status"],
         "type": "object"
       },
       "GitFileStatus": {
         "description": "How one file changed between two trees.",
-        "enum": [
-          "added",
-          "modified",
-          "deleted",
-          "renamed"
-        ],
+        "enum": ["added", "modified", "deleted", "renamed"],
         "type": "string"
       },
       "GitLog": {
@@ -1948,30 +1637,19 @@
           },
           "nextSkip": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "commits"
-        ],
+        "required": ["commits"],
         "type": "object"
       },
       "GitView": {
         "properties": {
           "head": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "key": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "refs": {
             "additionalProperties": {
@@ -1983,27 +1661,19 @@
             "type": "object"
           },
           "sha256": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "size": {
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "state": {
             "description": "`exported` or `empty` (no mirror/refs to export).",
             "type": "string"
           }
         },
-        "required": [
-          "state"
-        ],
+        "required": ["state"],
         "type": "object"
       },
       "GrantPortBody": {
@@ -2017,15 +1687,10 @@
           "ttlSeconds": {
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "port"
-        ],
+        "required": ["port"],
         "type": "object"
       },
       "ImportBody": {
@@ -2043,11 +1708,7 @@
             "$ref": "#/components/schemas/ImportSource"
           }
         },
-        "required": [
-          "operationKey",
-          "receipt",
-          "source"
-        ],
+        "required": ["operationKey", "receipt", "source"],
         "type": "object"
       },
       "ImportReceipt": {
@@ -2173,43 +1834,26 @@
           },
           "prefix": {
             "description": "Artifact root prefix (the exporter's destination prefix).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "region": {
             "description": "S3 region for signing. Defaults to this runner's `AWS_REGION`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "secretAccessKey": {
             "type": "string"
           },
           "sessionToken": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "endpoint",
-          "bucket",
-          "accessKeyId",
-          "secretAccessKey"
-        ],
+        "required": ["endpoint", "bucket", "accessKeyId", "secretAccessKey"],
         "type": "object"
       },
       "InviteRequest": {
         "properties": {
           "label": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "resource": {
             "oneOf": [
@@ -2229,39 +1873,26 @@
           },
           "ttl_secs": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "scopes"
-        ],
+        "required": ["scopes"],
         "type": "object"
       },
       "InviteResource": {
         "description": "The grant an invite mints on redemption.",
         "properties": {
           "project_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "target_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "type": {
             "type": "string"
           }
         },
-        "required": [
-          "type"
-        ],
+        "required": ["type"],
         "type": "object"
       },
       "InviteResponse": {
@@ -2279,21 +1910,13 @@
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "invite_path",
-          "invite_url",
-          "expires_at"
-        ],
+        "required": ["id", "invite_path", "invite_url", "expires_at"],
         "type": "object"
       },
       "InviteSummary": {
         "properties": {
           "consumed_at": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "created_at": {
             "type": "string"
@@ -2331,10 +1954,7 @@
           "ttlHours": {
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
         "type": "object"
@@ -2345,21 +1965,13 @@
             "type": "string"
           },
           "id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "previewId": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "binding"
-        ],
+        "required": ["binding"],
         "type": "object"
       },
       "LogEntry": {
@@ -2380,20 +1992,12 @@
             "type": "integer"
           }
         },
-        "required": [
-          "seq",
-          "tsUs",
-          "stream",
-          "body"
-        ],
+        "required": ["seq", "tsUs", "stream", "body"],
         "type": "object"
       },
       "LogStream": {
         "description": "One captured fleet stream. Fleet output has exactly these two.",
-        "enum": [
-          "stdout",
-          "stderr"
-        ],
+        "enum": ["stdout", "stderr"],
         "type": "string"
       },
       "LookTokenMintView": {
@@ -2412,11 +2016,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId",
-          "token",
-          "expiresAt"
-        ],
+        "required": ["projectId", "token", "expiresAt"],
         "type": "object"
       },
       "MigrateBody": {
@@ -2426,9 +2026,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "workflow"
-        ],
+        "required": ["workflow"],
         "type": "object"
       },
       "MigrateDiagnosticView": {
@@ -2441,10 +2039,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "path",
-          "message"
-        ],
+        "required": ["path", "message"],
         "type": "object"
       },
       "MigrateView": {
@@ -2460,10 +2055,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "yaml",
-          "warnings"
-        ],
+        "required": ["yaml", "warnings"],
         "type": "object"
       },
       "MintGrantBody": {
@@ -2487,17 +2079,10 @@
           "ttlSecs": {
             "description": "Lifetime in seconds (default 900, capped at 900 and at the caller's\nremaining lifetime).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "projectId",
-          "scopes",
-          "label"
-        ],
+        "required": ["projectId", "scopes", "label"],
         "type": "object"
       },
       "MintLookTokenBody": {
@@ -2506,10 +2091,7 @@
           "ttlSecs": {
             "description": "Seconds until expiry (1..=60, default 60).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
         "type": "object"
@@ -2530,11 +2112,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "grantId",
-          "bearer",
-          "expiresAt"
-        ],
+        "required": ["grantId", "bearer", "expiresAt"],
         "type": "object"
       },
       "MutationResult": {
@@ -2549,10 +2127,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "ok",
-          "deleted"
-        ],
+        "required": ["ok", "deleted"],
         "type": "object"
       },
       "OAuthError": {
@@ -2565,10 +2140,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "error",
-          "error_description"
-        ],
+        "required": ["error", "error_description"],
         "type": "object"
       },
       "OpenBody": {
@@ -2583,16 +2155,10 @@
           "ttlSeconds": {
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "sha",
-          "image"
-        ],
+        "required": ["sha", "image"],
         "type": "object"
       },
       "PatchLabelsBody": {
@@ -2623,85 +2189,49 @@
         "properties": {
           "appRpm": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "backupsKeep": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "browserTelemetry": {
             "description": "Browser-telemetry switch: present sets it, absent leaves it. No\nnull-reset — the default (absent row) is ON, so `false` is the\nopt-out and `true` re-enables.",
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": ["boolean", "null"]
           },
           "clientRpm": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "cpuMaxPercent": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "desiredState": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "indexPolicy": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "logRetentionDays": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "memoryMb": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "monthlyCap": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "pidsMax": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "sleepAfterS": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
         "type": "object"
@@ -2713,9 +2243,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "enabled"
-        ],
+        "required": ["enabled"],
         "type": "object"
       },
       "PolicyView": {
@@ -2728,10 +2256,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId",
-          "enabled"
-        ],
+        "required": ["projectId", "enabled"],
         "type": "object"
       },
       "PortGrantView": {
@@ -2748,11 +2273,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "port",
-          "grant",
-          "expiresAt"
-        ],
+        "required": ["port", "grant", "expiresAt"],
         "type": "object"
       },
       "PortView": {
@@ -2769,17 +2290,10 @@
             "type": "integer"
           },
           "revokedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "port",
-          "expiresAt",
-          "digestPrefix"
-        ],
+        "required": ["port", "expiresAt", "digestPrefix"],
         "type": "object"
       },
       "Preview": {
@@ -2803,12 +2317,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "target",
-          "deployment",
-          "url",
-          "urls"
-        ],
+        "required": ["target", "deployment", "url", "urls"],
         "type": "object"
       },
       "PreviewDeleted": {
@@ -2821,10 +2330,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "targetId",
-          "deleted"
-        ],
+        "required": ["targetId", "deleted"],
         "type": "object"
       },
       "PreviewDetail": {
@@ -2845,11 +2351,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "target",
-          "url",
-          "urls"
-        ],
+        "required": ["target", "url", "urls"],
         "type": "object"
       },
       "Project": {
@@ -2879,10 +2381,7 @@
           },
           "lastRequestAt": {
             "description": "Last minute the edge counted a request for this project (adapter\ngap G-activity; minute resolution, ISO-8601 UTC). Sourced from the\nedge's exact per-minute buckets (`edge_minute`), so the value lags\nthe counts pull by at most one tick. `None` (absent on the wire)\nwhen the edge never counted a request for this project.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "name": {
             "description": "Display name.",
@@ -2890,10 +2389,7 @@
           },
           "servingSha": {
             "description": "SHA the production target currently serves; `None` before the first\nsuccessful deploy and while the app is stopped.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "slug": {
             "description": "DNS-safe handle (`app.slug`); the keyset pagination cursor.",
@@ -2933,9 +2429,7 @@
             "type": "object"
           }
         },
-        "required": [
-          "labels"
-        ],
+        "required": ["labels"],
         "type": "object"
       },
       "ProjectPage": {
@@ -2943,10 +2437,7 @@
         "properties": {
           "nextCursor": {
             "description": "Cursor for the next page, if more visible projects remain.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "projects": {
             "description": "Projects in slug order, at most the requested limit.",
@@ -2956,9 +2447,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "projects"
-        ],
+        "required": ["projects"],
         "type": "object"
       },
       "ProjectSettings": {
@@ -2981,12 +2470,7 @@
             "$ref": "#/components/schemas/Project"
           }
         },
-        "required": [
-          "project",
-          "domains",
-          "limits",
-          "browserTelemetry"
-        ],
+        "required": ["project", "domains", "limits", "browserTelemetry"],
         "type": "object"
       },
       "ProjectStateView": {
@@ -3009,12 +2493,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId",
-          "state",
-          "updatedAt",
-          "updatedBy"
-        ],
+        "required": ["projectId", "state", "updatedAt", "updatedBy"],
         "type": "object"
       },
       "ProjectSyncStatus": {
@@ -3022,10 +2501,7 @@
         "properties": {
           "blockingError": {
             "description": "Why the loop is parked (missing App credentials, unreachable API),\nif anything.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "currentGeneration": {
             "description": "The target's generation fence.",
@@ -3034,24 +2510,15 @@
           },
           "desiredSha": {
             "description": "SHA the production target wants, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "lastObservedAt": {
             "description": "When the tip was last observed through the API; `None` while the\nloop is parked or nothing was ever observed.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "lastTipSha": {
             "description": "Last observed tip SHA, if any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "mirrorLagS": {
             "description": "Seconds between now and the oldest unreconciled delivery; 0 when\nnothing waits.",
@@ -3069,10 +2536,7 @@
           },
           "servingSha": {
             "description": "SHA the production target serves; `None` before the first\nactivation.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "required": [
@@ -3092,22 +2556,14 @@
           },
           "idempotencyKey": {
             "description": "Idempotency key (at most 128 bytes): replays the first call's sha.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "parent": {
             "description": "Expected `main` tip (compare-and-swap): a moved `main` is refused\nwith 409 `tip_moved`. Absent keeps read-then-write.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "draft"
-        ],
+        "required": ["draft"],
         "type": "object"
       },
       "Promoted": {
@@ -3126,11 +2582,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "sha",
-          "ref",
-          "draftDeleted"
-        ],
+        "required": ["sha", "ref", "draftDeleted"],
         "type": "object"
       },
       "PutLimitsBody": {
@@ -3138,76 +2590,46 @@
         "properties": {
           "appRpm": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "backupsKeep": {
             "description": "D1 snapshots kept per database (`None` = 7).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "clientRpm": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "cpuMaxPercent": {
             "description": "Fleet CPU quota as percent of one core (`None` = the install\n`RUNNER_FLEET_CPU_MAX`; 100 = one core).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "indexPolicy": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "logRetentionDays": {
             "description": "Log retention in days (`None` = platform default).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "memoryMb": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "monthlyCap": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "pidsMax": {
             "description": "Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "sleepAfterS": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
         "type": "object"
@@ -3219,18 +2641,13 @@
             "type": "string"
           }
         },
-        "required": [
-          "state"
-        ],
+        "required": ["state"],
         "type": "object"
       },
       "QueueBinding": {
         "properties": {
           "binding": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "queue": {
             "type": "string"
@@ -3240,10 +2657,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "role",
-          "queue"
-        ],
+        "required": ["role", "queue"],
         "type": "object"
       },
       "QueueRunBody": {
@@ -3251,18 +2665,12 @@
         "properties": {
           "idempotencyKey": {
             "description": "Idempotency key: retrying with the same key returns the same run.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "prNumber": {
             "description": "PR number for `pull_request` runs (required then, ignored otherwise).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "sha": {
             "description": "40-char lowercase hex commit SHA to run at (pinned, never a branch).",
@@ -3270,15 +2678,10 @@
           },
           "trigger": {
             "description": "`push` (default), `local`, `manual`, or `pull_request`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "sha"
-        ],
+        "required": ["sha"],
         "type": "object"
       },
       "QuiesceBody": {
@@ -3289,9 +2692,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "idempotencyKey"
-        ],
+        "required": ["idempotencyKey"],
         "type": "object"
       },
       "R2Binding": {
@@ -3303,10 +2704,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "binding",
-          "bucketName"
-        ],
+        "required": ["binding", "bucketName"],
         "type": "object"
       },
       "R2Buckets": {
@@ -3319,9 +2717,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "buckets"
-        ],
+        "required": ["buckets"],
         "type": "object"
       },
       "R2DeleteManyBody": {
@@ -3334,18 +2730,13 @@
             "type": "array"
           }
         },
-        "required": [
-          "keys"
-        ],
+        "required": ["keys"],
         "type": "object"
       },
       "R2File": {
         "properties": {
           "contentType": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "key": {
             "type": "string"
@@ -3356,20 +2747,13 @@
           },
           "text": {
             "description": "UTF-8 body (up to the preview cap); None for binary objects.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "truncated": {
             "type": "boolean"
           }
         },
-        "required": [
-          "key",
-          "size",
-          "truncated"
-        ],
+        "required": ["key", "size", "truncated"],
         "type": "object"
       },
       "R2Folder": {
@@ -3382,25 +2766,16 @@
             "type": "string"
           }
         },
-        "required": [
-          "name",
-          "prefix"
-        ],
+        "required": ["name", "prefix"],
         "type": "object"
       },
       "R2Object": {
         "properties": {
           "contentType": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "etag": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "key": {
             "type": "string"
@@ -3416,12 +2791,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "key",
-          "name",
-          "size",
-          "lastModified"
-        ],
+        "required": ["key", "name", "size", "lastModified"],
         "type": "object"
       },
       "R2Preview": {
@@ -3443,10 +2813,7 @@
           },
           "nextCursor": {
             "description": "Continuation token for the next page, `null` on the last one.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "objects": {
             "items": {
@@ -3481,10 +2848,7 @@
           "rows": {
             "items": {
               "items": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "type": "array"
             },
@@ -3494,11 +2858,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "columns",
-          "rows",
-          "truncated"
-        ],
+        "required": ["columns", "rows", "truncated"],
         "type": "object"
       },
       "ReadFileResult": {
@@ -3511,19 +2871,13 @@
             "type": "string"
           }
         },
-        "required": [
-          "path",
-          "contentBase64"
-        ],
+        "required": ["path", "contentBase64"],
         "type": "object"
       },
       "RegisterRequest": {
         "properties": {
           "client_name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "redirect_uris": {
             "items": {
@@ -3532,9 +2886,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "redirect_uris"
-        ],
+        "required": ["redirect_uris"],
         "type": "object"
       },
       "RegisterResponse": {
@@ -3543,10 +2895,7 @@
             "type": "string"
           },
           "client_name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "grant_types": {
             "items": {
@@ -3582,10 +2931,7 @@
             "type": "array"
           },
           "matched": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": ["boolean", "null"]
           },
           "mode": {
             "description": "`run` (fresh execution from pinned SHAs) or `observe` (retained\nsummary after artifact expiry: diffs as recorded, not re-executable).",
@@ -3613,10 +2959,7 @@
             "type": "boolean"
           },
           "verdict": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "required": [
@@ -3635,10 +2978,7 @@
         "description": "A minted report link: the path (with bearer) plus its expiry. Only the\ndigest is stored; the token itself is shown exactly once, here.",
         "properties": {
           "expiresAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "linkId": {
             "type": "string"
@@ -3647,10 +2987,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "linkId",
-          "path"
-        ],
+        "required": ["linkId", "path"],
         "type": "object"
       },
       "RequiredChecksView": {
@@ -3666,10 +3003,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId",
-          "checks"
-        ],
+        "required": ["projectId", "checks"],
         "type": "object"
       },
       "RestoreResult": {
@@ -3682,10 +3016,7 @@
             "$ref": "#/components/schemas/SnapshotView"
           }
         },
-        "required": [
-          "restored",
-          "preRestore"
-        ],
+        "required": ["restored", "preRestore"],
         "type": "object"
       },
       "ResumeBody": {
@@ -3696,9 +3027,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "fenceId"
-        ],
+        "required": ["fenceId"],
         "type": "object"
       },
       "ResumeReceipt": {
@@ -3741,16 +3070,10 @@
       "RevokeForm": {
         "properties": {
           "token": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "token_type_hint": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -3765,10 +3088,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "revoked",
-          "grant_id"
-        ],
+        "required": ["revoked", "grant_id"],
         "type": "object"
       },
       "RevokedResponse": {
@@ -3777,9 +3097,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "revoked"
-        ],
+        "required": ["revoked"],
         "type": "object"
       },
       "RunLogView": {
@@ -3795,21 +3113,14 @@
             "type": "string"
           }
         },
-        "required": [
-          "runId",
-          "status",
-          "log"
-        ],
+        "required": ["runId", "status", "log"],
         "type": "object"
       },
       "RunSummary": {
         "description": "One run as the API serves it: pins, lifecycle, and failure cause when\nterminal-through-error. Never carries fixtures, bodies, or secrets.",
         "properties": {
           "baseArtifact": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "baseSha": {
             "type": "string"
@@ -3821,10 +3132,7 @@
             "type": "string"
           },
           "headArtifact": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "headSha": {
             "type": "string"
@@ -3839,10 +3147,7 @@
             "type": "string"
           },
           "reportId": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "scenarioDigest": {
             "type": "string"
@@ -3882,16 +3187,10 @@
         "description": "A sandbox as the API serves it: identity, pins, lifecycle, and lease.\nNever carries paths, digests, or sibling rows.",
         "properties": {
           "closeReason": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "closedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "createdAt": {
             "type": "string"
@@ -3996,12 +3295,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "path",
-          "line",
-          "text",
-          "context"
-        ],
+        "required": ["path", "line", "text", "context"],
         "type": "object"
       },
       "SearchResponse": {
@@ -4027,12 +3321,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "ref",
-          "sha",
-          "matches",
-          "truncated"
-        ],
+        "required": ["ref", "sha", "matches", "truncated"],
         "type": "object"
       },
       "SecretsView": {
@@ -4052,11 +3341,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "exported",
-          "resetRequired",
-          "names"
-        ],
+        "required": ["exported", "resetRequired", "names"],
         "type": "object"
       },
       "SetChecksBody": {
@@ -4066,17 +3351,11 @@
             "items": {
               "type": "string"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": ["array", "null"]
           },
           "checksCsv": {
             "description": "Comma-separated alternative when the client cannot send arrays.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -4094,10 +3373,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "name",
-          "value"
-        ],
+        "required": ["name", "value"],
         "type": "object"
       },
       "SettingsDomain": {
@@ -4107,10 +3383,7 @@
             "type": "string"
           },
           "cnameTarget": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "hostname": {
             "type": "string"
@@ -4119,23 +3392,13 @@
             "type": "string"
           },
           "verificationToken": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "verifiedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "hostname",
-          "status",
-          "challengeName"
-        ],
+        "required": ["hostname", "status", "challengeName"],
         "type": "object"
       },
       "SettingsLimits": {
@@ -4143,33 +3406,21 @@
         "properties": {
           "appRpm": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "backupsKeep": {
             "description": "D1 snapshots kept per database (`None` = 7).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "clientRpm": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "cpuMaxPercent": {
             "description": "Fleet CPU quota as percent of one core (`None` = the install\n`RUNNER_FLEET_CPU_MAX`).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "indexPolicy": {
             "type": "string"
@@ -4177,44 +3428,27 @@
           "logRetentionDays": {
             "description": "Log retention in days (`None` = platform default).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "memoryMb": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "monthlyCap": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "pidsMax": {
             "description": "Fleet `pids.max` (`None` = `FLEET_PIDS_MAX`).",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "sleepAfterS": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           }
         },
-        "required": [
-          "indexPolicy"
-        ],
+        "required": ["indexPolicy"],
         "type": "object"
       },
       "SideEffectCall": {
@@ -4233,11 +3467,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "side",
-          "op",
-          "target"
-        ],
+        "required": ["side", "op", "target"],
         "type": "object"
       },
       "SideEffectSummary": {
@@ -4267,13 +3497,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "recorded",
-          "applied",
-          "added",
-          "removed",
-          "unchanged"
-        ],
+        "required": ["recorded", "applied", "added", "removed", "unchanged"],
         "type": "object"
       },
       "SideErrorView": {
@@ -4283,19 +3507,13 @@
             "type": "string"
           },
           "side": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "stage": {
             "type": "string"
           }
         },
-        "required": [
-          "stage",
-          "message"
-        ],
+        "required": ["stage", "message"],
         "type": "object"
       },
       "SnapshotDownload": {
@@ -4314,10 +3532,7 @@
                 "type": "string"
               }
             },
-            "required": [
-              "downloadUrl",
-              "expiresAt"
-            ],
+            "required": ["downloadUrl", "expiresAt"],
             "type": "object"
           }
         ],
@@ -4328,10 +3543,7 @@
         "properties": {
           "nextCursor": {
             "description": "Cursor for the next page, if more dumps remain.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "snapshots": {
             "description": "Dumps in newest-first order, at most the requested limit.",
@@ -4341,9 +3553,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "snapshots"
-        ],
+        "required": ["snapshots"],
         "type": "object"
       },
       "SnapshotView": {
@@ -4371,13 +3581,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "id",
-          "database",
-          "note",
-          "createdAt",
-          "sizeBytes"
-        ],
+        "required": ["id", "database", "note", "createdAt", "sizeBytes"],
         "type": "object"
       },
       "StartBuildBody": {
@@ -4392,10 +3596,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "ref",
-          "idempotencyKey"
-        ],
+        "required": ["ref", "idempotencyKey"],
         "type": "object"
       },
       "StartRunBody": {
@@ -4432,12 +3633,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId",
-          "baseSha",
-          "headSha",
-          "scenario"
-        ],
+        "required": ["projectId", "baseSha", "headSha", "scenario"],
         "type": "object"
       },
       "StartRunResult": {
@@ -4450,10 +3646,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "replayId",
-          "status"
-        ],
+        "required": ["replayId", "status"],
         "type": "object"
       },
       "StepDiff": {
@@ -4470,11 +3663,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "index",
-          "name",
-          "kind"
-        ],
+        "required": ["index", "name", "kind"],
         "type": "object"
       },
       "StepDiffKind": {
@@ -4493,16 +3682,11 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "base",
-                  "head"
-                ],
+                "required": ["base", "head"],
                 "type": "object"
               }
             },
-            "required": [
-              "Name"
-            ],
+            "required": ["Name"],
             "type": "object"
           },
           {
@@ -4520,16 +3704,11 @@
                     "type": "integer"
                   }
                 },
-                "required": [
-                  "base",
-                  "head"
-                ],
+                "required": ["base", "head"],
                 "type": "object"
               }
             },
-            "required": [
-              "Status"
-            ],
+            "required": ["Status"],
             "type": "object"
           },
           {
@@ -4545,16 +3724,11 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "base",
-                  "head"
-                ],
+                "required": ["base", "head"],
                 "type": "object"
               }
             },
-            "required": [
-              "Body"
-            ],
+            "required": ["Body"],
             "type": "object"
           },
           {
@@ -4567,15 +3741,11 @@
                     "type": "string"
                   }
                 },
-                "required": [
-                  "only_in"
-                ],
+                "required": ["only_in"],
                 "type": "object"
               }
             },
-            "required": [
-              "Missing"
-            ],
+            "required": ["Missing"],
             "type": "object"
           }
         ]
@@ -4587,19 +3757,13 @@
             "type": "string"
           },
           "name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "url": {
             "type": "string"
           }
         },
-        "required": [
-          "method",
-          "url"
-        ],
+        "required": ["method", "url"],
         "type": "object"
       },
       "SweepReport": {
@@ -4704,10 +3868,7 @@
           },
           "error": {
             "description": "One-line close reason of a terminal attempt; `None` while in flight\nand on success.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "generation": {
             "description": "The target's generation this attempt runs under; a stale\ncompletion (behind `current_generation`) is refused, never routed.",
@@ -4740,10 +3901,7 @@
           },
           "targetId": {
             "description": "Owning target row id. `None` when a v1 row has no production target\nat all (no attempt ever drove it and none was ever fenced): the id\nwould name no real target, so the field is absent on the wire.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "updatedAt": {
             "description": "Last row update (ISO-8601 UTC).",
@@ -4776,10 +3934,7 @@
           },
           "desiredSha": {
             "description": "What the target wants; `None` before the first deploy.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "description": "Target row id.",
@@ -4791,30 +3946,18 @@
           },
           "lastDeploymentId": {
             "description": "Newest attempt's row id, when the target has attempts.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "lastStatus": {
             "description": "Newest attempt's lifecycle, when the target has attempts.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pinnedReason": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pinnedSha": {
             "description": "Operator stop/rollback pin, when recorded.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "projectId": {
             "description": "Owning project id.",
@@ -4822,17 +3965,11 @@
           },
           "servingDeploymentId": {
             "description": "The attempt that produced `serving_sha`, when any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "servingSha": {
             "description": "What serves traffic; `None` when never routed.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "sourceRef": {
             "description": "`production`, or `refs/heads/<branch>` for a preview.",
@@ -4856,58 +3993,31 @@
       "TokenForm": {
         "properties": {
           "client_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "code": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "code_verifier": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "grant_type": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "redirect_uri": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "refresh_token": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "scope": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "subject_token": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "subject_token_type": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -4922,10 +4032,7 @@
             "type": "integer"
           },
           "refresh_token": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "scope": {
             "type": "string"
@@ -4934,41 +4041,24 @@
             "type": "string"
           }
         },
-        "required": [
-          "access_token",
-          "token_type",
-          "expires_in",
-          "scope"
-        ],
+        "required": ["access_token", "token_type", "expires_in", "scope"],
         "type": "object"
       },
       "TokenRequest": {
         "description": "Token request body. Every field is optional at the serde layer so a\nmissing field answers with a standardized OAuth `invalid_request`\ninstead of the framework's generic rejection shape.",
         "properties": {
           "code": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "code_verifier": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "grant_type": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "redirect_uri": {
             "description": "Always refused when non-empty: this flow is redirectless by design\n(SPEC-V2 §4.3 has no authorization redirect to bind to).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -4980,10 +4070,7 @@
             "type": "string"
           },
           "expires_at": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "grant_id": {
             "type": "string"
@@ -5155,10 +4242,7 @@
             "description": "Line count, only when the caller asked (`?lines=true`): `null`\notherwise, for binary blobs, and above the 256 KiB text cap.",
             "format": "int64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "mode": {
             "description": "Blob mode: `100644`, `100755` or `120000` (symlink).",
@@ -5177,12 +4261,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "path",
-          "size",
-          "sha",
-          "mode"
-        ],
+        "required": ["path", "size", "sha", "mode"],
         "type": "object"
       },
       "TreeResponse": {
@@ -5200,11 +4279,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "sha",
-          "files",
-          "truncated"
-        ],
+        "required": ["sha", "files", "truncated"],
         "type": "object"
       },
       "TriageErrorBody": {
@@ -5214,9 +4289,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "status"
-        ],
+        "required": ["status"],
         "type": "object"
       },
       "TriageResult": {
@@ -5227,9 +4300,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "updated"
-        ],
+        "required": ["updated"],
         "type": "object"
       },
       "TriageSelection": {
@@ -5248,10 +4319,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "fingerprints",
-          "status"
-        ],
+        "required": ["fingerprints", "status"],
         "type": "object"
       },
       "TriggerDeploymentBody": {
@@ -5259,26 +4327,18 @@
         "properties": {
           "idempotencyKey": {
             "description": "Idempotency key: retrying with the same key returns the same\nattempt instead of queueing a second one.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "intent": {
             "description": "`deploy` (default) or `resume`; `rollback` lives on its own\nendpoint so the rejected tip is always pinned first.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "sha": {
             "description": "Full 40-char lowercase hex commit SHA.",
             "type": "string"
           }
         },
-        "required": [
-          "sha"
-        ],
+        "required": ["sha"],
         "type": "object"
       },
       "TriggerRollbackBody": {
@@ -5289,52 +4349,32 @@
             "type": "string"
           }
         },
-        "required": [
-          "sha"
-        ],
+        "required": ["sha"],
         "type": "object"
       },
       "TrustPolicyRequest": {
         "properties": {
           "environment_pattern": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "job_workflow_ref_pattern": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "label": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "project_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "ref_pattern": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "repository": {
             "type": "string"
           },
           "repository_id": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "scopes": {
             "items": {
@@ -5343,20 +4383,13 @@
             "type": "array"
           },
           "target_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "type": {
             "type": "string"
           }
         },
-        "required": [
-          "repository",
-          "scopes",
-          "type"
-        ],
+        "required": ["repository", "scopes", "type"],
         "type": "object"
       },
       "TrustPolicyResponse": {
@@ -5365,19 +4398,13 @@
             "type": "string"
           },
           "environment_pattern": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "type": "string"
           },
           "job_workflow_ref_pattern": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "label": {
             "type": "string"
@@ -5386,26 +4413,17 @@
             "type": "string"
           },
           "project_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "ref_pattern": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "repository": {
             "type": "string"
           },
           "repository_id": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "scopes": {
             "items": {
@@ -5414,10 +4432,7 @@
             "type": "array"
           },
           "target_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "type": {
             "type": "string"
@@ -5449,11 +4464,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "ok",
-          "key",
-          "bytes"
-        ],
+        "required": ["ok", "key", "bytes"],
         "type": "object"
       },
       "UsagePage": {
@@ -5467,10 +4478,7 @@
           },
           "nextCursor": {
             "description": "Cursor for the next page, only when more records remain.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "records": {
             "description": "Records in `(window, project, kind)` order, at most the limit.",
@@ -5481,16 +4489,10 @@
           },
           "resumeCursor": {
             "description": "Cursor of the last emitted record, on every non-empty page (the final\npage included). Committing it as a checkpoint never re-reads a row.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "feedVersion",
-          "records"
-        ],
+        "required": ["feedVersion", "records"],
         "type": "object"
       },
       "UsageRecord": {
@@ -5499,18 +4501,12 @@
           "builderMs": {
             "description": "`build_ms` only: the persisted schema-303 `build_stage_ms`\nmeasurement — tenant install/workflow/build-command window — when the\nreceipt stored one. Never estimated from `value` or `gapMs`; omitted\nwhen unknown, and a measured sub-millisecond stage is a real `0`.",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "gapMs": {
             "description": "`build_ms` only: milliseconds between admission and the recorded\nbuild start (pre-build queue), when the receipt has `started_at`.\nNever a claim about measured builder time.",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "kind": {
             "description": "`requests`, `build_ms`, `cpu_ms`, `memory_bytes`, `log_bytes`,\n`d1_bytes`, `durable_bytes` or `r2_bytes`.",
@@ -5526,17 +4522,11 @@
           },
           "sampledAt": {
             "description": "Exact sample time (`d1_bytes` only); absent for live-measured kinds.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "source": {
             "description": "`build_ms` only: which persisted receipt the wall-clock value came\nfrom (`deploy` or `build`).",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "value": {
             "description": "Count, milliseconds, or bytes (never negative).",
@@ -5548,13 +4538,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "project",
-          "kind",
-          "window",
-          "value",
-          "recordId"
-        ],
+        "required": ["project", "kind", "window", "value", "recordId"],
         "type": "object"
       },
       "VerificationAttempt": {
@@ -5563,10 +4547,7 @@
             "type": "string"
           },
           "deployId": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "generation": {
             "format": "int64",
@@ -5614,27 +4595,17 @@
           },
           "observedCfStatus": {
             "description": "The last `domain_cf.cf_status` seen for this claim, when any.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "verifiedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "zoneProvenance": {
             "description": "`configured-not-recorded` or `not-configured`. Never a claim of\nCloudflare zone provenance.",
             "type": "string"
           }
         },
-        "required": [
-          "hostname",
-          "claimStatus",
-          "zoneProvenance"
-        ],
+        "required": ["hostname", "claimStatus", "zoneProvenance"],
         "type": "object"
       },
       "VerificationDomainSeal": {
@@ -5653,10 +4624,7 @@
           },
           "zoneDigest": {
             "description": "Hash of the configured zone id, not the id itself. `None` when no zone\nis configured. This is an identity, not proof any claim was created in\nthat zone: the database records no zone per claim.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "zoneProvenance": {
             "description": "`configured-not-recorded` or `not-configured`.",
@@ -5680,10 +4648,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "code",
-          "detail"
-        ],
+        "required": ["code", "detail"],
         "type": "object"
       },
       "VerificationManifest": {
@@ -5729,10 +4694,7 @@
             "type": "integer"
           },
           "desiredSha": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "type": "string"
@@ -5741,28 +4703,16 @@
             "type": "string"
           },
           "pinnedReason": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pinnedSha": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "servingDeploymentId": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "servingSha": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "sourceRef": {
             "type": "string"
@@ -5789,9 +4739,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "hostname"
-        ],
+        "required": ["hostname"],
         "type": "object"
       },
       "WorkflowBinding": {
@@ -5800,37 +4748,23 @@
             "type": "string"
           },
           "className": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "scriptName": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "binding"
-        ],
+        "required": ["binding"],
         "type": "object"
       },
       "WorkflowRunPage": {
         "description": "Keyset page of runs, newest first.",
         "properties": {
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "runs": {
             "items": {
@@ -5839,9 +4773,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "runs"
-        ],
+        "required": ["runs"],
         "type": "object"
       },
       "WorkflowRunView": {
@@ -5852,10 +4784,7 @@
             "type": "string"
           },
           "conclusion": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "createdAt": {
             "type": "string"
@@ -5868,10 +4797,7 @@
           },
           "prNumber": {
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "projectId": {
             "type": "string"
@@ -5892,10 +4818,7 @@
             "type": "string"
           },
           "workflowName": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "required": [
@@ -5922,10 +4845,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "kind",
-          "operationKey"
-        ],
+        "required": ["kind", "operationKey"],
         "type": "object"
       },
       "WriteFileBody": {
@@ -5938,10 +4858,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "path",
-          "contentBase64"
-        ],
+        "required": ["path", "contentBase64"],
         "type": "object"
       },
       "WriteFileResult": {
@@ -5956,10 +4873,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "path",
-          "bytes"
-        ],
+        "required": ["path", "bytes"],
         "type": "object"
       }
     },
@@ -6654,9 +5568,7 @@
             "description": "Runner authority unavailable"
           }
         },
-        "security": [
-          {}
-        ],
+        "security": [{}],
         "tags": []
       }
     },
