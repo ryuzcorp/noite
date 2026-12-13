@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 
 import {
   areaOf,
@@ -64,14 +66,12 @@ const git = (
   // only satisfies the spawn envelope type, it never fabricates a value.
   const spawnEnv = (env ?? process.env) as Record<string, string>;
 
-  const proc = Bun.spawnSync(["git", ...args], {
+  const proc = spawnSync("git", args, {
     cwd,
     env: spawnEnv,
-    stderr: "pipe",
-    stdout: "pipe",
   });
 
-  if (proc.exitCode !== 0) {
+  if (proc.status !== 0) {
     throw new Error(
       `git ${args.join(" ")} failed: ${Buffer.from(proc.stderr ?? new Uint8Array()).toString("utf-8")}`
     );
@@ -250,14 +250,12 @@ describe("areaOf", () => {
 
 /** Run a command capturing stdout, for scratch-repo setup in tests. */
 const runCapture = (command: string[], cwd: string) => {
-  const proc = Bun.spawnSync(command, {
+  const proc = spawnSync(command[0], command.slice(1), {
     cwd,
-    stderr: "pipe",
-    stdout: "pipe",
   });
 
   return {
-    code: proc.exitCode ?? 1,
+    code: proc.status ?? 1,
     out: Buffer.from(proc.stdout ?? new Uint8Array()).toString("utf-8"),
     raw: Buffer.from(proc.stdout ?? new Uint8Array()),
   };

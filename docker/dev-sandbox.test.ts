@@ -1,13 +1,5 @@
-// The dev stack's sandbox controller bundle (`docker/dev-sandbox.sh`).
-//
-// The runner loads `worker.js` + `meta.json` from `VOID_SANDBOX_BUNDLE_DIR` at
-// every deploy and only the release image bakes one, so `make dev` used to
-// defer the build to the developer's memory: a fresh checkout failed every
-// sandbox app's deploy at `cello deploy` with "sandbox controller bundle
-// incomplete" until someone ran `bun run build` in `apps/void-sandbox` by
-// hand. These tests run the script for real against a stand-in package (a stub
-// bundler, so nothing is downloaded) and pin what `docker/dev.sh` relies on.
-import { describe, expect, test } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
+import { once as onceEvent } from "node:events";
 import {
   existsSync,
   lstatSync,
@@ -22,6 +14,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+
+// The dev stack's sandbox controller bundle (`docker/dev-sandbox.sh`).
+//
+// The runner loads `worker.js` + `meta.json` from `VOID_SANDBOX_BUNDLE_DIR` at
+// every deploy and only the release image bakes one, so `make dev` used to
+// defer the build to the developer's memory: a fresh checkout failed every
+// sandbox app's deploy at `cello deploy` with "sandbox controller bundle
+// incomplete" until someone ran `bun run build` in `apps/void-sandbox` by
+// hand. These tests run the script for real against a stand-in package (a stub
+// bundler, so nothing is downloaded) and pin what `docker/dev.sh` relies on.
+import { describe, expect, test } from "vite-plus/test";
 
 const root = new URL("../", import.meta.url).pathname;
 const script = path.join(root, "docker/dev-sandbox.sh");
@@ -100,11 +104,11 @@ const fixture = (): Fixture => {
   // honours it), so the stand-in package carries one.
   writeFileSync(path.join(source, "tsconfig.json"), "{}\n");
 
-  const install = Bun.spawnSync(["bun", "install", "--silent"], {
+  const install = spawnSync("bun", ["install", "--silent"], {
     cwd: source,
   });
 
-  if (install.exitCode !== 0) {
+  if (install.status !== 0) {
     throw new Error(`fixture bun install failed: ${install.stderr.toString()}`);
   }
 
@@ -132,7 +136,11 @@ const runArgs = (
   "--once",
 ];
 
-const runOnce = (fix: Fixture) => Bun.spawnSync(runArgs(fix));
+const runOnce = (fix: Fixture) => {
+  const args = runArgs(fix);
+
+  return spawnSync(args[0], args.slice(1));
+};
 
 /** Overwrite a fixture source atomically, so a watching build never reads a
  * half-written file. */
@@ -179,10 +187,10 @@ const stdoutTail = (stream: ReadableStream<Uint8Array>) => {
  * child's output, never on the clock. stderr is merged into the same pipe
  * because the failure diagnostics (the ones a dev reads in `make logs`) go
  * there. */
-const startWatch = (fix: Fixture) =>
-  Bun.spawn(
+const startWatch = (fix: Fixture) => {
+  const child = spawn(
+    "sh",
     [
-      "sh",
       "-c",
       'exec "$0" "$@" 2>&1',
       script,
@@ -196,8 +204,27 @@ const startWatch = (fix: Fixture) =>
       "--poll",
       "0",
     ],
-    { stderr: "inherit", stdout: "pipe" }
+    { stdio: ["ignore", "pipe", "inherit"] }
   );
+
+  if (child.stdout) {
+    // SAFETY: Node's ChildProcess.stdout is a Readable; toWeb adapts it to
+    // the Web ReadableStream the existing tail reader expects.
+    (child as { stdout: unknown }).stdout = Readable.toWeb(child.stdout);
+  }
+
+  const exited = (async (): Promise<number | null> => {
+    const [code] = await onceEvent(child, "exit");
+
+    // SAFETY: the process exit code is number | null from the exit event.
+    return (code as number | null) ?? null;
+  })();
+
+  // SAFETY: attaching the derived promise mirrors Bun's ChildProcess.exited.
+  (child as { exited: Promise<number | null> }).exited = exited;
+
+  return child;
+};
 
 describe("dev-sandbox.sh", () => {
   test("--once publishes a bundle through a symlink it owns", () => {
@@ -206,7 +233,7 @@ describe("dev-sandbox.sh", () => {
     try {
       const result = runOnce(fix);
       expect(result.stderr.toString()).toBe("");
-      expect(result.exitCode).toBe(0);
+      expect(result.status).toBe(0);
       expect(result.stdout.toString()).toContain(
         "published the controller bundle"
       );
@@ -238,11 +265,11 @@ describe("dev-sandbox.sh", () => {
     const fix = fixture();
 
     try {
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       const published = readlinkSync(fix.bundle);
 
       const again = runOnce(fix);
-      expect(again.exitCode).toBe(0);
+      expect(again.status).toBe(0);
       expect(again.stdout.toString()).toContain("controller bundle current");
       expect(readlinkSync(fix.bundle)).toBe(published);
     } finally {
@@ -254,7 +281,7 @@ describe("dev-sandbox.sh", () => {
     const fix = fixture();
 
     try {
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       const published = readlinkSync(fix.bundle);
 
       edit(
@@ -263,7 +290,7 @@ describe("dev-sandbox.sh", () => {
       );
 
       const rebuilt = runOnce(fix);
-      expect(rebuilt.exitCode).toBe(0);
+      expect(rebuilt.status).toBe(0);
       expect(rebuilt.stdout.toString()).toContain(
         "published the controller bundle"
       );
@@ -286,14 +313,14 @@ describe("dev-sandbox.sh", () => {
     const fix = fixture();
 
     try {
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       const first = readlinkSync(fix.bundle);
 
       edit(
         path.join(fix.source, "worker.ts"),
         'export const marker = "two";\n'
       );
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       const second = readlinkSync(fix.bundle);
 
       // A deploy that resolved `first` just before the swap is still reading
@@ -304,7 +331,7 @@ describe("dev-sandbox.sh", () => {
         path.join(fix.source, "worker.ts"),
         'export const marker = "three";\n'
       );
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       const third = readlinkSync(fix.bundle);
 
       expect(existsSync(second)).toBe(true);
@@ -326,25 +353,29 @@ describe("dev-sandbox.sh", () => {
         { work: "relative-work" },
         { bundle: "relative-bundle" },
       ]) {
-        const refused = Bun.spawnSync(runArgs(fix, overrides));
+        const refusedArgs = runArgs(fix, overrides);
+        const refused = spawnSync(refusedArgs[0], refusedArgs.slice(1));
 
-        expect(refused.exitCode).toBe(2);
+        expect(refused.status).toBe(2);
         expect(refused.stderr.toString()).toContain("absolute path");
       }
 
       // A bundle inside the work tree: the publish renames over it and the
       // prune runs under the work dir.
-      const inside = Bun.spawnSync(
-        runArgs(fix, { bundle: path.join(fix.work, "bundle") })
-      );
+      const insideArgs = runArgs(fix, {
+        bundle: path.join(fix.work, "bundle"),
+      });
 
-      expect(inside.exitCode).toBe(2);
+      const inside = spawnSync(insideArgs[0], insideArgs.slice(1));
+
+      expect(inside.status).toBe(2);
       expect(inside.stderr.toString()).toContain("inside --work");
 
       // The filesystem root is never ours to build in or publish over.
-      const atRoot = Bun.spawnSync(runArgs(fix, { bundle: "/" }));
+      const atRootArgs = runArgs(fix, { bundle: "/" });
+      const atRoot = spawnSync(atRootArgs[0], atRootArgs.slice(1));
 
-      expect(atRoot.exitCode).toBe(2);
+      expect(atRoot.status).toBe(2);
       expect(atRoot.stderr.toString()).toContain("not /");
     } finally {
       rmSync(fix.dir, { force: true, recursive: true });
@@ -359,7 +390,7 @@ describe("dev-sandbox.sh", () => {
 
       const missing = runOnce(fix);
 
-      expect(missing.exitCode).not.toBe(0);
+      expect(missing.status).not.toBe(0);
       // The script's own message, not a bare `cp: cannot stat` from the copy.
       expect(missing.stderr.toString()).toContain(
         `${path.join(fix.source, "tsconfig.json")} is missing`
@@ -432,14 +463,14 @@ describe("dev-sandbox.sh", () => {
     const fix = fixture();
 
     try {
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       expect(lstatSync(fix.bundle).isSymbolicLink()).toBe(true);
 
       edit(path.join(fix.source, "build.ts"), FAILING_BUILD);
 
       const failed = runOnce(fix);
 
-      expect(failed.exitCode).not.toBe(0);
+      expect(failed.status).not.toBe(0);
       expect(failed.stderr.toString()).toContain("withdrew");
       // A deploy must fail instead of running the controller from bytes the
       // sources no longer produce.
@@ -453,7 +484,7 @@ describe("dev-sandbox.sh", () => {
     const fix = fixture();
 
     try {
-      expect(runOnce(fix).exitCode).toBe(0);
+      expect(runOnce(fix).status).toBe(0);
       // A dependency the lockfile does not carry: the frozen install has to
       // run and refuse, never build against the tree installed before.
       edit(
@@ -470,7 +501,7 @@ describe("dev-sandbox.sh", () => {
       );
 
       const drifted = runOnce(fix);
-      expect(drifted.exitCode).not.toBe(0);
+      expect(drifted.status).not.toBe(0);
       expect(drifted.stdout.toString()).toContain("bun install");
     } finally {
       rmSync(fix.dir, { force: true, recursive: true });
@@ -483,7 +514,7 @@ describe("dev-sandbox.sh", () => {
     try {
       edit(path.join(fix.source, "build.ts"), "process.exit(1);\n");
       const failed = runOnce(fix);
-      expect(failed.exitCode).not.toBe(0);
+      expect(failed.status).not.toBe(0);
       expect(lstatSync(fix.bundle, { throwIfNoEntry: false })).toBeUndefined();
     } finally {
       rmSync(fix.dir, { force: true, recursive: true });

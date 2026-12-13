@@ -12,7 +12,8 @@
   "scripts": {
     "check": "ultracite check --disable-nested-config",
     "fix": "ultracite fix --disable-nested-config",
-    "prepare": "husky"
+    "prepare": "husky",
+    "test": "vp test run"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
@@ -21,6 +22,7 @@
     "oxlint": "^1.93.0",
     "picomatch": "4.0.7",
     "typescript": "^7.0.2",
-    "ultracite": "8.2.0"
+    "ultracite": "8.2.0",
+    "vite-plus": "^1.10.0"
   }
 }

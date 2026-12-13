@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
 import { readdirSync } from "node:fs";
+
+import { describe, expect, test } from "vite-plus/test";
 
 import { changedSpecPatterns } from "./changed-specs";
 

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   mkdirSync,
@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 
 //! `make restore` must always bring the stack back: the stop/replace/start
 //! cycle runs `ce down` and then unpacks every tar, so any `set -e` abort
@@ -27,7 +29,7 @@ import path from "node:path";
 //! The engine is a stub `docker` on PATH: no daemon, no sleeps, no retries.
 //! The script runs from a copy in a temp tree (it cd's to its repo root and
 //! loads `./.env`), so an operator's `.env` never leaks into a run.
-const SRC = path.resolve(import.meta.dir);
+const SRC = path.resolve(import.meta.dirname);
 
 let dir: string;
 let fakebin: string;
@@ -194,9 +196,9 @@ cp "$in" "$out"
 `;
 
 const sha256File = (target: string): string => {
-  const summed = Bun.spawnSync(["sha256sum", target]);
+  const summed = spawnSync("sha256sum", [target]);
 
-  if (summed.exitCode !== 0) {
+  if (summed.status !== 0) {
     throw new Error(`fixture sha256 failed for ${target}`);
   }
 
@@ -247,16 +249,15 @@ const prepareFromDir = (
         ? ["tar", "-cf", outPath, "--transform=s,^./,../,", "-C", fix, "."]
         : ["tar", "-cf", outPath, "-C", fix, "."];
 
-    const made = Bun.spawnSync(args);
+    const made = spawnSync(args[0], args.slice(1));
 
-    if (made.exitCode !== 0) {
+    if (made.status !== 0) {
       throw new Error(`fixture tar failed for ${outPath}`);
     }
   };
 
   const enc = (plain: string, ageName: string): void => {
-    const done = Bun.spawnSync([
-      "sh",
+    const done = spawnSync("sh", [
       ageStub,
       "--encrypt",
       "--recipient",
@@ -266,7 +267,7 @@ const prepareFromDir = (
       plain,
     ]);
 
-    if (done.exitCode !== 0) {
+    if (done.status !== 0) {
       throw new Error(`fixture encrypt failed for ${ageName}`);
     }
   };
@@ -276,9 +277,9 @@ const prepareFromDir = (
       return;
     }
 
-    const summed = Bun.spawnSync(
+    const summed = spawnSync(
+      "sh",
       [
-        "sh",
         "-c",
         'cd "$1" && shift && sha256sum -- "$@" | sort -k2 >SHA256SUMS',
         "sh",
@@ -288,7 +289,7 @@ const prepareFromDir = (
       { stderr: "pipe", stdout: "pipe" }
     );
 
-    if (summed.exitCode !== 0) {
+    if (summed.status !== 0) {
       throw new Error("fixture SHA256SUMS failed");
     }
   };
@@ -501,15 +502,13 @@ const runRestore = (
       ? ["sh", script, ...identityArgs]
       : ["sh", script, fromArg, ...identityArgs];
 
-  const proc = Bun.spawnSync(args, {
+  const proc = spawnSync(args[0], args.slice(1), {
     env,
-    stderr: "pipe",
-    stdin: new Uint8Array(),
-    stdout: "pipe",
+    input: "",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
     log: readFileSync(logFile, "utf-8"),

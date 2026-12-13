@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 
 //! doctor.sh's generation gate (the 0.3.0 clean break): the runner refuses
 //! pre-0.3 data on stderr, so the boot-log capture must merge stderr, and
@@ -9,7 +11,7 @@ import path from "node:path";
 //! says "refusing to start" + "cannot be upgraded", and misreading it as
 //! pre-0.3 tells the operator to delete volumes. The whole script runs
 //! with a fake `docker` (ps/exec/logs) and a failing `curl`.
-const REPO = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(import.meta.dirname, "..");
 const DOCTOR = path.join(REPO, "docker", "doctor.sh");
 
 const PRE_03_REFUSAL =
@@ -60,10 +62,10 @@ esac
   writeFileSync(path.join(bin, "curl"), "#!/bin/sh\nexit 1\n");
 
   for (const name of ["docker", "curl"]) {
-    Bun.spawnSync(["chmod", "+x", path.join(bin, name)]);
+    spawnSync("chmod", ["+x", path.join(bin, name)]);
   }
 
-  const proc = Bun.spawnSync(["sh", DOCTOR], {
+  const proc = spawnSync("sh", [DOCTOR], {
     env: {
       ...process.env,
       FAKE_ERR: args.err ?? "",
@@ -73,12 +75,10 @@ esac
       PATH: `${bin}:${process.env.PATH}`,
       PROJECT: "testproj",
     },
-    stderr: "pipe",
-    stdout: "pipe",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stdout: proc.stdout.toString(),
   };
 };

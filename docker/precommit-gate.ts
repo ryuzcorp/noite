@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { spawnSync } from "node:child_process";
 /**
  * Read-only pre-commit gate: validate the exact staged candidate in temporary
  * isolation. No auto-fix, no re-staging, no writes to the worktree or index.
@@ -320,18 +321,24 @@ const runCmd = (command: string[], cwd: string, env?: GateEnv): CmdResult => {
   const spawnEnv: GateEnv = env ?? (process.env as GateEnv);
 
   try {
-    const proc = Bun.spawnSync(command, {
+    const proc = spawnSync(command[0], command.slice(1), {
       cwd,
       env: spawnEnv,
-      stderr: "pipe",
-      stdout: "pipe",
     });
 
     const stdout = Buffer.from(proc.stdout ?? new Uint8Array());
     const stderr = Buffer.from(proc.stderr ?? new Uint8Array());
 
+    if (proc.error) {
+      return {
+        code: 127,
+        out: `failed to spawn ${command.join(" ")}: ${proc.error.message}`,
+        raw: stdout,
+      };
+    }
+
     return {
-      code: proc.exitCode ?? 1,
+      code: proc.status ?? 1,
       out: `${stdout.toString("utf-8")}${stderr.toString("utf-8")}`,
       raw: stdout,
     };
@@ -481,19 +488,31 @@ interface ResolvedTools {
   sqlite3: string | undefined;
 }
 
+const whichBinary = (name: string): string | undefined => {
+  const result = spawnSync("which", [name], { encoding: "utf-8" });
+
+  if (result.status === 0) {
+    const found = result.stdout.trim();
+
+    return found.length > 0 ? found : undefined;
+  }
+
+  return undefined;
+};
+
 const resolveTools = (override: ToolPaths = {}): ResolvedTools => {
   const cargoDefault = path.join(process.env.HOME ?? "~", ".cargo/bin/cargo");
 
   return {
-    bash: override.bash ?? Bun.which("bash") ?? undefined,
+    bash: override.bash ?? whichBinary("bash") ?? undefined,
     bun: override.bun ?? process.execPath,
-    bunx: override.bunx ?? Bun.which("bunx") ?? undefined,
+    bunx: override.bunx ?? whichBinary("bunx") ?? undefined,
     cargo:
       override.cargo ?? (existsSync(cargoDefault) ? cargoDefault : undefined),
-    docker: override.docker ?? Bun.which("docker") ?? undefined,
-    node: override.node ?? Bun.which("node") ?? undefined,
-    sh: override.sh ?? Bun.which("sh") ?? undefined,
-    sqlite3: override.sqlite3 ?? Bun.which("sqlite3") ?? undefined,
+    docker: override.docker ?? whichBinary("docker") ?? undefined,
+    node: override.node ?? whichBinary("node") ?? undefined,
+    sh: override.sh ?? whichBinary("sh") ?? undefined,
+    sqlite3: override.sqlite3 ?? whichBinary("sqlite3") ?? undefined,
   };
 };
 

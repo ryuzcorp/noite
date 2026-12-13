@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { describe, expect, test } from "vite-plus/test";
 
 import { spliceRelease } from "./changelog-lib";
 
@@ -95,7 +97,7 @@ const runRelease = (prepare: (root: string) => void) => {
 
     for (const file of ["changelog-release.ts", "changelog-lib.ts"]) {
       copyFileSync(
-        path.join(import.meta.dir, file),
+        path.join(import.meta.dirname, file),
         path.join(root, "docker", file)
       );
     }
@@ -110,9 +112,9 @@ const runRelease = (prepare: (root: string) => void) => {
     );
     prepare(root);
 
-    const result = Bun.spawnSync(
+    const result = spawnSync(
+      "bun",
       [
-        process.execPath,
         path.join(root, "docker", "changelog-release.ts"),
         "0.1.0-alpha.9",
         "2026-10-22",
@@ -121,7 +123,7 @@ const runRelease = (prepare: (root: string) => void) => {
       { stderr: "pipe", stdout: "pipe" }
     );
 
-    return { exitCode: result.exitCode, stderr: result.stderr.toString() };
+    return { exitCode: result.status, stderr: result.stderr.toString() };
   } finally {
     // Give back read access so the scratch tree can be removed.
     const fragments = path.join(root, "changelog.d");

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -9,10 +9,12 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
+
 //! install.sh's operator-grant plumbing: the env-writing functions run against
 //! a temp `NOITE_DIR` with the network-touching helpers stubbed (domain
 //! choice, download, terminal). Sourcing runs nothing (the `BASH_SOURCE`
-const REPO = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(import.meta.dirname, "..");
 const INSTALL = path.join(REPO, "docker", "install.sh");
 let dir: string;
 
@@ -44,15 +46,13 @@ const runBash = (body: string, env: Record<string, string> = {}): RunResult => {
     }
   }
 
-  const proc = Bun.spawnSync(["bash", "-c", body], {
+  const proc = spawnSync("bash", ["-c", body], {
     env: { ...clean, ...env, NOITE_DIR: dir },
-    stderr: "pipe",
-    stdin: new Uint8Array(),
-    stdout: "pipe",
+    input: "",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
   };

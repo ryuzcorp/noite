@@ -1,14 +1,15 @@
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+
 /**
  * Every action pinned by commit must name the full 40-hex SHA. A truncated
  * or mangled SHA is not a pin GitHub can resolve: the job fails at setup
  * ("unable to find version"), which on 2026-11-19 broke the upgrade lane
  * after an edit corrupted three SHAs in `upgrade.yml`.
  */
-import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
-import path from "node:path";
+import { describe, expect, test } from "vite-plus/test";
 
-const WORKFLOWS = path.resolve(import.meta.dir, "../workflows");
+const WORKFLOWS = path.resolve(import.meta.dirname, "../workflows");
 
 /**
  * Split the `uses:` line into its full ref token, then judge the whole

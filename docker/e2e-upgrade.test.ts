@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -11,12 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
+
 //! The upgrade lane's old side must boot and be probed with the previous
 //! release's own lane files, never the tree's (a rename between releases
 //! leaves the old stack failing the tree's readiness probes). `old_lane_files`
 //! (docker/lib.sh) materializes those files from the release tag; sourcing
 //! runs nothing (lib.sh only defines helpers).
-const REPO = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(import.meta.dirname, "..");
 const LIB = path.join(REPO, "docker", "lib.sh");
 
 const LANE_FILES = [
@@ -50,15 +52,13 @@ interface RunResult {
 
 /** Run `body` under POSIX `sh` (the lane scripts are `#!/bin/sh`). */
 const runSh = (body: string, cwd: string): RunResult => {
-  const proc = Bun.spawnSync(["sh", "-c", body], {
+  const proc = spawnSync("sh", ["-c", body], {
     cwd,
     env: process.env,
-    stderr: "pipe",
-    stdout: "pipe",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
   };

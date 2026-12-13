@@ -1,13 +1,15 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 
 //! `require_private_dir` (docker/lib.sh): the backup destination holds
 //! plaintext secrets, so a fresh directory lands at 0700 whatever the
 //! caller's umask is, and a pre-existing group/world-accessible directory
 //! is refused instead of silently re-permissioned.
-const REPO = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(import.meta.dirname, "..");
 const LIB = path.join(REPO, "docker", "lib.sh");
 let dir: string;
 
@@ -35,15 +37,13 @@ const runBash = (body: string, env: Record<string, string> = {}): RunResult => {
     }
   }
 
-  const proc = Bun.spawnSync(["bash", "-c", body], {
+  const proc = spawnSync("bash", ["-c", body], {
     env: { ...clean, ...env, LIB },
-    stderr: "pipe",
-    stdin: new Uint8Array(),
-    stdout: "pipe",
+    input: "",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
   };

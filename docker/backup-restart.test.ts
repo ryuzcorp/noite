@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   mkdirSync,
@@ -10,6 +10,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 
 //! `make backup` must always bring the stack back: the stop/tar/start cycle
 //! runs `ce stop` and then tars the volumes, so any `set -e` abort after the
@@ -23,7 +25,7 @@ import path from "node:path";
 //! The engine is a stub `docker` on PATH: no daemon, no sleeps, no retries.
 //! The script runs from a copy in a temp tree (it cd's to its repo root and
 //! loads `./.env`), so an operator's `.env` never leaks into a run.
-const SRC = path.resolve(import.meta.dir);
+const SRC = path.resolve(import.meta.dirname);
 
 let dir: string;
 let fakebin: string;
@@ -334,15 +336,13 @@ const runBackup = (
     dest
   );
 
-  const proc = Bun.spawnSync(args, {
+  const proc = spawnSync(args[0], args.slice(1), {
     env,
-    stderr: "pipe",
-    stdin: new Uint8Array(),
-    stdout: "pipe",
+    input: "",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
     ageStub: path.join(fakebin, "age"),
@@ -522,17 +522,16 @@ describe("make backup restart", () => {
     expect(manifest).toContain("master_key:");
     expect(manifest).toContain("plaintext-sha256 noite-data.tar=");
 
-    const sums = Bun.spawnSync(["sha256sum", "-c", "SHA256SUMS"], {
+    const sums = spawnSync("sha256sum", ["-c", "SHA256SUMS"], {
       cwd: r.dest,
     });
 
-    expect(sums.exitCode).toBe(0);
+    expect(sums.status).toBe(0);
     // The stub age passes bytes through, so decrypting an .age file must
     // yield the real volume tar the stub docker wrote.
     const decrypted = path.join(r.dest, "roundtrip.tar");
 
-    const dec = Bun.spawnSync([
-      "sh",
+    const dec = spawnSync("sh", [
       r.ageStub,
       "--decrypt",
       "--identity",
@@ -542,9 +541,9 @@ describe("make backup restart", () => {
       path.join(r.dest, "noite-data.tar.age"),
     ]);
 
-    expect(dec.exitCode).toBe(0);
-    const listed = Bun.spawnSync(["tar", "-tf", decrypted]);
-    expect(listed.exitCode).toBe(0);
+    expect(dec.status).toBe(0);
+    const listed = spawnSync("tar", ["-tf", decrypted]);
+    expect(listed.status).toBe(0);
     expect(listed.stdout.toString()).toContain("./noite.sqlite");
   });
 

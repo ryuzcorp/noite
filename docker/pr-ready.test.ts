@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import picomatch from "picomatch";
+import { describe, expect, test } from "vite-plus/test";
 
 import { detectAreas, matchSensitive, parseSensitiveGlobs } from "./pr-ready";
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { spawnSync } from "node:child_process";
 /**
  * Local pre-push gate: every check an agent must pass before pushing.
  *
@@ -132,19 +133,13 @@ interface GateResult {
 
 const tail = (out: string): string => out.split("\n").slice(-20).join("\n");
 
-const runCommand = async (
-  command: string[],
-  cwd: string
-): Promise<{ code: number; out: string }> => {
-  const proc = Bun.spawn(command, { cwd, stderr: "pipe", stdout: "pipe" });
+const runCommand = (command: string[], cwd: string) => {
+  const proc = spawnSync(command[0], command.slice(1), { cwd });
 
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  const stdout = proc.stdout ? proc.stdout.toString("utf-8") : "";
+  const stderr = proc.stderr ? proc.stderr.toString("utf-8") : "";
 
-  return { code, out: `${out}${err}`.trimEnd() };
+  return { code: proc.status ?? 1, out: `${stdout}${stderr}`.trimEnd() };
 };
 
 const runGate = async (

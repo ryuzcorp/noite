@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -10,13 +10,15 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
+
 //! `remove_project` (docker/lib.sh): beyond the compose-labeled containers,
 //! reap sibling containers the stack spawned through the engine socket that
 //! still mount the project's volumes (the sandbox relay mounts the data
 //! volume with only a `noite.relay` label). One left holding a volume fails
 //! the volume rm with "volume is in use" — the upgrade lane died at
 //! teardown after going green.
-const REPO = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(import.meta.dirname, "..");
 const LIB = path.join(REPO, "docker", "lib.sh");
 let dir: string;
 let fakeBin: string;
@@ -38,15 +40,13 @@ const runBash = (body: string, env: Record<string, string> = {}): RunResult => {
     }
   }
 
-  const proc = Bun.spawnSync(["bash", "-c", body], {
+  const proc = spawnSync("bash", ["-c", body], {
     env: { ...clean, ...env, LIB },
-    stderr: "pipe",
-    stdin: new Uint8Array(),
-    stdout: "pipe",
+    input: "",
   });
 
   return {
-    status: proc.exitCode,
+    status: proc.status,
     stderr: proc.stderr.toString(),
     stdout: proc.stdout.toString(),
   };
