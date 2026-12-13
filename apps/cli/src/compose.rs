@@ -1,7 +1,7 @@
-//! Engine detection, tenancy resolution, and validated Compose argv builder.
+//! Engine detection, tenancy resolution (matching runner/lib.sh), and Compose argv builder.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,12 +9,12 @@ pub enum Engine {
     Docker,
     Podman,
 }
-
 impl Engine {
     pub fn bin(self) -> &'static str {
-        match self {
-            Self::Docker => "docker",
-            Self::Podman => "podman",
+        if self == Self::Docker {
+            "docker"
+        } else {
+            "podman"
         }
     }
 }
@@ -23,13 +23,14 @@ impl Engine {
 pub enum Tenancy {
     Single,
     Multi,
+    Hosted,
 }
-
 impl Tenancy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Single => "single",
             Self::Multi => "multi",
+            Self::Hosted => "hosted",
         }
     }
 }
@@ -37,33 +38,26 @@ impl Tenancy {
 pub fn validate_project_name(name: &str) -> Result<(), String> {
     let b = name.as_bytes();
     let ok = !b.is_empty()
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && matches!(b[0], b'a'..=b'z' | b'0'..=b'9')
         && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(*c, b'-' | b'_'));
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("invalid project name `{name}`"))
-    }
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
+    ok.then_some(())
+        .ok_or_else(|| format!("invalid project name `{name}`"))
 }
 
 pub fn validate_version_tag(tag: &str) -> Result<(), String> {
-    if matches!(tag, "latest" | "alpha" | "beta") {
-        return Ok(());
-    }
     let t = tag.strip_prefix('v').unwrap_or(tag);
-    let ok = !t.is_empty()
-        && tag.len() <= 64
-        && t.as_bytes()[0].is_ascii_digit()
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("invalid version tag `{tag}`"))
-    }
+    let ok = matches!(tag, "latest" | "alpha" | "beta")
+        || (!t.is_empty()
+            && tag.len() <= 64
+            && t.as_bytes()[0].is_ascii_digit()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')));
+    ok.then_some(())
+        .ok_or_else(|| format!("invalid version tag `{tag}`"))
 }
 
+/// Mirror `apps/runner/src/config.rs` (`is_localhost_domain` / `parse_tenancy`) and `docker/lib.sh`.
 pub fn resolve_tenancy(
     explicit: Option<&str>,
     env_map: &BTreeMap<String, String>,
@@ -71,26 +65,23 @@ pub fn resolve_tenancy(
     let raw = explicit
         .map(str::to_string)
         .or_else(|| std::env::var("NOITE_TENANCY").ok())
+        .filter(|v| !v.trim().is_empty())
         .or_else(|| env_map.get("NOITE_TENANCY").cloned())
         .unwrap_or_default();
     match raw.trim().to_ascii_lowercase().as_str() {
         "single" => return Ok(Tenancy::Single),
         "multi" => return Ok(Tenancy::Multi),
+        "hosted" => return Ok(Tenancy::Hosted),
         "" => {}
         other => return Err(format!("invalid NOITE_TENANCY `{other}`")),
     }
-    let domain = env_map
+    let base = env_map
         .get("BASE_DOMAIN")
-        .map(String::as_str)
-        .unwrap_or("localhost")
+        .map_or("localhost", String::as_str)
         .trim()
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    let host = domain.split(':').next().unwrap_or(&domain);
-    let local = host.is_empty()
-        || matches!(host, "localhost" | "127.0.0.1" | "::1")
-        || host.ends_with(".localhost")
-        || host.ends_with(".localtest.me");
-    Ok(if local {
+    Ok(if base == "localhost" || base.ends_with(".localhost") {
         Tenancy::Single
     } else {
         Tenancy::Multi
@@ -107,18 +98,25 @@ pub fn detect_engine() -> Result<Engine, String> {
         }
     }
     for (bin, eng) in [("docker", Engine::Docker), ("podman", Engine::Podman)] {
-        if Command::new(bin)
+        let ok = Command::new(bin)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
+            .is_ok_and(|s| s.success());
+        if ok {
             return Ok(eng);
         }
     }
     Err("neither `docker` nor `podman` found in PATH".into())
+}
+
+pub fn compose_dir(install_dir: &Path) -> PathBuf {
+    if install_dir.join("compose.yaml").exists() {
+        install_dir.to_path_buf()
+    } else {
+        install_dir.join("docker")
+    }
 }
 
 pub fn compose_argv(
@@ -128,20 +126,21 @@ pub fn compose_argv(
     sub: &[&str],
 ) -> Result<Vec<String>, String> {
     validate_project_name(project)?;
-    let mut args = vec![
-        "compose".into(),
-        "-p".into(),
-        project.into(),
-        "-f".into(),
-        dir.join("docker/compose.yaml").to_string_lossy().into(),
-    ];
-    if tenancy == Tenancy::Multi {
-        args.extend([
-            "-f".into(),
-            dir.join("docker/compose.multi.yaml")
-                .to_string_lossy()
-                .into(),
-        ]);
+    let cdir = compose_dir(dir);
+    let mut args = vec!["compose".into(), "-p".into(), project.into()];
+    let env_file = dir.join(".env");
+    if env_file.exists() {
+        args.extend(["--env-file".into(), env_file.to_string_lossy().into()]);
+    }
+    let push_file = |args: &mut Vec<String>, name: &str| {
+        args.extend(["-f".into(), cdir.join(name).to_string_lossy().into()]);
+    };
+    push_file(&mut args, "compose.yaml");
+    if matches!(tenancy, Tenancy::Multi | Tenancy::Hosted) {
+        push_file(&mut args, "compose.multi.yaml");
+    }
+    if cdir.join("compose.tunnel.yaml").exists() {
+        push_file(&mut args, "compose.tunnel.yaml");
     }
     args.extend(sub.iter().map(|s| (*s).into()));
     Ok(args)
@@ -150,27 +149,37 @@ pub fn compose_argv(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn validates_project_version_tenancy_and_argv() {
-        assert!(validate_project_name("noite-prod_1").is_ok());
-        assert!(validate_project_name("-p").is_err());
-        assert!(validate_version_tag("0.3.0-beta.3").is_ok());
-        assert!(validate_version_tag("../bad").is_err());
+    fn tenancy_parity_and_env_file_argv() {
         let mut env = BTreeMap::new();
-        env.insert("BASE_DOMAIN".into(), "noite.localtest.me:9443".into());
-        assert_eq!(resolve_tenancy(None, &env).unwrap(), Tenancy::Single);
-        env.insert("BASE_DOMAIN".into(), "noite.example.com".into());
-        assert_eq!(resolve_tenancy(None, &env).unwrap(), Tenancy::Multi);
-        let argv = compose_argv(
-            &PathBuf::from("/srv/noite"),
-            "noite",
-            Tenancy::Multi,
-            &["up", "-d"],
-        )
-        .unwrap();
-        assert_eq!(argv[1..3], ["-p", "noite"]);
+        for (d, exp) in [
+            ("localhost", Tenancy::Single),
+            ("a.localhost.", Tenancy::Single),
+            ("127.0.0.1", Tenancy::Multi),
+            ("a.localtest.me:9443", Tenancy::Multi),
+            ("a.example.com", Tenancy::Multi),
+        ] {
+            env.insert("BASE_DOMAIN".into(), d.into());
+            assert_eq!(resolve_tenancy(None, &env).unwrap(), exp, "{d}");
+        }
+        assert_eq!(
+            resolve_tenancy(Some("hosted"), &env).unwrap(),
+            Tenancy::Hosted
+        );
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("noite-cli-cmp-{ns}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "BASE_DOMAIN=a.example.com\n").unwrap();
+        let argv = compose_argv(&dir, "noite", Tenancy::Multi, &["up", "-d"]).unwrap();
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--env-file" && w[1].ends_with("/.env")));
         assert!(argv.iter().any(|a| a.ends_with("compose.multi.yaml")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

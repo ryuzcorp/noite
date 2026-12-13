@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::compose::{
-    compose_argv, detect_engine, resolve_tenancy, validate_project_name, validate_version_tag,
-    Engine,
+    compose_argv, compose_dir, detect_engine, resolve_tenancy, validate_project_name,
+    validate_version_tag, Engine, Tenancy,
 };
-use crate::envfile::{generate_master_key_hex, read_env_file, upsert_env_file};
+use crate::envfile::{read_env_file, upsert_env_file, validate_domain};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -37,9 +37,27 @@ impl Default for GlobalOpts {
 pub fn void_redirect(cmd: &str) -> Option<String> {
     VOID_CLI_COMMANDS.contains(&cmd).then(|| {
         format!(
-            "`noite` owns host operations only; use `void {cmd}` for app workflows: https://void.cloud/reference/cli"
+            "`noite` owns host operations only; use `void {cmd}`: https://void.cloud/reference/cli"
         )
     })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn engine_for(dry_run: bool) -> Result<Engine, String> {
@@ -61,33 +79,40 @@ fn exec_checked(
         println!("[dry-run] (cd {}) {bin} {}", dir.display(), args.join(" "));
         return Ok(());
     }
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(dir).args(args);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let status = cmd
+    let st = Command::new(bin)
+        .current_dir(dir)
+        .args(args)
+        .envs(env.iter().copied())
         .status()
         .map_err(|e| format!("failed to run {bin}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{bin} exited with {status}"))
-    }
+    st.success()
+        .then_some(())
+        .ok_or_else(|| format!("{bin} exited with {st}"))
+}
+
+fn run_compose(opts: &GlobalOpts, tenancy: Tenancy, sub: &[&str]) -> Result<(), String> {
+    let args = compose_argv(&opts.dir, &opts.project, tenancy, sub)?;
+    exec_checked(
+        engine_for(opts.dry_run)?.bin(),
+        &opts.dir,
+        &args,
+        &[],
+        opts.dry_run,
+    )
 }
 
 pub fn run_ops_script(
     opts: &GlobalOpts,
     shell: &str,
-    paths: [&str; 2],
+    name: &str,
     args: &[String],
     extra_env: &[(&str, &str)],
 ) -> Result<(), String> {
-    let script = paths
+    let script = ["ops", "docker"]
         .iter()
-        .map(|rel| opts.dir.join(rel))
+        .map(|d| opts.dir.join(d).join(name))
         .find(|p| p.exists())
-        .ok_or_else(|| format!("script not found ({} or {})", paths[0], paths[1]))?;
+        .ok_or_else(|| format!("script not found (ops/{name} or docker/{name})"))?;
     let mut full = vec![script.to_string_lossy().into_owned()];
     full.extend_from_slice(args);
     let mut env = vec![("PROJECT", opts.project.as_str())];
@@ -104,33 +129,23 @@ pub fn cmd_start(
     let env_path = opts.dir.join(".env");
     let mut env_map = read_env_file(&env_path)?;
     let mut updates: Vec<(&str, String)> = Vec::new();
-    let eff_domain = domain
-        .or_else(|| env_map.get("BASE_DOMAIN").map(String::as_str))
-        .unwrap_or("localhost")
-        .to_string();
-    if domain.is_some() || !env_map.contains_key("BASE_DOMAIN") {
-        updates.push(("BASE_DOMAIN", eff_domain.clone()));
-        env_map.insert("BASE_DOMAIN".into(), eff_domain);
-    }
-    if let Some(t) = tenancy_flag {
-        updates.push(("NOITE_TENANCY", t.into()));
-    }
-    if !env_map.contains_key("NOITE_MASTER_KEY") {
-        updates.push(("NOITE_MASTER_KEY", generate_master_key_hex()?));
+    if let Some(d) = domain {
+        let clean = validate_domain(d)?;
+        updates.push(("BASE_DOMAIN", clean.clone()));
+        env_map.insert("BASE_DOMAIN".into(), clean);
+    } else if !env_map.contains_key("BASE_DOMAIN") {
+        updates.push(("BASE_DOMAIN", "localhost".into()));
+        env_map.insert("BASE_DOMAIN".into(), "localhost".into());
     }
     let tenancy = resolve_tenancy(tenancy_flag, &env_map)?;
+    if tenancy_flag.is_some() {
+        updates.push(("NOITE_TENANCY", tenancy.as_str().into()));
+    }
     if !updates.is_empty() && !opts.dry_run {
         let pairs: Vec<(&str, &str)> = updates.iter().map(|(k, v)| (*k, v.as_str())).collect();
         upsert_env_file(&env_path, &pairs)?;
     }
-    let args = compose_argv(&opts.dir, &opts.project, tenancy, &["up", "-d"])?;
-    exec_checked(
-        engine_for(opts.dry_run)?.bin(),
-        &opts.dir,
-        &args,
-        &[],
-        opts.dry_run,
-    )?;
+    run_compose(opts, tenancy, &["up", "-d"])?;
     println!(
         "noite: started (project={}, tenancy={})",
         opts.project,
@@ -141,15 +156,7 @@ pub fn cmd_start(
 
 pub fn cmd_compose(opts: &GlobalOpts, sub: &[&str]) -> Result<(), String> {
     let env_map = read_env_file(&opts.dir.join(".env"))?;
-    let tenancy = resolve_tenancy(None, &env_map)?;
-    let args = compose_argv(&opts.dir, &opts.project, tenancy, sub)?;
-    exec_checked(
-        engine_for(opts.dry_run)?.bin(),
-        &opts.dir,
-        &args,
-        &[],
-        opts.dry_run,
-    )
+    run_compose(opts, resolve_tenancy(None, &env_map)?, sub)
 }
 
 pub fn cmd_update(
@@ -163,9 +170,8 @@ pub fn cmd_update(
     let env_path = opts.dir.join(".env");
     let env_map = read_env_file(&env_path)?;
     let tenancy = resolve_tenancy(None, &env_map)?;
-    let engine = engine_for(opts.dry_run)?;
     if !skip_backup && env_map.contains_key("NOITE_BACKUP_RECIPIENT") {
-        run_ops_script(opts, "sh", ["ops/backup.sh", "docker/backup.sh"], &[], &[])?;
+        run_ops_script(opts, "sh", "backup.sh", &[], &[])?;
     }
     if let Some(v) = version {
         let image = format!("ghcr.io/ryuzcorp/noite:{v}");
@@ -175,12 +181,13 @@ pub fn cmd_update(
             upsert_env_file(&env_path, &[("NOITE_IMAGE", &image)])?;
         }
     }
-    for sub in [&["pull"][..], &["up", "-d"][..]] {
-        let args = compose_argv(&opts.dir, &opts.project, tenancy, sub)?;
-        exec_checked(engine.bin(), &opts.dir, &args, &[], opts.dry_run)?;
-    }
-    if opts.dir.join("docker/doctor.sh").exists() {
-        run_ops_script(opts, "sh", ["docker/doctor.sh", "ops/doctor.sh"], &[], &[])?;
+    run_compose(opts, tenancy, &["pull"])?;
+    run_compose(opts, tenancy, &["up", "-d"])?;
+    if ["ops/doctor.sh", "docker/doctor.sh"]
+        .iter()
+        .any(|p| opts.dir.join(p).exists())
+    {
+        run_ops_script(opts, "sh", "doctor.sh", &[], &[])?;
     }
     println!("noite: update complete (project={})", opts.project);
     Ok(())
@@ -191,53 +198,24 @@ pub fn cmd_status(opts: &GlobalOpts, as_json: bool) -> Result<(), String> {
     let tenancy = resolve_tenancy(None, &env_map)?;
     let domain = env_map
         .get("BASE_DOMAIN")
-        .map(String::as_str)
-        .unwrap_or("localhost");
+        .map_or("localhost", String::as_str);
     let image = env_map
         .get("NOITE_IMAGE")
-        .map(String::as_str)
-        .unwrap_or("(compose default)");
+        .map_or("(compose default)", String::as_str);
     let engine = detect_engine().ok();
+    let eng_s = engine.map_or("none", Engine::bin);
     if as_json {
         println!(
-            "{{\"cli_version\":\"{VERSION}\",\"project\":\"{}\",\"engine\":\"{}\",\"tenancy\":\"{}\",\"base_domain\":\"{domain}\",\"image\":\"{image}\"}}",
-            opts.project, engine.map(Engine::bin).unwrap_or("none"), tenancy.as_str()
+            "{{\"cli_version\":\"{}\",\"project\":\"{}\",\"engine\":\"{eng_s}\",\"tenancy\":\"{}\",\"base_domain\":\"{}\",\"image\":\"{}\"}}",
+            json_escape(VERSION), json_escape(&opts.project), tenancy.as_str(),
+            json_escape(domain), json_escape(image),
         );
-        return Ok(());
-    }
-    println!(
-        "Noite CLI v{VERSION} (project={}, engine={}, tenancy={}, domain={domain}, image={image})",
-        opts.project,
-        engine.map(Engine::bin).unwrap_or("none"),
-        tenancy.as_str()
-    );
-    if let Some(eng) = engine {
-        if opts.dir.join("docker/compose.yaml").exists() {
+    } else {
+        println!("Noite CLI v{VERSION} (project={}, engine={eng_s}, tenancy={}, domain={domain}, image={image})", opts.project, tenancy.as_str());
+        if let Some(eng) = engine.filter(|_| compose_dir(&opts.dir).join("compose.yaml").exists()) {
             let args = compose_argv(&opts.dir, &opts.project, tenancy, &["ps"])?;
             let _ = exec_checked(eng.bin(), &opts.dir, &args, &[], opts.dry_run);
         }
     }
     Ok(())
-}
-
-pub fn cmd_logs(
-    opts: &GlobalOpts,
-    service: Option<&str>,
-    follow: bool,
-    tail: Option<&str>,
-) -> Result<(), String> {
-    let mut sub = vec!["logs"];
-    if follow {
-        sub.push("-f");
-    }
-    if let Some(t) = tail {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid --tail `{t}`"));
-        }
-        sub.extend(["--tail", t]);
-    }
-    if let Some(svc) = service {
-        sub.push(svc);
-    }
-    cmd_compose(opts, &sub)
 }
