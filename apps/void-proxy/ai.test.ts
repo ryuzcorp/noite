@@ -1,7 +1,9 @@
 // /ai/*: provider envelope round-trips, auth defaults, path guard, error
 // mapping, SSE passthrough, /ai/run model map, and the 501 shapes.
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening, anti-slop/require-safety-comment-for-type-assertion -- tests shuttle untyped JSON bodies and assert on parsed shapes */
-import { describe, expect, test } from "bun:test";
+import { createServer } from "node:http";
+
+import { describe, expect, test } from "vite-plus/test";
 
 import { PROVIDER_BASE_URLS, PROVIDER_AUTH_DEFAULTS } from "./src/ai.ts";
 import type { Env } from "./src/env.ts";
@@ -14,38 +16,90 @@ interface SeenRequest {
   body: Uint8Array;
 }
 
-const startUpstream = (
+const startUpstream = async (
   handler: (req: Request, seen: SeenRequest) => Response | Promise<Response>
-): { url: string; requests: SeenRequest[]; close: () => void } => {
+): Promise<{ url: string; requests: SeenRequest[]; close: () => void }> => {
   const requests: SeenRequest[] = [];
 
-  const server = Bun.serve({
-    async fetch(req) {
-      const headers: Record<string, string> = {};
+  const server = createServer(async (req, res) => {
+    const collected = Promise.withResolvers<Buffer>();
+    const chunks: Buffer[] = [];
 
-      for (const [key, value] of req.headers.entries()) {
-        headers[key] = value;
+    req.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    req.on("end", () => collected.resolve(Buffer.concat(chunks)));
+    req.on("error", collected.reject);
+
+    const body = await collected.promise;
+    const headers: Record<string, string> = {};
+
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value !== undefined) {
+        headers[key] = Array.isArray(value) ? value.join(", ") : value;
       }
+    }
 
-      const seen: SeenRequest = {
-        body: new Uint8Array(await req.arrayBuffer()),
-        headers,
-        method: req.method,
-        url: req.url,
-      };
+    const url = `http://${req.headers.host ?? "127.0.0.1"}${req.url ?? "/"}`;
 
-      requests.push(seen);
+    const seen: SeenRequest = {
+      body: new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+      headers,
+      method: req.method ?? "GET",
+      url,
+    };
 
-      return handler(req, seen);
-    },
-    hostname: "127.0.0.1",
-    port: 0,
+    requests.push(seen);
+
+    const requestInit: RequestInit = {
+      headers,
+      method: seen.method,
+    };
+
+    if (seen.body.byteLength > 0) {
+      // SAFETY: the view keeps the recorded bytes; RequestInit only rejects
+      // ArrayBufferLike-typed views at the type level.
+      requestInit.body = new Uint8Array(
+        seen.body.buffer as ArrayBuffer,
+        seen.body.byteOffset,
+        seen.body.byteLength
+      );
+    }
+
+    const request = new Request(url, requestInit);
+
+    const response = await handler(request, seen);
+
+    res.statusCode = response.status;
+
+    for (const [key, value] of response.headers) {
+      res.setHeader(key, value);
+    }
+
+    res.end(Buffer.from(await response.arrayBuffer()));
   });
 
+  const listening = Promise.withResolvers<undefined>();
+  server.once("error", listening.reject);
+  server.listen(0, "127.0.0.1", () => {
+    server.off("error", listening.reject);
+    listening.resolve(undefined);
+  });
+  await listening.promise;
+
+  const address = server.address();
+
+  if (address === null || typeof address === "string") {
+    throw new Error("upstream server did not bind a TCP port");
+  }
+
   return {
-    close: () => server.stop(),
+    close: () => {
+      server.close();
+      server.closeAllConnections();
+    },
     requests,
-    url: `http://127.0.0.1:${server.port}`,
+    url: `http://127.0.0.1:${address.port}`,
   };
 };
 
@@ -69,8 +123,18 @@ const localFetch =
     seenUrls.push(url);
     const upstream = new URL(url);
 
+    // Node's fetch adds a default `content-type` to primitive bodies; send
+    // bytes instead so the fake upstream sees exactly the headers the proxy
+    // set (Bun's fetch adds none).
+    const body =
+      init.body === null ||
+      init.body === undefined ||
+      typeof init.body === "object"
+        ? init.body
+        : new TextEncoder().encode(String(init.body));
+
     return fetch(`${serverUrl}${upstream.pathname}${upstream.search}`, {
-      body: init.body as BodyInit | null | undefined,
+      body: body as BodyInit | null | undefined,
       headers: init.headers,
       method: init.method ?? "GET",
     });
@@ -144,7 +208,7 @@ describe("/ai/provider validation", () => {
     "%2e%2e",
     "a\\b",
     "a/%zz/b",
-  ])("unsafe path %p is rejected", async (path) => {
+  ])("unsafe path %s is rejected", async (path) => {
     const { status, json } = await post(
       "/ai/provider",
       providerBody({ path }),
@@ -160,8 +224,8 @@ describe("/ai/provider validation", () => {
     "/chat/completions",
     "x?next=..&y=1",
     "v1/files?q=a#b",
-  ])("safe path %p passes the guard", async (path) => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+  ])("safe path %s passes the guard", async (path) => {
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const seenUrls: string[] = [];
@@ -230,7 +294,7 @@ describe("/ai/provider validation", () => {
 
 describe("/ai/provider envelopes", () => {
   test("json envelope round-trips with a json content-type", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const { status } = await post(
@@ -253,7 +317,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("text envelope honors its content-type", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       await post(
@@ -279,7 +343,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("base64 envelope arrives as raw bytes", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const raw = new Uint8Array([0, 1, 2, 250, 255]);
@@ -309,7 +373,7 @@ describe("/ai/provider envelopes", () => {
       files: Record<string, { name: string; type: string; bytes: string }>;
     } = { fields: {}, files: {} };
 
-    const upstream = startUpstream(async (_req, seen) => {
+    const upstream = await startUpstream(async (_req, seen) => {
       // The recorder already consumed the body; re-wrap the raw bytes.
       const clone = new Request("http://upstream.test/", {
         body: seen.body.buffer as ArrayBuffer,
@@ -385,7 +449,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("none and unknown envelopes send no body", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const deps = { fetchUpstream: localFetch(upstream.url) };
@@ -418,7 +482,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("text envelope keeps the old coercion for non-string fields", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const deps = { fetchUpstream: localFetch(upstream.url) };
@@ -471,7 +535,7 @@ describe("/ai/provider envelopes", () => {
   test("form envelope keeps the old coercion for non-string name and value", async () => {
     const received: { name: string; value: string }[] = [];
 
-    const upstream = startUpstream(async (_req, seen) => {
+    const upstream = await startUpstream(async (_req, seen) => {
       const clone = new Request("http://upstream.test/", {
         body: seen.body.buffer as ArrayBuffer,
         headers: { "content-type": seen.headers["content-type"] ?? "" },
@@ -507,7 +571,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("base64 envelope coerces a non-string payload through atob", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const { status } = await post(
@@ -572,7 +636,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("method passes through (default POST)", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const deps = { fetchUpstream: localFetch(upstream.url) };
@@ -590,7 +654,7 @@ describe("/ai/provider envelopes", () => {
   });
 
   test("caller headers forward; content-type override wins", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       await post(
@@ -633,7 +697,7 @@ describe("/ai/provider auth headers", () => {
 
   for (const [provider, header, value] of cases) {
     test(`${provider} defaults to ${header}`, async () => {
-      const upstream = startUpstream(() => Response.json({ ok: true }));
+      const upstream = await startUpstream(() => Response.json({ ok: true }));
 
       try {
         await post("/ai/provider", providerBody({ provider }), aiEnv(), {
@@ -647,7 +711,7 @@ describe("/ai/provider auth headers", () => {
   }
 
   test("caller apiKeyHeader/apiKeyPrefix overrides win", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       await post(
@@ -669,7 +733,7 @@ describe("/ai/provider auth headers", () => {
   });
 
   test("requests hit the native base URL for the provider", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const seenUrls: string[] = [];
@@ -690,7 +754,7 @@ describe("/ai/provider auth headers", () => {
 
 describe("/ai/provider responses", () => {
   test("upstream JSON errors map to {error} with the upstream status", async () => {
-    const upstream = startUpstream(() =>
+    const upstream = await startUpstream(() =>
       Response.json({ error: { message: "slow down" } }, { status: 429 })
     );
 
@@ -712,7 +776,9 @@ describe("/ai/provider responses", () => {
   });
 
   test("upstream text errors pass through as {error}", async () => {
-    const upstream = startUpstream(() => new Response("boom", { status: 500 }));
+    const upstream = await startUpstream(
+      () => new Response("boom", { status: 500 })
+    );
 
     try {
       const { status, json } = await post(
@@ -732,7 +798,7 @@ describe("/ai/provider responses", () => {
   });
 
   test("success keeps status plus content-type/cache-control only", async () => {
-    const upstream = startUpstream(() =>
+    const upstream = await startUpstream(() =>
       Response.json(
         { hello: "world" },
         {
@@ -766,7 +832,7 @@ describe("/ai/provider responses", () => {
       "data: [DONE]\n\n",
     ];
 
-    const upstream = startUpstream(
+    const upstream = await startUpstream(
       () =>
         new Response(
           new ReadableStream({
@@ -895,7 +961,7 @@ describe("/ai/run", () => {
   });
 
   test("mapped chat calls POST the endpoint with the mapped model", async () => {
-    const upstream = startUpstream(() =>
+    const upstream = await startUpstream(() =>
       Response.json({ choices: [{ index: 0 }], usage: { t: 1 } })
     );
 
@@ -940,7 +1006,7 @@ describe("/ai/run", () => {
   });
 
   test("keyless endpoints send no authorization header", async () => {
-    const upstream = startUpstream(() => Response.json({ ok: true }));
+    const upstream = await startUpstream(() => Response.json({ ok: true }));
 
     try {
       const env = aiEnv({ VOID_PROXY_AI_MODELS: JSON.stringify(MODELS) });
@@ -963,7 +1029,7 @@ describe("/ai/run", () => {
   test("stream:true streams SSE through", async () => {
     const frames = ['data: {"x":1}\n\n', "data: [DONE]\n\n"];
 
-    const upstream = startUpstream(
+    const upstream = await startUpstream(
       () =>
         new Response(
           new ReadableStream({
@@ -1007,7 +1073,7 @@ describe("/ai/run", () => {
   });
 
   test("stream:true with an upstream error returns the error, not 200 SSE", async () => {
-    const upstream = startUpstream(() =>
+    const upstream = await startUpstream(() =>
       Response.json(
         { error: { message: "bad key", type: "auth" } },
         { status: 401 }
@@ -1044,7 +1110,7 @@ describe("/ai/run", () => {
   });
 
   test("upstream errors pass through endpoint-native", async () => {
-    const upstream = startUpstream(() =>
+    const upstream = await startUpstream(() =>
       Response.json(
         { error: { message: "bad key", type: "auth" } },
         { status: 401 }

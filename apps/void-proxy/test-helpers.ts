@@ -1,9 +1,12 @@
 // Shared fakes for the void-proxy tests: in-memory KV, a scripted fake SMTP
-// server over real TCP (Bun.listen), an in-memory canned socket pair, and a
-// Bun.connect-backed `SocketConnect` for TCP integration tests.
+// server over real TCP (node:net), an in-memory canned socket pair, and a
+// node:net-backed `SocketConnect` for TCP integration tests.
 /* oxlint-disable eslint/require-await -- test doubles mirror async platform interfaces */
 /* oxlint-disable eslint/max-classes-per-file -- two fakes (KV, socket) share this helper module */
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening -- test fakes shuttle untyped JSON bodies */
+import { connect, createServer } from "node:net";
+import type { Socket } from "node:net";
+
 import type {
   EdgeCache,
   Env,
@@ -293,9 +296,9 @@ export interface FakeSmtpServer {
   stop: () => void;
 }
 
-export const startFakeSmtpServer = (
+export const startFakeSmtpServer = async (
   options: FakeSmtpOptions = {}
-): FakeSmtpServer => {
+): Promise<FakeSmtpServer> => {
   const ehloLines = options.ehloLines ?? [
     "250-fake ESMTP",
     "250 AUTH PLAIN LOGIN",
@@ -322,7 +325,7 @@ export const startFakeSmtpServer = (
     auth: null | { mech: "plain-challenge" } | { mech: "login"; step: 1 | 2 };
   }
 
-  type FakeSocket = Bun.Socket<SmtpConnState>;
+  type FakeSocket = Socket;
 
   /** Answer one DATA-phase line. Returns false when the connection is gone. */
   const answerDataLine = (
@@ -495,19 +498,37 @@ export const startFakeSmtpServer = (
     }
   };
 
-  const listener = Bun.listen<SmtpConnState>({
-    hostname: "127.0.0.1",
-    port: 0,
-    socket: {
-      close() {
-        closedCount += 1;
+  const states = new WeakMap<Socket, SmtpConnState>();
+  const sockets = new Set<Socket>();
 
-        while (closeWaiters.length > 0) {
-          closeWaiters.shift()?.();
-        }
-      },
-      data(socket, data) {
-        const state = socket.data;
+  const server = createServer((socket) => {
+    connections += 1;
+    sockets.add(socket);
+    states.set(socket, {
+      auth: null,
+      buffer: "",
+      dataLines: [],
+      inData: false,
+    });
+    socket.write("220 fake ESMTP ready\r\n");
+
+    socket.on("close", () => {
+      sockets.delete(socket);
+      closedCount += 1;
+
+      while (closeWaiters.length > 0) {
+        closeWaiters.shift()?.();
+      }
+    });
+
+    socket.on("error", () => {
+      // Socket errors end the connection; the client maps them to outcomes.
+    });
+
+    socket.on("data", (data) => {
+      const state = states.get(socket);
+
+      if (state) {
         state.buffer += data.toString("latin1");
 
         for (;;) {
@@ -536,17 +557,23 @@ export const startFakeSmtpServer = (
 
           answerCommand(socket, state, line);
         }
-      },
-      error() {
-        // Socket errors end the connection; the client maps them to outcomes.
-      },
-      open(socket) {
-        connections += 1;
-        socket.data = { auth: null, buffer: "", dataLines: [], inData: false };
-        socket.write("220 fake ESMTP ready\r\n");
-      },
-    },
+      }
+    });
   });
+
+  const listening = Promise.withResolvers<undefined>();
+  server.once("error", listening.reject);
+  server.listen(0, "127.0.0.1", () => {
+    server.off("error", listening.reject);
+    listening.resolve(undefined);
+  });
+  await listening.promise;
+
+  const address = server.address();
+
+  if (address === null || typeof address === "string") {
+    throw new Error("fake SMTP server did not bind a TCP port");
+  }
 
   return {
     commands,
@@ -554,9 +581,13 @@ export const startFakeSmtpServer = (
       return connections;
     },
     dataPayloads,
-    port: listener.port,
+    port: address.port,
     stop() {
-      listener.stop();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+
+      server.close();
     },
     waitForClose() {
       const seen = closedCount;
@@ -578,11 +609,11 @@ export const startFakeSmtpServer = (
 };
 
 // ---------------------------------------------------------------------------
-// Bun.connect-backed SocketConnect (TCP integration tests only).
+// node:net-backed SocketConnect (TCP integration tests only).
 // ---------------------------------------------------------------------------
 
-/** Wrap `Bun.connect` in the proxy's `ProxySocket` interface. Test-only. */
-export const bunSocketConnect =
+/** Wrap `node:net` in the proxy's `ProxySocket` interface. Test-only. */
+export const nodeSocketConnect =
   (): SocketConnect =>
   ({ hostname, port }, _options) => {
     interface Waiter {
@@ -623,27 +654,22 @@ export const bunSocketConnect =
       drain();
     };
 
-    const connected = Bun.connect({
-      hostname,
-      port,
-      socket: {
-        close() {
-          push(null);
-        },
-        data(_socket, data) {
-          push(
-            new Uint8Array(
-              data.buffer.slice(
-                data.byteOffset,
-                data.byteOffset + data.byteLength
-              )
-            )
-          );
-        },
-        error() {
-          push(null);
-        },
-      },
+    const socket = connect({ host: hostname, port });
+
+    socket.on("close", () => {
+      push(null);
+    });
+
+    socket.on("data", (data) => {
+      push(
+        typeof data === "string"
+          ? new TextEncoder().encode(data)
+          : new Uint8Array(data)
+      );
+    });
+
+    socket.on("error", () => {
+      push(null);
     });
 
     const readable = new ReadableStream<Uint8Array>({
@@ -687,19 +713,17 @@ export const bunSocketConnect =
         // The socket closes separately via `close()`.
       },
       async write(chunk) {
-        const socket = await connected;
         socket.write(chunk);
       },
     });
 
     return {
       async close() {
-        const socket = await connected;
         socket.end();
       },
       readable,
       startTls() {
-        throw new Error("bun test socket does not support startTls");
+        throw new Error("test socket does not support startTls");
       },
       writable,
     };

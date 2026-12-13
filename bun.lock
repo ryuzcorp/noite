@@ -19,6 +19,7 @@
       "name": "@noite/void-proxy",
       "devDependencies": {
         "@types/bun": "^1.4.4",
+        "vite-plus": "^1.10.0",
       },
     },
     "apps/void-sandbox": {

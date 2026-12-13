@@ -1,12 +1,12 @@
 // /email/send: validation/caps/error codes, admission, KV idempotency, and the
-// SMTP client (canned sockets plus real-TCP integration via Bun.listen).
+// SMTP client (canned sockets plus real-TCP integration via node:net).
 /* oxlint-disable anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening, anti-slop/require-safety-comment-for-type-assertion -- tests shuttle untyped JSON bodies and assert on parsed shapes */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { negotiateAuth, SmtpError, smtpSubmit } from "./src/email/smtp.ts";
 import type { Env, ProxySocket } from "./src/env.ts";
 import {
-  bunSocketConnect,
+  nodeSocketConnect,
   buildMime,
   CannedSocket,
   cannedSocketConnect,
@@ -75,7 +75,7 @@ describe("email capability gate", () => {
 
 describe("email validation", () => {
   test.each(["", "x".repeat(129), "has space\tor\nnewline", "non-ascii-ü"])(
-    "bad idempotency key %p is a 400 INVALID_TO",
+    "bad idempotency key %s is a 400 INVALID_TO",
     async (idempotencyKey) => {
       const { status, json } = await post(
         "/email/send",
@@ -524,7 +524,7 @@ describe("email recipient validation", () => {
     ["overlong local part", `${"l".repeat(65)}@example.org`],
     ["overlong domain", `x@${"d".repeat(64)}.org`],
     ["tab in domain", "x@exam\tple.org"],
-  ])("malformed recipient %p is a 400 INVALID_TO", async (_name, recipient) => {
+  ])("malformed recipient %s is a 400 INVALID_TO", async (_name, recipient) => {
     const { status, json } = await post(
       "/email/send",
       emailBody({ recipients: ["ok@example.org", recipient] }),
@@ -546,7 +546,7 @@ describe("email recipient validation", () => {
     "a!b#c$d%e&f'g*h-i/j=k?l^m_n`o{p|q}r~s@example.org",
     "x@mail.sub.example.org",
     "x@localhost",
-  ])("well-formed recipient %p passes validation", async (recipient) => {
+  ])("well-formed recipient %s passes validation", async (recipient) => {
     const { status, json } = await post(
       "/email/send",
       emailBody({ recipients: [recipient] }),
@@ -572,7 +572,7 @@ describe("email recipient validation", () => {
   });
 
   test("malformed recipients never reach the SMTP wire", async () => {
-    const server = startFakeSmtpServer();
+    const server = await startFakeSmtpServer();
 
     try {
       const env = emailEnv(new FakeKv(), {
@@ -590,7 +590,7 @@ describe("email recipient validation", () => {
           "/email/send",
           emailBody({ recipients: [recipient] }),
           env,
-          { connectSocket: bunSocketConnect() }
+          { connectSocket: nodeSocketConnect() }
         );
 
         expect(status).toBe(400);
@@ -1751,7 +1751,7 @@ describe("SMTP submission (canned sockets)", () => {
 
 describe("SMTP over real TCP", () => {
   test("full plaintext send against a fake server", async () => {
-    const server = startFakeSmtpServer();
+    const server = await startFakeSmtpServer();
 
     try {
       const kv = new FakeKv();
@@ -1770,7 +1770,7 @@ describe("SMTP over real TCP", () => {
           recipients: ["a@example.org", "B@EXAMPLE.ORG"],
         }),
         env,
-        { connectSocket: bunSocketConnect() }
+        { connectSocket: nodeSocketConnect() }
       );
 
       expect(status).toBe(200);
@@ -1805,7 +1805,7 @@ describe("SMTP over real TCP", () => {
   });
 
   test("AUTH PLAIN plus a partial RCPT reject over TCP", async () => {
-    const server = startFakeSmtpServer({
+    const server = await startFakeSmtpServer({
       rcptReply: (rcpt) =>
         rcpt === "bad@example.org" ? "550 5.1.1 no such user" : "250 2.1.5 ok",
     });
@@ -1824,7 +1824,7 @@ describe("SMTP over real TCP", () => {
         "/email/send",
         emailBody({ recipients: ["a@example.org", "bad@example.org"] }),
         env,
-        { connectSocket: bunSocketConnect() }
+        { connectSocket: nodeSocketConnect() }
       );
 
       expect(json).toMatchObject({
@@ -1845,7 +1845,7 @@ describe("SMTP over real TCP", () => {
   });
 
   test("DATA-end hang over TCP resolves to outcome_unknown via the command timeout", async () => {
-    const server = startFakeSmtpServer({ dataEndReply: "hang" });
+    const server = await startFakeSmtpServer({ dataEndReply: "hang" });
 
     try {
       const kv = new FakeKv();
@@ -1856,7 +1856,7 @@ describe("SMTP over real TCP", () => {
       });
 
       const { json } = await post("/email/send", emailBody(), env, {
-        connectSocket: bunSocketConnect(),
+        connectSocket: nodeSocketConnect(),
         timeouts: { smtpCommandMs: 100, smtpConnectMs: 2000 },
       });
 
@@ -1876,7 +1876,7 @@ describe("SMTP over real TCP", () => {
   });
 
   test("dropped connection after DATA resolves to outcome_unknown", async () => {
-    const server = startFakeSmtpServer({ dropAfterData: true });
+    const server = await startFakeSmtpServer({ dropAfterData: true });
 
     try {
       const kv = new FakeKv();
@@ -1887,7 +1887,7 @@ describe("SMTP over real TCP", () => {
       });
 
       const { json } = await post("/email/send", emailBody(), env, {
-        connectSocket: bunSocketConnect(),
+        connectSocket: nodeSocketConnect(),
       });
 
       expect(json).toMatchObject({

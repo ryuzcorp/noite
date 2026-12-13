@@ -1,6 +1,8 @@
 // Auth, routing, body limits, /revalidate, and ISR golden vectors.
 /* oxlint-disable anti-slop/no-unknown-parameters -- the request builder takes any JSON body */
-import { describe, expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   canonicalIsrPathname,
@@ -835,7 +837,7 @@ describe("/revalidate edge purge", () => {
     ];
 
     const sources = await Promise.all(
-      shipped.map((file) => Bun.file(new URL(file, import.meta.url)).text())
+      shipped.map((file) => readFile(new URL(file, import.meta.url), "utf-8"))
     );
 
     for (const source of sources) {
