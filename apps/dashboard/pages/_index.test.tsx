@@ -13,9 +13,10 @@ test("the sign-in page explains the trust model", async () => {
   // The token lives in memory only: no persistence copy anywhere in markup.
   expect(html).not.toContain("localStorage");
   expect(html).not.toContain("sessionStorage");
-  // The headless and hosted operator paths stay discoverable behind collapsed sections.
-  expect(html).toContain("headless break-glass pairing");
-  expect(html).toContain("operator bearer grant");
+  // All three sign-in methods stay directly discoverable in the tab list.
+  expect(html).toContain("Passkey");
+  expect(html).toContain("Operator grant");
+  expect(html).toContain("Break-glass");
 });
 
 afterEach(() => {
