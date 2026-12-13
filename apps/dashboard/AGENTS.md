@@ -61,7 +61,7 @@ export default function Counter({ start = 0 }: { start?: number }) {
 }
 ```
 
-- Test with `renderHtml` from `ilha/test`. `bun test` preloads
+- Test with `renderHtml` from `ilha/test`. `vp test` preloads
   `test-setup.ts`, which stubs `stylex.create` to the identity — tests assert
   markup, never compiled class names.
 - Every Ilha error carries a code (`ILHA002`), a `Fix:` line, and a link.
