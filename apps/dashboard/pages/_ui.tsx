@@ -1,14 +1,17 @@
-// Shared presentational pieces: page headers, the unpaired guard, error
-// notes, status badges, and mono blocks. Surfaces are coatx recipes;
-// layout is small StyleX blocks next to the markup.
+// Shared presentational pieces: page headers, status dots/badges, copy chips,
+// empty/loading states, unpaired guard, error notes, and mono blocks.
+// Surfaces are coatx@0.1.0-beta.3 recipes; layout is small StyleX blocks.
 
 import { Link } from "@ilha/void";
 import * as stylex from "@stylexjs/stylex";
 import { alert, alertDescription, alertTitle } from "coatx/alert";
 import { badge, type BadgeVariant } from "coatx/badge";
-import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
-import { colors } from "coatx/tokens.stylex";
 import { button } from "coatx/button";
+import { card, cardContent, cardDescription, cardHeader, cardTitle } from "coatx/card";
+import { empty, emptyContent, emptyDescription, emptyHeader, emptyTitle } from "coatx/empty";
+import { skeleton } from "coatx/skeleton";
+import { colors } from "coatx/tokens.stylex";
+import { atom } from "ilha";
 import type { View } from "ilha";
 
 const styles = stylex.create({
@@ -17,10 +20,24 @@ const styles = stylex.create({
     flexDirection: "column",
     gap: "1rem",
   },
+  headerRow: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: "0.75rem",
+    paddingBottom: "0.25rem",
+  },
+  headerCopy: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.25rem",
+    minWidth: 0,
+  },
   title: {
-    fontSize: "1.5rem",
-    fontWeight: 700,
-    letterSpacing: "-0.01em",
+    fontSize: "1.375rem",
+    fontWeight: 600,
+    letterSpacing: "-0.02em",
     lineHeight: 1.25,
     margin: 0,
     color: colors.foreground,
@@ -33,13 +50,16 @@ const styles = stylex.create({
   },
   mono: {
     backgroundColor: colors.muted,
-    borderRadius: "0.375rem",
-    fontFamily: "ui-monospace, monospace",
+    borderRadius: "0.5rem",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: colors.border,
+    fontFamily: "var(--font-mono)",
     fontSize: "0.8125rem",
-    lineHeight: 1.5,
+    lineHeight: 1.55,
     margin: 0,
     overflowX: "auto",
-    padding: "0.75rem",
+    padding: "0.75rem 0.875rem",
     whiteSpace: "pre-wrap",
     overflowWrap: "anywhere",
     color: colors.foreground,
@@ -50,15 +70,66 @@ const styles = stylex.create({
     alignItems: "center",
     gap: "0.5rem",
   },
+  dot: {
+    display: "inline-block",
+    width: "0.5rem",
+    height: "0.5rem",
+    borderRadius: "9999px",
+    flexShrink: 0,
+  },
+  dotSuccess: {
+    backgroundColor: colors.success,
+  },
+  dotWarning: {
+    backgroundColor: colors.warning,
+  },
+  dotError: {
+    backgroundColor: colors.destructive,
+  },
+  dotNeutral: {
+    backgroundColor: colors.mutedForeground,
+  },
+  copyChip: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.35rem",
+    fontFamily: "var(--font-mono)",
+    fontSize: "0.75rem",
+    lineHeight: 1,
+    paddingBlock: "0.25rem",
+    paddingInline: "0.5rem",
+    borderRadius: "0.375rem",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: colors.border,
+    backgroundColor: colors.muted,
+    color: colors.foreground,
+    cursor: "pointer",
+  },
+  skeletonRow: {
+    height: "2.5rem",
+    width: "100%",
+  },
 });
 
-export function PageHeader({ title, description }: { title: string; description?: string }) {
+export function PageHeader({
+  title,
+  description,
+  actions,
+}: {
+  title: string;
+  description?: string;
+  actions?: View;
+}) {
   return (
-    <div class={stylex.attrs(styles.stack).class}>
-      <h1 class={stylex.attrs(styles.title).class}>{title}</h1>
-      {description === undefined ? null : (
-        <p class={stylex.attrs(styles.subtle).class}>{description}</p>
-      )}
+    <div class={stylex.attrs(styles.headerRow).class}>
+      <div class={stylex.attrs(styles.headerCopy).class}>
+        <h1 class={stylex.attrs(styles.title).class}>{title}</h1>
+        {description === undefined ? null : (
+          <p class={stylex.attrs(styles.subtle).class}>{description}</p>
+        )}
+      </div>
+      {actions === undefined ? null : <div class={stylex.attrs(styles.row).class}>{actions}</div>}
     </div>
   );
 }
@@ -72,13 +143,13 @@ export function Note({
   title,
   children,
 }: {
-  tone?: "default" | "destructive";
+  tone?: "default" | "destructive" | "success" | "warning" | "info";
   title: string;
   children?: View;
 }) {
   return (
     <div
-      class={alert({ variant: tone === "destructive" ? "destructive" : "default" })}
+      class={alert({ variant: tone ?? "default" })}
       role={tone === "destructive" ? "alert" : "status"}
     >
       <div>
@@ -93,34 +164,149 @@ export function Unpaired({ what }: { what: string }) {
   return (
     <section aria-label="Not signed in" class={card()}>
       <div class={cardHeader()}>
-        <h2 class={cardTitle()}>Not signed in yet</h2>
+        <h2 class={cardTitle()}>Connect a runner</h2>
         <p class={cardDescription()}>
-          {what} needs a runner sign-in. It takes a minute; this browser remembers the runner URL
-          and project, never the token.
+          {what} requires an active runner session. Sign in with a passkey or paste a scoped
+          operator grant — credentials stay in memory only.
         </p>
       </div>
       <div class={cardContent()}>
         <Link href="/" class={button()}>
-          Sign in with a runner
+          Connect runner
         </Link>
       </div>
     </section>
   );
 }
 
-const TERMINAL_BAD: Record<string, true> = { error: true, failed: true };
-const TERMINAL_OK: Record<string, true> = { serving: true, running: true, matched: true };
+const TERMINAL_BAD: Record<string, true> = {
+  error: true,
+  failed: true,
+  crashed: true,
+  cancelled: true,
+};
+const TERMINAL_OK: Record<string, true> = {
+  serving: true,
+  running: true,
+  matched: true,
+  ready: true,
+  "signed in": true,
+  succeeded: true,
+  passed: true,
+};
+const IN_FLIGHT: Record<string, true> = {
+  building: true,
+  deploying: true,
+  pending: true,
+  queued: true,
+  importing: true,
+  provisioned: true,
+  sleeping: true,
+  stopped: true,
+};
 
-/** One closed badge for a lifecycle word: terminal-good is default fill, terminal-bad is destructive, the rest are outline. */
-export function StatusBadge({ status }: { status: string }) {
+export function statusTone(status: string): "success" | "warning" | "destructive" | "neutral" {
   const word = status.toLowerCase();
-  let variant: BadgeVariant = "outline";
   if (TERMINAL_BAD[word] === true) {
-    variant = "destructive";
-  } else if (TERMINAL_OK[word] === true) {
-    variant = "default";
+    return "destructive";
   }
-  return <span class={badge({ variant })}>{status}</span>;
+  if (TERMINAL_OK[word] === true) {
+    return "success";
+  }
+  if (IN_FLIGHT[word] === true) {
+    return "warning";
+  }
+  return "neutral";
+}
+
+export function StatusDot({ status }: { status: string }) {
+  const tone = statusTone(status);
+  const toneStyle =
+    tone === "success"
+      ? styles.dotSuccess
+      : tone === "warning"
+        ? styles.dotWarning
+        : tone === "destructive"
+          ? styles.dotError
+          : styles.dotNeutral;
+  return <span aria-hidden="true" class={stylex.attrs(styles.dot, toneStyle).class} />;
+}
+
+/** Semantic lifecycle badge using coatx@0.1.0-beta.3 success/warning/destructive variants. */
+export function StatusBadge({ status }: { status: string }) {
+  const tone = statusTone(status);
+  const variant: BadgeVariant = tone === "neutral" ? "outline" : tone;
+  return (
+    <span class={badge({ variant })}>
+      <StatusDot status={status} />
+      {status}
+    </span>
+  );
+}
+
+/** Short monospace value (such as a 7-char commit SHA) with click-to-copy. */
+export function CopyChip({
+  value,
+  display,
+  title,
+}: {
+  value: string;
+  display?: string;
+  title?: string;
+}) {
+  const copied = atom(false);
+  function copy(): void {
+    if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
+      void navigator.clipboard.writeText(value).then(() => {
+        copied.set(true);
+        setTimeout(() => copied.set(false), 1500);
+      });
+    }
+  }
+  return (
+    <button
+      type="button"
+      class={stylex.attrs(styles.copyChip).class}
+      title={title ?? value}
+      onclick={() => copy()}
+    >
+      <span>{copied() ? "Copied" : (display ?? value)}</span>
+    </button>
+  );
+}
+
+export function EmptyState({
+  title,
+  description,
+  action,
+}: {
+  title: string;
+  description: string;
+  action?: View;
+}) {
+  return (
+    <div class={empty()}>
+      <div class={emptyHeader()}>
+        <h3 class={emptyTitle()}>{title}</h3>
+        <p class={emptyDescription()}>{description}</p>
+      </div>
+      {action === undefined ? null : <div class={emptyContent()}>{action}</div>}
+    </div>
+  );
+}
+
+export function LoadingRows({ count = 3 }: { count?: number }) {
+  const rows = Array.from({ length: count }, (_, idx) => idx);
+  return (
+    <div aria-busy="true" class={stylex.attrs(styles.stack).class}>
+      {rows.map((idx) => (
+        <div
+          key={`skel:${idx}`}
+          class={skeleton({ class: stylex.attrs(styles.skeletonRow).class })}
+        />
+      ))}
+    </div>
+  );
 }
 
 export function Mono({ text, label }: { text: string; label?: string }) {
@@ -151,8 +337,8 @@ export function NeedsScope({
 }) {
   if (status === 403) {
     return (
-      <Note title="Needs scope">
-        This grant cannot do that — pair again with the `{scope}` scope and retry.
+      <Note tone="warning" title="Needs scope">
+        This grant cannot do that — sign in again with the `{scope}` scope and retry.
       </Note>
     );
   }
@@ -166,8 +352,7 @@ export function NeedsScope({
 /** A data-route failure rendered with its scope: 503 `transfer_busy` /
  * `mutation_busy` is a shed-load retryable (the runner sends `Retry-After`),
  * every other 403 names the data scope to pair with, and anything else
- * keeps its code. Each target serves its own isolated storage, so denials
- * name the scope, never another target's bytes. */
+ * keeps its code. */
 export function DataDenied({
   status,
   code,
@@ -185,7 +370,7 @@ export function DataDenied({
     const seconds =
       retryAfterMs === null || retryAfterMs === undefined ? null : Math.ceil(retryAfterMs / 1000);
     return (
-      <Note title="Runner busy — retryable">
+      <Note tone="warning" title="Runner busy — retryable">
         {message}{" "}
         {seconds === null
           ? "The runner is shedding load; wait a moment and retry."
