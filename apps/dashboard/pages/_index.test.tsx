@@ -76,7 +76,7 @@ test("disconnecting an operator bearer session clears RAM without calling /v2/pa
       kind: "operator-bearer",
       principalId: "",
       resource: null,
-      runnerUrl: "https://noite-admin.outer.now",
+      runnerUrl: "https://runner.example.com",
       scope: "runner-enforced scopes",
       scopes: ["project:read", "instance:admin"],
     },
@@ -85,7 +85,7 @@ test("disconnecting an operator bearer session clears RAM without calling /v2/pa
   try {
     const ui = render(Home);
     await ui.settled();
-    expect(ui.text()).toContain("Connected to https://noite-admin.outer.now");
+    expect(ui.text()).toContain("Connected to https://runner.example.com");
     expect(ui.text()).toContain("Disconnect (clear token)");
     expect(ui.text()).not.toContain("Manage passkeys");
     await ui.click("section[aria-label='Signed in'] button");

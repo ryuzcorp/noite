@@ -156,10 +156,10 @@ describe("connectOperatorGrant", () => {
     }) as unknown as typeof fetch;
     try {
       for (const badUrl of [
-        "http://noite-admin.outer.now",
+        "http://runner.example.com",
         "http://10.0.0.1:8080",
-        "https://noite-admin.outer.now/api",
-        "https://user@noite-admin.outer.now",
+        "https://runner.example.com/api",
+        "https://user@runner.example.com",
       ]) {
         const error = await connectOperatorGrant({
           grant: "nt_secret_operator",
@@ -190,7 +190,7 @@ describe("connectOperatorGrant", () => {
       for (const bad of ["", "   ", "nt_bad token", "nt_bad\r\nX-Inject: 1"]) {
         const error = await connectOperatorGrant({
           grant: bad,
-          runnerUrl: "https://noite-admin.outer.now",
+          runnerUrl: "https://runner.example.com",
         }).catch((e: unknown) => e);
         expect(called).toBe(false);
         expect(error).toBeInstanceOf(RunnerError);
@@ -214,7 +214,7 @@ describe("connectOperatorGrant", () => {
         })) as unknown as typeof fetch;
       const unauth = await connectOperatorGrant({
         grant: "nt_wrong",
-        runnerUrl: "https://noite-admin.outer.now",
+        runnerUrl: "https://runner.example.com",
       }).catch((e: unknown) => e);
       expect(unauth).toBeInstanceOf(RunnerError);
       if (unauth instanceof RunnerError) {
@@ -246,7 +246,7 @@ describe("connectOperatorGrant", () => {
   test("verifies HTTPS and loopback origins live against /v2/projects?limit=1 in memory only", async () => {
     const realFetch = globalThis.fetch;
     for (const [rawUrl, expectedOrigin] of [
-      ["https://noite-admin.outer.now/", "https://noite-admin.outer.now"],
+      ["https://runner.example.com/", "https://runner.example.com"],
       ["http://localhost:18080/", "http://localhost:18080"],
     ] as const) {
       let seenUrl = "";

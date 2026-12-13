@@ -593,7 +593,7 @@ function OperatorGrant() {
           id="operator-url"
           class={input()}
           type="text"
-          placeholder="https://noite-admin.outer.now"
+          placeholder="https://runner.example.com"
           autocomplete="off"
           spellcheck={false}
           value={urlInput()}
