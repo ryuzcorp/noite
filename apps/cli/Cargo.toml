@@ -1,0 +1,15 @@
+[package]
+name = "noite-cli"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Operational CLI for self-hosted Noite instances (start, update, status, doctor, backup, restore)"
+
+[[bin]]
+name = "noite"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
