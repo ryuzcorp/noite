@@ -33,11 +33,11 @@ import {
 } from "./farol-projects.js";
 import type { FetchFn, JsonBody, V2Connection } from "./farol-projects.js";
 
-/** `POST /v2/projects/{project_id}/ci/runs`. */
+/** `POST /v1/projects/{project_id}/ci/runs`. */
 export const ciRunsPath = (project: string): string =>
-  `/v2/projects/${encodeURIComponent(project)}/ci/runs`;
+  `/v1/projects/${encodeURIComponent(project)}/ci/runs`;
 
-/** `GET /v2/projects/{project_id}/ci/runs` with keyset pagination. */
+/** `GET /v1/projects/{project_id}/ci/runs` with keyset pagination. */
 export const ciRunsPagePath = (
   project: string,
   flags: { readonly cursor: string; readonly limit: string }
@@ -64,7 +64,7 @@ export const ciRunsPagePath = (
   return query === "" ? base : `${base}?${query}`;
 };
 
-/** `GET /v2/projects/{project_id}/ci/runs/{run_id}`. */
+/** `GET /v1/projects/{project_id}/ci/runs/{run_id}`. */
 export const ciRunPath = (project: string, run: string): string =>
   `${ciRunsPath(project)}/${encodeURIComponent(run)}`;
 
@@ -84,13 +84,13 @@ export const ciCancelPath = (project: string, run: string): string =>
 export const ciRunStatusesPath = (project: string, run: string): string =>
   `${ciRunPath(project, run)}/statuses`;
 
-/** `GET/POST /v2/projects/{project_id}/ci/required-checks`. */
+/** `GET/POST /v1/projects/{project_id}/ci/required-checks`. */
 export const ciChecksPath = (project: string): string =>
-  `/v2/projects/${encodeURIComponent(project)}/ci/required-checks`;
+  `/v1/projects/${encodeURIComponent(project)}/ci/required-checks`;
 
-/** `POST /v2/projects/{project_id}/ci/migrate`. */
+/** `POST /v1/projects/{project_id}/ci/migrate`. */
 export const ciMigratePath = (project: string): string =>
-  `/v2/projects/${encodeURIComponent(project)}/ci/migrate`;
+  `/v1/projects/${encodeURIComponent(project)}/ci/migrate`;
 
 /** Queue body: the SHA is pinned, the trigger names how it was observed. */
 export interface CiQueuePayload {

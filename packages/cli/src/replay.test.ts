@@ -71,18 +71,18 @@ const refused: FetchFn = () =>
 
 describe("replay paths", () => {
   test("run posts to the collection", () => {
-    expect(replayRunPath()).toBe("/v2/replays");
+    expect(replayRunPath()).toBe("/v1/replays");
   });
 
   test("status and diff escape the id", () => {
-    expect(replayPath("r/1")).toBe("/v2/replays/r%2F1");
-    expect(replayDiffPath("r/1")).toBe("/v2/replays/r%2F1/diff");
+    expect(replayPath("r/1")).toBe("/v1/replays/r%2F1");
+    expect(replayDiffPath("r/1")).toBe("/v1/replays/r%2F1/diff");
   });
 
   test("schema dump names the project and optional database", () => {
-    expect(schemaDumpPath("p1", "")).toBe("/v2/projects/p1/d1/schema");
+    expect(schemaDumpPath("p1", "")).toBe("/v1/projects/p1/d1/schema");
     expect(schemaDumpPath("p1", "DB")).toBe(
-      "/v2/projects/p1/d1/schema?database=DB"
+      "/v1/projects/p1/d1/schema?database=DB"
     );
   });
 });
@@ -133,14 +133,14 @@ describe("v2Post", () => {
     const data = await Effect.runPromise(
       v2Post<{ replayId: string }>(
         CONNECTION,
-        "/v2/replays",
+        "/v1/replays",
         { projectId: "p1" },
         recordingFetch
       )
     );
 
     expect(data).toEqual({ replayId: "r1" });
-    expect(sent.url).toBe("https://runner.example/v2/replays");
+    expect(sent.url).toBe("https://runner.example/v1/replays");
     expect(sent.method).toBe("POST");
     expect(sent.auth).toBe("Bearer grant-secret");
     expect(sent.contentType).toBe("application/json");
@@ -149,7 +149,7 @@ describe("v2Post", () => {
 
   test("a 401 names the grant refusal", async () => {
     const error = await Effect.runPromise(
-      Effect.flip(v2Post(CONNECTION, "/v2/replays", {}, refused))
+      Effect.flip(v2Post(CONNECTION, "/v1/replays", {}, refused))
     );
 
     expect(String(error)).toContain("grant refused by the runner (401)");
@@ -158,6 +158,6 @@ describe("v2Post", () => {
 
 describe("replay display path", () => {
   test("display hangs off the run", () => {
-    expect(replayDisplayPath("r/1")).toBe("/v2/replays/r%2F1/display");
+    expect(replayDisplayPath("r/1")).toBe("/v1/replays/r%2F1/display");
   });
 });

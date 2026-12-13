@@ -60,30 +60,30 @@ const forbiddenFetch: FetchFn = () =>
 
 describe("sandbox paths", () => {
   test("open posts to the project collection", () => {
-    expect(sandboxOpenPath("p1")).toBe("/v2/projects/p1/sandboxes");
+    expect(sandboxOpenPath("p1")).toBe("/v1/projects/p1/sandboxes");
   });
 
   test("ids are escaped in every segment", () => {
     expect(sandboxPath("p/1", "s/2")).toBe(
-      "/v2/projects/p%2F1/sandboxes/s%2F2"
+      "/v1/projects/p%2F1/sandboxes/s%2F2"
     );
     expect(sandboxClosePath("p/1", "s/2")).toBe(
-      "/v2/projects/p%2F1/sandboxes/s%2F2/close"
+      "/v1/projects/p%2F1/sandboxes/s%2F2/close"
     );
     expect(sandboxExecPath("p/1", "s/2")).toBe(
-      "/v2/projects/p%2F1/sandboxes/s%2F2/exec"
+      "/v1/projects/p%2F1/sandboxes/s%2F2/exec"
     );
   });
 
   test("exec poll and ports name the nested ids", () => {
     expect(sandboxExecPollPath("p1", "s1", "e/1")).toBe(
-      "/v2/projects/p1/sandboxes/s1/execs/e%2F1"
+      "/v1/projects/p1/sandboxes/s1/execs/e%2F1"
     );
     expect(sandboxPortsPath("p1", "s1")).toBe(
-      "/v2/projects/p1/sandboxes/s1/ports"
+      "/v1/projects/p1/sandboxes/s1/ports"
     );
     expect(sandboxPortPath("p1", "s1", "3000")).toBe(
-      "/v2/projects/p1/sandboxes/s1/ports/3000"
+      "/v1/projects/p1/sandboxes/s1/ports/3000"
     );
   });
 });
@@ -95,14 +95,14 @@ describe("v2Delete", () => {
     const data = await Effect.runPromise(
       v2Delete<{ ok: boolean }>(
         CONNECTION,
-        "/v2/projects/p1/sandboxes/s1/ports/3000",
+        "/v1/projects/p1/sandboxes/s1/ports/3000",
         recordingFetch
       )
     );
 
     expect(data).toEqual({ ok: true });
     expect(sent.url).toBe(
-      "https://runner.example/v2/projects/p1/sandboxes/s1/ports/3000"
+      "https://runner.example/v1/projects/p1/sandboxes/s1/ports/3000"
     );
     expect(sent.auth).toBe("Bearer grant-secret");
     expect(sent.method).toBe("DELETE");
@@ -111,7 +111,7 @@ describe("v2Delete", () => {
   test("a redirect never carries the bearer onward", async () => {
     const error = await Effect.runPromise(
       Effect.flip(
-        v2Delete(CONNECTION, "/v2/projects/p/sandboxes", redirectingFetch)
+        v2Delete(CONNECTION, "/v1/projects/p/sandboxes", redirectingFetch)
       )
     );
 
@@ -121,7 +121,7 @@ describe("v2Delete", () => {
   test("a refused grant surfaces the status", async () => {
     const error = await Effect.runPromise(
       Effect.flip(
-        v2Delete(CONNECTION, "/v2/projects/p/sandboxes", forbiddenFetch)
+        v2Delete(CONNECTION, "/v1/projects/p/sandboxes", forbiddenFetch)
       )
     );
 
