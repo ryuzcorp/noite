@@ -15,6 +15,7 @@
 //   answer with standardized OAuth errors instead.
 // - OAuth sessions re-auth silently on expiry/401 (`auth-flow.ts`); the
 //   pre-expiry skew below starts the redirect just before the bearer dies.
+import { SCOPES } from "./scopes.ts";
 import { clearSession, getGrant, getSession, setSession } from "./session.ts";
 import { bumpSession } from "./store.ts";
 import { browserEnv, handleUnauthorized } from "./auth-flow.ts";
@@ -125,6 +126,21 @@ export function runnerUrlError(raw: string): string | null {
     return null;
   }
   return "Runner URL must be https (plain http is loopback-only).";
+}
+
+/** Why a runner URL cannot be used for direct operator bearer sign-in, or
+ * `null` when it is a loopback-only origin. Remote origins are refused so a
+ * pasted operator grant can never be sent off-host. */
+export function loopbackRunnerUrlError(raw: string): string | null {
+  const problem = runnerUrlError(raw);
+  if (problem !== null) {
+    return problem;
+  }
+  const url = new URL(raw.trim());
+  if (!isLoopbackHost(url.hostname)) {
+    return "Operator bearer sign-in is loopback-only (localhost, *.localhost, 127.0.0.1, ::1).";
+  }
+  return null;
 }
 
 /** Validated by `runnerUrlError` first; strips the trailing slash. */
@@ -366,6 +382,104 @@ export async function exchangeCode(input: ExchangeInput): Promise<void> {
   // The grant stays in memory only — but its origin (never the bearer) is
   // remembered on this device, so a reload re-pairs in one click.
   rememberPairing(input.runnerUrl, scopes);
+  notePaired();
+}
+
+/** Visible ASCII only: prevents whitespace or header-control injection. */
+const BEARER_TOKEN_RE = /^[\x21-\x7E]+$/u;
+
+export interface LoopbackGrantInput {
+  runnerUrl: string;
+  grant: string;
+  /** Optional UI scope hints; the runner still enforces the minted grant's
+   * real scopes on every request. */
+  scopes?: readonly string[];
+}
+
+/**
+ * Connect directly to a loopback-only runner (e.g. an SSH tunnel to a hosted
+ * `NOITE_TENANCY=hosted` instance where pairing is disabled and WebAuthn
+ * origins are pinned to the public domain) using a short-lived bearer minted
+ * via `noite-runner admin grant create`.
+ *
+ * Security invariants:
+ * - Refuses any non-loopback origin before issuing a request.
+ * - Verifies the bearer live against `GET /v2/projects?limit=1` with
+ *   `redirect: "error"`, `credentials: "omit"`, `cache: "no-store"`.
+ * - Keeps the bearer strictly in memory (`setSession`) and never writes
+ *   anything (not even the loopback URL) to browser storage.
+ */
+export async function connectLoopbackGrant(input: LoopbackGrantInput): Promise<void> {
+  const urlProblem = loopbackRunnerUrlError(input.runnerUrl);
+  if (urlProblem !== null) {
+    throw new RunnerError(400, "loopback_only", urlProblem);
+  }
+  const token = input.grant.trim();
+  if (token === "") {
+    throw new RunnerError(400, "invalid_grant", "Paste an operator bearer token.");
+  }
+  if (!BEARER_TOKEN_RE.test(token)) {
+    throw new RunnerError(
+      400,
+      "invalid_grant",
+      "Operator bearer token must not contain spaces or control characters.",
+    );
+  }
+  const runnerUrl = new URL(input.runnerUrl.trim()).origin;
+  let res: Response;
+  try {
+    res = await fetch(`${runnerUrl}/v2/projects?limit=1`, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(V2_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new RunnerError(
+      0,
+      "network_error",
+      error instanceof Error
+        ? `Cannot reach the loopback runner: ${error.message}. Is the SSH tunnel running?`
+        : "Cannot reach the loopback runner.",
+    );
+  }
+  if (!res.ok) {
+    throw await readError(res);
+  }
+  let body: Partial<ProjectPage> | null = null;
+  try {
+    body = (await res.json()) as Partial<ProjectPage>;
+  } catch {
+    body = null;
+  }
+  if (body === null || typeof body !== "object" || !Array.isArray(body.projects)) {
+    throw new RunnerError(
+      502,
+      "unexpected_response",
+      "The loopback endpoint did not answer like a Noite runner (/v2/projects).",
+    );
+  }
+  const uiScopes =
+    input.scopes !== undefined && input.scopes.length > 0
+      ? [...input.scopes]
+      : SCOPES.map((option) => option.scope);
+  setSession(
+    {
+      kind: "operator-loopback",
+      expiresAt: null,
+      grantId: "",
+      principalId: "",
+      runnerUrl,
+      scope: "runner-enforced scopes",
+      scopes: uiScopes,
+      resource: null,
+    },
+    token,
+  );
   notePaired();
 }
 

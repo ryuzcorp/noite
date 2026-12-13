@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 
 import { render, renderHtml } from "ilha/test";
 
+import { clearSession, getSession, setSession } from "./_lib/session.ts";
 import Home from "./index.tsx";
 
 test("the sign-in page explains the trust model", async () => {
@@ -12,11 +13,13 @@ test("the sign-in page explains the trust model", async () => {
   // The token lives in memory only: no persistence copy anywhere in markup.
   expect(html).not.toContain("localStorage");
   expect(html).not.toContain("sessionStorage");
-  // The headless path stays discoverable behind the collapsed section.
+  // The headless and hosted loopback paths stay discoverable behind collapsed sections.
   expect(html).toContain("headless break-glass pairing");
+  expect(html).toContain("operator loopback grant");
 });
 
 afterEach(() => {
+  clearSession();
   globalThis.localStorage.clear();
 });
 
@@ -56,4 +59,40 @@ test("an instance resource leaves the Project field empty", async () => {
   await ui.settled();
   expect(ui.query<HTMLInputElement>("#signin-project")?.value).toBe("");
   ui.unmount();
+});
+
+test("disconnecting an operator loopback session clears RAM without calling /v2/pairing/revoke", async () => {
+  const realFetch = globalThis.fetch;
+  let called = false;
+  globalThis.fetch = (async () => {
+    called = true;
+    return new Response("{}", { status: 404 });
+  }) as unknown as typeof fetch;
+  setSession(
+    {
+      expiresAt: null,
+      grantId: "",
+      kind: "operator-loopback",
+      principalId: "",
+      resource: null,
+      runnerUrl: "http://localhost:8080",
+      scope: "runner-enforced scopes",
+      scopes: ["project:read", "instance:admin"],
+    },
+    "nt_loopback_secret",
+  );
+  try {
+    const ui = render(Home);
+    await ui.settled();
+    expect(ui.text()).toContain("Connected to http://localhost:8080");
+    expect(ui.text()).toContain("Disconnect (clear token)");
+    expect(ui.text()).not.toContain("Manage passkeys");
+    await ui.click("section[aria-label='Signed in'] button");
+    expect(called).toBe(false);
+    expect(getSession()).toBeNull();
+    ui.unmount();
+  } finally {
+    globalThis.fetch = realFetch;
+    clearSession();
+  }
 });
