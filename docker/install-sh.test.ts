@@ -453,3 +453,23 @@ describe("install.sh engine selection", () => {
     expect(log).not.toContain("get.docker.com");
   });
 });
+
+test("every script referenced by apps/website/public/run.sh exists under docker/", () => {
+  const runSh = readFileSync(
+    path.join(REPO, "apps/website/public/run.sh"),
+    "utf-8"
+  );
+
+  const match = /case "\$name" in\s+(?<arms>[^)]+)\)/u.exec(runSh);
+
+  const names = (match?.groups?.arms ?? "")
+    .split("|")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== "*");
+
+  expect(names.length).toBeGreaterThan(0);
+
+  for (const name of names) {
+    expect(existsSync(path.join(REPO, "docker", `${name}.sh`))).toBe(true);
+  }
+});
