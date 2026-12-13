@@ -47,12 +47,8 @@ export function readSession(): Session | null {
 }
 
 /** Wake every mounted `readSession` reader. Call after sign-in/exchange/sign-out. */
-let lastSessionRunnerUrl: string | null = null;
-
 export function bumpSession(): void {
-  const currentUrl = getSession()?.runnerUrl ?? null;
-  if (currentUrl === null || currentUrl !== lastSessionRunnerUrl) {
-    lastSessionRunnerUrl = currentUrl;
+  if (getSession() === null) {
     activeProject = null;
     sidebarProjects = [];
     sidebarLoadedFor = null;
