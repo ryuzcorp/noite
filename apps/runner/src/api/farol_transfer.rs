@@ -38,23 +38,24 @@ use crate::AppState;
 
 /// v2 route table for this module (merged by the parent `/v2` router).
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/transfer/export",
+        .farol_route(
+            "/projects/{project_id}/transfer/export",
             post(export_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/transfer/import",
+        .farol_route(
+            "/projects/{project_id}/transfer/import",
             post(import_handler).layer(DefaultBodyLimit::max(
                 transfer_import::MAX_IMPORT_BODY_BYTES,
             )),
         )
-        .route(
-            "/v2/projects/{project_id}/transfer/import/abandon",
+        .farol_route(
+            "/projects/{project_id}/transfer/import/abandon",
             post(abandon_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/transfer/verification",
+        .farol_route(
+            "/projects/{project_id}/transfer/verification",
             get(verification_handler),
         )
 }

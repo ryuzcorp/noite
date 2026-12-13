@@ -80,9 +80,23 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
+pub(crate) trait FarolRouteExt {
+    /// Mount a Farol route at canonical `/v1{path}` AND temporary `/v2{path}`
+    /// compatibility alias during the v2 → v1 cutover.
+    fn farol_route(self, path: &str, method_router: axum::routing::MethodRouter<AppState>) -> Self;
+}
+
+impl FarolRouteExt for Router<AppState> {
+    fn farol_route(self, path: &str, method_router: axum::routing::MethodRouter<AppState>) -> Self {
+        debug_assert!(path.starts_with('/'));
+        self.route(&format!("/v1{path}"), method_router.clone())
+            .route(&format!("/v2{path}"), method_router)
+    }
+}
+
 pub(crate) async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     // MCP clients learn the authorization server from the challenge.
-    let mcp = req.uri().path() == "/v2/mcp";
+    let mcp = matches!(req.uri().path(), "/v1/mcp" | "/v2/mcp");
     let Some(token) = bearer(req.headers()) else {
         return if mcp {
             mcp_unauthorized(&state)
@@ -235,6 +249,28 @@ static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::ne
     bytes::Bytes::from(serde_json::to_vec(&build_openapi()).expect("openapi serializes"))
 });
 
+static OPENAPI_V1_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::new(|| {
+    bytes::Bytes::from(serde_json::to_vec(&build_openapi_v1()).expect("openapi v1 serializes"))
+});
+
+fn build_openapi_v1() -> utoipa::openapi::OpenApi {
+    let mut api = build_openapi();
+    api.info.version = "1".to_string();
+    api.paths.paths = api
+        .paths
+        .paths
+        .into_iter()
+        .map(|(path, item)| {
+            let rewritten = path
+                .strip_prefix("/v2/")
+                .map(|rest| format!("/v1/{rest}"))
+                .unwrap_or(path);
+            (rewritten, item)
+        })
+        .collect();
+    api
+}
+
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
     api.merge(farol_projects::ProjectApi::openapi());
@@ -263,6 +299,14 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
             SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
         );
     api
+}
+
+async fn openapi_v1() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from(OPENAPI_V1_JSON.clone()),
+    )
+        .into_response()
 }
 
 async fn openapi() -> Response {
@@ -333,7 +377,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         .merge(super::farol_oauth::authenticated_router().route_layer(refuse()))
         .merge(
             Router::new()
-                .route("/v2/mcp", post(farol_mcp::handle))
+                .farol_route("/mcp", post(farol_mcp::handle))
                 .route_layer(refuse()),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), grant))
@@ -342,6 +386,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         // The OpenAPI document is static — the same bytes as the committed
         // snapshot — so third-party clients fetch it before pairing. Still
         // behind the origin allowlist and CORS below, just not the grant.
+        .route("/v1/openapi.json", get(openapi_v1))
         .route("/v2/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(response_policy))
@@ -709,5 +754,144 @@ mod tests {
                 "the file read must not advertise tree-only `{tree_only}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn canonical_v1_mirrors_farol_routes_auth_and_openapi() {
+        let h = Harness::new().await;
+        let allowed = h.seed_app("v1-allowed").await;
+        let unrelated = h.seed_app("v1-other").await;
+        let token = project_reader(&h, &allowed.id).await;
+
+        // OpenAPI v1 serves version "1" with /v1/ paths only; v2 remains live during transition.
+        let (st, doc) = request(
+            &h,
+            Request::get("/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(doc["info"]["version"], "1");
+        let paths = doc["paths"].as_object().expect("paths object");
+        assert!(paths.contains_key("/v1/projects/{project_id}/data/d1"));
+        assert!(!paths.keys().any(|k| k.starts_with("/v2/")));
+
+        // /v1/mcp advertises RFC 9728 resource_metadata; /v1/projects keeps plain realm.
+        let res = h
+            .router
+            .clone()
+            .oneshot(Request::post("/v1/mcp").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains("/.well-known/oauth-protected-resource"));
+
+        let res = h
+            .router
+            .clone()
+            .oneshot(Request::get("/v1/projects").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers()[header::WWW_AUTHENTICATE],
+            "Bearer realm=\"noite\""
+        );
+
+        // Scoped grant authorization and cross-project isolation apply identically on /v1/*.
+        let (st, body) = request(
+            &h,
+            Request::get(format!("/v1/projects/{}", allowed.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["id"], allowed.id);
+
+        let (st, _) = request(
+            &h,
+            Request::get(format!("/v1/projects/{}", unrelated.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // /v1/projects/{id}/commits sits on commit_router (grant-protected, large-body budget).
+        let (st, _) = request(
+            &h,
+            Request::post(format!("/v1/projects/{}/commits", allowed.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Legacy /v1/apps and internal /v1/edge/* still coexist without route or auth conflict.
+        let (st, _) = request(
+            &h,
+            Request::get("/v1/apps")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", h.state.config.runner_token),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let res = h
+            .router
+            .clone()
+            .oneshot(
+                Request::get("/v1/edge/fallback")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_refusals_apply_identically_on_v1_routes() {
+        let h = Harness::with_config(|config| {
+            config.tenancy = crate::config::Tenancy::Hosted;
+        })
+        .await;
+        let app = h.seed_app("v1-hosted").await;
+        let token = project_reader(&h, &app.id).await;
+        for (method, path) in [
+            ("POST", "/v1/mcp"),
+            ("GET", "/v1/replays"),
+            ("POST", "/v1/pairing/token"),
+            ("POST", "/v1/pairing/revoke"),
+            ("GET", "/v1/oidc-trust"),
+        ] {
+            let res = h
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        h.finish().await;
     }
 }

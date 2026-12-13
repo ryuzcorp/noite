@@ -230,17 +230,18 @@ pub struct SnapshotListQuery {
 /// `/v2` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/snapshots",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/snapshots",
             get(list_handler).post(create_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}",
             get(download_handler).delete(delete_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}/restore",
+        .farol_route(
+            "/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}/restore",
             axum::routing::post(restore_handler),
         )
 }

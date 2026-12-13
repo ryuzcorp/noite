@@ -39,9 +39,10 @@ pub struct ResumeBody {
 
 /// v2 route table for this module (merged by the parent `/v2` router).
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/projects/{project_id}/quiesce", post(quiesce_handler))
-        .route("/v2/projects/{project_id}/resume", post(resume_handler))
+        .farol_route("/projects/{project_id}/quiesce", post(quiesce_handler))
+        .farol_route("/projects/{project_id}/resume", post(resume_handler))
 }
 
 /// OpenAPI surface of this module.

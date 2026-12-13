@@ -117,9 +117,10 @@ pub(crate) fn session_router(state: &AppState, limits: AuthLimits) -> Router<App
 /// Bearer-authorized invite management (`instance:admin`). Parent mounts this
 /// inside the scoped-grant middleware, where `Extension<Access>` is present.
 pub(crate) fn authenticated_router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/invites", post(create_invite).get(list_invites))
-        .route("/v2/invites/{id}", delete(revoke_invite))
+        .farol_route("/invites", post(create_invite).get(list_invites))
+        .farol_route("/invites/{id}", delete(revoke_invite))
 }
 
 /// OpenAPI surface of this module (bearer routes carry the shared `grant`

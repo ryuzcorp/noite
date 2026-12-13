@@ -100,7 +100,8 @@ pub struct AuditQuery {
 /// `/v2` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v2/audit", get(audit_handler))
+    use super::farol::FarolRouteExt;
+    Router::new().farol_route("/audit", get(audit_handler))
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.

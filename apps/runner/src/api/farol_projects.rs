@@ -316,37 +316,38 @@ impl PageRequest {
 /// `/v2` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects",
+        .farol_route(
+            "/projects",
             get(list_projects_handler).post(create_project_handler),
         )
-        .route(
-            "/v2/projects/{project_id}",
+        .farol_route(
+            "/projects/{project_id}",
             get(get_project_handler).delete(delete_project_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/labels",
+        .farol_route(
+            "/projects/{project_id}/labels",
             patch(patch_project_labels_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/deployments/{deployment_id}",
+        .farol_route(
+            "/projects/{project_id}/deployments/{deployment_id}",
             get(deployment_status_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/deployments/{deployment_id}/log",
+        .farol_route(
+            "/projects/{project_id}/deployments/{deployment_id}/log",
             get(deployment_log_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/deployments",
+        .farol_route(
+            "/projects/{project_id}/deployments",
             post(trigger_deployment_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/rollback",
+        .farol_route(
+            "/projects/{project_id}/rollback",
             post(rollback_target_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/sync-status",
+        .farol_route(
+            "/projects/{project_id}/sync-status",
             get(project_sync_status_handler),
         )
 }

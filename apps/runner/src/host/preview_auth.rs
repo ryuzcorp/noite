@@ -953,6 +953,7 @@ pub async fn preview_host_shadowed(
 pub fn router(state: &AppState) -> axum::Router<AppState> {
     let limits = farol_auth::limits_for(state);
     axum::Router::new()
+        .route("/v1/preview-auth", axum::routing::get(preview_auth))
         .route(PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
         .route(PREVIEW_EXCHANGE_PATH, axum::routing::get(preview_exchange))
         .route_layer(middleware::from_fn_with_state(limits, backstop))

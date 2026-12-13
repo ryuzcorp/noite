@@ -372,75 +372,73 @@ pub struct ErrorListQuery {
 /// `/v2` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/deployments",
+        .farol_route(
+            "/projects/{project_id}/deployments",
             get(list_deployments_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/targets",
-            get(list_targets_handler),
-        )
-        .route("/v2/projects/{project_id}/metrics", get(metrics_handler))
-        .route(
-            "/v2/projects/{project_id}/metrics/breakdown",
+        .farol_route("/projects/{project_id}/targets", get(list_targets_handler))
+        .farol_route("/projects/{project_id}/metrics", get(metrics_handler))
+        .farol_route(
+            "/projects/{project_id}/metrics/breakdown",
             get(breakdown_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/metrics/summary",
+        .farol_route(
+            "/projects/{project_id}/metrics/summary",
             get(metrics_summary_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/metrics/version",
+        .farol_route(
+            "/projects/{project_id}/metrics/version",
             get(metrics_version_handler),
         )
-        .route("/v2/projects/{project_id}/logs", get(log_history_handler))
-        .route(
-            "/v2/projects/{project_id}/logs/entries",
+        .farol_route("/projects/{project_id}/logs", get(log_history_handler))
+        .farol_route(
+            "/projects/{project_id}/logs/entries",
             get(log_entries_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/errors",
+        .farol_route(
+            "/projects/{project_id}/errors",
             get(error_list_handler).patch(triage_selection_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/errors/{fingerprint}",
+        .farol_route(
+            "/projects/{project_id}/errors/{fingerprint}",
             get(error_detail_handler).patch(triage_error_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/env",
+        .farol_route(
+            "/projects/{project_id}/env",
             get(list_env_handler).post(set_env_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/env/{name}",
+        .farol_route(
+            "/projects/{project_id}/env/{name}",
             delete(delete_env_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/settings",
+        .farol_route(
+            "/projects/{project_id}/settings",
             get(get_settings_handler).patch(patch_settings_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/domains",
+        .farol_route(
+            "/projects/{project_id}/domains",
             get(list_domains_handler).post(add_domain_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/domains/verify",
+        .farol_route(
+            "/projects/{project_id}/domains/verify",
             post(verify_domain_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/domains/{hostname}",
+        .farol_route(
+            "/projects/{project_id}/domains/{hostname}",
             delete(remove_domain_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/limits",
+        .farol_route(
+            "/projects/{project_id}/limits",
             get(get_limits_handler).put(put_limits_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/state",
+        .farol_route(
+            "/projects/{project_id}/state",
             get(get_state_handler).put(put_state_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/look-tokens",
+        .farol_route(
+            "/projects/{project_id}/look-tokens",
             post(mint_look_token_handler),
         )
 }

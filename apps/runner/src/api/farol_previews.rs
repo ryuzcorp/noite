@@ -632,13 +632,14 @@ pub async fn delete_preview(
 
 /// v2 route table for this module.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route(
-            "/v2/projects/{project_id}/previews",
+        .farol_route(
+            "/projects/{project_id}/previews",
             post(create_preview_handler),
         )
-        .route(
-            "/v2/projects/{project_id}/previews/{target_id}",
+        .farol_route(
+            "/projects/{project_id}/previews/{target_id}",
             get(get_preview_handler).delete(delete_preview_handler),
         )
 }

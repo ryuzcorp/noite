@@ -207,7 +207,8 @@ pub struct UsageQuery {
 /// `/v2` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v2/usage", get(usage_handler))
+    use super::farol::FarolRouteExt;
+    Router::new().farol_route("/usage", get(usage_handler))
 }
 
 /// OpenAPI surface of this module: the REST path plus the schemas it serves.

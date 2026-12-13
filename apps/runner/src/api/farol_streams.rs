@@ -36,12 +36,13 @@ use crate::AppState;
 /// Mount contract for the parent's combined v2 router: three GET stream
 /// routes, no middleware of their own.
 pub fn router() -> Router<AppState> {
+    use super::farol::FarolRouteExt;
     Router::new()
-        .route("/v2/events/stream", get(events_stream))
-        .route("/v2/projects/{project_id}/events", get(events_handler))
-        .route("/v2/projects/{project_id}/logs/stream", get(logs_stream))
-        .route(
-            "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
+        .farol_route("/events/stream", get(events_stream))
+        .farol_route("/projects/{project_id}/events", get(events_handler))
+        .farol_route("/projects/{project_id}/logs/stream", get(logs_stream))
+        .farol_route(
+            "/projects/{project_id}/deployments/{deployment_id}/stream",
             get(deployment_stream),
         )
 }

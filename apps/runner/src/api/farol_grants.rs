@@ -84,7 +84,8 @@ pub struct MintedGrant {
 /// `/v2` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v2/grants", post(mint_grant_handler))
+    use super::farol::FarolRouteExt;
+    Router::new().farol_route("/grants", post(mint_grant_handler))
 }
 
 /// OpenAPI surface of this module: REST paths plus the schemas they serve.
