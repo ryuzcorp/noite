@@ -1,5 +1,5 @@
 //! Native-git preview lifecycle (SPEC-V2 §10): `POST
-//! /v2/projects/{project_id}/previews` creates (idempotently) the unified
+//! /api/v1/projects/{project_id}/previews` creates (idempotently) the unified
 //! preview target for one `(project_id, source_ref)` and queues a deploy of
 //! the ref's current tip; `DELETE .../previews/{target_id}` tears the target
 //! down; reads ride the existing targets route plus one detail read carrying
@@ -661,7 +661,7 @@ pub struct PreviewApi;
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/previews",
+    path = "/api/v1/projects/{project_id}/previews",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = CreatePreviewBody,
     responses(
@@ -683,7 +683,7 @@ async fn create_preview_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/previews/{target_id}",
+    path = "/api/v1/projects/{project_id}/previews/{target_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("target_id" = String, Path, description = "Preview target row id")
@@ -706,7 +706,7 @@ async fn get_preview_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/previews/{target_id}",
+    path = "/api/v1/projects/{project_id}/previews/{target_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("target_id" = String, Path, description = "Preview target row id")

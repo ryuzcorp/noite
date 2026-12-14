@@ -56,8 +56,6 @@ use super::env_gate;
 /// with the visitor's passkey session cookie, never a runner bearer; a
 /// browser following the gate redirect carries no bearer).
 pub const PREVIEW_AUTH_PATH: &str = "/api/v1/preview-auth";
-/// Temporary `/v2` alias for the browser flow during the v2 → v1 cutover.
-pub const LEGACY_PREVIEW_AUTH_PATH: &str = "/v2/preview-auth";
 
 /// Server-side code exchange, reached only through Caddy's rewrite of the
 /// preview host's [`PREVIEW_HAND_BACK_PATH`]. Public like the other edge
@@ -956,7 +954,6 @@ pub fn router(state: &AppState) -> axum::Router<AppState> {
     let limits = farol_auth::limits_for(state);
     axum::Router::new()
         .route(PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
-        .route(LEGACY_PREVIEW_AUTH_PATH, axum::routing::get(preview_auth))
         .route(PREVIEW_EXCHANGE_PATH, axum::routing::get(preview_exchange))
         .route_layer(middleware::from_fn_with_state(limits, backstop))
 }

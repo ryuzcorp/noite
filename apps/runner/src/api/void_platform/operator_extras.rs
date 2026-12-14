@@ -14,7 +14,7 @@
 //! - **Invitations** (`/invitations`, `/invitations/send`,
 //!   `/invitations/:id/revoke`): real adapter over Noite's authority invite
 //!   tokens (`auth_token` rows with `kind = 'invite'`, the same rows
-//!   `POST /v2/invites` mints). Sending mints one seven-day instance invite
+//!   `POST /api/v1/invites` mints). Sending mints one seven-day instance invite
 //!   per email carrying the ordinary human scope set
 //!   (`void_platform::auth::HUMAN_SCOPES`) and labels the token with the
 //!   email; because Noite has no email sender, delivery status is
@@ -24,7 +24,7 @@
 //!   (`consumed_at` plus an `operator.invitation.revoke` or
 //!   `invite.revoke` audit row targeting the token distinguishes accepted
 //!   from revoked). Revocation consumes the token exactly like
-//!   `DELETE /v2/invites/:id`.
+//!   `DELETE /api/v1/invites/:id`.
 //! - **Cloudflare-runtime families with no Noite backing subsystem**:
 //!   Zero Trust/Access, security audits/scans/finding workflows, email
 //!   sending and domain setup, hosted Void platform workers, signup

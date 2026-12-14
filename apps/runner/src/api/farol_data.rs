@@ -2,7 +2,7 @@
 //!
 //! The dashboard parity list needs D1 browsing/editing, read-only Durable
 //! Object inspection, and R2 browsing/upload/delete directly against the
-//! runner: `GET/POST /v2/projects/{project_id}/data/...`, plus the MCP tool
+//! runner: `GET/POST /api/v1/projects/{project_id}/data/...`, plus the MCP tool
 //! `d1_query`. The REST handlers below are thin adapters over the shared
 //! callbacks, so HTTP and MCP cannot disagree.
 //!
@@ -438,7 +438,6 @@ pub(crate) fn route_budget(method: &Method, path: &str) -> Duration {
     let Some(rest) = path
         .strip_prefix("/api/v1/projects/")
         .or_else(|| path.strip_prefix("/v1/projects/"))
-        .or_else(|| path.strip_prefix("/v2/projects/"))
     else {
         return DEFAULT;
     };
@@ -551,7 +550,7 @@ fn content_disposition(filename: &str) -> String {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router under the scoped-grant middleware, which places [`Access`]
+/// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -2400,7 +2399,7 @@ pub(crate) mod mcp {
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/d1",
+    path = "/api/v1/projects/{project_id}/data/d1",
     params(("project_id" = String, Path, description = "Project id"), TargetQuery),
     responses((status = 200, description = "D1 databases bound in the deployed config", body = D1Databases), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
@@ -2418,7 +2417,7 @@ async fn list_databases_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/d1/{database}/tables",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/tables",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("database" = String, Path, description = "D1 database binding"),
@@ -2446,7 +2445,7 @@ async fn list_tables_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("database" = String, Path, description = "D1 database binding"),
@@ -2476,7 +2475,7 @@ async fn table_schema_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("database" = String, Path, description = "D1 database binding"),
@@ -2509,7 +2508,7 @@ async fn table_rows_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/d1/{database}/write",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/write",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("database" = String, Path, description = "D1 database binding"),
@@ -2540,7 +2539,7 @@ async fn d1_write_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/d1/{database}/delete-rows",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/delete-rows",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("database" = String, Path, description = "D1 database binding"),
@@ -2571,7 +2570,7 @@ async fn d1_delete_rows_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/d1/{database}/query",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/query",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("database" = String, Path, description = "D1 database binding"),
@@ -2603,7 +2602,7 @@ async fn d1_query_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/do",
+    path = "/api/v1/projects/{project_id}/data/do",
     params(("project_id" = String, Path, description = "Project id"), TargetQuery),
     responses((status = 200, description = "Durable Object classes bound in the deployed config", body = DoClasses), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
@@ -2621,7 +2620,7 @@ async fn list_classes_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/do/{class}",
+    path = "/api/v1/projects/{project_id}/data/do/{class}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("class" = String, Path, description = "Durable Object class name"),
@@ -2649,7 +2648,7 @@ async fn inspect_class_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/r2",
+    path = "/api/v1/projects/{project_id}/data/r2",
     params(("project_id" = String, Path, description = "Project id"), TargetQuery),
     responses((status = 200, description = "R2 buckets bound in the deployed config", body = R2Buckets), (status = 403, description = "Denied: missing data scope, target-scoped grant, or preview target", body = DataError)),
     security(("grant" = []))
@@ -2667,7 +2666,7 @@ async fn list_buckets_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/r2/{bucket}",
+    path = "/api/v1/projects/{project_id}/data/r2/{bucket}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("bucket" = String, Path, description = "R2 bucket binding"),
@@ -2707,7 +2706,7 @@ struct ObjectQuery {
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/r2/{bucket}/object",
+    path = "/api/v1/projects/{project_id}/data/r2/{bucket}/object",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("bucket" = String, Path, description = "R2 bucket binding"),
@@ -2738,7 +2737,7 @@ async fn get_object_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/r2/{bucket}/object/raw",
+    path = "/api/v1/projects/{project_id}/data/r2/{bucket}/object/raw",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("bucket" = String, Path, description = "R2 bucket binding"),
@@ -2768,7 +2767,7 @@ async fn download_handler(
 
 #[utoipa::path(
     put,
-    path = "/v2/projects/{project_id}/data/r2/{bucket}/object",
+    path = "/api/v1/projects/{project_id}/data/r2/{bucket}/object",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("bucket" = String, Path, description = "R2 bucket binding"),
@@ -2807,7 +2806,7 @@ async fn upload_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/data/r2/{bucket}/object",
+    path = "/api/v1/projects/{project_id}/data/r2/{bucket}/object",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("bucket" = String, Path, description = "R2 bucket binding"),
@@ -2838,7 +2837,7 @@ async fn delete_object_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/r2/{bucket}/delete",
+    path = "/api/v1/projects/{project_id}/data/r2/{bucket}/delete",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("bucket" = String, Path, description = "R2 bucket binding"),
@@ -3924,9 +3923,9 @@ mod tests {
     #[test]
     fn route_budgets_cover_slow_backends() {
         use axum::http::Method;
-        // Slow bodies and mutations get budgets above the 15 s default on canonical /api/v1,
-        // legacy /v1, and the temporary /v2 alias.
-        for prefix in ["/v1", "/api/v1", "/v2"] {
+        // Slow bodies and mutations get budgets above the 15 s default on canonical /api/v1
+        // and legacy /v1.
+        for prefix in ["/v1", "/api/v1"] {
             assert_eq!(
                 route_budget(
                     &Method::PUT,

@@ -1,4 +1,4 @@
-//! `GET /v2/audit`: the cursor-paged audit trail (stack spec §4.3).
+//! `GET /api/v1/audit`: the cursor-paged audit trail (stack spec §4.3).
 //!
 //! Rows are served exactly as stored — secret-free by construction (the
 //! writers record who, what, where, and a fixed-word outcome, never a
@@ -21,7 +21,7 @@ use crate::api_error::ApiError;
 use crate::authority::{self, Access, Resource, Scope};
 use crate::AppState;
 
-/// Default page size for `GET /v2/audit`.
+/// Default page size for `GET /api/v1/audit`.
 const DEFAULT_LIMIT: u16 = 50;
 /// Hard cap: one page never carries more than this many entries.
 const MAX_LIMIT: u16 = 100;
@@ -75,7 +75,7 @@ pub struct AuditPage {
     pub next_cursor: Option<i64>,
 }
 
-/// Query shape of `GET /v2/audit`.
+/// Query shape of `GET /api/v1/audit`.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -97,7 +97,7 @@ pub struct AuditQuery {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -244,7 +244,7 @@ impl From<StoredAudit> for AuditEntryView {
 
 #[utoipa::path(
     get,
-    path = "/v2/audit",
+    path = "/api/v1/audit",
     params(AuditQuery),
     responses((status = 200, description = "Audit rows, id-paged", body = AuditPage)),
     security(("grant" = []))

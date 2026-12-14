@@ -70,7 +70,7 @@ async fn audit(
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router under the scoped-grant middleware.
+/// `/api/v1` router under the scoped-grant middleware.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()
@@ -136,7 +136,7 @@ pub fn router() -> Router<AppState> {
 )]
 pub(super) struct WorkflowsApi;
 
-/// `POST /v2/projects/{id}/ci/runs` body.
+/// `POST /api/v1/projects/{id}/ci/runs` body.
 #[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueRunBody {
@@ -278,7 +278,7 @@ pub struct MigrateView {
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/ci/runs",
+    path = "/api/v1/projects/{project_id}/ci/runs",
     responses((status = 200, description = "Queued workflow run", body = WorkflowRunView))
 )]
 async fn queue_run_handler(
@@ -362,7 +362,7 @@ async fn queue_run_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/ci/runs",
+    path = "/api/v1/projects/{project_id}/ci/runs",
     responses((status = 200, description = "Newest-first run page", body = WorkflowRunPage))
 )]
 async fn list_runs_handler(
@@ -416,7 +416,7 @@ async fn list_runs_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/ci/runs/{run_id}",
+    path = "/api/v1/projects/{project_id}/ci/runs/{run_id}",
     responses((status = 200, description = "One run's lifecycle and pins", body = WorkflowRunView))
 )]
 async fn run_status_handler(
@@ -441,7 +441,7 @@ async fn run_status_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/ci/runs/{run_id}/log",
+    path = "/api/v1/projects/{project_id}/ci/runs/{run_id}/log",
     responses((status = 200, description = "One run's bounded log tail", body = RunLogView))
 )]
 async fn run_log_handler(
@@ -470,7 +470,7 @@ async fn run_log_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/ci/runs/{run_id}/rerun",
+    path = "/api/v1/projects/{project_id}/ci/runs/{run_id}/rerun",
     responses((status = 200, description = "Fresh attempt with the same inputs", body = WorkflowRunView))
 )]
 async fn rerun_handler(
@@ -526,7 +526,7 @@ pub struct CancelView {
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/ci/runs/{run_id}/cancel",
+    path = "/api/v1/projects/{project_id}/ci/runs/{run_id}/cancel",
     responses((status = 200, description = "Cancelled run (terminal rows refuse)", body = CancelView))
 )]
 async fn cancel_run_handler(
@@ -581,7 +581,7 @@ async fn cancel_run_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/ci/runs/{run_id}/statuses",
+    path = "/api/v1/projects/{project_id}/ci/runs/{run_id}/statuses",
     responses((status = 200, description = "Derived commit-status payloads for the pinned SHA", body = Vec<CommitStatusView>))
 )]
 async fn run_statuses_handler(
@@ -618,7 +618,7 @@ async fn run_statuses_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/ci/required-checks",
+    path = "/api/v1/projects/{project_id}/ci/required-checks",
     responses((status = 200, description = "Runner-side required-check policy", body = RequiredChecksView))
 )]
 async fn get_checks_handler(
@@ -643,7 +643,7 @@ async fn get_checks_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/ci/required-checks",
+    path = "/api/v1/projects/{project_id}/ci/required-checks",
     responses((status = 200, description = "Replaced required-check policy", body = RequiredChecksView))
 )]
 async fn set_checks_handler(
@@ -691,7 +691,7 @@ async fn set_checks_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/ci/migrate",
+    path = "/api/v1/projects/{project_id}/ci/migrate",
     responses((status = 200, description = "Migrated noite.ci.yaml plus warnings", body = MigrateView))
 )]
 async fn migrate_handler(

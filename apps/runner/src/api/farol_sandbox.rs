@@ -32,7 +32,7 @@ use crate::service::apps::app_or_404;
 use crate::AppState;
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router under the scoped-grant middleware, which places [`Access`]
+/// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -119,7 +119,7 @@ pub fn router() -> Router<AppState> {
 )]
 pub(super) struct SandboxApi;
 
-/// `PUT /v2/projects/{project_id}/sandbox-policy`.
+/// `PUT /api/v1/projects/{project_id}/sandbox-policy`.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyBody {
@@ -135,7 +135,7 @@ pub struct PolicyView {
     pub enabled: bool,
 }
 
-/// `POST /v2/projects/{project_id}/sandboxes`.
+/// `POST /api/v1/projects/{project_id}/sandboxes`.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenBody {
@@ -284,7 +284,7 @@ async fn project_scope(
 
 #[utoipa::path(
     put,
-    path = "/v2/projects/{project_id}/sandbox-policy",
+    path = "/api/v1/projects/{project_id}/sandbox-policy",
     request_body = PolicyBody,
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Project opt-in state", body = PolicyView)),
@@ -319,7 +319,7 @@ async fn set_policy_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sandbox-policy",
+    path = "/api/v1/projects/{project_id}/sandbox-policy",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Project opt-in state", body = PolicyView)),
     security(("grant" = []))
@@ -343,7 +343,7 @@ async fn get_policy_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/sandboxes",
+    path = "/api/v1/projects/{project_id}/sandboxes",
     request_body = OpenBody,
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Opened workspace", body = SandboxView)),
@@ -397,7 +397,7 @@ async fn open_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sandboxes",
+    path = "/api/v1/projects/{project_id}/sandboxes",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Live workspaces", body = Vec<SandboxView>)),
     security(("grant" = []))
@@ -427,7 +427,7 @@ async fn list_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sandbox_id" = String, Path, description = "Sandbox id")
@@ -457,7 +457,7 @@ async fn status_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/close",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/close",
     request_body = CloseBody,
     params(
         ("project_id" = String, Path, description = "Project id"),
@@ -507,7 +507,7 @@ async fn close_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/exec",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/exec",
     request_body = ExecBody,
     params(
         ("project_id" = String, Path, description = "Project id"),
@@ -549,7 +549,7 @@ async fn exec_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sandbox_id" = String, Path, description = "Sandbox id"),
@@ -577,7 +577,7 @@ async fn poll_exec_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}/cancel",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/execs/{exec_id}/cancel",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sandbox_id" = String, Path, description = "Sandbox id"),
@@ -611,7 +611,7 @@ async fn cancel_exec_handler(
 
 #[utoipa::path(
     put,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/files",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/files",
     request_body = WriteFileBody,
     params(
         ("project_id" = String, Path, description = "Project id"),
@@ -650,7 +650,7 @@ async fn write_file_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/files",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/files",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sandbox_id" = String, Path, description = "Sandbox id"),
@@ -679,7 +679,7 @@ async fn read_file_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/ports",
     request_body = GrantPortBody,
     params(
         ("project_id" = String, Path, description = "Project id"),
@@ -725,7 +725,7 @@ async fn grant_port_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/ports",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sandbox_id" = String, Path, description = "Sandbox id")
@@ -749,7 +749,7 @@ async fn list_ports_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/sandboxes/{sandbox_id}/ports/{port}",
+    path = "/api/v1/projects/{project_id}/sandboxes/{sandbox_id}/ports/{port}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sandbox_id" = String, Path, description = "Sandbox id"),

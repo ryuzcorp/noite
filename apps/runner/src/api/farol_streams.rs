@@ -357,7 +357,7 @@ where
 /// [`REPLAY_LIMIT`] need the cursor-paged REST endpoint below instead.
 #[utoipa::path(
     get,
-    path = "/v2/events/stream",
+    path = "/api/v1/events/stream",
     params(
         ("projectId" = Option<String>, Query, description = "Project id (`project_id` is accepted too)"),
         ("channel" = Option<String>, Query, description = "Optional channel filter"),
@@ -518,7 +518,7 @@ pub struct EventPage {
     pub next_cursor: Option<String>,
 }
 
-/// Query shape of `GET /v2/projects/{project_id}/events`.
+/// Query shape of `GET /api/v1/projects/{project_id}/events`.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -611,12 +611,12 @@ pub async fn read_events(
 }
 
 /// Cursor-paged project event feed (`project:read` on the project): the
-/// restart-proof counterpart to `/v2/events/stream`. A client that slept
+/// restart-proof counterpart to `/api/v1/events/stream`. A client that slept
 /// past the stream's replay cap pages here instead of drowning the stream,
 /// and a client that tracks the last `id:` it saw resumes exactly there.
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/events",
+    path = "/api/v1/projects/{project_id}/events",
     params(
         ("project_id" = String, Path, description = "Project id"),
         EventsQuery
@@ -644,7 +644,7 @@ async fn events_handler(
 /// serves stale bytes; the grant verdict comes last, at the yield boundary.
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/logs/stream",
+    path = "/api/v1/projects/{project_id}/logs/stream",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("targetId" = Option<String>, Query, description = "Target id; absent is production")
@@ -812,7 +812,7 @@ async fn gated_log_frame(
 /// follows only its target's attempts, never production's.
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
+    path = "/api/v1/projects/{project_id}/deployments/{deployment_id}/stream",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("deployment_id" = String, Path, description = "Deployment attempt id")

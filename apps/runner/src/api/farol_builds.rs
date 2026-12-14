@@ -1,4 +1,4 @@
-//! Non-serving build checks (stack spec §4.6): `POST /v2/projects/{id}/builds`
+//! Non-serving build checks (stack spec §4.6): `POST /api/v1/projects/{id}/builds`
 //! and the status/log reads. A caller proves a staged draft tree builds
 //! before shipping it, without deploying anything.
 //!
@@ -51,7 +51,7 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 static BUILD_ADMISSION_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
 
-/// `POST /v2/projects/{project_id}/builds` body.
+/// `POST /api/v1/projects/{project_id}/builds` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StartBuildBody {
@@ -619,7 +619,7 @@ pub async fn get_build_log(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/builds",
+    path = "/api/v1/projects/{project_id}/builds",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = StartBuildBody,
     responses(
@@ -647,7 +647,7 @@ async fn start_build_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/builds/{build_id}",
+    path = "/api/v1/projects/{project_id}/builds/{build_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("build_id" = String, Path, description = "Build id")
@@ -670,7 +670,7 @@ async fn build_status_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/builds/{build_id}/log",
+    path = "/api/v1/projects/{project_id}/builds/{build_id}/log",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("build_id" = String, Path, description = "Build id"),

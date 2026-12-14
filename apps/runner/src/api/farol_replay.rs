@@ -5,7 +5,7 @@
 //! are dedicated DTOs; fixtures, bodies, and secrets never cross this
 //! boundary in either direction.
 //!
-//! The one public route is `GET /v2/replay-links/{token}`: a report-link
+//! The one public route is `GET /api/v1/replay-links/{token}`: a report-link
 //! bearer resolves to its redacted diff with no grant, so sticky PR
 //! comments and agent handoffs work without runner credentials. It lives in
 //! [`public_router`] (merged past the grant middleware, like pairing) while
@@ -24,7 +24,7 @@ use crate::replay_scenario::service::{self, DiffView, ReportLink, RunSummary, Sc
 use crate::AppState;
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router under the scoped-grant middleware, which places [`Access`]
+/// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -88,7 +88,7 @@ pub(super) struct ReplayApi;
 
 #[utoipa::path(
     post,
-    path = "/v2/replays",
+    path = "/api/v1/replays",
     request_body = service::StartRunBody,
     responses((status = 200, description = "Queued replay run", body = service::StartRunResult)),
     security(("grant" = []))
@@ -103,7 +103,7 @@ async fn start_run_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/replays/{replay_id}",
+    path = "/api/v1/replays/{replay_id}",
     params(("replay_id" = String, Path, description = "Replay run id")),
     responses((status = 200, description = "Run lifecycle and pins", body = RunSummary)),
     security(("grant" = []))
@@ -120,7 +120,7 @@ async fn run_status_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/replays/{replay_id}/diff",
+    path = "/api/v1/replays/{replay_id}/diff",
     params(("replay_id" = String, Path, description = "Replay run id")),
     responses((status = 200, description = "Immutable redacted diff", body = DiffView)),
     security(("grant" = []))
@@ -137,7 +137,7 @@ async fn run_diff_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/replays/{replay_id}/cancel",
+    path = "/api/v1/replays/{replay_id}/cancel",
     params(("replay_id" = String, Path, description = "Replay run id")),
     responses((status = 200, description = "Whether the run moved to cancelled")),
     security(("grant" = []))
@@ -153,7 +153,7 @@ async fn cancel_run_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/replays/{replay_id}/links",
+    path = "/api/v1/replays/{replay_id}/links",
     params(("replay_id" = String, Path, description = "Replay run id")),
     request_body = service::IssueLinkBody,
     responses((status = 200, description = "Revocable report link", body = ReportLink)),
@@ -172,7 +172,7 @@ async fn issue_link_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/replays/{replay_id}/links/{link_id}",
+    path = "/api/v1/replays/{replay_id}/links/{link_id}",
     params(
         ("replay_id" = String, Path, description = "Replay run id"),
         ("link_id" = String, Path, description = "Report link id")
@@ -191,7 +191,7 @@ async fn revoke_link_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/d1/schema",
+    path = "/api/v1/projects/{project_id}/d1/schema",
     params(
         ("project_id" = String, Path, description = "Project id"),
         service::SchemaQuery
@@ -213,7 +213,7 @@ async fn dump_schema_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/replay-links/{token}",
+    path = "/api/v1/replay-links/{token}",
     params(("token" = String, Path, description = "Report link bearer")),
     responses((status = 200, description = "Immutable redacted diff for the linked report", body = DiffView))
 )]
@@ -469,7 +469,7 @@ pub fn render_display(
 
 #[utoipa::path(
     get,
-    path = "/v2/replays/{replay_id}/display",
+    path = "/api/v1/replays/{replay_id}/display",
     params(("replay_id" = String, Path, description = "Replay run id")),
     responses((status = 200, description = "v2.1 display document: banners, stubs, side-effect diffs", body = ReplayDisplay))
 )]

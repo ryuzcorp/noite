@@ -1,14 +1,14 @@
 //! Operator transfer routes (stack spec §7).
 //!
-//! - `POST /v2/projects/{id}/transfer/export` is instance-level
+//! - `POST /api/v1/projects/{id}/transfer/export` is instance-level
 //!   (`instance:state`/`instance:admin`) and copies a certified project to an
 //!   operator destination.
-//! - `POST /v2/projects/{id}/transfer/import` is project-level
+//! - `POST /api/v1/projects/{id}/transfer/import` is project-level
 //!   (`project:deploy`) and installs a verified artifact into a held, empty
 //!   destination. The artifact source credentials ride in the request, so the
 //!   request body has its own (larger) limit and no credential is ever
 //!   derived from this runner's environment.
-//! - `GET /v2/projects/{id}/transfer/verification` is a read-only
+//! - `GET /api/v1/projects/{id}/transfer/verification` is a read-only
 //!   project-level (`project:read`) projection of the durable serving
 //!   target, attempt, recorded manifest and domain claims. It never writes,
 //!   wakes or calls a store.
@@ -36,7 +36,7 @@ use crate::service::transfer_verification::{
 };
 use crate::AppState;
 
-/// v2 route table for this module (merged by the parent `/v2` router).
+/// v2 route table for this module (merged by the parent `/api/v1` router).
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()
@@ -101,7 +101,7 @@ pub(super) struct TransferApi;
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/transfer/export",
+    path = "/api/v1/projects/{project_id}/transfer/export",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = ExportBody,
     responses(
@@ -128,7 +128,7 @@ async fn export_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/transfer/import",
+    path = "/api/v1/projects/{project_id}/transfer/import",
     params(("project_id" = String, Path, description = "Destination project id")),
     request_body = ImportBody,
     responses(
@@ -155,7 +155,7 @@ async fn import_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/transfer/import/abandon",
+    path = "/api/v1/projects/{project_id}/transfer/import/abandon",
     params(("project_id" = String, Path, description = "Destination project id")),
     request_body = AbandonBody,
     responses(
@@ -185,7 +185,7 @@ async fn abandon_handler(
 /// project gets 403 whether or not the row exists.
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/transfer/verification",
+    path = "/api/v1/projects/{project_id}/transfer/verification",
     params(("project_id" = String, Path, description = "Project id")),
     responses(
         (status = 200, description = "One read-only snapshot of the production target, serving attempt, recorded structural manifest, domain claims, and project state", body = TransferVerification),

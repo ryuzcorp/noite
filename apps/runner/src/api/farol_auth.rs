@@ -7,10 +7,10 @@
 //!   cookie authorizes the session endpoints — but merged in `api::router`
 //!   next to the other public routers (direct edge reachability, no CORS:
 //!   the pages and their `fetch` calls are same-origin by construction).
-//! - `authenticated_router()` (`/v2/invites`) mounts **inside** the
+//! - `authenticated_router()` (`/api/v1/invites`) mounts **inside** the
 //!   scoped-grant middleware in `api::farol`, where `Extension<Access>` is
 //!   present, behind the central exact-origin/`check_origin` layers like
-//!   every other `/v2` route.
+//!   every other `/api/v1` route.
 //! - Body caps ride on each router here (`AUTH_BODY_MAX`): a ceremony is a
 //!   few kilobytes; anything larger is malformed, full stop.
 //!
@@ -2053,13 +2053,13 @@ struct RevokedResponse {
     revoked: String,
 }
 
-/// `POST /v2/invites`: mint an operator invite (`instance:admin` only). The
+/// `POST /api/v1/invites`: mint an operator invite (`instance:admin` only). The
 /// invite grants exactly the stored scopes/resource — never more than the
 /// inviting admin holds (enforced per scope below; an `instance:admin`
 /// trivially holds everything, which is why only it may invite).
 #[utoipa::path(
     post,
-    path = "/v2/invites",
+    path = "/api/v1/invites",
     request_body = InviteRequest,
     responses(
         (status = 200, description = "Invite minted; token shown once", body = InviteResponse),
@@ -2221,11 +2221,11 @@ async fn create_invite(
     )
 }
 
-/// `GET /v2/invites`: every invite this runner minted, newest first — digests
+/// `GET /api/v1/invites`: every invite this runner minted, newest first — digests
 /// and token values never leave the database.
 #[utoipa::path(
     get,
-    path = "/v2/invites",
+    path = "/api/v1/invites",
     responses(
         (status = 200, description = "Invite history, newest first", body = Vec<InviteSummary>),
         (status = 401, description = "No live grant", body = AuthError),
@@ -2298,12 +2298,12 @@ async fn list_invites(
     no_store(Json(invites).into_response())
 }
 
-/// `DELETE /v2/invites/{id}`: kill an invite before it is redeemed. The
+/// `DELETE /api/v1/invites/{id}`: kill an invite before it is redeemed. The
 /// consumed marker doubles as the revocation marker: a redeemed invite is
 /// already dead, so revoking one reads as done.
 #[utoipa::path(
     delete,
-    path = "/v2/invites/{id}",
+    path = "/api/v1/invites/{id}",
     params(("id" = String, Path, description = "Invite id")),
     responses(
         (status = 200, description = "Invite revoked", body = RevokedResponse),

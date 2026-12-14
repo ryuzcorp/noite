@@ -166,9 +166,9 @@ async fn session_cookie_for(harness: &Harness, principal: &str) -> String {
     format!("{}={token}", authority::SESSION_COOKIE)
 }
 
-/// The temporary `/v2/preview-auth` alias mounts the same challenge handler.
+/// The retired `/v2/preview-auth` alias no longer mounts a route.
 #[tokio::test]
-async fn legacy_v2_preview_auth_alias_still_serves_challenge() {
+async fn legacy_v2_preview_auth_alias_is_retired() {
     let h = Harness::new().await;
     let res = h
         .router
@@ -181,9 +181,9 @@ async fn legacy_v2_preview_auth_alias_still_serves_challenge() {
         )
         .await
         .expect("preview-auth alias");
-    assert_eq!(res.status(), StatusCode::FOUND);
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert!(
-        location(&res).starts_with("/auth/signin?next="),
+        !location(&res).starts_with("/auth/signin"),
         "{}",
         location(&res)
     );

@@ -227,7 +227,7 @@ pub struct SnapshotListQuery {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router under the scoped-grant middleware, which places [`Access`]
+/// `/api/v1` router under the scoped-grant middleware, which places [`Access`]
 /// in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -734,7 +734,7 @@ async fn snapshot_store_key_scoped(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/d1/{database}/snapshots",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/snapshots",
     params(("project_id" = String, Path, description = "Project id"), ("database" = String, Path, description = "D1 binding"), SnapshotListQuery),
     responses((status = 200, description = "Newest-first snapshot page", body = SnapshotPage)),
     security(("grant" = []))
@@ -752,7 +752,7 @@ async fn list_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/d1/{database}/snapshots",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/snapshots",
     params(("project_id" = String, Path, description = "Project id"), ("database" = String, Path, description = "D1 binding")),
     request_body(content = CreateSnapshotBody, description = "Optional note stored beside the dump"),
     responses((status = 201, description = "Stored snapshot", body = SnapshotView)),
@@ -771,7 +771,7 @@ async fn create_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}",
     params(("project_id" = String, Path, description = "Project id"), ("database" = String, Path, description = "D1 binding"), ("snapshot_id" = String, Path, description = "Snapshot id")),
     responses((status = 200, description = "Snapshot plus a one-hour presigned download", body = SnapshotDownload)),
     security(("grant" = []))
@@ -788,7 +788,7 @@ async fn download_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}",
     params(("project_id" = String, Path, description = "Project id"), ("database" = String, Path, description = "D1 binding"), ("snapshot_id" = String, Path, description = "Snapshot id")),
     responses((status = 204, description = "Snapshot deleted")),
     security(("grant" = []))
@@ -804,7 +804,7 @@ async fn delete_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}/restore",
+    path = "/api/v1/projects/{project_id}/data/d1/{database}/snapshots/{snapshot_id}/restore",
     params(("project_id" = String, Path, description = "Project id"), ("database" = String, Path, description = "D1 binding"), ("snapshot_id" = String, Path, description = "Snapshot id")),
     responses((status = 200, description = "Restore outcome plus the automatic safety net", body = RestoreResult)),
     security(("grant" = []))

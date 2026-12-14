@@ -4,7 +4,7 @@
 //!
 //! Writes need `project:deploy` on the project, reads `project:read`:
 //!
-//! - `POST /v2/projects/{id}/commits` — file changes (put, delete, rename),
+//! - `POST /api/v1/projects/{id}/commits` — file changes (put, delete, rename),
 //!   a message, an author, the expected parent (compare-and-swap) and a target
 //!   ref. `mode: "draft"` writes `refs/drafts/<id>` instead of a branch; a
 //!   draft move publishes exactly like a push but never deploys production
@@ -12,10 +12,10 @@
 //!   pins pin files to the blob the caller read (409 `blob_conflict` on a
 //!   stale file); `copyTreeFrom` copies another commit's whole tree (rollback
 //!   in one call, never mixed with changes). Idempotent on `idempotencyKey`.
-//! - `POST /v2/projects/{id}/promote` — fast-forward `main` to a draft's tip
+//! - `POST /api/v1/projects/{id}/promote` — fast-forward `main` to a draft's tip
 //!   (the CAS'd publish moves the production ref through the normal deploy
 //!   path) and delete the draft. A moved `main` is refused with 409.
-//! - `DELETE /v2/projects/{id}/drafts/{draft_id}` — discard a draft. A live
+//! - `DELETE /api/v1/projects/{id}/drafts/{draft_id}` — discard a draft. A live
 //!   preview on it is torn down with the ref (the env teardown path).
 //! - Reads: `tree`, `files/{*path}`, `search`, `history`, `commits/{sha}`,
 //!   `diff`, and `archives` (zip bytes uploaded to the store, answered as a
@@ -207,7 +207,7 @@ pub struct CommitAuthor {
     pub email: String,
 }
 
-/// `POST /v2/projects/{project_id}/commits` body.
+/// `POST /api/v1/projects/{project_id}/commits` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCommitBody {
@@ -264,7 +264,7 @@ pub struct CommitCreated {
     pub git_ref: String,
 }
 
-/// `POST /v2/projects/{project_id}/promote` body: move `main` to a draft's
+/// `POST /api/v1/projects/{project_id}/promote` body: move `main` to a draft's
 /// tip through the normal deploy path.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -303,7 +303,7 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-/// `GET /v2/projects/{project_id}/tree` query.
+/// `GET /api/v1/projects/{project_id}/tree` query.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -326,7 +326,7 @@ pub struct TreeQuery {
     pub lines: bool,
 }
 
-/// `GET /v2/projects/{project_id}/files/{path}` query. One file read takes
+/// `GET /api/v1/projects/{project_id}/files/{path}` query. One file read takes
 /// only `ref`; the tree-only `prefix`/`lines` keys stay accepted (unknown
 /// query keys are ignored), so older callers keep working.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
@@ -339,7 +339,7 @@ pub struct FileQuery {
     pub r#ref: Option<String>,
 }
 
-/// `GET /v2/projects/{project_id}/history` query.
+/// `GET /api/v1/projects/{project_id}/history` query.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -362,7 +362,7 @@ pub struct HistoryQuery {
     pub limit: Option<i64>,
 }
 
-/// How `GET /v2/projects/{project_id}/diff` compares the two revisions.
+/// How `GET /api/v1/projects/{project_id}/diff` compares the two revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiffMode {
@@ -377,7 +377,7 @@ pub enum DiffMode {
     TwoDot,
 }
 
-/// `GET /v2/projects/{project_id}/diff` query.
+/// `GET /api/v1/projects/{project_id}/diff` query.
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -392,7 +392,7 @@ pub struct DiffQuery {
     pub mode: DiffMode,
 }
 
-/// `GET /v2/projects/{project_id}/search` query.
+/// `GET /api/v1/projects/{project_id}/search` query.
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -468,7 +468,7 @@ pub struct SearchResponse {
     pub truncated: bool,
 }
 
-/// `POST /v2/projects/{project_id}/archives` body.
+/// `POST /api/v1/projects/{project_id}/archives` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveBody {
@@ -492,7 +492,7 @@ pub struct Archive {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router under the scoped-grant middleware and its 64 KiB body limit,
+/// `/api/v1` router under the scoped-grant middleware and its 64 KiB body limit,
 /// so the large commit body rides the dedicated `commit_router` below.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -511,10 +511,10 @@ pub fn router() -> Router<AppState> {
         .farol_route("/projects/{project_id}/archives", post(archive_handler))
 }
 
-/// The large-body commit route with the same middleware stack as `/v2`
+/// The large-body commit route with the same middleware stack as `/api/v1`
 /// (scoped grant, response policy, dashboard CORS + origin check) but a
 /// 25 MiB-decoded body budget instead of the 64 KiB one. Mounted beside the
-/// `/v2` router, never inside it.
+/// `/api/v1` router, never inside it.
 pub fn commit_router(state: &AppState) -> Router<AppState> {
     use crate::api::farol::{
         check_origin, grant, response_policy, DashboardOrigins, FarolRouteExt,
@@ -1967,7 +1967,7 @@ pub async fn create_archive(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/commits",
+    path = "/api/v1/projects/{project_id}/commits",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = CreateCommitBody,
     responses(
@@ -1993,7 +1993,7 @@ async fn create_commit_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/promote",
+    path = "/api/v1/projects/{project_id}/promote",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = PromoteBody,
     responses((status = 200, description = "The promotion outcome", body = Promoted)),
@@ -2012,7 +2012,7 @@ async fn promote_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/drafts/{draft_id}",
+    path = "/api/v1/projects/{project_id}/drafts/{draft_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("draft_id" = String, Path, description = "Draft id")
@@ -2031,7 +2031,7 @@ async fn delete_draft_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/tree",
+    path = "/api/v1/projects/{project_id}/tree",
     params(
         ("project_id" = String, Path, description = "Project id"),
         TreeQuery
@@ -2052,7 +2052,7 @@ async fn tree_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/files/{path}",
+    path = "/api/v1/projects/{project_id}/files/{path}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("path" = String, Path, description = "Repo-relative file path"),
@@ -2120,7 +2120,7 @@ fn search_paths(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiError> {
 }
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/search",
+    path = "/api/v1/projects/{project_id}/search",
     params(
         ("project_id" = String, Path, description = "Project id"),
         SearchQuery
@@ -2144,7 +2144,7 @@ async fn search_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/history",
+    path = "/api/v1/projects/{project_id}/history",
     params(
         ("project_id" = String, Path, description = "Project id"),
         HistoryQuery
@@ -2165,7 +2165,7 @@ async fn history_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/commits/{sha}",
+    path = "/api/v1/projects/{project_id}/commits/{sha}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("sha" = String, Path, description = "Commit sha, branch, tag or draft ref")
@@ -2185,7 +2185,7 @@ async fn commit_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/diff",
+    path = "/api/v1/projects/{project_id}/diff",
     params(
         ("project_id" = String, Path, description = "Project id"),
         DiffQuery
@@ -2206,7 +2206,7 @@ async fn diff_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/archives",
+    path = "/api/v1/projects/{project_id}/archives",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = ArchiveBody,
     responses(
@@ -3154,7 +3154,7 @@ mod tests {
     }
 
     /// The commit route rides its own router: the grant middleware still
-    /// guards it (401 without a bearer), but a body past the `/v2` 64 KiB
+    /// guards it (401 without a bearer), but a body past the `/api/v1` 64 KiB
     /// limit commits fine inside the 40 MiB budget.
     #[tokio::test]
     async fn commit_router_has_grant_and_big_budget() {

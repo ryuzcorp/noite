@@ -1,8 +1,8 @@
 //! Typed v2 project and deployment reads (Farol SPEC-V2 §4, §10).
 //!
 //! Four read-only routes over the projects already stored in runner SQLite:
-//! `GET /v2/projects`, `GET /v2/projects/{project_id}`,
-//! `GET /v2/projects/{project_id}/deployments/{deployment_id}` and the same
+//! `GET /api/v1/projects`, `GET /api/v1/projects/{project_id}`,
+//! `GET /api/v1/projects/{project_id}/deployments/{deployment_id}` and the same
 //! deployment's `/log`. Every read needs `Scope::ProjectRead` on the project;
 //! the deployment reads additionally pin the row to the project: a missing
 //! row and a row owned by another project both read as 404, so one project
@@ -55,7 +55,7 @@ use crate::AppState;
 
 use super::farol_ops::PutLimitsBody;
 
-/// Default page size for `GET /v2/projects`.
+/// Default page size for `GET /api/v1/projects`.
 const DEFAULT_LIMIT: u16 = 50;
 /// Hard cap: one page never carries more than this many projects.
 const MAX_LIMIT: u16 = 100;
@@ -188,7 +188,7 @@ pub struct TargetAttempt {
     pub updated_at: String,
 }
 
-/// `POST /v2/projects/{id}/deployments` body: which commit to drive on
+/// `POST /api/v1/projects/{id}/deployments` body: which commit to drive on
 /// the production target, why, and the key that makes a retry safe.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -205,7 +205,7 @@ pub struct TriggerDeploymentBody {
     pub idempotency_key: Option<String>,
 }
 
-/// `POST /v2/projects/{id}/rollback` body: the SHA to restore. The
+/// `POST /api/v1/projects/{id}/rollback` body: the SHA to restore. The
 /// currently serving SHA is pinned as the rejected tip first, so
 /// reconciliation cannot redeploy it while the rollback runs.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -215,7 +215,7 @@ pub struct TriggerRollbackBody {
     pub sha: String,
 }
 
-/// `GET /v2/projects/{id}/sync-status`: the GitHub observe loop's own
+/// `GET /api/v1/projects/{id}/sync-status`: the GitHub observe loop's own
 /// read surface — when the tip was last observed through the API, how far
 /// behind the mirror is while deliveries wait, the blocking error when
 /// the loop is parked, and the production target's committed pointers.
@@ -263,7 +263,7 @@ pub struct ProjectPage {
     pub next_cursor: Option<String>,
 }
 
-/// Query shape of `GET /v2/projects`.
+/// Query shape of `GET /api/v1/projects`.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -313,7 +313,7 @@ impl PageRequest {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -473,7 +473,7 @@ pub async fn get_project(state: &AppState, access: &Access, id: &str) -> Result<
 /// 403 whether or not the row exists. Mutations audit under
 /// `project.create` / `project.labels` / `project.delete` (label values
 /// never reach the audit trail — only the action and outcome do).
-/// `POST /v2/projects` body: slug, display name, labels, and the key that
+/// `POST /api/v1/projects` body: slug, display name, labels, and the key that
 /// makes a retry safe.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -506,7 +506,7 @@ pub struct CreateProjectBody {
     pub idempotency_key: String,
 }
 
-/// `POST /v2/projects` write-embargo descriptor. Only the generic
+/// `POST /api/v1/projects` write-embargo descriptor. Only the generic
 /// transfer-destination kind exists while the inbound import/abort path is
 /// still local; an unknown kind is refused before any row.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
@@ -516,7 +516,7 @@ pub struct WriteEmbargoBody {
     pub operation_key: String,
 }
 
-/// `PATCH /v2/projects/{id}/labels` body: `set` upserts entries, `unset`
+/// `PATCH /api/v1/projects/{id}/labels` body: `set` upserts entries, `unset`
 /// deletes them. The 16-entry cap applies to the merged result.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1820,7 +1820,7 @@ async fn driving_attempt(
     Ok(row)
 }
 
-/// DDL for the deploy idempotency keys (`POST /v2/projects/{id}/deployments`
+/// DDL for the deploy idempotency keys (`POST /api/v1/projects/{id}/deployments`
 /// retry safety): one row per `(project_id, key)` naming the attempt the
 /// first request queued. Applied idempotently by the trigger path, so the
 /// route never depends on boot ordering.
@@ -2389,7 +2389,7 @@ fn internal(e: sqlx::Error) -> ApiError {
 
 #[utoipa::path(
     get,
-    path = "/v2/projects",
+    path = "/api/v1/projects",
     params(PageRequest),
     responses((status = 200, description = "Visible projects, keyset-paginated", body = ProjectPage)),
     security(("grant" = []))
@@ -2404,7 +2404,7 @@ async fn list_projects_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}",
+    path = "/api/v1/projects/{project_id}",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "The project", body = Project)),
     security(("grant" = []))
@@ -2419,7 +2419,7 @@ async fn get_project_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects",
+    path = "/api/v1/projects",
     request_body = CreateProjectBody,
     responses(
         (status = 201, description = "The created project", body = Project),
@@ -2442,7 +2442,7 @@ async fn create_project_handler(
 
 #[utoipa::path(
     patch,
-    path = "/v2/projects/{project_id}/labels",
+    path = "/api/v1/projects/{project_id}/labels",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = PatchLabelsBody,
     responses((status = 200, description = "The project's labels after the patch", body = ProjectLabels)),
@@ -2461,7 +2461,7 @@ async fn patch_project_labels_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}",
+    path = "/api/v1/projects/{project_id}",
     params(("project_id" = String, Path, description = "Project id")),
     responses(
         (status = 204, description = "The project is deleted and purged"),
@@ -2486,7 +2486,7 @@ async fn delete_project_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/deployments/{deployment_id}",
+    path = "/api/v1/projects/{project_id}/deployments/{deployment_id}",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("deployment_id" = String, Path, description = "Target deployment attempt id, or a v1 production deploy id")
@@ -2506,7 +2506,7 @@ async fn deployment_status_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/deployments/{deployment_id}/log",
+    path = "/api/v1/projects/{project_id}/deployments/{deployment_id}/log",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("deployment_id" = String, Path, description = "Target deployment attempt id, or a v1 production deploy id")
@@ -2526,7 +2526,7 @@ async fn deployment_log_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/deployments",
+    path = "/api/v1/projects/{project_id}/deployments",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = TriggerDeploymentBody,
     responses((status = 200, description = "The queued deployment attempt", body = TargetAttempt)),
@@ -2545,7 +2545,7 @@ async fn trigger_deployment_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/rollback",
+    path = "/api/v1/projects/{project_id}/rollback",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = TriggerRollbackBody,
     responses((status = 200, description = "The queued rollback attempt", body = TargetAttempt)),
@@ -2564,7 +2564,7 @@ async fn rollback_target_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/sync-status",
+    path = "/api/v1/projects/{project_id}/sync-status",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Observe-loop status and committed target pointers", body = ProjectSyncStatus)),
     security(("grant" = []))

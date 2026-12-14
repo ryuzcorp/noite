@@ -1,4 +1,4 @@
-//! `GET /v2/usage`: the service-plane metering feed (stack spec §4.7).
+//! `GET /api/v1/usage`: the service-plane metering feed (stack spec §4.7).
 //!
 //! Cursor-paged, at-least-once records `{project, kind, window, value}` for
 //! per-project metering. Outer bills and alerts from it. Callers need
@@ -172,7 +172,7 @@ pub struct UsagePage {
     pub resume_cursor: Option<String>,
 }
 
-/// Query shape of `GET /v2/usage`.
+/// Query shape of `GET /api/v1/usage`.
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(rename_all = "camelCase")]
@@ -204,7 +204,7 @@ pub struct UsageQuery {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -1123,7 +1123,7 @@ fn split_bucket_uri(uri: &str) -> Option<(String, String)> {
 
 #[utoipa::path(
     get,
-    path = "/v2/usage",
+    path = "/api/v1/usage",
     params(UsageQuery),
     responses((status = 200, description = "Cursor-paged metering records", body = UsagePage)),
     security(("grant" = []))

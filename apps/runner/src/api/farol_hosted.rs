@@ -34,7 +34,7 @@ pub const REFUSED_SURFACES: &[&str] = &[
 
 /// Fully off on hosted installs: sandbox routes, the Noite MCP, Replay,
 /// pairing, the GitHub webhook, and OIDC trust management answer 404 as if
-/// unmounted. (On `/v2` the response-policy layer normalizes the body to
+/// unmounted. (On `/api/v1` the response-policy layer normalizes the body to
 /// the shared `not_found` shape; the status is what the tests pin.)
 pub async fn refuse_hosted(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if state.config.tenancy.is_hosted() {

@@ -51,7 +51,7 @@ fn unauthorized() -> Response {
 
 /// The MCP challenge (RFC 9728 §5.1): MCP clients discover the
 /// authorization server from the 401 itself instead of guessing metadata
-/// URLs. Every other v2 route keeps the plain `realm` challenge so the
+/// URLs. Every other API route keeps the plain `realm` challenge so the
 /// installed CLI contract does not move.
 fn mcp_unauthorized(state: &AppState) -> Response {
     let mut res = error(
@@ -81,22 +81,20 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) trait FarolRouteExt {
-    /// Mount a Farol route at canonical `/api/v1{path}` AND temporary `/v2{path}`
-    /// compatibility alias during the v2 → v1 cutover.
+    /// Mount a Farol route at canonical `/api/v1{path}`.
     fn farol_route(self, path: &str, method_router: axum::routing::MethodRouter<AppState>) -> Self;
 }
 
 impl FarolRouteExt for Router<AppState> {
     fn farol_route(self, path: &str, method_router: axum::routing::MethodRouter<AppState>) -> Self {
         debug_assert!(path.starts_with('/'));
-        self.route(&format!("/api/v1{path}"), method_router.clone())
-            .route(&format!("/v2{path}"), method_router)
+        self.route(&format!("/api/v1{path}"), method_router)
     }
 }
 
 pub(crate) async fn grant(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     // MCP clients learn the authorization server from the challenge.
-    let mcp = matches!(req.uri().path(), "/api/v1/mcp" | "/v2/mcp");
+    let mcp = req.uri().path() == "/api/v1/mcp";
     let Some(token) = bearer(req.headers()) else {
         return if mcp {
             mcp_unauthorized(&state)
@@ -235,41 +233,19 @@ pub(crate) async fn check_origin(
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Noite Runner API", version = "2"),
+    info(title = "Noite Runner API", version = "1"),
     components(schemas(ErrorBody))
 )]
 struct RunnerApi;
 
-/// The merged v2 contract, serialized once: every `/v2/openapi.json` read
-/// would otherwise re-merge eight module documents and re-serialize the
+/// The merged API contract, serialized once: every `/api/v1/openapi.json`
+/// read would otherwise re-merge the module documents and re-serialize the
 /// whole value per request — and the route needs no grant, so anyone can
 /// trigger that work. The schema only changes with a new build, so a
 /// process-lifetime cache is exact.
 static OPENAPI_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::new(|| {
     bytes::Bytes::from(serde_json::to_vec(&build_openapi()).expect("openapi serializes"))
 });
-
-static OPENAPI_V1_JSON: std::sync::LazyLock<bytes::Bytes> = std::sync::LazyLock::new(|| {
-    bytes::Bytes::from(serde_json::to_vec(&build_openapi_v1()).expect("openapi v1 serializes"))
-});
-
-fn build_openapi_v1() -> utoipa::openapi::OpenApi {
-    let mut api = build_openapi();
-    api.info.version = "1".to_string();
-    api.paths.paths = api
-        .paths
-        .paths
-        .into_iter()
-        .map(|(path, item)| {
-            let rewritten = path
-                .strip_prefix("/v2/")
-                .map(|rest| format!("/api/v1/{rest}"))
-                .unwrap_or(path);
-            (rewritten, item)
-        })
-        .collect();
-    api
-}
 
 fn build_openapi() -> utoipa::openapi::OpenApi {
     let mut api = RunnerApi::openapi();
@@ -299,14 +275,6 @@ fn build_openapi() -> utoipa::openapi::OpenApi {
             SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
         );
     api
-}
-
-async fn openapi_v1() -> Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        axum::body::Body::from(OPENAPI_V1_JSON.clone()),
-    )
-        .into_response()
 }
 
 async fn openapi() -> Response {
@@ -386,8 +354,7 @@ pub(super) fn router(state: &AppState, origins: DashboardOrigins) -> Router<AppS
         // The OpenAPI document is static — the same bytes as the committed
         // snapshot — so third-party clients fetch it before pairing. Still
         // behind the origin allowlist and CORS below, just not the grant.
-        .route("/api/v1/openapi.json", get(openapi_v1))
-        .route("/v2/openapi.json", get(openapi))
+        .route("/api/v1/openapi.json", get(openapi))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(response_policy))
         .layer(dashboard_cors(&origins))
@@ -429,7 +396,7 @@ mod tests {
     }
 
     fn rpc(tool: &str, args: Value, token: &str) -> Request {
-        Request::post("/v2/mcp")
+        Request::post("/api/v1/mcp")
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -445,14 +412,14 @@ mod tests {
     #[tokio::test]
     async fn mcp_unauthorized_points_at_protected_resource() {
         // MCP clients discover the authorization server from the 401
-        // itself (RFC 9728 §5.1); every other v2 route keeps the plain
+        // itself (RFC 9728 §5.1); every other API route keeps the plain
         // realm challenge the installed CLI contract pins.
         let h = Harness::new().await;
         let res = h
             .router
             .clone()
             .oneshot(
-                axum::http::Request::post("/v2/mcp")
+                axum::http::Request::post("/api/v1/mcp")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -477,7 +444,7 @@ mod tests {
             .router
             .clone()
             .oneshot(
-                axum::http::Request::get("/v2/projects")
+                axum::http::Request::get("/api/v1/projects")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -500,14 +467,14 @@ mod tests {
         let h = Harness::new().await;
         let (status, body) = request(
             &h,
-            Request::get("/v2/openapi.json")
+            Request::get("/api/v1/openapi.json")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["info"]["version"], "2");
-        assert!(body["paths"]["/v2/projects/{project_id}/data/d1"].is_object());
+        assert_eq!(body["info"]["version"], "1");
+        assert!(body["paths"]["/api/v1/projects/{project_id}/data/d1"].is_object());
         h.finish().await;
     }
 
@@ -518,7 +485,7 @@ mod tests {
         let unrelated = h.seed_app("unrelated").await;
         let token = project_reader(&h, &allowed.id).await;
         let rest = |id: &str, token: &str| {
-            Request::get(format!("/v2/projects/{id}"))
+            Request::get(format!("/api/v1/projects/{id}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap()
@@ -595,11 +562,11 @@ mod tests {
 
     /// Committed OpenAPI snapshot the browser-direct dashboard types against.
     ///
-    /// Compares `openapi/v2.json` (crate-relative) against the same
-    /// `openapi()` document the router serves at `GET /v2/openapi.json`, so
-    /// the file the dashboard's `v2.test.ts` pins always matches the served
-    /// contract. Deterministic pretty JSON: re-running with no route changes
-    /// compares byte-identical output. After changing any v2 route or DTO,
+    /// Compares `openapi/v1.json` (crate-relative) against the same
+    /// `openapi()` document the router serves at `GET /api/v1/openapi.json`,
+    /// so the file the dashboard's `api.test.ts` pins always matches the
+    /// served contract. Deterministic pretty JSON: re-running with no route
+    /// changes compares byte-identical output. After changing any route or DTO,
     /// run `UPDATE_OPENAPI=1 cargo test --locked openapi_snapshot` and stage
     /// the result; without that env var a stale snapshot fails instead of
     /// being silently rewritten.
@@ -607,7 +574,7 @@ mod tests {
     async fn openapi_snapshot() {
         let api = serde_json::to_value(build_openapi()).unwrap();
         let json = serde_json::to_string_pretty(&api).unwrap() + "\n";
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi/v2.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("openapi/v1.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let current = std::fs::read_to_string(&path).unwrap_or_default();
         if std::env::var("UPDATE_OPENAPI").is_ok_and(|v| v == "1") {
@@ -615,70 +582,70 @@ mod tests {
         } else {
             assert_eq!(
                 current, json,
-                "openapi/v2.json is stale: re-run with UPDATE_OPENAPI=1 and stage the result"
+                "openapi/v1.json is stale: re-run with UPDATE_OPENAPI=1 and stage the result"
             );
         }
         let served = serde_json::to_value(&api).unwrap();
         for route in [
-            "/v2/projects",
-            "/v2/projects/{project_id}/labels",
-            "/v2/grants",
-            "/v2/audit",
-            "/v2/projects/{project_id}",
-            "/v2/projects/{project_id}/deployments",
-            "/v2/projects/{project_id}/deployments/{deployment_id}",
-            "/v2/projects/{project_id}/targets",
-            "/v2/projects/{project_id}/metrics",
-            "/v2/projects/{project_id}/metrics/breakdown",
-            "/v2/projects/{project_id}/metrics/version",
-            "/v2/projects/{project_id}/logs",
-            "/v2/projects/{project_id}/errors",
-            "/v2/projects/{project_id}/errors/{fingerprint}",
-            "/v2/projects/{project_id}/env",
-            "/v2/projects/{project_id}/env/{name}",
-            "/v2/projects/{project_id}/settings",
-            "/v2/projects/{project_id}/domains",
-            "/v2/projects/{project_id}/domains/verify",
-            "/v2/projects/{project_id}/domains/{hostname}",
-            "/v2/projects/{project_id}/limits",
-            "/v2/projects/{project_id}/rollback",
-            "/v2/projects/{project_id}/sync-status",
-            "/v2/pairing/token",
-            "/v2/pairing/revoke",
-            "/v2/replays",
-            "/v2/replays/{replay_id}",
-            "/v2/events/stream",
-            "/v2/projects/{project_id}/logs/stream",
-            "/v2/projects/{project_id}/deployments/{deployment_id}/stream",
-            "/v2/projects/{project_id}/data/d1",
-            "/v2/projects/{project_id}/data/d1/{database}/tables",
-            "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
-            "/v2/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
-            "/v2/projects/{project_id}/data/d1/{database}/write",
-            "/v2/projects/{project_id}/data/d1/{database}/delete-rows",
-            "/v2/projects/{project_id}/data/d1/{database}/query",
-            "/v2/projects/{project_id}/data/do",
-            "/v2/projects/{project_id}/data/do/{class}",
-            "/v2/projects/{project_id}/data/r2",
-            "/v2/projects/{project_id}/data/r2/{bucket}",
-            "/v2/projects/{project_id}/data/r2/{bucket}/object",
-            "/v2/projects/{project_id}/data/r2/{bucket}/object/raw",
-            "/v2/projects/{project_id}/data/r2/{bucket}/delete",
-            "/v2/projects/{project_id}/builds",
-            "/v2/projects/{project_id}/builds/{build_id}",
-            "/v2/projects/{project_id}/builds/{build_id}/log",
-            "/v2/projects/{project_id}/commits",
-            "/v2/projects/{project_id}/commits/{sha}",
-            "/v2/projects/{project_id}/promote",
-            "/v2/projects/{project_id}/drafts/{draft_id}",
-            "/v2/projects/{project_id}/tree",
-            "/v2/projects/{project_id}/files/{path}",
-            "/v2/projects/{project_id}/search",
-            "/v2/projects/{project_id}/history",
-            "/v2/projects/{project_id}/diff",
-            "/v2/projects/{project_id}/archives",
-            "/v2/projects/{project_id}/quiesce",
-            "/v2/projects/{project_id}/resume",
+            "/api/v1/projects",
+            "/api/v1/projects/{project_id}/labels",
+            "/api/v1/grants",
+            "/api/v1/audit",
+            "/api/v1/projects/{project_id}",
+            "/api/v1/projects/{project_id}/deployments",
+            "/api/v1/projects/{project_id}/deployments/{deployment_id}",
+            "/api/v1/projects/{project_id}/targets",
+            "/api/v1/projects/{project_id}/metrics",
+            "/api/v1/projects/{project_id}/metrics/breakdown",
+            "/api/v1/projects/{project_id}/metrics/version",
+            "/api/v1/projects/{project_id}/logs",
+            "/api/v1/projects/{project_id}/errors",
+            "/api/v1/projects/{project_id}/errors/{fingerprint}",
+            "/api/v1/projects/{project_id}/env",
+            "/api/v1/projects/{project_id}/env/{name}",
+            "/api/v1/projects/{project_id}/settings",
+            "/api/v1/projects/{project_id}/domains",
+            "/api/v1/projects/{project_id}/domains/verify",
+            "/api/v1/projects/{project_id}/domains/{hostname}",
+            "/api/v1/projects/{project_id}/limits",
+            "/api/v1/projects/{project_id}/rollback",
+            "/api/v1/projects/{project_id}/sync-status",
+            "/api/v1/pairing/token",
+            "/api/v1/pairing/revoke",
+            "/api/v1/replays",
+            "/api/v1/replays/{replay_id}",
+            "/api/v1/events/stream",
+            "/api/v1/projects/{project_id}/logs/stream",
+            "/api/v1/projects/{project_id}/deployments/{deployment_id}/stream",
+            "/api/v1/projects/{project_id}/data/d1",
+            "/api/v1/projects/{project_id}/data/d1/{database}/tables",
+            "/api/v1/projects/{project_id}/data/d1/{database}/tables/{table}/schema",
+            "/api/v1/projects/{project_id}/data/d1/{database}/tables/{table}/rows",
+            "/api/v1/projects/{project_id}/data/d1/{database}/write",
+            "/api/v1/projects/{project_id}/data/d1/{database}/delete-rows",
+            "/api/v1/projects/{project_id}/data/d1/{database}/query",
+            "/api/v1/projects/{project_id}/data/do",
+            "/api/v1/projects/{project_id}/data/do/{class}",
+            "/api/v1/projects/{project_id}/data/r2",
+            "/api/v1/projects/{project_id}/data/r2/{bucket}",
+            "/api/v1/projects/{project_id}/data/r2/{bucket}/object",
+            "/api/v1/projects/{project_id}/data/r2/{bucket}/object/raw",
+            "/api/v1/projects/{project_id}/data/r2/{bucket}/delete",
+            "/api/v1/projects/{project_id}/builds",
+            "/api/v1/projects/{project_id}/builds/{build_id}",
+            "/api/v1/projects/{project_id}/builds/{build_id}/log",
+            "/api/v1/projects/{project_id}/commits",
+            "/api/v1/projects/{project_id}/commits/{sha}",
+            "/api/v1/projects/{project_id}/promote",
+            "/api/v1/projects/{project_id}/drafts/{draft_id}",
+            "/api/v1/projects/{project_id}/tree",
+            "/api/v1/projects/{project_id}/files/{path}",
+            "/api/v1/projects/{project_id}/search",
+            "/api/v1/projects/{project_id}/history",
+            "/api/v1/projects/{project_id}/diff",
+            "/api/v1/projects/{project_id}/archives",
+            "/api/v1/projects/{project_id}/quiesce",
+            "/api/v1/projects/{project_id}/resume",
         ] {
             assert!(
                 served
@@ -723,7 +690,7 @@ mod tests {
         let api = serde_json::to_value(build_openapi()).unwrap();
         assert_refs_resolve(&api, &api, "");
         let parameters = api
-            .pointer("/paths/~1v2~1projects~1{project_id}~1diff/get/parameters")
+            .pointer("/paths/~1api~1v1~1projects~1{project_id}~1diff/get/parameters")
             .and_then(Value::as_array)
             .expect("diff parameters");
         let mode = parameters
@@ -743,7 +710,7 @@ mod tests {
             "mode must resolve to the shipped DiffMode enum"
         );
         let file_parameters = api
-            .pointer("/paths/~1v2~1projects~1{project_id}~1files~1{path}/get/parameters")
+            .pointer("/paths/~1api~1v1~1projects~1{project_id}~1files~1{path}/get/parameters")
             .and_then(Value::as_array)
             .expect("file parameters");
         for tree_only in ["lines", "prefix"] {
@@ -763,7 +730,7 @@ mod tests {
         let unrelated = h.seed_app("v1-other").await;
         let token = project_reader(&h, &allowed.id).await;
 
-        // OpenAPI v1 serves version "1" with /v1/ paths only; v2 remains live during transition.
+        // OpenAPI serves version "1" with canonical /api/v1/ paths only.
         let (st, doc) = request(
             &h,
             Request::get("/api/v1/openapi.json")
@@ -775,9 +742,10 @@ mod tests {
         assert_eq!(doc["info"]["version"], "1");
         let paths = doc["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/api/v1/projects/{project_id}/data/d1"));
+        assert!(paths.keys().any(|k| k.starts_with("/api/v1/")));
         assert!(!paths.keys().any(|k| k.starts_with("/v2/")));
 
-        // /v1/mcp advertises RFC 9728 resource_metadata; /v1/projects keeps plain realm.
+        // /api/v1/mcp advertises RFC 9728 resource_metadata; /api/v1/projects keeps plain realm.
         let res = h
             .router
             .clone()
@@ -863,6 +831,34 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn retired_v2_routes_are_gone() {
+        let h = Harness::new().await;
+        for (method, path) in [
+            ("GET", "/v2/projects"),
+            ("POST", "/v2/mcp"),
+            ("GET", "/v2/openapi.json"),
+            ("POST", "/v2/pairing/token"),
+            ("GET", "/v2/invites"),
+            ("GET", "/v2/oidc-trust"),
+        ] {
+            let res = h
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
         h.finish().await;
     }
 

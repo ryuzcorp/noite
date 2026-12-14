@@ -25,11 +25,11 @@
 //!    the browser out of band (copy-paste). The challenge, scope, and
 //!    resource are fixed at this step — redemption cannot widen them.
 //! 3. The browser exchanges the code for its grant directly with the runner:
-//!    `POST /v2/pairing/token` with
+//!    `POST /api/v1/pairing/token` with
 //!    `{ "grant_type": "authorization_code", "code", "code_verifier" }` as
 //!    JSON. There is no authorization redirect: a `redirect_uri` is refused,
 //!    and the code/verifier travel in the POST body only, never the URL.
-//! 4. Unpairing is `POST /v2/pairing/revoke` with the pairing grant itself;
+//! 4. Unpairing is `POST /api/v1/pairing/revoke` with the pairing grant itself;
 //!    it revokes exactly the caller's grant. Revocation is enforced
 //!    synchronously on every request, including offline.
 //!
@@ -81,7 +81,7 @@ const MAX_FIELD_CHARS: usize = 512;
 /// only fields are three short strings.
 const MAX_BODY_BYTES: usize = 8 * 1024;
 
-/// `POST /v2/pairing/token` (public). Parent mounts this outside the bearer
+/// `POST /api/v1/pairing/token` (public). Parent mounts this outside the bearer
 /// middleware but inside the central exact-origin layers.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -90,7 +90,7 @@ pub fn router() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
-/// `POST /v2/pairing/revoke` (authenticated). Parent mounts this inside the
+/// `POST /api/v1/pairing/revoke` (authenticated). Parent mounts this inside the
 /// scoped-grant middleware, where `Extension<Access>` is present.
 pub fn authenticated_router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -185,7 +185,7 @@ fn no_store(mut res: Response) -> Response {
 
 #[utoipa::path(
     post,
-    path = "/v2/pairing/token",
+    path = "/api/v1/pairing/token",
     request_body = TokenRequest,
     responses(
         (status = 200, description = "Pairing grant minted; bearer shown once", body = TokenResponse),
@@ -321,7 +321,7 @@ async fn token_handler(State(state): State<AppState>, headers: HeaderMap, body: 
 
 #[utoipa::path(
     post,
-    path = "/v2/pairing/revoke",
+    path = "/api/v1/pairing/revoke",
     responses(
         (status = 200, description = "Calling grant revoked", body = RevokeResponse),
         (status = 401, description = "No live pairing grant", body = OAuthError),

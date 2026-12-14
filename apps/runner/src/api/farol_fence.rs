@@ -1,8 +1,8 @@
-//! `/v2/projects/{id}/quiesce` and `/resume` (stack spec §7): the narrow
+//! `/api/v1/projects/{id}/quiesce` and `/resume` (stack spec §7): the narrow
 //! service-plane surface a mover uses to fence a project's source, and to
 //! restore it on rollback.
 //!
-//! Both routes live under the parent `/v2` router's scoped-grant middleware
+//! Both routes live under the parent `/api/v1` router's scoped-grant middleware
 //! (`Access` is in `Extension` before these run). The service enforces
 //! `instance:state` on an instance-scoped grant; a project grant carrying the
 //! scope authorizes nothing.
@@ -37,7 +37,7 @@ pub struct ResumeBody {
     pub fence_id: String,
 }
 
-/// v2 route table for this module (merged by the parent `/v2` router).
+/// v2 route table for this module (merged by the parent `/api/v1` router).
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()
@@ -69,7 +69,7 @@ fn quiesce_response(outcome: QuiesceOutcome) -> Response {
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/quiesce",
+    path = "/api/v1/projects/{project_id}/quiesce",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = QuiesceBody,
     responses(
@@ -93,7 +93,7 @@ async fn quiesce_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/resume",
+    path = "/api/v1/projects/{project_id}/resume",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = ResumeBody,
     responses(

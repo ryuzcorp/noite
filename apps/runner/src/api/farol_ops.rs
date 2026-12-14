@@ -369,7 +369,7 @@ pub struct ErrorListQuery {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -1811,7 +1811,7 @@ pub async fn put_limits_v2(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/deployments",
+    path = "/api/v1/projects/{project_id}/deployments",
     params(("project_id" = String, Path, description = "Project id"), DeploymentListQuery),
     responses((status = 200, description = "Deploy history, newest first", body = DeploymentPage)),
     security(("grant" = []))
@@ -1829,7 +1829,7 @@ async fn list_deployments_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/targets",
+    path = "/api/v1/projects/{project_id}/targets",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Production plus preview targets", body = Vec<TargetSummary>)),
     security(("grant" = []))
@@ -1844,7 +1844,7 @@ async fn list_targets_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/metrics",
+    path = "/api/v1/projects/{project_id}/metrics",
     params(("project_id" = String, Path, description = "Project id"), ScopeQuery),
     responses((status = 200, description = "Hourly request/latency/CPU counters", body = Object)),
     security(("grant" = []))
@@ -1863,7 +1863,7 @@ async fn metrics_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/metrics/breakdown",
+    path = "/api/v1/projects/{project_id}/metrics/breakdown",
     params(("project_id" = String, Path, description = "Project id"), ScopeQuery),
     responses((status = 200, description = "Per-kind top values over one window", body = Object)),
     security(("grant" = []))
@@ -1882,7 +1882,7 @@ async fn breakdown_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/metrics/summary",
+    path = "/api/v1/projects/{project_id}/metrics/summary",
     params(
         ("project_id" = String, Path, description = "Project id"),
         ("environmentId" = Option<String>, Query, description = "Preview environment id; defaults to production"),
@@ -1911,7 +1911,7 @@ async fn metrics_summary_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/metrics/version",
+    path = "/api/v1/projects/{project_id}/metrics/version",
     params(("project_id" = String, Path, description = "Project id"), ScopeQuery),
     responses((status = 200, description = "Metrics version for window-query polling", body = Object)),
     security(("grant" = []))
@@ -1930,7 +1930,7 @@ async fn metrics_version_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/logs",
+    path = "/api/v1/projects/{project_id}/logs",
     params(("project_id" = String, Path, description = "Project id"), ScopeQuery),
     responses((status = 200, description = "Recent app log history, oldest first", body = Vec<String>)),
     security(("grant" = []))
@@ -1949,7 +1949,7 @@ async fn log_history_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/logs/entries",
+    path = "/api/v1/projects/{project_id}/logs/entries",
     params(("project_id" = String, Path, description = "Project id"), LogQuery),
     responses((status = 200, description = "Fleet stdout and stderr, oldest first; exclusive cursors", body = Vec<LogEntry>)),
     security(("grant" = []))
@@ -1969,7 +1969,7 @@ async fn log_entries_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/errors",
+    path = "/api/v1/projects/{project_id}/errors",
     params(("project_id" = String, Path, description = "Project id"), ErrorListQuery),
     responses((status = 200, description = "Error issues, status counts and trailing-hour fleet 5xx", body = Object)),
     security(("grant" = []))
@@ -1995,7 +1995,7 @@ async fn error_list_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/errors/{fingerprint}",
+    path = "/api/v1/projects/{project_id}/errors/{fingerprint}",
     params(("project_id" = String, Path, description = "Project id"), ("fingerprint" = String, Path, description = "Error issue fingerprint"), ScopeQuery),
     responses((status = 200, description = "One error issue with occurrences", body = Object)),
     security(("grant" = []))
@@ -2014,7 +2014,7 @@ async fn error_detail_handler(
 
 #[utoipa::path(
     patch,
-    path = "/v2/projects/{project_id}/errors/{fingerprint}",
+    path = "/api/v1/projects/{project_id}/errors/{fingerprint}",
     params(("project_id" = String, Path, description = "Project id"), ("fingerprint" = String, Path, description = "Error issue fingerprint")),
     request_body = TriageErrorBody,
     responses((status = 200, description = "Triage applied", body = Object)),
@@ -2033,7 +2033,7 @@ async fn triage_error_handler(
 
 #[utoipa::path(
     patch,
-    path = "/v2/projects/{project_id}/errors",
+    path = "/api/v1/projects/{project_id}/errors",
     params(("project_id" = String, Path, description = "Project id"), ("environmentId" = Option<String>, Query, description = "Preview environment id; omit for production")),
     request_body = TriageSelection,
     responses((status = 200, description = "Distinct matched issues", body = TriageResult)),
@@ -2079,7 +2079,7 @@ async fn triage_selection_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/env",
+    path = "/api/v1/projects/{project_id}/env",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Env names with masked values", body = Vec<EnvVarView>)),
     security(("grant" = []))
@@ -2097,7 +2097,7 @@ async fn list_env_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/env",
+    path = "/api/v1/projects/{project_id}/env",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = SetEnvBody,
     responses((status = 200, description = "The written variable, masked", body = EnvVarView)),
@@ -2125,7 +2125,7 @@ async fn set_env_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/env/{name}",
+    path = "/api/v1/projects/{project_id}/env/{name}",
     params(("project_id" = String, Path, description = "Project id"), ("name" = String, Path, description = "Variable name")),
     responses((status = 200, description = "Variable deleted", body = Object)),
     security(("grant" = []))
@@ -2143,7 +2143,7 @@ async fn delete_env_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/settings",
+    path = "/api/v1/projects/{project_id}/settings",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Safe project settings with domains and limits", body = ProjectSettings)),
     security(("grant" = []))
@@ -2158,7 +2158,7 @@ async fn get_settings_handler(
 
 #[utoipa::path(
     patch,
-    path = "/v2/projects/{project_id}/settings",
+    path = "/api/v1/projects/{project_id}/settings",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = PatchSettingsBody,
     responses((status = 200, description = "Updated project settings", body = ProjectSettings)),
@@ -2177,7 +2177,7 @@ async fn patch_settings_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/domains",
+    path = "/api/v1/projects/{project_id}/domains",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Domain claims with DNS targets (pending tokens only for domain managers; reads need project:read or instance:domains)", body = Vec<SettingsDomain>)),
     security(("grant" = []))
@@ -2194,7 +2194,7 @@ async fn list_domains_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/domains",
+    path = "/api/v1/projects/{project_id}/domains",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = AddDomainBody,
     responses((status = 200, description = "Updated domain claims", body = Vec<SettingsDomain>)),
@@ -2214,7 +2214,7 @@ async fn add_domain_handler(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/domains/verify",
+    path = "/api/v1/projects/{project_id}/domains/verify",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = VerifyDomainBody,
     responses((status = 200, description = "Updated domain claims", body = Vec<SettingsDomain>)),
@@ -2234,7 +2234,7 @@ async fn verify_domain_handler(
 
 #[utoipa::path(
     delete,
-    path = "/v2/projects/{project_id}/domains/{hostname}",
+    path = "/api/v1/projects/{project_id}/domains/{hostname}",
     params(("project_id" = String, Path, description = "Project id"), ("hostname" = String, Path, description = "Claimed hostname")),
     responses((status = 200, description = "Updated domain claims", body = Vec<SettingsDomain>)),
     security(("grant" = []))
@@ -2252,7 +2252,7 @@ async fn remove_domain_handler(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/limits",
+    path = "/api/v1/projects/{project_id}/limits",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "App limit overrides", body = SettingsLimits)),
     security(("grant" = []))
@@ -2267,7 +2267,7 @@ async fn get_limits_handler(
 
 #[utoipa::path(
     put,
-    path = "/v2/projects/{project_id}/limits",
+    path = "/api/v1/projects/{project_id}/limits",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = PutLimitsBody,
     responses((status = 200, description = "Updated limit overrides", body = SettingsLimits)),
@@ -2300,7 +2300,7 @@ async fn put_limits_handler(
     .map(Json)
 }
 
-/// A project's edge state as `/v2` serves it.
+/// A project's edge state as `/api/v1` serves it.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectStateView {
@@ -2376,7 +2376,7 @@ pub async fn put_state_v2(
 
 #[utoipa::path(
     get,
-    path = "/v2/projects/{project_id}/state",
+    path = "/api/v1/projects/{project_id}/state",
     params(("project_id" = String, Path, description = "Project id")),
     responses((status = 200, description = "Project edge state", body = ProjectStateView)),
     security(("grant" = []))
@@ -2391,7 +2391,7 @@ async fn get_state_handler(
 
 #[utoipa::path(
     put,
-    path = "/v2/projects/{project_id}/state",
+    path = "/api/v1/projects/{project_id}/state",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = PutStateBody,
     responses((status = 200, description = "Updated edge state", body = ProjectStateView)),
@@ -2408,7 +2408,7 @@ async fn put_state_handler(
         .map(Json)
 }
 
-/// A minted one-time look token as `/v2` serves it. `token` is the raw
+/// A minted one-time look token as `/api/v1` serves it. `token` is the raw
 /// bearer: it appears here once and is never stored — the database holds
 /// only its SHA-256 hash.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -2463,7 +2463,7 @@ pub async fn mint_look_token_v2(
 
 #[utoipa::path(
     post,
-    path = "/v2/projects/{project_id}/look-tokens",
+    path = "/api/v1/projects/{project_id}/look-tokens",
     params(("project_id" = String, Path, description = "Project id")),
     request_body = MintLookTokenBody,
     responses((status = 200, description = "Minted one-time look token (shown once)", body = LookTokenMintView)),

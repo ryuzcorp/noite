@@ -1,4 +1,4 @@
-//! `POST /v2/grants`: the service plane's short-lived project grants
+//! `POST /api/v1/grants`: the service plane's short-lived project grants
 //! (stack spec §4.3).
 //!
 //! A caller holding `instance:grants` (or `instance:admin`) on an instance
@@ -48,7 +48,7 @@ pub const MAX_GRANT_LABEL_LEN: usize = 64;
 static GRANT_MINT_LIMITER: LazyLock<KeyRateLimiter> =
     LazyLock::new(|| KeyRateLimiter::with_budget(60, Duration::from_secs(60)));
 
-/// `POST /v2/grants` body.
+/// `POST /api/v1/grants` body.
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MintGrantBody {
@@ -68,7 +68,7 @@ pub struct MintGrantBody {
     pub label: String,
 }
 
-/// `POST /v2/grants` answer. The bearer travels here exactly once.
+/// `POST /api/v1/grants` answer. The bearer travels here exactly once.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MintedGrant {
@@ -81,7 +81,7 @@ pub struct MintedGrant {
 }
 
 /// v2 route table for this module. The parent merges it into the combined
-/// `/v2` router; it carries no auth of its own — the runner's scoped-grant
+/// `/api/v1` router; it carries no auth of its own — the runner's scoped-grant
 /// middleware places [`Access`] in `Extension` before these run.
 pub fn router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
@@ -286,7 +286,7 @@ pub async fn mint_grant(
 
 #[utoipa::path(
     post,
-    path = "/v2/grants",
+    path = "/api/v1/grants",
     request_body = MintGrantBody,
     responses(
         (status = 201, description = "The minted grant (bearer shown once)", body = MintedGrant),

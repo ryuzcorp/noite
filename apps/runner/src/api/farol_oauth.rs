@@ -88,7 +88,7 @@ pub fn oauth_session_router(state: AppState) -> Router<AppState> {
 }
 
 /// Bearer-gated GitHub OIDC trust management (`instance:admin`). Mounted
-/// inside the grant middleware like the other `/v2/*` routes.
+/// inside the grant middleware like the other `/api/v1/*` routes.
 pub(crate) fn authenticated_router() -> Router<AppState> {
     use super::farol::FarolRouteExt;
     Router::new()
@@ -1875,13 +1875,13 @@ fn trust_response(policy: &oidc::TrustPolicy) -> TrustPolicyResponse {
     }
 }
 
-/// `POST /v2/oidc-trust`: register which repository may exchange GitHub ID
+/// `POST /api/v1/oidc-trust`: register which repository may exchange GitHub ID
 /// tokens for short-lived grants (`instance:admin` only). The policy's
 /// scopes must sit inside what the creating admin holds — an admin cannot
 /// delegate what they do not hold.
 #[utoipa::path(
     post,
-    path = "/v2/oidc-trust",
+    path = "/api/v1/oidc-trust",
     request_body = TrustPolicyRequest,
     responses(
         (status = 201, description = "Trust policy registered", body = TrustPolicyResponse),
@@ -2027,11 +2027,11 @@ async fn create_trust_policy(
     no_store((StatusCode::CREATED, Json(trust_response(&created))).into_response())
 }
 
-/// `GET /v2/oidc-trust`: every registered policy, newest first
+/// `GET /api/v1/oidc-trust`: every registered policy, newest first
 /// (`instance:admin` bearer). Policies hold no secrets.
 #[utoipa::path(
     get,
-    path = "/v2/oidc-trust",
+    path = "/api/v1/oidc-trust",
     responses(
         (status = 200, description = "Trust policy list, newest first", body = Vec<TrustPolicyResponse>),
         (status = 401, description = "No live grant", body = AuthError),
@@ -2062,12 +2062,12 @@ async fn list_trust_policies(
     no_store(Json(policies.iter().map(trust_response).collect::<Vec<_>>()).into_response())
 }
 
-/// `DELETE /v2/oidc-trust/{id}`: drop a policy (`instance:admin` bearer).
+/// `DELETE /api/v1/oidc-trust/{id}`: drop a policy (`instance:admin` bearer).
 /// In-flight exchanges that already matched still mint; new exchanges
 /// resolve zero rows and read as `invalid_grant`.
 #[utoipa::path(
     delete,
-    path = "/v2/oidc-trust/{id}",
+    path = "/api/v1/oidc-trust/{id}",
     params(("id" = String, Path, description = "Trust policy id")),
     responses(
         (status = 200, description = "Trust policy removed", body = AuthError),
