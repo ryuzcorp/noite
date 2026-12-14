@@ -17,31 +17,33 @@ import {
 
 describe("ci paths", () => {
   test("runs post to the project collection", () => {
-    expect(ciRunsPath("p1")).toBe("/v1/projects/p1/ci/runs");
+    expect(ciRunsPath("p1")).toBe("/api/v1/projects/p1/ci/runs");
   });
 
   test("ids are escaped in every segment", () => {
-    expect(ciRunPath("p/1", "r/1")).toBe("/v1/projects/p%2F1/ci/runs/r%2F1");
+    expect(ciRunPath("p/1", "r/1")).toBe(
+      "/api/v1/projects/p%2F1/ci/runs/r%2F1"
+    );
     expect(ciRunLogPath("p/1", "r/1")).toBe(
-      "/v1/projects/p%2F1/ci/runs/r%2F1/log"
+      "/api/v1/projects/p%2F1/ci/runs/r%2F1/log"
     );
     expect(ciRerunPath("p/1", "r/1")).toBe(
-      "/v1/projects/p%2F1/ci/runs/r%2F1/rerun"
+      "/api/v1/projects/p%2F1/ci/runs/r%2F1/rerun"
     );
     expect(ciCancelPath("p/1", "r/1")).toBe(
-      "/v1/projects/p%2F1/ci/runs/r%2F1/cancel"
+      "/api/v1/projects/p%2F1/ci/runs/r%2F1/cancel"
     );
     expect(ciRunStatusesPath("p/1", "r/1")).toBe(
-      "/v1/projects/p%2F1/ci/runs/r%2F1/statuses"
+      "/api/v1/projects/p%2F1/ci/runs/r%2F1/statuses"
     );
   });
 
   test("list pages with cursor and clamped limit", () => {
     expect(ciRunsPagePath("p1", { cursor: "", limit: "" })).toBe(
-      "/v1/projects/p1/ci/runs"
+      "/api/v1/projects/p1/ci/runs"
     );
     expect(ciRunsPagePath("p1", { cursor: "c", limit: "5" })).toBe(
-      "/v1/projects/p1/ci/runs?cursor=c&limit=5"
+      "/api/v1/projects/p1/ci/runs?cursor=c&limit=5"
     );
     expect(() => ciRunsPagePath("p1", { cursor: "", limit: "0" })).toThrow(
       "--limit must be an integer 1-100"
@@ -49,8 +51,8 @@ describe("ci paths", () => {
   });
 
   test("checks and migrate live under the ci namespace", () => {
-    expect(ciChecksPath("p1")).toBe("/v1/projects/p1/ci/required-checks");
-    expect(ciMigratePath("p1")).toBe("/v1/projects/p1/ci/migrate");
+    expect(ciChecksPath("p1")).toBe("/api/v1/projects/p1/ci/required-checks");
+    expect(ciMigratePath("p1")).toBe("/api/v1/projects/p1/ci/migrate");
   });
 });
 

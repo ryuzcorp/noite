@@ -187,9 +187,9 @@ describe("v2Connection", () => {
 
 describe("paths", () => {
   test("projectsPath omits empty params and validates limit", () => {
-    expect(projectsPath({ cursor: "", limit: "" })).toBe("/v1/projects");
+    expect(projectsPath({ cursor: "", limit: "" })).toBe("/api/v1/projects");
     expect(projectsPath({ cursor: "b", limit: "10" })).toBe(
-      "/v1/projects?cursor=b&limit=10"
+      "/api/v1/projects?cursor=b&limit=10"
     );
     expect(() => projectsPath({ cursor: "", limit: "0" })).toThrow(
       "--limit must be an integer 1-100"
@@ -203,27 +203,29 @@ describe("paths", () => {
   });
 
   test("ids are URL-encoded", () => {
-    expect(projectPath("a/b")).toBe("/v1/projects/a%2Fb");
-    expect(deploymentPath("p", "d/x")).toBe("/v1/projects/p/deployments/d%2Fx");
+    expect(projectPath("a/b")).toBe("/api/v1/projects/a%2Fb");
+    expect(deploymentPath("p", "d/x")).toBe(
+      "/api/v1/projects/p/deployments/d%2Fx"
+    );
     expect(deploymentLogPath("p", "d")).toBe(
-      "/v1/projects/p/deployments/d/log"
+      "/api/v1/projects/p/deployments/d/log"
     );
   });
 
   test("deploy, rollback and sync-status name the project route", () => {
-    expect(deployTriggerPath("p1")).toBe("/v1/projects/p1/deployments");
-    expect(deployTriggerPath("a/b")).toBe("/v1/projects/a%2Fb/deployments");
-    expect(rollbackPath("p1")).toBe("/v1/projects/p1/rollback");
-    expect(syncStatusPath("p1")).toBe("/v1/projects/p1/sync-status");
+    expect(deployTriggerPath("p1")).toBe("/api/v1/projects/p1/deployments");
+    expect(deployTriggerPath("a/b")).toBe("/api/v1/projects/a%2Fb/deployments");
+    expect(rollbackPath("p1")).toBe("/api/v1/projects/p1/rollback");
+    expect(syncStatusPath("p1")).toBe("/api/v1/projects/p1/sync-status");
   });
 
   test("status and log reads address target attempt ids opaquely", () => {
     const attempt = "9f3a2c1e-0000-4000-8000-000000000000";
     expect(deploymentPath("p1", attempt)).toBe(
-      `/v1/projects/p1/deployments/${attempt}`
+      `/api/v1/projects/p1/deployments/${attempt}`
     );
     expect(deploymentLogPath("p1", attempt)).toBe(
-      `/v1/projects/p1/deployments/${attempt}/log`
+      `/api/v1/projects/p1/deployments/${attempt}/log`
     );
   });
 });
@@ -233,11 +235,16 @@ describe("v2Get", () => {
     resetSent();
 
     const data = await Effect.runPromise(
-      v2Get<{ id: string }>(CONNECTION, "/v1/projects/p1", recordingFetch, 1000)
+      v2Get<{ id: string }>(
+        CONNECTION,
+        "/api/v1/projects/p1",
+        recordingFetch,
+        1000
+      )
     );
 
     expect(data).toEqual({ id: "p1" });
-    expect(sent.url).toBe("https://runner.example/v1/projects/p1");
+    expect(sent.url).toBe("https://runner.example/api/v1/projects/p1");
     expect(sent.auth).toBe("Bearer grant-secret");
     expect(sent.url).not.toContain("grant-secret");
     expect(sent.redirect).toBe("manual");
@@ -245,7 +252,7 @@ describe("v2Get", () => {
 
   test("a redirect is refused instead of followed with the bearer", async () => {
     const failure = await Effect.runPromise(
-      v2Get(CONNECTION, "/v1/projects", redirecting, 1000).pipe(Effect.flip)
+      v2Get(CONNECTION, "/api/v1/projects", redirecting, 1000).pipe(Effect.flip)
     );
 
     expect(failure.message).toBe(
@@ -256,7 +263,7 @@ describe("v2Get", () => {
 
   test("a 401 names the grant env, never the bearer", async () => {
     const failure = await Effect.runPromise(
-      v2Get(CONNECTION, "/v1/projects", refusedKey, 1000).pipe(Effect.flip)
+      v2Get(CONNECTION, "/api/v1/projects", refusedKey, 1000).pipe(Effect.flip)
     );
 
     expect(failure.message).toBe(
@@ -267,7 +274,7 @@ describe("v2Get", () => {
 
   test("a 404 and a 500 carry the runner's message, not the token", async () => {
     const missing = await Effect.runPromise(
-      v2Get(CONNECTION, "/v1/projects/nope", missingProject, 1000).pipe(
+      v2Get(CONNECTION, "/api/v1/projects/nope", missingProject, 1000).pipe(
         Effect.flip
       )
     );
@@ -276,7 +283,7 @@ describe("v2Get", () => {
     expect(missing.message).not.toContain("grant-secret");
 
     const failed = await Effect.runPromise(
-      v2Get(CONNECTION, "/v1/projects", serverError, 1000).pipe(Effect.flip)
+      v2Get(CONNECTION, "/api/v1/projects", serverError, 1000).pipe(Effect.flip)
     );
 
     expect(failed.message).toBe("runner answered 500: boom");
@@ -285,7 +292,9 @@ describe("v2Get", () => {
 
   test("transport failures name the origin, never the bearer", async () => {
     const failure = await Effect.runPromise(
-      v2Get(CONNECTION, "/v1/projects", brokenTransport, 1000).pipe(Effect.flip)
+      v2Get(CONNECTION, "/api/v1/projects", brokenTransport, 1000).pipe(
+        Effect.flip
+      )
     );
 
     expect(failure.message).toContain("https://runner.example");
@@ -294,9 +303,11 @@ describe("v2Get", () => {
 
   test("non-JSON success is an explicit error", async () => {
     const failure = await Effect.runPromise(
-      v2Get(CONNECTION, "/v1/projects", nonJson, 1000).pipe(Effect.flip)
+      v2Get(CONNECTION, "/api/v1/projects", nonJson, 1000).pipe(Effect.flip)
     );
 
-    expect(failure.message).toBe("runner answered non-JSON on /v1/projects");
+    expect(failure.message).toBe(
+      "runner answered non-JSON on /api/v1/projects"
+    );
   });
 });

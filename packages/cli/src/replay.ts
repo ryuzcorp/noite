@@ -10,8 +10,8 @@
  * Redirects are never followed, so the bearer cannot leak onto another
  * origin.
  *
- * Only routes the runner already serves are wired (`POST /v1/replays`,
- * `GET /v1/replays/{id}[/diff]`, `GET /v1/projects/{id}/d1/schema`); there
+ * Only routes the runner already serves are wired (`POST /api/v1/replays`,
+ * `GET /api/v1/replays/{id}[/diff]`, `GET /api/v1/projects/{id}/d1/schema`); there
  * is no local scenario validation here, the runner refuses bad inputs. */
 
 import { readFile } from "node:fs/promises";
@@ -23,23 +23,23 @@ import { print } from "./connect.js";
 import { runV2Get, v2Connection, v2Post } from "./farol-projects.js";
 import type { JsonBody } from "./farol-projects.js";
 
-/** `POST /v1/replays`. */
-export const replayRunPath = (): string => "/v1/replays";
+/** `POST /api/v1/replays`. */
+export const replayRunPath = (): string => "/api/v1/replays";
 
-/** `GET /v1/replays/{replay_id}`. */
+/** `GET /api/v1/replays/{replay_id}`. */
 export const replayPath = (id: string): string =>
-  `/v1/replays/${encodeURIComponent(id)}`;
+  `/api/v1/replays/${encodeURIComponent(id)}`;
 
-/** `GET /v1/replays/{replay_id}/diff`. */
+/** `GET /api/v1/replays/{replay_id}/diff`. */
 export const replayDiffPath = (id: string): string => `${replayPath(id)}/diff`;
 
-/** `GET /v1/replays/{replay_id}/display` — v2.1 display document. */
+/** `GET /api/v1/replays/{replay_id}/display` — v2.1 display document. */
 export const replayDisplayPath = (id: string): string =>
   `${replayPath(id)}/display`;
 
-/** `GET /v1/projects/{project_id}/d1/schema`. */
+/** `GET /api/v1/projects/{project_id}/d1/schema`. */
 export const schemaDumpPath = (project: string, database: string): string => {
-  const base = `/v1/projects/${encodeURIComponent(project)}/d1/schema`;
+  const base = `/api/v1/projects/${encodeURIComponent(project)}/d1/schema`;
 
   if (database === "") {
     return base;

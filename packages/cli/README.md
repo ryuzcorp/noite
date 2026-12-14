@@ -16,4 +16,4 @@ noite project deploy --project <id> --sha <sha>
 noite sandbox open --project <id> --sha <sha>
 ```
 
-`noite project`, `noite sandbox`, `noite replay`, `noite ci` and `noite doctor` talk to the runner's `/v2` API with the `NOITE_GRANT` bearer (never a flag, so it stays out of argv and shell history). `noite init`, `noite admin` and `noite grant` run on the server over the local admin socket — see [the CLI reference](https://noite.now/reference/cli#the-runner-api-from-a-terminal).
+`noite project`, `noite sandbox`, `noite replay`, `noite ci` and `noite doctor` talk to the runner's canonical `/api/v1` API with the `NOITE_GRANT` bearer (never a flag, so it stays out of argv and shell history). `noite init`, `noite admin` and `noite grant` run on the server over the local admin socket — see [the CLI reference](https://noite.now/reference/cli#the-runner-api-from-a-terminal).

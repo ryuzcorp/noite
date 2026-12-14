@@ -11,8 +11,8 @@
  * credentials, query or fragment. Redirects are never followed, so the
  * bearer cannot leak onto another origin.
  *
- * Only routes the runner already serves are wired (`GET /v1/projects`,
- * `GET /v1/projects/{id}`, `GET .../deployments/{id}[/log]`,
+ * Only routes the runner already serves are wired (`GET /api/v1/projects`,
+ * `GET /api/v1/projects/{id}`, `GET .../deployments/{id}[/log]`,
  * `POST .../deployments`, `POST .../rollback`, `GET .../sync-status`);
  * there is no `project create` here because the v2 API has no such write. */
 
@@ -111,7 +111,7 @@ export const v2Connection = (flags: {
     return { grant, runnerUrl };
   });
 
-/** `GET /v1/projects` with keyset pagination. `limit` is the raw flag: empty
+/** `GET /api/v1/projects` with keyset pagination. `limit` is the raw flag: empty
  * omits it, otherwise it must be an integer clamped by the server to 1–100. */
 export const projectsPath = (flags: {
   readonly cursor: string;
@@ -135,14 +135,14 @@ export const projectsPath = (flags: {
 
   const query = params.toString();
 
-  return query === "" ? "/v1/projects" : `/v1/projects?${query}`;
+  return query === "" ? "/api/v1/projects" : `/api/v1/projects?${query}`;
 };
 
-/** `GET /v1/projects/{project_id}`. */
+/** `GET /api/v1/projects/{project_id}`. */
 export const projectPath = (id: string): string =>
-  `/v1/projects/${encodeURIComponent(id)}`;
+  `/api/v1/projects/${encodeURIComponent(id)}`;
 
-/** `GET /v1/projects/{project_id}/deployments/{deployment_id}`. */
+/** `GET /api/v1/projects/{project_id}/deployments/{deployment_id}`. */
 export const deploymentPath = (project: string, deployment: string): string =>
   `${projectPath(project)}/deployments/${encodeURIComponent(deployment)}`;
 
@@ -152,15 +152,15 @@ export const deploymentLogPath = (
   deployment: string
 ): string => `${deploymentPath(project, deployment)}/log`;
 
-/** `POST /v1/projects/{project_id}/deployments`. */
+/** `POST /api/v1/projects/{project_id}/deployments`. */
 export const deployTriggerPath = (project: string): string =>
   `${projectPath(project)}/deployments`;
 
-/** `POST /v1/projects/{project_id}/rollback`. */
+/** `POST /api/v1/projects/{project_id}/rollback`. */
 export const rollbackPath = (project: string): string =>
   `${projectPath(project)}/rollback`;
 
-/** `GET /v1/projects/{project_id}/sync-status`. */
+/** `GET /api/v1/projects/{project_id}/sync-status`. */
 export const syncStatusPath = (project: string): string =>
   `${projectPath(project)}/sync-status`;
 

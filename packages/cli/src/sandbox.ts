@@ -24,11 +24,11 @@ import { print } from "./connect.js";
 import { v2Connection, v2Delete, v2Get, v2Post } from "./farol-projects.js";
 import type { JsonBody } from "./farol-projects.js";
 
-/** `POST /v1/projects/{project_id}/sandboxes`. */
+/** `POST /api/v1/projects/{project_id}/sandboxes`. */
 export const sandboxOpenPath = (project: string): string =>
-  `/v1/projects/${encodeURIComponent(project)}/sandboxes`;
+  `/api/v1/projects/${encodeURIComponent(project)}/sandboxes`;
 
-/** `GET /v1/projects/{project_id}/sandboxes/{sandbox_id}`. */
+/** `GET /api/v1/projects/{project_id}/sandboxes/{sandbox_id}`. */
 export const sandboxPath = (project: string, sandbox: string): string =>
   `${sandboxOpenPath(project)}/${encodeURIComponent(sandbox)}`;
 

@@ -61,7 +61,7 @@ Preview environments are managed on the app page (Deployments tab) — the CLI h
 
 ## The runner API from a terminal
 
-The remaining commands talk to the runner's `/v2` API directly. They take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history:
+The remaining commands talk to the runner's canonical `/api/v1` API directly. They take `--runner-url` (or `NOITE_RUNNER_URL`, the `https://api.<domain>` origin) and read the grant bearer from `NOITE_GRANT` only, so it never passes through argv or shell history:
 
 ```bash
 export NOITE_RUNNER_URL=https://api.<domain> NOITE_GRANT=<grant>
