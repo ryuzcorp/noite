@@ -18,8 +18,10 @@
 //! - `Host`: the visitor's host, for the same-host origin proof.
 //!
 //! Visitor headers forwarded as-is: `Origin`, `Sec-Fetch-Site`,
-//! `User-Agent`, `Cookie`. All enforcement lives in
-//! [`crate::service::browser_telemetry::submit_beacon`].
+//! `User-Agent`, `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Cookie`. All enforcement
+//! lives in [`crate::service::browser_telemetry::submit_beacon`]. Country is
+//! deliberately not read: this intake has no peer-IP trust context for
+//! `Cf-Ipcountry` (the access log's remote-IP rule does).
 
 use axum::body::Bytes;
 use axum::extract::{FromRequestParts, State};
@@ -118,6 +120,8 @@ pub async fn beacon(
         host: header_str(&headers, header::HOST.as_str())
             .unwrap_or_default()
             .to_string(),
+        sec_ch_ua_mobile: header_str(&headers, "sec-ch-ua-mobile").map(str::to_string),
+        sec_ch_ua: header_str(&headers, "sec-ch-ua").map(str::to_string),
     };
     let origin = header_str(&headers, header::ORIGIN.as_str());
     let sec_fetch_site = header_str(&headers, "sec-fetch-site");

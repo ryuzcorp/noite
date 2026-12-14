@@ -419,6 +419,7 @@ fn parse_line(
         if ua.is_empty() { None } else { Some(ua) },
         country,
     );
+    let content_type = response_header(&v, "Content-Type");
     let visit = db::traffic_visit::classify_visit(&db::traffic_visit::VisitRequest {
         method,
         path,
@@ -433,6 +434,11 @@ fn parse_line(
         accept: header_opt("Accept"),
         referer: header_opt("Referer"),
         user_agent: if ua.is_empty() { None } else { Some(ua) },
+        content_type: if content_type.is_empty() {
+            None
+        } else {
+            Some(content_type)
+        },
         country,
         sec_ch_ua_mobile: header_opt("Sec-Ch-Ua-Mobile"),
         sec_ch_ua: header_opt("Sec-Ch-Ua"),
@@ -475,15 +481,32 @@ fn parse_line(
 }
 
 /// First value of a Caddy JSON header (arrays) or the plain string.
+fn header_value(h: &serde_json::Value) -> &str {
+    if let Some(arr) = h.as_array() {
+        arr.first().and_then(|x| x.as_str()).unwrap_or("")
+    } else {
+        h.as_str().unwrap_or("")
+    }
+}
+
 fn first_header<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
     v.pointer(&format!("/request/headers/{name}"))
-        .map(|h| {
-            if let Some(arr) = h.as_array() {
-                arr.first().and_then(|x| x.as_str()).unwrap_or("")
-            } else {
-                h.as_str().unwrap_or("")
-            }
-        })
+        .map(header_value)
+        .unwrap_or("")
+}
+
+/// A response header from Caddy's `resp_headers` object, matched
+/// case-insensitively (Caddy canonicalizes header keys).
+fn response_header<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
+    let Some(map) = v
+        .pointer("/resp_headers")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return "";
+    };
+    map.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| header_value(value))
         .unwrap_or("")
 }
 
@@ -2317,6 +2340,95 @@ mod tests {
             country,
             crate::db::traffic::UNKNOWN_COUNTRY,
             "an untrusted header cannot attest country"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Void visit analytics counts only HTML document responses (or a 304
+    /// whose Accept includes HTML), reading `resp_headers.Content-Type` from
+    /// the Caddy access line: PDFs/JSON downloads are not document views.
+    #[tokio::test]
+    async fn visit_analytics_requires_an_html_response() {
+        let dir = std::env::temp_dir().join(format!(
+            "noite-accesslog-visits-{}",
+            crate::models::new_id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (cfg, pool) = dim_test_pool(&dir).await;
+        let line = |uri: &str, status: i64, accept: &str, content_type: Option<&str>, ts: f64| {
+            let mut v = serde_json::json!({
+                "request": {
+                    "host": "blog.localhost",
+                    "uri": uri,
+                    "method": "GET",
+                    "client_ip": "203.0.113.9",
+                    "headers": {
+                        "User-Agent": ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"],
+                        "Sec-Fetch-Dest": ["document"],
+                        "Accept": [accept],
+                    },
+                },
+                "status": status,
+                "ts": ts,
+                "duration": 0.01,
+                "noite_upstream": "127.0.0.1:9001",
+                "noite_edge_upstream": "127.0.0.1:9001",
+            });
+            if let Some(content_type) = content_type {
+                v["resp_headers"] = serde_json::json!({
+                    "Content-Type": [content_type],
+                });
+            }
+            format!("{v}\n")
+        };
+        std::fs::write(
+            dir.join("access.log"),
+            format!(
+                "{}{}{}{}{}",
+                line(
+                    "/page",
+                    200,
+                    "text/html",
+                    Some("text/html; charset=utf-8"),
+                    1_767_225_600.0
+                ),
+                line(
+                    "/report.pdf",
+                    200,
+                    "text/html",
+                    Some("application/pdf"),
+                    1_767_225_601.0
+                ),
+                line(
+                    "/api/data",
+                    200,
+                    "text/html",
+                    Some("application/json; charset=utf-8"),
+                    1_767_225_602.0
+                ),
+                line(
+                    "/page",
+                    304,
+                    "text/html,application/xhtml+xml",
+                    None,
+                    1_767_225_603.0
+                ),
+                line("/page", 304, "application/json", None, 1_767_225_604.0),
+            ),
+        )
+        .expect("write log");
+        tick_one(&pool, &cfg).await;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT path, SUM(views) FROM metrics.traffic_visit_hour \
+             WHERE app_id = 'app-id' AND kind = 'document' GROUP BY path ORDER BY path",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("visit rows");
+        assert_eq!(
+            rows,
+            vec![("/page".to_string(), 2)],
+            "only HTML 200 and HTML-Accept 304 are document views"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

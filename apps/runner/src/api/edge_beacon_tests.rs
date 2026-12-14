@@ -430,3 +430,66 @@ async fn beacon_pageview_records_spa_dims_only() {
     assert!(dims.iter().all(|(_, _, n)| *n == 1), "{dims:?}");
     h.finish().await;
 }
+
+/// Beacon nav visit rows require the path to be a document view that day,
+/// forward Sec-CH-UA classification, and drop never-served paths.
+#[tokio::test]
+async fn beacon_pageview_nav_is_visit_gated_and_keeps_sec_ch_ua() {
+    let h = Harness::new().await;
+    let app = h.seed_app("beacon-visit").await;
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let secs = now_us / 1_000_000;
+    let bucket = crate::db::traffic_visit::hour_stamp(secs.div_euclid(3600) * 3600);
+    let day = crate::db::traffic::day_of_us(now_us);
+    let doc = crate::db::traffic_visit::VisitView {
+        host: HOST.to_string(),
+        path: "/pricing".to_string(),
+        kind: "document",
+        bot_label: "",
+        bot_group: "",
+        referrer: "google.com".to_string(),
+        country: "US".to_string(),
+        device: "desktop",
+        browser: "Chrome",
+        user_agent: UA.to_string(),
+    };
+    let mut conn = h.state.pool.acquire().await.expect("conn");
+    crate::db::traffic_visit::record_visit(&mut conn, &app.id, "", &bucket, day, &doc)
+        .await
+        .expect("document view");
+    drop(conn);
+
+    let mut headers = valid_headers(&app.id, None);
+    headers.push(("sec-ch-ua-mobile", "?1".to_string()));
+    headers.push(("sec-ch-ua", "\"Brave\";v=\"131\"".to_string()));
+    let body = "{\"type\":\"pageview\",\"path\":\"/pricing\",\"referrer\":\"https://www.google.com/search?q=secret\"}";
+    let (status, _) = beacon(&h, Some(loopback()), &headers, body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // A forged path never served as a document view writes no visit row.
+    let forged =
+        "{\"type\":\"pageview\",\"path\":\"/forged\",\"referrer\":\"https://evil.example/\"}";
+    let (status, _) = beacon(&h, Some(loopback()), &headers, forged).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT path, device, browser, country, referrer \
+         FROM metrics.traffic_visit_hour WHERE app_id = ? AND kind = 'nav'",
+    )
+    .bind(&app.id)
+    .fetch_all(&h.state.pool)
+    .await
+    .expect("nav visit rows");
+    assert_eq!(
+        rows,
+        vec![(
+            "/pricing".to_string(),
+            "mobile".to_string(),
+            "Brave".to_string(),
+            String::new(),
+            "google.com".to_string(),
+        )],
+        "only the served document path is counted, with Sec-CH-UA classification"
+    );
+    h.finish().await;
+}

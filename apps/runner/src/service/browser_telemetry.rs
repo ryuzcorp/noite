@@ -173,6 +173,12 @@ pub struct BeaconIdentity {
     /// The `Host` the visitor asked for (edge-forwarded), for the
     /// same-host origin proof.
     pub host: String,
+    /// Forwarded `Sec-CH-UA-Mobile` request hint (visitor-controlled, used
+    /// only for device classification like the access-log path).
+    pub sec_ch_ua_mobile: Option<String>,
+    /// Forwarded `Sec-CH-UA` request hint (visitor-controlled, used for
+    /// browser classification such as Brave).
+    pub sec_ch_ua: Option<String>,
 }
 
 /// How a beacon submission was refused, mapped 1:1 onto the wire status
@@ -389,6 +395,8 @@ pub async fn submit_beacon(
                 &event,
                 user_agent,
                 &identity.host,
+                identity.sec_ch_ua_mobile.as_deref(),
+                identity.sec_ch_ua.as_deref(),
             )
             .await
         }
@@ -438,6 +446,7 @@ async fn submit_error(
 /// The separate Void visit-analytics row (production only) also records the
 /// classified device/browser and raw user agent for `--by ua`, still with no
 /// visitor identity.
+#[allow(clippy::too_many_arguments)]
 async fn submit_pageview(
     state: &AppState,
     app_id: &str,
@@ -445,6 +454,8 @@ async fn submit_pageview(
     event: &serde_json::Value,
     user_agent: &str,
     host: &str,
+    sec_ch_ua_mobile: Option<&str>,
+    sec_ch_ua: Option<&str>,
 ) -> Result<BeaconOutcome, BeaconRejection> {
     let raw_path = event.get("path").and_then(|p| p.as_str()).unwrap_or("");
     if !raw_path.starts_with('/') {
@@ -490,6 +501,8 @@ async fn submit_pageview(
     .map_err(|_| BeaconRejection::Internal)?;
     // Void visit analytics counts client navigations (`nav`) on production
     // only, and drops upright monitors like the access-log classifier.
+    // The beacon path must already be a document view for the app that day
+    // and beacon rows never register new dimension keys (`record_beacon_nav`).
     if environment_id.is_empty() {
         let visit = crate::db::traffic_visit::nav_visit(
             host,
@@ -497,9 +510,11 @@ async fn submit_pageview(
             referrer_raw.unwrap_or_default(),
             user_agent,
             None,
+            sec_ch_ua_mobile,
+            sec_ch_ua,
         );
         if visit.bot_group != "monitor" {
-            crate::db::traffic_visit::record_visit(
+            crate::db::traffic_visit::record_beacon_nav(
                 &mut conn,
                 app_id,
                 environment_id,

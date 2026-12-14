@@ -1,26 +1,33 @@
 //! Visit analytics storage for the stock `void` CLI (`void project analytics`).
 //!
 //! Void counts page views server-side from request headers (no script or
-//! cookie): a successful GET document navigation (including 304), excluding
-//! prefetches and upright monitors. It records the query-less path, host,
-//! referrer host, country, device, browser, recognized bot name and the raw
-//! user agent (bounded to Void's 512 bytes). This module ports that
-//! classification (including Void's curated bot table so bot labels and
-//! categories match `@void/edge/visit-analytics`) and stores one aggregated
-//! row per view cell in `metrics.traffic_visit_hour`.
+//! cookie): a successful GET document navigation (an HTML response, or a 304
+//! with an HTML `Accept`) excluding prefetches and upright monitors. It
+//! records the query-less path, host, referrer host, country, device, browser,
+//! recognized bot name and the raw user agent (bounded to Void's 512 bytes).
+//! This module ports that classification (including Void's curated bot table
+//! so bot labels and categories match `@void/edge/visit-analytics`) and
+//! stores one aggregated row per view cell in `metrics.traffic_visit_hour`.
 //!
-//! Cardinality is bounded per `(app, environment, UTC day)` so a hostile or
-//! long-tail site cannot grow the table without bound:
+//! Cardinality is bounded per `(app, environment, UTC hour)`, like the hourly
+//! breakdown caps elsewhere, so a flood in one hour cannot exhaust a whole
+//! day's budget and a hostile or long-tail site cannot grow the table without
+//! bound:
 //!
 //! - [`MAX_VISIT_KEYS_PER_DIM`] (100) distinct values each for `host`,
 //!   `path`, `referrer` and `user_agent`; later values fold into
 //!   [`OTHER_KEY`] `(other)`. The accepted keys are tracked in
-//!   `metrics.traffic_visit_key` so the check is a primary-key probe.
-//! - [`MAX_VISIT_CELLS_PER_DAY`] (2000) distinct cells per day; once reached,
-//!   new cells fold into one coarse `(other)` row per `(hour, kind, traffic)`
+//!   `metrics.traffic_visit_key` (keyed by hour) so the check is a
+//!   primary-key probe.
+//! - [`MAX_VISIT_CELLS_PER_HOUR`] (500) distinct cells per hour; once reached,
+//!   new cells fold into one coarse `(other)` row per `(kind, traffic)`
 //!   (bot rows also fold their label/group to `Other bot`/`other`).
 //! - Bot labels come from the curated parser table (bounded), countries are
 //!   2-letter codes, and device/browser are fixed labels.
+//!
+//! Worst-case storage is bounded by the caps above: <= 100*4 key rows and
+//! 500*24 = 12k cell rows per app/day, each cell at most the 512-byte
+//! path/user-agent caps.
 //!
 //! The raw user agent is the only visitor-controlled string stored verbatim
 //! (truncated to 512 bytes) — that is what `--by ua` groups by. It never
@@ -31,6 +38,17 @@
 //! the project's analytics switch (`project_browser_telemetry`) is on. Reads
 //! are production-only (`environment_id = ''`), matching Void, which excludes
 //! preview deployments from page views.
+//!
+//! Beacon `nav` rows carry residual trust: the edge beacon's same-host proof
+//! and forwarded visitor headers (`Origin`, `Sec-Fetch-Site`, `User-Agent`,
+//! `Sec-CH-UA`) are visitor-controlled. [`record_beacon_nav`] therefore only
+//! accepts a nav whose path was already served as a document view for the app
+//! that UTC day, and it never registers new `host`/`referrer`/`user_agent`
+//! dimension keys (unknown values fold into `(other)`). A forger can still
+//! inflate views of an already-served path, but cannot mint arbitrary paths or
+//! spend a dimension's key budget. Beacon navs also carry no country: the
+//! beacon intake has no peer-IP trust context for `Cf-Ipcountry` (unlike the
+//! Caddy access log), so country stays empty for them.
 
 use chrono::{DateTime, Utc};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -41,10 +59,10 @@ pub const MAX_VISIT_PATH_BYTES: usize = 512;
 pub const MAX_VISIT_UA_BYTES: usize = 512;
 /// Longest host or referrer host kept, in bytes.
 pub const MAX_VISIT_HOST_BYTES: usize = 256;
-/// Distinct values kept per (app, environment, day, dimension).
+/// Distinct values kept per (app, environment, hour, dimension).
 pub const MAX_VISIT_KEYS_PER_DIM: i64 = 100;
-/// Distinct cells kept per (app, environment, day).
-pub const MAX_VISIT_CELLS_PER_DAY: i64 = 2000;
+/// Distinct cells kept per (app, environment, hour).
+pub const MAX_VISIT_CELLS_PER_HOUR: i64 = 500;
 /// Overflow bucket for capped dimensions and cells.
 pub const OTHER_KEY: &str = "(other)";
 
@@ -386,7 +404,17 @@ pub fn normalize_visit_host(raw: &str) -> String {
         return truncate_bytes(host, MAX_VISIT_HOST_BYTES);
     }
     let lower = trimmed.to_ascii_lowercase();
-    let bare = lower.split_once(':').map(|(h, _)| h).unwrap_or(&lower);
+    let bare = if lower.starts_with('[') {
+        lower
+            .split_once(']')
+            .map(|(inner, _)| format!("{inner}]"))
+            .unwrap_or_else(|| lower.clone())
+    } else {
+        lower
+            .split_once(':')
+            .map(|(h, _)| h.to_string())
+            .unwrap_or_else(|| lower.clone())
+    };
     let bare = bare.trim_end_matches('.');
     truncate_bytes(bare.to_string(), MAX_VISIT_HOST_BYTES)
 }
@@ -418,7 +446,10 @@ pub fn visit_referrer_of(referer: Option<&str>, host: &str) -> String {
     let host_part = if authority.starts_with('[') {
         authority
             .split_once(']')
-            .map(|(inner, _)| format!("{inner}]"))
+            .map(|(inner, _)| {
+                let inner = inner.strip_prefix('[').unwrap_or(inner);
+                format!("[{inner}]")
+            })
             .unwrap_or_else(|| authority.to_string())
     } else {
         authority
@@ -467,6 +498,9 @@ pub struct VisitRequest<'a> {
     pub accept: Option<&'a str>,
     pub referer: Option<&'a str>,
     pub user_agent: Option<&'a str>,
+    /// Response `Content-Type` from the Caddy access log (`resp_headers`):
+    /// Void counts only HTML responses (plus 304 with an HTML `Accept`).
+    pub content_type: Option<&'a str>,
     pub country: Option<&'a str>,
     pub sec_ch_ua_mobile: Option<&'a str>,
     pub sec_ch_ua: Option<&'a str>,
@@ -484,6 +518,20 @@ fn is_prefetch(req: &VisitRequest<'_>) -> bool {
 
 fn is_counted_status(status: i64) -> bool {
     status == 304 || ((200..300).contains(&status) && status != 204 && status != 206)
+}
+
+/// Whether a response `Content-Type` names HTML (its media type only),
+/// matching Void's `isHtmlResponse`: `text/html; charset=utf-8` counts,
+/// `application/pdf` / `application/json` do not.
+fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("text/html")
+    })
 }
 
 /// Classify one access-log request as a Void page view: a successful GET
@@ -507,10 +555,14 @@ pub fn classify_visit(req: &VisitRequest<'_>) -> Option<VisitView> {
     if mode.is_some_and(|v| !v.eq_ignore_ascii_case("navigate")) {
         return None;
     }
+    // Void's isDocumentRequest: an HTML response, or a 304 whose request
+    // accepts HTML (a browser revalidation). Downloads (PDF/JSON/files) are
+    // not document views even with `Accept: text/html`.
     let accept_html = req
         .accept
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
-    if dest.is_none() && !accept_html {
+    let document = is_html_content_type(req.content_type) || (req.status == 304 && accept_html);
+    if !document {
         return None;
     }
     let parsed = parse_user_agent(req.user_agent, req.sec_ch_ua_mobile, req.sec_ch_ua);
@@ -538,15 +590,18 @@ pub fn classify_visit(req: &VisitRequest<'_>) -> Option<VisitView> {
 
 /// Build a client-navigation (`nav`) view from the browser beacon. The
 /// beacon intake has already proved same-host origin and dropped bots.
+/// `sec_ch_ua_mobile`/`sec_ch_ua` are the forwarded client hints.
 pub fn nav_visit(
     host: &str,
     path: &str,
     referrer: &str,
     user_agent: &str,
     country: Option<&str>,
+    sec_ch_ua_mobile: Option<&str>,
+    sec_ch_ua: Option<&str>,
 ) -> VisitView {
     let host = normalize_visit_host(host);
-    let parsed = parse_user_agent(Some(user_agent), None, None);
+    let parsed = parse_user_agent(Some(user_agent), sec_ch_ua_mobile, sec_ch_ua);
     VisitView {
         referrer: visit_referrer_of(
             if referrer.is_empty() {
@@ -580,10 +635,10 @@ pub async fn analytics_enabled(conn: &mut SqliteConnection, app_id: &str) -> sql
     Ok(row.is_none_or(|(enabled,)| enabled != 0))
 }
 
-/// Fold one view into `traffic_visit_hour` inside the caller's transaction.
-/// Applies the day's per-dimension key caps (via `traffic_visit_key`) and the
-/// per-day cell cap before upserting, so the table's cardinality is bounded
-/// no matter what a visitor sends.
+/// Fold one access-log view into `traffic_visit_hour` inside the caller's
+/// transaction. Applies the hour's per-dimension key caps (via
+/// `traffic_visit_key`) and per-hour cell cap before upserting, so the
+/// table's cardinality is bounded no matter what a visitor sends.
 pub async fn record_visit(
     conn: &mut SqliteConnection,
     app_id: &str,
@@ -592,7 +647,49 @@ pub async fn record_visit(
     day: i64,
     view: &VisitView,
 ) -> sqlx::Result<()> {
-    // 1. Bound the four unbounded string dimensions per (app, env, day).
+    record_visit_with(conn, app_id, environment_id, bucket_hour, day, view, true).await
+}
+
+/// Record a beacon-sourced `nav` view only when `view.path` was already
+/// served as a document view for the app that UTC day, and without
+/// registering new `host`/`referrer`/`user_agent` dimension keys (unknown
+/// values fold into `(other)`). Returns whether the view was recorded.
+pub async fn record_beacon_nav(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    environment_id: &str,
+    bucket_hour: &str,
+    day: i64,
+    view: &VisitView,
+) -> sqlx::Result<bool> {
+    let served_as_document: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM metrics.traffic_visit_hour \
+         WHERE app_id = ? AND environment_id = ? AND day = ? AND path = ? \
+           AND kind = 'document')",
+    )
+    .bind(app_id)
+    .bind(environment_id)
+    .bind(day)
+    .bind(&view.path)
+    .fetch_one(&mut *conn)
+    .await?;
+    if served_as_document == 0 {
+        return Ok(false);
+    }
+    record_visit_with(conn, app_id, environment_id, bucket_hour, day, view, false).await?;
+    Ok(true)
+}
+
+async fn record_visit_with(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    environment_id: &str,
+    bucket_hour: &str,
+    day: i64,
+    view: &VisitView,
+    allow_new_keys: bool,
+) -> sqlx::Result<()> {
+    // 1. Bound the four unbounded string dimensions per (app, env, hour).
     let candidates: [(&str, &str); 4] = [
         ("host", view.host.as_str()),
         ("path", view.path.as_str()),
@@ -607,25 +704,31 @@ pub async fn record_visit(
         .push_bind(app_id)
         .push(" AND t.environment_id = ")
         .push_bind(environment_id)
-        .push(" AND t.day = ")
-        .push_bind(day)
+        .push(" AND t.bucket_hour = ")
+        .push_bind(bucket_hour)
         .push(" AND t.dim = i.dim AND t.key = i.key), (SELECT COUNT(*) FROM metrics.traffic_visit_key t WHERE t.app_id = ")
         .push_bind(app_id)
         .push(" AND t.environment_id = ")
         .push_bind(environment_id)
-        .push(" AND t.day = ")
-        .push_bind(day)
+        .push(" AND t.bucket_hour = ")
+        .push_bind(bucket_hour)
         .push(" AND t.dim = i.dim) FROM incoming i ORDER BY i.idx");
     let found: Vec<(i64, i64)> = qb.build_query_as().fetch_all(&mut *conn).await?;
     let mut keys: Vec<String> = Vec::with_capacity(4);
     let mut new_keys: Vec<(&str, &str)> = Vec::new();
     for (idx, (exists, count)) in found.into_iter().enumerate() {
         let (dim, key) = candidates[idx];
-        if exists != 0 || count < MAX_VISIT_KEYS_PER_DIM {
+        if exists != 0 {
             keys.push(key.to_string());
-            if exists == 0 && key != OTHER_KEY {
+        } else if allow_new_keys && count < MAX_VISIT_KEYS_PER_DIM {
+            keys.push(key.to_string());
+            if key != OTHER_KEY {
                 new_keys.push((dim, key));
             }
+        } else if !allow_new_keys && dim == "path" {
+            // The beacon path was already validated against this day's
+            // document views; keep it without spending the hourly key budget.
+            keys.push(key.to_string());
         } else {
             keys.push(OTHER_KEY.to_string());
         }
@@ -633,12 +736,12 @@ pub async fn record_visit(
     if !new_keys.is_empty() {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "INSERT OR IGNORE INTO metrics.traffic_visit_key \
-             (app_id, environment_id, day, dim, key) ",
+             (app_id, environment_id, bucket_hour, dim, key) ",
         );
         qb.push_values(new_keys.iter(), |mut b, (dim, key)| {
             b.push_bind(app_id)
                 .push_bind(environment_id)
-                .push_bind(day)
+                .push_bind(bucket_hour)
                 .push_bind(*dim)
                 .push_bind(*key);
         });
@@ -657,9 +760,9 @@ pub async fn record_visit(
         view.browser.to_string(),
     );
 
-    // 2. Bound the total cells per day: a new cell past the cap folds into a
-    //    coarse per-hour `(other)` row (keeping kind and traffic so totals and
-    //    the human/bot split stay exact).
+    // 2. Bound the total cells per hour: a new cell past the cap folds into a
+    //    coarse `(other)` row for that hour (keeping kind and traffic so
+    //    totals and the human/bot split stay exact).
     let row_exists: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM metrics.traffic_visit_hour \
          WHERE app_id = ? AND environment_id = ? AND bucket_hour = ? AND host = ? \
@@ -690,16 +793,16 @@ pub async fn record_visit(
         user_agent.as_str(),
     );
     if row_exists == 0 {
-        let day_cells: i64 = sqlx::query_scalar(
+        let hour_cells: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM metrics.traffic_visit_hour \
-             WHERE app_id = ? AND environment_id = ? AND day = ?",
+             WHERE app_id = ? AND environment_id = ? AND bucket_hour = ?",
         )
         .bind(app_id)
         .bind(environment_id)
-        .bind(day)
+        .bind(bucket_hour)
         .fetch_one(&mut *conn)
         .await?;
-        if day_cells >= MAX_VISIT_CELLS_PER_DAY {
+        if hour_cells >= MAX_VISIT_CELLS_PER_HOUR {
             host = OTHER_KEY;
             path = OTHER_KEY;
             referrer = OTHER_KEY;
@@ -743,16 +846,29 @@ pub async fn record_visit(
     Ok(())
 }
 
-/// One grouped series row over the hourly visit table.
+/// One grouped total-series row (human+bot by report bucket, kind, traffic).
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct VisitSeriesRow {
-    pub bucket_hour: String,
+    pub bucket: i64,
     pub kind: String,
     pub traffic: String,
+    pub views: i64,
+}
+
+/// One grouped bot-label series row (bot views by report bucket and label).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct VisitBotSeriesRow {
+    pub bucket: i64,
     pub bot_label: String,
     pub bot_group: String,
     pub views: i64,
 }
+
+/// Hard bounds on `load_series` output rows: totals are at most
+/// 90 buckets * 2 kinds * 2 traffic classes = 360 (< 512); bot labels are the
+/// curated parser set (~100) per bucket, well under 16 384.
+pub const MAX_SERIES_TOTAL_ROWS: i64 = 512;
+pub const MAX_SERIES_BOT_ROWS: i64 = 16_384;
 
 /// Exact host/path filters shared by the visit reads; `traffic` is
 /// `Some("human")`/`Some("bot")` or `None` for all (series ignores it).
@@ -778,28 +894,65 @@ fn traffic_filter(qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filters: &VisitFilt
     }
 }
 
-/// Production page-view series rows grouped by hour, kind, traffic class and
-/// bot label/group. `host` and `path` are exact filters.
+/// Production page-view series rows aggregated directly into report buckets
+/// (`bucket_seconds`, returned as the bucket's epoch-second start): totals by
+/// `(bucket, kind, traffic)` plus bot-label rows by `(bucket, label, group)`.
+/// Both queries have hard output bounds ([`MAX_SERIES_TOTAL_ROWS`], and
+/// [`MAX_SERIES_BOT_ROWS`] ordered by views descending so a future label table
+/// growth cannot unboundedly scan into memory).
 pub async fn load_series(
     pool: &SqlitePool,
     app_id: &str,
     since_hour: &str,
+    bucket_seconds: i64,
     filters: &VisitFilter<'_>,
-) -> sqlx::Result<Vec<VisitSeriesRow>> {
-    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT bucket_hour, kind, traffic, bot_label, bot_group, SUM(views) AS views \
-         FROM metrics.traffic_visit_hour \
-         WHERE app_id = ",
-    );
-    qb.push_bind(app_id.to_string())
+) -> sqlx::Result<(Vec<VisitSeriesRow>, Vec<VisitBotSeriesRow>)> {
+    let mut totals = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT (unixepoch(bucket_hour) / ");
+    totals
+        .push_bind(bucket_seconds)
+        .push(") * ")
+        .push_bind(bucket_seconds)
+        .push(
+            " AS bucket, kind, traffic, SUM(views) AS views \
+               FROM metrics.traffic_visit_hour WHERE app_id = ",
+        )
+        .push_bind(app_id.to_string())
         .push(" AND environment_id = '' AND bucket_hour >= ")
         .push_bind(since_hour.to_string());
-    series_filter(&mut qb, filters);
-    qb.push(
-        " GROUP BY bucket_hour, kind, traffic, bot_label, bot_group \
-         ORDER BY bucket_hour, kind, traffic, bot_label, bot_group",
-    );
-    qb.build_query_as::<VisitSeriesRow>().fetch_all(pool).await
+    series_filter(&mut totals, filters);
+    totals
+        .push(
+            " GROUP BY bucket, kind, traffic \
+             ORDER BY bucket, kind, traffic LIMIT ",
+        )
+        .push_bind(MAX_SERIES_TOTAL_ROWS);
+    let totals = totals
+        .build_query_as::<VisitSeriesRow>()
+        .fetch_all(pool)
+        .await?;
+
+    let mut bots = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT (unixepoch(bucket_hour) / ");
+    bots.push_bind(bucket_seconds)
+        .push(") * ")
+        .push_bind(bucket_seconds)
+        .push(
+            " AS bucket, bot_label, bot_group, SUM(views) AS views \
+               FROM metrics.traffic_visit_hour WHERE app_id = ",
+        )
+        .push_bind(app_id.to_string())
+        .push(" AND environment_id = '' AND bucket_hour >= ")
+        .push_bind(since_hour.to_string());
+    series_filter(&mut bots, filters);
+    bots.push(
+        " AND traffic = 'bot' GROUP BY bucket, bot_label, bot_group \
+               ORDER BY SUM(views) DESC, bucket, bot_label, bot_group LIMIT ",
+    )
+    .push_bind(MAX_SERIES_BOT_ROWS);
+    let bot_rows = bots
+        .build_query_as::<VisitBotSeriesRow>()
+        .fetch_all(pool)
+        .await?;
+    Ok((totals, bot_rows))
 }
 
 /// A fixed top-list dimension of the visit report.
@@ -960,6 +1113,7 @@ mod tests {
             accept: Some("text/html"),
             referer: Some("https://www.google.com/search?q=secret"),
             user_agent: Some(ua),
+            content_type: Some("text/html; charset=utf-8"),
             country: Some("de"),
             sec_ch_ua_mobile: None,
             sec_ch_ua: None,
@@ -1043,7 +1197,48 @@ mod tests {
         let mut revalidate = request("Mozilla/5.0 Chrome/131.0", "/post");
         revalidate.status = 304;
         revalidate.sec_fetch_dest = None;
-        assert!(classify_visit(&revalidate).is_some(), "304 counts");
+        revalidate.content_type = None;
+        revalidate.accept = Some("text/html,application/xhtml+xml");
+        assert!(
+            classify_visit(&revalidate).is_some(),
+            "304 counts with HTML Accept"
+        );
+
+        let mut revalidate_json = request("Mozilla/5.0 Chrome/131.0", "/api");
+        revalidate_json.status = 304;
+        revalidate_json.sec_fetch_dest = None;
+        revalidate_json.content_type = None;
+        revalidate_json.accept = Some("application/json");
+        assert!(
+            classify_visit(&revalidate_json).is_none(),
+            "304 without HTML Accept is not a view"
+        );
+
+        let mut pdf = request("Mozilla/5.0 Chrome/131.0", "/report.pdf");
+        pdf.content_type = Some("application/pdf");
+        assert!(classify_visit(&pdf).is_none(), "PDF downloads do not count");
+
+        let mut json = request("Mozilla/5.0 Chrome/131.0", "/data.json");
+        json.content_type = Some("application/json; charset=utf-8");
+        assert!(
+            classify_visit(&json).is_none(),
+            "JSON is not a document view"
+        );
+
+        let mut html_no_accept = request("Mozilla/5.0 Chrome/131.0", "/page");
+        html_no_accept.accept = None;
+        html_no_accept.sec_fetch_dest = None;
+        assert!(
+            classify_visit(&html_no_accept).is_some(),
+            "HTML response counts without an Accept header"
+        );
+
+        let mut missing_ct = request("Mozilla/5.0 Chrome/131.0", "/page");
+        missing_ct.content_type = None;
+        assert!(
+            classify_visit(&missing_ct).is_none(),
+            "200 without an HTML Content-Type is not a document view"
+        );
 
         let monitor = request("Pingdom.com_bot_version_1.4", "/post");
         assert!(classify_visit(&monitor).is_none(), "monitors are dropped");
@@ -1073,6 +1268,16 @@ mod tests {
             ""
         );
         assert_eq!(visit_referrer_of(None, "blog.example.com"), "");
+        assert_eq!(
+            visit_referrer_of(Some("http://[::1]:8080/x"), "blog.example.com"),
+            "[::1]"
+        );
+        assert_eq!(
+            visit_referrer_of(Some("http://[::1]:8080/x"), "[::1]"),
+            "",
+            "IPv6 referrer compares same-host correctly"
+        );
+        assert_eq!(normalize_visit_host("[::1]:8443"), "[::1]");
         assert_eq!(visit_country_of(Some("us")), "US");
         assert_eq!(visit_country_of(Some("XX")), "");
         assert_eq!(visit_country_of(Some("T1")), "");
@@ -1134,7 +1339,7 @@ mod tests {
         .fetch_one(&mut *conn)
         .await
         .expect("count");
-        assert_eq!(kept, 100, "path cap is 100 keys per day");
+        assert_eq!(kept, 100, "path cap is 100 keys per hour");
         let other: i64 = sqlx::query_scalar(
             "SELECT SUM(views) FROM metrics.traffic_visit_hour \
              WHERE app_id='app-1' AND path = '(other)'",
@@ -1144,12 +1349,12 @@ mod tests {
         .expect("other");
         assert_eq!(other, 20, "overflow views land in (other)");
 
-        // The per-day cell cap (2000) folds new cells into coarse rows.
+        // The per-hour cell cap (500) folds new cells into coarse rows.
         let mut total_views: i64 = 120;
         let path = "/p000";
-        for i in 0..2100 {
-            // 100 distinct user agents x 100 referrers all fit the per-dim
-            // caps, so their combinations reach the per-day cell cap.
+        for i in 0..700 {
+            // 100 distinct user agents x referrers fit the per-dim caps, so
+            // their combinations reach the per-hour cell cap.
             let ua = format!("Agent{}", i % 100);
             let mut v = view(path, "Mozilla/5.0 Chrome/131.0");
             v.user_agent = ua;
@@ -1166,8 +1371,8 @@ mod tests {
         .await
         .expect("cells");
         assert!(
-            cells <= MAX_VISIT_CELLS_PER_DAY + 8,
-            "cells stay bounded, got {cells}"
+            cells <= MAX_VISIT_CELLS_PER_HOUR + 8,
+            "cells stay bounded per hour, got {cells}"
         );
         let sum: i64 = sqlx::query_scalar(
             "SELECT SUM(views) FROM metrics.traffic_visit_hour WHERE app_id='app-1'",
@@ -1176,6 +1381,34 @@ mod tests {
         .await
         .expect("sum");
         assert_eq!(sum, total_views, "no view is lost to folding");
+
+        // The key budget resets on the next hour instead of staying exhausted
+        // for the rest of the UTC day.
+        let next_hour = hour_stamp(20_000 * 86_400 + 8 * 3600);
+        for i in 0..120 {
+            let v = view(&format!("/n{i:03}"), "Mozilla/5.0 Chrome/131.0");
+            record_visit(&mut conn, "app-1", "", &next_hour, day, &v)
+                .await
+                .expect("record next hour");
+        }
+        let next_kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT path) FROM metrics.traffic_visit_hour \
+             WHERE app_id='app-1' AND bucket_hour = ? AND path <> '(other)'",
+        )
+        .bind(&next_hour)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("next hour count");
+        assert_eq!(next_kept, 100, "each hour gets its own 100-key budget");
+        let next_other: i64 = sqlx::query_scalar(
+            "SELECT SUM(views) FROM metrics.traffic_visit_hour \
+             WHERE app_id='app-1' AND bucket_hour = ? AND path = '(other)'",
+        )
+        .bind(&next_hour)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("next hour other");
+        assert_eq!(next_other, 20);
 
         // The analytics switch gates writes in the access-log hook.
         assert!(analytics_enabled(&mut conn, "app-1")
@@ -1254,5 +1487,129 @@ mod tests {
             .await
             .expect("top pages");
         assert_eq!(top, vec![("/a".to_string(), 3), ("/b".to_string(), 1)]);
+
+        // Series aggregate into the requested bucket size and include bot
+        // label rows.
+        let mut bot = view("/a", "GPTBot/1.2");
+        bot.user_agent = "GPTBot/1.2".into();
+        record_visit(&mut conn, "app-2", "", &hour, day, &bot)
+            .await
+            .expect("bot");
+        let (totals, bots) = load_series(pool, "app-2", &hour, 3600, &filter)
+            .await
+            .expect("series");
+        let human_doc: i64 = totals
+            .iter()
+            .filter(|row| row.kind == "document" && row.traffic == "human")
+            .map(|row| row.views)
+            .sum();
+        assert_eq!(human_doc, 4);
+        let bot_doc: i64 = totals
+            .iter()
+            .filter(|row| row.kind == "document" && row.traffic == "bot")
+            .map(|row| row.views)
+            .sum();
+        assert_eq!(bot_doc, 1);
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].bot_label, "GPTBot");
+        assert_eq!(bots[0].bot_group, "ai");
+        assert_eq!(bots[0].views, 1);
+    }
+
+    #[tokio::test]
+    async fn beacon_navs_need_a_document_path_and_do_not_register_keys() {
+        let db = FileDb::new().await;
+        let pool = &db.pool;
+        seed_app(pool, "app-beacon").await;
+        let hour = hour_stamp(20_000 * 86_400 + 7 * 3600);
+        let next_hour = hour_stamp(20_000 * 86_400 + 8 * 3600);
+        let day = 20_000;
+        let mut conn = pool.acquire().await.expect("conn");
+
+        // A nav to a path never served as a document view is dropped before
+        // touching the table (no keys, no cells).
+        let never = nav_visit(
+            "blog.example.com",
+            "/never",
+            "https://forged.example/",
+            "ForgeAgent/1.0",
+            None,
+            Some("?1"),
+            Some("\"Brave\";v=\"1\""),
+        );
+        assert!(
+            !record_beacon_nav(&mut conn, "app-beacon", "", &hour, day, &never)
+                .await
+                .expect("gate")
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM metrics.traffic_visit_hour WHERE app_id='app-beacon'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("count");
+        assert_eq!(count, 0, "unserved beacon path writes nothing");
+
+        // Serve /app as a document, then a beacon nav for /app in a later
+        // hour: accepted, keeps the validated path, folds forged new
+        // referrer/user-agent keys into (other), and forwards Sec-CH-UA.
+        let doc = view("/app", "Mozilla/5.0 Chrome/131.0");
+        record_visit(&mut conn, "app-beacon", "", &hour, day, &doc)
+            .await
+            .expect("doc");
+        let nav = nav_visit(
+            "blog.example.com",
+            "/app",
+            "https://forged.example/",
+            "Mozilla/5.0 Chrome/131.0 Safari/537.36",
+            None,
+            Some("?1"),
+            Some("\"Brave\";v=\"131\""),
+        );
+        assert!(
+            record_beacon_nav(&mut conn, "app-beacon", "", &next_hour, day, &nav)
+                .await
+                .expect("nav accepted")
+        );
+        let row: (String, String, String, String, String, String) = sqlx::query_as(
+            "SELECT kind, path, referrer, user_agent, device, browser \
+             FROM metrics.traffic_visit_hour \
+             WHERE app_id='app-beacon' AND bucket_hour = ? AND kind = 'nav'",
+        )
+        .bind(&next_hour)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("nav row");
+        assert_eq!(
+            row,
+            (
+                "nav".to_string(),
+                "/app".to_string(),
+                OTHER_KEY.to_string(),
+                OTHER_KEY.to_string(),
+                "mobile".to_string(),
+                "Brave".to_string(),
+            )
+        );
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM metrics.traffic_visit_key \
+             WHERE app_id='app-beacon' AND key IN ('forged.example', 'Mozilla/5.0 Chrome/131.0 Safari/537.36')",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("keys");
+        assert_eq!(leaked, 0, "beacon cannot register new dimension keys");
+        let next_path_key: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM metrics.traffic_visit_key \
+             WHERE app_id='app-beacon' AND bucket_hour = ? AND dim = 'path'",
+        )
+        .bind(&next_hour)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("path key");
+        assert_eq!(
+            next_path_key, 0,
+            "validated beacon path is kept without spending the key budget"
+        );
     }
 }

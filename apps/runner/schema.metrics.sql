@@ -274,13 +274,17 @@ CREATE TABLE IF NOT EXISTS metrics.traffic_visitor_counter (
 -- visit report and `--by path|ua` breakdown read exact counts scoped by
 -- host/path/traffic. Only production rows (environment_id = '') are written,
 -- but the table is keyed like the rest of telemetry so deletes/prunes cover
--- it. Bounded cardinality, per (app, environment, UTC day):
+-- it. Bounded cardinality per (app, environment, UTC hour), matching the
+-- hourly breakdown caps elsewhere (so a flood in one hour cannot exhaust a
+-- whole day's budget):
 --   * traffic_visit_key keeps at most 100 distinct values for each of
 --     host, path, referrer and user_agent; later values fold to `(other)`;
---   * at most 2000 distinct cells; later views fold into one coarse
---     `(other)` cell per (hour, kind, traffic);
+--   * at most 500 distinct cells per hour; later views fold into one coarse
+--     `(other)` cell per (kind, traffic) for that hour;
 --   * bot labels come from the curated parser table, countries are 2-letter
 --     codes, device/browser are fixed labels.
+-- Worst-case storage is <= 100*4 key rows + 500*24 = 12k cell rows per app/day,
+-- each cell bounded by the 512-byte path/UA caps.
 -- The raw user agent is stored truncated to 512 bytes (Void's own cap).
 CREATE TABLE IF NOT EXISTS metrics.traffic_visit_hour (
   app_id TEXT NOT NULL,
@@ -307,8 +311,8 @@ CREATE INDEX IF NOT EXISTS metrics.idx_traffic_visit_hour_day
 CREATE TABLE IF NOT EXISTS metrics.traffic_visit_key (
   app_id TEXT NOT NULL,
   environment_id TEXT NOT NULL DEFAULT '',
-  day INTEGER NOT NULL,
+  bucket_hour TEXT NOT NULL,
   dim TEXT NOT NULL,
   key TEXT NOT NULL,
-  PRIMARY KEY (app_id, environment_id, day, dim, key)
+  PRIMARY KEY (app_id, environment_id, bucket_hour, dim, key)
 );

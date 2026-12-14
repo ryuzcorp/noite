@@ -16,7 +16,9 @@
 //! `project_browser_telemetry` setting. Reports cover production only
 //! (`environment_id = ''`), matching Void's exclusion of previews.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Bytes,
@@ -33,7 +35,7 @@ use crate::{
     authority::{self, Access, Scope},
     db::{
         self,
-        traffic_visit::{self, VisitBreakdownColumn, VisitFilter, VisitSeriesRow, VisitTopList},
+        traffic_visit::{self, VisitBreakdownColumn, VisitFilter, VisitTopList},
     },
     models::App,
     service, AppState,
@@ -289,12 +291,6 @@ fn without_www(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
-fn parse_hour(stamp: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(stamp)
-        .ok()
-        .map(|d| d.timestamp())
-}
-
 struct BotLabel {
     key: String,
     name: String,
@@ -364,31 +360,136 @@ pub struct BreakdownQuery {
     limit: Option<String>,
 }
 
-#[allow(clippy::result_large_err)]
-async fn top_or_unavailable(
+/// Short-TTL response cache for analytics reports: repeated polls of the same
+/// project/range/filter reuse the computed body for 60 s (upstream Void does
+/// the same) instead of rescanning up to 90 days of the shared SQLite pool.
+/// The setting fields (`enabled`/`settingPending`) are always live and
+/// overwritten on every response; expired entries are kept briefly for stale
+/// fallback when a query fails, and the map is capped.
+const REPORT_CACHE_TTL: Duration = Duration::from_secs(60);
+const REPORT_CACHE_KEEP: Duration = Duration::from_secs(600);
+const REPORT_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReportCacheKey {
+    app_id: String,
+    report: &'static str,
+    range: &'static str,
+    host: Option<String>,
+    path: Option<String>,
+    traffic: &'static str,
+    hosts: Vec<String>,
+    by: Vec<&'static str>,
+    limit: i64,
+}
+
+#[derive(Clone)]
+struct ReportCacheEntry {
+    body: Value,
+    inserted: Instant,
+    cached_at: DateTime<Utc>,
+}
+
+static REPORT_CACHE: LazyLock<Mutex<HashMap<ReportCacheKey, ReportCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[allow(clippy::too_many_arguments)]
+fn report_cache_key(
+    app_id: &str,
+    report: &'static str,
+    range: &'static str,
+    host: Option<&str>,
+    path: Option<&str>,
+    traffic: &'static str,
+    hosts: &[String],
+    by: &[VisitBreakdownColumn],
+    limit: i64,
+) -> ReportCacheKey {
+    ReportCacheKey {
+        app_id: app_id.to_string(),
+        report,
+        range,
+        host: host.map(str::to_string),
+        path: path.map(str::to_string),
+        traffic,
+        hosts: hosts.to_vec(),
+        by: by.iter().map(|column| column.id()).collect(),
+        limit,
+    }
+}
+
+fn report_cache_get_fresh(key: &ReportCacheKey) -> Option<Value> {
+    let guard = REPORT_CACHE.lock().ok()?;
+    let entry = guard.get(key)?;
+    (entry.inserted.elapsed() < REPORT_CACHE_TTL).then(|| entry.body.clone())
+}
+
+fn report_cache_get_stale(key: &ReportCacheKey) -> Option<(Value, DateTime<Utc>)> {
+    let guard = REPORT_CACHE.lock().ok()?;
+    let entry = guard.get(key)?;
+    (entry.inserted.elapsed() < REPORT_CACHE_KEEP).then(|| (entry.body.clone(), entry.cached_at))
+}
+
+fn report_cache_put(key: ReportCacheKey, body: &Value) {
+    let Ok(mut guard) = REPORT_CACHE.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.retain(|_, entry| now.duration_since(entry.inserted) < REPORT_CACHE_KEEP);
+    if guard.len() >= REPORT_CACHE_MAX_ENTRIES {
+        if let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.inserted)
+            .map(|(key, _)| key.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        key,
+        ReportCacheEntry {
+            body: body.clone(),
+            inserted: now,
+            cached_at: Utc::now(),
+        },
+    );
+}
+
+fn cached_response(mut body: Value, enabled: bool) -> Response {
+    body["enabled"] = json!(enabled);
+    body["settingPending"] = json!(false);
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// On a report query failure serve the last cached body (marked `stale` with
+/// the stock CLI's `rate_limited` shape) when there is one, else 503.
+fn report_error_response(key: &ReportCacheKey, enabled: bool) -> Response {
+    if let Some((mut body, cached_at)) = report_cache_get_stale(key) {
+        body["enabled"] = json!(enabled);
+        body["settingPending"] = json!(false);
+        body["stale"] = json!({
+            "cachedAt": cached_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "reason": "rate_limited",
+            "retryAfterSeconds": REPORT_CACHE_TTL.as_secs(),
+        });
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+    unavailable()
+}
+
+async fn top_list(
     state: &AppState,
     app_id: &str,
     since_hour: &str,
     filters: &VisitFilter<'_>,
     list: VisitTopList,
     limit: i64,
-) -> Result<Vec<(String, i64)>, Response> {
+) -> Result<Vec<(String, i64)>, ()> {
     traffic_visit::load_top(&state.pool, app_id, since_hour, filters, list, limit)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "void analytics top-list query failed");
-            unavailable()
         })
-}
-
-fn parse_series_row(row: &VisitSeriesRow, window: &Window) -> Option<(usize, i64)> {
-    let stamp = parse_hour(&row.bucket_hour)?;
-    let rel = stamp - window.first;
-    if rel < 0 {
-        return None;
-    }
-    let position = (rel / window.spec.bucket_seconds) as usize;
-    (position < window.buckets.len()).then_some((position, row.views.max(0)))
 }
 
 pub async fn analytics_handler(
@@ -417,6 +518,21 @@ pub async fn analytics_handler(
         Ok(scope) => scope,
         Err(res) => return res,
     };
+    let enabled = scope.enabled;
+    let cache_key = report_cache_key(
+        &app.id,
+        "analytics",
+        range.id,
+        scope.host.as_deref(),
+        path.as_deref(),
+        traffic.as_str(),
+        &scope.hosts,
+        &[],
+        0,
+    );
+    if let Some(body) = report_cache_get_fresh(&cache_key) {
+        return cached_response(body, enabled);
+    }
     let now = Utc::now().timestamp();
     let window = visit_window(range, now);
     let since_hour = traffic_visit::hour_stamp(window.first);
@@ -425,13 +541,19 @@ pub async fn analytics_handler(
         path: path.as_deref(),
         traffic: None,
     };
-    let rows = match traffic_visit::load_series(&state.pool, &app.id, &since_hour, &series_filters)
-        .await
+    let (series_totals, series_bots) = match traffic_visit::load_series(
+        &state.pool,
+        &app.id,
+        &since_hour,
+        window.spec.bucket_seconds,
+        &series_filters,
+    )
+    .await
     {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "void analytics series query failed");
-            return unavailable();
+            return report_error_response(&cache_key, enabled);
         }
     };
 
@@ -443,31 +565,21 @@ pub async fn analytics_handler(
     let mut label_groups: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     let mut document_views = 0i64;
     let mut nav_views = 0i64;
-    for row in &rows {
-        let Some((position, views)) = parse_series_row(row, &window) else {
+    for row in &series_totals {
+        let rel = row.bucket - window.first;
+        if rel < 0 {
             continue;
-        };
+        }
+        let position = (rel / window.spec.bucket_seconds) as usize;
+        if position >= count {
+            continue;
+        }
+        let views = row.views.max(0);
         if views == 0 {
             continue;
         }
         if row.traffic == "bot" {
             bot[position] += views;
-            let label = if row.bot_label.is_empty() {
-                "Other bot".to_string()
-            } else {
-                row.bot_label.clone()
-            };
-            *by_label_bucket[position].entry(label.clone()).or_default() += views;
-            let group = if row.bot_group.is_empty() {
-                "other".to_string()
-            } else {
-                row.bot_group.clone()
-            };
-            *label_groups
-                .entry(label)
-                .or_default()
-                .entry(group)
-                .or_default() += views;
         } else {
             human[position] += views;
         }
@@ -476,6 +588,36 @@ pub async fn analytics_handler(
         } else {
             document_views += views;
         }
+    }
+    for row in &series_bots {
+        let rel = row.bucket - window.first;
+        if rel < 0 {
+            continue;
+        }
+        let position = (rel / window.spec.bucket_seconds) as usize;
+        if position >= count {
+            continue;
+        }
+        let views = row.views.max(0);
+        if views == 0 {
+            continue;
+        }
+        let label = if row.bot_label.is_empty() {
+            "Other bot".to_string()
+        } else {
+            row.bot_label.clone()
+        };
+        *by_label_bucket[position].entry(label.clone()).or_default() += views;
+        let group = if row.bot_group.is_empty() {
+            "other".to_string()
+        } else {
+            row.bot_group.clone()
+        };
+        *label_groups
+            .entry(label)
+            .or_default()
+            .entry(group)
+            .or_default() += views;
     }
     let human_views: i64 = human.iter().sum();
     let bot_views: i64 = bot.iter().sum();
@@ -547,7 +689,7 @@ pub async fn analytics_handler(
         path: path.as_deref(),
         traffic: traffic.sql(),
     };
-    let top_pages = match top_or_unavailable(
+    let top_pages = match top_list(
         &state,
         &app.id,
         &since_hour,
@@ -558,7 +700,7 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(res) => return res,
+        Err(()) => return report_error_response(&cache_key, enabled),
     };
     let own_hosts: HashSet<String> = scope
         .hosts
@@ -566,7 +708,7 @@ pub async fn analytics_handler(
         .map(|host| without_www(host).to_string())
         .collect();
     let referrer_limit = 10 + scope.hosts.len() as i64;
-    let referrers_raw = match top_or_unavailable(
+    let referrers_raw = match top_list(
         &state,
         &app.id,
         &since_hour,
@@ -577,14 +719,14 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(res) => return res,
+        Err(()) => return report_error_response(&cache_key, enabled),
     };
     let referrers: Vec<(String, i64)> = referrers_raw
         .into_iter()
         .filter(|(value, _)| value.is_empty() || !own_hosts.contains(without_www(value)))
         .take(10)
         .collect();
-    let countries = match top_or_unavailable(
+    let countries = match top_list(
         &state,
         &app.id,
         &since_hour,
@@ -595,9 +737,9 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(res) => return res,
+        Err(()) => return report_error_response(&cache_key, enabled),
     };
-    let devices = match top_or_unavailable(
+    let devices = match top_list(
         &state,
         &app.id,
         &since_hour,
@@ -608,9 +750,9 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(res) => return res,
+        Err(()) => return report_error_response(&cache_key, enabled),
     };
-    let browsers = match top_or_unavailable(
+    let browsers = match top_list(
         &state,
         &app.id,
         &since_hour,
@@ -621,7 +763,7 @@ pub async fn analytics_handler(
     .await
     {
         Ok(rows) => rows,
-        Err(res) => return res,
+        Err(()) => return report_error_response(&cache_key, enabled),
     };
 
     let body = json!({
@@ -673,7 +815,8 @@ pub async fn analytics_handler(
             .map(|(browser, views)| json!({ "browser": browser, "views": views }))
             .collect::<Vec<_>>(),
     });
-    (StatusCode::OK, Json(body)).into_response()
+    report_cache_put(cache_key, &body);
+    cached_response(body, enabled)
 }
 
 pub async fn breakdown_handler(
@@ -710,6 +853,21 @@ pub async fn breakdown_handler(
         Ok(scope) => scope,
         Err(res) => return res,
     };
+    let enabled = scope.enabled;
+    let cache_key = report_cache_key(
+        &app.id,
+        "breakdown",
+        range.id,
+        scope.host.as_deref(),
+        path.as_deref(),
+        traffic.as_str(),
+        &scope.hosts,
+        &by,
+        limit,
+    );
+    if let Some(body) = report_cache_get_fresh(&cache_key) {
+        return cached_response(body, enabled);
+    }
     let now = Utc::now().timestamp();
     let window = visit_window(range, now);
     let since_hour = traffic_visit::hour_stamp(window.first);
@@ -731,7 +889,7 @@ pub async fn breakdown_handler(
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "void analytics breakdown query failed");
-            return unavailable();
+            return report_error_response(&cache_key, enabled);
         }
     };
     let by_names: Vec<&str> = by.iter().map(|column| column.id()).collect();
@@ -775,7 +933,8 @@ pub async fn breakdown_handler(
         "rows": rows_json,
         "truncated": false,
     });
-    (StatusCode::OK, Json(body)).into_response()
+    report_cache_put(cache_key, &body);
+    cached_response(body, enabled)
 }
 
 async fn audit_setting(pool: &sqlx::SqlitePool, access: &Access, app_id: &str, outcome: &str) {
@@ -953,6 +1112,7 @@ mod tests {
             accept: Some("text/html"),
             referer: referrer,
             user_agent: Some(ua),
+            content_type: Some("text/html; charset=utf-8"),
             country,
             sec_ch_ua_mobile: None,
             sec_ch_ua: None,
@@ -1138,6 +1298,92 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
             assert_eq!(body["error"], error, "{query}");
         }
+    }
+
+    #[tokio::test]
+    async fn analytics_report_cache_updates_setting_and_has_stale_fallback() {
+        let h = Harness::new().await;
+        let app = h.seed_app("cache").await;
+        let host = "cache.localhost";
+        let router = void_router(&h.state);
+        let read_token = mint(&h, vec![Scope::ProjectRead], Some(&app.id)).await;
+        let deploy_token = mint(&h, vec![Scope::ProjectDeploy], Some(&app.id)).await;
+        record(&h, &app, host, "/a", CHROME, None, Some("US")).await;
+
+        let uri = format!("/projects/{}/analytics?range=24h", app.id);
+        let (status, first) = send(&router, "GET", &uri, Some(&read_token), None).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["totals"]["views"], 1);
+
+        // A second view inside the TTL is hidden by the cached report.
+        record(&h, &app, host, "/a", CHROME, None, Some("US")).await;
+        let (status, cached) = send(&router, "GET", &uri, Some(&read_token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached["totals"]["views"], 1, "cached within 60s");
+        assert_eq!(cached["to"], first["to"]);
+
+        // A different filter/range key bypasses the cached entry and sees it.
+        let fresh_uri = format!("/projects/{}/analytics?range=30d", app.id);
+        let (status, fresh) = send(&router, "GET", &fresh_uri, Some(&read_token), None).await;
+        assert_eq!(status, StatusCode::OK, "{fresh}");
+        assert_eq!(fresh["totals"]["views"], 2);
+
+        // The live setting is always current even on a cached copy.
+        let settings_uri = format!("/projects/{}/analytics/settings", app.id);
+        let (status, _) = send(
+            &router,
+            "PUT",
+            &settings_uri,
+            Some(&deploy_token),
+            Some(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, cached) = send(&router, "GET", &uri, Some(&read_token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached["enabled"], false, "setting is live on cache hit");
+        assert_eq!(cached["totals"]["views"], 1);
+
+        // TTL expiry + stale fallback for an internal query failure.
+        let key = report_cache_key(
+            "stale-test-app",
+            "analytics",
+            "24h",
+            None,
+            None,
+            "human",
+            &[],
+            &[],
+            0,
+        );
+        report_cache_put(
+            key.clone(),
+            &json!({"projectId": "stale-test-app", "totals": {"views": 7}}),
+        );
+        {
+            let mut guard = REPORT_CACHE.lock().expect("cache");
+            guard.get_mut(&key).expect("entry").inserted =
+                Instant::now() - REPORT_CACHE_TTL - Duration::from_secs(1);
+        }
+        assert!(
+            report_cache_get_fresh(&key).is_none(),
+            "expired for fresh reads"
+        );
+        assert!(
+            report_cache_get_stale(&key).is_some(),
+            "kept for stale fallback"
+        );
+        let res = report_error_response(&key, true);
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["stale"]["reason"], "rate_limited");
+        assert_eq!(body["stale"]["retryAfterSeconds"], 60);
+        REPORT_CACHE.lock().expect("cache").remove(&key);
+        h.finish().await;
     }
 
     #[tokio::test]
