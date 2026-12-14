@@ -428,9 +428,20 @@ pub(super) async fn transfer_owner(
         };
         let live_changed = live_owner != new_owner.id;
         if live_changed {
-            if let Err(error) = shared::get_principal_conn(&mut tx, &new_owner.id).await {
-                tx.rollback().await.ok();
-                return Err(error);
+            match shared::get_principal_conn(&mut tx, &new_owner.id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tx.rollback().await.ok();
+                    return Ok(err_json(
+                        StatusCode::NOT_FOUND,
+                        "operator_error",
+                        "User not found",
+                    ));
+                }
+                Err(error) => {
+                    tx.rollback().await.ok();
+                    return Err(error);
+                }
             }
             let blockers = ownership_blockers(&mut tx, &app.id).await?;
             if !blockers.is_empty() {

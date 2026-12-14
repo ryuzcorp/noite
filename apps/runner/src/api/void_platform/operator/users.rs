@@ -595,13 +595,33 @@ pub(super) async fn delete_user(
             tx.rollback().await.ok();
             return Ok(last_admin_error());
         }
+        // Disable the principal in the same transaction as credential
+        // revocation: a passkey/API login racing the teardown cannot create a
+        // fresh project after the pre-loop snapshot. The direct UPDATE does
+        // not require the principal to have been enabled first.
+        sqlx::query(
+            "UPDATE principal SET disabled_at = COALESCE(disabled_at, ?) WHERE id = ?",
+        )
+        .bind(models::now_iso())
+        .bind(&live.id)
+        .execute(&mut *tx)
+        .await?;
         shared::revoke_instance_admin_standing(&mut tx, &live.id).await?;
         authority::revoke_principal_grants(&mut *tx, &live.id).await?;
         authority::revoke_principal_sessions(&mut *tx, &live.id).await?;
+        // Audit the credential revocation in the transaction that commits it,
+        // so a later partial teardown still has an audit row.
+        write_audit_tx(
+            &mut tx,
+            &auth,
+            "operator.user.delete",
+            Some(&live.id),
+            "ok",
+        )
+        .await?;
         tx.commit().await?;
 
         let apps = shared::apps_for_user(&state.pool, &live.id).await?;
-        let total_projects = apps.len();
         let batch: Vec<_> = apps
             .into_iter()
             .take(PROJECTS_PER_USER_DELETION)
@@ -613,6 +633,16 @@ pub(super) async fn delete_user(
                     deleted_projects.push(app.id.clone());
                 }
                 Err(error) => {
+                    authority_audit(
+                        &state.pool,
+                        &auth,
+                        "operator.user.delete",
+                        None,
+                        Some(&live.id),
+                        None,
+                        "partial",
+                    )
+                    .await;
                     let current_project = Some(app.id.clone());
                     let message = format!(
                         "User deletion incomplete. Some projects or resources may already be removed.{} Inspect the user before retrying.",
@@ -638,8 +668,68 @@ pub(super) async fn delete_user(
                 }
             }
         }
-        let remaining = total_projects.saturating_sub(batch.len());
+        // Re-scan after the batch instead of trusting the pre-loop snapshot.
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE user_id = ?")
+                .bind(&live.id)
+                .fetch_one(&state.pool)
+                .await?;
         if remaining > 0 {
+            authority_audit(
+                &state.pool,
+                &auth,
+                "operator.user.delete",
+                None,
+                Some(&live.id),
+                None,
+                "partial",
+            )
+            .await;
+            let message = format!(
+                "Deleted {} projects; {} remain. Run the user deletion again to continue.{}",
+                deleted_projects.len(),
+                remaining,
+                if live_admin {
+                    " Administrator access remains revoked."
+                } else {
+                    ""
+                }
+            );
+            return Ok(err_json_details(
+                StatusCode::CONFLICT,
+                "partial_failure",
+                message,
+                Some(json!({
+                    "partial": true,
+                    "target": target_of(&live),
+                    "deletedProjects": deleted_projects,
+                    "remainingProjects": remaining,
+                    "warnings": [],
+                    "adminAccessRevoked": live_admin,
+                })),
+            ));
+        }
+        // Delete the principal atomically with one last ownership check: a
+        // project created by another actor during teardown must leave the
+        // principal row in place rather than orphan a dead-owner app.
+        let mut tx = authority::begin_immediate(&state.pool).await?;
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE user_id = ?")
+                .bind(&live.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if remaining > 0 {
+            tx.rollback().await.ok();
+            authority_audit(
+                &state.pool,
+                &auth,
+                "operator.user.delete",
+                None,
+                Some(&live.id),
+                None,
+                "partial",
+            )
+            .await;
             let message = format!(
                 "Deleted {} projects; {} remain. Run the user deletion again to continue.{}",
                 deleted_projects.len(),
@@ -665,23 +755,13 @@ pub(super) async fn delete_user(
             ));
         }
         // The principal row itself goes last; every per-principal table has
-        // ON DELETE CASCADE from `principal`.
+        // ON DELETE CASCADE from `principal`. The revocation tx already wrote
+        // the audit row (audit_log has no FK).
         sqlx::query("DELETE FROM principal WHERE id = ?")
             .bind(&live.id)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
-        // The deletion is done; the actor may be the deleted principal in a
-        // self-delete, but audit_log has no FK and keeps the actor text.
-        let mut event_tx = authority::begin_immediate(&state.pool).await?;
-        write_audit_tx(
-            &mut event_tx,
-            &auth,
-            "operator.user.delete",
-            Some(&live.id),
-            "ok",
-        )
-        .await?;
-        event_tx.commit().await?;
+        tx.commit().await?;
         Ok(ok_json(json!({
             "action": "user.delete",
             "target": target_of(&live),

@@ -5,16 +5,17 @@
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use crate::api::void_platform::auth::LOGIN_GRANT_LABEL;
 use crate::authority::{self, NewEntitlement, NewGrant, Resource, Scope};
 use crate::models;
 use crate::AppState;
 
-use super::{ok_json, OperatorAuth};
+use super::{ok_json, OperatorAuth, OperatorBody};
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -134,17 +135,18 @@ async fn seed_entitlement(state: &AppState, principal_id: &str, scopes: Vec<Scop
     .expect("entitlement");
 }
 
-async fn mint_grant(
+async fn mint_labelled_grant(
     state: &AppState,
     principal_id: &str,
     scopes: Vec<Scope>,
     resource: Resource,
+    label: &str,
 ) -> String {
     let (_, bearer) = authority::create_grant(
         &state.pool,
         &NewGrant {
             principal_id: principal_id.to_string(),
-            label: "test api session".to_string(),
+            label: label.to_string(),
             scopes,
             resource,
             expires_at: None,
@@ -153,6 +155,16 @@ async fn mint_grant(
     .await
     .expect("grant");
     bearer
+}
+
+/// The ordinary test API session: a login-labelled Void CLI grant.
+async fn mint_grant(
+    state: &AppState,
+    principal_id: &str,
+    scopes: Vec<Scope>,
+    resource: Resource,
+) -> String {
+    mint_labelled_grant(state, principal_id, scopes, resource, LOGIN_GRANT_LABEL).await
 }
 
 async fn insert_app(state: &AppState, id: &str, slug: &str, user_id: &str) {
@@ -322,6 +334,36 @@ async fn session_elevation_status_refusals_and_logout() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "unauthorized");
 
+    // A narrow instance bearer of an admin principal (e.g. an OAuth/MCP
+    // token) is not a login session and cannot elevate.
+    let narrow_token = mint_labelled_grant(
+        &state,
+        "admin",
+        vec![Scope::ProjectRead],
+        Resource::Instance,
+        "oauth mcp test",
+    )
+    .await;
+    let (status, body, _) = call(
+        app(&state),
+        post_req("/operator/v1/session", Some(&narrow_token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "unauthorized");
+
+    // The passkey session path still elevates an admin.
+    let (_sid, passkey_token) = authority::create_session(&state.pool, "admin")
+        .await
+        .expect("passkey session");
+    let (status, body, _) = call(
+        app(&state),
+        post_req("/operator/v1/session", Some(&passkey_token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["apiVersion"], 1);
+
     // A non-admin principal gets the CLI's forbidden refusal.
     seed_principal(&state, "plain", "operator", "plain").await;
     let plain_token = mint_grant(
@@ -343,6 +385,17 @@ async fn session_elevation_status_refusals_and_logout() {
         "An active administrator account is required."
     );
 
+    // Refused elevations are audited (operator-token reuse, non-login grant,
+    // non-admin principal).
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE action = 'operator.session.create' AND outcome = 'refused'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(refused, 3);
+
     // Missing/invalid bearers are 401.
     let (status, _, _) = call(
         app(&state),
@@ -363,6 +416,78 @@ async fn session_elevation_status_refusals_and_logout() {
     assert_eq!(body, json!({"ok": true}));
     let (status, _, _) = call(app(&state), get_req("/operator/v1/session", Some(&token))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn bootstrap_grant_with_instance_admin_can_exchange() {
+    let state = operator_test_state().await;
+    seed_principal(&state, "boot", "operator", "boot").await;
+    let bootstrap = mint_labelled_grant(
+        &state,
+        "boot",
+        vec![Scope::InstanceAdmin],
+        Resource::Instance,
+        "bootstrap",
+    )
+    .await;
+    let (status, body, _) = call(
+        app(&state),
+        post_req("/operator/v1/session", Some(&bootstrap), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], "boot");
+    assert_eq!(body["user"]["role"], "admin");
+}
+
+#[tokio::test]
+async fn operator_standing_is_rechecked_per_request_and_exchange() {
+    let state = operator_test_state().await;
+    let token = admin_session(&state).await;
+    // Admin-socket `grant revoke` on the entitlement revokes only that row;
+    // the elevated operator grant and its session row stay live until expiry.
+    let entitlement_id: String = sqlx::query_scalar(
+        "SELECT id FROM entitlement WHERE principal_id = 'admin' AND revoked_at IS NULL LIMIT 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let mut conn = state.pool.acquire().await.unwrap();
+    authority::revoke_grant_match(&mut conn, &entitlement_id)
+        .await
+        .expect("admin revoke");
+    drop(conn);
+
+    let (status, body, _) = call(app(&state), get_req("/operator/v1/users", Some(&token))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+    assert_eq!(
+        body["message"],
+        "An active administrator account is required."
+    );
+
+    let login = mint_grant(
+        &state,
+        "admin",
+        vec![Scope::ProjectRead],
+        Resource::Instance,
+    )
+    .await;
+    let (status, body, _) = call(
+        app(&state),
+        post_req("/operator/v1/session", Some(&login), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE action = 'operator.session.create' AND outcome = 'refused'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(refused, 1);
 }
 
 #[tokio::test]
@@ -807,6 +932,94 @@ async fn users_suspend_restore_and_delete() {
 }
 
 #[tokio::test]
+async fn user_delete_disables_audits_partial_and_rescans() {
+    let state = operator_test_state().await;
+    let token = admin_session(&state).await;
+    seed_principal(&state, "bob", "operator", "bob").await;
+    let bob_grant = mint_grant(&state, "bob", vec![Scope::ProjectRead], Resource::Instance).await;
+    for i in 0..9 {
+        insert_app(
+            &state,
+            &format!("app_bob_{i}"),
+            &format!("bob-app-{i}"),
+            "bob",
+        )
+        .await;
+    }
+
+    let (status, body, _) = call(
+        app(&state),
+        post_req("/operator/v1/users/bob/delete", Some(&token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "partial_failure");
+    assert_eq!(
+        body["details"]["deletedProjects"].as_array().unwrap().len(),
+        8
+    );
+    assert_eq!(body["details"]["remainingProjects"], 1);
+
+    // The principal is disabled immediately and its credentials are dead, so
+    // no login can create projects behind the teardown.
+    let disabled: Option<String> =
+        sqlx::query_scalar("SELECT disabled_at FROM principal WHERE id = 'bob'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(disabled.is_some());
+    assert!(authority::authenticate(&state.pool, &bob_grant)
+        .await
+        .unwrap()
+        .is_none());
+    let apps_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE user_id = 'bob'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(apps_left, 1);
+
+    // The revocation transaction wrote its audit row; the partial answer adds
+    // a partial-outcome row.
+    let ok_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE action = 'operator.user.delete' AND outcome = 'ok'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert!(ok_rows >= 1);
+    let partial_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE action = 'operator.user.delete' AND outcome = 'partial'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert!(partial_rows >= 1);
+
+    // Re-running completes the remaining project and removes the principal
+    // even though it is already disabled.
+    let (status, body, _) = call(
+        app(&state),
+        post_req("/operator/v1/users/bob/delete", Some(&token), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], true);
+    assert_eq!(body["deletedProjects"].as_array().unwrap().len(), 1);
+    let user_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM principal WHERE id = 'bob'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(user_exists, 0);
+    let apps_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE user_id = 'bob'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(apps_left, 0);
+}
+
+#[tokio::test]
 async fn projects_list_show_owner_and_delete_preview() {
     let state = operator_test_state().await;
     let token = admin_session(&state).await;
@@ -932,6 +1145,17 @@ async fn projects_list_show_owner_and_delete_preview() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body, _) = call(
+        app(&state),
+        post_req(
+            "/operator/v1/projects/app1/owner",
+            Some(&token),
+            json!({"userId": "missing"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["message"], "User not found");
 
     let in_flight = now_iso();
     seed_deployment(
@@ -945,6 +1169,16 @@ async fn projects_list_show_owner_and_delete_preview() {
         Some("dep1"),
     )
     .await;
+    // The batch project projection picks only the latest deployment per app
+    // (window query), not the full deployment history.
+    let (status, body, _) = call(
+        app(&state),
+        get_req("/operator/v1/projects?user=admin", Some(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["projects"][0]["last_deploy_id"], "dep_inflight");
+    assert_eq!(body["projects"][0]["last_deploy_status"], "uploading");
     let (status, body, _) = call(
         app(&state),
         post_req(
@@ -1480,14 +1714,37 @@ async fn every_route_requires_an_operator_token_and_extras_mount_in_chain() {
     }
 
     // Extension point: an extras router mounts inside the exact same auth /
-    // body / audit chain.
+    // body / audit chain, including POST body delivery.
     async fn extra_handler(Extension(auth): Extension<OperatorAuth>) -> axum::response::Response {
         ok_json(json!({"ok": true, "login": auth.login}))
     }
-    let extras = Router::new().route("/operator/v1/test-extra", get(extra_handler));
+    async fn extra_post_handler(
+        Extension(auth): Extension<OperatorAuth>,
+        Extension(body): Extension<OperatorBody>,
+    ) -> axum::response::Response {
+        ok_json(json!({
+            "ok": true,
+            "login": auth.login,
+            "value": body.0.get("value").cloned().unwrap_or(Value::Null),
+        }))
+    }
+    let extras = Router::new()
+        .route("/operator/v1/test-extra", get(extra_handler))
+        .route("/operator/v1/test-extra-post", post(extra_post_handler));
     let custom = super::router_with_extras(&state, extras).with_state(state.clone());
     let (status, _, _) = call(custom.clone(), get_req("/operator/v1/test-extra", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body, _) = call(
+        custom.clone(),
+        post_req(
+            "/operator/v1/test-extra-post",
+            None,
+            json!({"value": "unauthenticated"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "unauthorized");
     let (status, body, _) = call(
         app(&state),
         post_req("/operator/v1/session", Some(&api_token), json!({})),
@@ -1495,7 +1752,23 @@ async fn every_route_requires_an_operator_token_and_extras_mount_in_chain() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let token = body["token"].as_str().unwrap().to_string();
-    let (status, body, _) = call(custom, get_req("/operator/v1/test-extra", Some(&token))).await;
+    let (status, body, _) = call(
+        custom.clone(),
+        get_req("/operator/v1/test-extra", Some(&token)),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["login"], "root");
+    let (status, body, _) = call(
+        custom,
+        post_req(
+            "/operator/v1/test-extra-post",
+            Some(&token),
+            json!({"value": "delivered"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["login"], "root");
+    assert_eq!(body["value"], "delivered");
 }

@@ -1,10 +1,11 @@
 //! Operator session exchange, status, and logout.
 //!
 //! Upstream elevates a full API session to a one-hour `aud: operator`
-//! session bound to the API origin. Noite's equivalent API sessions are its
-//! grant bearers (including Void browser-login grants) and passkey `ns_`
-//! session tokens; elevation requires a live operator principal holding
-//! instance-admin standing. The elevated token is an ordinary instance-admin
+//! session bound to the API origin. Noite's equivalent API sessions are
+//! login-labelled Void CLI login grants and passkey `ns_` session tokens;
+//! narrow instance bearers (OAuth/MCP/project tokens) cannot be elevated.
+//! Elevation requires a live operator principal with independent
+//! instance-admin standing; the elevated token is an ordinary instance-admin
 //! grant (`nt_...`) recorded in `void_operator_session` so logout and role
 //! changes revoke it synchronously through the same authority lookups every
 //! other route uses.
@@ -17,7 +18,8 @@ use axum::{
 use chrono::{SecondsFormat, Utc};
 use serde_json::json;
 
-use crate::authority::{self, NewGrant, Resource, Scope};
+use crate::api::void_platform::auth::LOGIN_GRANT_LABEL;
+use crate::authority::{self, AuditEntry, NewGrant, Resource, Scope};
 use crate::models;
 use crate::AppState;
 
@@ -36,6 +38,48 @@ fn internal_error() -> axum::response::Response {
     )
 }
 
+/// Record a refused elevation in both the authority audit log and the
+/// server log. Never includes the presented token; `reason` is a fixed word.
+async fn audit_session_refusal(
+    state: &AppState,
+    principal_id: Option<&str>,
+    grant_id: &str,
+    scopes: &[Scope],
+    reason: &str,
+) {
+    tracing::warn!(
+        principal_id = principal_id.unwrap_or(""),
+        grant_id,
+        reason,
+        "operator session exchange refused"
+    );
+    let Some(principal_id) = principal_id else {
+        return;
+    };
+    if let Err(error) = authority::write_audit(
+        &state.pool,
+        &AuditEntry {
+            actor_id: principal_id.to_string(),
+            grant_id: grant_id.to_string(),
+            action: SESSION_AUDIT_ACTION.to_string(),
+            project_id: None,
+            target_id: None,
+            sha: None,
+            scopes: scopes.to_vec(),
+            outcome: "refused".to_string(),
+        },
+    )
+    .await
+    {
+        tracing::warn!(
+            error = %error,
+            principal_id,
+            action = SESSION_AUDIT_ACTION,
+            "operator session refusal audit write failed"
+        );
+    }
+}
+
 /// `POST /operator/v1/session`: exchange an API session bearer for a
 /// short-lived operator session token.
 pub(super) async fn create_session(
@@ -44,21 +88,30 @@ pub(super) async fn create_session(
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     let Some(token) = bearer_from_headers(&headers) else {
+        audit_session_refusal(&state, None, "", &[], "missing_bearer").await;
         return err_json(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "A full platform login session is required to create an operator session.",
         );
     };
-    let principal_id = if token.starts_with("ns_") {
+    let (principal_id, presenting_grant_id, presenting_scopes, passkey_session_id) = if token
+        .starts_with("ns_")
+    {
         match authority::load_session(&state.pool, &token).await {
-            Ok(Some(session)) => session.principal_id,
+            Ok(Some(session)) => (
+                session.principal_id,
+                String::new(),
+                Vec::new(),
+                Some(session.session_id),
+            ),
             Ok(None) => {
+                audit_session_refusal(&state, None, "", &[], "invalid_login_session").await;
                 return err_json(
                     StatusCode::UNAUTHORIZED,
                     "unauthorized",
                     "The login session was revoked. Sign in again.",
-                )
+                );
             }
             Err(error) => {
                 tracing::error!(error = %error, "operator session lookup failed");
@@ -69,6 +122,14 @@ pub(super) async fn create_session(
         match authority::authenticate(&state.pool, &token).await {
             Ok(Some(access)) => {
                 if !matches!(access.resource, Resource::Instance) {
+                    audit_session_refusal(
+                        &state,
+                        Some(&access.principal_id),
+                        &access.grant_id,
+                        &access.scopes,
+                        "not_instance_grant",
+                    )
+                    .await;
                     return err_json(
                         StatusCode::UNAUTHORIZED,
                         "unauthorized",
@@ -76,29 +137,63 @@ pub(super) async fn create_session(
                     );
                 }
                 match authority::get_grant(&state.pool, &access.grant_id).await {
-                    Ok(Some(meta)) if meta.label == OPERATOR_SESSION_LABEL => {
-                        // An operator session is not an API session: existing
-                        // operator tokens cannot mint replacements.
-                        return err_json(
-                            StatusCode::UNAUTHORIZED,
-                            "unauthorized",
-                            "A full platform login session is required to create an operator session.",
-                        );
+                    Ok(Some(meta)) => {
+                        let operator_session = meta.label == OPERATOR_SESSION_LABEL;
+                        // Only a login grant or an already-admin bootstrap
+                        // grant may elevate: narrow OAuth/MCP/project
+                        // bearers of an admin principal are not sessions.
+                        let eligible = !operator_session
+                            && (meta.label == LOGIN_GRANT_LABEL
+                                || meta.scopes.contains(&Scope::InstanceAdmin));
+                        if !eligible {
+                            audit_session_refusal(
+                                &state,
+                                Some(&access.principal_id),
+                                &access.grant_id,
+                                &access.scopes,
+                                if operator_session {
+                                    "operator_session_reuse"
+                                } else {
+                                    "non_login_grant"
+                                },
+                            )
+                            .await;
+                            return err_json(
+                                    StatusCode::UNAUTHORIZED,
+                                    "unauthorized",
+                                    "A full platform login session is required to create an operator session.",
+                                );
+                        }
+                        (access.principal_id, access.grant_id, access.scopes, None)
                     }
-                    Ok(_) => {}
+                    Ok(None) => {
+                        audit_session_refusal(
+                            &state,
+                            Some(&access.principal_id),
+                            &access.grant_id,
+                            &access.scopes,
+                            "grant_missing",
+                        )
+                        .await;
+                        return err_json(
+                                StatusCode::UNAUTHORIZED,
+                                "unauthorized",
+                                "A full platform login session is required to create an operator session.",
+                            );
+                    }
                     Err(error) => {
                         tracing::error!(error = %error, "operator grant lookup failed");
                         return internal_error();
                     }
                 }
-                access.principal_id
             }
             Ok(None) => {
+                audit_session_refusal(&state, None, "", &[], "invalid_bearer").await;
                 return err_json(
                     StatusCode::UNAUTHORIZED,
                     "unauthorized",
                     "A full platform login session is required to create an operator session.",
-                )
+                );
             }
             Err(error) => {
                 tracing::error!(error = %error, "operator bearer lookup failed");
@@ -106,34 +201,6 @@ pub(super) async fn create_session(
             }
         }
     };
-    let principal = match shared::get_principal(&state.pool, &principal_id).await {
-        Ok(Some(principal)) => principal,
-        Ok(None) => {
-            return err_json(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "The login session was revoked. Sign in again.",
-            )
-        }
-        Err(error) => {
-            tracing::error!(error = %error, "operator principal lookup failed");
-            return internal_error();
-        }
-    };
-    match shared::principal_admin_standing(&state.pool, &principal_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return err_json(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "An active administrator account is required.",
-            )
-        }
-        Err(error) => {
-            tracing::error!(error = %error, "operator admin standing lookup failed");
-            return internal_error();
-        }
-    }
     let now = Utc::now();
     let expires_at = (now + chrono::Duration::seconds(SESSION_SECONDS))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -146,6 +213,127 @@ pub(super) async fn create_session(
             return internal_error();
         }
     };
+    let principal = match shared::get_principal_conn(&mut tx, &principal_id).await {
+        Ok(Some(principal)) => principal,
+        Ok(None) => {
+            tx.rollback().await.ok();
+            audit_session_refusal(
+                &state,
+                Some(&principal_id),
+                &presenting_grant_id,
+                &presenting_scopes,
+                "principal_missing",
+            )
+            .await;
+            return err_json(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "The login session was revoked. Sign in again.",
+            );
+        }
+        Err(error) => {
+            tx.rollback().await.ok();
+            tracing::error!(error = %error, "operator principal lookup failed");
+            return internal_error();
+        }
+    };
+    if principal.kind != "operator" || principal.disabled_at.is_some() {
+        tx.rollback().await.ok();
+        audit_session_refusal(
+            &state,
+            Some(&principal_id),
+            &presenting_grant_id,
+            &presenting_scopes,
+            "not_active_operator",
+        )
+        .await;
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "An active administrator account is required.",
+        );
+    }
+    match shared::admin_standing_conn(&mut tx, &principal_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tx.rollback().await.ok();
+            audit_session_refusal(
+                &state,
+                Some(&principal_id),
+                &presenting_grant_id,
+                &presenting_scopes,
+                "admin_standing_removed",
+            )
+            .await;
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "An active administrator account is required.",
+            );
+        }
+        Err(error) => {
+            tx.rollback().await.ok();
+            tracing::error!(error = %error, "operator admin standing lookup failed");
+            return internal_error();
+        }
+    }
+    // Re-validate the presenting login credential under the write lock: a
+    // concurrent revocation or disable between authentication and minting
+    // must not produce a fresh operator session.
+    let presenting_live = if let Some(passkey_session_id) = passkey_session_id.as_deref() {
+        match sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT revoked_at FROM auth_session WHERE id = ? AND principal_id = ?",
+        )
+        .bind(passkey_session_id)
+        .bind(&principal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some((None,))) => true,
+            Ok(_) => false,
+            Err(error) => {
+                tx.rollback().await.ok();
+                tracing::error!(error = %error, "operator login session recheck failed");
+                return internal_error();
+            }
+        }
+    } else {
+        match sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT revoked_at, expires_at FROM grant WHERE id = ?",
+        )
+        .bind(&presenting_grant_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some((None, None))) => true,
+            Ok(Some((None, Some(exp)))) => {
+                let now_iso = models::now_iso();
+                exp.as_str() > now_iso.as_str()
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tx.rollback().await.ok();
+                tracing::error!(error = %error, "operator login grant recheck failed");
+                return internal_error();
+            }
+        }
+    };
+    if !presenting_live {
+        tx.rollback().await.ok();
+        audit_session_refusal(
+            &state,
+            Some(&principal_id),
+            &presenting_grant_id,
+            &presenting_scopes,
+            "login_credential_revoked",
+        )
+        .await;
+        return err_json(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "The login session was revoked. Sign in again.",
+        );
+    }
     let (meta, bearer) = match authority::create_grant(
         &mut *tx,
         &NewGrant {
@@ -184,7 +372,7 @@ pub(super) async fn create_session(
     }
     if let Err(error) = authority::write_audit(
         &mut *tx,
-        &authority::AuditEntry {
+        &AuditEntry {
             actor_id: principal_id.clone(),
             grant_id: meta.id.clone(),
             action: SESSION_AUDIT_ACTION.to_string(),
@@ -293,7 +481,7 @@ pub(super) async fn logout(
     }
     if let Err(error) = authority::write_audit(
         &mut *tx,
-        &authority::AuditEntry {
+        &AuditEntry {
             actor_id: auth.access.principal_id.clone(),
             grant_id: auth.access.grant_id.clone(),
             action: "operator.session.revoke".to_string(),

@@ -16,7 +16,8 @@
 //! - Every other `/operator/v1/*` route runs the same middleware chain:
 //!   a strict JSON object body parser (32 KiB, `Content-Type:
 //!   application/json`, `dryRun` validated), the operator token check
-//!   (`authority::authenticate` + live session row + operator principal),
+//!   (`authority::authenticate` + live session row + operator principal +
+//!   independent instance-admin standing excluding operator-session grants),
 //!   and the intent/outcome audit middleware that writes
 //!   `void_operator_event` rows for `/system/events` (skipped for
 //!   `dryRun` previews and `/session/logout`). Mutation handlers also write
@@ -388,6 +389,28 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
             "forbidden",
             "An active administrator account is required.",
         );
+    }
+    // Standing must exist independently of the presenting operator-session
+    // grant: an admin-socket entitlement revocation leaves that grant and
+    // session row alive until expiry, so re-check the independent union per
+    // request instead of trusting the elevated token itself.
+    match shared::principal_admin_standing(&state.pool, &access.principal_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "An active administrator account is required.",
+            )
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "operator standing lookup failed");
+            return err_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable",
+            );
+        }
     }
     let login = shared::login_for(&display, &access.principal_id);
     req.extensions_mut().insert(OperatorAuth {

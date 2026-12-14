@@ -71,9 +71,11 @@ pub(crate) fn capabilities_json(state: &AppState) -> Value {
     Value::Object(map)
 }
 
-/// Whether a principal currently holds instance-admin standing: a live
-/// operator principal with an instance-scoped `instance:admin` entitlement or
-/// live bearer grant (the same union `authority::held_access` exposes).
+/// Whether a principal currently holds independent instance-admin standing: a
+/// live operator principal with an instance-scoped `instance:admin`
+/// entitlement or a live non-operator bearer grant. Operator-session grants
+/// are excluded so an elevated token cannot sustain its own standing (or
+/// survive an admin-socket entitlement revocation until expiry).
 pub(super) async fn principal_admin_standing(
     pool: &SqlitePool,
     principal_id: &str,
@@ -89,10 +91,12 @@ pub(super) async fn principal_admin_standing(
     if kind != "operator" || disabled_at.is_some() {
         return Ok(false);
     }
-    let held = authority::held_access(pool, principal_id).await?;
-    Ok(held
-        .iter()
-        .any(|access| access.allows(Scope::InstanceAdmin, None, None)))
+    let mut conn = pool.acquire().await?;
+    admin_standing_conn(&mut conn, principal_id).await
+}
+
+fn is_operator_session_label(label: &str) -> bool {
+    label == super::OPERATOR_SESSION_LABEL
 }
 
 fn scopes_have_instance_admin(scopes_json: &str) -> bool {
@@ -115,7 +119,7 @@ pub(super) async fn admin_standing_map(
          WHERE revoked_at IS NULL AND resource_type = 'instance' AND principal_id IN ({marks})"
     );
     let grant_sql = format!(
-        "SELECT principal_id, scopes FROM grant \
+        "SELECT principal_id, scopes, label FROM grant \
          WHERE revoked_at IS NULL AND resource_type = 'instance' \
          AND (expires_at IS NULL OR expires_at > ?) AND principal_id IN ({marks})"
     );
@@ -129,13 +133,13 @@ pub(super) async fn admin_standing_map(
             out.insert(principal_id);
         }
     }
-    let mut q = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(grant_sql));
+    let mut q = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(grant_sql));
     q = q.bind(&now);
     for id in ids {
         q = q.bind(id);
     }
-    for (principal_id, scopes) in q.fetch_all(pool).await? {
-        if scopes_have_instance_admin(&scopes) {
+    for (principal_id, scopes, label) in q.fetch_all(pool).await? {
+        if !is_operator_session_label(&label) && scopes_have_instance_admin(&scopes) {
             out.insert(principal_id);
         }
     }
@@ -160,8 +164,8 @@ pub(super) async fn active_admin_ids(conn: &mut SqliteConnection) -> sqlx::Resul
             ids.insert(principal_id);
         }
     }
-    let grants: Vec<(String, String)> = sqlx::query_as(
-        "SELECT g.principal_id, g.scopes FROM grant g \
+    let grants: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT g.principal_id, g.scopes, g.label FROM grant g \
          JOIN principal p ON p.id = g.principal_id \
          WHERE g.revoked_at IS NULL AND g.resource_type = 'instance' \
          AND (g.expires_at IS NULL OR g.expires_at > ?) \
@@ -170,8 +174,8 @@ pub(super) async fn active_admin_ids(conn: &mut SqliteConnection) -> sqlx::Resul
     .bind(&now)
     .fetch_all(&mut *conn)
     .await?;
-    for (principal_id, scopes) in grants {
-        if scopes_have_instance_admin(&scopes) {
+    for (principal_id, scopes, label) in grants {
+        if !is_operator_session_label(&label) && scopes_have_instance_admin(&scopes) {
             ids.insert(principal_id);
         }
     }
@@ -685,8 +689,8 @@ pub(super) async fn admin_standing_conn(
     {
         return Ok(true);
     }
-    let grants: Vec<(String,)> = sqlx::query_as(
-        "SELECT scopes FROM grant \
+    let grants: Vec<(String, String)> = sqlx::query_as(
+        "SELECT scopes, label FROM grant \
          WHERE principal_id = ? AND revoked_at IS NULL AND resource_type = 'instance' \
          AND (expires_at IS NULL OR expires_at > ?)",
     )
@@ -694,9 +698,9 @@ pub(super) async fn admin_standing_conn(
     .bind(&now)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(grants
-        .iter()
-        .any(|(scopes,)| scopes_have_instance_admin(scopes)))
+    Ok(grants.iter().any(|(scopes, label)| {
+        !is_operator_session_label(label) && scopes_have_instance_admin(scopes)
+    }))
 }
 
 pub(super) async fn apps_for_user(pool: &SqlitePool, user_id: &str) -> sqlx::Result<Vec<App>> {
@@ -755,10 +759,18 @@ pub(super) async fn project_values(pool: &SqlitePool, apps: &[App]) -> sqlx::Res
     }
     let mut last_deploy: std::collections::HashMap<String, (String, String, String)> =
         std::collections::HashMap::new();
+    // One row per app: the latest deployment, picked by SQLite's window
+    // function instead of loading the full unbounded deployment history.
     let deploy_sql = format!(
-        "SELECT t.app_id, d.created_at, d.id, d.status FROM target_deployment d \
-         JOIN deployment_target t ON t.id = d.target_id \
-         WHERE t.app_id IN ({marks}) ORDER BY d.created_at DESC, d.id DESC"
+        "SELECT r.app_id, r.created_at, r.id, r.status FROM ( \
+             SELECT t.app_id AS app_id, d.created_at AS created_at, d.id AS id, \
+                    d.status AS status, ROW_NUMBER() OVER ( \
+                        PARTITION BY t.app_id ORDER BY d.created_at DESC, d.id DESC \
+                    ) AS rn \
+             FROM target_deployment d \
+             JOIN deployment_target t ON t.id = d.target_id \
+             WHERE t.app_id IN ({marks}) \
+         ) r WHERE r.rn = 1"
     );
     let mut q =
         sqlx::query_as::<_, (String, String, String, String)>(sqlx::AssertSqlSafe(deploy_sql));
@@ -766,11 +778,14 @@ pub(super) async fn project_values(pool: &SqlitePool, apps: &[App]) -> sqlx::Res
         q = q.bind(*id);
     }
     for (app_id, created_at, deploy_id, status) in q.fetch_all(pool).await? {
-        last_deploy.entry(app_id).or_insert((
-            created_at,
-            deploy_id,
-            deployment_status_word_str(&status).to_string(),
-        ));
+        last_deploy.insert(
+            app_id,
+            (
+                created_at,
+                deploy_id,
+                deployment_status_word_str(&status).to_string(),
+            ),
+        );
     }
     Ok(apps
         .iter()
