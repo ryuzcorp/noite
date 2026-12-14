@@ -25,8 +25,8 @@
 # and CI verifies the digest is what the tag resolves to plus its
 # attestation. A lab build of an unpublished tip overrides CELLO_IMAGE
 # with a local image.
-ARG CELLO_VERSION=0.3.9
-ARG CELLO_DIGEST=sha256:fec7f5a6ff5a347d89e979261206f3734228b770752ba85f4bc34d6c4dd872bb
+ARG CELLO_VERSION=0.4.0
+ARG CELLO_DIGEST=sha256:c975fc474b1b7162c0e84fa1edb246dcb1b0fb8544ba8f8be7e747eab625b426
 ARG CELLO_IMAGE=ghcr.io/ryuzcorp/cello:${CELLO_VERSION}@${CELLO_DIGEST}
 # Noite's own release version, reported by the instance heartbeat
 # (`NOITE_BUILD_VERSION` ENV in the runtime stages): the tag without `v` on a
