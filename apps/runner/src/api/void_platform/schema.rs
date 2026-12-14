@@ -135,6 +135,54 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // Operator API core: elevated sessions, the `/system/events` audit
+    // shape, and operator-only suspension reasons.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_operator_session (
+            id TEXT PRIMARY KEY NOT NULL,
+            principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+            grant_id TEXT NOT NULL REFERENCES grant(id) ON DELETE CASCADE,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_void_operator_session_grant ON void_operator_session(grant_id)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_operator_event (
+            id TEXT PRIMARY KEY NOT NULL,
+            actor_id TEXT NOT NULL,
+            login TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'success', 'failed')),
+            http_status INTEGER,
+            created_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_void_operator_event_created \
+         ON void_operator_event(created_at DESC, id DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_operator_user (
+            principal_id TEXT PRIMARY KEY NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+            suspended_reason TEXT,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

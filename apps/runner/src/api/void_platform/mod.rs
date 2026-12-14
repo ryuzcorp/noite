@@ -31,6 +31,7 @@ mod edge_wrap;
 mod events;
 mod logs;
 mod manifest;
+mod operator_core;
 mod ops;
 mod project_admin;
 mod projects;
@@ -301,6 +302,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
             grant_middleware,
         ))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .merge(operator_core::router(state))
 }
 
 async fn grant_middleware(

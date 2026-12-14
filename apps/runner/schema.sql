@@ -921,6 +921,39 @@ CREATE TABLE IF NOT EXISTS deployment_idempotency (
   PRIMARY KEY (project_id, idem_key)
 );
 
+-- Void operator API core (`/operator/v1`, SPEC-V2 §13): elevated operator
+-- sessions are short-lived instance-admin grants tracked here so logout and
+-- role changes revoke them synchronously; `void_operator_event` keeps the
+-- CLI's `/system/events` intent/outcome audit shape; `void_operator_user`
+-- holds the operator-only suspension reason (the principal row keeps the
+-- disable bit that every authority path already checks).
+CREATE TABLE IF NOT EXISTS void_operator_session (
+  id TEXT PRIMARY KEY NOT NULL,
+  principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  grant_id TEXT NOT NULL REFERENCES grant(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_void_operator_session_grant ON void_operator_session(grant_id);
+CREATE TABLE IF NOT EXISTS void_operator_event (
+  id TEXT PRIMARY KEY NOT NULL,
+  actor_id TEXT NOT NULL,
+  login TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'success', 'failed')),
+  http_status INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_void_operator_event_created
+  ON void_operator_event(created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS void_operator_user (
+  principal_id TEXT PRIMARY KEY NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+  suspended_reason TEXT,
+  updated_at TEXT NOT NULL
+);
+
 -- Human authentication (SPEC-V2 §4.4): runner-hosted passkeys, runner
 -- sessions, and enrollment/recovery/invite tokens. Owned by
 -- `authority::{passkey,session,webauthn}`. Like every table here: complete
