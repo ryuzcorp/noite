@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS project_build (
   error TEXT,
   log TEXT NOT NULL DEFAULT '',
   log_truncated INTEGER NOT NULL DEFAULT 0,
+  -- Lines dropped from the head of the bounded tail (schema version 306):
+  -- seq numbering over the stored tail offsets by this count so follow
+  -- cursors stay stable when older lines fall off.
+  log_seq_base INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   started_at TEXT,

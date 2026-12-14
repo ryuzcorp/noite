@@ -55,6 +55,10 @@ pub async fn run(conn: &mut SqliteConnection, from: i64, latest: i64) -> anyhow:
                 step_305_to_306(conn).await?;
                 version = 306;
             }
+            306 => {
+                step_306_to_307(conn).await?;
+                version = 307;
+            }
             other => bail!("no migration step from schema version {other}"),
         }
     }
@@ -408,6 +412,40 @@ pub(crate) async fn step_305_to_306(conn: &mut SqliteConnection) -> anyhow::Resu
             .context("add void_upload.store")?;
     }
     tracing::info!("migrated void_upload to schema 306 (store flag)");
+    Ok(())
+}
+
+/// 306 → 307: add `project_build.log_seq_base` (lines dropped from the bounded
+/// tail; offsets Void build-log seq cursors). Additive `ALTER TABLE ADD
+/// COLUMN` guarded by `pragma_table_info` so a crash before the stamp re-runs
+/// cleanly; a database without the table skips it (fresh schema carries it).
+pub(crate) async fn step_306_to_307(
+    conn: &mut SqliteConnection,
+) -> anyhow::Result<()> {
+    let table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = 'project_build'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe project_build for schema 307")?;
+    if table == 0 {
+        tracing::info!("schema 307: project_build absent; fresh schema carries the column");
+        return Ok(());
+    }
+    let column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('project_build') \
+         WHERE name = 'log_seq_base'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("probe project_build.log_seq_base")?;
+    if column == 0 {
+        sqlx::query("ALTER TABLE project_build ADD COLUMN log_seq_base INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *conn)
+            .await
+            .context("add project_build.log_seq_base")?;
+    }
+    tracing::info!("migrated project_build to schema 307 (log_seq_base)");
     Ok(())
 }
 
@@ -781,11 +819,39 @@ mod tests {
     #[tokio::test]
     async fn migrate_rejects_a_newer_version_with_no_step() {
         let mut conn = memory_300().await;
-        let err = run(&mut conn, 306, 307)
+        let err = run(&mut conn, 307, 308)
             .await
-            .expect_err("no 306->307 step");
+            .expect_err("no 307->308 step");
         assert!(err.to_string().contains("no migration step"), "{err:#}");
         assert_eq!(counts(&mut conn).await.4, 300);
+    }
+
+    #[tokio::test]
+    async fn migrate_306_to_307_adds_build_log_seq_base_and_is_rerunnable() {
+        let mut conn = memory_300().await;
+        sqlx::raw_sql(
+            "CREATE TABLE project_build (
+               id TEXT PRIMARY KEY NOT NULL,
+               log_truncated INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO project_build (id, log_truncated) VALUES ('build-1', 1);
+             PRAGMA main.user_version = 305;",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("305 build fixture");
+        step_306_to_307(&mut conn)
+            .await
+            .expect("first step");
+        step_306_to_307(&mut conn)
+            .await
+            .expect("re-run is a no-op");
+        let base: i64 =
+            sqlx::query_scalar("SELECT log_seq_base FROM project_build WHERE id = 'build-1'")
+                .fetch_one(&mut conn)
+                .await
+                .expect("row kept with default base");
+        assert_eq!(base, 0);
     }
 
     #[tokio::test]

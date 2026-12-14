@@ -7,7 +7,8 @@
 //! 300 on, each release appends at most one ordered step in `migrate.rs`
 //! (the current steps: 300 → 301 widens `principal.kind` for the `service`
 //! principal; 301 → 302 adds `app_limit.cpu_max_percent` and
-//! `app_limit.pids_max`; 305 → 306 adds `void_upload.store`); boot runs every
+//! `app_limit.pids_max`; 305 → 306 adds `void_upload.store`, 306 → 307 adds
+//! `project_build.log_seq_base`); boot runs every
 //! step from the stored stamp up to
 //! this build's stamp, then applies `schema.sql` and stamps the new version. A
 //! database stamped by a newer build is refused with a distinct message:
@@ -28,8 +29,10 @@ use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, SqliteConnection};
 /// 303 adds the nullable `build_stage_ms` builder-stage measurement to
 /// `deploy` and `project_build`, 304 adds the exact activated-config
 /// fingerprint to `target_deployment`, 305 adds the transfer write-embargo
-/// row, and 306 adds the `void_upload.store` flag (see `migrate.rs`).
-pub const SCHEMA_VERSION: i64 = 306;
+/// row, 306 adds the `void_upload.store` flag, and 307 adds
+/// `project_build.log_seq_base` for stable build-log seqs across tail
+/// truncation (see `migrate.rs`).
+pub const SCHEMA_VERSION: i64 = 307;
 
 /// The first stamp with a forward step: anything populated at or above it
 /// (but below this build) migrates; anything populated below it is pre-0.3

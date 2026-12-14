@@ -169,11 +169,12 @@ pub(crate) async fn build_logs_page(
     let terminal = void_build_terminal(status);
     let ts = build_time_ms(&row);
     let lines: Vec<&str> = row.log.lines().collect();
+    let base = row.log_seq_base.max(0);
     let total = lines.len() as i64;
     let since = since.max(0);
     let mut out = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        let seq = (idx + 1) as i64;
+        let seq = base + (idx as i64) + 1;
         if seq <= since {
             continue;
         }
@@ -186,10 +187,12 @@ pub(crate) async fn build_logs_page(
     }
     Ok(Some(json!({
         "lines": out,
-        "lastSeq": since.max(total),
+        "lastSeq": since.max(base + total),
         "status": status,
         "terminal": terminal,
-        "logsComplete": terminal,
+        // A truncated tail dropped head lines: the final log was not fully
+        // captured, and follow readers must not treat it as complete.
+        "logsComplete": terminal && row.log_truncated == 0,
         "external": Value::Null,
     })))
 }
@@ -206,12 +209,29 @@ pub async fn list_handler(
     };
     let limit = parse_build_limit(query.limit.as_deref());
     // Upload-only Void projects have no managed (git) builds.
-    if is_void_project(&state.pool, &app.id).await.unwrap_or(false) {
-        return (StatusCode::OK, Json(json!({"builds": []}))).into_response();
+    match is_void_project(&state.pool, &app.id).await {
+        Ok(true) => return (StatusCode::OK, Json(json!({"builds": []}))).into_response(),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "void build list project marker read failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "build store unavailable".into(),
+            );
+        }
     }
-    let rows = project_builds(&state.pool, &app.id, limit)
-        .await
-        .unwrap_or_default();
+    let rows = match project_builds(&state.pool, &app.id, limit).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "void build list read failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "build store unavailable".into(),
+            );
+        }
+    };
     let builds: Vec<Value> = rows.iter().map(build_summary).collect();
     (StatusCode::OK, Json(json!({"builds": builds}))).into_response()
 }
@@ -226,8 +246,19 @@ pub async fn logs_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
-    if is_void_project(&state.pool, &app.id).await.unwrap_or(false) {
-        return err(StatusCode::NOT_FOUND, "not_found", "build not found".into());
+    match is_void_project(&state.pool, &app.id).await {
+        Ok(true) => {
+            return err(StatusCode::NOT_FOUND, "not_found", "build not found".into());
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "void build logs project marker read failed");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "build log store unavailable".into(),
+            );
+        }
     }
     let since = query
         .since
@@ -341,6 +372,27 @@ mod tests {
         assert_eq!(page2["lines"].as_array().unwrap().len(), 1);
         assert_eq!(page2["lines"][0]["seq"], 3);
         assert_eq!(page2["lastSeq"], 3);
+        // A truncated tail keeps stable seq numbering from its stored base
+        // and never claims complete logs.
+        sqlx::query(
+            "UPDATE project_build SET log_truncated = 1, log_seq_base = 5, log = ? \
+             WHERE id = 'bld_1'",
+        )
+        .bind("four\nfive\n")
+        .execute(&pool)
+        .await
+        .expect("truncate");
+        let page3 = build_logs_page(&pool, "app_1", "bld_1", 5)
+            .await
+            .expect("logs")
+            .expect("present");
+        assert_eq!(page3["logsComplete"], false);
+        let lines3 = page3["lines"].as_array().unwrap();
+        assert_eq!(lines3.len(), 2);
+        assert_eq!(lines3[0]["seq"], 6);
+        assert_eq!(lines3[0]["line"], "four");
+        assert_eq!(lines3[1]["seq"], 7);
+        assert_eq!(page3["lastSeq"], 7);
         assert!(build_logs_page(&pool, "other", "bld_1", 0)
             .await
             .expect("logs")
@@ -536,5 +588,153 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn logs_merge_dedupes_sources_and_suppresses_covered_edge_errors() {
+        let TestState { mut state } = test_state().await;
+        sqlx::raw_sql("ATTACH DATABASE ':memory:' AS metrics")
+            .execute(&state.pool)
+            .await
+            .expect("attach metrics");
+        sqlx::raw_sql(include_str!("../../../schema.metrics.sql"))
+            .execute(&state.pool)
+            .await
+            .expect("metrics schema");
+        let now_us = chrono::Utc::now().timestamp_micros();
+        let now_ms = now_us / 1000;
+        // Journal has the fleet startup line + a stored-info debug line + a
+        // plain line; OTel duplicates the startup at the same (ts, body) and
+        // adds its own line; the live tail duplicates the startup and adds a
+        // fresh line.
+        for (ts_us, level, body) in [
+            (now_us, "info", "cello listening"),
+            (now_us + 1, "info", "INFO cell_console: DEBUG dbgline"),
+            (now_us + 2, "info", "hello"),
+        ] {
+            sqlx::query(
+                "INSERT INTO metrics.app_log_journal \
+                 (app_id, environment_id, ts_us, stream, level, body) \
+                 VALUES ('app_1', '', ?, 'stdout', ?, ?)",
+            )
+            .bind(ts_us)
+            .bind(level)
+            .bind(body)
+            .execute(&state.pool)
+            .await
+            .expect("journal row");
+        }
+        for (ts_us, body) in [(now_us, "cello listening"), (now_us + 10, "otel only")] {
+            sqlx::query(
+                "INSERT INTO metrics.app_log \
+                 (app_id, environment_id, ts_us, body) VALUES ('app_1', '', ?, ?)",
+            )
+            .bind(ts_us)
+            .bind(body)
+            .execute(&state.pool)
+            .await
+            .expect("otel row");
+        }
+        crate::host::logs::append(&state.logs, "demo", "cello listening".into()).await;
+        crate::host::logs::append(&state.logs, "demo", "fresh tail".into()).await;
+        // One throw produces two app_error_event rows sharing the trace id
+        // (framework + logged throw), covering the edge 500 on /boom.
+        for (fingerprint, kind) in [("f1", "Error"), ("f2", "Error")] {
+            sqlx::query(
+                "INSERT INTO metrics.app_error_event \
+                 (app_id, environment_id, fingerprint, ts_us, trace_id, kind, message, \
+                  method, path, http_status) \
+                 VALUES ('app_1', '', ?, ?, 't1', ?, 'boom', 'GET', '/boom', 500)",
+            )
+            .bind(fingerprint)
+            .bind(now_us + 20)
+            .bind(kind)
+            .execute(&state.pool)
+            .await
+            .expect("error event");
+        }
+        let log = std::env::temp_dir().join(format!("void-logs-test-{}.log", models::new_id()));
+        let now_sec = now_ms as f64 / 1000.0;
+        let line = |path: &str| {
+            serde_json::json!({
+                "ts": now_sec, "status": 500, "duration": 0.01, "size": 10,
+                "request": {"host": "demo.localhost", "method": "GET", "uri": path},
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(&log, [line("/boom"), line("/other")].concat()).expect("access log");
+        let mut cfg = (*state.config).clone();
+        cfg.caddy_access_log = log.display().to_string();
+        state.config = std::sync::Arc::new(cfg);
+        let bearer = mint(&state, "app_1").await;
+
+        let (status, body) = get_json(router(&state), "/projects/app_1/logs", Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = body["data"].as_array().expect("data");
+        let texts: Vec<String> = entries
+            .iter()
+            .flat_map(|e| {
+                e["logs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l["message"][0].as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "cello listening").count(),
+            1,
+            "journal/OTel/tail overlap renders once: {entries:?}"
+        );
+        assert!(texts.iter().any(|t| t == "otel only"), "{entries:?}");
+        assert!(texts.iter().any(|t| t == "fresh tail"), "{entries:?}");
+        assert!(texts.iter().any(|t| t == "hello"), "{entries:?}");
+
+        let (status, body) = get_json(
+            router(&state),
+            "/projects/app_1/logs?level=debug",
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let debug_texts: Vec<String> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| {
+                e["logs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l["message"][0].as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(debug_texts, vec!["INFO cell_console: DEBUG dbgline"]);
+
+        let (status, body) = get_json(
+            router(&state),
+            "/projects/app_1/logs?level=error",
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let errors = body["data"].as_array().expect("error data");
+        let exceptions: Vec<&Value> = errors
+            .iter()
+            .filter(|e| !e["exceptions"].as_array().unwrap().is_empty())
+            .collect();
+        assert_eq!(exceptions.len(), 1, "same-trace rows collapse: {errors:?}");
+        let edge_urls: Vec<&str> = errors
+            .iter()
+            .filter(|e| e["exceptions"].as_array().unwrap().is_empty())
+            .filter_map(|e| e["url"].as_str())
+            .collect();
+        assert_eq!(
+            edge_urls,
+            vec!["/other"],
+            "covered /boom edge suppressed: {errors:?}"
+        );
+        let _ = std::fs::remove_file(&log);
     }
 }

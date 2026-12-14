@@ -540,6 +540,7 @@ async fn admit(
         error: None,
         log: "▸ queued\n".to_string(),
         log_truncated: 0,
+        log_seq_base: 0,
         created_at: now.clone(),
         updated_at: now,
         started_at: None,

@@ -93,6 +93,10 @@ pub struct BuildRow {
     pub error: Option<String>,
     pub log: String,
     pub log_truncated: i64,
+    /// Number of lines dropped from the head of the bounded tail; Void log
+    /// cursors offset their 1-based seq numbering by this so follow readers
+    /// keep stable seqs across log-cap wraps.
+    pub log_seq_base: i64,
     pub created_at: String,
     pub updated_at: String,
     pub started_at: Option<String>,
@@ -156,27 +160,53 @@ pub async fn active_count(pool: &SqlitePool, project_id: &str) -> sqlx::Result<i
     .await
 }
 
+/// Keep the bounded UTF-8 tail of `log + text`, counting every newline that
+/// falls off the head so the persisted seq base advances by exactly the
+/// number of complete lines dropped.
+fn bounded_log(log: &str, seq_base: i64, text: &str) -> (String, i64, bool) {
+    let combined = format!("{log}{text}");
+    if combined.len() <= LOG_CAP_BYTES {
+        return (combined, seq_base, false);
+    }
+    let mut tail = crate::lifecycle::tail_utf8(&combined, LOG_CAP_BYTES);
+    let mut dropped_bytes = combined.len() - tail.len();
+    if let Some(rest) = tail.strip_prefix('\n') {
+        // The cut landed on a line terminator: keep the line boundary with
+        // the dropped prefix instead of surfacing an empty leading line.
+        tail = rest;
+        dropped_bytes += 1;
+    }
+    let dropped_lines = combined.as_bytes()[..dropped_bytes]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count() as i64;
+    (
+        tail.to_string(),
+        seq_base.saturating_add(dropped_lines),
+        true,
+    )
+}
+
 /// Append one log line to a running row, keeping the bounded tail. `false`
 /// when the row is no longer running (another writer closed it) — the run
 /// must stop rather than keep working for a receipt that already closed.
 pub async fn append_log(pool: &SqlitePool, id: &str, text: &str) -> sqlx::Result<bool> {
-    let Some((log, truncated)): Option<(String, i64)> =
-        sqlx::query_as("SELECT log, log_truncated FROM project_build WHERE id = ?")
+    let Some((log, truncated, seq_base)): Option<(String, i64, i64)> =
+        sqlx::query_as("SELECT log, log_truncated, log_seq_base FROM project_build WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await?
     else {
         return Ok(false);
     };
-    let combined = format!("{log}{text}");
-    let over = combined.len() > LOG_CAP_BYTES;
-    let tail = crate::lifecycle::tail_utf8(&combined, LOG_CAP_BYTES).to_string();
+    let (tail, seq_base, over) = bounded_log(&log, seq_base, text);
     let done = sqlx::query(
-        "UPDATE project_build SET log = ?, log_truncated = ?, updated_at = ? \
+        "UPDATE project_build SET log = ?, log_truncated = ?, log_seq_base = ?, updated_at = ? \
          WHERE id = ? AND status = 'running'",
     )
     .bind(&tail)
     .bind(if over { 1 } else { truncated })
+    .bind(seq_base)
     .bind(now_iso())
     .bind(id)
     .execute(pool)
@@ -195,27 +225,26 @@ pub async fn close(
     error: Option<&str>,
     text: &str,
 ) -> sqlx::Result<bool> {
-    let Some((log, truncated)): Option<(String, i64)> =
-        sqlx::query_as("SELECT log, log_truncated FROM project_build WHERE id = ?")
+    let Some((log, truncated, seq_base)): Option<(String, i64, i64)> =
+        sqlx::query_as("SELECT log, log_truncated, log_seq_base FROM project_build WHERE id = ?")
             .bind(id)
             .fetch_optional(pool)
             .await?
     else {
         return Ok(false);
     };
-    let combined = format!("{log}{text}");
-    let over = combined.len() > LOG_CAP_BYTES;
-    let tail = crate::lifecycle::tail_utf8(&combined, LOG_CAP_BYTES).to_string();
+    let (tail, seq_base, over) = bounded_log(&log, seq_base, text);
     let now = now_iso();
     let done = sqlx::query(
         "UPDATE project_build SET status = ?, error = ?, log = ?, log_truncated = ?, \
-         finished_at = ?, updated_at = ? \
+         log_seq_base = ?, finished_at = ?, updated_at = ? \
          WHERE id = ? AND status IN ('queued','running')",
     )
     .bind(status)
     .bind(error)
     .bind(&tail)
     .bind(if over { 1 } else { truncated })
+    .bind(seq_base)
     .bind(&now)
     .bind(&now)
     .bind(id)
@@ -1029,5 +1058,33 @@ impl BuildLog for RowLog<'_> {
             return Ok(());
         }
         self.log(&format!("{tail}\n")).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_log_advances_seq_base_by_dropped_lines() {
+        let head = "one\ntwo\nthree\n";
+        let big = format!("{head}{}\n", "x".repeat(LOG_CAP_BYTES));
+        let (tail, base, over) = bounded_log("", 0, &big);
+        assert!(over);
+        assert_eq!(base, 3, "three complete lines dropped before the cut");
+        assert!(tail.len() <= LOG_CAP_BYTES);
+        // Appending more while the cut still lands inside the same long line
+        // drops no newline and keeps the base stable.
+        let (tail2, base2, over2) = bounded_log(&tail, base, "four\n");
+        assert!(over2);
+        assert_eq!(base2, 3);
+        assert!(tail2.ends_with("four\n"));
+        // Line 4 is the partial x-line (base + 1); line 5 is `four`.
+        let seqs: Vec<i64> = tail2
+            .lines()
+            .enumerate()
+            .map(|(i, _)| base2 + i as i64 + 1)
+            .collect();
+        assert_eq!(seqs.last().copied(), Some(5));
     }
 }

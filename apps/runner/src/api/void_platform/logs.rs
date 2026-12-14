@@ -28,6 +28,8 @@
 //! shape as a known attempt with no logs, so the feed is not a project
 //! oracle.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
@@ -134,14 +136,13 @@ fn parse_prefix_level(body: &str) -> Option<&'static str> {
 /// the catch-all, and plain unprefixed lines stay `log` (the historical
 /// Void rendering for plain console output).
 fn classify_level(body: &str, stored: Option<&str>) -> &'static str {
-    // A structured journal row has already classified the line into
-    // error/warn/info; trust it. Only rows without a stored level (older
-    // journal rows or the OTel ring) need prefix parsing, which keeps the
-    // finer Void levels (`debug`, `log`) where the body names them.
+    // The journal's stored `info` is a catch-all (INFO/TRACE/DEBUG/console
+    // LOG/plain — see `db::log_journal::classify_level`), so only error/warn
+    // are trusted from the column; everything else parses the embedded
+    // prefix, matching the OTel/tail path and keeping Void's debug/log levels.
     match stored {
         Some("error") => return "error",
         Some("warn") => return "warn",
-        Some("info") => return "info",
         _ => {}
     }
     parse_prefix_level(body).unwrap_or("log")
@@ -291,11 +292,12 @@ async fn exception_rows(
     start_ms: i64,
     end_ms: i64,
     limit: i64,
-) -> Vec<(i64, String, String, String, String, i64)> {
+) -> Vec<(i64, String, String, String, String, String, i64)> {
     let start_us = start_ms.max(0).saturating_mul(1000);
     let end_us = end_ms.max(0).saturating_mul(1000);
-    sqlx::query_as::<_, (i64, String, String, String, String, i64)>(
-        "SELECT ts_us, kind, message, method, path, http_status FROM metrics.app_error_event \
+    sqlx::query_as::<_, (i64, String, String, String, String, String, i64)>(
+        "SELECT ts_us, trace_id, kind, message, method, path, http_status \
+         FROM metrics.app_error_event \
          WHERE app_id = ? AND environment_id = ? AND ts_us >= ? AND ts_us <= ? \
          ORDER BY ts_us DESC LIMIT ?",
     )
@@ -498,16 +500,32 @@ pub async fn logs_handler(
             window_end,
         )
         .await;
-        if !journal.is_empty() {
-            for (ts_us, stored_level, body) in journal {
-                let ts_ms = ts_us / 1000;
-                if ts_ms < start_ms || ts_ms > window_end {
-                    continue;
-                }
-                let level = classify_level(&body, Some(&stored_level));
-                entries.push((ts_ms, entry_for_line(&body, ts_ms, level, minimal)));
+        // Multiset budgets keep genuinely repeated lines while subtracting
+        // the same event captured by more than one store.
+        let mut journal_bodies: HashMap<String, usize> = HashMap::new();
+        let mut journal_keys: HashMap<(i64, String), usize> = HashMap::new();
+        for (ts_us, _stored_level, body) in &journal {
+            let ts_ms = ts_us / 1000;
+            if ts_ms < start_ms || ts_ms > window_end {
+                continue;
             }
-        } else if let Ok(scope) =
+            journal_keys
+                .entry((ts_ms, body.clone()))
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+        }
+        for (ts_us, stored_level, body) in journal {
+            let ts_ms = ts_us / 1000;
+            if ts_ms < start_ms || ts_ms > window_end {
+                continue;
+            }
+            *journal_bodies.entry(body.clone()).or_insert(0) += 1;
+            let level = classify_level(&body, Some(&stored_level));
+            entries.push((ts_ms, entry_for_line(&body, ts_ms, level, minimal)));
+        }
+        // The OTel ring is a separate ingest path: merge it with the journal,
+        // subtracting occurrences already present at the same (ts, body).
+        if let Ok(scope) =
             service::observe::telemetry_scope(&state.pool, &app.id, environment_id.as_deref()).await
         {
             let since_us = start_ms.max(0).saturating_mul(1000);
@@ -520,21 +538,38 @@ pub async fn logs_handler(
             )
             .await
             {
+                let mut matched_otel: HashMap<(i64, String), usize> = HashMap::new();
                 for (ts_us, body) in rows {
                     let ts_ms = ts_us / 1000;
                     if ts_ms < start_ms || ts_ms > window_end {
                         continue;
                     }
+                    let key = (ts_ms, body.clone());
+                    let journal_count = journal_keys.get(&key).copied().unwrap_or(0);
+                    let matched = matched_otel.entry(key).or_insert(0);
+                    if *matched < journal_count {
+                        *matched += 1;
+                        continue;
+                    }
+                    *matched += 1;
                     let level = classify_level(&body, None);
                     entries.push((ts_ms, entry_for_line(&body, ts_ms, level, minimal)));
                 }
             }
         }
         // The live in-memory tail has no timestamps: it joins only reads where
-        // "now" belongs — the unfiltered tail and the serving attempt's.
+        // "now" belongs — the unfiltered tail and the serving attempt's — and
+        // skips lines the persistent journal already returned (same fleet
+        // pipe feeds both; only the writer's short batch lag can diverge).
         if serving {
             let tail = crate::host::logs::tail(&state.logs, tail_key, limit as usize * 2).await;
             for line in tail {
+                if let Some(remaining) = journal_bodies.get_mut(&line) {
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        continue;
+                    }
+                }
                 let level = classify_level(&line, None);
                 entries.push((now_ms, entry_for_line(&line, now_ms, level, minimal)));
             }
@@ -542,6 +577,42 @@ pub async fn logs_handler(
         // Error-filter summaries: edge 5xx responses and stored exception
         // occurrences that the worker's log lines alone would miss.
         if level == "error" {
+            let errors = exception_rows(
+                &state.pool,
+                &app.id,
+                &env_id_for_scope,
+                start_ms,
+                window_end,
+                limit,
+            )
+            .await;
+            let mut covered_edges: HashSet<(String, String, i64)> = HashSet::new();
+            let mut seen_traces: HashSet<(String, String, String, i64)> = HashSet::new();
+            for (ts_us, trace_id, kind, message, method, path, http_status) in errors {
+                let norm_path = if path.is_empty() {
+                    "/".to_string()
+                } else {
+                    path.clone()
+                };
+                if !trace_id.is_empty() {
+                    let trace_key = (
+                        trace_id.clone(),
+                        method.clone(),
+                        norm_path.clone(),
+                        http_status,
+                    );
+                    if !seen_traces.insert(trace_key) {
+                        continue;
+                    }
+                }
+                if http_status > 0 && !method.is_empty() && !path.is_empty() {
+                    covered_edges.insert((method.clone(), norm_path, http_status));
+                }
+                entries.push((
+                    ts_us / 1000,
+                    exception_entry(ts_us, &kind, &message, &method, &path, http_status, minimal),
+                ));
+            }
             let ownership = requests::owned_hosts(&state, &app).await;
             let bytes = requests::read_access_log(&state.config).await;
             let env_scope = attempt
@@ -555,6 +626,11 @@ pub async fn logs_handler(
                 if record.ts_ms < start_ms || record.ts_ms > window_end || record.status < 500 {
                     continue;
                 }
+                let path = record.path.as_deref().unwrap_or("/");
+                if covered_edges.contains(&(record.method.clone(), path.to_string(), record.status))
+                {
+                    continue;
+                }
                 let owned = match env_scope {
                     Some(env) => ownership.owns_env(&record.host, &env.id, &env.label),
                     None => ownership.owns_production(&record.host),
@@ -562,21 +638,6 @@ pub async fn logs_handler(
                 if owned {
                     entries.push((record.ts_ms, edge_entry(&record, minimal)));
                 }
-            }
-            let errors = exception_rows(
-                &state.pool,
-                &app.id,
-                &env_id_for_scope,
-                start_ms,
-                window_end,
-                limit,
-            )
-            .await;
-            for (ts_us, kind, message, method, path, http_status) in errors {
-                entries.push((
-                    ts_us / 1000,
-                    exception_entry(ts_us, &kind, &message, &method, &path, http_status, minimal),
-                ));
             }
         }
     }
@@ -636,9 +697,15 @@ mod tests {
             classify_level("\u{1b}[31mERROR cello::x: boom", None),
             "error"
         );
-        // Structured stored levels are trusted even when the body has no
-        // prefix (journal.catch-all info/plain lines).
-        assert_eq!(classify_level("hello", Some("info")), "info");
+        // Stored `info` is a catch-all: fall through to the prefix parser so
+        // journal lines keep debug/log classification and match OTel/tail.
+        assert_eq!(classify_level("hello", Some("info")), "log");
+        assert_eq!(classify_level("INFO cello::x: hello", Some("info")), "info");
+        assert_eq!(classify_level("DEBUG cello::x: dbg", Some("info")), "debug");
+        assert_eq!(
+            classify_level("INFO cell_console: LOG hello", Some("info")),
+            "log"
+        );
         assert_eq!(classify_level("hello", Some("warn")), "warn");
         assert_eq!(classify_level("hello", Some("error")), "error");
     }
