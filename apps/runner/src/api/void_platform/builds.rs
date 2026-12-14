@@ -190,8 +190,13 @@ pub(crate) async fn build_logs_page(
         "lastSeq": since.max(base + total),
         "status": status,
         "terminal": terminal,
-        // A truncated tail dropped head lines: the final log was not fully
-        // captured, and follow readers must not treat it as complete.
+        // A truncated tail dropped head lines, so the final log cannot be
+        // proven complete. `void build logs -f` treats `false` as "keep
+        // draining" and polls until the CLI's 2-minute timeout on a truncated
+        // terminal build; that tradeoff is deliberate — reporting `true`
+        // would silently accept a log missing its dropped head lines, while
+        // one-shot `void build logs` (no `-f`) still prints the retained tail
+        // and the complete build status.
         "logsComplete": terminal && row.log_truncated == 0,
         "external": Value::Null,
     })))
@@ -735,6 +740,30 @@ mod tests {
             vec!["/other"],
             "covered /boom edge suppressed: {errors:?}"
         );
+
+        // Multiset suppression: three same-tuple hits + one kept exception
+        // suppresses only the nearest one, leaving two bare edge entries.
+        std::fs::write(&log, [line("/boom"), line("/boom"), line("/boom")].concat())
+            .expect("three-hit access log");
+        let (status, body) = get_json(
+            router(&state),
+            "/projects/app_1/logs?level=error",
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let errors = body["data"].as_array().expect("error data");
+        let exceptions = errors
+            .iter()
+            .filter(|e| !e["exceptions"].as_array().unwrap().is_empty())
+            .count();
+        let edge_boom = errors
+            .iter()
+            .filter(|e| e["exceptions"].as_array().unwrap().is_empty())
+            .filter(|e| e["url"].as_str() == Some("/boom"))
+            .count();
+        assert_eq!(exceptions, 1, "one kept exception: {errors:?}");
+        assert_eq!(edge_boom, 2, "three hits minus one covered: {errors:?}");
         let _ = std::fs::remove_file(&log);
     }
 }

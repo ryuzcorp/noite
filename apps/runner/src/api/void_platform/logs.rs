@@ -586,32 +586,23 @@ pub async fn logs_handler(
                 limit,
             )
             .await;
-            let mut covered_edges: HashSet<(String, String, i64)> = HashSet::new();
+            // Collapse framework/logged copies of one throw (same non-empty
+            // trace id).
+            let mut kept_exceptions: Vec<(i64, String, String, String, String, i64)> = Vec::new();
             let mut seen_traces: HashSet<(String, String, String, i64)> = HashSet::new();
             for (ts_us, trace_id, kind, message, method, path, http_status) in errors {
-                let norm_path = if path.is_empty() {
-                    "/".to_string()
-                } else {
-                    path.clone()
-                };
                 if !trace_id.is_empty() {
-                    let trace_key = (
-                        trace_id.clone(),
-                        method.clone(),
-                        norm_path.clone(),
-                        http_status,
-                    );
+                    let norm_path = if path.is_empty() {
+                        "/".to_string()
+                    } else {
+                        path.clone()
+                    };
+                    let trace_key = (trace_id, method.clone(), norm_path, http_status);
                     if !seen_traces.insert(trace_key) {
                         continue;
                     }
                 }
-                if http_status > 0 && !method.is_empty() && !path.is_empty() {
-                    covered_edges.insert((method.clone(), norm_path, http_status));
-                }
-                entries.push((
-                    ts_us / 1000,
-                    exception_entry(ts_us, &kind, &message, &method, &path, http_status, minimal),
-                ));
+                kept_exceptions.push((ts_us, kind, message, method, path, http_status));
             }
             let ownership = requests::owned_hosts(&state, &app).await;
             let bytes = requests::read_access_log(&state.config).await;
@@ -619,6 +610,7 @@ pub async fn logs_handler(
                 .as_ref()
                 .filter(|scope| scope.preview)
                 .and_then(|scope| scope.env.as_ref());
+            let mut owned_edges: Vec<requests::AccessRecord> = Vec::new();
             for line in requests::tail_lines(&bytes) {
                 let Some(record) = requests::parse_access_record(line) else {
                     continue;
@@ -626,18 +618,53 @@ pub async fn logs_handler(
                 if record.ts_ms < start_ms || record.ts_ms > window_end || record.status < 500 {
                     continue;
                 }
-                let path = record.path.as_deref().unwrap_or("/");
-                if covered_edges.contains(&(record.method.clone(), path.to_string(), record.status))
-                {
-                    continue;
-                }
                 let owned = match env_scope {
                     Some(env) => ownership.owns_env(&record.host, &env.id, &env.label),
                     None => ownership.owns_production(&record.host),
                 };
                 if owned {
-                    entries.push((record.ts_ms, edge_entry(&record, minimal)));
+                    owned_edges.push(record);
                 }
+            }
+            // Multiset-count suppression: each kept exception covers at most
+            // one same-(method,path,status) edge hit, the nearest in time;
+            // later distinct hits stay visible as bare edge entries.
+            let mut consumed_edges = vec![false; owned_edges.len()];
+            for (ts_us, _, _, method, path, http_status) in &kept_exceptions {
+                if *http_status <= 0 || method.is_empty() || path.is_empty() {
+                    continue;
+                }
+                let norm_path = path.clone();
+                let exc_ms = ts_us / 1000;
+                let mut best: Option<(usize, i64)> = None;
+                for (idx, edge) in owned_edges.iter().enumerate() {
+                    if consumed_edges[idx] || edge.method != *method || edge.status != *http_status
+                    {
+                        continue;
+                    }
+                    let edge_path = edge.path.as_deref().unwrap_or("/");
+                    if edge_path != norm_path {
+                        continue;
+                    }
+                    let delta = (edge.ts_ms - exc_ms).abs();
+                    if best.is_none_or(|(_, best_delta)| delta < best_delta) {
+                        best = Some((idx, delta));
+                    }
+                }
+                if let Some((idx, _)) = best {
+                    consumed_edges[idx] = true;
+                }
+            }
+            for (idx, edge) in owned_edges.iter().enumerate() {
+                if !consumed_edges[idx] {
+                    entries.push((edge.ts_ms, edge_entry(edge, minimal)));
+                }
+            }
+            for (ts_us, kind, message, method, path, http_status) in &kept_exceptions {
+                entries.push((
+                    ts_us / 1000,
+                    exception_entry(*ts_us, kind, message, method, path, *http_status, minimal),
+                ));
             }
         }
     }
