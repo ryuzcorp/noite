@@ -3766,6 +3766,7 @@ mod tests {
         assert_eq!(uploads.len(), 2, "{json}");
         assert!(uploads.contains_key(&module_sha), "{json}");
         assert!(uploads.contains_key(&original_sha), "{json}");
+        let staging_id = json["id"].as_str().expect("id").to_string();
         let (status, json, _) = roundtrip(
             router_app(&state),
             post(
@@ -3774,7 +3775,7 @@ mod tests {
                 serde_json::json!({
                     "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
                     "workerInput": {
-                        "id": "123e4567-e89b-12d3-a456-426614174000",
+                        "id": staging_id,
                         "store": true,
                         "modules": [{"name": "index.js", "size": 4, "sha256": module_sha}],
                     },

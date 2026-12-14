@@ -417,6 +417,10 @@ async fn prune_void_tables(pool: &sqlx::SqlitePool) {
         .bind(&now)
         .execute(pool)
         .await;
+    let _ = sqlx::query("DELETE FROM void_worker_store_staging WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(pool)
+        .await;
     let _ = sqlx::query(
         "DELETE FROM void_deploy_event WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
     )

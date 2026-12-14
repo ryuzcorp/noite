@@ -72,13 +72,15 @@ fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `void-uploads/cas/a/{project_id}/{blake3}` and `…/w/{sha256}` live in
-/// the runner's bucket next to the git mirrors: content-addressed, never
-/// rewritten. Asset keys are project-scoped (the Void contract's
-/// `assets/{projectId}/{blake3}` shape): a `blake3` is only the truncated
-/// Wrangler hash below, so one project's label must never resolve another
-/// project's bytes. Worker keys are global: their sha256 is the full
-/// content hash, verified at PUT, so key and bytes cannot disagree.
+/// `void-uploads/cas/a/{project_id}/{blake3}` and the per-project module
+/// store `…/w/{project_id}/{sha256}` live in the runner's bucket next to the
+/// git mirrors: content-addressed, never rewritten. Asset keys are
+/// project-scoped (the Void contract's `assets/{projectId}/{blake3}` shape)
+/// and Worker store keys match upstream's
+/// `workerModuleKey(projectId, sha256)`: a project's bytes must never be
+/// referenced or read by another project. Legacy (pre-1.15) Worker uploads
+/// still use the global `…/w/{sha256}` key, but finalize only reads those
+/// behind the per-project staging-row check.
 pub(super) fn asset_key(project_id: &str, blake3: &str) -> String {
     format!("void-uploads/cas/a/{project_id}/{blake3}")
 }
@@ -288,6 +290,10 @@ pub async fn upload_urls_handler(
         .bind(&now)
         .execute(&state.pool)
         .await;
+    let _ = sqlx::query("DELETE FROM void_worker_store_staging WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
     let origin = super::discovery::api_origin(
         &state.config,
         headers
@@ -359,7 +365,11 @@ pub(crate) struct WorkerUploadBody {
 /// Worker's code so an anonymous deploy token cannot request an unbounded PUT.
 const MAX_ORIGINAL_SOURCES_BYTES: u64 = 64 * 1024 * 1024;
 
-pub(super) fn worker_key(sha256: &str) -> String {
+pub(super) fn worker_key(project_id: &str, sha256: &str) -> String {
+    format!("void-uploads/cas/w/{project_id}/{sha256}")
+}
+
+fn legacy_worker_key(sha256: &str) -> String {
     format!("void-uploads/cas/w/{sha256}")
 }
 
@@ -520,16 +530,6 @@ pub async fn worker_upload_urls_handler(
         code_bytes = code_bytes.saturating_add(size as u64);
         validated.push((name.to_string(), size, sha256, md5));
     }
-    if code_bytes > MAX_WORKER_CODE_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({
-                "error": "worker_too_large",
-                "message": format!("The Worker is {} MiB without source maps, and this platform allows 64 MiB.", code_bytes / 1024 / 1024),
-            })),
-        )
-            .into_response();
-    }
     let original = match original_sources.as_ref() {
         Some(orig) => {
             let (sha256, size) = match validate_original_sources(orig.size, orig.sha256.as_deref())
@@ -552,6 +552,23 @@ pub async fn worker_upload_urls_handler(
         }
         None => None,
     };
+    // Original sources share the per-batch wire limit with Worker modules.
+    code_bytes = code_bytes.saturating_add(
+        original
+            .as_ref()
+            .map(|(_, size, _)| *size as u64)
+            .unwrap_or(0),
+    );
+    if code_bytes > MAX_WORKER_CODE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "worker_too_large",
+                "message": format!("The Worker and its original sources are {} MiB, and this platform allows 64 MiB.", code_bytes / 1024 / 1024),
+            })),
+        )
+            .into_response();
+    }
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
         return err(
@@ -568,6 +585,10 @@ pub async fn worker_upload_urls_handler(
         .bind(&now)
         .execute(&state.pool)
         .await;
+    let _ = sqlx::query("DELETE FROM void_worker_store_staging WHERE expires_at <= ?")
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
     let origin = super::discovery::api_origin(
         &state.config,
         headers
@@ -578,9 +599,29 @@ pub async fn worker_upload_urls_handler(
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(UPLOAD_TTL_SECS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     if store {
-        // Content-addressed module store: one upload URL per distinct hash the
-        // global CAS does not already hold. The original-sources blob lives in
-        // the same store (keyed by its full SHA-256), never as a Worker module.
+        // Project-scoped content-addressed module store: one upload URL per
+        // distinct hash this project's store does not already hold. The
+        // original-sources blob lives in the same project store, never as a
+        // Worker module. The staging row proves this batch id belongs to the
+        // project even when every hash is already stored (uploads: {}).
+        if sqlx::query(
+            "INSERT INTO void_worker_store_staging (staging_id, project_id, created_at, expires_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&staging_id)
+        .bind(&app.id)
+        .bind(&now)
+        .bind(&expires)
+        .execute(&state.pool)
+        .await
+        .is_err()
+        {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "authority unavailable".into(),
+            );
+        }
         let mut queued: Vec<(String, String, String, i64)> = Vec::new();
         let mut queued_hashes = std::collections::HashSet::new();
         for (name, size, sha256, md5) in &validated {
@@ -600,13 +641,13 @@ pub async fn worker_upload_urls_handler(
         }
         let mut uploads = serde_json::Map::new();
         for (sha256, name, md5, size) in queued {
-            if cas_has(&state.config, &worker_key(&sha256)).await {
+            if cas_has(&state.config, &worker_key(&app.id, &sha256)).await {
                 continue;
             }
             let token = hex32_token("vu_w");
             if sqlx::query(
-                "INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, md5, sha256, size, created_at, expires_at) \
-                 VALUES (?, ?, 'worker', ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO void_upload (token_digest, project_id, kind, store, staging_id, name, md5, sha256, size, created_at, expires_at) \
+                 VALUES (?, ?, 'worker', 1, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(digest(&token))
             .bind(&app.id)
@@ -672,6 +713,7 @@ pub async fn worker_upload_urls_handler(
 
 struct UploadExpectation {
     project_id: String,
+    store: bool,
     blake3: Option<String>,
     md5: Option<String>,
     sha256: Option<String>,
@@ -689,6 +731,7 @@ type UploadRow = (
     Option<String>,
     i64,
     i64,
+    i64,
 );
 
 async fn take_expectation(
@@ -697,7 +740,7 @@ async fn take_expectation(
     kind: &str,
 ) -> Result<UploadExpectation, StatusCode> {
     let row: Option<UploadRow> = sqlx::query_as(
-        "SELECT project_id, kind, staging_id, name, blake3, md5, sha256, size, received \
+        "SELECT project_id, kind, staging_id, name, blake3, md5, sha256, size, received, store \
          FROM void_upload WHERE token_digest = ? AND kind = ? AND expires_at > ?",
     )
     .bind(digest(token))
@@ -706,7 +749,8 @@ async fn take_expectation(
     .fetch_optional(pool)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((project_id, _kind, _staging_id, _name, blake3, md5, sha256, size, received)) = row
+    let Some((project_id, _kind, _staging_id, _name, blake3, md5, sha256, size, received, store)) =
+        row
     else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -715,6 +759,7 @@ async fn take_expectation(
     }
     Ok(UploadExpectation {
         project_id,
+        store: store != 0,
         blake3,
         md5,
         sha256,
@@ -771,10 +816,13 @@ async fn receive_verified(
                 "uploaded bytes do not match the declared size or digest".into(),
             ));
         }
-        (
-            worker_key(exp.sha256.as_deref().unwrap_or("")),
-            received_sha,
-        )
+        let sha256 = exp.sha256.as_deref().unwrap_or("");
+        let key = if exp.store {
+            worker_key(&exp.project_id, sha256)
+        } else {
+            legacy_worker_key(sha256)
+        };
+        (key, received_sha)
     };
     if let Err(e) = cas_write(&state.config, &key, &body).await {
         tracing::error!(error = %e, key = %key, "void CAS write failed");
@@ -912,7 +960,7 @@ pub(crate) struct WorkerInputRef {
 }
 
 /// Original sources retained with a deployment, separately from its Worker
-/// modules: the blob lives in the module CAS keyed by `sha256`.
+/// modules: the blob lives in the project's module store keyed by `sha256`.
 #[derive(Clone)]
 pub(super) struct StagedOriginalSources {
     pub(super) sha256: String,
@@ -966,12 +1014,58 @@ fn verify_uploaded_bytes(
     Ok(())
 }
 
+async fn store_missing_hashes(
+    state: &AppState,
+    project_id: &str,
+    hashes: &[String],
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut checked = std::collections::HashSet::new();
+    for sha256 in hashes {
+        if !checked.insert(sha256.clone()) {
+            continue;
+        }
+        if !cas_has(&state.config, &worker_key(project_id, sha256)).await {
+            missing.push(sha256.clone());
+        }
+    }
+    missing
+}
+
 #[allow(clippy::result_large_err)]
-async fn read_worker_cas(
+async fn read_store_cas(
+    state: &AppState,
+    project_id: &str,
+    sha256: &str,
+    declared: &[String],
+) -> Result<Vec<u8>, axum::response::Response> {
+    match cas_read(&state.config, &worker_key(project_id, sha256)).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            tracing::error!(error = %e, "void CAS read failed");
+            // The blob can vanish between the presence check and the read;
+            // the CLI only retries on the 409 missing response, so re-check
+            // every declared hash instead of surfacing a terminal 503.
+            let missing = store_missing_hashes(state, project_id, declared).await;
+            if !missing.is_empty() {
+                Err(worker_modules_missing_response(&missing))
+            } else {
+                Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "store unavailable".into(),
+                ))
+            }
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_legacy_cas(
     state: &AppState,
     sha256: &str,
 ) -> Result<Vec<u8>, axum::response::Response> {
-    cas_read(&state.config, &worker_key(sha256))
+    cas_read(&state.config, &legacy_worker_key(sha256))
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "void CAS read failed");
@@ -1105,16 +1199,6 @@ async fn resolve_worker(
                     code_bytes = code_bytes.saturating_add(size as u64);
                     normalized.push((name, sha256, size));
                 }
-                if code_bytes > MAX_WORKER_CODE_BYTES {
-                    return Err((
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        Json(json!({
-                            "error": "worker_too_large",
-                            "message": "The Worker exceeds this platform's 64 MiB code limit.",
-                        })),
-                    )
-                        .into_response());
-                }
                 let original = match input.original_sources.as_ref() {
                     Some(orig) => {
                         let (sha256, size) =
@@ -1126,29 +1210,67 @@ async fn resolve_worker(
                     }
                     None => None,
                 };
-                // Check the whole store before reading any bytes: a module
-                // lost between upload and admission returns the CLI's retry
-                // shape naming every missing hash (original sources included).
-                let mut missing = Vec::new();
+                code_bytes = code_bytes
+                    .saturating_add(original.as_ref().map(|(_, size)| *size as u64).unwrap_or(0));
+                if code_bytes > MAX_WORKER_CODE_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(json!({
+                            "error": "worker_too_large",
+                            "message": "The Worker and its original sources exceed this platform's 64 MiB code limit.",
+                        })),
+                    )
+                        .into_response());
+                }
+                // A store batch id must belong to this project's live staging
+                // row: an arbitrary UUID or another project's id is refused
+                // even when the declared hashes are already in this project's
+                // store.
+                let staged: Option<(i64,)> = sqlx::query_as(
+                    "SELECT 1 FROM void_worker_store_staging \
+                     WHERE staging_id = ? AND project_id = ? AND expires_at > ?",
+                )
+                .bind(&id)
+                .bind(app_id)
+                .bind(now_iso())
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "void store staging lookup failed");
+                    err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "temporarily_unavailable",
+                        "authority unavailable".into(),
+                    )
+                })?;
+                if staged.is_none() {
+                    return Err(bad(
+                        "workerInput.id must be the id returned by this project's /deploy/worker-upload-urls"
+                            .into(),
+                    ));
+                }
+                let mut declared_hashes: Vec<String> = Vec::new();
                 let mut checked = std::collections::HashSet::new();
                 for sha256 in normalized
                     .iter()
-                    .map(|(_, sha256, _)| sha256)
-                    .chain(original.as_ref().map(|(sha256, _)| sha256))
+                    .map(|(_, sha256, _)| sha256.clone())
+                    .chain(original.iter().map(|(sha256, _)| sha256.clone()))
                 {
-                    if !checked.insert(sha256.clone()) {
-                        continue;
-                    }
-                    if !cas_has(&state.config, &worker_key(sha256)).await {
-                        missing.push(sha256.clone());
+                    if checked.insert(sha256.clone()) {
+                        declared_hashes.push(sha256);
                     }
                 }
+                // Check the whole project store before reading any bytes: a
+                // module lost between upload and admission returns the CLI's
+                // retry shape naming every missing hash (original sources
+                // included).
+                let missing = store_missing_hashes(state, app_id, &declared_hashes).await;
                 if !missing.is_empty() {
                     return Err(worker_modules_missing_response(&missing));
                 }
                 let mut modules = Vec::with_capacity(normalized.len());
                 for (name, sha256, size) in normalized {
-                    let bytes = read_worker_cas(state, &sha256).await?;
+                    let bytes = read_store_cas(state, app_id, &sha256, &declared_hashes).await?;
                     verify_uploaded_bytes(
                         &format!("worker module {name:?}"),
                         &sha256,
@@ -1159,7 +1281,8 @@ async fn resolve_worker(
                 }
                 let original_sources = match original {
                     Some((sha256, size)) => {
-                        let bytes = read_worker_cas(state, &sha256).await?;
+                        let bytes =
+                            read_store_cas(state, app_id, &sha256, &declared_hashes).await?;
                         verify_uploaded_bytes("original sources", &sha256, size, &bytes)?;
                         Some(StagedOriginalSources { sha256, size })
                     }
@@ -1225,13 +1348,13 @@ async fn resolve_worker(
                         )));
                     }
                 }
-                let key = worker_key(&sha256);
+                let key = legacy_worker_key(&sha256);
                 if !cas_has(&state.config, &key).await {
                     return Err(bad(format!(
                         "worker module {name:?} was never uploaded; re-run the upload step"
                     )));
                 }
-                let bytes = read_worker_cas(state, &sha256).await?;
+                let bytes = read_legacy_cas(state, &sha256).await?;
                 // Re-hash: the store key names the expected bytes, but the
                 // declared size is client input — only the digest proves the
                 // bytes are the uploaded module.
@@ -1569,16 +1692,24 @@ mod tests {
     }
 
     async fn seed_void_app_with_grant(state: &AppState) -> String {
+        seed_void_app_with_id_and_grant(state, "app_1", "void-one").await
+    }
+
+    async fn seed_void_app_with_id_and_grant(state: &AppState, app_id: &str, slug: &str) -> String {
         sqlx::query(
             "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
-             VALUES ('app_1', 'void-one', 't', 'void-one', 'g', 'b', ?, ?)",
+             VALUES (?, ?, 't', ?, 'g', 'b', ?, ?)",
         )
+        .bind(app_id)
+        .bind(slug)
+        .bind(slug)
         .bind(now_iso())
         .bind(now_iso())
         .execute(&state.pool)
         .await
         .expect("app row");
-        sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES ('app_1', ?)")
+        sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES (?, ?)")
+            .bind(app_id)
             .bind(now_iso())
             .execute(&state.pool)
             .await
@@ -1595,7 +1726,7 @@ mod tests {
                 label: "test".to_string(),
                 scopes: vec![crate::authority::Scope::ProjectDeploy],
                 resource: crate::authority::Resource::Project {
-                    project_id: "app_1".to_string(),
+                    project_id: app_id.to_string(),
                 },
                 expires_at: None,
             },
@@ -1874,7 +2005,7 @@ mod tests {
         let new_sha = sha256_hex(new_bytes);
         let original = br#"{"version":1,"maps":{"index.js.map":{"sources":["index.ts"],"sourcesContent":["export const answer = 42;"]}}}"#;
         let original_sha = sha256_hex(original);
-        cas_write(&state.config, &worker_key(&existing_sha), existing)
+        cas_write(&state.config, &worker_key("app_1", &existing_sha), existing)
             .await
             .expect("seed CAS module");
         let body = serde_json::json!({
@@ -1935,11 +2066,11 @@ mod tests {
             .await
             .expect("put original");
         assert_eq!(res.status(), StatusCode::OK);
-        assert!(cas_has(&state.config, &worker_key(&new_sha)).await);
-        assert!(cas_has(&state.config, &worker_key(&original_sha)).await);
+        assert!(cas_has(&state.config, &worker_key("app_1", &new_sha)).await);
+        assert!(cas_has(&state.config, &worker_key("app_1", &original_sha)).await);
 
         // Finalize resolves the unchanged module and uploaded bytes from the
-        // global CAS, and keeps original sources separately from the Worker.
+        // project's CAS, and keeps original sources separately from the Worker.
         let payload: DeployPayload = serde_json::from_value(serde_json::json!({
             "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
             "workerInput": {
@@ -1969,6 +2100,32 @@ mod tests {
         // A hash absent from the store yields the CLI's 409 retry shape.
         let missing_module = "aa".repeat(32);
         let missing_original = "bb".repeat(32);
+        let (status, missing_urls) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "modules": [{
+                            "name": "index.js",
+                            "size": 4,
+                            "sha256": missing_module,
+                            "md5": md5_hex(b"1234"),
+                        }],
+                        "store": true,
+                        "originalSources": {
+                            "size": 3,
+                            "sha256": missing_original,
+                            "md5": md5_hex(b"abc"),
+                        },
+                    }),
+                ))
+                .await
+                .expect("missing upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{missing_urls}");
+        let missing_id = missing_urls["id"].as_str().expect("missing id");
         let missing_res = app
             .oneshot(json_post(
                 "/projects/app_1/deploy",
@@ -1976,7 +2133,7 @@ mod tests {
                 serde_json::json!({
                     "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
                     "workerInput": {
-                        "id": uuid::Uuid::new_v4().to_string(),
+                        "id": missing_id,
                         "store": true,
                         "modules": [{"name": "index.js", "size": 4, "sha256": missing_module}],
                         "originalSources": {"size": 3, "sha256": missing_original},
@@ -1992,6 +2149,261 @@ mod tests {
             json["missing"],
             serde_json::json!([missing_module, missing_original])
         );
+    }
+
+    #[tokio::test]
+    async fn store_module_store_is_project_scoped_across_tenants() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        let bearer_a = seed_void_app_with_id_and_grant(&state, "app_1", "void-one").await;
+        let bearer_b = seed_void_app_with_id_and_grant(&state, "app_2", "void-two").await;
+        let app = router_app(&state);
+        let module_bytes = b"export const secret = 'tenant-a-secret';";
+        let module_sha = sha256_hex(module_bytes);
+        let original = br#"{"version":1,"maps":{"index.js.map":{"sources":["index.ts"],"sourcesContent":["tenant-a-secret"]}}}"#;
+        let original_sha = sha256_hex(original);
+        let upload_body = |store_original: bool| {
+            let mut body = serde_json::json!({
+                "modules": [{
+                    "name": "index.js",
+                    "size": module_bytes.len(),
+                    "sha256": module_sha,
+                    "md5": md5_hex(module_bytes),
+                }],
+                "store": true,
+            });
+            if store_original {
+                body["originalSources"] = serde_json::json!({
+                    "size": original.len(),
+                    "sha256": original_sha,
+                    "md5": md5_hex(original),
+                });
+            }
+            body
+        };
+        // Tenant A stores a module and its original sources.
+        let (status, json_a) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer_a,
+                    upload_body(true),
+                ))
+                .await
+                .expect("tenant A upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json_a}");
+        let id_a = json_a["id"].as_str().expect("A id").to_string();
+        let uploads_a = json_a["uploads"].as_object().expect("A uploads");
+        for (bytes, sha) in [
+            (&module_bytes[..], &module_sha),
+            (&original[..], &original_sha),
+        ] {
+            let url = uploads_a
+                .get(sha.as_str())
+                .unwrap_or_else(|| panic!("missing {sha}: {json_a}"))["url"]
+                .as_str()
+                .expect("A upload url");
+            let res = app
+                .clone()
+                .oneshot(put_bytes(&upload_path(url), bytes.to_vec()))
+                .await
+                .expect("A put");
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert!(cas_has(&state.config, &worker_key("app_1", &module_sha)).await);
+        assert!(cas_has(&state.config, &worker_key("app_1", &original_sha)).await);
+        assert!(!cas_has(&state.config, &worker_key("app_2", &module_sha)).await);
+        assert!(!cas_has(&state.config, &worker_key("app_2", &original_sha)).await);
+
+        // Tenant B naming A's hashes gets fresh upload URLs (not an existence
+        // oracle: A's store entries are not visible from B's project).
+        let (status, json_b) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_2/deploy/worker-upload-urls",
+                    &bearer_b,
+                    upload_body(true),
+                ))
+                .await
+                .expect("tenant B upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json_b}");
+        let id_b = json_b["id"].as_str().expect("B id").to_string();
+        let uploads_b = json_b["uploads"].as_object().expect("B uploads");
+        assert!(uploads_b.contains_key(module_sha.as_str()), "{json_b}");
+        assert!(uploads_b.contains_key(original_sha.as_str()), "{json_b}");
+
+        // B finalizing without uploading its own copy gets the retry 409 and
+        // never A's bytes.
+        let finalize_b = |id: &str| {
+            json_post(
+                "/projects/app_2/deploy",
+                &bearer_b,
+                serde_json::json!({
+                    "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
+                    "workerInput": {
+                        "id": id,
+                        "store": true,
+                        "modules": [{
+                            "name": "index.js",
+                            "size": module_bytes.len(),
+                            "sha256": module_sha,
+                        }],
+                        "originalSources": {"size": original.len(), "sha256": original_sha},
+                    },
+                }),
+            )
+        };
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(finalize_b(&id_b))
+                .await
+                .expect("tenant B missing finalize"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "worker_modules_missing", "{json}");
+        assert_eq!(
+            json["missing"],
+            serde_json::json!([module_sha.clone(), original_sha.clone()])
+        );
+        assert!(!json.to_string().contains("tenant-a-secret"), "{json}");
+
+        // A's staging id is not valid for B's project either.
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(finalize_b(&id_a))
+                .await
+                .expect("tenant B cross-project staging id"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"], "invalid_manifest", "{json}");
+        assert!(!json.to_string().contains("tenant-a-secret"), "{json}");
+
+        // Reuse still works within the same project, even with every hash
+        // already stored (empty uploads map, live staging id).
+        let (status, json_a2) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer_a,
+                    upload_body(true),
+                ))
+                .await
+                .expect("tenant A reuse upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json_a2}");
+        assert_eq!(json_a2["uploads"], serde_json::json!({}), "{json_a2}");
+        let id_a2 = json_a2["id"].as_str().expect("A reuse id");
+        let payload: DeployPayload = serde_json::from_value(serde_json::json!({
+            "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
+            "workerInput": {
+                "id": id_a2,
+                "store": true,
+                "modules": [{
+                    "name": "index.js",
+                    "size": module_bytes.len(),
+                    "sha256": module_sha,
+                }],
+                "originalSources": {"size": original.len(), "sha256": original_sha},
+            },
+        }))
+        .expect("reuse payload");
+        let staged = resolve_worker(&state, "app_1", &payload)
+            .await
+            .unwrap_or_else(|_| panic!("same-project reuse should resolve"));
+        assert_eq!(
+            staged.modules,
+            vec![("index.js".to_string(), module_bytes.to_vec())]
+        );
+        assert_eq!(
+            staged.original_sources.map(|o| (o.sha256, o.size)),
+            Some((original_sha, original.len() as i64))
+        );
+    }
+
+    #[tokio::test]
+    async fn store_batch_cap_counts_original_sources() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+        let module_size = 40 * 1024 * 1024;
+        let original_size = 30 * 1024 * 1024;
+        let sha = "aa".repeat(32);
+        let original_sha = "cc".repeat(32);
+        let md5 = "bb".repeat(16);
+        let body = serde_json::json!({
+            "modules": [{
+                "name": "index.js",
+                "size": module_size,
+                "sha256": sha,
+                "md5": md5,
+            }],
+            "store": true,
+            "originalSources": {
+                "size": original_size,
+                "sha256": original_sha,
+                "md5": md5,
+            },
+        });
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    body,
+                ))
+                .await
+                .expect("oversized upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
+        assert_eq!(json["error"], "worker_too_large", "{json}");
+
+        let (status, json) = response_json(
+            app.oneshot(json_post(
+                "/projects/app_1/deploy",
+                &bearer,
+                serde_json::json!({
+                    "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
+                    "workerInput": {
+                        "id": uuid::Uuid::new_v4().to_string(),
+                        "store": true,
+                        "modules": [{
+                            "name": "index.js",
+                            "size": module_size,
+                            "sha256": sha,
+                        }],
+                        "originalSources": {"size": original_size, "sha256": original_sha},
+                    },
+                }),
+            ))
+            .await
+            .expect("oversized finalize"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
+        assert_eq!(json["error"], "worker_too_large", "{json}");
+    }
+
+    #[tokio::test]
+    async fn store_read_failure_rechecks_and_returns_missing() {
+        let state = void_test_state_with_s3().await;
+        let missing = vec!["aa".repeat(32), "bb".repeat(32)];
+        let res = read_store_cas(&state, "app_1", &missing[0], &missing)
+            .await
+            .expect_err("absent blob must not resolve");
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let (status, json) = response_json(res).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "worker_modules_missing", "{json}");
+        assert_eq!(json["missing"], serde_json::json!(missing), "{json}");
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             token_digest TEXT PRIMARY KEY,
             project_id TEXT NOT NULL,
             kind TEXT NOT NULL,
+            store INTEGER NOT NULL DEFAULT 0,
             staging_id TEXT NOT NULL,
             name TEXT NOT NULL,
             blake3 TEXT,
@@ -47,6 +48,20 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             received_size INTEGER,
             received_md5 TEXT,
             received_sha256 TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    // Upload batch ids issued by `store: true` worker-upload-urls requests:
+    // finalize must name a live staging row belonging to the same project, so
+    // a `workerInput.id` from another project or an arbitrary UUID is refused
+    // even when every declared hash is already in the project's module store.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_worker_store_staging (
+            staging_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         )",
@@ -93,7 +108,8 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // The deployment's original sources (Worker source-map source text),
     // retained separately from the Worker bundle in the module CAS so later
     // security scans can read them. 1.15 store deploys record one row per
-    // deployment here; the blob itself is `void-uploads/cas/w/{sha256}`.
+    // deployment here; the blob itself is in the project's module store at
+    // `void-uploads/cas/w/{project_id}/{sha256}`.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS void_original_sources (
             deployment_id TEXT PRIMARY KEY,

@@ -224,6 +224,7 @@ jobs:
           void_original_sources
           void_project
           void_upload
+          void_worker_store_staging
           webauthn_challenge
           EOF
 
