@@ -24,7 +24,10 @@ use crate::{
 };
 
 use super::{
-    deploy::{asset_ext, asset_key, cas_has, cas_read, is_hex32, wrangler_asset_hash},
+    deploy::{
+        asset_ext, asset_key, cas_has, cas_read, is_hex32, wrangler_asset_hash,
+        StagedOriginalSources,
+    },
     events::append,
     manifest::Validated,
 };
@@ -97,13 +100,14 @@ pub(crate) async fn is_void_project(
 /// mirror, lays the tip bundle, and advances the production target with
 /// the `upload` intent. Returns the attempt id (the CLI's receipt).
 #[allow(clippy::too_many_arguments)]
-pub async fn drive_upload(
+pub(super) async fn drive_upload(
     state: AppState,
     app: crate::models::App,
     validated: Validated,
     asset_manifest: HashMap<String, Value>,
     mut modules: Vec<(String, Vec<u8>)>,
     _staging_id: String,
+    original_sources: Option<StagedOriginalSources>,
     entry: String,
     idempotency_key: Option<String>,
     client_sha: Option<String>,
@@ -362,6 +366,21 @@ pub async fn drive_upload(
     .bind(&now)
     .execute(&state.pool)
     .await;
+    if let Some(original) = original_sources {
+        if let Err(e) = sqlx::query(
+            "INSERT OR REPLACE INTO void_original_sources (deployment_id, sha256, size, created_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&deployment_id)
+        .bind(&original.sha256)
+        .bind(original.size)
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!(error = %e, "void original sources record failed");
+        }
+    }
     if let Some(key) = idempotency_key {
         record_idempotency(&state.pool, &app.id, &key, &deployment_id).await;
     }
@@ -405,6 +424,11 @@ async fn prune_void_tables(pool: &sqlx::SqlitePool) {
     .await;
     let _ = sqlx::query(
         "DELETE FROM void_deployment_meta WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(
+        "DELETE FROM void_original_sources WHERE deployment_id NOT IN (SELECT id FROM target_deployment)",
     )
     .execute(pool)
     .await;

@@ -15,10 +15,13 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
-/// The CLI this spike tracks. Discovery's `platformVersion` must stay
-/// `>= 1.13.0` (the CLI's `MIN_PLATFORM_VERSION`) and is the CLI's own
-/// release: the spike implements the 1.13 contract, nothing older.
-pub const PLATFORM_VERSION: &str = "1.13.1";
+/// The stock `void` CLI this platform tracks. Discovery's `platformVersion`
+/// must clear every supported CLI's `MIN_PLATFORM_VERSION` (1.15.0 for
+/// `void@1.15.0`); older CLIs (1.13.x, 1.14.x) accept a newer platform and
+/// keep using the legacy per-module upload path. `workerModuleStore` advertises
+/// the 1.15 content-addressed module store used for unchanged-module reuse and
+/// original sources.
+pub const PLATFORM_VERSION: &str = "1.15.0";
 
 /// Every capability Cello-backed Noite cannot serve stays off; each route
 /// behind one answers the standard 501 instead of silently ignoring it.
@@ -36,6 +39,7 @@ pub const CAPABILITIES: &[(&str, bool)] = &[
     ("sandbox", false),
     ("securityAudits", false),
     ("flagship", false),
+    ("images", false),
 ];
 
 fn capabilities_json(sandbox_enabled: bool) -> Value {
@@ -138,15 +142,33 @@ pub async fn discovery_handler(
             "proxyUrl": origin,
             "schemaVersion": 3,
             "usageProtocolVersion": 0,
+            "workerModuleStore": true,
         })),
     )
 }
 
 /// Deploy-gate probes (`--skip-migrations`, read replication, Browser Run,
-/// feature flags). All off: the CLI refuses those deploys client-side with
-/// its own upgrade message before any byte is uploaded.
+/// feature flags, Cloudflare Images). Only `originalSources` is on: the
+/// runner accepts and retains the deployment's original sources separately
+/// from the Worker bundle (`void_original_sources` + CAS). The rest stay
+/// off so the CLI refuses those features client-side with its own upgrade
+/// message before any byte is uploaded.
 pub async fn capabilities_handler() -> impl IntoResponse {
-    Json(json!({}))
+    Json(deploy_capabilities_json())
+}
+
+fn deploy_capabilities_json() -> Value {
+    json!({
+        "acceptsExecutionPlans": true,
+        "skipMigrations": false,
+        "d1ReadReplication": false,
+        "browserRun": false,
+        "originalSources": true,
+        "flagship": false,
+        "images": false,
+        "migrationProtocolVersion": 2,
+        "supportedClassifierVersions": [1],
+    })
 }
 
 #[cfg(test)]
@@ -206,7 +228,24 @@ mod tests {
             .split('.')
             .map(|p| p.parse().expect("semver"))
             .collect();
-        assert!(parts.len() == 3);
-        assert!((parts[0], parts[1]) >= (1, 13));
+        assert_eq!(parts, vec![1, 15, 0]);
+    }
+
+    #[test]
+    fn deploy_capabilities_are_complete_and_honest() {
+        let caps = deploy_capabilities_json();
+        for (name, want) in [
+            ("skipMigrations", false),
+            ("d1ReadReplication", false),
+            ("browserRun", false),
+            ("originalSources", true),
+            ("flagship", false),
+            ("images", false),
+        ] {
+            assert_eq!(caps.get(name), Some(&Value::Bool(want)), "{name}");
+        }
+        assert_eq!(caps.get("acceptsExecutionPlans"), Some(&Value::Bool(true)));
+        assert_eq!(caps.get("migrationProtocolVersion"), Some(&json!(2)));
+        assert_eq!(caps.get("supportedClassifierVersions"), Some(&json!([1])));
     }
 }

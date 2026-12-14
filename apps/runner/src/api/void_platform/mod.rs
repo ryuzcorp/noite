@@ -179,6 +179,43 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/projects/{id}/email/logs", get(stubs::email_logs_handler))
         .route(
+            "/projects/{id}/email/operations/{operation_id}",
+            get(stubs::email_operation_handler),
+        )
+        .route(
+            "/projects/{id}/email/destinations",
+            get(stubs::email_destinations_list_handler).post(stubs::email_destinations_add_handler),
+        )
+        .route(
+            "/projects/{id}/email/destinations/{destination_id}",
+            delete(stubs::email_destination_remove_handler),
+        )
+        .route(
+            "/projects/{id}/email/settings",
+            get(stubs::email_settings_handler),
+        )
+        .route(
+            "/projects/{id}/email/alias",
+            put(stubs::email_alias_handler),
+        )
+        .route(
+            "/projects/{id}/email/domains",
+            get(stubs::email_domains_list_handler).post(stubs::email_domains_add_handler),
+        )
+        .route(
+            "/projects/{id}/email/domains/{domain}",
+            get(stubs::email_domain_get_handler).delete(stubs::email_domain_remove_handler),
+        )
+        .route(
+            "/projects/{id}/email/domains/{domain}/rotate-secret",
+            post(stubs::email_domain_rotate_secret_handler),
+        )
+        .route(
+            "/projects/{id}/email/domains/{domain}/sync",
+            post(stubs::email_domain_sync_handler),
+        )
+        .route("/projects/{id}/flags/{key}", put(stubs::flags_set_handler))
+        .route(
             "/projects/{id}/github",
             get(stubs::github_project_handler)
                 .post(stubs::github_project_handler)
@@ -225,6 +262,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route(
             "/projects/{id}/zero-trust/reconcile",
             post(stubs::zero_trust_reconcile_handler),
+        )
+        .route(
+            "/projects/{id}/zero-trust/public-request/bypass",
+            post(stubs::zero_trust_bypass_handler),
         )
         .route(
             "/projects/{id}/database-url",

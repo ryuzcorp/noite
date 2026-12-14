@@ -298,6 +298,35 @@ async fn project_scope_before_existence_everywhere() {
         ("DELETE", "/projects/{id}/domains/d-1", false),
         ("GET", "/projects/{id}/email/usage", false),
         ("GET", "/projects/{id}/email/logs", false),
+        (
+            "GET",
+            "/projects/{id}/email/operations/{operation_id}",
+            false,
+        ),
+        ("GET", "/projects/{id}/email/destinations", false),
+        ("POST", "/projects/{id}/email/destinations", false),
+        (
+            "DELETE",
+            "/projects/{id}/email/destinations/{destination_id}",
+            false,
+        ),
+        ("GET", "/projects/{id}/email/settings", false),
+        ("PUT", "/projects/{id}/email/alias", true),
+        ("GET", "/projects/{id}/email/domains", false),
+        ("POST", "/projects/{id}/email/domains", false),
+        ("GET", "/projects/{id}/email/domains/example.com", false),
+        ("DELETE", "/projects/{id}/email/domains/example.com", false),
+        (
+            "POST",
+            "/projects/{id}/email/domains/example.com/rotate-secret",
+            false,
+        ),
+        (
+            "POST",
+            "/projects/{id}/email/domains/example.com/sync",
+            false,
+        ),
+        ("PUT", "/projects/{id}/flags/FEATURE", true),
         ("GET", "/projects/{id}/github", false),
         ("POST", "/projects/{id}/github", false),
         ("PATCH", "/projects/{id}/github", false),
@@ -311,6 +340,11 @@ async fn project_scope_before_existence_everywhere() {
         ("GET", "/projects/{id}/zero-trust", false),
         ("PUT", "/projects/{id}/zero-trust", false),
         ("POST", "/projects/{id}/zero-trust/reconcile", false),
+        (
+            "POST",
+            "/projects/{id}/zero-trust/public-request/bypass",
+            true,
+        ),
         ("GET", "/projects/{id}/database-url", false),
         ("PUT", "/projects/{id}/database-url", false),
     ];
@@ -404,6 +438,19 @@ async fn read_grant_on_own_stubs_reads_501() {
         ("GET", "/projects/app_2/domains", Some("customDomains")),
         ("GET", "/projects/app_2/email/usage", Some("email")),
         ("GET", "/projects/app_2/email/logs", Some("email")),
+        (
+            "GET",
+            "/projects/app_2/email/operations/op-1",
+            Some("email"),
+        ),
+        ("GET", "/projects/app_2/email/destinations", Some("email")),
+        ("GET", "/projects/app_2/email/settings", Some("email")),
+        ("GET", "/projects/app_2/email/domains", Some("email")),
+        (
+            "GET",
+            "/projects/app_2/email/domains/example.com",
+            Some("email"),
+        ),
         ("GET", "/projects/app_2/github", Some("githubActions")),
         ("GET", "/projects/app_2/members", None),
         ("GET", "/projects/app_2/invitations", None),
@@ -444,21 +491,65 @@ async fn read_grant_on_own_stubs_reads_501() {
         },
     )
     .await;
-    for (method, path) in [
-        ("POST", "/projects/app_2/domains"),
-        ("DELETE", "/projects/app_2/domains/d-1"),
-        ("POST", "/projects/app_2/invitations"),
-        ("POST", "/projects/app_2/leave"),
-        ("PUT", "/projects/app_2/zero-trust"),
-        ("POST", "/projects/app_2/zero-trust/reconcile"),
-        ("PUT", "/projects/app_2/database-url"),
+    for (method, path, capability) in [
+        ("POST", "/projects/app_2/domains", Some("customDomains")),
+        (
+            "DELETE",
+            "/projects/app_2/domains/d-1",
+            Some("customDomains"),
+        ),
+        ("POST", "/projects/app_2/email/destinations", Some("email")),
+        (
+            "DELETE",
+            "/projects/app_2/email/destinations/d-1",
+            Some("email"),
+        ),
+        ("PUT", "/projects/app_2/email/alias", Some("email")),
+        ("POST", "/projects/app_2/email/domains", Some("email")),
+        (
+            "DELETE",
+            "/projects/app_2/email/domains/example.com",
+            Some("email"),
+        ),
+        (
+            "POST",
+            "/projects/app_2/email/domains/example.com/rotate-secret",
+            Some("email"),
+        ),
+        (
+            "POST",
+            "/projects/app_2/email/domains/example.com/sync",
+            Some("email"),
+        ),
+        ("PUT", "/projects/app_2/flags/FEATURE", Some("flagship")),
+        ("POST", "/projects/app_2/invitations", None),
+        ("POST", "/projects/app_2/leave", None),
+        ("PUT", "/projects/app_2/zero-trust", None),
+        ("POST", "/projects/app_2/zero-trust/reconcile", None),
+        (
+            "POST",
+            "/projects/app_2/zero-trust/public-request/bypass",
+            None,
+        ),
+        ("PUT", "/projects/app_2/database-url", None),
     ] {
-        let (status, _) = roundtrip(
+        let (status, body) = roundtrip(
             router_app(&state),
             req(method, path.to_string(), Some(&deployer), false),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
+        match capability {
+            Some(capability) => assert_eq!(
+                body["capability"],
+                serde_json::json!(capability),
+                "{method} {path}"
+            ),
+            None => assert!(
+                body.get("capability").is_none(),
+                "{method} {path} carries no fabricated capability: {body}"
+            ),
+        }
     }
 }
 

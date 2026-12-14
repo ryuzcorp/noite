@@ -881,6 +881,17 @@ CREATE TABLE IF NOT EXISTS void_deployment_meta (
   created_at TEXT NOT NULL
 );
 
+-- The deployment's original sources (Worker source-map source text),
+-- retained separately from the Worker bundle in the module CAS so later
+-- security scans can read them. `void` 1.15 store deploys record one row per
+-- deployment here; the blob itself is `void-uploads/cas/w/{sha256}`.
+CREATE TABLE IF NOT EXISTS void_original_sources (
+  deployment_id TEXT PRIMARY KEY NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 -- Deploy idempotency receipts (`x-void-deploy-idempotency-key`): one row
 -- per `(project_id, key)` naming the attempt the first request queued. The
 -- farol trigger path owns the same table; `IF NOT EXISTS` keeps both

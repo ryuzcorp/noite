@@ -90,6 +90,20 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // The deployment's original sources (Worker source-map source text),
+    // retained separately from the Worker bundle in the module CAS so later
+    // security scans can read them. 1.15 store deploys record one row per
+    // deployment here; the blob itself is `void-uploads/cas/w/{sha256}`.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS void_original_sources (
+            deployment_id TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
     // Deploy idempotency receipts (`x-void-deploy-idempotency-key`): one row
     // per `(project_id, key)` naming the attempt the first request queued.
     // The farol trigger path owns the same table; `IF NOT EXISTS` keeps both
@@ -111,6 +125,31 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The original-sources retention table is created idempotently like the
+    /// rest of the Void spike schema (fresh installs and request-path tests).
+    #[tokio::test]
+    async fn original_sources_table_is_created() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory pool");
+        apply_schema(&pool).await.expect("void schema");
+        apply_schema(&pool)
+            .await
+            .expect("void schema is idempotent");
+        let table: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'void_original_sources'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("table probe");
+        assert_eq!(
+            table.map(|(name,)| name),
+            Some("void_original_sources".to_string())
+        );
+    }
 
     /// The void path owns `deployment_idempotency` too (the farol trigger
     /// path is not guaranteed to have run first), and the receipt goes

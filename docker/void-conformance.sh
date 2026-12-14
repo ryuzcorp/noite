@@ -195,12 +195,19 @@ import json,sys
 d = json.load(sys.stdin)
 assert d['authenticationProviders'] == ['noite'], d
 assert d['directWorkerUpload'] is True, d
+assert d['workerModuleStore'] is True, d
 # Every capability stays off except the sandbox plane (SPEC-V2 §14 slice 2),
 # which follows the install's sandbox flag.
 caps = d['capabilities']
 assert all(v is False for k, v in caps.items() if k != 'sandbox'), caps
 assert isinstance(caps.get('sandbox'), bool), caps
 print('displayName:', d['displayName'], '| version:', d['platformVersion'], '| domain:', d['applicationDomain'], '| sandbox plane:', caps['sandbox'])
+"
+curl -s "$RUNNER/capabilities" | python3 -c "
+import json,sys
+c = json.load(sys.stdin)
+assert c.get('originalSources') is True, c
+print('deploy capabilities: originalSources ok')
 "
 # Step 12c runs only where the plane is advertised; a genuinely planeless
 # stack skips it with an explicit line instead of failing the gate.
@@ -572,7 +579,7 @@ export default function WfCheck({ hello, cron }: Props) {
 }
 TSX
 (cd "$WORK/$WFAPP" && "$VOID_BIN" deploy --platform void --project "$WFAPP" </dev/null >"$WORK/wfdeploy.log" 2>&1 | tail -6)
-grep -q "cron job" "$WORK/wfdeploy.log" || { echo "FAIL: no cron job scheduled"; tail -6 "$WORK/wfdeploy.log"; exit 1; }
+grep -Eiq "cron jobs?.*scheduled" "$WORK/wfdeploy.log" || { echo "FAIL: no cron job scheduled"; tail -6 "$WORK/wfdeploy.log"; exit 1; }
 echo "cron job scheduled: ok"
 WFAPP_ID="$(proj_slug_field "$WFAPP" id)"
 WF_URL="$(proj_slug_field "$WFAPP" url)"
@@ -624,6 +631,46 @@ log "8d. Slice D: static->worker flip with D1 migration"
 (cd "$WORK/$APP" && "$VOID_BIN" deploy --platform void --project "$STATICAPP" </dev/null >"$WORK/flipdeploy.log" 2>&1 | tail -3)
 curl -s "$STATIC_URL/d1check" | grep -q 'seed: d1-live' || { echo "FAIL: d1check missing after flip"; exit 1; }
 echo "static->worker flip serves D1 rows: ok"
+
+log "8d2. Worker source maps enabled (original sources retainable)"
+# The VICE template opts the Worker out of source maps (top-level
+# build.sourcemap: false). Turn them on for this project: the 1.15 build
+# writes dist/ssr.original-sources.json beside the Worker, and a 1.15 CLI
+# requires /capabilities.originalSources plus the store upload response.
+MAPAPP="$APP-maps"
+rm -rf "$WORK/$MAPAPP" && mkdir -p "$WORK/$MAPAPP"
+for f in "$WORK/$APP"/* "$WORK/$APP"/.[!.]*; do
+  [ -e "$f" ] || continue
+  case "$f" in
+    */node_modules|*/dist|*/.git|*/.void) continue;;
+    *) cp -r "$f" "$WORK/$MAPAPP/";;
+  esac
+done
+ln -s "$WORK/$APP/node_modules" "$WORK/$MAPAPP/node_modules"
+python3 - "$WORK/$MAPAPP/vite.config.ts" <<'PYEOF'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+anchor = "  build: {\n"
+if anchor not in text:
+    raise SystemExit("vite.config.ts has no top-level build block")
+marker = "    sourcemap: false,"
+idx = text.find(marker, text.index(anchor) + len(anchor))
+if idx == -1:
+    raise SystemExit("vite.config.ts has no top-level sourcemap: false")
+text = text[:idx] + "    sourcemap: true," + text[idx + len(marker):]
+open(path, "w").write(text)
+print("worker source maps enabled")
+PYEOF
+(cd "$WORK/$MAPAPP" && "$VOID_BIN" deploy --platform void --project "$MAPAPP" </dev/null >"$WORK/mapdeploy.log" 2>&1) \
+  || { echo "FAIL: source-map deploy"; tail -20 "$WORK/mapdeploy.log"; exit 1; }
+tail -4 "$WORK/mapdeploy.log"
+[ -s "$WORK/$MAPAPP/dist/ssr.original-sources.json" ] \
+  || { echo "FAIL: sourcemap build did not write original sources"; tail -20 "$WORK/mapdeploy.log"; exit 1; }
+MAP_URL="$(proj_slug_field "$MAPAPP" url)"
+curl -s "$MAP_URL/d1check" | grep -q 'seed: d1-live' \
+  && echo "source-map deploy serves D1 rows: ok" \
+  || { echo "FAIL: source-map deploy did not serve"; exit 1; }
 
 log "8e. Slice D: cancel an in-flight deploy (answer Yes on stdin)"
 mkdir -p "$WORK/scratch"
@@ -680,10 +727,14 @@ exit(0 if any(x['id'] != act and x.get('status') not in ('live', 'canceled', 'fa
   done
   (cd "$WORK/staticroot" && "$VOID_BIN" deploy --dir . --platform void --project "$STATICAPP" </dev/null >"$WORK/conflictB-$attempt.log" 2>&1 || true)
   if grep -q "deploy in progress" "$WORK/conflictB-$attempt.log"; then CONFLICT_OK=1; break; fi
+  if grep -q "Deploy refused: another deploy is running" "$WORK/conflictB-$attempt.log" \
+    && grep -q "void project cancel" "$WORK/conflictB-$attempt.log"; then
+    CONFLICT_OK=1; break
+  fi
   wait_settled "$STATICAPP"
 done
 [ -n "$CONFLICT_OK" ] || { echo "FAIL: concurrent deploy never conflicted"; exit 1; }
-grep "inspect with \`void project status\` before redeploying" "$WORK/conflictB-$attempt.log" | head -1
+grep -E "inspect with \`void project status\` before redeploying|Deploy refused: another deploy is running|void project cancel" "$WORK/conflictB-$attempt.log" | head -1 || true
 echo "concurrent deploy conflict: ok"
 wait_settled "$STATICAPP"
 # The CI deploy below POSTs to $APP: anything still driving there (step
@@ -986,7 +1037,7 @@ log "12c. sandbox (SPEC-V2 §14 slice 2: stock void deploy of a getSandbox app)"
 # controller entry the CLI strips from the staged config (F3), builds the
 # pinned default recipe instead of the CLI package's Dockerfile path (F4),
 # and the live route proves exec + file roundtrip over HTTP. Runs once per
-# CLI in the void-compat matrix (1.13.1 and latest).
+# CLI in the void-compat matrix (1.13.1, 1.14.0 and 1.15.0/latest).
 SBX="$APP-sbx"
 rm -rf "$WORK/$SBX" && cp -r "$WORK/$APP" "$WORK/$SBX"
 # Explicit platformImage passes the CLI's local-image gate

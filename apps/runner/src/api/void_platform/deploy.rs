@@ -83,10 +83,6 @@ pub(super) fn asset_key(project_id: &str, blake3: &str) -> String {
     format!("void-uploads/cas/a/{project_id}/{blake3}")
 }
 
-fn worker_key(sha256: &str) -> String {
-    format!("void-uploads/cas/w/{sha256}")
-}
-
 /// The CLI's asset identity (its `computeAssetHash`, matching Wrangler's
 /// `hashFile`): BLAKE3 over `base64(content) + ext`, first 32 hex chars.
 /// `ext` is the path extension without the dot. Raw-content BLAKE3 never
@@ -114,7 +110,13 @@ pub(super) async fn cas_has(cfg: &crate::config::Config, key: &str) -> bool {
 }
 
 pub(super) async fn cas_read(cfg: &crate::config::Config, key: &str) -> anyhow::Result<Vec<u8>> {
-    let dest = std::env::temp_dir().join(format!("void-cas-{}.bin", digest(key)));
+    // Unique scratch path: concurrent uploads/finalizes of the same digest
+    // must never read or delete each other's transfer file.
+    let dest = std::env::temp_dir().join(format!(
+        "void-cas-{}-{}.bin",
+        digest(key),
+        crate::models::new_id()
+    ));
     s3::s3_cp_download(cfg, &format!("s3://{}/{}", cfg.s3_bucket, key), &dest).await?;
     let bytes = tokio::fs::read(&dest).await?;
     let _ = tokio::fs::remove_file(&dest).await;
@@ -122,7 +124,13 @@ pub(super) async fn cas_read(cfg: &crate::config::Config, key: &str) -> anyhow::
 }
 
 async fn cas_write(cfg: &crate::config::Config, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    let dest = std::env::temp_dir().join(format!("void-cas-{}.bin", digest(key)));
+    // Unique scratch path: concurrent writers of the same digest must never
+    // truncate or delete each other's transfer file.
+    let dest = std::env::temp_dir().join(format!(
+        "void-cas-{}-{}.bin",
+        digest(key),
+        crate::models::new_id()
+    ));
     tokio::fs::write(&dest, bytes).await?;
     let result = s3::s3_cp_upload(cfg, &dest, key).await;
     let _ = tokio::fs::remove_file(&dest).await;
@@ -327,11 +335,52 @@ pub(crate) struct WorkerModule {
     name: Option<String>,
     size: Option<i64>,
     sha256: Option<String>,
+    /// `void` 1.15 store uploads sign the module's MD5 into the upload.
+    md5: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct OriginalSourcesUpload {
+    size: Option<i64>,
+    sha256: Option<String>,
+    md5: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WorkerUploadBody {
     modules: Option<Vec<WorkerModule>>,
+    store: Option<bool>,
+    #[serde(rename = "originalSources")]
+    original_sources: Option<OriginalSourcesUpload>,
+}
+
+/// The deployment's original sources are never part of the Worker bundle; the
+/// CLI sends them with `store: true` for security scans. Bound them like one
+/// Worker's code so an anonymous deploy token cannot request an unbounded PUT.
+const MAX_ORIGINAL_SOURCES_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) fn worker_key(sha256: &str) -> String {
+    format!("void-uploads/cas/w/{sha256}")
+}
+
+fn validate_original_sources(
+    size: Option<i64>,
+    sha256: Option<&str>,
+) -> Result<(String, i64), String> {
+    let sha256 = sha256
+        .filter(|s| is_sha256(s))
+        .ok_or_else(|| "originalSources.sha256 must be 64 lowercase hex characters".to_string())?
+        .to_lowercase();
+    let size = size
+        .filter(|s| *s >= 0)
+        .ok_or_else(|| "originalSources.size must be a non-negative integer".to_string())?;
+    if size as u64 > MAX_ORIGINAL_SOURCES_BYTES {
+        return Err(format!(
+            "originalSources.size must not exceed {} MiB",
+            MAX_ORIGINAL_SOURCES_BYTES / 1024 / 1024
+        ));
+    }
+    Ok((sha256, size))
 }
 
 fn module_name_error(name: &str) -> Option<&'static str> {
@@ -393,7 +442,13 @@ pub async fn worker_upload_urls_handler(
         Ok(app) => app,
         Err(res) => return res,
     };
-    let modules = body.modules.unwrap_or_default();
+    let WorkerUploadBody {
+        modules,
+        store,
+        original_sources,
+    } = body;
+    let store = store.unwrap_or(false);
+    let modules = modules.unwrap_or_default();
     if modules.is_empty() || modules.len() > MAX_UPLOAD_URLS_BATCH {
         return err(
             StatusCode::BAD_REQUEST,
@@ -401,8 +456,17 @@ pub async fn worker_upload_urls_handler(
             format!("modules must be an array of 1 to {MAX_UPLOAD_URLS_BATCH} modules"),
         );
     }
+    if !store && original_sources.is_some() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "originalSources requires store: true".into(),
+        );
+    }
     let mut seen = std::collections::HashSet::new();
     let mut code_bytes: u64 = 0;
+    // (name, size, sha256, md5) validated in request order.
+    let mut validated: Vec<(String, i64, String, String)> = Vec::with_capacity(modules.len());
     for (index, module) in modules.iter().enumerate() {
         let name = module.name.as_deref().unwrap_or("");
         if let Some(problem) = module_name_error(name) {
@@ -412,7 +476,7 @@ pub async fn worker_upload_urls_handler(
                 format!("modules[{index}].name {name:?} {problem}"),
             );
         }
-        if !seen.insert(name) {
+        if !seen.insert(name.to_string()) {
             return err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -427,16 +491,34 @@ pub async fn worker_upload_urls_handler(
                 format!("modules[{index}].size must be a non-negative integer"),
             );
         }
-        if module.sha256.as_deref().filter(|s| is_sha256(s)).is_none() {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                format!("modules[{index}].sha256 must be 64 lowercase hex characters"),
-            );
-        }
+        let sha256 = match module.sha256.as_deref().filter(|s| is_sha256(s)) {
+            Some(sha) => sha.to_lowercase(),
+            None => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("modules[{index}].sha256 must be 64 lowercase hex characters"),
+                );
+            }
+        };
+        let md5 = if store {
+            match module.md5.as_deref().filter(|s| is_hex32(s)) {
+                Some(md5) => md5.to_lowercase(),
+                None => {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        format!("modules[{index}].md5 must be 32 lowercase hex characters"),
+                    );
+                }
+            }
+        } else {
+            String::new()
+        };
         // Source maps count toward the cap too: uncapped `.map` uploads
         // are the same memory/disk exhaustion vector as code.
         code_bytes = code_bytes.saturating_add(size as u64);
+        validated.push((name.to_string(), size, sha256, md5));
     }
     if code_bytes > MAX_WORKER_CODE_BYTES {
         return (
@@ -448,6 +530,28 @@ pub async fn worker_upload_urls_handler(
         )
             .into_response();
     }
+    let original = match original_sources.as_ref() {
+        Some(orig) => {
+            let (sha256, size) = match validate_original_sources(orig.size, orig.sha256.as_deref())
+            {
+                Ok(valid) => valid,
+                Err(detail) => return err(StatusCode::BAD_REQUEST, "invalid_request", detail),
+            };
+            if orig.md5.as_deref().filter(|s| is_hex32(s)).is_none() {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "originalSources.md5 must be 32 lowercase hex characters".into(),
+                );
+            }
+            Some((
+                sha256,
+                size,
+                orig.md5.clone().unwrap_or_default().to_lowercase(),
+            ))
+        }
+        None => None,
+    };
     if let Err(e) = apply_schema(&state.pool).await {
         tracing::error!(error = %e, "void schema failed");
         return err(
@@ -473,13 +577,67 @@ pub async fn worker_upload_urls_handler(
     );
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(UPLOAD_TTL_SECS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if store {
+        // Content-addressed module store: one upload URL per distinct hash the
+        // global CAS does not already hold. The original-sources blob lives in
+        // the same store (keyed by its full SHA-256), never as a Worker module.
+        let mut queued: Vec<(String, String, String, i64)> = Vec::new();
+        let mut queued_hashes = std::collections::HashSet::new();
+        for (name, size, sha256, md5) in &validated {
+            if queued_hashes.insert(sha256.clone()) {
+                queued.push((sha256.clone(), name.clone(), md5.clone(), *size));
+            }
+        }
+        if let Some((sha256, size, md5)) = &original {
+            if queued_hashes.insert(sha256.clone()) {
+                queued.push((
+                    sha256.clone(),
+                    "original sources".to_string(),
+                    md5.clone(),
+                    *size,
+                ));
+            }
+        }
+        let mut uploads = serde_json::Map::new();
+        for (sha256, name, md5, size) in queued {
+            if cas_has(&state.config, &worker_key(&sha256)).await {
+                continue;
+            }
+            let token = hex32_token("vu_w");
+            if sqlx::query(
+                "INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, md5, sha256, size, created_at, expires_at) \
+                 VALUES (?, ?, 'worker', ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(digest(&token))
+            .bind(&app.id)
+            .bind(&staging_id)
+            .bind(&name)
+            .bind(&md5)
+            .bind(&sha256)
+            .bind(size)
+            .bind(&now)
+            .bind(&expires)
+            .execute(&state.pool)
+            .await
+            .is_err()
+            {
+                return err(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "authority unavailable".into());
+            }
+            uploads.insert(
+                sha256,
+                json!({ "url": format!("{origin}/void-upload/worker/{token}"), "headers": {} }),
+            );
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({ "id": staging_id, "uploads": uploads })),
+        )
+            .into_response();
+    }
+    // Legacy per-module upload (void <= 1.14): one URL per declared module, in
+    // request order.
     let mut urls = Vec::new();
-    for module in &modules {
-        let (name, size, sha256) = (
-            module.name.clone().unwrap_or_default(),
-            module.size.unwrap_or(0),
-            module.sha256.clone().unwrap_or_default().to_lowercase(),
-        );
+    for (name, size, sha256, _md5) in &validated {
         let token = hex32_token("vu_w");
         if sqlx::query(
             "INSERT INTO void_upload (token_digest, project_id, kind, staging_id, name, sha256, size, created_at, expires_at) \
@@ -488,8 +646,8 @@ pub async fn worker_upload_urls_handler(
         .bind(digest(&token))
         .bind(&app.id)
         .bind(&staging_id)
-        .bind(&name)
-        .bind(&sha256)
+        .bind(name)
+        .bind(sha256)
         .bind(size)
         .bind(&now)
         .bind(&expires)
@@ -739,15 +897,90 @@ pub(crate) struct DeployPayload {
 }
 
 #[derive(Deserialize, Clone)]
+pub(crate) struct WorkerOriginalSourcesRef {
+    size: Option<i64>,
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
 pub(crate) struct WorkerInputRef {
     id: Option<String>,
     modules: Option<Vec<WorkerModule>>,
+    store: Option<bool>,
+    #[serde(rename = "originalSources")]
+    original_sources: Option<WorkerOriginalSourcesRef>,
+}
+
+/// Original sources retained with a deployment, separately from its Worker
+/// modules: the blob lives in the module CAS keyed by `sha256`.
+#[derive(Clone)]
+pub(super) struct StagedOriginalSources {
+    pub(super) sha256: String,
+    pub(super) size: i64,
 }
 
 /// The staged upload: every module's bytes, verified against its digest.
 struct StagedWorker {
     staging_id: String,
     modules: Vec<(String, Vec<u8>)>,
+    original_sources: Option<StagedOriginalSources>,
+}
+
+/// The CLI's 1.15 retry shape: admission found stored modules missing, so it
+/// uploads the named hashes again once and resubmits.
+fn worker_modules_missing_response(missing: &[String]) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "worker_modules_missing",
+            "message": format!(
+                "{} Worker module{} are no longer stored. Upload them again.",
+                missing.len(),
+                if missing.len() == 1 { "" } else { "s" }
+            ),
+            "missing": missing,
+        })),
+    )
+        .into_response()
+}
+
+#[allow(clippy::result_large_err)]
+fn verify_uploaded_bytes(
+    label: &str,
+    sha256: &str,
+    size: i64,
+    bytes: &[u8],
+) -> Result<(), axum::response::Response> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual = super::hex(hasher.finalize().as_slice());
+    if actual != sha256 || bytes.len() as i64 != size {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest",
+            format!("{label} changed after upload; re-run the upload step"),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_worker_cas(
+    state: &AppState,
+    sha256: &str,
+) -> Result<Vec<u8>, axum::response::Response> {
+    cas_read(&state.config, &worker_key(sha256))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "void CAS read failed");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "store unavailable".into(),
+            )
+        })
 }
 
 pub(super) fn refusal_response(refusal: &Refusal) -> axum::response::Response {
@@ -779,6 +1012,7 @@ async fn resolve_worker(
         return Ok(StagedWorker {
             staging_id: crate::models::new_id(),
             modules: Vec::new(),
+            original_sources: None,
         });
     }
     match (&payload.worker_files, &payload.worker_input) {
@@ -818,6 +1052,7 @@ async fn resolve_worker(
             Ok(StagedWorker {
                 staging_id: crate::models::new_id(),
                 modules,
+                original_sources: None,
             })
         }
         (None, Some(input)) => {
@@ -832,6 +1067,109 @@ async fn resolve_worker(
                 return Err(bad(format!(
                     "workerInput.modules must be an array of 1 to {MAX_UPLOAD_URLS_BATCH} modules"
                 )));
+            }
+            let store = input.store == Some(true);
+            if !store && input.original_sources.is_some() {
+                return Err(bad(
+                    "originalSources requires workerInput.store: true".into()
+                ));
+            }
+            if store {
+                let mut normalized: Vec<(String, String, i64)> = Vec::with_capacity(declared.len());
+                let mut seen = std::collections::HashSet::new();
+                let mut code_bytes: u64 = 0;
+                for (index, module) in declared.iter().enumerate() {
+                    let name = module.name.clone().unwrap_or_default();
+                    if let Some(problem) = module_name_error(&name) {
+                        return Err(bad(format!(
+                            "workerInput.modules[{index}].name {name:?} {problem}"
+                        )));
+                    }
+                    if !seen.insert(name.clone()) {
+                        return Err(bad(format!(
+                            "workerInput.modules[{index}].name {name:?} is listed twice"
+                        )));
+                    }
+                    let sha256 = module.sha256.clone().unwrap_or_default().to_lowercase();
+                    if !is_sha256(&sha256) {
+                        return Err(bad(format!(
+                            "workerInput.modules[{index}].sha256 must be 64 lowercase hex characters"
+                        )));
+                    }
+                    let size = module.size.unwrap_or(-1);
+                    if size < 0 {
+                        return Err(bad(format!(
+                            "workerInput.modules[{index}].size must be a non-negative integer"
+                        )));
+                    }
+                    code_bytes = code_bytes.saturating_add(size as u64);
+                    normalized.push((name, sha256, size));
+                }
+                if code_bytes > MAX_WORKER_CODE_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(json!({
+                            "error": "worker_too_large",
+                            "message": "The Worker exceeds this platform's 64 MiB code limit.",
+                        })),
+                    )
+                        .into_response());
+                }
+                let original = match input.original_sources.as_ref() {
+                    Some(orig) => {
+                        let (sha256, size) =
+                            match validate_original_sources(orig.size, orig.sha256.as_deref()) {
+                                Ok(valid) => valid,
+                                Err(detail) => return Err(bad(detail)),
+                            };
+                        Some((sha256, size))
+                    }
+                    None => None,
+                };
+                // Check the whole store before reading any bytes: a module
+                // lost between upload and admission returns the CLI's retry
+                // shape naming every missing hash (original sources included).
+                let mut missing = Vec::new();
+                let mut checked = std::collections::HashSet::new();
+                for sha256 in normalized
+                    .iter()
+                    .map(|(_, sha256, _)| sha256)
+                    .chain(original.as_ref().map(|(sha256, _)| sha256))
+                {
+                    if !checked.insert(sha256.clone()) {
+                        continue;
+                    }
+                    if !cas_has(&state.config, &worker_key(sha256)).await {
+                        missing.push(sha256.clone());
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(worker_modules_missing_response(&missing));
+                }
+                let mut modules = Vec::with_capacity(normalized.len());
+                for (name, sha256, size) in normalized {
+                    let bytes = read_worker_cas(state, &sha256).await?;
+                    verify_uploaded_bytes(
+                        &format!("worker module {name:?}"),
+                        &sha256,
+                        size,
+                        &bytes,
+                    )?;
+                    modules.push((name, bytes));
+                }
+                let original_sources = match original {
+                    Some((sha256, size)) => {
+                        let bytes = read_worker_cas(state, &sha256).await?;
+                        verify_uploaded_bytes("original sources", &sha256, size, &bytes)?;
+                        Some(StagedOriginalSources { sha256, size })
+                    }
+                    None => None,
+                };
+                return Ok(StagedWorker {
+                    staging_id: id,
+                    modules,
+                    original_sources,
+                });
             }
             // The modules must be the rows this upload batch minted: every
             // declared module matches a received row for this staging id and
@@ -893,33 +1231,22 @@ async fn resolve_worker(
                         "worker module {name:?} was never uploaded; re-run the upload step"
                     )));
                 }
-                let bytes = cas_read(&state.config, &key).await.map_err(|e| {
-                    tracing::error!(error = %e, "void CAS read failed");
-                    err(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "temporarily_unavailable",
-                        "store unavailable".into(),
-                    )
-                })?;
+                let bytes = read_worker_cas(state, &sha256).await?;
                 // Re-hash: the store key names the expected bytes, but the
                 // declared size is client input — only the digest proves the
                 // bytes are the uploaded module.
-                {
-                    use sha2::{Digest, Sha256};
-                    let mut hasher = Sha256::new();
-                    hasher.update(&bytes);
-                    let actual = super::hex(hasher.finalize().as_slice());
-                    if actual != sha256 || bytes.len() as i64 != module.size.unwrap_or(-1) {
-                        return Err(bad(format!(
-                            "worker module {name:?} changed after upload; re-run the upload step"
-                        )));
-                    }
-                }
+                verify_uploaded_bytes(
+                    &format!("worker module {name:?}"),
+                    &sha256,
+                    module.size.unwrap_or(-1),
+                    &bytes,
+                )?;
                 modules.push((name, bytes));
             }
             Ok(StagedWorker {
                 staging_id: id,
                 modules,
+                original_sources: None,
             })
         }
     }
@@ -1111,6 +1438,7 @@ pub async fn deploy_handler(
         asset_manifest,
         staged.modules,
         staged.staging_id,
+        staged.original_sources,
         entry,
         key,
         client_sha,
@@ -1227,6 +1555,109 @@ mod tests {
         assert!(module_name_error("sub/..\\x.js").is_some());
         assert!(module_name_error("worker.js").is_none());
         assert!(module_name_error("sub/worker.mjs").is_none());
+    }
+
+    async fn void_test_state_with_s3() -> AppState {
+        let mut state = void_test_state().await;
+        let (s3, _objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = state.config.work_dir.clone();
+        cfg.s3_endpoint = s3.clone();
+        cfg.s3_public_endpoint = s3;
+        state.config = std::sync::Arc::new(cfg);
+        state
+    }
+
+    async fn seed_void_app_with_grant(state: &AppState) -> String {
+        sqlx::query(
+            "INSERT INTO app (id, slug, name, subdomain, git_prefix, fleet_bucket, created_at, updated_at) \
+             VALUES ('app_1', 'void-one', 't', 'void-one', 'g', 'b', ?, ?)",
+        )
+        .bind(now_iso())
+        .bind(now_iso())
+        .execute(&state.pool)
+        .await
+        .expect("app row");
+        sqlx::query("INSERT INTO void_project (app_id, created_at) VALUES ('app_1', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("void project row");
+        sqlx::query("INSERT OR IGNORE INTO principal (id, created_at) VALUES ('deployer', ?)")
+            .bind(now_iso())
+            .execute(&state.pool)
+            .await
+            .expect("principal");
+        let (_, bearer) = crate::authority::create_grant(
+            &state.pool,
+            &crate::authority::NewGrant {
+                principal_id: "deployer".to_string(),
+                label: "test".to_string(),
+                scopes: vec![crate::authority::Scope::ProjectDeploy],
+                resource: crate::authority::Resource::Project {
+                    project_id: "app_1".to_string(),
+                },
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("mint grant");
+        bearer
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        super::super::hex(Sha256::digest(bytes).as_slice())
+    }
+
+    fn md5_hex(bytes: &[u8]) -> String {
+        format!("{:x}", md5::compute(bytes))
+    }
+
+    fn router_app(state: &AppState) -> axum::Router {
+        super::super::public_router()
+            .merge(super::super::router(state))
+            .with_state(state.clone())
+    }
+
+    fn json_post(
+        uri: &str,
+        bearer: &str,
+        body: serde_json::Value,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .header("x-noite-client-ip", "10.9.0.7")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request")
+    }
+
+    fn put_bytes(path: &str, bytes: Vec<u8>) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(path)
+            .body(axum::body::Body::from(bytes))
+            .expect("request")
+    }
+
+    fn upload_path(url: &str) -> String {
+        let rest = url
+            .split_once("/void-upload/")
+            .map(|(_, rest)| rest)
+            .expect("upload url");
+        format!("/void-upload/{rest}")
+    }
+
+    async fn response_json(res: axum::response::Response) -> (StatusCode, serde_json::Value) {
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
     }
 
     async fn void_test_state() -> AppState {
@@ -1380,6 +1811,236 @@ mod tests {
                 .unwrap_or_default()
                 .contains("collides"),
             "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_and_capabilities_advertise_void_115() {
+        use tower::ServiceExt;
+        let state = void_test_state().await;
+        let app = router_app(&state);
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/void-platform")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("discovery");
+        let (status, json) = response_json(res).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["platformVersion"], "1.15.0", "{json}");
+        assert_eq!(json["workerModuleStore"], true, "{json}");
+        assert_eq!(json["directWorkerUpload"], true, "{json}");
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/capabilities")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("capabilities");
+        let (status, json) = response_json(res).await;
+        assert_eq!(status, StatusCode::OK);
+        for (name, want) in [
+            ("skipMigrations", false),
+            ("d1ReadReplication", false),
+            ("browserRun", false),
+            ("originalSources", true),
+            ("flagship", false),
+            ("images", false),
+        ] {
+            assert_eq!(json[name], want, "{name}: {json}");
+        }
+        assert_eq!(json["acceptsExecutionPlans"], true, "{json}");
+        assert_eq!(json["migrationProtocolVersion"], 2, "{json}");
+        assert_eq!(json["supportedClassifierVersions"], serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn store_upload_returns_only_missing_hashes_and_reused_modules_resolve() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+        let existing = b"export default {}";
+        let existing_sha = sha256_hex(existing);
+        let new_bytes = b"export const answer = 42;";
+        let new_sha = sha256_hex(new_bytes);
+        let original = br#"{"version":1,"maps":{"index.js.map":{"sources":["index.ts"],"sourcesContent":["export const answer = 42;"]}}}"#;
+        let original_sha = sha256_hex(original);
+        cas_write(&state.config, &worker_key(&existing_sha), existing)
+            .await
+            .expect("seed CAS module");
+        let body = serde_json::json!({
+            "modules": [
+                {"name": "index.js", "size": existing.len(), "sha256": existing_sha, "md5": md5_hex(existing)},
+                {"name": "shared-a.js", "size": new_bytes.len(), "sha256": new_sha, "md5": md5_hex(new_bytes)},
+                {"name": "shared-b.js", "size": new_bytes.len(), "sha256": new_sha, "md5": md5_hex(new_bytes)},
+            ],
+            "store": true,
+            "originalSources": {
+                "size": original.len(),
+                "sha256": original_sha,
+                "md5": md5_hex(original),
+            },
+        });
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    body,
+                ))
+                .await
+                .expect("upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let id = json["id"].as_str().expect("id").to_string();
+        assert!(uuid::Uuid::parse_str(&id).is_ok(), "{json}");
+        let uploads = json["uploads"].as_object().expect("uploads object");
+        assert!(!uploads.contains_key(&existing_sha), "{json}");
+        assert_eq!(uploads.len(), 2, "{json}");
+        for sha in [&new_sha, &original_sha] {
+            let entry = uploads
+                .get(sha)
+                .unwrap_or_else(|| panic!("missing {sha}: {json}"));
+            assert!(entry["url"].as_str().is_some(), "{entry}");
+            assert!(entry["headers"].as_object().is_some(), "{entry}");
+        }
+        // Upload the missing module and original sources through the minted URLs.
+        let new_url = uploads.get(new_sha.as_str()).expect("new upload entry")["url"]
+            .as_str()
+            .expect("new url");
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&upload_path(new_url), new_bytes.to_vec()))
+            .await
+            .expect("put module");
+        assert_eq!(res.status(), StatusCode::OK);
+        let orig_url = uploads
+            .get(original_sha.as_str())
+            .expect("original upload entry")["url"]
+            .as_str()
+            .expect("orig url");
+        let res = app
+            .clone()
+            .oneshot(put_bytes(&upload_path(orig_url), original.to_vec()))
+            .await
+            .expect("put original");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(cas_has(&state.config, &worker_key(&new_sha)).await);
+        assert!(cas_has(&state.config, &worker_key(&original_sha)).await);
+
+        // Finalize resolves the unchanged module and uploaded bytes from the
+        // global CAS, and keeps original sources separately from the Worker.
+        let payload: DeployPayload = serde_json::from_value(serde_json::json!({
+            "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
+            "workerInput": {
+                "id": id,
+                "store": true,
+                "modules": [
+                    {"name": "index.js", "size": existing.len(), "sha256": existing_sha},
+                    {"name": "shared-a.js", "size": new_bytes.len(), "sha256": new_sha},
+                ],
+                "originalSources": {"size": original.len(), "sha256": original_sha},
+            },
+        }))
+        .expect("payload");
+        let staged = resolve_worker(&state, "app_1", &payload)
+            .await
+            .unwrap_or_else(|_| panic!("store finalize should resolve"));
+        assert_eq!(staged.modules.len(), 2);
+        assert_eq!(
+            staged.modules[0],
+            ("index.js".to_string(), existing.to_vec())
+        );
+        assert_eq!(
+            staged.modules[1],
+            ("shared-a.js".to_string(), new_bytes.to_vec())
+        );
+
+        // A hash absent from the store yields the CLI's 409 retry shape.
+        let missing_module = "aa".repeat(32);
+        let missing_original = "bb".repeat(32);
+        let missing_res = app
+            .oneshot(json_post(
+                "/projects/app_1/deploy",
+                &bearer,
+                serde_json::json!({
+                    "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
+                    "workerInput": {
+                        "id": uuid::Uuid::new_v4().to_string(),
+                        "store": true,
+                        "modules": [{"name": "index.js", "size": 4, "sha256": missing_module}],
+                        "originalSources": {"size": 3, "sha256": missing_original},
+                    },
+                }),
+            ))
+            .await
+            .expect("missing finalize");
+        let (status, json) = response_json(missing_res).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "worker_modules_missing");
+        assert_eq!(
+            json["missing"],
+            serde_json::json!([missing_module, missing_original])
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_per_module_upload_still_works() {
+        use tower::ServiceExt;
+        let state = void_test_state_with_s3().await;
+        let bearer = seed_void_app_with_grant(&state).await;
+        let app = router_app(&state);
+        let bytes = b"export default {}";
+        let sha = sha256_hex(bytes);
+        let (status, json) = response_json(
+            app.clone()
+                .oneshot(json_post(
+                    "/projects/app_1/deploy/worker-upload-urls",
+                    &bearer,
+                    serde_json::json!({
+                        "modules": [{"name": "index.js", "size": bytes.len(), "sha256": sha}],
+                    }),
+                ))
+                .await
+                .expect("legacy upload urls"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let id = json["id"].as_str().expect("id").to_string();
+        let urls = json["urls"].as_array().expect("legacy urls array");
+        assert_eq!(urls.len(), 1, "{json}");
+        assert!(json.get("uploads").is_none(), "{json}");
+        let url = urls[0]["url"].as_str().expect("url");
+        let res = app
+            .oneshot(put_bytes(&upload_path(url), bytes.to_vec()))
+            .await
+            .expect("put module");
+        assert_eq!(res.status(), StatusCode::OK);
+        let payload: DeployPayload = serde_json::from_value(serde_json::json!({
+            "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js", "workerReadiness": true},
+            "securityPackages": {"packages": []},
+            "workerInput": {
+                "id": id,
+                "modules": [{"name": "index.js", "size": bytes.len(), "sha256": sha}],
+            },
+        }))
+        .expect("payload");
+        let staged = resolve_worker(&state, "app_1", &payload)
+            .await
+            .unwrap_or_else(|_| panic!("legacy finalize should resolve"));
+        assert_eq!(
+            staged.modules,
+            vec![("index.js".to_string(), bytes.to_vec())]
         );
     }
 }

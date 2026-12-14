@@ -12,9 +12,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Manifest versions this platform honours. Every field the spike
-/// translates exists by v5; v6+ browser/run fields are refused above, so
-/// accepting the version while refusing the field would lie — refusal wins.
-const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8];
+/// translates exists by v5; v6+ browser/run/images fields are capability-
+/// refused, never silently dropped. v7 adds workflows, v8 flags (refused),
+/// v9 Cloudflare Images (refused).
+const SUPPORTED: &[u64] = &[3, 4, 5, 6, 7, 8, 9];
 
 /// Cello `compatibility_date` default: the deploy day (UTC). The worker was
 /// built against its own config date; a runtime date is never older than
@@ -356,6 +357,12 @@ pub fn validate_manifest(
         return Err(Refusal::Malformed(
             "Browser Run bindings are not supported on this platform".into(),
         ));
+    }
+    if bindings.and_then(|b| b.get("images")).is_some() {
+        return Err(Refusal::Capability {
+            capability: "images",
+            message: "This Void platform does not enable Cloudflare Images.".into(),
+        });
     }
     if bindings.and_then(|b| b.get("flagship")).is_some() {
         return Err(Refusal::Capability {
@@ -1695,7 +1702,7 @@ mod tests {
 
     #[test]
     fn supported_versions_pass() {
-        for version in [3, 4, 5, 6, 7, 8] {
+        for version in [3, 4, 5, 6, 7, 8, 9] {
             assert!(
                 validate_manifest(&minimal(version), false, true).is_ok(),
                 "{version}"
@@ -1704,8 +1711,19 @@ mod tests {
     }
 
     #[test]
+    fn v115_worker_readiness_hint_is_accepted() {
+        let manifest = json!({
+            "version": 7,
+            "bindings": {},
+            "workerMain": "index.js",
+            "workerReadiness": true,
+        });
+        assert!(validate_manifest(&manifest, false, true).is_ok());
+    }
+
+    #[test]
     fn future_version_names_platform_upgrade() {
-        let err = validate_manifest(&minimal(9), false, true).unwrap_err();
+        let err = validate_manifest(&minimal(10), false, true).unwrap_err();
         let body = err.body();
         assert_eq!(
             body.get("error"),
@@ -1734,6 +1752,21 @@ mod tests {
     #[test]
     fn non_object_manifest_refused() {
         assert!(validate_manifest(&json!([1, 2]), false, true).is_err());
+    }
+
+    #[test]
+    fn images_binding_refused_as_capability() {
+        let images = validate_manifest(
+            &json!({ "version": 9, "bindings": { "images": "IMAGES" } }),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(images.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            images.body().get("capability"),
+            Some(&Value::from("images"))
+        );
     }
 
     #[test]

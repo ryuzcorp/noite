@@ -221,6 +221,7 @@ jobs:
           void_deploy_event
           void_deployment_meta
           void_login
+          void_original_sources
           void_project
           void_upload
           webauthn_challenge

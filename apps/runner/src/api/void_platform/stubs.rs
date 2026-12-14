@@ -127,6 +127,8 @@ pub async fn domain_remove_handler(
 
 // --- Email (501 `email`; Cello has no Email) ---
 
+const EMAIL_MESSAGE: &str = "This Void platform does not enable email.";
+
 pub async fn email_usage_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
@@ -135,7 +137,7 @@ pub async fn email_usage_handler(
     if let Some(res) = scoped_read(&state, &access, &id).await {
         return res;
     }
-    capability("email", "This Void platform does not enable email.".into())
+    capability("email", EMAIL_MESSAGE.into())
 }
 
 pub async fn email_logs_handler(
@@ -146,7 +148,155 @@ pub async fn email_logs_handler(
     if let Some(res) = scoped_read(&state, &access, &id).await {
         return res;
     }
-    capability("email", "This Void platform does not enable email.".into())
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_operation_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _operation_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_read(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_destinations_list_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_read(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_destinations_add_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_destination_remove_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _destination_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_settings_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_read(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_alias_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_domains_list_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_read(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_domains_add_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_domain_get_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _domain)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_read(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_domain_remove_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _domain)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_domain_rotate_secret_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _domain)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+pub async fn email_domain_sync_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _domain)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability("email", EMAIL_MESSAGE.into())
+}
+
+// --- Feature flags (501 `flagship`; Cello has no Flagship binding) ---
+
+pub async fn flags_set_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path((id, _key)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    capability(
+        "flagship",
+        "This Void platform does not enable feature flags.".into(),
+    )
 }
 
 // --- GitHub (501 `githubActions`; Noite's own git integration is separate) ---
@@ -278,6 +428,20 @@ pub async fn zero_trust_reconcile_handler(
 /// `PUT /projects/{id}/zero-trust`: replacing policy mutates, so the
 /// deploy scope gates it; status stays on the read check.
 pub async fn zero_trust_put_handler(
+    State(state): State<AppState>,
+    Extension(access): Extension<Access>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(res) = scoped_write(&state, &access, &id).await {
+        return res;
+    }
+    plain(ZERO_TRUST_MESSAGE.into())
+}
+
+/// `POST /projects/{id}/zero-trust/public-request/bypass`: a public
+/// security-scan bypass request; there is no scanner plane, so answer the
+/// same loud plain refusal as the rest of Zero Trust.
+pub async fn zero_trust_bypass_handler(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     Path(id): Path<String>,

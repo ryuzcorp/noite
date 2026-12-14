@@ -1,0 +1,9 @@
+### Added
+
+- Stock `void` 1.15.0 compatibility: `/.well-known/void-platform` now advertises platform version `1.15.0` with every capability boolean explicit (including `images: false`) and `workerModuleStore: true`. The Worker upload protocol implements the 1.15 content-addressed module store (`store: true` returns hash-keyed uploads for modules the CAS does not hold yet, unchanged modules are reused across releases, and lost modules return the `409 worker_modules_missing` retry shape), retains a deployment's original sources separately from the Worker bundle, and `GET /capabilities` returns the complete honest deploy-gate document (`acceptsExecutionPlans: true`, the six 1.15 gates with only `originalSources` backed, `migrationProtocolVersion: 2`, `supportedClassifierVersions: [1]`). Legacy per-module uploads keep working for `void` 1.13.x and 1.14.x.
+- Manifest compatibility covers `void` 1.15 inputs (`workerReadiness`, `securityPackages`, non-store `workerInput` and v9 manifests): the unsupported Cloudflare Images binding is refused with the standard 501 `images` capability envelope.
+- Missing `void` 1.15 surfaces now fail loudly with structured 501 refusals instead of raw 404s: all `/projects/{id}/email/*` subroutes (operations, destinations, settings, alias, domain add/status/remove/sync/rotate-secret), `PUT /projects/{id}/flags/{key}` (`flagship`), and `POST /projects/{id}/zero-trust/public-request/bypass`. `/projects/{id}/security*` stays absent so the CLI keeps its graceful `tooOld` path.
+
+### Changed
+
+- `docker/void-conformance.sh` accepts the `void` 1.15 deploy summary (`Cron jobs 1 scheduled`) and concurrent-deploy refusal (`Deploy refused: another deploy is running` / `void project cancel`), asserts the discovery/deploy capability contract, and adds a Worker-source-map-enabled deploy step that exercises original-sources retention.

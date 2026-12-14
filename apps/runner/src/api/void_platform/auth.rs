@@ -3680,4 +3680,217 @@ mod tests {
         assert!(parsed.get("pad").is_none(), "unbounded keys never listed");
         assert!(manifest.len() < 1024, "projection stays bounded");
     }
+
+    #[tokio::test]
+    async fn void_115_discovery_and_capabilities() {
+        let state = void_test_state().await;
+        let ip = Some("10.240.9.1");
+        let (status, disc, _) = roundtrip(
+            router_app(&state),
+            get("/.well-known/void-platform".to_string(), None, ip),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(disc["platformVersion"], "1.15.0", "{disc}");
+        assert_eq!(disc["workerModuleStore"], true, "{disc}");
+        assert_eq!(disc["capabilities"]["images"], false, "{disc}");
+        let (status, caps, _) = roundtrip(
+            router_app(&state),
+            get("/capabilities".to_string(), None, ip),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(caps["originalSources"], true, "{caps}");
+        for (name, want) in [
+            ("skipMigrations", false),
+            ("d1ReadReplication", false),
+            ("browserRun", false),
+            ("flagship", false),
+            ("images", false),
+        ] {
+            assert_eq!(caps[name], want, "{name}: {caps}");
+        }
+        assert_eq!(caps["acceptsExecutionPlans"], true, "{caps}");
+        assert_eq!(caps["migrationProtocolVersion"], 2, "{caps}");
+        assert_eq!(caps["supportedClassifierVersions"], serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn void_115_store_upload_and_missing_finalize() {
+        let mut state = void_test_state().await;
+        let (s3, _objects) = crate::testutil::spawn_stateful_s3_stub().await;
+        let mut cfg = crate::config::config_for_tests();
+        cfg.work_dir = state.config.work_dir.clone();
+        cfg.s3_endpoint = s3.clone();
+        cfg.s3_public_endpoint = s3;
+        state.config = std::sync::Arc::new(cfg);
+        insert_app(&state).await;
+        insert_void_marker(&state, "app_1").await;
+        let (_, deploy) = mint_access(
+            &state,
+            "deployer",
+            vec![Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let module_sha = "aa".repeat(32);
+        let original_sha = "cc".repeat(32);
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/deploy/worker-upload-urls",
+                Some(&deploy),
+                serde_json::json!({
+                    "modules": [{
+                        "name": "index.js",
+                        "size": 4,
+                        "sha256": module_sha,
+                        "md5": "bb".repeat(16),
+                    }],
+                    "store": true,
+                    "originalSources": {
+                        "size": 3,
+                        "sha256": original_sha,
+                        "md5": "dd".repeat(16),
+                    },
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let uploads = json["uploads"]
+            .as_object()
+            .unwrap_or_else(|| panic!("store response must use uploads: {json}"));
+        assert_eq!(uploads.len(), 2, "{json}");
+        assert!(uploads.contains_key(&module_sha), "{json}");
+        assert!(uploads.contains_key(&original_sha), "{json}");
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/deploy",
+                Some(&deploy),
+                serde_json::json!({
+                    "manifest": {"version": 7, "bindings": {}, "workerMain": "index.js"},
+                    "workerInput": {
+                        "id": "123e4567-e89b-12d3-a456-426614174000",
+                        "store": true,
+                        "modules": [{"name": "index.js", "size": 4, "sha256": module_sha}],
+                    },
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "worker_modules_missing", "{json}");
+        assert_eq!(json["missing"], serde_json::json!([module_sha]), "{json}");
+    }
+
+    #[tokio::test]
+    async fn void_115_refusal_routes_are_loud_501s() {
+        let state = void_test_state().await;
+        insert_app(&state).await;
+        insert_void_marker(&state, "app_1").await;
+        let (_, reader) = mint_access(
+            &state,
+            "reader",
+            vec![Scope::ProjectRead],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        let (_, deploy) = mint_access(
+            &state,
+            "deployer",
+            vec![Scope::ProjectDeploy],
+            Resource::Project {
+                project_id: "app_1".to_string(),
+            },
+        )
+        .await;
+        for path in [
+            "/projects/app_1/email/operations/op-1",
+            "/projects/app_1/email/destinations",
+            "/projects/app_1/email/settings",
+            "/projects/app_1/email/domains",
+            "/projects/app_1/email/domains/example.com",
+        ] {
+            let (status, json, _) = roundtrip(
+                router_app(&state),
+                get(path.to_string(), Some(&reader), Some("10.240.9.2")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}: {json}");
+            assert_eq!(json["capability"], "email", "{path}: {json}");
+        }
+        let body = || serde_json::json!({});
+        for (method, path, capability) in [
+            ("POST", "/projects/app_1/email/destinations", "email"),
+            ("DELETE", "/projects/app_1/email/destinations/d-1", "email"),
+            ("PUT", "/projects/app_1/email/alias", "email"),
+            ("POST", "/projects/app_1/email/domains", "email"),
+            (
+                "DELETE",
+                "/projects/app_1/email/domains/example.com",
+                "email",
+            ),
+            (
+                "POST",
+                "/projects/app_1/email/domains/example.com/rotate-secret",
+                "email",
+            ),
+            (
+                "POST",
+                "/projects/app_1/email/domains/example.com/sync",
+                "email",
+            ),
+            ("PUT", "/projects/app_1/flags/FEATURE", "flagship"),
+        ] {
+            let req = match method {
+                "POST" => post(path, Some(&deploy), body()),
+                _ => Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {deploy}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body().to_string()))
+                    .expect("request"),
+            };
+            let (status, json, _) = roundtrip(router_app(&state), req).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_IMPLEMENTED,
+                "{method} {path}: {json}"
+            );
+            assert_eq!(json["capability"], capability, "{method} {path}: {json}");
+        }
+        let (status, json, _) = roundtrip(
+            router_app(&state),
+            post(
+                "/projects/app_1/zero-trust/public-request/bypass",
+                Some(&deploy),
+                serde_json::json!({"reason": "test"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{json}");
+        assert!(json.get("capability").is_none(), "{json}");
+    }
+
+    #[tokio::test]
+    async fn void_115_original_sources_table_exists() {
+        let state = void_test_state().await;
+        let table: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'void_original_sources'",
+        )
+        .fetch_optional(&state.pool)
+        .await
+        .expect("table probe");
+        assert_eq!(
+            table.map(|(name,)| name),
+            Some("void_original_sources".to_string())
+        );
+    }
 }

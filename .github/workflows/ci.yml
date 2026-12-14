@@ -446,6 +446,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - void_version: "1.15.0"
+            advisory: false
           - void_version: "1.13.1"
             advisory: false
           - void_version: "latest"
@@ -553,7 +555,7 @@ jobs:
           {
             echo "The stock \`void@latest\` conformance replay failed (run: $RUN_URL)."
             echo ""
-            echo "The pinned \`void@1.13.1\` gate is unaffected. Triage the tail below:"
+            echo "The pinned \`void@1.15.0\` and \`void@1.13.1\` gates are unaffected. Triage the tail below:"
             echo "a \`MIN_PLATFORM_VERSION\`/discovery-schema bump needs a new pin;"
             echo "anything else is a product decision or a platform bug."
             echo ""
